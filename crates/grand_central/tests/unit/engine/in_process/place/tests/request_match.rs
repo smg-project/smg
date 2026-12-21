@@ -1,7 +1,3 @@
-//! The record identifies the matched binding. The placement names the deciding profile,
-//! which may be a canary or an override. See `drawn::by_request` for plain requests drawn
-//! without building a request when all single placements otherwise qualify for a draw.
-
 use kv_index::ChainIndex;
 
 use super::*;
@@ -20,7 +16,6 @@ mod shadows;
 mod short_paths;
 mod targets;
 
-/// Without request fields, `short` could pick early. This spec requires building each request.
 fn by_size() -> &'static InProcess {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "profiles":{
@@ -86,8 +81,28 @@ impl CacheIndexes for Hands {
     }
 }
 
-/// The second `x-tier` read stores the prompt between override lookup and placement.
-/// Neither read supplies a header value.
+pub(super) struct Resized(Arc<ChainIndex>, AtomicU32);
+
+impl Resized {
+    pub(super) fn of(index: &Arc<ChainIndex>, block_size: u32) -> Arc<Self> {
+        Arc::new(Self(Arc::clone(index), AtomicU32::new(block_size)))
+    }
+
+    pub(super) fn learns(&self, block_size: u32) {
+        self.1.store(block_size, atomic::Ordering::Relaxed);
+    }
+}
+
+impl CacheIndexes for Resized {
+    fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+        Some(Arc::clone(&self.0) as Arc<dyn CacheIndex>)
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        Some(self.1.load(atomic::Ordering::Relaxed))
+    }
+}
+
 pub(super) struct StoresAtItsSecondRead<'a> {
     pub(super) engine: &'static InProcess,
     pub(super) index: &'a ChainIndex,
@@ -169,7 +184,6 @@ fn a_request_is_placed_by_the_binding_its_estimate_names() {
     assert_eq!(placed_by(tokens(&long[..511]), "under-the-bound"), warm);
     prompt_entry::stores(engine, &index, list[2].as_ref(), &long);
     assert_eq!(placed_by(tokens(&long), "held"), warm);
-    // After the cached prefix, 512 tokens meet the minimum and 496 fall short.
     let grown: Vec<u32> = (0..2_112).collect();
     assert_eq!(placed_by(tokens(&grown), "a-tail-at-the-bound"), cold);
     assert_eq!(placed_by(tokens(&grown[..2_096]), "a-shorter-tail"), warm);
@@ -186,7 +200,6 @@ fn a_request_is_placed_by_the_binding_its_estimate_names() {
     assert_eq!(placed_by(Prompt::NONE, "none"), warm);
 }
 
-/// Matching and placement reuse the call's first estimate even if the index changes between asks.
 #[test]
 fn one_estimate_stands_for_a_calls_request() {
     let (engine, index) = by_estimate();
@@ -227,7 +240,6 @@ fn one_estimate_stands_for_a_calls_request() {
     assert_eq!(made.make(spec).facts.uncached_tokens(), 1_600);
 }
 
-/// A match by estimate needs prompt hashes, ruling out early picks and draws.
 #[test]
 fn a_match_by_the_estimate_makes_every_request() {
     let picked = |field: &str| {
@@ -254,7 +266,6 @@ fn a_match_by_the_estimate_makes_every_request() {
     assert_eq!(picked("uncached_tokens"), (false, false));
 }
 
-/// The wildcard priority cap must let requests reach the priority-10 binding.
 #[test]
 fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
@@ -270,7 +281,6 @@ fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
           {"match":{"model":"*","priority":{"min":10}},"profile":"reserved"},
           {"match":{"model":"*"},"profile":"shared"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    // The tenant matcher needs a host that states each request's tenant.
     let catalog = StageRegistry::builtin().stating_tenants();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(applied.expect("the document validates")));
@@ -314,7 +324,6 @@ fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
     assert_eq!(by_hash(Some("other"), acme), "shared");
 }
 
-/// The plain profile neither reads holders nor records sends for later prefix matches.
 #[test]
 fn a_request_is_named_its_holders_under_the_binding_whose_profile_reads_them() {
     use crate::engine::{
@@ -388,7 +397,6 @@ fn a_request_is_named_its_holders_under_the_binding_whose_profile_reads_them() {
     assert_eq!(place(&long), (profile, holder, all));
 }
 
-/// A canary that names holders the same way also reads and writes the shared table.
 #[test]
 fn two_profiles_named_alike_read_and_write_one_table_of_a_models_holders() {
     use crate::engine::{decision::OverlapSource, in_process::single::tests::keyed_by_block};
@@ -489,7 +497,6 @@ fn two_profiles_named_alike_read_and_write_one_table_of_a_models_holders() {
     }
 }
 
-/// With a fresh seed per request and no key source, a repeated long prompt may switch sides.
 #[test]
 fn a_canary_beside_a_request_match_takes_a_share_of_its_bindings_requests() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
@@ -539,7 +546,6 @@ fn a_canary_beside_a_request_match_takes_a_share_of_its_bindings_requests() {
     );
 }
 
-/// Requires three workers. Returns counts by worker, the first six picks in order and rule calls.
 fn ruled_600(
     engine: &'static InProcess,
     list: &Arc<[Arc<dyn Worker>]>,
@@ -573,7 +579,6 @@ fn ruled_600(
     (shares, six, asked.get())
 }
 
-/// The hold resolves the binding once from request facts before the first decision.
 #[test]
 fn a_ruled_request_of_a_model_bound_by_a_request_fact_is_held_ahead() {
     let (shares, six, asked) = ruled_600(by_size(), &pool(3), Prompt::NONE, "short");
@@ -583,7 +588,6 @@ fn a_ruled_request_of_a_model_bound_by_a_request_fact_is_held_ahead() {
     assert_eq!(asked, 2_400, "the list once a request, then the pick");
 }
 
-/// Here `draws` skips the hold, so the rule checks targets in decision order.
 #[test]
 fn a_ruled_request_is_held_by_the_profile_of_its_own_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -611,7 +615,6 @@ fn a_ruled_request_is_held_by_the_profile_of_its_own_binding() {
     assert!(asked < 1_800, "the list is never asked whole: {asked}");
 }
 
-/// Either profile can require a hold because it precedes the key and seed used for the draw.
 #[test]
 fn a_ruled_request_is_held_where_its_bindings_canary_may_decide_it() {
     let engine_of_bindings = |bindings: String| {
@@ -669,7 +672,6 @@ fn a_ruled_request_is_held_where_its_bindings_canary_may_decide_it() {
 
 const SHOWN: &str = "x-tier";
 
-/// Binding lookup reads the header exposed by the view even though these bindings match by size.
 fn shows_a_header() -> &'static InProcess {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{
@@ -683,7 +685,6 @@ fn shows_a_header() -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// The engine counts a panic reading headers for the hold as a decision fault.
 #[test]
 fn a_header_reader_that_panics_at_the_hold_costs_its_request_alone() {
     struct Panics;
@@ -714,7 +715,6 @@ fn a_header_reader_that_panics_at_the_hold_costs_its_request_alone() {
     assert_eq!(shares, [0, 300, 300], "the next are held and placed");
 }
 
-/// The budget starts before binding lookup and includes the hold's per-worker rule checks.
 #[test]
 fn the_facts_at_a_hold_spend_the_requests_budget() {
     struct Slow {
@@ -771,7 +771,6 @@ fn the_facts_at_a_hold_spend_the_requests_budget() {
     }
 }
 
-/// When the rule excludes a worker, the remaining workers take turns independently.
 #[test]
 fn a_ruled_request_bound_by_a_request_fact_takes_no_turn_of_the_whole_list() {
     let engine = by_size();
@@ -801,7 +800,6 @@ fn a_ruled_request_bound_by_a_request_fact_takes_no_turn_of_the_whole_list() {
     assert_eq!(held, [0, 300, 300], "the ruled ones");
 }
 
-/// Using the full size for the hold would select `cold` and skip the hold `warm` requires.
 #[test]
 fn a_ruled_request_bound_by_its_estimate_is_held_ahead() {
     let (engine, index) = by_estimate();
@@ -819,7 +817,6 @@ fn a_ruled_request_bound_by_its_estimate_is_held_ahead() {
     assert_eq!(asked, 2_400, "the list once a request, then the pick");
 }
 
-/// Here profiles that read sent prefixes share the model's record even with separate holder tables.
 #[test]
 fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     use crate::{
@@ -881,7 +878,6 @@ fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     let long: Vec<u32> = (0..256).collect();
     let short = &long[..120];
 
-    // `indexed` uses only cache events. It gets none here and records no sent prefixes.
     for (first, later, sent, shared) in [
         (held.as_str(), "indexed", &long[..], short),
         ("indexed", held.as_str(), short, &long[..]),
@@ -919,9 +915,10 @@ fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     let (_, id, hit) = place(engine, &members, short, "");
     assert_eq!((id, hit.blocks), (holder, hit.of));
 
-    // The pin places a new prompt. The keyless repeat tests whether the profile recorded it.
     let mut document = bound("indexed", &held);
-    let rule = r#"{"sticky_header":"x-talk"}"#;
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = "{}";
     document.set_rule(1, serde_json::from_str(rule).ok());
     assert!(document.bindings[1].sessions.is_some());
     let engine = taken(&document);

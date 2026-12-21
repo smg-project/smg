@@ -1,8 +1,12 @@
 use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
-use serde::{de, Deserialize, Deserializer, Serialize};
+use serde::{
+    de,
+    ser::{SerializeMap, SerializeSeq},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 use serde_json::{Map, Value};
-use validator::Validate;
+use validator::{Validate, ValidateArgs, ValidateRange, ValidationErrors};
 
 use super::{
     common::{
@@ -17,7 +21,7 @@ use super::{
 };
 use crate::{
     builders::{ChatCompletionResponseBuilder, ChatCompletionStreamResponseBuilder},
-    ext::kimi::{KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
+    ext::kimi::{DeclaredTools, KimiAssistantExt, KimiDeveloperExt, KimiSystemExt, KimiUserExt},
     profile::ProviderProfile,
     routing_marker::{
         fnv1a, fold_members, fold_sampled, push_marker, FNV_OFFSET, PART_DIGEST_BYTES,
@@ -26,10 +30,6 @@ use crate::{
     strict_value::StrictValue,
     validated::Normalizable,
 };
-
-// ============================================================================
-// Chat Messages
-// ============================================================================
 
 crate::kind_read::by_kind! {
 /// One message of a chat conversation, tagged by its `role` (system, user,
@@ -40,6 +40,7 @@ crate::kind_read::by_kind! {
 #[serde(tag = "role")]
 pub enum ChatMessage {
     #[serde(rename = "system")]
+    #[kind_read(via = read_system_message)]
     System {
         /// Defaults to empty text: K3 tools-only system messages omit content entirely
         #[serde(default)]
@@ -49,6 +50,7 @@ pub enum ChatMessage {
         ext: KimiSystemExt,
     },
     #[serde(rename = "user")]
+    #[kind_read(via = read_user_message)]
     User {
         content: MessageContent,
         name: Option<String>,
@@ -66,6 +68,7 @@ pub enum ChatMessage {
     /// pointer each, which keeps a turn under 192 bytes (a history of four
     /// turns in the allocator's 768-byte class, of eight in the 1,536 one).
     #[serde(rename = "assistant")]
+    #[kind_read(via = read_assistant_message)]
     Assistant {
         content: Option<MessageContent>,
         refusal: Option<String>,
@@ -96,6 +99,7 @@ pub enum ChatMessage {
         name: String,
     },
     #[serde(rename = "developer")]
+    #[kind_read(via = read_developer_message)]
     Developer {
         content: MessageContent,
         name: Option<String>,
@@ -151,9 +155,226 @@ pub struct AssistantReasoning {
     pub text: Option<String>,
 }
 
+#[cold]
+#[inline(never)]
+fn reasoning_disagree_error<E: de::Error>() -> E {
+    // Opens with serde's words, so the public code is `invalid_value`.
+    de::Error::custom(
+        "invalid value: `reasoning_content` and `reasoning` disagree; \
+         send one of them, or the same text in both",
+    )
+}
+
+impl AssistantReasoning {
+    #[inline]
+    fn from_pair<E: de::Error>(
+        reasoning_content: Option<String>,
+        reasoning: Option<String>,
+    ) -> Result<Self, E> {
+        let text = match (reasoning_content, reasoning) {
+            (Some(content), Some(alias))
+                if !content.is_empty() && !alias.is_empty() && content != alias =>
+            {
+                return Err(reasoning_disagree_error());
+            }
+            (Some(content), Some(alias)) => Some(if content.is_empty() { alias } else { content }),
+            (Some(text), None) | (None, Some(text)) => Some(text),
+            (None, None) => None,
+        };
+        Ok(AssistantReasoning { text })
+    }
+}
+
+// Flat `ByKind::of_kind` readers for `ChatMessage` variants carrying flattened
+// extensions (`Kimi*Ext`, `AssistantReasoning`), avoiding serde's `FlatMap`
+// buffering while keeping public fields, `Serialize`, schema, and derive intact.
+#[inline]
+fn read_system_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    struct SystemFields {
+        #[serde(default)]
+        content: MessageContent,
+        name: Option<String>,
+        tools: Option<DeclaredTools>,
+    }
+    let fields = SystemFields::deserialize(rest)?;
+    Ok(ChatMessage::System {
+        content: fields.content,
+        name: fields.name,
+        ext: KimiSystemExt {
+            tools: fields.tools,
+        },
+    })
+}
+
+#[inline]
+fn read_user_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    struct UserFields {
+        content: MessageContent,
+        name: Option<String>,
+        tools: Option<Value>,
+    }
+    let fields = UserFields::deserialize(rest)?;
+    Ok(ChatMessage::User {
+        content: fields.content,
+        name: fields.name,
+        ext: KimiUserExt {
+            tools: fields.tools,
+        },
+    })
+}
+
+fn read_assistant_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(field_identifier, rename_all = "snake_case")]
+    enum Field {
+        Content,
+        Refusal,
+        Name,
+        Audio,
+        ToolCalls,
+        FunctionCall,
+        ReasoningContent,
+        Reasoning,
+        Tools,
+        #[serde(other)]
+        Other,
+    }
+
+    struct FittedToolCalls(Option<Vec<ToolCall>>);
+
+    impl<'de> Deserialize<'de> for FittedToolCalls {
+        #[inline]
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            crate::kind_read::fitted(deserializer).map(Self)
+        }
+    }
+
+    struct AssistantVisitor;
+
+    impl<'de> de::Visitor<'de> for AssistantVisitor {
+        type Value = ChatMessage;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an assistant chat message")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut content: Option<Option<MessageContent>> = None;
+            let mut refusal: Option<Option<String>> = None;
+            let mut name: Option<Option<String>> = None;
+            let mut audio: Option<Option<ChatAssistantAudio>> = None;
+            let mut tool_calls: Option<FittedToolCalls> = None;
+            let mut function_call: Option<Option<Box<FunctionCallResponse>>> = None;
+            let mut reasoning_content: Option<Option<String>> = None;
+            let mut reasoning: Option<Option<String>> = None;
+            let mut tools: Option<Option<Box<Value>>> = None;
+
+            while let Some(key) = map.next_key()? {
+                match key {
+                    Field::Content => {
+                        if content.is_some() {
+                            return Err(de::Error::duplicate_field("content"));
+                        }
+                        content = Some(map.next_value()?);
+                    }
+                    Field::Refusal => {
+                        if refusal.is_some() {
+                            return Err(de::Error::duplicate_field("refusal"));
+                        }
+                        refusal = Some(map.next_value()?);
+                    }
+                    Field::Name => {
+                        if name.is_some() {
+                            return Err(de::Error::duplicate_field("name"));
+                        }
+                        name = Some(map.next_value()?);
+                    }
+                    Field::Audio => {
+                        if audio.is_some() {
+                            return Err(de::Error::duplicate_field("audio"));
+                        }
+                        audio = Some(map.next_value()?);
+                    }
+                    Field::ToolCalls => {
+                        if tool_calls.is_some() {
+                            return Err(de::Error::duplicate_field("tool_calls"));
+                        }
+                        tool_calls = Some(map.next_value()?);
+                    }
+                    Field::FunctionCall => {
+                        if function_call.is_some() {
+                            return Err(de::Error::duplicate_field("function_call"));
+                        }
+                        function_call = Some(map.next_value()?);
+                    }
+                    Field::ReasoningContent => {
+                        if reasoning_content.is_some() {
+                            return Err(de::Error::duplicate_field("reasoning_content"));
+                        }
+                        reasoning_content = Some(map.next_value()?);
+                    }
+                    Field::Reasoning => {
+                        if reasoning.is_some() {
+                            return Err(de::Error::duplicate_field("reasoning"));
+                        }
+                        reasoning = Some(map.next_value()?);
+                    }
+                    Field::Tools => {
+                        if tools.is_some() {
+                            return Err(de::Error::duplicate_field("tools"));
+                        }
+                        tools = Some(map.next_value()?);
+                    }
+                    Field::Other => {
+                        map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+            }
+
+            let reasoning =
+                AssistantReasoning::from_pair(reasoning_content.flatten(), reasoning.flatten())?;
+            Ok(ChatMessage::Assistant {
+                content: content.flatten(),
+                refusal: refusal.flatten(),
+                name: name.flatten(),
+                audio: audio.flatten(),
+                tool_calls: tool_calls.and_then(|v| v.0),
+                function_call: function_call.flatten(),
+                reasoning,
+                ext: KimiAssistantExt {
+                    tools: tools.flatten(),
+                },
+            })
+        }
+    }
+
+    rest.deserialize_map(AssistantVisitor)
+}
+
+#[inline]
+fn read_developer_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    struct DeveloperFields {
+        content: MessageContent,
+        name: Option<String>,
+        tools: Option<DeclaredTools>,
+    }
+    let fields = DeveloperFields::deserialize(rest)?;
+    Ok(ChatMessage::Developer {
+        content: fields.content,
+        name: fields.name,
+        ext: KimiDeveloperExt {
+            tools: fields.tools,
+        },
+    })
+}
+
 /// Reads each key by its own name, with no alias between them.
 /// `deserialize_struct` names the two keys. Under `#[serde(flatten)]` serde then
 /// gives this reader only those keys; the provider extension keeps its own.
+/// Mirror any key or serde change in `read_assistant_message`.
 impl<'de> Deserialize<'de> for AssistantReasoning {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         const FIELDS: &[&str] = &["reasoning_content", "reasoning"];
@@ -198,23 +419,7 @@ impl<'de> Deserialize<'de> for AssistantReasoning {
                         }
                     }
                 }
-                let text = match (reasoning_content.flatten(), reasoning.flatten()) {
-                    (Some(content), Some(alias))
-                        if !content.is_empty() && !alias.is_empty() && content != alias =>
-                    {
-                        // Opens with serde's words, so the public code is `invalid_value`.
-                        return Err(de::Error::custom(
-                            "invalid value: `reasoning_content` and `reasoning` disagree; \
-                             send one of them, or the same text in both",
-                        ));
-                    }
-                    (Some(content), Some(alias)) => {
-                        Some(if content.is_empty() { alias } else { content })
-                    }
-                    (Some(text), None) | (None, Some(text)) => Some(text),
-                    (None, None) => None,
-                };
-                Ok(AssistantReasoning { text })
+                AssistantReasoning::from_pair(reasoning_content.flatten(), reasoning.flatten())
             }
         }
 
@@ -229,6 +434,29 @@ impl<'de> Deserialize<'de> for AssistantReasoning {
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
+}
+
+#[cold]
+#[inline(never)]
+fn duplicate_field_reason_at<E: de::Error>(index: usize, error: E) -> E {
+    let reason = error.to_string();
+    if reason.starts_with("duplicate field `") {
+        de::Error::custom(format!("{reason}, in `content[{index}]`"))
+    } else {
+        error
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn part_error_at<E: de::Error>(index: usize, error: &serde_json::Error) -> E {
+    de::Error::custom(part_reason_at(index, error))
+}
+
+#[cold]
+#[inline(never)]
+fn non_object_part<E: de::Error>(index: usize, value: Value) -> Result<ContentPart, E> {
+    serde_json::from_value(value).map_err(|error| part_error_at(index, &error))
 }
 
 /// A string is the text, a list is the parts. A part's refusal is kept as
@@ -248,10 +476,17 @@ impl<'de> Deserialize<'de> for MessageContent {
                 formatter.write_str("a string or a list of content parts")
             }
 
+            #[inline(always)]
+            fn visit_borrowed_str<E: de::Error>(self, text: &'de str) -> Result<Self::Value, E> {
+                Ok(MessageContent::Text(text.to_owned()))
+            }
+
+            #[inline(always)]
             fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
                 Ok(MessageContent::Text(text.to_owned()))
             }
 
+            #[inline(always)]
             fn visit_string<E: de::Error>(self, text: String) -> Result<Self::Value, E> {
                 Ok(MessageContent::Text(text))
             }
@@ -259,26 +494,15 @@ impl<'de> Deserialize<'de> for MessageContent {
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut parts = Vec::new();
                 loop {
-                    // Only a repeated key's refusal takes the part's place (any other error is
-                    // the deserializer's own), and as it is: the key is the client's and may
-                    // hold the separator `part_reason_at` splits on.
-                    let next = seq.next_element_seed(StrictValue).map_err(|error| {
-                        let reason = error.to_string();
-                        if reason.starts_with("duplicate field `") {
-                            de::Error::custom(format!("{reason}, in `content[{}]`", parts.len()))
-                        } else {
-                            error
-                        }
-                    })?;
+                    let next = seq
+                        .next_element_seed(StrictValue)
+                        .map_err(|error| duplicate_field_reason_at(parts.len(), error))?;
                     let Some(value) = next else { break };
-                    // The buffer's map is the part's fields: read by kind, not built a second time.
                     let part = match value {
-                        Value::Object(fields) => ContentPart::from_fields(fields),
-                        other => serde_json::from_value(other),
-                    }
-                    .map_err(|error| {
-                        <A::Error as de::Error>::custom(part_reason_at(parts.len(), &error))
-                    })?;
+                        Value::Object(fields) => ContentPart::from_fields(fields)
+                            .map_err(|error| part_error_at(parts.len(), &error))?,
+                        other => non_object_part(parts.len(), other)?,
+                    };
                     parts.push(part);
                 }
                 Ok(MessageContent::Parts(parts))
@@ -295,6 +519,8 @@ impl<'de> Deserialize<'de> for MessageContent {
 /// `missing field `content[1].image_url.url``, `..., in `image_url`` is
 /// `..., in `content[1].image_url``, a reason naming no body ends
 /// `, in `content[1]``.
+#[cold]
+#[inline(never)]
 fn part_reason_at(index: usize, error: &serde_json::Error) -> String {
     let reason = error.to_string();
     if let Some(field) = reason.strip_prefix("missing field `") {
@@ -381,19 +607,15 @@ impl MessageContent {
     }
 }
 
-// ============================================================================
-// Chat Completion Request
-// ============================================================================
-
 /// A request to the chat completions route: the conversation so far, the model,
 /// and the sampling, tool, response-format and streaming parameters, validated
 /// together before dispatch.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, Default, Validate, schemars::JsonSchema)]
-#[validate(schema(function = "validate_chat_cross_parameters"))]
+// `Deserialize` is hand-written in `chat_request_optional_fields!` and ignores
+// field-level `#[serde(...)]` deserialize rules (kept out of `///` for OpenAPI).
+#[derive(Debug, Clone, Serialize, Default, schemars::JsonSchema)]
 pub struct ChatCompletionRequest {
     /// A list of messages comprising the conversation so far
-    #[validate(custom(function = "validate_messages"))]
     #[serde(deserialize_with = "crate::kind_read::list")]
     pub messages: Vec<ChatMessage>,
 
@@ -401,7 +623,7 @@ pub struct ChatCompletionRequest {
     pub model: String,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on their existing frequency in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub frequency_penalty: Option<f32>,
 
     /// Deprecated: Replaced by tool_choice
@@ -414,7 +636,6 @@ pub struct ChatCompletionRequest {
 
     /// Modify the likelihood of specified tokens appearing in the completion:
     /// token id to a bias in -100..=100, applied by the engine's sampler
-    #[validate(custom(function = "validate_logit_bias"))]
     #[serde(serialize_with = "crate::common::serialize_with_sorted_keys")]
     pub logit_bias: Option<HashMap<String, f32>>,
 
@@ -424,11 +645,11 @@ pub struct ChatCompletionRequest {
 
     /// Deprecated: Replaced by max_completion_tokens
     #[deprecated(note = "Use max_completion_tokens instead")]
-    #[validate(range(min = 1))]
+    #[schemars(range(min = 1))]
     pub max_tokens: Option<u32>,
 
     /// An upper bound for the number of tokens that can be generated for a completion
-    #[validate(range(min = 1))]
+    #[schemars(range(min = 1))]
     pub max_completion_tokens: Option<u32>,
 
     /// Developer-defined tags and values used for filtering completions in the dashboard
@@ -442,14 +663,14 @@ pub struct ChatCompletionRequest {
     pub return_audio: Option<bool>,
 
     /// How many chat completion choices to generate for each input message (1 to 128)
-    #[validate(range(min = 1, max = 128))]
+    #[schemars(range(min = 1, max = 128))]
     pub n: Option<u32>,
 
     /// Whether to enable parallel function calling during tool use
     pub parallel_tool_calls: Option<bool>,
 
     /// Number between -2.0 and 2.0. Positive values penalize new tokens based on whether they appear in the text so far
-    #[validate(range(min = -2.0, max = 2.0))]
+    #[schemars(range(min = -2.0, max = 2.0))]
     pub presence_penalty: Option<f32>,
 
     /// Cache key for prompts (beta feature)
@@ -481,7 +702,6 @@ pub struct ChatCompletionRequest {
     pub service_tier: Option<String>,
 
     /// Up to 4 sequences where the API will stop generating further tokens
-    #[validate(custom(function = "validate_stop"))]
     pub stop: Option<StringOrArray>,
 
     /// If set, partial message deltas will be sent
@@ -492,50 +712,37 @@ pub struct ChatCompletionRequest {
     pub stream_options: Option<StreamOptions>,
 
     /// What sampling temperature to use, between 0 and 2
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub temperature: Option<f32>,
 
     /// Controls which (if any) tool is called by the model
     pub tool_choice: Option<ToolChoice>,
 
     /// A list of tools the model may call
-    // Shared, not copied, with what reads the set on the serving path (the
-    // response spec, the readers that type the calls): the parser allocates
-    // the list once and hands it over (`Self::shared_tool_list`).
     pub tools: Option<Arc<[Tool]>>,
 
     /// An integer between 0 and 20 specifying the number of most likely tokens to return
-    #[validate(range(min = 0, max = 20))]
+    #[schemars(range(min = 0, max = 20))]
     pub top_logprobs: Option<u32>,
 
     /// An alternative to sampling with temperature
-    #[validate(custom(function = "validate_top_p_value"))]
     pub top_p: Option<f32>,
 
     /// How verbose the answer should be: `low`, `medium` or `high`
-    #[validate(custom(function = "validate_verbosity"))]
     pub verbosity: Option<String>,
 
-    // =============================================================================
-    // Engine-Specific Sampling Parameters
-    // =============================================================================
-    // These parameters are extensions beyond the OpenAI API specification and
-    // control model generation behavior in engine-specific ways.
-    // =============================================================================
     /// Top-k sampling parameter (-1 to disable)
-    #[validate(custom(function = "validate_top_k_value"))]
     pub top_k: Option<i32>,
 
     /// Min-p nucleus sampling parameter
-    #[validate(range(min = 0.0, max = 1.0))]
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub min_p: Option<f32>,
 
     /// Minimum number of tokens to generate
-    #[validate(range(min = 0))]
     pub min_tokens: Option<u32>,
 
     /// Repetition penalty for reducing repetitive text
-    #[validate(range(min = 0.0, max = 2.0))]
+    #[schemars(range(min = 0.0, max = 2.0))]
     pub repetition_penalty: Option<f32>,
 
     /// Regex constraint for output generation
@@ -652,6 +859,427 @@ pub struct ChatCompletionRequest {
     /// Additional fields not explicitly defined above (e.g. engine-specific parameters)
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+struct ChatMessageListSeed;
+
+impl<'de> de::DeserializeSeed<'de> for ChatMessageListSeed {
+    type Value = Vec<ChatMessage>;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        crate::kind_read::list(deserializer)
+    }
+}
+
+struct NullAsFalseSeed;
+
+impl<'de> de::DeserializeSeed<'de> for NullAsFalseSeed {
+    type Value = bool;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_null_as_false(deserializer)
+    }
+}
+
+struct NullAsTrueSeed;
+
+impl<'de> de::DeserializeSeed<'de> for NullAsTrueSeed {
+    type Value = bool;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_null_as_true(deserializer)
+    }
+}
+
+struct ReasoningEffortSeed;
+
+impl<'de> de::DeserializeSeed<'de> for ReasoningEffortSeed {
+    type Value = Option<String>;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_reasoning_effort(deserializer)
+    }
+}
+
+struct OptionalArcToolsSeed;
+
+impl<'de> de::DeserializeSeed<'de> for OptionalArcToolsSeed {
+    type Value = Option<Arc<[Tool]>>;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        crate::common::deserialize_optional_arc_slice(deserializer)
+    }
+}
+
+/// Overwrites a default-initialized field that the seen-field bitmask proves
+/// has not been written yet, skipping a dead drop check without `unsafe`.
+/// Callers must only target heap-free default slots; `mem::forget` skips drops.
+#[inline(always)]
+fn write_fresh_field<T>(slot: &mut T, value: T) {
+    std::mem::forget(std::mem::replace(slot, value));
+}
+
+macro_rules! chat_request_field_value {
+    (plain, $map:expr) => {
+        $map.next_value()
+    };
+    (null_false, $map:expr) => {
+        $map.next_value_seed(NullAsFalseSeed)
+    };
+    (null_true, $map:expr) => {
+        $map.next_value_seed(NullAsTrueSeed)
+    };
+    (reasoning_effort, $map:expr) => {
+        $map.next_value_seed(ReasoningEffortSeed)
+    };
+    (optional_arc_tools, $map:expr) => {
+        $map.next_value_seed(OptionalArcToolsSeed)
+    };
+}
+
+macro_rules! chat_request_optional_fields {
+    (
+        $( $variant:ident => $field:ident : $kind:ident ),* $(,)?
+    ) => {
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        enum ChatRequestField {
+            Messages = 0,
+            Model = 1,
+            $( $variant, )*
+        }
+
+        impl ChatRequestField {
+            const COUNT: usize = 2 + [$( stringify!($field) ),*].len();
+
+            #[inline(always)]
+            const fn bit(self) -> u64 {
+                1u64 << (self as u8)
+            }
+
+            #[cold]
+            const fn name(self) -> &'static str {
+                match self {
+                    Self::Messages => "messages",
+                    Self::Model => "model",
+                    $( Self::$variant => stringify!($field), )*
+                }
+            }
+
+            #[inline]
+            fn from_str(key: &str) -> Option<Self> {
+                match key {
+                    "messages" => Some(Self::Messages),
+                    "model" => Some(Self::Model),
+                    $( stringify!($field) => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+        }
+
+        const _: () = assert!(ChatRequestField::COUNT <= u64::BITS as usize);
+
+        #[cold]
+        #[inline(never)]
+        fn read_chat_messages_after_optional<'de, A: de::MapAccess<'de>>(
+            map: &mut A,
+            messages: &mut Vec<ChatMessage>,
+        ) -> Result<(), A::Error> {
+            write_fresh_field(messages, map.next_value_seed(ChatMessageListSeed)?);
+            Ok(())
+        }
+
+        #[expect(
+            deprecated,
+            reason = "deserializing deprecated wire fields of ChatCompletionRequest"
+        )]
+        #[inline(never)]
+        fn finish_chat_request_with_optional_fields<'de, A: de::MapAccess<'de>>(
+            mut field: ChatRequestField,
+            map: &mut A,
+            req: &mut ChatCompletionRequest,
+            mut seen: u64,
+        ) -> Result<u64, A::Error> {
+            let mut unknown_key: Option<String> = None;
+            loop {
+                match field {
+                    ChatRequestField::Messages => {
+                        read_chat_messages_after_optional(map, &mut req.messages)?;
+                    }
+                    ChatRequestField::Model => {
+                        write_fresh_field(&mut req.model, map.next_value()?);
+                    }
+                    $(
+                        ChatRequestField::$variant => {
+                            write_fresh_field(
+                                &mut req.$field,
+                                chat_request_field_value!($kind, map)?,
+                            );
+                        }
+                    )*
+                }
+                loop {
+                    let Some(next) = map.next_key_seed(ChatRequestKeySeed(&mut unknown_key))? else {
+                        return Ok(seen);
+                    };
+                    match next {
+                        Some(known) => {
+                            let bit = known.bit();
+                            if seen & bit != 0 {
+                                return Err(de::Error::duplicate_field(known.name()));
+                            }
+                            seen |= bit;
+                            field = known;
+                            break;
+                        }
+                        None => {
+                            insert_unknown_chat_field(&mut req.other, &mut unknown_key, map)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compile-time exhaustiveness guard for field additions, renames, or removals.
+        // It does not see field `#[serde(...)]` rules, and `Deserialize` reads none:
+        // mirror `deserialize_with`/`alias`/`rename` here, and non-`Default` defaults in `visit_map`.
+        #[expect(
+            deprecated,
+            reason = "exhaustiveness guard covers deprecated wire fields"
+        )]
+        const _: fn(&ChatCompletionRequest) = |req| {
+            let ChatCompletionRequest {
+                messages: _,
+                model: _,
+                $( $field: _, )*
+                other: _,
+            } = req;
+        };
+    };
+}
+
+chat_request_optional_fields! {
+    FrequencyPenalty => frequency_penalty : plain,
+    FunctionCall => function_call : plain,
+    Functions => functions : plain,
+    LogitBias => logit_bias : plain,
+    Logprobs => logprobs : null_false,
+    MaxTokens => max_tokens : plain,
+    MaxCompletionTokens => max_completion_tokens : plain,
+    Metadata => metadata : plain,
+    Modalities => modalities : plain,
+    ReturnAudio => return_audio : plain,
+    N => n : plain,
+    ParallelToolCalls => parallel_tool_calls : plain,
+    PresencePenalty => presence_penalty : plain,
+    PromptCacheKey => prompt_cache_key : plain,
+    ReasoningEffort => reasoning_effort : reasoning_effort,
+    Thinking => thinking : plain,
+    ResponseFormat => response_format : plain,
+    SafetyIdentifier => safety_identifier : plain,
+    Seed => seed : plain,
+    ServiceTier => service_tier : plain,
+    Stop => stop : plain,
+    Stream => stream : null_false,
+    StreamOptions => stream_options : plain,
+    Temperature => temperature : plain,
+    ToolChoice => tool_choice : plain,
+    Tools => tools : optional_arc_tools,
+    TopLogprobs => top_logprobs : plain,
+    TopP => top_p : plain,
+    Verbosity => verbosity : plain,
+    TopK => top_k : plain,
+    MinP => min_p : plain,
+    MinTokens => min_tokens : plain,
+    RepetitionPenalty => repetition_penalty : plain,
+    Regex => regex : plain,
+    Ebnf => ebnf : plain,
+    StopTokenIds => stop_token_ids : plain,
+    NoStopTrim => no_stop_trim : null_false,
+    IgnoreEos => ignore_eos : null_false,
+    ContinueFinalMessage => continue_final_message : null_false,
+    AddGenerationPrompt => add_generation_prompt : plain,
+    SkipSpecialTokens => skip_special_tokens : null_true,
+    LoraPath => lora_path : plain,
+    SessionParams => session_params : plain,
+    SeparateReasoning => separate_reasoning : null_true,
+    StreamReasoning => stream_reasoning : null_true,
+    ChatTemplateKwargs => chat_template_kwargs : plain,
+    ReturnHiddenStates => return_hidden_states : null_false,
+    ReturnPromptText => return_prompt_text : null_false,
+    SamplingSeed => sampling_seed : plain,
+    Rid => rid : plain,
+}
+
+#[cold]
+#[inline(never)]
+fn store_unknown_chat_key(slot: &mut Option<String>, key: &str) {
+    *slot = Some(key.to_owned());
+}
+
+struct ChatRequestKeySeed<'a>(&'a mut Option<String>);
+
+impl<'de> de::DeserializeSeed<'de> for ChatRequestKeySeed<'_> {
+    type Value = Option<ChatRequestField>;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for ChatRequestKeySeed<'_> {
+    type Value = Option<ChatRequestField>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if let Some(field) = ChatRequestField::from_str(value) {
+            return Ok(Some(field));
+        }
+        store_unknown_chat_key(self.0, value);
+        Ok(None)
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        if let Some(field) = ChatRequestField::from_str(&value) {
+            return Ok(Some(field));
+        }
+        *self.0 = Some(value);
+        Ok(None)
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => Err(de::Error::invalid_value(
+                de::Unexpected::Bytes(value),
+                &self,
+            )),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn insert_unknown_chat_field<'de, A: de::MapAccess<'de>>(
+    other: &mut Map<String, Value>,
+    unknown_key: &mut Option<String>,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    let key = unknown_key.take().unwrap_or_default();
+    let value = map.next_value()?;
+    other.insert(key, value);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn missing_required_chat_field<E: de::Error>(seen: u64) -> E {
+    if seen & ChatRequestField::Messages.bit() == 0 {
+        de::Error::missing_field(ChatRequestField::Messages.name())
+    } else {
+        de::Error::missing_field(ChatRequestField::Model.name())
+    }
+}
+
+/// Hand-written `Deserialize` for [`ChatCompletionRequest`]: initializes one
+/// request with its wire defaults, tracks seen known fields in a `u64` bitmask,
+/// and inserts unknown keys directly into `other` without `#[serde(flatten)]`'s
+/// intermediate `Content` buffer or 52 per-field `Option` locals.
+impl<'de> Deserialize<'de> for ChatCompletionRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChatCompletionRequestVisitor;
+
+        impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor {
+            type Value = ChatCompletionRequest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("struct ChatCompletionRequest")
+            }
+
+            // Kept out of line so serde_json's `deserialize_map` does not inline
+            // extra `Result` return copies into `validated::typed`.
+            #[inline(never)]
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                const REQUIRED_MASK: u64 =
+                    ChatRequestField::Messages.bit() | ChatRequestField::Model.bit();
+
+                let mut out: Result<ChatCompletionRequest, A::Error> =
+                    Ok(ChatCompletionRequest::default());
+                if let Ok(req) = &mut out {
+                    req.skip_special_tokens = default_true();
+                    req.separate_reasoning = default_true();
+                    req.stream_reasoning = default_true();
+
+                    let res: Result<u64, A::Error> = (|| {
+                        let mut seen: u64 = 0;
+                        let mut unknown_key: Option<String> = None;
+                        while let Some(field) =
+                            map.next_key_seed(ChatRequestKeySeed(&mut unknown_key))?
+                        {
+                            match field {
+                                Some(known) => {
+                                    let bit = known.bit();
+                                    if seen & bit != 0 {
+                                        return Err(de::Error::duplicate_field(known.name()));
+                                    }
+                                    seen |= bit;
+                                    match known {
+                                        ChatRequestField::Messages => {
+                                            write_fresh_field(
+                                                &mut req.messages,
+                                                map.next_value_seed(ChatMessageListSeed)?,
+                                            );
+                                        }
+                                        ChatRequestField::Model => {
+                                            write_fresh_field(&mut req.model, map.next_value()?);
+                                        }
+                                        optional => {
+                                            seen = finish_chat_request_with_optional_fields(
+                                                optional, &mut map, req, seen,
+                                            )?;
+                                            break;
+                                        }
+                                    }
+                                }
+                                None => {
+                                    insert_unknown_chat_field(
+                                        &mut req.other,
+                                        &mut unknown_key,
+                                        &mut map,
+                                    )?;
+                                }
+                            }
+                        }
+                        if seen & REQUIRED_MASK != REQUIRED_MASK {
+                            return Err(missing_required_chat_field(seen));
+                        }
+                        Ok(seen)
+                    })();
+                    if let Err(err) = res {
+                        out = Err(err);
+                    }
+                }
+                out
+            }
+        }
+
+        deserializer.deserialize_map(ChatCompletionRequestVisitor)
+    }
 }
 
 /// `thinking.type`: the request's thinking toggle.
@@ -839,10 +1467,6 @@ where
     })
 }
 
-// ============================================================================
-// Validation Functions
-// ============================================================================
-
 fn validate_messages(messages: &[ChatMessage]) -> Result<(), validator::ValidationError> {
     if messages.is_empty() {
         return Err(invalid(
@@ -870,10 +1494,11 @@ fn validate_verbosity(verbosity: &str) -> Result<(), validator::ValidationError>
 /// Schema-level validation for cross-field dependencies. Each rule names the
 /// field it is about (`invalid_at`), which the error envelope reports as
 /// `param`; the provider profiles' rules keep their own form.
+#[inline]
 fn validate_chat_cross_parameters(
     req: &ChatCompletionRequest,
+    provider: ProviderProfile,
 ) -> Result<(), validator::ValidationError> {
-    // 1. Validate logprobs dependency
     if req.top_logprobs.is_some() && !req.logprobs {
         return Err(invalid_at(
             "top_logprobs",
@@ -882,7 +1507,6 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 2. Validate stream_options dependency
     if req.stream_options.is_some() && !req.stream {
         return Err(invalid_at(
             "stream_options",
@@ -891,7 +1515,6 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 3. Validate token limits - min <= max
     if let (Some(min), Some(max)) = (req.min_tokens, req.output_token_cap()) {
         if min > max {
             return Err(invalid_at(
@@ -902,9 +1525,6 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // 4. Validate structured output conflicts: a response format that
-    //    constrains the output (a JSON one, a structural tag) beside a grammar
-    //    of the request's own
     let has_format_constraint = matches!(
         req.response_format,
         Some(
@@ -930,7 +1550,6 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 5. Validate mutually exclusive structured output constraints
     let constraint_count = [
         req.regex.is_some(),
         req.ebnf.is_some(),
@@ -950,14 +1569,12 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 6. Validate response format JSON schema name and shape
     if let Some(ResponseFormat::JsonSchema { json_schema }) = &req.response_format {
         validate_json_schema_shape(&json_schema.name, &json_schema.schema)
             .map_err(|error| on_field(error, "response_format"))?;
     }
 
-    // 7. A function has a name. The rule stands ahead of the choice's, so
-    //    the unnamed tool is the one refused whatever `tool_choice` says
+    // Ahead of the `tool_choice` check, so an unnamed tool is refused whatever `tool_choice` says.
     for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
         if tool.function.name.is_empty() {
             let field = format!("tools[{index}].function.name");
@@ -965,17 +1582,10 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // The provider profile, derived once here for the tool-choice rule (8)
-    // and the contract rules (11).
-    let provider = ProviderProfile::for_model(&req.model);
-
-    // 8. A tool_choice against the tools the model will see
     if let Some(tool_choice) = &req.tool_choice {
         validate_tool_choice(req, provider, tool_choice)?;
     }
 
-    // 9. A function's `parameters`, when given, is a JSON Schema object (an
-    //    absent or null schema was read as none and passes)
     for (index, tool) in req.tools.as_deref().into_iter().flatten().enumerate() {
         let Some(schema) = &tool.function.parameters else {
             continue;
@@ -993,9 +1603,8 @@ fn validate_chat_cross_parameters(
         }
     }
 
-    // 10. A continued final message and the generation header exclude each
-    //     other: the pair set together is refused, as the engine that has
-    //     the field refuses it; `continue_final_message` alone continues.
+    // Setting both is refused, as the engine that has the field refuses it;
+    // `continue_final_message` alone continues.
     if req.continue_final_message && req.add_generation_prompt == Some(true) {
         return Err(invalid_at(
             "add_generation_prompt",
@@ -1004,11 +1613,8 @@ fn validate_chat_cross_parameters(
         ));
     }
 
-    // 11. Provider-profile contract rules, selected from the model id. Both
-    //     token limits at once are judged there: the request keeps whichever
-    //     the client wrote and `output_token_cap` reads `max_completion_tokens`
-    //     first, the precedence the serving engines apply themselves; only
-    //     OpenAI's own contract refuses the pair.
+    // Both token limits at once are judged here: `output_token_cap` reads `max_completion_tokens`
+    // first, as the serving engines do; only OpenAI's own contract refuses the pair.
     provider.validate_chat(req)?;
 
     Ok(())
@@ -1024,29 +1630,38 @@ const SEARCHED_ALLOWED_ENTRIES: usize = 36;
 /// `provider`, the request's profile the caller derived. Only `none` and
 /// `auto` are allowed without tools; a named function must be declared; an
 /// allowed-tools choice names a mode and function tools only, each declared.
+#[inline]
 fn validate_tool_choice(
+    req: &ChatCompletionRequest,
+    provider: ProviderProfile,
+    tool_choice: &ToolChoice,
+) -> Result<(), validator::ValidationError> {
+    if matches!(
+        tool_choice,
+        ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
+    ) {
+        return Ok(());
+    }
+    validate_non_trivial_tool_choice(req, provider, tool_choice)
+}
+
+#[inline(never)]
+fn validate_non_trivial_tool_choice(
     req: &ChatCompletionRequest,
     provider: ProviderProfile,
     tool_choice: &ToolChoice,
 ) -> Result<(), validator::ValidationError> {
     // Lazy on purpose: most tool traffic only needs the emptiness check.
     let effective_tools = || req.effective_tools_for(provider);
-    let has_tools = effective_tools().next().is_some();
-    let requires_tools = !matches!(
-        tool_choice,
-        ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
-    );
-    if requires_tools && !has_tools {
+    let has_tools =
+        req.tools.as_deref().is_some_and(|t| !t.is_empty()) || effective_tools().next().is_some();
+    if !has_tools {
         return Err(invalid_at(
             "tool_choice",
             "tool_choice_requires_tools",
             "Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified.",
         ));
     }
-    if !has_tools {
-        return Ok(());
-    }
-    // The names of the function tools the model will see, in their order.
     let function_names = || {
         effective_tools()
             .filter(|tool| tool.tool_type == "function")
@@ -1100,10 +1715,8 @@ fn validate_tool_choice(
                 ),
             ))
         }
-        // The Chat Completions API takes function tools only in an allowed-tools choice.
-        // A long list reads the declared names once for all its entries. Its entries
-        // are refused in the order a search for each refuses them: only the entries
-        // ahead of the first that is no function tool can be refused as undeclared.
+        // Entries are refused in the order a search for each refuses them: only entries ahead of
+        // the first non-function tool can be refused as undeclared.
         ToolChoice::AllowedTools { tools, .. } if tools.len() > SEARCHED_ALLOWED_ENTRIES => {
             let ahead = tools
                 .iter()
@@ -1257,9 +1870,166 @@ impl ChatCompletionRequest {
     }
 }
 
-// ============================================================================
-// Normalizable Implementation
-// ============================================================================
+#[cold]
+#[inline(never)]
+fn add_range_error<T: Serialize>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    val: T,
+    min: Option<T>,
+    max: Option<T>,
+) {
+    let mut err = validator::ValidationError::new("range");
+    if let Some(min) = min {
+        err.add_param(Cow::from("min"), &min);
+    }
+    if let Some(max) = max {
+        err.add_param(Cow::from("max"), &max);
+    }
+    err.add_param(Cow::from("value"), &val);
+    errors
+        .get_or_insert_with(ValidationErrors::new)
+        .add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+fn add_custom_error<T: Serialize + ?Sized>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: &T,
+    mut err: validator::ValidationError,
+) {
+    err.add_param(Cow::from("value"), &value);
+    errors
+        .get_or_insert_with(ValidationErrors::new)
+        .add(field, err);
+}
+
+#[cold]
+#[inline(never)]
+fn schema_error(err: validator::ValidationError) -> ValidationErrors {
+    let mut errors = ValidationErrors::new();
+    errors.add("__all__", err);
+    errors
+}
+
+#[inline]
+fn check_range<T: ValidateRange<T> + Copy + Serialize>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: Option<T>,
+    min: Option<T>,
+    max: Option<T>,
+) {
+    if let Some(val) = value {
+        if !val.validate_range(min, max, None, None) {
+            add_range_error(errors, field, val, min, max);
+        }
+    }
+}
+
+#[inline]
+fn check_custom<T: Serialize + ?Sized>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: &T,
+    check: fn(&T) -> Result<(), validator::ValidationError>,
+) {
+    if let Err(err) = check(value) {
+        add_custom_error(errors, field, value, err);
+    }
+}
+
+#[inline]
+fn check_custom_copy<T: Copy + Serialize>(
+    errors: &mut Option<ValidationErrors>,
+    field: &'static str,
+    value: Option<T>,
+    check: fn(T) -> Result<(), validator::ValidationError>,
+) {
+    if let Some(val) = value {
+        if let Err(err) = check(val) {
+            add_custom_error(errors, field, &val, err);
+        }
+    }
+}
+
+impl ChatCompletionRequest {
+    #[inline]
+    fn validate_fields(&self, e: &mut Option<ValidationErrors>) {
+        check_custom(e, "messages", self.messages.as_slice(), validate_messages);
+        check_range(
+            e,
+            "frequency_penalty",
+            self.frequency_penalty,
+            Some(-2.0),
+            Some(2.0),
+        );
+        if let Some(bias) = &self.logit_bias {
+            check_custom(e, "logit_bias", bias, validate_logit_bias);
+        }
+        #[expect(deprecated, reason = "validating the deprecated max_tokens field")]
+        check_range(e, "max_tokens", self.max_tokens, Some(1), None);
+        check_range(
+            e,
+            "max_completion_tokens",
+            self.max_completion_tokens,
+            Some(1),
+            None,
+        );
+        check_range(e, "n", self.n, Some(1), Some(128));
+        check_range(
+            e,
+            "presence_penalty",
+            self.presence_penalty,
+            Some(-2.0),
+            Some(2.0),
+        );
+        if let Some(stop) = &self.stop {
+            check_custom(e, "stop", stop, validate_stop);
+        }
+        check_range(e, "temperature", self.temperature, Some(0.0), Some(2.0));
+        check_range(e, "top_logprobs", self.top_logprobs, Some(0), Some(20));
+        check_custom_copy(e, "top_p", self.top_p, validate_top_p_value);
+        if let Some(v) = &self.verbosity {
+            check_custom(e, "verbosity", v.as_str(), validate_verbosity);
+        }
+        check_custom_copy(e, "top_k", self.top_k, validate_top_k_value);
+        check_range(e, "min_p", self.min_p, Some(0.0), Some(1.0));
+        check_range(e, "min_tokens", self.min_tokens, Some(0), None);
+        check_range(
+            e,
+            "repetition_penalty",
+            self.repetition_penalty,
+            Some(0.0),
+            Some(2.0),
+        );
+    }
+
+    #[inline]
+    fn validate_with(
+        &self,
+        provider: impl FnOnce() -> ProviderProfile,
+    ) -> Result<(), ValidationErrors> {
+        let mut errors = None;
+        self.validate_fields(&mut errors);
+        if let Some(errors) = errors {
+            return Err(errors);
+        }
+        validate_chat_cross_parameters(self, provider()).map_err(schema_error)
+    }
+
+    /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:
+    /// `normalize_with_profile` never mutates `self.model`.
+    #[cfg(feature = "axum")]
+    #[inline]
+    pub(crate) fn normalize_and_validate(&mut self) -> Result<(), ValidationErrors> {
+        let provider = ProviderProfile::for_model(&self.model);
+        self.normalize_with_profile(provider);
+        self.validate_with(|| provider)
+    }
+}
 
 impl Normalizable for ChatCompletionRequest {
     /// Normalize the request:
@@ -1277,7 +2047,14 @@ impl Normalizable for ChatCompletionRequest {
     /// its upstream with the cap under the name the client wrote, and the
     /// router reads the number through [`Self::output_token_cap`].
     fn normalize(&mut self) {
-        // Migrate deprecated functions → tools
+        self.normalize_with_profile(ProviderProfile::for_model(&self.model));
+    }
+}
+
+impl ChatCompletionRequest {
+    /// Shared normalization body using a pre-resolved [`ProviderProfile`].
+    #[inline]
+    fn normalize_with_profile(&mut self, provider: ProviderProfile) {
         #[expect(
             deprecated,
             reason = "the migration of the deprecated functions to tools"
@@ -1296,7 +2073,6 @@ impl Normalizable for ChatCompletionRequest {
             self.functions = None; // Clear deprecated field
         }
 
-        // Migrate deprecated function_call → tool_choice
         #[expect(
             deprecated,
             reason = "the migration of the deprecated function_call to tool_choice"
@@ -1314,9 +2090,8 @@ impl Normalizable for ChatCompletionRequest {
             self.function_call = None; // Clear deprecated field
         }
 
-        ProviderProfile::for_model(&self.model).normalize_chat(self);
+        provider.normalize_chat(self);
 
-        // Apply tool_choice defaults
         if self.tool_choice.is_none() {
             if let Some(tools) = &self.tools {
                 let choice_value = if tools.is_empty() {
@@ -1326,14 +2101,23 @@ impl Normalizable for ChatCompletionRequest {
                 };
                 self.tool_choice = Some(ToolChoice::Value(choice_value));
             }
-            // If tools is None, leave tool_choice as None (don't set it)
         }
     }
 }
 
-// ============================================================================
-// GenerationRequest Trait Implementation
-// ============================================================================
+impl Validate for ChatCompletionRequest {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        self.validate_with(|| ProviderProfile::for_model(&self.model))
+    }
+}
+
+impl<'v_a> ValidateArgs<'v_a> for ChatCompletionRequest {
+    type Args = ();
+
+    fn validate_with_args(&self, (): Self::Args) -> Result<(), ValidationErrors> {
+        self.validate()
+    }
+}
 
 impl GenerationRequest for ChatCompletionRequest {
     fn rid(&self) -> Option<&str> {
@@ -1458,14 +2242,10 @@ fn part_digest(part: &ContentPart) -> u64 {
     fold_sampled(fnv1a(FNV_OFFSET, kind.as_bytes()), reference, &mut budget)
 }
 
-// ============================================================================
-// Response Types
-// ============================================================================
-
 /// The complete (non-streamed) answer of the chat completions route, object
 /// `chat.completion`: the choices with their messages, and the usage.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatCompletionResponse {
     pub id: String,
     pub object: String, // "chat.completion"
@@ -1509,7 +2289,7 @@ impl ChatCompletionResponse {
 }
 
 /// Response message structure for ChatCompletionResponse (different from request ChatMessage)
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatCompletionMessage {
     pub role: String, // Always "assistant" for responses
     /// Always present, `null` on a tool-call turn (as the OpenAI API sends it).
@@ -1526,14 +2306,12 @@ pub struct ChatCompletionMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     pub reasoning_content: Option<String>,
-    // Note: function_call is deprecated and not included
-    // Note: audio is not added yet
 }
 
 /// One generated alternative of a chat completion: its index, the assistant
 /// message, the log probabilities (`null` unless requested) and the reason
 /// generation stopped.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatChoice {
     pub index: u32,
     pub message: ChatCompletionMessage,
@@ -1553,7 +2331,7 @@ pub struct ChatChoice {
 /// choices' deltas and, when requested, the usage (on the last chunk, or the
 /// running usage on every chunk with `continuous_usage_stats`).
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatCompletionStreamResponse {
     pub id: String,
     pub object: String, // "chat.completion.chunk"
@@ -1580,7 +2358,7 @@ impl ChatCompletionStreamResponse {
 }
 
 /// Delta structure for streaming chat completion responses
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatMessageDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -1595,7 +2373,7 @@ pub struct ChatMessageDelta {
 /// One alternative's part of a streamed chunk: its index, the delta since the
 /// previous chunk, the log probabilities when requested, and the finish reason
 /// once it stops.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatStreamChoice {
     pub index: u32,
     pub delta: ChatMessageDelta,
@@ -1603,6 +2381,256 @@ pub struct ChatStreamChoice {
     pub finish_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_stop: Option<Value>,
+}
+
+struct SerializeNone;
+
+impl Serialize for SerializeNone {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_none()
+    }
+}
+
+struct EmptySeq;
+
+impl Serialize for EmptySeq {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_seq(Some(0))?.end()
+    }
+}
+
+#[inline(always)]
+fn write_entry<M: SerializeMap, T: Serialize + ?Sized>(
+    map: &mut M,
+    key: &'static str,
+    value: &T,
+) -> Result<(), M::Error> {
+    map.serialize_key(key)?;
+    map.serialize_value(value)
+}
+
+#[cold]
+#[inline(never)]
+fn write_cold_entry<M: SerializeMap, T: Serialize + ?Sized>(
+    map: &mut M,
+    key: &'static str,
+    value: &T,
+) -> Result<(), M::Error> {
+    map.serialize_key(key)?;
+    map.serialize_value(value)
+}
+
+#[inline(always)]
+fn write_nullable_str<M: SerializeMap>(
+    map: &mut M,
+    key: &'static str,
+    value: Option<&str>,
+) -> Result<(), M::Error> {
+    map.serialize_key(key)?;
+    match value {
+        Some(s) => map.serialize_value(s),
+        None => map.serialize_value(&SerializeNone),
+    }
+}
+
+impl Serialize for ChatCompletionResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            object,
+            created,
+            model,
+            choices,
+            usage,
+            system_fingerprint,
+            service_tier,
+            prompt_text,
+        } = self;
+        let len = 6
+            + usize::from(usage.is_some())
+            + usize::from(system_fingerprint.is_some())
+            + usize::from(prompt_text.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "id", id.as_str())?;
+        write_entry(&mut map, "object", object.as_str())?;
+        write_entry(&mut map, "created", created)?;
+        write_entry(&mut map, "model", model.as_str())?;
+        if choices.is_empty() {
+            write_entry(&mut map, "choices", &EmptySeq)?;
+        } else {
+            write_entry(&mut map, "choices", choices.as_slice())?;
+        }
+        if usage.is_some() {
+            write_entry(&mut map, "usage", usage)?;
+        }
+        if let Some(fp) = system_fingerprint {
+            write_cold_entry(&mut map, "system_fingerprint", fp.as_str())?;
+        }
+        write_entry(&mut map, "service_tier", service_tier.as_str())?;
+        if let Some(prompt_text) = prompt_text {
+            write_cold_entry(&mut map, "prompt_text", prompt_text.as_str())?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ChatCompletionMessage {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            role,
+            content,
+            refusal,
+            annotations,
+            tool_calls,
+            reasoning_content,
+        } = self;
+        let len = 5 + usize::from(tool_calls.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "role", role.as_str())?;
+        write_nullable_str(&mut map, "content", content.as_deref())?;
+        match refusal {
+            Some(refusal) => write_cold_entry(&mut map, "refusal", refusal.as_str())?,
+            None => write_entry(&mut map, "refusal", &SerializeNone)?,
+        }
+        if annotations.is_empty() {
+            write_entry(&mut map, "annotations", &EmptySeq)?;
+        } else {
+            write_cold_entry(&mut map, "annotations", annotations.as_slice())?;
+        }
+        if let Some(tool_calls) = tool_calls {
+            write_entry(&mut map, "tool_calls", tool_calls.as_slice())?;
+        }
+        write_nullable_str(&mut map, "reasoning_content", reasoning_content.as_deref())?;
+        map.end()
+    }
+}
+
+impl Serialize for ChatChoice {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            index,
+            message,
+            logprobs,
+            finish_reason,
+            matched_stop,
+            hidden_states,
+        } = self;
+        let len = 4 + usize::from(matched_stop.is_some()) + usize::from(hidden_states.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "index", index)?;
+        write_entry(&mut map, "message", message)?;
+        match logprobs {
+            Some(logprobs) => write_cold_entry(&mut map, "logprobs", logprobs)?,
+            None => write_entry(&mut map, "logprobs", &SerializeNone)?,
+        }
+        write_nullable_str(&mut map, "finish_reason", finish_reason.as_deref())?;
+        if let Some(matched_stop) = matched_stop {
+            write_cold_entry(&mut map, "matched_stop", matched_stop)?;
+        }
+        if let Some(hidden_states) = hidden_states {
+            write_entry(&mut map, "hidden_states", hidden_states)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ChatCompletionStreamResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            object,
+            created,
+            model,
+            system_fingerprint,
+            prompt_text,
+            choices,
+            usage,
+        } = self;
+        let len = 5
+            + usize::from(system_fingerprint.is_some())
+            + usize::from(prompt_text.is_some())
+            + usize::from(usage.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "id", id.as_str())?;
+        write_entry(&mut map, "object", object.as_str())?;
+        write_entry(&mut map, "created", created)?;
+        write_entry(&mut map, "model", model.as_str())?;
+        if let Some(fp) = system_fingerprint {
+            write_cold_entry(&mut map, "system_fingerprint", fp.as_str())?;
+        }
+        if let Some(prompt_text) = prompt_text {
+            write_cold_entry(&mut map, "prompt_text", prompt_text.as_str())?;
+        }
+        if choices.is_empty() {
+            write_entry(&mut map, "choices", &EmptySeq)?;
+        } else {
+            write_entry(&mut map, "choices", choices.as_slice())?;
+        }
+        if usage.is_some() {
+            write_entry(&mut map, "usage", usage)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ChatMessageDelta {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            role,
+            content,
+            tool_calls,
+            reasoning_content,
+        } = self;
+        let len = usize::from(role.is_some())
+            + usize::from(content.is_some())
+            + usize::from(tool_calls.is_some())
+            + usize::from(reasoning_content.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        if let Some(role) = role {
+            write_entry(&mut map, "role", role.as_str())?;
+        }
+        if let Some(content) = content {
+            write_entry(&mut map, "content", content.as_str())?;
+        }
+        if let Some(tool_calls) = tool_calls {
+            write_entry(&mut map, "tool_calls", tool_calls.as_slice())?;
+        }
+        if let Some(reasoning_content) = reasoning_content {
+            write_entry(&mut map, "reasoning_content", reasoning_content.as_str())?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ChatStreamChoice {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            index,
+            delta,
+            logprobs,
+            finish_reason,
+            matched_stop,
+        } = self;
+        let len = 4 + usize::from(matched_stop.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "index", index)?;
+        write_entry(&mut map, "delta", delta)?;
+        match logprobs {
+            Some(logprobs) => write_cold_entry(&mut map, "logprobs", logprobs)?,
+            None => write_entry(&mut map, "logprobs", &SerializeNone)?,
+        }
+        write_nullable_str(&mut map, "finish_reason", finish_reason.as_deref())?;
+        if let Some(matched_stop) = matched_stop {
+            write_cold_entry(&mut map, "matched_stop", matched_stop)?;
+        }
+        map.end()
+    }
 }
 
 /// [`ChatMessageDelta`] over text it may borrow: the same fields, attributes
@@ -2024,8 +3052,6 @@ mod tests {
                 None,
                 Some("none"),
             ),
-            // A kwarg switch is not this method's to read: the gateway applies
-            // it where the template reads that key.
             (
                 json!({"reasoning_effort": "high", "chat_template_kwargs": {"thinking_mode": "disabled"}}),
                 Some("high"),
@@ -2076,14 +3102,11 @@ mod tests {
 
     #[test]
     fn thinking_from_reasoning_effort_maps_disable_values() {
-        // "none"/"minimal" mean do-not-reason -> thinking OFF.
         assert_eq!(thinking_from_reasoning_effort(Some("none")), Some(false));
         assert_eq!(thinking_from_reasoning_effort(Some("minimal")), Some(false));
-        // Level values do not toggle thinking on their own.
         assert_eq!(thinking_from_reasoning_effort(Some("low")), None);
         assert_eq!(thinking_from_reasoning_effort(Some("medium")), None);
         assert_eq!(thinking_from_reasoning_effort(Some("high")), None);
-        // Unspecified / unknown -> defer.
         assert_eq!(thinking_from_reasoning_effort(None), None);
         assert_eq!(thinking_from_reasoning_effort(Some("bogus")), None);
     }
@@ -2162,7 +3185,6 @@ mod tests {
         let serialized = serde_json::to_value(request).expect("request must serialize");
         assert_eq!(serialized["thinking"], json!({"type": "adaptive"}));
 
-        // `type` omitted (KVV test_default_type_is_enabled sends `{"keep": "all"}`).
         let request = request_with_output_fields(&[("thinking", json!({"keep": "all"}))]);
         let thinking = request.thinking.as_ref().expect("thinking must be typed");
         assert_eq!(thinking.r#type, None);
@@ -2190,7 +3212,6 @@ mod tests {
         }
         assert_eq!(request_with_output_fields(&[]).thinking_toggle(), None);
 
-        // `thinking.effort` beats the top-level field; absent, the field applies.
         let request = request_with_output_fields(&[
             ("thinking", json!({"type": "enabled", "effort": "low"})),
             ("reasoning_effort", json!("max")),
@@ -2206,7 +3227,6 @@ mod tests {
             None
         );
 
-        // Unknown `type` values and non-object shapes fail deserialization.
         for thinking in [json!({"type": "bogus"}), json!("enabled"), json!(true)] {
             let mut request = json!({
                 "model": "test-model",
@@ -2222,8 +3242,6 @@ mod tests {
 
     #[test]
     fn chat_request_accepts_function_tool_without_parameters() {
-        // https://github.com/smg-project/smg/issues/1974 — omitting
-        // `parameters` is spec-legal and must not reject the request.
         let value = json!({
             "model": "test-model",
             "messages": [{"role": "user", "content": "hello"}],
@@ -2279,8 +3297,6 @@ mod tests {
             all_null[field] = Value::Null;
         }
 
-        // A client that serializes an unset option as null gets the default,
-        // the same request an absent key produces.
         let nulled: ChatCompletionRequest =
             serde_json::from_value(all_null).expect("null means the field's default");
         let absent: ChatCompletionRequest = serde_json::from_value(base).unwrap();
@@ -2347,8 +3363,6 @@ mod tests {
 
     #[test]
     fn completion_message_carries_the_always_present_annotations() {
-        // Parsed without annotations (an engine's answer), the message leaves
-        // with the public API's empty list.
         let message: super::ChatCompletionMessage = serde_json::from_value(json!({
             "role": "assistant", "content": "Hello!", "refusal": null, "reasoning_content": null
         }))
@@ -2359,8 +3373,6 @@ mod tests {
 
     #[test]
     fn an_upstreams_null_annotations_read_as_the_empty_list_and_a_list_is_kept() {
-        // An upstream that writes the key as `null` parses (the key was ignored
-        // before the field existed) and leaves as the empty list.
         let message: super::ChatCompletionMessage = serde_json::from_value(json!({
             "role": "assistant", "content": "Hello!", "refusal": null,
             "annotations": null, "reasoning_content": null
@@ -2368,7 +3380,6 @@ mod tests {
         .expect("a null annotations list parses");
         let value = serde_json::to_value(&message).expect("serialize");
         assert_eq!(value["annotations"], json!([]), "{value}");
-        // A list an upstream sent is kept as it was.
         let sent =
             json!([{"type": "url_citation", "url_citation": {"url": "https://example.com"}}]);
         let message: super::ChatCompletionMessage = serde_json::from_value(json!({
@@ -2473,8 +3484,6 @@ mod tests {
         assert_eq!(first.len(), 18 + 256 + 18);
         assert_eq!(first[18..274], first[18..34].repeat(16));
 
-        // An inline image far over the bytes its digest reads: its last
-        // byte still parts two keys.
         let inline = |last: char| {
             image(&format!(
                 "data:image/png;base64,{}{last}",
@@ -2500,10 +3509,6 @@ mod tests {
                 json!({"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}}),
                 json!({"type": "file", "file": {"file_id": "file-2", "filename": "a.pdf"}}),
             ),
-            // Two kinds of value, two shapes of a list and two whole numbers
-            // that one float holds are each two parts; so are two members
-            // that change together, a string longer than its share and a
-            // list with an entry more behind what its share reads.
             (
                 json!({"type": "file", "file": {"file_id": 0}}),
                 json!({"type": "file", "file": {"file_id": ""}}),
@@ -2540,7 +3545,6 @@ mod tests {
             assert_ne!(one[18..34], two[18..34], "{one} / {two}");
         }
 
-        // A part replayed with its members in another order keeps its marker.
         assert_eq!(
             routed(around(
                 json!({"type": "file", "file": {"file_id": "file-1", "filename": "a.pdf"}})
@@ -2549,8 +3553,6 @@ mod tests {
                 json!({"file": {"filename": "a.pdf", "file_id": "file-1"}, "type": "file"})
             )),
         );
-        // So does a part whose inline data is longer than its digest reads:
-        // each member reads its own share, whatever stands in front of it.
         let (data, other) = ("QUJD".repeat(1024), "QUJE".repeat(1024));
         assert_eq!(
             routed(around(
@@ -2569,9 +3571,8 @@ mod tests {
             )),
         );
 
-        // One request carries 32 markers at most: the 32nd image still parts
-        // two keys, the 33rd no longer does, and the key stays a prefix of
-        // the key of the same parts with a turn behind them.
+        // One request carries 32 markers at most: the 32nd image still parts two keys, the 33rd no
+        // longer does.
         let images = |changed: usize| -> Vec<Value> {
             (0..40)
                 .map(|at| image(&format!("https://example.com/{at}-{}.png", at == changed)))
@@ -2613,7 +3614,6 @@ mod tests {
             mixed.extract_text_for_routing(),
             "be brief what does it show a cat four legs tabby"
         );
-        // A refusal part is text: it joins its text and has no marker.
         let refused = history(json!({"type": "refusal", "refusal": "no"}));
         assert_eq!(
             refused.extract_text_for_routing(),
@@ -3116,7 +4116,6 @@ mod content_tests {
                 json!([5]),
                 "invalid type: integer `5`, expected a map, in `content[0]`",
             ),
-            // A value the client sent that holds ", in `" does not move the place.
             (
                 json!(["see, in `x"]),
                 "invalid type: string \"see, in `x\", expected a map, in `content[0]`",

@@ -1,13 +1,3 @@
-//! A model's policy across the worker workflows: built from the `policy`
-//! label of the model's first worker, kept through registrations, updates
-//! and replacements of its workers, and dropped with the last worker this
-//! node owns, so the model's next registration builds the policy its own
-//! labels name.
-//!
-//! The cases run a second time with Grand Central on ([`engine_on`]):
-//! there the label names the policy of the profile that places the model's
-//! single requests in the spec in force, and no policy object is built.
-
 mod engine_on;
 
 use std::{cell::Cell, sync::Arc};
@@ -40,9 +30,6 @@ use crate::{
 };
 
 thread_local! {
-    /// Whether the case on this thread runs with Grand Central on
-    /// ([`engine_on::with_the_engine_on`]): its context then starts the
-    /// engine, and its policy is read of the spec in force.
     static ENGINE_ON: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -64,15 +51,11 @@ fn worker(url: &str, model: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A worker serving several models, as an external endpoint's worker lists
-/// every model its provider serves; the first is its primary model.
 fn endpoint(url: &str, models: &[&str]) -> Arc<dyn Worker> {
     let cards: Vec<ModelCard> = models.iter().map(|model| ModelCard::new(*model)).collect();
     Arc::new(BasicWorkerBuilder::new(url).models(cards).build())
 }
 
-/// The model's own policy entry, `None` once it is dropped: routing would
-/// fall back to the default policy, this does not.
 fn policy_of(app_context: &AppContext, model: &str) -> Option<&'static str> {
     if ENGINE_ON.get() {
         return engine_on::policy_of(app_context, model);
@@ -83,9 +66,6 @@ fn policy_of(app_context: &AppContext, model: &str) -> Option<&'static str> {
         .map(|policy| policy.name())
 }
 
-/// Register `worker` with `policy` as its `policy` label the way the
-/// registration workflow does: the registry write under `mode`, then the
-/// policies.
 async fn register_as(
     app_context: &Arc<AppContext>,
     worker: Arc<dyn Worker>,
@@ -106,13 +86,10 @@ async fn register_as(
     UpdatePoliciesStep.execute(&mut context).await.unwrap();
 }
 
-/// `POST /workers`, a startup or discovery registration of a known URL.
 async fn register(app_context: &Arc<AppContext>, worker: Arc<dyn Worker>, policy: &str) {
     register_as(app_context, worker, policy, WorkerRegistrationMode::Upsert).await;
 }
 
-/// A `PATCH` or a label refresh: both end in the update workflow's
-/// policies step.
 async fn update(app_context: &Arc<AppContext>, worker: Arc<dyn Worker>) {
     let request = WorkerUpdateRequest {
         priority: None,
@@ -135,7 +112,6 @@ async fn update(app_context: &Arc<AppContext>, worker: Arc<dyn Worker>) {
         .unwrap();
 }
 
-/// The removal job of `DELETE /workers/{id}` for `worker`, before its steps.
 fn removal_of(
     app_context: &Arc<AppContext>,
     worker: Arc<dyn Worker>,
@@ -152,7 +128,6 @@ fn removal_of(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// `DELETE /workers/{id}`: out of the worker registry, then the policies.
 async fn remove(app_context: &Arc<AppContext>, worker: Arc<dyn Worker>) {
     let mut context = removal_of(app_context, worker);
     RemoveFromWorkerRegistryStep
@@ -193,8 +168,6 @@ async fn a_batch_removal_starts_all_its_kv_cleanups_in_one_poll() {
             .await;
     }
 
-    // Hold the monitor's purge permits, so every cleanup the step's one
-    // poll starts waits at that bound.
     let permits = SINK_REMOVAL_PERMITS
         .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
         .await
@@ -243,16 +216,12 @@ async fn the_policy_leaves_with_the_last_worker_however_often_it_was_updated() {
     remove(&app_context, llama).await;
     assert_eq!(policy_of(&app_context, "llama"), None);
 
-    // The model's next first worker names its own policy.
     register(&app_context, worker("http://w1:8000", "llama"), "random").await;
     assert_eq!(policy_of(&app_context, "llama"), Some("random"));
 }
 
 #[tokio::test]
 async fn an_update_that_lands_after_the_last_removal_builds_no_policy() {
-    // A PATCH found llama's only worker, then a DELETE removed it and the
-    // policy before the update's policies step ran. That step leaves llama
-    // without a policy, so the next registration builds its own label's.
     let app_context = app_context();
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "cache_aware").await;
@@ -300,7 +269,6 @@ async fn a_replacement_on_another_model_takes_the_old_models_policy() {
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "cache_aware").await;
 
-    // `PUT /workers/{id}` keeps the URL; this body serves another model.
     let replaces = WorkerRegistrationMode::ReplaceById {
         worker_id: app_context
             .worker_registry
@@ -327,7 +295,6 @@ async fn the_policy_leaves_with_a_last_worker_that_serves_the_model_among_others
     let app_context = app_context();
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "cache_aware").await;
-    // Its registration builds qwen's policy; it serves llama besides.
     let both = endpoint("http://w2:8000", &["qwen", "llama"]);
     register(&app_context, Arc::clone(&both), "random").await;
 
@@ -350,8 +317,6 @@ async fn a_replacement_that_lists_a_model_fewer_takes_its_policy() {
     .await;
     remove(&app_context, llama).await;
 
-    // The endpoint registered again, its provider serving qwen alone: no
-    // worker of this node serves llama any more.
     register(
         &app_context,
         endpoint("http://w2:8000", &["qwen"]),
@@ -364,9 +329,6 @@ async fn a_replacement_that_lists_a_model_fewer_takes_its_policy() {
 
 #[tokio::test]
 async fn a_model_an_endpoint_stopped_listing_leaves_with_its_last_worker() {
-    // A refresh of the endpoint's model list on a routing miss dropped
-    // llama, and left the model index as the registration wrote it: llama's
-    // own worker is its last.
     let app_context = app_context();
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "cache_aware").await;
@@ -381,8 +343,6 @@ async fn a_model_an_endpoint_stopped_listing_leaves_with_its_last_worker() {
 
 #[tokio::test]
 async fn a_removal_asks_after_every_model_its_worker_was_registered_with() {
-    // The endpoint outlived llama's own worker, then a refresh dropped
-    // llama from its list: its removal still asks after llama.
     let app_context = app_context();
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "cache_aware").await;
@@ -398,8 +358,6 @@ async fn a_removal_asks_after_every_model_its_worker_was_registered_with() {
 
 #[tokio::test]
 async fn a_removal_purges_its_worker_from_the_trees_of_the_models_it_was_registered_with() {
-    // As above, with llama's policy kept by llama's own worker: the URL
-    // leaves llama's tree, though the refreshed list no longer names llama.
     let app_context = app_context();
     register(
         &app_context,
@@ -425,8 +383,6 @@ async fn a_removal_purges_its_worker_from_the_trees_of_the_models_it_was_registe
 
 #[tokio::test]
 async fn a_replacement_asks_after_a_model_its_worker_stopped_listing() {
-    // The endpoint outlived llama's own worker, a refresh dropped llama from
-    // its list, then the endpoint registered again listing qwen alone.
     let app_context = app_context();
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "cache_aware").await;
@@ -448,9 +404,6 @@ async fn a_replacement_asks_after_a_model_its_worker_stopped_listing() {
 
 #[tokio::test]
 async fn a_replacement_that_renames_the_model_takes_the_old_ids_policy() {
-    // The replacement serves the model under a new id and keeps the old one
-    // as an alias. The routers resolve an alias before any policy lookup, so
-    // no request reaches the old id's policy any more.
     let app_context = app_context();
     register(
         &app_context,
@@ -473,9 +426,6 @@ async fn a_replacement_that_renames_the_model_takes_the_old_ids_policy() {
 
 #[tokio::test]
 async fn a_removal_takes_the_policy_of_the_worker_a_replacement_put_in_its_place() {
-    // The removal found llama's worker, then a registration replaced it at
-    // its URL during the drain: the registry step removes the replacement,
-    // and qwen's policy goes with qwen's last worker.
     let app_context = app_context();
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "cache_aware").await;
@@ -491,8 +441,6 @@ async fn a_removal_takes_the_policy_of_the_worker_a_replacement_put_in_its_place
 
 #[tokio::test]
 async fn a_removal_purges_the_cache_tenant_of_the_worker_a_replacement_put_in_its_place() {
-    // As above, with qwen's policy kept by qwen's other worker: the URL the
-    // registry step removed leaves qwen's tree, not only llama's.
     let app_context = app_context();
     let llama = worker("http://w1:8000", "llama");
     register(&app_context, Arc::clone(&llama), "random").await;
@@ -523,8 +471,6 @@ async fn a_removal_purges_the_cache_tenant_of_the_worker_a_replacement_put_in_it
 
 #[tokio::test]
 async fn a_mesh_import_removed_here_leaves_the_local_workers_policy() {
-    // The import never added to the model's workers here, so its removal
-    // must not end a policy a local worker still routes by.
     let app_context = app_context();
     register(
         &app_context,
@@ -551,10 +497,6 @@ async fn a_mesh_import_removed_here_leaves_the_local_workers_policy() {
     assert_eq!(policy_of(&app_context, "llama"), Some("cache_aware"));
 }
 
-/// Sends one encode call to a peer that answers nothing and hands back the
-/// connection the call dialled: the send ends at its bound and leaves that
-/// connection in the pool. The accept is bounded too: a client that never
-/// dials fails the test instead of hanging it.
 async fn dial_pooled_encode_connection(
     listener: &tokio::net::TcpListener,
     url: &str,
@@ -609,8 +551,7 @@ async fn a_removal_closes_the_encode_connection_pooled_to_its_worker() {
     let encoder = ranked_encoder(&url);
     register(&app_context, Arc::clone(&encoder), "random").await;
     let mut pooled = dial_pooled_encode_connection(&listener, &url).await;
-    // Open before the removal (past the client preface), so the close below
-    // is the removal's.
+    // Open before the removal (past the client preface), so the close below is the removal's.
     let mut preface = Vec::new();
     assert!(
         tokio::time::timeout(Duration::from_millis(200), pooled.read_to_end(&mut preface))
@@ -628,10 +569,6 @@ async fn a_removal_closes_the_encode_connection_pooled_to_its_worker() {
         .expect("a read to its end");
 }
 
-/// The removal step closes the pool of a URL only while no worker stands
-/// under it: a worker registered again under the URL between the registry
-/// step and the policy step, where the removal waits for its KV cleanups,
-/// keeps the URL's pool.
 #[tokio::test]
 async fn a_worker_registered_again_during_its_removal_keeps_its_pooled_encode_connection() {
     use std::time::Duration;
@@ -672,7 +609,6 @@ async fn a_worker_registered_again_during_its_removal_keeps_its_pooled_encode_co
         "the connection pooled to a URL that has a worker again stays open"
     );
 
-    // The removal that leaves no worker under the URL closes it.
     remove(&app_context, again).await;
     tokio::time::timeout(Duration::from_secs(2), pooled.read_to_end(&mut received))
         .await
@@ -721,7 +657,6 @@ async fn a_mesh_removal_closes_the_pooled_encode_connection(tokenizer_autoload_o
         "the pooled connection is open before the removal"
     );
 
-    // What the mesh sync does with a peer's tombstone.
     app_context
         .worker_registry
         .remove_remote(&WorkerId::from_string("peer-encoder".to_string()))
@@ -744,9 +679,6 @@ async fn a_mesh_removal_closes_the_pooled_encode_connection_with_tokenizer_autol
     a_mesh_removal_closes_the_pooled_encode_connection(true).await;
 }
 
-/// The task closes the pool of a URL only while no worker stands under it: a
-/// worker registered again under the URL before the task reads the removal
-/// keeps the connection it dialled.
 #[tokio::test]
 async fn a_worker_imported_again_under_its_url_keeps_its_pooled_encode_connection() {
     use std::time::Duration;
@@ -804,7 +736,6 @@ async fn a_worker_imported_again_under_its_url_keeps_its_pooled_encode_connectio
         "the connection pooled to a URL that has a worker again stays open"
     );
 
-    // The removal that leaves no worker under the URL closes it.
     app_context
         .worker_registry
         .remove_remote(&WorkerId::from_string("peer-encoder-again".to_string()))

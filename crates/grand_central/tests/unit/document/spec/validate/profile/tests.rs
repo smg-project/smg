@@ -47,22 +47,14 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
     assert!(!scorer.front_wise());
 }
 
-/// A built-in stage that reads a load report is made under the age limit
-/// that the build's reading holds (`StageInputs::reports`), and the view's
-/// own field is not asked. Under a view that states no limit, a reading
-/// with one makes a scorer and a `has-room` filter that take a report
-/// older than it as no report; a reading with none makes them read it.
 #[test]
 fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
     let spec = spec_with_score(r#"{"resident-work":{"request_tokens":0}}"#);
-    assert_eq!(spec.view.max_report_age_ms, None);
     let catalog = StageRegistry::builtin();
     let facts = RequestFacts {
         now_micros: 5_000_000,
         ..RequestFacts::default()
     };
-    // Three rows that report: the first row's report is `age_micros` old,
-    // and the other two are of this instant.
     let rows = |age_micros: u64| {
         [(8_000, age_micros), (1_000, 0), (3_000, 0)]
             .into_iter()
@@ -124,7 +116,6 @@ fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
             scorer.score(&facts, rows, &[0, 1, 2], &mut out);
             out
         };
-        // A report that is read scores its row alike at any age.
         let (of_old, of_fresh) = (scores(&old), scores(&fresh));
         assert_eq!(
             of_old == of_fresh,
@@ -139,7 +130,6 @@ fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
         )
         .expect("a valid rule");
         let cx = Constraints::default();
-        // A row with no report has no room.
         assert_eq!(
             filter.keep(&facts, &old[0], &cx),
             reads_the_old_report,
@@ -149,9 +139,6 @@ fn a_built_in_stage_is_made_under_the_age_limit_of_the_builds_reading() {
     }
 }
 
-/// A ring keyed by a request's prefix is made under the boundaries that
-/// `scorer_of` is handed, with no bounded-load rule beside it: its head
-/// rule answers them.
 #[test]
 fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
     let spec = spec_with_score(r#"{"consistent-hash":{"prefix_tokens":512}}"#);

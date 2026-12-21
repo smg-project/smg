@@ -1,6 +1,3 @@
-//! Worker load: the report a worker sends, how a stage reads it, and the named
-//! values it carries.
-
 #[cfg(feature = "in-process")]
 pub(crate) mod load_report;
 pub(crate) mod load_report_reader;

@@ -1,8 +1,3 @@
-//! Typed request rendering and deferred encoding, without a network download.
-//!
-//! The ignored oracle test reads a local file of reference renderings and the
-//! checkpoint's own tokenizer. Neither is embedded in this crate.
-
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::{collections::HashMap, fs, sync::Arc};
@@ -19,8 +14,6 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 
-/// The gateway's parameters: a prompt for generation, or (`generation` false)
-/// the native continuation of a final assistant message.
 fn params(kwargs: &HashMap<String, Value>, generation: bool) -> ChatTemplateParams<'_> {
     ChatTemplateParams {
         add_generation_prompt: generation,
@@ -157,7 +150,6 @@ fn looped_checkpoints_take_the_inkling2_renderer() {
         json!({"architectures":["Inkling2LoopForConditionalGeneration"]}),
     ] {
         let (_directory, tokenizer) = tiny_tokenizer(config, true);
-        // The Inkling2 renderer's JSON contract; the Jinja one accepts this.
         assert!(tokenizer
             .unwrap()
             .renderer_capabilities()

@@ -1,5 +1,3 @@
-//! Decision identity and budget shared across plugin kinds.
-
 #[cfg(feature = "controller")]
 use std::time::{Duration, Instant};
 use std::{
@@ -14,16 +12,12 @@ use super::breaker::Latency;
 use super::config::FrameBudget;
 use crate::engine::framework::{self, DecisionScope};
 
-/// Build all plugin runtimes on a deciding host over one `OpenDecisions`, even across
-/// overlapping engine builds. All plugins, bindings and sides of a decision share its number
-/// and remaining budget; under two `OpenDecisions` each numbers and budgets it independently.
-/// Open and close each decision on the same thread; the engine decides synchronously. Host
-/// stages must never nest decisions there: a nested open joins the outer decision's count and
-/// budget, and a plugin bound in both sees the outer view until the inner decision closes it.
+/// Give every plugin runtime of a host this one value, so a decision has one remainder. Open and
+/// close each decision on the same thread; host stages must never nest decisions, as a nested open
+/// joins the outer decision's count and budget.
 #[derive(Debug, Default)]
 pub struct OpenDecisions {
-    /// `thread_local` recycles thread IDs. An idle cell has no opens, so the new thread's
-    /// first open takes the next number.
+    /// `thread_local` recycles thread IDs: a new thread takes the exited one's cell and numbers on.
     threads: ThreadLocal<RefCell<Budget>>,
 }
 
@@ -37,21 +31,15 @@ impl OpenDecisions {
     }
 }
 
-/// All kinds ask here what a call may spend, in microseconds. Once a decision or standalone call
-/// has its budget, only [`Budget::draw`] writes the remainder, downward to zero. Replacing the
-/// whole budget ([`OpenDecisions::on_this_thread`], `&mut Budget`) resets number and opens too.
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     remaining_micros: u64,
     seed_micros: u64,
-    /// Per-thread key for [`Part`]. Zero until a decision opens, then never zero.
     number: u64,
     opens: u32,
 }
 
 impl Budget {
-    /// Outside a decision (lifecycle events, destructors): own bound, no decision number. The zero
-    /// seed makes [`Self::own_bound`] true, so running out counts against the plugin alone.
     #[cfg(feature = "wasm")]
     pub(crate) fn alone(micros: u32) -> Self {
         Self {
@@ -88,8 +76,6 @@ impl Budget {
         self.remaining_micros == 0
     }
 
-    /// Fuel (`cap`) and time (`frame_micros`) may have different limits; each is capped by the
-    /// remainder in its own units, `fuel_per_micro` converting. Zero fuel means no call.
     #[cfg(feature = "wasm")]
     pub(crate) fn grant_call(
         &self,
@@ -103,9 +89,6 @@ impl Budget {
         )
     }
 
-    /// For indivisible work outside a call, draw the whole frame or nothing. Check before
-    /// rebuilding an instance at shadow close: the request waits though the shadow answer is only
-    /// counted.
     #[cfg(feature = "wasm")]
     pub(crate) fn take_whole(&mut self, frame_micros: u32) -> bool {
         let frame = u64::from(frame_micros);
@@ -116,7 +99,6 @@ impl Budget {
         holds
     }
 
-    /// The gRPC frame capped at the remainder, then the remainder to report, in microseconds.
     /// Send no frame if the remainder is zero.
     #[cfg(feature = "controller")]
     pub(crate) fn grant_frame(&self, frame: FrameBudget) -> (u32, u32) {
@@ -124,20 +106,17 @@ impl Budget {
         (frame.frame_micros(left), left)
     }
 
-    /// The earlier of the frame deadline and the end of the remaining budget, from `started`.
     #[cfg(feature = "controller")]
     pub(crate) fn grant_wait(&self, started: Instant, deadline: Instant) -> Instant {
         deadline.min(started + Duration::from_micros(self.remaining_micros))
     }
 
-    /// Ask only for an unanswered frame after a missed wait, before drawing it. The grant covers
-    /// the time from send to wait start (`before_micros`) plus the remainder, up to the frame sent.
+    /// Ask only for an unanswered frame after a missed wait, before drawing it.
     #[cfg(feature = "controller")]
     pub(crate) fn grant_missed(&self, frame_micros: u32, before_micros: u64) -> u64 {
         u64::from(frame_micros).min(before_micros.saturating_add(self.remaining_micros))
     }
 
-    /// The remainder fits both frame and wire because it starts as a `u32` and only falls.
     fn remaining_micros_u32(&self) -> u32 {
         u32::try_from(self.remaining_micros).unwrap_or(u32::MAX)
     }
@@ -147,13 +126,7 @@ impl Budget {
         self.remaining_micros.saturating_mul(fuel_per_micro)
     }
 
-    /// All kinds must use this test alone to decide whose bound a call exhausted. A run-out is the
-    /// plugin's own if it got its whole frame, or its prior spend in this decision plus the full
-    /// grant reached the initial budget. A partial frame short of that by even one microsecond
-    /// means another plugin drew time or the host held a call of this plugin: no plugin failure.
-    /// WebAssembly checks `whole_frame` against the frame under the request budget, gRPC against
-    /// the plugin's own frame. They agree because a grant of the entire budget reaches the seed
-    /// even under a wider frame.
+    /// All kinds must use this test alone to decide whose bound a call exhausted.
     pub(crate) fn own_bound(
         &self,
         whole_frame: bool,
@@ -163,7 +136,6 @@ impl Budget {
         whole_frame || reaches_the_budget(spent_micros, granted_micros, self.seed_micros)
     }
 
-    /// Pass the full frame sum required by [`Latency::frame`].
     pub(crate) fn sample_frame(&self, frames_micros: u64) -> u32 {
         Latency::frame(self.seed_micros, frames_micros)
     }
@@ -173,9 +145,8 @@ fn reaches_the_budget(spent_micros: u64, granted_micros: u64, seed_micros: u64) 
     spent_micros.saturating_add(granted_micros) >= seed_micros
 }
 
-/// Guard each plugin open before its first step. The engine closes only scopes whose open
-/// returned, but plugins mark the phase open and count the decision up front, so an
-/// interrupted open must call the same close path to undo both.
+/// Plugins mark the phase open and count the decision up front, so an interrupted open must call
+/// the same close path to undo both.
 pub(crate) struct HalfOpen<'a, S: DecisionScope> {
     scope: &'a S,
     returned: bool,
@@ -193,8 +164,7 @@ impl<'a, S: DecisionScope> HalfOpen<'a, S> {
         self.returned = true;
     }
 
-    /// Letting a second panic escape during unwinding would abort the process. Contain it in
-    /// cleanup so the host sees the original panic even if close stops early.
+    /// Letting a second panic escape during unwinding would abort the process.
     #[cold]
     #[inline(never)]
     fn undo(&self) {
@@ -210,10 +180,6 @@ impl<S: DecisionScope> Drop for HalfOpen<'_, S> {
     }
 }
 
-/// One part per plugin and thread, kept alongside the plugin's time. It identifies decisions by
-/// number alone, so its numbers must come from the same [`OpenDecisions`]. Match each
-/// [`Budget::open`] for this plugin. After the plugin fails, later opens of that decision
-/// bypass it on both sides of a pair.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Part {
     number: u64,
@@ -227,7 +193,6 @@ impl Part {
         self.number == number
     }
 
-    /// Returns true if the plugin already failed this decision.
     pub(crate) fn open(&mut self, number: u64) -> bool {
         if self.number != number {
             *self = Self {
@@ -240,19 +205,16 @@ impl Part {
         self.failed
     }
 
-    /// A failure outside a decision, such as a lifecycle failure, marks no decision.
     pub(crate) fn fail(&mut self) {
         if self.opens != 0 {
             self.failed = true;
         }
     }
 
-    /// The mark survives the last close until this thread opens the plugin under a new number.
     pub(crate) fn failed_in(&self, number: u64) -> bool {
         self.number == number && self.failed
     }
 
-    /// True on the plugin's last close, when to sample charges with [`Budget::sample_frame`].
     pub(crate) fn close(&mut self, number: u64) -> bool {
         if self.number != number {
             return false;

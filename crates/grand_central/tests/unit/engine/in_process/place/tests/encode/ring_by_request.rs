@@ -1,8 +1,3 @@
-//! In `by_ring`, a pair side using `ring` takes the first worker in its list reached on
-//! the caller's ring, even with the loads here. An allowed `ring` override applies to
-//! both pair sides by prompt prefix or key. Items still use the binding's encode profile,
-//! walking from each item's text when that profile reads the ring.
-
 use super::{
     super::{
         lent_ring_shadows::Walked,
@@ -14,10 +9,8 @@ use super::{
 
 const UNREAD: &str = r#""encode":"turns","prefill":"turns","decode":"idle""#;
 
-/// The labels of the profiles that decided a pair's two sides.
 type Labels = (&'static str, Option<&'static str>);
 
-/// Returns prefill and decode positions and labels for lists of two workers each.
 fn asked(
     engine: &'static InProcess,
     three: &Three,
@@ -119,16 +112,18 @@ fn an_encode_requests_items_are_lent_the_ring_by_their_bindings_encode_profile()
 const LONG: &[u32] = &[7; 1024];
 const SHORT: &[u32] = &[7; 64];
 
-/// Only prefill is pinned. Each decode walk starts at the key from that call's binding.
 #[test]
 fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     let sides = r#""encode":"turns","prefill":"turns","decode":"ring""#;
     let mut document = by_ring("epd", BY_KEY, [sides, sides], "");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers.push("x-chat".to_owned());
-    for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
-        let rule = format!(r#"{{"sticky_header":"{header}","sides":["prefill"]}}"#);
-        let rule = serde_json::from_str(&rule).expect("a sessions rule");
+    document.view.routing_key = Some(
+        serde_json::from_str(r#"{"sources":[{"header":"x-talk"},{"header":"x-chat"}]}"#)
+            .expect("a routing key"),
+    );
+    for at in 0..2 {
+        let rule = serde_json::from_str(r#"{"sides":["prefill"]}"#).expect("a sessions rule");
         document.set_rule(at, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
@@ -148,29 +143,46 @@ fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     for turn in 1..=8 {
         let (talk, chat) = (format!("t-{turn}"), format!("c-{turn}"));
         let (talk, chat) = (talk.as_str(), chat.as_str());
-        let headers = [("x-talk", talk), ("x-chat", chat)];
-        let sized = |tokens: &'static [u32]| PlaceRequest {
-            prompt: Prompt {
-                tokens: Some(tokens),
-                ..Prompt::NONE
-            },
-            headers: &headers,
-            ring: Some(lent),
-            decode_again: true,
-            ..asking(three.lists((&[PLAIN; 2], &[1; 2])), items)
-        };
-        for (first, again, keys) in [
-            (LONG, LONG, [talk, talk]),
-            (SHORT, SHORT, [chat, chat]),
-            (LONG, SHORT, [talk, chat]),
-            (SHORT, LONG, [chat, talk]),
+        let both = [("x-talk", talk), ("x-chat", chat)];
+        let fallback = [("x-chat", chat)];
+        for (first, again, first_h, again_h, keys) in [
+            (
+                LONG,
+                LONG,
+                &both as &dyn HeaderRead,
+                &both as &dyn HeaderRead,
+                [talk, talk],
+            ),
+            (SHORT, SHORT, &fallback, &fallback, [chat, chat]),
+            (LONG, SHORT, &both, &fallback, [talk, chat]),
+            (SHORT, LONG, &fallback, &both, [chat, talk]),
         ] {
             let sizes = (first.len(), again.len());
-            let mut placement = engine.place(&sized(first)).expect("a placement");
+            let first_req = PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(first),
+                    ..Prompt::NONE
+                },
+                headers: first_h,
+                ring: Some(lent),
+                decode_again: true,
+                ..asking(three.lists((&[PLAIN; 2], &[1; 2])), items)
+            };
+            let again_req = PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(again),
+                    ..Prompt::NONE
+                },
+                headers: again_h,
+                ring: Some(lent),
+                decode_again: true,
+                ..asking(three.lists((&[PLAIN; 2], &[1; 2])), items)
+            };
+            let mut placement = engine.place(&first_req).expect("a placement");
             let decode = three.places(&placement).1;
             assert_eq!(decode, home(keys[0]), "turn {turn}, {sizes:?}: the first");
             placement.sent(Side::Prefill);
-            assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
+            assert_eq!(placement.decode_again(&again_req), Ok(()), "{sizes:?}");
             let decode = three.places(&placement).1;
             assert_eq!(decode, home(keys[1]), "turn {turn}, {sizes:?}: the later");
             homes.insert(decode);
@@ -200,12 +212,10 @@ fn an_encode_request_that_names_the_ring_profile_is_placed_by_it_on_its_pairs_si
         assert_eq!(named, ((1, 1), ringed), "{form}: over the lent ring");
         let walked = walks(&ring);
         assert!(walked > 0, "{form}: the named pair's sides walk the ring");
-        // A key keeps its pin under either profile: this request states none.
         let (pair, labels) = asked(engine, &three, Some(&ring), 1024, &(), None);
         assert_eq!(labels, ("turns", Some("idle")), "{form}: no name");
         assert_eq!(pair.1, 0, "{form}: the idle decode");
         assert_eq!(walks(&ring), walked, "{form}: no name walks no ring");
-        // A fresh key avoids an existing pin when each stage falls back to its own ring.
         let other = [("x-talk", "t-2")];
         let own = asked(engine, &three, None, 1024, &other, Some("ring"));
         assert_eq!(own.1, ringed, "{form}: the stage's own ring");

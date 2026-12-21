@@ -1,28 +1,16 @@
-//! The count a ticket keeps of its request's first call: the leading
-//! blocks of the prompt that a worker held where that call estimated the
-//! request's uncached tokens. The count enters the file with the ticket,
-//! is read by the ask that hands the ticket back, and leaves the file
-//! with the ticket, at each end a ticket has.
-
 use super::*;
 
-/// A new arrival of the band -100 whose facts state `held_blocks`.
-fn estimated(seed: u64, held_blocks: u16) -> Asked<'static> {
+fn estimated(seed: u64, held_tokens: u32) -> Asked<'static> {
     Asked {
-        held_blocks,
+        held_tokens,
         ..asked(-100, seed)
     }
 }
 
-/// The count ticket `id` keeps for a request of the cases' model that a
-/// host's own process hands the ticket back with.
-fn kept(tickets: &Tickets, id: u64) -> Option<u16> {
-    tickets.held_blocks(id, GatewayId::LOCAL, MODEL)
+fn kept(tickets: &Tickets, id: u64) -> Option<u32> {
+    tickets.held_tokens(id, GatewayId::LOCAL, MODEL)
 }
 
-/// A file that holds one ticket, of a request whose call's estimate took
-/// nine blocks, over a pool with no room: the file, its document, the
-/// ticket's number and the instant of its issue.
 fn one_ticket() -> (Tickets, Spec, u64, Instant) {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let id = held(tickets.admit(&estimated(1, 9), spec.pool(), &spec, now));
@@ -30,13 +18,6 @@ fn one_ticket() -> (Tickets, Spec, u64, Instant) {
     (tickets, spec, id, now)
 }
 
-/// A ticket keeps the count its request stated where it took the ticket:
-/// zero for a request whose call took no estimate, as for one no block of
-/// which a worker held. The count is read with nothing taken, while the
-/// ticket waits and once its turn came, for a request that is the
-/// ticket's own as far as a request says ahead of its binding: its
-/// gateway's, and of its model. Any other request reads none, and so
-/// does a number the file never issued.
 #[test]
 fn a_ticket_keeps_the_count_its_request_stated() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -46,9 +27,9 @@ fn a_ticket_keeps_the_count_its_request_stated() {
     assert_eq!(kept(&tickets, zero), Some(0));
     assert_eq!(kept(&tickets, seven), Some(7), "a read takes nothing");
 
-    let elsewhere = tickets.held_blocks(seven, GatewayId::LOCAL, "model-b");
+    let elsewhere = tickets.held_tokens(seven, GatewayId::LOCAL, "model-b");
     assert_eq!(elsewhere, None, "another model's request");
-    let theirs = tickets.held_blocks(seven, GatewayId(7), MODEL);
+    let theirs = tickets.held_tokens(seven, GatewayId(7), MODEL);
     assert_eq!(theirs, None, "another gateway's request");
     assert_eq!(kept(&tickets, seven + 100), None, "never issued");
 
@@ -58,12 +39,6 @@ fn a_ticket_keeps_the_count_its_request_stated() {
     assert_eq!(kept(&tickets, seven), Some(7), "its turn came");
 }
 
-/// A ticket's count leaves the file with the ticket, at each end a ticket
-/// has. The ask that takes its turn up reads the count first and takes
-/// the ticket. Its longest wait, its host's give-up and the upkeep behind
-/// a turn that no ask took up each take the ticket with its count unread.
-/// The close ends a waiting ticket where it stands on file: its count is
-/// read no more.
 #[test]
 fn a_tickets_count_leaves_the_file_with_the_ticket() {
     let (tickets, spec, id, now) = one_ticket();
@@ -80,7 +55,7 @@ fn a_tickets_count_leaves_the_file_with_the_ticket() {
     assert_eq!(kept(&tickets, id), None, "the turn was taken up");
 
     let (tickets, spec, id, now) = one_ticket();
-    assert!(tickets.waited(id, &spec, now).is_some());
+    assert!(matches!(tickets.waited(id, &spec, now), Waited::Hint(_)));
     assert_eq!(kept(&tickets, id), None, "its longest wait passed");
 
     let (tickets, spec, id, now) = one_ticket();
@@ -100,10 +75,6 @@ fn a_tickets_count_leaves_the_file_with_the_ticket() {
     assert_eq!(kept(&tickets, id), None, "the close ended it");
 }
 
-/// A ticket that a pushed spec holds no more has its turn where the spec
-/// is applied, and stays on file for its request. Its count stands until
-/// then: the request placed again under the later spec states it. The
-/// upkeep takes the ticket and its count a dispatch deadline on.
 #[test]
 fn a_ticket_a_pushed_spec_holds_no_more_keeps_its_count_to_its_end() {
     let (tickets, _, id, now) = one_ticket();

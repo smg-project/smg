@@ -38,7 +38,6 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `block_size` | integer | 1 or above | Unset: the host's own | The token block size used to hash prefixes until a worker publishes its own. |
 | `boundaries` | list of integers | Each 1 or above, ascending | `[]` | The token positions the hash index and the prefix-hash ring key on. |
 | `max_block_hashes` | integer | 1 to 8190 | `4096` | How many prefix block hashes a request carries into the view. |
-| `max_report_age_ms` | integer | 1 to 3599999 | Unset: no limit | The age past which a load report counts as missing for the stages that read it. |
 | `labels` | list of strings | At most 64, unique; each `key` or `key=value` | `[]` | The worker labels a stage may read. |
 | `zones` | list of strings | At most 256, unique; each not empty | `[]` | The zones a stage may tell apart. |
 | `runtimes` | list of strings | At most 64, unique; each not empty | `[]` | The runtime families a stage may tell apart. The key's first name, `engines`, is still read for one release. |
@@ -47,7 +46,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 ### `view.routing_key`
 
 Every binding uses this block where the view names it.
-Without it, a binding reads its sessions rule's headers, or gives its requests no key where it has no rule.
+Without it, a spec gives its requests no key, and no binding may name a sessions rule.
 The validator checks the block once and reports an entry's errors under `view.routing_key.sources[M]`.
 
 | Field | Type | Bounds | Default | Meaning |
@@ -189,13 +188,11 @@ The `least-cost` weight is at most 1e15.
 
 ## `sessions.<name>`
 
-With `view.routing_key`, write no `sticky_header`: the validator says it must be `left out while the spec names view.routing_key`.
-Without the block, write `sticky_header`: the validator says it must be `named while the spec names no view.routing_key`.
+A sessions rule reads its key from `view.routing_key`.
+A binding that names a sessions rule while the spec omits `view.routing_key` is refused.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `sticky_header` | string | Lower case; listed in `view.headers` | Required without `view.routing_key` | The header whose value is the session key. |
-| `headers` | list of strings | Unique; each listed in `view.headers` | `[]`: only the sticky header | The headers looked up in order for the key. |
 | `ttl_s` | integer | 1 or above; `4294967295` for ever | `14400` | How long an idle key stays pinned, in seconds. |
 | `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps of idle keys. |
 | `assignment` | string | `delegate`, `random`, `min_load` or `min_group` | `delegate` | How a key seen for the first time finds its worker. |
@@ -210,7 +207,7 @@ Without the block, write `sticky_header`: the validator says it must be `named w
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `load_limits` | map from role to list of load limits | At least one per listed role, at most six in all | Unset | Each role (`single`, `prefill`, `decode` or `encode`) must belong to every plan that uses the admission. |
-| `scheduler` | map | Required exactly when a load limit counts sends | Unset | Queues for limits with a `sent.` metric. |
+| `scheduler` | map | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric | Unset | Queues for limits with a `sent.` metric. |
 | `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of each worker's ceiling and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
@@ -292,7 +289,24 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 | `input_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in input tokens a minute: the whole prompt, cached or not. |
 | `burst_s` | integer | 1 to 60 | `60` | The seconds of each amount that a limit's counter holds: what bounds a burst. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
+| `tenants` | map of tenant ids to amounts | At most 65536 ids, each listed under the spec's `tenants`; no `"*"`; none under `shared: true` | `{}` | Amounts of their own for named tenants: see [below](#admissionsnamerate_limitstenantsid). |
 | `refusal` | map | See [below](#refusal); the limits in `enforce` of one admission that state one amount answer alike | Status 429 and no header | How a request over the limit's budget is answered. |
+
+### `admissions.<name>.rate_limits[].tenants.<id>`
+
+An entry gives one tenant amounts of its own under the limit.
+It states one amount at least, and only amounts that the limit itself states.
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `requests_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in requests a minute. |
+| `tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in tokens of every kind together a minute. |
+| `uncached_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in uncached input tokens a minute. |
+| `cached_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in cached input tokens a minute. |
+| `output_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in output tokens a minute. |
+| `input_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in input tokens a minute. |
+
+The tenant's bucket holds the limit's `burst_s` seconds of each of its amounts.
 
 ### `refusal`
 
@@ -364,7 +378,7 @@ So `headroom: 0.999` is written `headroom_percent: 99`, and `reopen: 0.001` is w
 | `priority` | integer | At most the tenant's cap | The `priority` of `"*"`, else `view.priority.default` | The priority a request asks for when its header and host supply none. |
 
 The key `"*"` is every request that no id names, and a request of no tenant too.
-A binding's `match.tenant` and each of its `canary.tenants` must be listed by their own ids.
+A binding's `match.tenant`, each of its `canary.tenants` and each id of a rate limit's `tenants` must be listed by their own ids.
 An entry that writes neither field only lists its tenant.
 
 A tenant's cap is the first written of its own `max_priority`, the `"*"` entry's `max_priority` and `view.priority.default`.

@@ -1,11 +1,3 @@
-//! A gateway's decide stream: which worker a present gateway is answered, a
-//! worker added over the wire, a frame held to the workers that meet its
-//! stated demand, and a dispatch that feeds a registered scorer. A
-//! decision's lease in the operators' snapshot too.
-//!
-//! The cases of a frame held to what registrations state stand in
-//! `decisions/demands.rs`.
-
 use std::{
     io::Write,
     time::{Duration, Instant},
@@ -36,11 +28,6 @@ use crate::{config, net::http_get, ready, stating};
 #[path = "decisions/demands.rs"]
 mod demands;
 
-/// A gateway's whole way to "which worker": no decide stream before its
-/// `Hello`, the `Welcome`'s window and cap, then a window's burst of
-/// requests on one decide stream, each answered with a registered worker
-/// under the leader's term, and the credit the answers give back. A
-/// request the controller answers `Busy` is on its scrape, at its reason.
 #[tokio::test]
 async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
     const GATEWAY: &str = "gateway-a";
@@ -52,7 +39,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
     let addresses = controller.addresses();
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
-    // Three ready members serving the model, under a preset of this build.
     let mut workers = Vec::new();
     for name in ["w0", "w1", "w2"] {
         let key = format!("http://{name}.fleet:8000");
@@ -87,7 +73,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             .await
             .expect("the listener accepts");
 
-        // Before its Hello the gateway is not present.
         let (_unsent, sent) = mpsc::channel::<DecideRequest>(1);
         let refused = client
             .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
@@ -133,8 +118,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
         };
         assert_eq!(window, 128);
 
-        // The whole window at once: the controller's queues hold a
-        // stream's window, so none comes back for their depth.
         let (requests, sent) = mpsc::channel(256);
         let mut answers = client
             .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
@@ -160,8 +143,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
                 .await
                 .expect("the stream takes the request");
         }
-        // The answers in the requests' order, a Credit frame of half the
-        // window behind each half of them.
         let (mut decided, mut credit) = (0u32, 0u32);
         let mut term = None;
         while credit < window {
@@ -192,8 +173,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
         }
         assert_eq!(decided, window);
 
-        // A request that brings no budget has none left: the gateway's to
-        // decide, and counted at its reason on the controller's scrape.
         requests
             .send({
                 let mut decide_request = DecideRequest::default();
@@ -237,9 +216,6 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
     served.expect("a clean stop");
 }
 
-/// A worker added through the control listener is decided for a present
-/// gateway with no ask for a build anywhere: its registration is in force
-/// when the call answers, and no loop of the served controller pays for it.
 #[tokio::test]
 async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
     use smg_grand_central::service::proto::{
@@ -316,9 +292,6 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
             .expect("a present gateway's stream opens")
             .into_inner();
 
-        // The add of a worker whose policy turns its probes off: the call's
-        // connect signal readies it. No call asks for a build: there is
-        // none.
         let mut request = RegisterWorkerRequest::default();
         request.spec = Some({
             let mut worker_spec = WorkerSpec::default();
@@ -346,7 +319,6 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
         };
         let answered = Instant::now();
 
-        // One request at a time, until a pick names the worker.
         let mut asked = 0u32;
         loop {
             asked += 1;
@@ -382,8 +354,6 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
                     _ => break None,
                 }
             };
-            // The bound holds for the pick too: one that comes late is no
-            // pass.
             assert!(
                 answered.elapsed() < Config::DEFAULT_LOAD_POLL_INTERVAL / 4,
                 "not decided {:?} after its answer, over {asked} requests",
@@ -400,12 +370,8 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
     served.expect("a clean stop");
 }
 
-/// What a frame's answer names: every worker of its pick, or the stage
-/// that shed its request with no endpoint.
 type Named = Result<Vec<u64>, String>;
 
-/// What the stream's next answer names, past its credits, and where it
-/// says an encode request's items go.
 async fn named(
     answers: &mut tonic::Streaming<proto::DecideAnswer>,
 ) -> Result<(Named, Option<proto::EncodePlaced>), String> {
@@ -439,8 +405,6 @@ async fn named(
     }
 }
 
-/// A registered scorer reads the count of sends with no hook of its own. The first request is
-/// dispatched and the second only decided: the third reads both, the second from its issue alone.
 #[tokio::test]
 async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecycle_hooks() {
     use std::sync::{Arc, Mutex};
@@ -493,7 +457,6 @@ async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecyc
     /// The budget each request states, in microseconds: time on the
     /// controller's clock from the frame's receipt.
     const BUDGET_MICROS: u32 = 1_470_000;
-    /// How often one request is asked at most.
     const ASKS: u8 = 3;
 
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -596,15 +559,8 @@ async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecyc
                     .into_inner();
                 let mut decided = Vec::new();
                 for id in [b"a", b"b", b"c"] {
-                    // A request's budget counts on the controller's clock
-                    // from the frame's receipt. A runner that holds the
-                    // request past it has it answered `Busy`, the budget gone
-                    // on arrival: the controller's rule, and no word on a
-                    // dispatch's credit. The case's own clock is the witness
-                    // of such a runner. An answer of that reason behind the
-                    // whole budget is asked again, under an id of its own;
-                    // one that comes back sooner fails the case, and so does
-                    // the last ask.
+                    // A runner that holds a request past its budget gets `Busy`; such an answer
+                    // behind the whole budget is asked again under a new id.
                     let (mut asks, mut request_id) = (0, id.to_vec());
                     let (answer, took) = loop {
                         asks += 1;
@@ -710,13 +666,6 @@ async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecyc
     served.expect("a clean stop");
 }
 
-/// A controller of the stock build takes a document that matches by a
-/// tenant and by a priority band, and decides each frame under the first
-/// binding that takes it. A frame states its tenant by a plain key or by
-/// the key's fingerprint, and the controller checks no caller. A client
-/// that states none is of no tenant and in band zero: its frame passes to
-/// the next binding that takes it, and where none does it is declined
-/// under the name `binding`.
 #[tokio::test]
 async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
     use smg_grand_central::{
@@ -727,10 +676,7 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
 
     const GATEWAY: &str = "gateway-a";
     const MODEL: &str = "m";
-    // A model the last binding does not name: its requests are decided by
-    // a binding that takes them by their tenant or their band, or by none.
-    // The document caps every tenant at 200, so a frame keeps the band it
-    // states: one that writes no cap holds each at the table's default.
+    // The document caps every tenant at 200, so a frame keeps the band it states.
     const ANOTHER: &str = "another";
     const PATIENCE: Duration = Duration::from_secs(12);
 
@@ -843,25 +789,16 @@ bindings:
                     })
                 };
                 let acme = fingerprint(b"acme");
-                // Each frame: its model, its tenant, its band, and the
-                // profile that decides it, or none where no binding takes
-                // it.
                 let frames_asked = [
                     (MODEL, stated(Form::Plain("acme".to_owned())), 0, Some(0)),
                     (MODEL, stated(Form::Hash(acme)), 0, Some(0)),
                     (MODEL, stated(Form::Plain("other".to_owned())), 0, Some(2)),
                     (MODEL, stated(Form::Plain("other".to_owned())), 100, Some(1)),
-                    // A client that states no tenant: none, a fingerprint
-                    // of zero, an empty name.
                     (MODEL, None, 0, Some(2)),
                     (MODEL, stated(Form::Hash(0)), 0, Some(2)),
                     (MODEL, stated(Form::Plain(String::new())), 0, Some(2)),
                     (MODEL, None, 200, Some(1)),
                     (MODEL, None, -100, Some(2)),
-                    // A binding by a tenant names no model: it takes the
-                    // tenant's request for any. No binding takes a frame
-                    // of no tenant, in band zero, for a model the last
-                    // binding does not name.
                     (ANOTHER, stated(Form::Plain("acme".to_owned())), 0, Some(0)),
                     (ANOTHER, None, 0, None),
                 ];
@@ -914,11 +851,6 @@ bindings:
     served.expect("a clean stop");
 }
 
-/// A controller that runs a document naming the `bucket` scorer serves it,
-/// as the stage named in a profile and as the preset. A prefill is placed
-/// by its request's size, and the stage hears the lease its controller
-/// issued: the second request of one size goes to the other prefill
-/// worker, by the stage's balance rule over the first one's booking.
 #[tokio::test]
 async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
     use smg_grand_central::document::API_VERSION;
@@ -997,9 +929,6 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
                 .await
                 .expect("a decide stream")
                 .into_inner();
-            // Two prefills of 3,000 tokens. The first goes to the owner of
-            // that size. Its lease books 3,000 tokens there, and the
-            // second goes to the least booked worker, the other one.
             let mut placed = Vec::new();
             for n in 0..2_u32 {
                 let mut facts = RequestFacts::default();
@@ -1041,15 +970,6 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
     }
 }
 
-/// A served decision's lease is told by the operators' snapshot, over the
-/// wire, while it is in flight. The row is under its gateway's name, on
-/// the worker the pick named, by the fingerprint of its request's id. It
-/// waits for its dispatch at first, and reads dispatched once the gateway
-/// said so.
-///
-/// The gateway is told too, in the gateways slice: by its name, under the
-/// zone and the protocol its `Hello` said, with its one decide stream and
-/// its one lease in flight.
 #[tokio::test]
 async fn a_served_decisions_lease_is_told_in_a_snapshot() {
     use smg_grand_central::service::proto::{
@@ -1221,8 +1141,6 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // The gateway itself, while its session and its decide stream stand
-        // and its one lease is dispatched.
         let mut asked = SnapshotRequest::default();
         asked.slices = vec![Slice::Gateways.into()];
         let answer = operator
@@ -1243,6 +1161,493 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             (1, 0, 1),
             "{row:?}"
         );
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_sent_report_delay_ms(
+) {
+    const GATEWAY: &str = "gw-override-delay";
+    const MODEL: &str = "model-a";
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    for name in ["gateway", "control"] {
+        controller
+            .identity_as_told(name)
+            .expect("a listener of the configuration");
+    }
+    controller.spec_store(dir.path()).await.expect("spec store");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let key = "http://w0.fleet:8000".to_owned();
+    let stated = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        max_running: Some(256),
+        ..WorkerFacts::default()
+    };
+    let worker = ready(&holder, &store, stated).expect("a ready worker");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let ctrl_addr = addresses
+            .of(Scope::Control)
+            .expect("control scope is mounted");
+        let gw_addr = addresses
+            .of(Scope::Gateway)
+            .expect("gateway scope is mounted");
+        let mut control = GrandCentralClient::connect(format!("http://{ctrl_addr}"))
+            .await
+            .expect("control listener accepts");
+        let mut gateway = GrandCentralClient::connect(format!("http://{gw_addr}"))
+            .await
+            .expect("gateway listener accepts");
+
+        let spec = r#"{
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "p1": {
+                    "filter": ["healthy"],
+                    "score": ["least-load"],
+                    "pick": "best",
+                    "sent_report_delay_ms": 100
+                },
+                "p2": { "filter": ["healthy"], "pick": "random" }
+            },
+            "admissions": {
+                "adm": {
+                    "load_limits": {
+                        "single": [{
+                            "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                            "limit": 2.0
+                        }]
+                    },
+                    "scheduler": {
+                        "mode": "enforce",
+                        "retry_after_s": { "min": 1, "max": 5 },
+                        "queues": [{ "size": 4, "timeout_ms": 100 }]
+                    }
+                }
+            },
+            "bindings": [{
+                "match": { "model": "*" },
+                "plan": "single",
+                "profile": "p1",
+                "admission": "adm",
+                "override": "allowed"
+            }]
+        }"#;
+        let mut apply_req = proto::ApplyRequest::default();
+        apply_req.document = spec.as_bytes().to_vec();
+        "json".clone_into(&mut apply_req.format);
+        apply_req.mode = proto::ApplyMode::Enforce.into();
+        let applied = control
+            .apply_policy_spec(stating(Some("admin"), apply_req))
+            .await
+            .expect("apply RPC succeeds")
+            .into_inner();
+        assert!(applied.accepted, "spec accepted: {applied:?}");
+
+        let (frames, sent) = mpsc::channel(4);
+        let mut session = gateway
+            .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("session stream opens")
+            .into_inner();
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
+        frames
+            .send({
+                let mut built = GatewayFrame::default();
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
+            })
+            .await
+            .expect("hello sent");
+        let _ = timeout(Duration::from_secs(5), session.message())
+            .await
+            .expect("welcome within timeout")
+            .expect("welcome frame");
+
+        let (asks, rx) = mpsc::channel(4);
+        let mut answers = gateway
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(rx)))
+            .await
+            .expect("decide stream opens")
+            .into_inner();
+        let mut req = DecideRequest::default();
+        req.request_id = b"override-p2".to_vec();
+        let mut facts = RequestFacts::default();
+        facts.model = MODEL.to_owned();
+        facts.budget_micros = 5_000_000;
+        req.facts = Some(facts);
+        req.named_profile = b"p2".to_vec();
+        asks.send(req).await.expect("decide request sent");
+
+        let decision = loop {
+            let answer = timeout(Duration::from_secs(20), answers.message())
+                .await
+                .expect("decision within timeout")
+                .expect("decision status")
+                .expect("decision frame");
+            match answer.answer {
+                Some(decide_answer::Answer::Credit(_)) => {}
+                Some(decide_answer::Answer::Decision(decision)) => break decision,
+                other => panic!("unexpected answer: {other:?}"),
+            }
+        };
+        let Some(decision::Outcome::Pick(pick)) = &decision.outcome else {
+            panic!("override p2 picks instead of shedding: {decision:?}");
+        };
+        let targets: Vec<u64> = pick.targets.iter().map(|target| target.id).collect();
+        assert_eq!(targets, vec![worker.0]);
+        let trace = decision.trace.as_ref().expect("a decision's trace");
+        assert_eq!(trace.profile, 1, "override p2 runs profile 1: {decision:?}");
+
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_remote_gateway_hashes_with_the_controllers_learned_block_size_from_welcome() {
+    use std::sync::{Arc, Mutex};
+
+    use mock_worker::{grpc::serve_with_listener_until, overrides::fresh_for_port};
+    use smg_grand_central::{
+        document::Needs,
+        engine::{
+            Candidate, InProcess, LentList, ListCell, PlaceRequest, RequestFacts, Scorer, TieBand,
+            WireModes, WorkerData, WorkerLists,
+        },
+        service::{
+            client::Link,
+            proto::{HashKind, ModelHashing},
+            watcher::Watcher,
+        },
+        stages::{Lifecycle, StageRegistry},
+        store::{HealthPolicy, Signals},
+        worker_host::{Members, Objects},
+    };
+    use smg_grpc_client::{vllm_proto, VllmEngineClient};
+    use smg_worker::{
+        identity::basic::{RuntimeType, Worker},
+        registry::WorkerRegistry,
+    };
+    use tokio::net::TcpListener;
+    use tokio_stream::StreamExt as _;
+    use tonic::transport::Endpoint;
+
+    use crate::{engines::engine_config, net::loopback};
+
+    #[derive(Debug)]
+    struct SeenBlocks(Arc<Mutex<Vec<(u32, usize, u32)>>>);
+    impl Lifecycle for SeenBlocks {}
+    impl Scorer for SeenBlocks {
+        fn name(&self) -> &'static str {
+            "seen-blocks"
+        }
+        fn needs(&self) -> Needs {
+            let mut needs = Needs::default();
+            needs.affinity = true;
+            needs
+        }
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            _candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            let from_col = kept
+                .iter()
+                .filter_map(|&index| facts.affinity.get(index as usize))
+                .map(|a| a.overlap_blocks)
+                .max()
+                .unwrap_or(0);
+            let from_named = facts
+                .named
+                .map(|named| {
+                    named
+                        .holders
+                        .iter()
+                        .map(|h| h.overlap_blocks)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            self.0.lock().expect("lock").push((
+                facts.block_size,
+                facts.block_hashes.len(),
+                from_col.max(from_named),
+            ));
+            out.fill(0.5);
+            TieBand::NORMALIZED
+        }
+    }
+
+    const GATEWAY: &str = "gateway-hashing";
+    const MODEL: &str = "m";
+    const BLOCK: u32 = 256;
+    const EXPLICIT: u32 = 64;
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let listener = TcpListener::bind(loopback())
+        .await
+        .expect("a loopback port");
+    let engine_addr = listener.local_addr().expect("bound engine port");
+    fresh_for_port(engine_addr.port());
+    let mut mock_cfg = engine_config(engine_addr.port(), 1);
+    mock_cfg.model_id = MODEL.to_owned();
+    mock_cfg.engine.block_size = BLOCK;
+    let (stop_engine, stopped_engine) = oneshot::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test engine server shuts down on stop_engine drop"
+    )]
+    let engine_task = tokio::spawn(serve_with_listener_until(
+        Arc::new(mock_cfg),
+        listener,
+        async move {
+            let _ = stopped_engine.await;
+        },
+    ));
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut catalog = StageRegistry::builtin();
+    let seen_for_stage = Arc::clone(&seen);
+    catalog
+        .scorer_with("seen-blocks", move |_| {
+            Ok(Box::new(SeenBlocks(Arc::clone(&seen_for_stage))))
+        })
+        .expect("free scorer name");
+
+    let mut cfg = config();
+    cfg.decide_shards = 1;
+    let mut controller = Controller::bind_with(cfg, catalog).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder, tables) = (
+        controller.store(),
+        controller.workers(),
+        controller.kv_tables(),
+    );
+
+    let w0_url = "http://w0.fleet:8000".to_owned();
+    let w1_url = format!("http://{engine_addr}");
+    let _w0 = ready(
+        &holder,
+        &store,
+        WorkerFacts {
+            key: w0_url.clone(),
+            engine: w0_url,
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(256),
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..WorkerFacts::default()
+        },
+    )
+    .expect("w0 ready");
+    let w1_id = ready(
+        &holder,
+        &store,
+        WorkerFacts {
+            key: w1_url.clone(),
+            engine: w1_url.clone(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            engine_kind: RuntimeType::Vllm.as_str().to_owned(),
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(256),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            ..WorkerFacts::default()
+        },
+    )
+    .expect("w1 ready");
+
+    let spec_json = |generation: u64, block_size: Option<u32>, scorer: &str| {
+        let view = match block_size {
+            Some(bs) => format!(r#","view":{{"block_size":{bs}}}"#),
+            None => String::new(),
+        };
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation}{view},
+               "profiles":{{"p":{{"filter":["healthy"],"score":["prefix-affinity","{scorer}"],"pick":"best"}}}},
+               "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("valid policy spec")
+    };
+    let ctrl_doc = spec_json(1, None, "seen-blocks");
+    let mut ctrl_catalog = StageRegistry::builtin();
+    let seen_for_spec = Arc::clone(&seen);
+    ctrl_catalog
+        .scorer_with("seen-blocks", move |_| {
+            Ok(Box::new(SeenBlocks(Arc::clone(&seen_for_spec))))
+        })
+        .expect("free scorer name");
+    let ctrl_spec =
+        AppliedSpec::validate_in(&ctrl_doc, &ctrl_catalog, &[]).expect("ctrl spec validates");
+    store.apply(ctrl_spec).expect("apply gen 1");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+
+        let prompt: Vec<u32> = (1..=2 * BLOCK).collect();
+        let client = VllmEngineClient::connect(&w1_url)
+            .await
+            .expect("connect mock engine");
+        let mut stream = client
+            .generate(vllm_proto::GenerateRequest {
+                request_id: "seed-256".to_owned(),
+                input: Some(vllm_proto::generate_request::Input::Tokenized(
+                    vllm_proto::TokenizedInput {
+                        original_text: String::new(),
+                        input_ids: prompt.clone(),
+                    },
+                )),
+                sampling_params: Some(vllm_proto::SamplingParams {
+                    max_tokens: Some(4),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            })
+            .await
+            .expect("generate starts");
+        while let Some(frame) = stream.next().await {
+            frame.expect("stream frame");
+        }
+
+        let started = Instant::now();
+        while tables.block_size(MODEL) != Some(BLOCK) || tables.indexed_blocks(w1_id, 0) < 2 {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "controller did not learn 256-token blocks: size={:?} indexed={}",
+                tables.block_size(MODEL),
+                tables.indexed_blocks(w1_id, 0)
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let gateway_addr = addresses.of(Scope::Gateway).expect("gateway listener");
+        let endpoint =
+            Endpoint::from_shared(format!("http://{gateway_addr}")).expect("gateway endpoint");
+        let link = Link::connect(endpoint, GATEWAY)
+            .await
+            .expect("connect link");
+        let mut expected = ModelHashing::default();
+        expected.model = MODEL.to_owned();
+        expected.block_size = BLOCK;
+        expected.kind = HashKind::Token.into();
+        assert_eq!(link.welcome().hashing, vec![expected]);
+
+        let gw_registry = Arc::new(WorkerRegistry::<Members>::new());
+        let gw_store = Arc::new(MemoryStore::new());
+        let gw_objects = Arc::new(Objects::new(Arc::clone(&gw_registry)));
+        let mut watcher = Watcher::new(Arc::clone(&gw_store), Arc::clone(&gw_objects));
+        let mut watch = watcher.open_on(&link).await.expect("open watch");
+        while gw_registry.get_all().len() < 2 {
+            assert!(watch.next().await.expect("watch event"));
+        }
+        drop(watch);
+
+        let mut gw_doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+        gw_doc.generation = 1;
+        gw_doc.view.block_size = None;
+        let gw_spec = AppliedSpec::validate(&gw_doc).expect("gw spec validates");
+        let (gw_engine, gw_task) = InProcess::start(
+            gw_spec,
+            WorkerData::of(Arc::clone(&gw_registry) as _, None, None),
+        );
+        #[expect(clippy::disallowed_methods, reason = "aborted at test end")]
+        let gw_task = tokio::spawn(gw_task);
+
+        let workers: Arc<[Arc<dyn Worker>]> = gw_registry.get_all().into();
+        let cell = ListCell::default();
+
+        let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&workers, &cell)));
+        req.prompt.tokens = Some(&prompt);
+        req.request_id = Some("req-welcome-256");
+        let asked = gw_engine
+            .place_asked(&link, &gw_objects, &req, Duration::from_secs(5))
+            .await;
+        let placed = asked.place(&req).expect("placed by controller");
+        assert_eq!(
+            placed.worker.url(),
+            w1_url,
+            "256-token prompt must match w1's cached blocks in the controller's index"
+        );
+        drop(placed);
+
+        let first = seen
+            .lock()
+            .expect("lock")
+            .pop()
+            .expect("controller scored req 1");
+        assert_eq!(first, (BLOCK, 2, 2));
+
+        let mut explicit_gw = gw_doc.clone();
+        explicit_gw.generation = 2;
+        explicit_gw.view.block_size = Some(EXPLICIT);
+        let gw_explicit = AppliedSpec::validate(&explicit_gw).expect("gw explicit spec");
+        gw_engine.apply(gw_explicit).expect("gw gen 2");
+
+        let mut req2 = PlaceRequest::of(MODEL, WorkerLists::Single(LentList::of(&workers, &cell)));
+        req2.prompt.tokens = Some(&prompt);
+        req2.request_id = Some("req-explicit-64");
+        let asked2 = gw_engine
+            .place_asked(&link, &gw_objects, &req2, Duration::from_secs(5))
+            .await;
+        let _placed2 = asked2.place(&req2).expect("placed under explicit view");
+
+        let second = seen
+            .lock()
+            .expect("lock")
+            .pop()
+            .expect("controller scored req 2");
+        assert_eq!(second, (EXPLICIT, (2 * BLOCK / EXPLICIT) as usize, 0));
+
+        gw_task.abort();
+        drop(stop_engine);
+        let _ = engine_task.await;
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);

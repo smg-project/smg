@@ -1,10 +1,5 @@
-//! The classic gateway chooses both sides once, pairing the prefill with one of its partners.
-//! Here a later decode call keeps the sent prefill and checks its partners' current room.
-//! The held prefill must still be listed before the call considers demands, hints or places.
-
 use super::*;
 
-/// The issue event uses the call time, but the lease keeps its original ID and timestamp.
 #[test]
 fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
     let pair = decided(2);
@@ -31,7 +26,7 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
     );
     assert_eq!(picked(&again), (1, 102));
     let engine = pair.spec.engine();
-    let decode = issue_decode(engine, engine, &facts, &again, &lease, 9_500);
+    let decode = issue_decode(engine, engine, &facts, &again, (&lease, None), 9_500);
     let decode = decode.expect("the decode side's lease");
     assert_eq!(
         (decode.id, decode.side, decode.booked, decode.session),
@@ -68,7 +63,6 @@ fn a_prefill_that_left_its_list_sheds_the_second_ask() {
     }
 }
 
-/// With no other constraints, an empty intersection of places and partners sheds under `partners`.
 #[test]
 fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
     let pair = decided(2);
@@ -98,7 +92,6 @@ fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
     assert_eq!(shed_for(&again(1, &[])), nobody);
 }
 
-/// Here round robin keeps the first decode if listed and otherwise picks within the new places.
 #[test]
 fn the_decode_asked_again_keeps_its_first_decode_among_the_places() {
     let host = Host::under(presets("round_robin"), 1, 3);
@@ -106,7 +99,6 @@ fn the_decode_asked_again_keeps_its_first_decode_among_the_places() {
         let held = first_target(&host.decide(&OPEN, seed, None));
         let named = held.pair.expect("a decode").decode_position;
         let other = (named + 1) % 3;
-        // A host states its places ascending.
         let (with, without) = ([named.min(other), named.max(other)], [other]);
         let among = [None, Some(&with[..])];
         let again = host.decide_among(&OPEN, seed, Some(&held), Constraints::default(), among);
@@ -173,7 +165,6 @@ fn the_decode_asked_again_asks_the_limit_of_its_held_prefill_alone() {
     assert_eq!(written, 0);
 }
 
-/// With a duplicate prefill ID at row 0 and the held prefill at row 2, read only row 2.
 #[test]
 fn the_decode_asked_again_reads_the_held_prefill_at_its_position() {
     let url = "grpc://prefill-dup:9000".to_owned();
@@ -208,7 +199,6 @@ fn the_decode_asked_again_reads_the_held_prefill_at_its_position() {
     assert_eq!(BUFFERS.with(|b| b.borrow().rows[0].rows().len()), 1);
 }
 
-/// Duplicate IDs with a missed position resolve the first matching row or absence without a full write.
 #[test]
 fn the_decode_asked_again_handles_duplicate_ids_without_a_full_write() {
     let url = "grpc://prefill-dup:9000".to_owned();
@@ -262,7 +252,6 @@ fn the_decode_asked_again_handles_duplicate_ids_without_a_full_write() {
     assert_eq!(BUFFERS.with(|b| b.borrow().rows[0].rows().len()), 0);
 }
 
-/// Stale prefill positions from an earlier list generation fall back via the pool's id map.
 #[test]
 fn the_decode_asked_again_handles_a_stale_prefill_position() {
     let p0 = worker("grpc://prefill-0:9000".to_owned(), WorkerType::Prefill);
@@ -274,7 +263,6 @@ fn the_decode_asked_again_handles_a_stale_prefill_position() {
     ]);
     let held_id = worker_id(p1.as_ref());
 
-    // A worker joined ahead of `p1`, moving it from position 1 to position 2.
     let shifted: Arc<[Arc<dyn Worker>]> =
         Arc::from([Arc::clone(&p2), Arc::clone(&p0), Arc::clone(&p1)]);
     let host = Host::over(hearing(), shifted, Arc::clone(&decodes));
@@ -298,7 +286,6 @@ fn the_decode_asked_again_handles_a_stale_prefill_position() {
     assert_eq!(asked.0.take(), [2]);
     assert_eq!(BUFFERS.with(|b| b.borrow().rows[0].rows().len()), 1);
 
-    // `p0` left ahead of `p1`, shrinking the list so position 1 is out of bounds.
     let shrunk: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p1)]);
     let host = Host::over(hearing(), shrunk, Arc::clone(&decodes));
     let classes = PartnerClasses::number(2, [&[1u32][..]]);
@@ -357,7 +344,6 @@ fn a_decode_asked_again_over_no_decode_is_not_shed_as_a_prefill_that_left() {
     assert_eq!(shed_under(&Host::of(0, 1), &prefill_alone(held)), gone);
 }
 
-/// With the prefill listed but no decodes, a stated demand takes precedence over missing partners.
 #[test]
 fn a_decode_asked_again_over_no_decode_sheds_a_stated_demand_under_its_stage() {
     let pair = decided(1);
@@ -390,14 +376,12 @@ fn a_decode_asked_again_over_no_decode_sheds_a_stated_demand_under_its_stage() {
     assert_eq!(shed_under(0, 1), (ShedReason::NoEndpoints, "prefill-gone"));
 }
 
-/// Only decodes must meet the demand on this call because the prefill already ran.
 #[test]
 fn a_decode_asked_again_is_held_to_the_decodes_that_meet_the_demand() {
     let pixels = demanding(Demands {
         vision: true,
         ..Demands::default()
     });
-    // No prefill takes images, and the second decode alone does.
     let host = stating(1, 2, |side, at| FixedFacts {
         vision: (side, at) == (1, 1),
         ..FixedFacts::default()
@@ -421,7 +405,6 @@ fn a_decode_asked_again_is_held_to_the_decodes_that_meet_the_demand() {
     );
 }
 
-/// Keeping the initial decode avoids a second turn and balances sequential requests here.
 #[test]
 fn the_decode_asked_again_keeps_its_first_decode_under_round_robin() {
     let host = Host::under(presets("round_robin"), 1, 2);
@@ -445,7 +428,6 @@ fn the_decode_asked_again_keeps_its_first_decode_under_round_robin() {
     assert_eq!(host.picked(&again).1, 1 - named);
 }
 
-/// The guard supplies the held target, including its decode.
 #[test]
 fn the_guards_decode_call_keeps_its_first_decode() {
     let host = Host::under(presets("round_robin"), 1, 2);
@@ -465,7 +447,6 @@ fn the_guards_decode_call_keeps_its_first_decode() {
     assert_eq!(sent, [2; 2]);
 }
 
-/// The third target distinguishes the chosen decode from both the first and the next in rotation.
 #[test]
 fn the_guards_decode_call_keeps_the_decode_its_host_took() {
     let host = Host::under(presets("round_robin"), 1, 3);
@@ -491,7 +472,6 @@ fn the_guards_decode_call_keeps_the_decode_its_host_took() {
     }
 }
 
-/// A data-parallel decode needs both worker and rank to identify it.
 #[test]
 fn a_ranked_decode_is_kept_by_its_rank() {
     let rank = |rank: usize| -> Arc<dyn Worker> {
@@ -520,7 +500,6 @@ fn a_ranked_decode_is_kept_by_its_rank() {
     assert_eq!(named_ranks, [2; 2], "both ranks are named");
 }
 
-/// The preset filters run before the decision to keep a decode.
 #[test]
 fn an_excluded_first_decode_is_kept_only_where_it_is_alone() {
     for (decodes, kept) in [(2, false), (1, true)] {
@@ -534,7 +513,6 @@ fn an_excluded_first_decode_is_kept_only_where_it_is_alone() {
     }
 }
 
-/// `passthrough` takes no turn, so it rechecks the list for the first decode with room.
 #[test]
 fn the_decode_asked_again_under_passthrough_is_the_lists_first() {
     let host = Host::under(presets("passthrough"), 1, 3);
@@ -660,7 +638,6 @@ fn a_decode_call_shows_its_profile_the_decode_pools_facts() {
     assert_eq!(seen.lock().as_slice(), [(2, 2)]);
 }
 
-/// On a shed the guard keeps the original decode chosen but books it only at dispatch.
 #[test]
 fn a_shed_at_the_call_leaves_the_side_chosen() {
     let host = Host::of(1, 1);
@@ -683,7 +660,6 @@ fn a_shed_at_the_call_leaves_the_side_chosen() {
     ] {
         asks.0.constraints.subset_hint = Some(hint);
 
-        // The raw answer exposes the shed and its lease field.
         let held = HeldDecision {
             decision: guard.decision(),
             lease: &before.lease,
@@ -814,7 +790,6 @@ fn a_decode_calls_request_is_made_from_the_document_the_call_decides_under() {
     );
 }
 
-/// As at the first decision, a retry skips every rank of the engine it tried.
 #[test]
 fn the_decode_asked_again_leaves_every_rank_of_the_engine_it_tried() {
     use std::collections::BTreeSet;
@@ -823,7 +798,6 @@ fn the_decode_asked_again_leaves_every_rank_of_the_engine_it_tried() {
     let (decodes, decode_engine) = ranked("decode", WorkerType::Decode, &[2, 2]);
     let classes = every(prefills.len(), decodes.len() as u32);
     let held = prefill_alone(worker_id(prefills[0].as_ref()));
-    // The first engine's second rank was tried.
     let tried = [worker_id(decodes[1].as_ref())];
     let host = Host::over(hearing(), prefills, decodes);
     let landed = |tried: &[WorkerId]| {

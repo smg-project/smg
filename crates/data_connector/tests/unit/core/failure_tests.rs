@@ -86,7 +86,6 @@ fn describe_error_prints_the_sources_once() {
         describe_error(&driver),
         "db error: ERROR: relation \"responses\" already exists"
     );
-    // A wrapper that already printed its source does not repeat it.
     let server = Layer("timed out", None, false);
     let pool = Layer(
         "Error occurred while creating a new object",

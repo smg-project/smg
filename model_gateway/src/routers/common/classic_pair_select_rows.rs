@@ -1,24 +1,7 @@
-//! Records gateway prefill/decode decisions for Grand Central's `classic_rows.rs` replay.
-//! On HTTP, lenient pairing accepts equal KV transports or an unspecified transport on
-//! either side. See [`classic_pair_runtime_rows`] for the gRPC runtime rule.
-//!
-//! Run requests in order. Sequences must agree across 20 runs with fresh pools and policies.
-//! Each draw also starts fresh. The bound, named and runtime sheets use sequences only.
-//! Use `power_of_two:least_requests` for a deterministic pick when one candidate has
-//! the fewest requests in flight. A side runs uniform `random` where a row must show
-//! whether its policy was asked: when it was not, one pair takes every draw.
-//!
-//! The pair-select sheet omits `round_robin` because new candidate sets share a starting
-//! counter. The two turn recorders test rotations separately.
-//!
-//! Set `CLASSIC_ROWS_COMMIT` to the commit of the checkout used to build these ignored
-//! tests. The filter writes eight sheets under `CLASSIC_ROWS_OUT`, one per recorder.
-//! Grand Central reads the sheets in `crates/grand_central/tests/classic/sheets`.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib routers::common::classic_pair_select_rows -- --ignored --nocapture
-//! ```
+//! Records gateway prefill/decode decisions for Grand Central's `classic_rows.rs` replay; set
+//! `CLASSIC_ROWS_COMMIT` and `CLASSIC_ROWS_OUT` when running these ignored tests. Run:
+//! `CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! routers::common::classic_pair_select_rows -- --ignored --nocapture`.
 
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 
@@ -58,24 +41,18 @@ const TX_B: &str = "MooncakeConnector";
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
-    /// Ready and under its overload thresholds.
     Free,
-    /// Ready and over its overload thresholds.
     Over,
-    /// Ready, under its thresholds, doubted by the liveness tracker.
     Stalled,
-    /// Not ready.
     Down,
 }
 
-/// The decode's registered running window and the slots claimed by decode admission.
 #[derive(Clone, Copy, Serialize)]
 struct Rooms {
     window: u16,
     admitted: u16,
 }
 
-/// Transport is `a`, `b` or absent. Only decodes with a reported window have `rooms`.
 /// An omitted runtime means vLLM, `other` means SGLang and `unknown` means unspecified.
 #[derive(Clone, Copy, Serialize)]
 struct Member {
@@ -108,18 +85,14 @@ impl Member {
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Answer {
-    /// The prefill's place in its pool, then the decode's in its own.
     Pair(usize, usize),
-    /// No pair: the role the placement named, and why.
     None { role: String, why: &'static str },
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    /// The answer to each request, in order.
     Sequence(Vec<Answer>),
-    /// Nonzero (prefill index, decode index, count) triples for the row's one request.
     Counts {
         draws: u32,
         pairs: Vec<(usize, usize, u32)>,
@@ -131,18 +104,13 @@ struct Row {
     name: &'static str,
     prefill_policy: &'static str,
     decode_policy: &'static str,
-    /// Whether an all-overloaded pool is shed (`--worker-overload-shed`).
     shed: bool,
-    /// Optional limit on in-flight requests per prefill. At the limit capacity is exhausted.
     #[serde(skip_serializing_if = "Option::is_none")]
     prefill_bound: Option<u32>,
-    /// Defaults to HTTP. On `grpc` the pair shares one runtime's request.
     #[serde(skip_serializing_if = "Option::is_none")]
     wire: Option<&'static str>,
-    /// Value of `x-smg-target-worker` on every request.
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<&'static str>,
-    /// For retries, the failed attempt's pool indices in (prefill, decode) order.
     #[serde(skip_serializing_if = "Option::is_none")]
     tried: Option<(usize, usize)>,
     prefills: Vec<Member>,
@@ -158,7 +126,6 @@ struct Sheet<R> {
     rows: Vec<R>,
 }
 
-/// Use configuration names, with a colon before the load metric for `power_of_two`.
 fn config_of(policy: &str) -> PolicyConfig {
     if policy == "cache_aware" {
         return PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096);
@@ -224,7 +191,6 @@ struct Bed {
     prefills: Vec<Arc<dyn Worker>>,
     decodes: Vec<Arc<dyn Worker>>,
     pairs: PdPairIndex,
-    /// Only rows with a prefill bound use admission. No queue means no wait at capacity.
     admission: Option<PrefillAdmission>,
 }
 
@@ -233,7 +199,6 @@ impl Bed {
         Self::serving(cell, &[MODEL])
     }
 
-    /// Register all requested models so a child recorder can place pairs for a second model.
     fn serving(cell: &Cell, models: &[&str]) -> Self {
         let registry = WorkerRegistry::new();
         let wire = match cell.wire {
@@ -342,7 +307,6 @@ impl Bed {
         self.pick_with(None, &[])
     }
 
-    /// `tried` lists the base URLs of engines used by the failed attempt.
     fn pick_with(&self, headers: Option<&HeaderMap>, tried: &[String]) -> Answer {
         let inputs = PlacementInputs {
             headers,
@@ -416,8 +380,8 @@ impl Cell {
         self
     }
 
-    /// Supply claimed counts in pool order for two slots per decode. Extra counts are unused.
     fn rooms(mut self, admitted: [u16; 3]) -> Self {
+        self.wire = Some("grpc");
         for (decode, admitted) in self.decodes.iter_mut().zip(admitted) {
             decode.rooms = Some(Rooms {
                 window: 2,
@@ -519,7 +483,6 @@ fn fleet(
 fn rows() -> Vec<Row> {
     use State::{Down, Free, Over, Stalled};
     const BY_COUNT: &str = "power_of_two:least_requests";
-    // A policy that weighs load against what a worker holds.
     const WEIGHING: &str = "cache_aware";
     const DRAWN: &str = "random";
     const COUNTED: (&str, &str) = (BY_COUNT, BY_COUNT);
@@ -657,7 +620,6 @@ fn rows() -> Vec<Row> {
         )
         .drawn(),
     );
-    // Lifting the overload veto still excludes the chosen prefill's stalled, lighter partner.
     rows.push(
         fleet(
             "pair-two-decodes-over-and-one-stalled",
@@ -742,7 +704,6 @@ fn rows() -> Vec<Row> {
         .sequence(2),
     );
 
-    // Ties on both loads give each tied prefill one share to split among its tied partners.
     rows.push(
         fleet(
             "pair-the-default-draws-over-two-tied-prefills",
@@ -906,7 +867,6 @@ fn rows() -> Vec<Row> {
         )
         .drawn(),
     );
-    // Shedding excludes the overloaded prefill even when the stalled one holds more requests.
     rows.push(
         fleet(
             "pair-one-prefill-over-and-one-stalled-with-more-under-shedding",
@@ -917,7 +877,6 @@ fn rows() -> Vec<Row> {
         )
         .sequence(2),
     );
-    // With WEIGHING, all prefills overloaded and no open partner, placement names prefill.
     rows.push(
         fleet(
             "pair-every-prefill-over-under-a-weighing-policy-and-every-decode-down",
@@ -929,7 +888,6 @@ fn rows() -> Vec<Row> {
         .sequence(2),
     );
 
-    // A role with no worker at all names itself.
     let one_role = |name: &'static str, prefills: Vec<Member>, decodes: Vec<Member>| Cell {
         name,
         prefill_policy: BY_COUNT,

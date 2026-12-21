@@ -10,8 +10,6 @@ fn load(dp_rank: i32, running: i32, waiting: i32, usage: f64) -> SchedulerLoadSn
     }
 }
 
-/// Used tokens are the usage ratio over the capacity, rounded; the sums
-/// saturate; the proto range bounds the figure.
 #[test]
 fn a_ranks_figures_follow_the_snapshot_and_the_capacity() {
     let figures = RankFigures::of(&load(2, 3, 4, 0.25), 1_000);
@@ -39,33 +37,32 @@ fn a_ranks_figures_follow_the_snapshot_and_the_capacity() {
     assert_eq!(RankFigures::of(&load(0, 0, 0, 0.5), 0).used_tokens, 0);
 }
 
-/// A zero-filled report numbers its ranks from zero.
 #[test]
 fn rank_ids_count_from_zero() {
     assert_eq!(rank_ids(3).collect::<Vec<_>>(), vec![0, 1, 2]);
     assert_eq!(rank_ids(0).count(), 0);
 }
 
-/// The ranks a report zero-fills are the connected ones without an
-/// entry, whichever reported first; none past the count.
 #[test]
 fn the_unreported_ranks_are_the_connected_ones_without_an_entry() {
-    assert_eq!(unreported_ranks(3, &[]).collect::<Vec<_>>(), vec![0, 1, 2]);
-    assert_eq!(unreported_ranks(3, &[1]).collect::<Vec<_>>(), vec![0, 2]);
-    assert_eq!(unreported_ranks(1, &[0, 7]).count(), 0);
+    assert_eq!(
+        unreported_ranks(&[0, 1, 2], &[]).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        unreported_ranks(&[0, 1, 2], &[1]).collect::<Vec<_>>(),
+        vec![0, 2]
+    );
+    assert_eq!(unreported_ranks(&[0], &[0, 7]).count(), 0);
 }
 
-/// The entries are the asked ranks of the snapshot plus a zero-filled one
-/// per silent connected rank, sorted by rank; the aggregate counts the
-/// zero-filled ranks as idle.
 #[test]
 fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_all() {
-    // Rank 2 reported before rank 0; rank 1 connected but silent.
     let snapshot = vec![load(2, 3, 1, 0.5), load(0, 1, 0, 0.25)];
     let (entries, aggregate) = rank_entries(
         snapshot.clone(),
-        1000,
-        3,
+        |_| 1000,
+        &[0, 1, 2],
         None,
         |load, figures| {
             (
@@ -75,7 +72,7 @@ fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_al
                 false,
             )
         },
-        |rank| (rank, 0, 0, true),
+        |rank, _| (rank, 0, 0, true),
     );
     assert_eq!(
         entries,
@@ -90,22 +87,32 @@ fn the_entries_list_the_asked_ranks_zero_fill_the_rest_in_order_and_aggregate_al
         "{}",
         aggregate.avg_usage
     );
-    // Asking for one rank keeps that rank's entry alone, reported or zero-filled.
-    let (one, _) = rank_entries(snapshot.clone(), 1000, 3, Some(2), |_, f| f.dp_rank, |r| -r);
+    let (one, _) = rank_entries(
+        snapshot.clone(),
+        |_| 1000,
+        &[0, 1, 2],
+        Some(2),
+        |_, f| f.dp_rank,
+        |r, _| -r,
+    );
     assert_eq!(one, vec![2]);
-    let (silent, _) = rank_entries(snapshot, 1000, 3, Some(1), |_, f| f.dp_rank, |r| -r);
+    let (silent, _) = rank_entries(
+        snapshot,
+        |_| 1000,
+        &[0, 1, 2],
+        Some(1),
+        |_, f| f.dp_rank,
+        |r, _| -r,
+    );
     assert_eq!(silent, vec![-1]);
 }
 
-/// The mean of a per-rank figure over the entries built; zero with none.
 #[test]
 fn the_mean_of_a_figure_over_the_entries_is_zero_with_none() {
     assert_eq!(mean(std::iter::empty()), 0.0);
     assert_eq!(mean([1.0, 2.0, 6.0].into_iter()), 3.0);
 }
 
-/// The aggregate sums the ranks (saturating) and averages their usage;
-/// with no rank every figure is zero.
 #[test]
 fn the_aggregate_sums_the_ranks_and_averages_their_usage() {
     let aggregate = Aggregate::of([
@@ -146,20 +153,30 @@ fn the_aggregate_sums_the_ranks_and_averages_their_usage() {
     assert_eq!(empty.avg_usage, 0.0);
 }
 
-/// One rank read alone is that rank's entry of the full answer: a
-/// reported rank from its snapshot, a connected rank without a report
-/// zero-filled, a rank past the connected ones absent, `None` naming
-/// rank 0.
 #[test]
 fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
     let snapshot = vec![load(0, 1, 2, 0.5), load(2, 3, 4, 0.25)];
     let reported = |load: &SchedulerLoadSnapshot, figures: &RankFigures| {
         (
             figures.dp_rank,
-            Some((load.num_running_reqs, figures.waiting)),
+            figures.max_total_num_tokens,
+            Some((load.num_running_reqs, figures.waiting, figures.used_tokens)),
         )
     };
-    let unreported = |rank: i32| (rank, None);
+    let unreported = |rank: i32, max_total_num_tokens: i32| (rank, max_total_num_tokens, None);
+    let capacity = |rank: i32| match rank {
+        0 => 64_000,
+        1 => 96_000,
+        2 => 128_000,
+        _ => 0,
+    };
+    let received_at = std::time::Instant::now();
+    let measured_at = tokio::time::Instant::now();
+    let reported_meta = ReportedSample {
+        received_at,
+        age: Duration::from_millis(25),
+        measured_at,
+    };
     for dp_rank in [None, Some(0), Some(1), Some(2), Some(3)] {
         let alone = rank_entry_with_status(
             |index| {
@@ -167,23 +184,37 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
                     .iter()
                     .find(|load| u32::try_from(load.dp_rank) == Ok(index))
                     .cloned()
+                    .map(|row| RankSample {
+                        snapshot: row,
+                        waiting_uncached_tokens: None,
+                        reported: reported_meta,
+                    })
             },
-            1_000,
-            3,
+            capacity,
+            &[0, 1, 2],
+            dp_rank,
+            |sample, figures| reported(&sample.snapshot, figures),
+            unreported,
+        );
+        let (entries, _) = rank_entries(
+            snapshot.clone(),
+            capacity,
+            &[0, 1, 2],
             dp_rank,
             reported,
             unreported,
         );
-        let (entries, _) = rank_entries(snapshot.clone(), 1_000, 3, dp_rank, reported, unreported);
         assert_eq!(
             alone.map(|(entry, _)| entry),
             entries.first().copied(),
             "rank {dp_rank:?}"
         );
         assert_eq!(
-            alone.map(|(_, is_reported)| is_reported),
-            entries.first().map(|(_, figures)| figures.is_some()),
-            "reported status for rank {dp_rank:?}"
+            alone.map(|(_, meta)| meta),
+            entries
+                .first()
+                .map(|(_, _, figures)| figures.is_some().then_some(reported_meta)),
+            "sample meta for rank {dp_rank:?}"
         );
     }
 }
@@ -198,32 +229,148 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
         loads: vec![load(1, 1, 0, 0.2)],
         ..Default::default()
     };
-    let (entries, _, verified) =
-        rank_entries_verified(lone_nonzero, 1_000, 1, None, |_, f| f.dp_rank, |r| -r);
+    let (entries, _, verified) = rank_entries_verified(
+        lone_nonzero,
+        |_| 1_000,
+        &[0],
+        None,
+        |_, f| f.dp_rank,
+        |r, _| -r,
+    );
     assert_eq!(entries, vec![0, 1]);
     assert!(
         !verified,
         "placeholder rank 0 beside a non-zero lone engine must not be verified"
     );
 
-    // Atomic single-lookup status distinguishes reported ranks from placeholders.
+    let received_at = std::time::Instant::now();
+    let measured_at = tokio::time::Instant::now();
+    let sample_meta = ReportedSample {
+        received_at,
+        age: Duration::from_millis(12),
+        measured_at,
+    };
     let snapshot = [load(1, 2, 0, 0.4)];
     let lookup = |index: u32| {
         snapshot
             .iter()
             .find(|row| u32::try_from(row.dp_rank) == Ok(index))
             .cloned()
+            .map(|row| RankSample {
+                snapshot: row,
+                waiting_uncached_tokens: None,
+                reported: sample_meta,
+            })
     };
     assert_eq!(
-        rank_entry_with_status(lookup, 1_000, 2, Some(1), |_, f| f.dp_rank, |r| r),
-        Some((1, true))
+        rank_entry_with_status(
+            lookup,
+            |_| 1_000,
+            &[0, 1],
+            Some(1),
+            |_, f| f.dp_rank,
+            |r, _| r
+        ),
+        Some((1, Some(sample_meta)))
     );
     assert_eq!(
-        rank_entry_with_status(lookup, 1_000, 2, Some(0), |_, f| f.dp_rank, |r| r),
-        Some((0, false))
+        rank_entry_with_status(
+            lookup,
+            |_| 1_000,
+            &[0, 1],
+            Some(0),
+            |_, f| f.dp_rank,
+            |r, _| r
+        ),
+        Some((0, None))
     );
     assert_eq!(
-        rank_entry_with_status(lookup, 1_000, 2, Some(2), |_, f| f.dp_rank, |r| r),
+        rank_entry_with_status(
+            lookup,
+            |_| 1_000,
+            &[0, 1],
+            Some(2),
+            |_, f| f.dp_rank,
+            |r, _| r
+        ),
         None
     );
+    assert_eq!(
+        rank_entry_with_status(
+            |_| None,
+            |_| 1_000,
+            &[1],
+            Some(1),
+            |_, f| f.dp_rank,
+            |r, _| r
+        ),
+        Some((1, None))
+    );
+    assert_eq!(
+        rank_entry_with_status(|_| None, |_| 1_000, &[1], None, |_, f| f.dp_rank, |r, _| r),
+        Some((1, None))
+    );
+    assert_eq!(
+        rank_entry_with_status(
+            |_| None,
+            |_| 1_000,
+            &[1],
+            Some(0),
+            |_, f| f.dp_rank,
+            |r, _| r
+        ),
+        None
+    );
+}
+
+#[test]
+fn rank_windows_keys_configured_and_handshake_limits_by_managed_rank_id() {
+    use engine_zmq_client::{
+        mock_engine::default_ready_response, protocol::handshake::EngineCoreReadyResponse, EngineId,
+    };
+
+    let lone = [ConnectedEngine {
+        engine_id: EngineId::from_engine_index(1),
+        ready_response: EngineCoreReadyResponse {
+            data_parallel_rank: 0,
+            max_num_seqs: 48,
+            ..default_ready_response()
+        },
+    }];
+    assert_eq!(rank_windows(&lone, 64, 1), BTreeMap::from([(1, 64)]));
+    assert_eq!(rank_windows(&lone, 0, 1), BTreeMap::from([(1, 48)]));
+
+    let duplicate = [
+        ConnectedEngine {
+            engine_id: EngineId::from(b"dup-a"),
+            ready_response: EngineCoreReadyResponse {
+                data_parallel_rank: 1,
+                max_num_seqs: 32,
+                ..default_ready_response()
+            },
+        },
+        ConnectedEngine {
+            engine_id: EngineId::from(b"dup-b"),
+            ready_response: EngineCoreReadyResponse {
+                data_parallel_rank: 1,
+                max_num_seqs: 64,
+                ..default_ready_response()
+            },
+        },
+    ];
+    assert_eq!(
+        rank_windows(&duplicate[..1], 0, 1),
+        BTreeMap::from([(1, 32)])
+    );
+    assert_eq!(rank_windows(&duplicate, 0, 1), BTreeMap::from([(1, 0)]));
+    assert_eq!(rank_windows(&duplicate, 64, 2), BTreeMap::from([(1, 32)]));
+    assert_eq!(rank_windows(&duplicate, 64, 1), BTreeMap::from([(1, 64)]));
+
+    let indexed_first = [lone[0].clone(), duplicate[1].clone()];
+    let opaque_first = [duplicate[1].clone(), lone[0].clone()];
+    assert_eq!(
+        rank_windows(&indexed_first, 0, 1),
+        BTreeMap::from([(1, 48)])
+    );
+    assert_eq!(rank_windows(&opaque_first, 0, 1), BTreeMap::from([(1, 48)]));
 }

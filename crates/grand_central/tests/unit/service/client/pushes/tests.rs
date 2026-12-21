@@ -3,7 +3,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicUsize, Ordering::Relaxed},
-        Arc,
+        mpsc, Arc,
     },
     time::{Duration, Instant},
 };
@@ -12,7 +12,7 @@ use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::time::timeout;
 use tokio_stream::StreamExt as _;
 
-use super::apply_pushes;
+use super::{apply_pushes, PushReader};
 use crate::{
     document::{
         operator::{
@@ -24,7 +24,7 @@ use crate::{
     engine::InProcess,
     service::{
         client::tests::Peer,
-        proto::{controller_frame, gateway_frame, Hello, SpecAck, SpecPush},
+        proto::{controller_frame, gateway_frame, Hello, ModelHashing, SpecAck, SpecPush},
         protocol::{settings_digest, SpecState},
     },
     stages::StageRegistry,
@@ -35,15 +35,11 @@ mod lost;
 mod redial;
 
 const WAIT: Duration = Duration::from_secs(5);
-/// A term at the floor of a peer's session.
 const TERM: u64 = 4;
-/// `RANDOM` as JSON writes it.
 const RANDOM_JSON: &str = r#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"filter":["healthy"],"pick":"random"}}}"#;
-/// A document the stock stages refuse.
 const NO_SUCH_PICKER: &str =
     "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: no-such-picker\n";
 
-/// `document` as the stock stages validate it under the number `line`.
 fn validated(document: &str, line: u64) -> AppliedSpec {
     let mut read = Format::Yaml
         .read(document.as_bytes())
@@ -56,14 +52,11 @@ fn digest_of(document: &str) -> Option<Digest> {
     validated(document, 1).digest()
 }
 
-/// The number and the digest of the document `engine` runs.
 fn runs(engine: &InProcess) -> (u64, Option<Digest>) {
     let spec = engine.spec();
     (spec.generation(), spec.digest())
 }
 
-/// What `engine`'s page shows of its spec: the generation it runs, the
-/// documents it put in force and the documents refused.
 fn counted(engine: &InProcess) -> (u64, u64, u64) {
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -81,7 +74,6 @@ fn counted(engine: &InProcess) -> (u64, u64, u64) {
     )
 }
 
-/// A push of `document` under `generation`, as the member of a frame.
 fn member(generation: u64, document: &[u8], format: &str) -> controller_frame::Frame {
     controller_frame::Frame::Spec(SpecPush {
         generation,
@@ -91,13 +83,10 @@ fn member(generation: u64, document: &[u8], format: &str) -> controller_frame::F
     })
 }
 
-/// The controller pushes `document` under `generation` on `peer`'s session.
 fn push(peer: &Peer, generation: u64, document: &[u8], format: &str) {
     peer.controller(TERM, Some(member(generation, document, format)));
 }
 
-/// The session's next frame, which is the reader's answer, read while
-/// `reading` is polled: the reader never ends.
 async fn answered(peer: &mut Peer, mut reading: impl Future<Output = ()> + Unpin) -> SpecAck {
     let next = async {
         tokio::select! {
@@ -128,8 +117,6 @@ fn refused(generation: u64, error: &str) -> SpecAck {
     }
 }
 
-/// A pushed document runs under the engine's next number, whatever its bytes write and whatever
-/// number it was pushed under. The document the engine runs already is taken, not applied again.
 #[tokio::test]
 async fn a_pushed_document_runs_under_the_engines_own_number_and_is_answered() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -149,7 +136,6 @@ async fn a_pushed_document_runs_under_the_engines_own_number_and_is_answered() {
     assert_eq!(puts.load(Relaxed), 1);
     assert_eq!(counted(&engine), (2, 2, 0), "the engine's number, not 7");
 
-    // The controller starts again: its number is 1, its document the same.
     push(&peer, 1, RANDOM.as_bytes(), "yaml");
     assert_eq!(answered(&mut peer, &mut reading).await, taken(1));
     push(&peer, 2, RANDOM_JSON.as_bytes(), "json");
@@ -158,7 +144,6 @@ async fn a_pushed_document_runs_under_the_engines_own_number_and_is_answered() {
     assert_eq!(puts.load(Relaxed), 1, "nothing was applied again");
     assert_eq!(counted(&engine), (2, 2, 0), "neither result");
 
-    // Another document under a number the controller used before.
     push(&peer, 1, LEAST_LOAD.as_bytes(), "yaml");
     assert_eq!(answered(&mut peer, &mut reading).await, taken(1));
     assert_eq!(runs(&engine), (3, digest_of(LEAST_LOAD)));
@@ -166,8 +151,6 @@ async fn a_pushed_document_runs_under_the_engines_own_number_and_is_answered() {
     assert_eq!(counted(&engine), (3, 3, 0));
 }
 
-/// A push the document's pass refuses is answered refused in the pass's own words, and the
-/// document before stands. The engine counts each such push as one document refused.
 #[tokio::test]
 async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stands() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -202,8 +185,6 @@ async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stan
     );
     assert_eq!(counted(&engine), (1, 1, 3), "three refused by the pass");
 
-    // A document the pass takes, which the host's own apply refuses: this host refuses with no
-    // engine apply, so the engine counts nothing for it.
     push(&peer, 12, RANDOM.as_bytes(), "yaml");
     let said = refused(
         12,
@@ -215,7 +196,6 @@ async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stan
     assert_eq!(counted(&engine), (1, 1, 3), "the host asked no apply");
 }
 
-/// The hello the link states on its next session.
 async fn next_hello(peer: &mut Peer) -> Hello {
     drop(peer.redial(1));
     let hello = timeout(WAIT, peer.reports.next()).await.expect("a hello");
@@ -254,8 +234,6 @@ async fn a_hello_after_a_refused_push_states_the_digest_of_the_document_that_sta
     assert_eq!(hello.settings_digest, running(RANDOM));
 }
 
-/// A host that refused its first push runs its own document, so its hello states that document
-/// and never matches a controller's digest for a peer that has applied nothing.
 #[tokio::test]
 async fn a_hello_after_a_refused_first_push_states_the_document_the_host_runs() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -277,7 +255,6 @@ async fn a_hello_after_a_refused_first_push_states_the_document_the_host_runs() 
     assert_ne!(hello.settings_digest, unapplied);
 }
 
-/// A document the host puts in force itself after a push is the one its next hello states.
 #[tokio::test]
 async fn a_hello_states_a_document_the_host_applied_after_the_last_push() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -299,7 +276,6 @@ async fn a_hello_states_a_document_the_host_applied_after_the_last_push() {
     assert_eq!(hello.settings_digest, running(LEAST_LOAD));
 }
 
-/// A link whose host never named its breaker settings states no digest, engine or not.
 #[tokio::test]
 async fn a_hello_states_no_digest_until_the_breaker_settings_are_named() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -318,8 +294,6 @@ async fn a_hello_states_no_digest_until_the_breaker_settings_are_named() {
     assert_eq!(next_hello(&mut peer).await.settings_digest, running(RANDOM));
 }
 
-/// A host's judge (`StageRegistry::judged_by`) is asked ahead of the validator. A document it
-/// refuses is answered refused in the judge's words, and the engine's document stays.
 #[tokio::test]
 async fn a_push_the_hosts_judge_refuses_is_answered_in_the_judges_words() {
     use crate::{
@@ -327,7 +301,6 @@ async fn a_push_the_hosts_judge_refuses_is_answered_in_the_judges_words() {
         stages::StageRegistry,
     };
 
-    // A host that runs no picker at random.
     let judge = |document: &PolicySpec| {
         let mut profiles = document.profiles.values();
         if profiles.any(|profile| profile.pick == "random".into()) {
@@ -362,9 +335,6 @@ async fn a_push_the_hosts_judge_refuses_is_answered_in_the_judges_words() {
     assert_eq!((runs(&engine).0, puts.load(Relaxed)), (2, 1));
 }
 
-/// A reader that starts behind a push reads that push first: a host spawns its reader behind its
-/// link's first session. The host is handed the document by value; the reader's future crosses
-/// threads where the host's own call does.
 #[tokio::test]
 async fn a_reader_that_starts_behind_a_push_reads_it_and_hands_the_document_on() {
     fn crosses_threads<T: Send>(_: &T) {}
@@ -395,9 +365,6 @@ async fn a_reader_that_starts_behind_a_push_reads_it_and_hands_the_document_on()
     assert_eq!(runs(&engine), (2, digest_of(RANDOM)));
 }
 
-/// One host under `catalog` whose controller pushes `text` under the
-/// number 3: the answer its reader gives the push, how often its apply
-/// ran, and the number its engine runs behind the answer.
 async fn pushed_under(catalog: Arc<StageRegistry>, text: &str) -> (SpecAck, usize, u64) {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
     let puts = AtomicUsize::new(0);
@@ -413,15 +380,14 @@ async fn pushed_under(catalog: Arc<StageRegistry>, text: &str) -> (SpecAck, usiz
     (answer, puts.load(Relaxed), runs(&engine).0)
 }
 
-/// A host whose catalog does not say that it keys a request by the request's own binding refuses a
-/// sessions rule beside a request-fact match on one of two bindings; the document it ran stands.
 #[tokio::test]
 async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
     use crate::{document::spec::SpecError, tests::logs::CapturedLogs};
 
-    const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n\
+    const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n  \
+        routing_key: {sources: [{header: x-talk}]}\n\
         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
-        sessions: {sticky: {sticky_header: x-talk}}\n\
+        sessions: {sticky: {issue_session_id: true}}\n\
         bindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  \
         sessions: sticky\n- profile: default\n";
     const REFUSAL: &str = "bindings[1].sessions: a sessions key chosen by a fact of the request \
@@ -429,7 +395,6 @@ async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
         same model";
     let one_key = format!("{RULED}  sessions: sticky\n");
 
-    // The lines this thread logs: each reader below is polled on it.
     let logs = CapturedLogs::start();
     let warned = || {
         logs.text()
@@ -437,40 +402,37 @@ async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
             .count()
     };
 
-    // The refusal is the validator's, as not in this build: it names the later binding's rule, and
-    // the place of the earlier binding. Such a host may read a key's sources by the model, and
-    // would read none there.
+    let issuing = Arc::new(StageRegistry::builtin().issuing_session_ids());
     let read = Format::Yaml
         .read(RULED.as_bytes())
         .expect("the fixture reads");
     assert!(matches!(
-        AppliedSpec::validate_in(&read, &stock(), &[]),
+        AppliedSpec::validate_in(&read, &issuing, &[]),
         Err(SpecError::NotAlikeInBuild { path, other: 0, .. }) if path == "bindings[1].sessions"
     ));
 
     let kept = (refused(3, REFUSAL), 0, 1);
-    let ran = pushed_under(stock(), RULED).await;
+    let ran = pushed_under(Arc::clone(&issuing), RULED).await;
     assert_eq!(ran, kept, "the document it ran stands");
     assert_eq!(warned(), 1, "one warning");
 
-    let by_binding = Arc::new(StageRegistry::builtin().keying_by_binding());
+    let by_binding = Arc::new(
+        StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding(),
+    );
     assert_eq!(pushed_under(by_binding, RULED).await, (taken(3), 1, 2));
-    // The rule on both bindings: one key, under a host that says no word.
-    assert_eq!(pushed_under(stock(), &one_key).await, (taken(3), 1, 2));
+    assert_eq!(pushed_under(issuing, &one_key).await, (taken(3), 1, 2));
     assert_eq!(warned(), 1, "and no second one");
 }
 
-/// A document whose admission writes `share: auto` and takes requests, as
-/// a controller that takes one pushes it.
 const AUTO: &str = "apiVersion: smg.policy/v1\n\
     profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
     admissions:\n  shared:\n    share: auto\n    rate_limits:\n    \
     - by: admission\n      requests_per_minute: 600\n\
     bindings:\n- profile: default\n  admission: shared\n";
 
-/// One host under `catalog` whose controller pushes `text` under the number 3 and states no count:
-/// whether its engine awaits a count of hosts behind the push that it took. The welcome tells a
-/// grace period, so the link's wait for a first count outlasts the case.
+/// The welcome tells a grace period, so the link's wait for a first count outlasts the case.
 async fn awaits_under(catalog: Arc<StageRegistry>, text: &str) -> bool {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
     let mut peer = Peer::patient(1);
@@ -484,8 +446,6 @@ async fn awaits_under(catalog: Arc<StageRegistry>, text: &str) -> bool {
     engine.awaits_hosts()
 }
 
-/// A host whose catalog does not say that it states a count of hosts takes a pushed [`AUTO`] as one
-/// host alone and awaits no count; a host that says the word awaits the first count.
 #[tokio::test]
 async fn a_host_that_states_no_count_of_hosts_takes_a_pushed_share_of_auto_as_one_host() {
     let unwritten = AUTO.replace("    share: auto\n", "");
@@ -497,15 +457,10 @@ async fn a_host_that_states_no_count_of_hosts_takes_a_pushed_share_of_auto_as_on
     }
 }
 
-/// A host that started under its controller's own document, pushed to it twice, in three shapes:
-/// the second push is the document that the engine runs, and nothing is applied.
 #[tokio::test]
 async fn a_hosts_own_document_pushed_to_it_follows_the_count_where_its_start_stood_alone() {
     let numbered = AUTO.replace("share: auto", "share: 0.5");
     assert_ne!(numbered, AUTO, "the fixture writes the word");
-    // The document, whether the reader's stages state the count, and whether the first push is put
-    // in force. Under `AUTO` only a reader whose stages state the count changes it: the start read
-    // `auto` as one host alone. A document whose admission writes a number has no `auto`.
     let shapes = [
         (AUTO, true, true),
         (AUTO, false, false),
@@ -541,8 +496,6 @@ async fn a_hosts_own_document_pushed_to_it_follows_the_count_where_its_start_sto
     }
 }
 
-/// The count of hosts that `engine`'s page shows as stated to it, and 0
-/// where it shows none.
 fn hosts(engine: &InProcess) -> u64 {
     let mut page = String::new();
     engine.render_series(&mut page);
@@ -552,8 +505,6 @@ fn hosts(engine: &InProcess) -> u64 {
     shown.map_or(0, |count| count.parse().expect("a count"))
 }
 
-/// Polls `reading` until `engine`'s page shows `count` hosts: the reader
-/// never ends.
 async fn stated(engine: &InProcess, count: u64, mut reading: impl Future<Output = ()> + Unpin) {
     let shown = async {
         while hosts(engine) != count {
@@ -566,9 +517,6 @@ async fn stated(engine: &InProcess, count: u64, mut reading: impl Future<Output 
     timeout(WAIT, shown).await.expect("the count in time");
 }
 
-/// The reader states the controller's count of gateways to the engine as its count of hosts: first
-/// the count the link read ahead of it, then each a frame tells. A frame that states none leaves
-/// the count before as it stands.
 #[tokio::test]
 async fn the_reader_states_the_controllers_count_of_gateways_to_the_engine() {
     use std::cell::Cell;
@@ -579,7 +527,6 @@ async fn the_reader_states_the_controllers_count_of_gateways_to_the_engine() {
     peer.read_hello().await;
     let link = peer.link.clone();
 
-    // A count that the link reads ahead of the reader's start.
     peer.counting(TERM, 3, None);
     let read = async {
         while *link.gateways().borrow() != 3 {
@@ -594,24 +541,19 @@ async fn the_reader_states_the_controllers_count_of_gateways_to_the_engine() {
     }));
     stated(&engine, 3, &mut reading).await;
 
-    // A frame with no member tells the next one.
     peer.counting(TERM, 4, None);
     stated(&engine, 4, &mut reading).await;
 
-    // A push that states none: the count before stands at its put.
     push(&peer, 7, RANDOM.as_bytes(), "yaml");
     assert_eq!(answered(&mut peer, &mut reading).await, taken(7));
     assert_eq!((at_the_put.get(), hosts(&engine)), (4, 4));
 
-    // A push that states a count: its document is put under that count.
     let pushed = member(8, LEAST_LOAD.as_bytes(), "yaml");
     peer.counting(TERM, 5, Some(pushed));
     assert_eq!(answered(&mut peer, &mut reading).await, taken(8));
     assert_eq!((at_the_put.get(), hosts(&engine)), (5, 5));
 }
 
-/// A gateway that held a count keeps it where a new leader states none: its engine awaits nothing.
-/// The new leader's first count takes the place of that one.
 #[tokio::test]
 async fn a_gateway_that_held_a_count_keeps_it_where_a_new_leader_states_none() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -632,8 +574,6 @@ async fn a_gateway_that_held_a_count_keeps_it_where_a_new_leader_states_none() {
     engine.upkeep(Instant::now());
     assert!(!engine.awaits_hosts());
 
-    // A later term: the link's next session stands under it, and a leader's frames state no count
-    // for one grace period behind its take.
     let later = TERM + 1;
     peer.controller(later, None);
     let read = async {
@@ -645,7 +585,6 @@ async fn a_gateway_that_held_a_count_keeps_it_where_a_new_leader_states_none() {
     drop(peer.redial(1));
     peer.read_hello().await;
 
-    // Its welcome stated no count, and its push states none.
     let slower = AUTO.replace("600", "300");
     peer.controller(later, Some(member(7, slower.as_bytes(), "yaml")));
     assert_eq!(answered(&mut peer, &mut reading).await, taken(7));
@@ -656,9 +595,6 @@ async fn a_gateway_that_held_a_count_keeps_it_where_a_new_leader_states_none() {
     stated(&engine, 2, &mut reading).await;
 }
 
-/// Under a controller of a build before the count field the engine takes a pushed [`AUTO`] as one
-/// host alone and awaits nothing. Reverse:
-/// `a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it`.
 #[tokio::test]
 async fn a_gateway_under_a_controller_that_states_no_count_is_one_host_from_its_welcome() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -677,10 +613,8 @@ async fn a_gateway_under_a_controller_that_states_no_count_is_one_host_from_its_
     assert!(!engine.awaits_hosts(), "one host alone awaits nothing");
 }
 
-/// One poll of `reading`, the reader of the pushes, which never ends. A
-/// case under a paused clock reads the link's own word first and polls the
-/// reader once behind it: a wait that polls the reader in a loop holds the
-/// clock, so no timeout would end it.
+/// A case under a paused clock polls the reader once, behind the link's own word: a wait that polls
+/// the reader in a loop holds the clock, so no timeout ends it.
 async fn polled(reading: &mut (impl Future<Output = ()> + Unpin)) {
     tokio::select! {
         biased;
@@ -689,8 +623,6 @@ async fn polled(reading: &mut (impl Future<Output = ()> + Unpin)) {
     }
 }
 
-/// A controller that holds no count yet states 0 in its welcome: the engine takes a pushed [`AUTO`]
-/// and awaits the count while that session stands, however long: no time makes it one host.
 #[tokio::test(start_paused = true)]
 async fn a_gateway_awaits_the_count_of_a_controller_that_holds_none_yet() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -722,8 +654,6 @@ async fn a_gateway_awaits_the_count_of_a_controller_that_holds_none_yet() {
     assert!(!engine.awaits_hosts());
 }
 
-/// A controller that left ahead of its first count: the engine awaits one for a grace period more,
-/// then takes the whole as one host, so no outage of a controller keeps a request out for good.
 #[tokio::test(start_paused = true)]
 async fn a_gateway_whose_controller_left_ahead_of_a_count_is_one_host_a_grace_period_later() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -752,4 +682,106 @@ async fn a_gateway_whose_controller_left_ahead_of_a_count_is_one_host_a_grace_pe
     assert_eq!(hosts(&engine), 1, "the reader states it at its next poll");
     engine.upkeep(Instant::now());
     assert!(!engine.awaits_hosts(), "one host alone awaits nothing");
+}
+
+#[test]
+fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("a single-blocking-thread runtime");
+    runtime.block_on(async {
+        let hashing = |block_size| {
+            vec![ModelHashing {
+                model: "model-a".to_owned(),
+                block_size,
+                ..ModelHashing::default()
+            }]
+        };
+        let old_peer = Peer::hashing(1, hashing(256));
+        let new_peer = Peer::hashing(1, hashing(64));
+        old_peer.counting(TERM, 1, Some(member(7, &with_line(RANDOM, 3), "yaml")));
+        new_peer.counting(TERM, 4, None);
+        let mut seen = old_peer.link.spec_pushes();
+        timeout(WAIT, seen.next())
+            .await
+            .expect("the push arrives in time")
+            .expect("the link holds the push");
+        let mut new_counts = new_peer.link.gateways();
+        timeout(WAIT, async {
+            while *new_counts.borrow_and_update() != 4 {
+                new_counts.changed().await.expect("the new link stands");
+            }
+        })
+        .await
+        .expect("the new link reads its gateway count");
+        assert_eq!(*old_peer.link.gateways().borrow(), 1);
+
+        let engine: &'static InProcess =
+            Box::leak(Box::new(InProcess::new(validated(LEAST_LOAD, 1))));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx
+            .recv_timeout(WAIT)
+            .expect("blocker occupies the blocking thread");
+
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let old_reader = PushReader::start(
+            old_peer.link.clone(),
+            engine,
+            StageRegistry::builtin(),
+            Vec::new(),
+            move |_, _| {
+                let _ = ran_tx.send(());
+                Ok(())
+            },
+        );
+        assert_eq!(engine.affinity().block_size("model-a"), Some(256));
+        drop(old_reader);
+
+        let new_reader = PushReader::start(
+            new_peer.link.clone(),
+            engine,
+            StageRegistry::builtin(),
+            Vec::new(),
+            |_, spec| engine.apply(spec),
+        );
+        assert_eq!(engine.affinity().block_size("model-a"), Some(64));
+
+        // Release the blocking thread without yielding so the retired reader runs its first poll
+        // before the supervisor signals shutdown.
+        let _ = release_tx.send(());
+        ran_rx
+            .recv_timeout(WAIT)
+            .expect("the retired reader polled its loop");
+        assert_eq!(
+            engine.affinity().block_size("model-a"),
+            Some(64),
+            "a delayed retired push reader must not rebind affinity to the old link"
+        );
+        assert_eq!(
+            hosts(engine),
+            1,
+            "the retired reader wrote its own gateway count before shutdown"
+        );
+
+        blocker.await.expect("blocker exits");
+        let _ = timeout(WAIT, async {
+            while hosts(engine) != 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            hosts(engine),
+            4,
+            "a replacement push reader must restore its gateway count after a retired reader runs"
+        );
+        new_reader.stop().await;
+    });
 }

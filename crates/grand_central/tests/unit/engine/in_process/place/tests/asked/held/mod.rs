@@ -1,8 +1,3 @@
-//! Controller tickets travel only on sessions that accept them. When a first ask gets no
-//! answer, the host can issue its own ticket for a priority it holds. Local tickets stay off
-//! the wire and out of the link's record of released tickets. The scheduler's `refusal`
-//! block can accompany a local ticket or a local shed at the admission cap.
-
 use serde_json::json;
 
 use super::*;
@@ -27,20 +22,18 @@ mod own_counts;
 mod own_ticket;
 mod pauses;
 mod refusal_block;
+mod resized;
 mod room;
 mod waits;
 mod would_refuse;
 
 /// Controller ticket from term 3.
 const TICKET: u64 = (3 << 32) | 1;
-/// The wait a queue states is left.
 const LEFT: Duration = Duration::from_secs(30);
 /// The local scheduler's fixed retry hint in seconds.
 const HINT: u16 = 7;
-/// The highest band the host's own admission holds.
 const TOP: i32 = 9;
 
-/// `own` enables local admission with the fixed retry hint `HINT`.
 fn holding(own: bool) -> InProcess {
     if own {
         return holds(admitting("enforce"));
@@ -89,7 +82,6 @@ fn queued_for(ticket: u64, left: Duration) -> Answer {
     })
 }
 
-/// A controller's queue under the ticket `ticket`, with [`LEFT`] to wait.
 fn queued(ticket: u64) -> Answer {
     queued_for(ticket, LEFT)
 }
@@ -115,7 +107,6 @@ pub(super) fn given_up(ticket: u64, reason: Reason) -> Frame {
     })
 }
 
-/// Raising the term lets the test wait until the link's reader has taken the turns frame.
 async fn turned(host: &Host, peer: &Peer, tickets: &[u64]) {
     let term = host.link.term_floor() + 1;
     let turns = proto::Turns {
@@ -130,7 +121,7 @@ async fn turned(host: &Host, peer: &Peer, tickets: &[u64]) {
     timeout(PATIENCE, read).await.expect("the reader took it");
 }
 
-/// Choose a term above the link's floor so reaching it confirms the reader took the frame.
+/// Pass a term above the link's floor: one it already reached confirms nothing.
 async fn read_to(host: &Host, term: u64) {
     let read = async {
         while host.link.term_floor() < term {
@@ -140,7 +131,6 @@ async fn read_to(host: &Host, term: u64) {
     timeout(PATIENCE, read).await.expect("the reader took it");
 }
 
-/// `told` must queue the request with a ticket the host can hold.
 async fn held(host: &Host, peer: &mut Peer, request: &PlaceRequest<'_>, told: Answer) -> Ticket {
     let (_, asked) = host.asked(peer, request, told).await;
     assert!(asked.refused(), "a queue is the request's answer");
@@ -227,7 +217,6 @@ async fn a_turn_told_ahead_of_its_answer_is_kept_for_the_ticket() {
     assert_eq!(turn, Ok(Turn::Now));
 }
 
-/// Releasing an unclaimed ticket keeps it from blocking the controller's queue.
 #[tokio::test(start_paused = true)]
 async fn a_host_that_holds_no_request_gives_its_controllers_ticket_up() {
     let mut peer = Peer::speaking(8, 3);
@@ -290,6 +279,7 @@ async fn a_ticket_given_up_is_said_to_its_controller_once() {
 }
 
 /// On host timeout use the bound admission's retry range, or one second without an admission.
+/// The word to the controller is `Expired`: only this reason tells it that the wait ran out.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_past_its_longest_wait_is_refused_and_given_up() {
     for (own, hint) in [(true, HINT), (false, 1)] {
@@ -302,11 +292,10 @@ async fn a_ticket_past_its_longest_wait_is_refused_and_given_up() {
             retry_after_secs: hint,
         };
         assert_eq!(host.engine.turn(ticket).await, waited);
-        assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+        assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
     }
 }
 
-/// Renumbering cannot restart the wait measured from the first answer.
 #[tokio::test(start_paused = true)]
 async fn a_queue_under_another_number_waits_no_longer_than_the_first() {
     let mut peer = Peer::speaking(8, 3);
@@ -328,7 +317,7 @@ async fn a_queue_under_another_number_waits_no_longer_than_the_first() {
     assert!(began.elapsed() < 2 * LEFT, "the first ticket's wait");
     assert_eq!(
         report(&mut peer).await,
-        given_up(TICKET + 1, Reason::Abandoned)
+        given_up(TICKET + 1, Reason::Expired)
     );
     assert_eq!(host.engine.turn(first).await, Turn::Now, "on file no more");
 }
@@ -362,8 +351,6 @@ async fn a_shed_answered_to_a_stated_ticket_gives_it_up_by_name() {
     assert_eq!(host.engine.turn(ticket).await, Turn::Now);
 }
 
-/// If columns change to invalid lengths, forget the stated ticket. Release the queue's ticket
-/// only if it is a controller ticket.
 #[tokio::test(start_paused = true)]
 async fn a_queue_the_hosts_engine_declines_is_given_up_with_the_stated_ticket() {
     let mut peer = Peer::speaking(8, 3);
@@ -438,7 +425,6 @@ async fn a_turn_of_a_ticket_the_host_let_go_is_kept_for_nobody() {
     );
 }
 
-/// An unfiled ticket's release must also discard any turn that arrived before the answer.
 #[tokio::test(start_paused = true)]
 async fn a_turn_of_a_ticket_given_up_unfiled_takes_no_place() {
     let mut peer = Peer::speaking(8, 3);
@@ -476,7 +462,6 @@ async fn a_turn_the_link_has_no_room_to_keep_ends_its_session() {
     );
 }
 
-/// A valid request queued without a controller number leaves its stated ticket on file for upkeep.
 #[tokio::test(start_paused = true)]
 async fn a_queue_of_no_controllers_number_leaves_the_stated_ticket_to_the_upkeep() {
     let mut peer = Peer::speaking(8, 3);
@@ -504,7 +489,6 @@ async fn a_queue_of_no_controllers_number_leaves_the_stated_ticket_to_the_upkeep
     assert!(silent(&mut peer), "the upkeep says no word");
 }
 
-/// Close spares tickets already at their turn. Only a new shed counts as a local refusal here.
 #[tokio::test(start_paused = true)]
 async fn the_close_ends_a_controllers_ticket_and_gives_it_up() {
     let mut peer = Peer::speaking(8, 3);
@@ -547,7 +531,6 @@ async fn the_close_ends_a_controllers_ticket_and_gives_it_up() {
     );
 }
 
-/// Ending a controller ticket warrants a close log even without local admission.
 #[tokio::test(start_paused = true)]
 async fn a_close_is_said_where_it_ends_a_controllers_ticket_alone() {
     let mut peer = Peer::speaking(8, 3);
@@ -564,8 +547,6 @@ async fn a_close_is_said_where_it_ends_a_controllers_ticket_alone() {
     assert!(silent(&mut peer), "a later close says no word");
 }
 
-/// Use for the first timed wait after an unanswered ask without a retry time.
-/// The one-second pause is independent of the host's wait and the ticket's retry hint.
 async fn asks_again_a_second_on(host: &Host, kept: Ticket) {
     let began = tokio::time::Instant::now();
     assert_eq!(host.engine.turn(kept).await, Turn::Now);
@@ -575,7 +556,6 @@ async fn asks_again_a_second_on(host: &Host, kept: Ticket) {
     assert!((second..hint).contains(&waited), "a second on: {waited:?}");
 }
 
-/// Zero wait rules out retry even on a new session. Close prevents keeping a ticket after `Busy`.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_no_later_ask_would_mend_is_given_up_and_the_host_decides() {
     let mut peer = Peer::speaking(8, 3);
@@ -598,7 +578,6 @@ async fn a_ticket_no_later_ask_would_mend_is_given_up_and_the_host_decides() {
     }
     assert!(silent(&mut peer), "a placement let go tells nothing");
 
-    // Here the link reports no session before checking the wait. The release waits for reconnect.
     let unasked = TICKET + 2;
     {
         let ticket = held(&host, &mut peer, &host.request(), queued(unasked)).await;
@@ -662,7 +641,6 @@ async fn the_frame_states_a_controllers_ticket_over_a_session_that_takes_one() {
     assert_eq!(stated(3, LeaseId::OWN | 1).await, None, "the host's own");
 }
 
-/// Only an ask advertising that its host holds requests qualifies for a controller ticket.
 #[tokio::test(start_paused = true)]
 async fn each_ask_says_whether_its_host_holds_requests() {
     let mut peer = Peer::speaking(8, 3);
@@ -676,7 +654,6 @@ async fn each_ask_says_whether_its_host_holds_requests() {
     assert!(!none.frame(&mut peer, &none.request()).holds_requests);
 }
 
-/// The controller counts its own shed, so the host must leave it out of local refusals.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_shed_at_an_admissions_cap_reads_its_name() {
     let mut peer = Peer::new(2);

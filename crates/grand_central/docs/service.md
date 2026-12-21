@@ -595,12 +595,14 @@ It builds the protocol and the clients, and no part of the controller.
 
 - It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
 
-- So it hashes a prompt by the spec's `view.block_size`, or by 16 tokens where the spec states none.
-  Set that field to the size of your workers' cache blocks.
-  With another size no block of a prompt matches the service's index of cache events, for any stage.
+- When `view.block_size` is unset, it hashes by the model's size as the service told it last, or by 16 tokens where the service told none.
+  An explicit `view.block_size` still wins.
 
-- The service's leader writes one warning for each model whose block size of record is not the spec's, with both sizes.
-  It writes one more where either size moves, and none under a spec that reads no block of a prompt.
+- The service tells the sizes in `Welcome.hashing`, and again within a tenth of the grace period of a size it learns, corrects or drops.
+  A gateway of an earlier release reads neither, and hashes by `view.block_size` or by 16 tokens.
+
+- When `view.block_size` is set explicitly, the service's leader warns once per model whose block size of record differs, naming both sizes.
+  It warns again when either size moves, and not when `view.block_size` is unset or the spec reads no block.
 
 - A model's size of record is the widest that its workers' stored blocks stated.
   It is dropped when the model's last cache-event stream at the service ends.
@@ -899,7 +901,7 @@ It builds the protocol and the clients, and no part of the controller.
 - It dials and asks `Leader`, opens a session and sends one decision at a time.
 
 - It reads the session's frames at each report: a pushed spec leaves the stream's window then.
-  Its `Hello` says no `reads_counts`, so a controller sends it no count frame.
+  Its `Hello` says no `reads_counts`, so a controller sends it no count frame and no `HashingPush`.
   A client that reports nothing reads none.
   A gateway that stays holds a `Link`, which reads every frame.
 
@@ -970,8 +972,11 @@ The call takes no principal.
 
 - Start with `Hello` naming the caller and a protocol range containing 2 or 3.
 
-- `Welcome` returns identity, limits and the spec generation in force, 0 where the controller runs none.
-  It leaves needs and hashing unset.
+- `Welcome` returns identity, limits, the spec generation in force (0 where the controller runs none) and each model's block size of record in `hashing`.
+  It leaves `needs` unset.
+
+- A size of record that moves behind the `Welcome` is told again in a `HashingPush` (`ControllerFrame.hashing`), the list whole, within a tenth of the grace period.
+  It goes to a session whose `Hello` sets `reads_counts`, and a reader that knows no such frame reads past it.
 
 - A new session replaces the earlier one for that gateway.
   Hello can restore vetoes.

@@ -1,10 +1,3 @@
-//! For estimated uncached tokens, subtract the longest cached prefix in whole blocks from
-//! the prompt length. Only the request's prefill list contributes because prefills compute
-//! the prompt. With or without items, reuse the call's one estimate on `decode_again`,
-//! including for the binding's canary. An explicit worker target bypasses estimation.
-//! Storing an unrelated prompt in the model's cache index before the first lookup makes
-//! the list's table cover that prefill on both reads.
-
 use std::cell::Cell;
 
 use kv_index::ChainIndex;
@@ -25,8 +18,6 @@ const BOUND: Bounds<u32> = Bounds {
     max: None,
 };
 
-/// The cold binding restricts all three lists to gold workers. Its decode profile name
-/// distinguishes it from the stock binding, which has no label constraint.
 fn cold_prompts_document() -> PolicySpec {
     let mut document = fewest(DecodePick::AfterPrefill);
     document.generation = 1;
@@ -44,7 +35,6 @@ fn cold_prompts_document() -> PolicySpec {
     document
 }
 
-/// For `pd-pair` the prefill profile name identifies the cold binding.
 fn cold_pairs_document() -> PolicySpec {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
@@ -84,8 +74,6 @@ fn asked<'a>(
     request
 }
 
-/// Loading the gold workers makes the stock binding prefer the other workers. Even an
-/// unlabelled prefill's cached prefix reduces the estimated uncached count.
 #[test]
 fn an_encode_request_is_placed_by_the_binding_its_estimate_names() {
     let (engine, index) = over_an_index(&cold_prompts_document());
@@ -101,6 +89,7 @@ fn an_encode_request_is_placed_by_the_binding_its_estimate_names() {
         three.workers[list][place].increment_load();
     }
     let holder = three.workers[0][0].as_ref();
+    // An unrelated cached prompt gives the list a table from the first lookup.
     let other: Vec<u32> = (50_000..50_160).collect();
     prompt_entry::stores(engine, &index, holder, &other);
     let by = |(prefill, decode): (usize, usize), encoder: usize, label: &'static str| {
@@ -133,8 +122,6 @@ fn an_encode_request_is_placed_by_the_binding_its_estimate_names() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Recomputing after the send would treat a newly stored prompt as held. Assuming zero
-/// cached tokens would instead move an already held prompt to the cold binding.
 #[test]
 fn an_encode_requests_decode_decided_again_states_the_estimate_its_first_call_took() {
     let (engine, index) = over_an_index(&cold_prompts_document());
@@ -168,8 +155,6 @@ fn an_encode_requests_decode_decided_again_states_the_estimate_its_first_call_to
     }
 }
 
-/// Only the cold binding has a canary. It takes the first gold decode despite its load,
-/// where either ordinary profile would take the second.
 #[test]
 fn an_encode_request_is_asked_the_canary_of_the_binding_its_estimate_names() {
     let mut document = cold_prompts_document();
@@ -215,7 +200,6 @@ fn an_encode_request_is_asked_the_canary_of_the_binding_its_estimate_names() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A numbered target matches on the full prompt even when a prefill holds it all.
 #[test]
 fn an_encode_request_that_names_its_worker_takes_no_estimate() {
     let ring = "consistent_hashing";
@@ -259,8 +243,6 @@ fn an_encode_request_that_names_its_worker_takes_no_estimate() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The second `x-tier` read stores the prompt between override lookup and placement. A new
-/// estimate would select the locked stock binding one call too soon.
 #[test]
 fn a_named_encode_request_goes_by_one_estimate() {
     for gated in [false, true] {
@@ -268,7 +250,6 @@ fn a_named_encode_request_goes_by_one_estimate() {
         document.view.headers = vec!["x-tier".to_owned()];
         document.bindings[0].profile_override = Override::Allowed;
         if gated {
-            document.view.max_report_age_ms = Some(15_000);
             // With an encoder limit on the stock binding, checking the third list before
             // a pair without items must preserve the override lookup's estimate.
             let limits = json!({
@@ -289,6 +270,7 @@ fn a_named_encode_request_goes_by_one_estimate() {
             ..EncodeItems::default()
         };
         let holder = three.workers[0][1].as_ref();
+        // An unrelated cached prompt gives the list a table from the first lookup.
         let other: Vec<u32> = (50_000..50_160).collect();
         prompt_entry::stores(engine, &index, holder, &other);
         let prompts: [Vec<u32>; 2] = [(0..1_600).collect(), (20_000..21_600).collect()];
@@ -324,6 +306,7 @@ fn three_lists_with_no_item_are_estimated_over_their_prefill_list_under_a_pair_b
     let three = Three::of([2, 2, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN], &[1; 2]);
     let holder = three.workers[0][1].as_ref();
+    // An unrelated cached prompt gives the list a table from the first lookup.
     let other: Vec<u32> = (50_000..50_160).collect();
     prompt_entry::stores(engine, &index, holder, &other);
     let placed_by = |tokens: &[u32]| {
@@ -342,8 +325,6 @@ fn three_lists_with_no_item_are_estimated_over_their_prefill_list_under_a_pair_b
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The cold binding charges before `pd-pair` declines the item. The stock binding has no
-/// admission, so a held prompt still reaches that refusal after the cold limit fills.
 #[test]
 fn a_declined_request_with_an_item_is_charged_by_the_binding_its_estimate_names() {
     let mut document = cold_pairs_document();

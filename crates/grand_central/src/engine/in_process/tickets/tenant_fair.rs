@@ -1,22 +1,6 @@
-//! The turns of a band's tenants: the queue order `tenant-fair`.
-//!
-//! An entry whose queue says `order: tenant-fair` gives the turns of each of its bands to tenants
-//! in a ring:
-//! - a tenant that waits stands in its band's ring once, with a line of its tickets in the order
-//!   they arrived;
-//! - the next tenant whose earliest ticket fits takes one turn and goes to the ring's back;
-//! - a tenant whose earliest ticket does not fit keeps its place;
-//! - the requests that state no tenant share one line, under the fingerprint 0, and that line
-//!   takes turns as one tenant: a caller gains no turn by leaving its tenant out.
-//!
-//! A ring stands beside its band's order of arrival, which the caps, the ageing and a starved
-//! ticket's turn still read. A ticket's record keeps no tenant: the rings keep the tenant of each
-//! ticket they hold, so a ticket of any other order grows by nothing.
-//!
-//! The rings stand in step with the arrivals: every way a ticket leaves the order removes it from
-//! its tenant's line too, including turns by arrival ([`Order::leave`], [`Order::leave_first`],
-//! [`Order::keep_waiting`]). So a tenant holds a place in a ring only while it has a waiting
-//! ticket in that band.
+//! The queue order `tenant-fair`: each band's turns go to tenants in a ring, and requests with no
+//! tenant share one line under fingerprint 0. Every way a ticket leaves the order also removes it
+//! from its tenant's line.
 
 use std::{
     cmp::Reverse,
@@ -31,22 +15,15 @@ use super::{
     Room, Stands, Ticket,
 };
 
-/// One tenant's waiting tickets of one band, by their numbers, in the band's order of arrival.
 #[derive(Debug)]
 struct Line {
     /// The tenant's fingerprint: 0 for the requests that state none.
     tenant: u64,
-    /// Its earliest ticket: the one a pass looks at.
     first: u64,
-    /// The tickets behind it, the earliest first. A tenant that waits with one ticket allocates
-    /// nothing.
     rest: VecDeque<u64>,
 }
 
 impl Line {
-    /// Files ticket `id` where its number stands. A new ticket's number is the highest, so it
-    /// goes to the back. A number that an older leader minted stands ahead of this leader's own,
-    /// as in the band's order.
     fn file(&mut self, id: u64) {
         if id < self.first {
             self.rest.push_front(std::mem::replace(&mut self.first, id));
@@ -70,8 +47,6 @@ impl Line {
         next.is_some()
     }
 
-    /// A line of `tenant` that holds `ids`, sorted, in their buffer: none where `ids` is empty. A
-    /// line of one ticket keeps no buffer.
     fn of(tenant: u64, ids: Vec<u64>) -> Option<Self> {
         let mut rest = VecDeque::from(ids);
         let first = rest.pop_front()?;
@@ -114,20 +89,17 @@ impl Line {
     }
 }
 
-/// The rings of one order: the waiting tickets of each of its bands that says `tenant-fair`, by
-/// tenant.
+const SPARE_RINGS_CAP: usize = 64;
+
 #[derive(Debug, Default)]
 pub(super) struct Rings {
     /// Each band's ring, by band and place (the count at which its tenant joined the ring's back):
     /// a band's lowest place takes its next turn.
     lines: BTreeMap<(i32, u64), Line>,
-    /// Each waiting tenant's place in a band's ring, by the band and the tenant's fingerprint.
     places: FxHashMap<(i32, u64), u64>,
-    /// The tenant of each ticket a ring holds, by the ticket's number: how a leaving ticket is
-    /// found.
     tenants: FxHashMap<u64, u64>,
-    /// How many times a tenant joined a ring's back.
     joined: u64,
+    oversized: bool,
 }
 
 impl Rings {
@@ -136,14 +108,23 @@ impl Rings {
         self.tenants.len()
     }
 
-    /// Whether the rings hold no ticket: an order drops such rings at a pushed document
-    /// ([`Order::keep_waiting`]).
     pub(super) fn is_empty(&self) -> bool {
         self.tenants.is_empty()
     }
 
-    /// Files ticket `id` of `tenant` in its tenant's line of `band`. A tenant that held no ticket
-    /// of the band joins the ring's back.
+    pub(super) fn prepare_reuse(&mut self) -> bool {
+        let ok = !self.oversized
+            && self.tenants.is_empty()
+            && self.lines.is_empty()
+            && self.places.is_empty()
+            && self.places.capacity() <= SPARE_RINGS_CAP
+            && self.tenants.capacity() <= SPARE_RINGS_CAP;
+        if ok {
+            self.joined = 0;
+        }
+        ok
+    }
+
     pub(super) fn file(&mut self, band: i32, id: u64, tenant: u64) {
         let hash_map::Entry::Vacant(unfiled) = self.tenants.entry(id) else {
             return;
@@ -153,10 +134,12 @@ impl Rings {
             self.joined += 1;
             self.joined
         });
+        if self.tenants.capacity() > SPARE_RINGS_CAP || self.places.capacity() > SPARE_RINGS_CAP {
+            self.oversized = true;
+        }
         self.stand(band, place, id, tenant);
     }
 
-    /// Files ticket `id` in the line at `place` of `band`; a vacant place opens one for `tenant`.
     fn stand(&mut self, band: i32, place: u64, id: u64, tenant: u64) {
         match self.lines.entry((band, place)) {
             btree_map::Entry::Occupied(line) => line.into_mut().file(id),
@@ -170,19 +153,14 @@ impl Rings {
         }
     }
 
-    /// Takes ticket `id` of `band` out of its tenant's line, wherever it stands there. Its tenant
-    /// keeps its place with a ticket left, and leaves the ring with none. No tenant moves by it: a
-    /// tenant goes to the ring's back by a turn of the ring alone ([`Self::back`]), and not where
-    /// its ticket's turn came starved, its host gave the ticket up, or the ticket waited its
-    /// longest. A ticket that stands in no line leaves none: one lookup.
+    /// No tenant moves when its ticket leaves; a tenant goes to the ring's back only by a turn of
+    /// the ring ([`Self::back`]).
     pub(super) fn leave(&mut self, band: i32, id: u64) {
         if let Some(tenant) = self.tenants.remove(&id) {
             self.take_out(band, tenant, |line| line.leave(id));
         }
     }
 
-    /// Takes every `(band, id)` in `gone` out of its tenant's line, batching removals per
-    /// `(band, tenant)` so each affected line is rebuilt once ([`Line::leave_all`]).
     pub(super) fn leave_all(&mut self, gone: &[(i32, u64)]) {
         let mut leaving: FxHashMap<(i32, u64), Vec<u64>> = FxHashMap::default();
         for &(band, id) in gone {
@@ -198,8 +176,6 @@ impl Rings {
         }
     }
 
-    /// Takes tickets out of the line of `tenant` in `band` by `out`, which answers whether a
-    /// ticket is left: with none, the tenant leaves the ring.
     #[inline(always)]
     fn take_out(&mut self, band: i32, tenant: u64, out: impl FnOnce(&mut Line) -> bool) {
         let hash_map::Entry::Occupied(place) = self.places.entry((band, tenant)) else {
@@ -214,10 +190,6 @@ impl Rings {
         }
     }
 
-    /// The tickets of a push move rings ([`Order::refiled`]). A tenant joins a ring at the lowest
-    /// of the places it held there and in the rings its tickets left ([`Self::lower`]): one count
-    /// serves every ring. A push may so shift a turn by one round. Each line the push touches is
-    /// rebuilt once, in ticket order, whatever the order of `moves`.
     pub(super) fn moved(&mut self, mut moves: Vec<Move>) {
         moves.sort_unstable_by_key(|&(_, id, _)| id);
         let mut leaving: FxHashMap<(i32, u64), Vec<u64>> = FxHashMap::default();
@@ -250,11 +222,15 @@ impl Rings {
         }
     }
 
-    /// The lower of `stood` and the place `tenant` holds in `band`; its line moves there. No other
-    /// tenant's line holds that place.
     fn lower(&mut self, band: i32, tenant: u64, stood: u64) -> u64 {
         match self.places.entry((band, tenant)) {
-            hash_map::Entry::Vacant(free) => *free.insert(stood),
+            hash_map::Entry::Vacant(free) => {
+                let place = *free.insert(stood);
+                if self.places.capacity() > SPARE_RINGS_CAP {
+                    self.oversized = true;
+                }
+                place
+            }
             hash_map::Entry::Occupied(mut held) => {
                 let at = *held.get();
                 if at <= stood {
@@ -269,9 +245,6 @@ impl Rings {
         }
     }
 
-    /// Sends the line at `place` of the ring of `band` to the ring's back: a ticket of it took a
-    /// turn by the ring. Answers whether a line went. A tenant that left the ring with that ticket
-    /// stands nowhere, and joins the back with its next one.
     pub(super) fn back(&mut self, band: i32, place: u64) -> bool {
         let Some(line) = self.lines.remove(&(band, place)) else {
             return false;
@@ -284,9 +257,7 @@ impl Rings {
         true
     }
 
-    /// Reads the lines of the ring of `band` that stand behind `after` into `ahead`, in the ring's
-    /// order: each one's place and its earliest ticket. Answers how many it read. Every place is
-    /// over 0, so a read behind 0 starts at the ring's front.
+    /// Every place is over 0, so a read behind 0 starts at the ring's front.
     pub(super) fn read(&self, band: i32, after: u64, ahead: &mut [(u64, u64)]) -> usize {
         let behind = (
             Bound::Excluded((band, after)),
@@ -302,39 +273,20 @@ impl Rings {
     }
 }
 
-/// One pass of `tenant-fair` over a band: where it stands in the band's ring. The pass goes down
-/// the ring once, a look at each tenant's earliest ticket. A tenant that took a turn stands at the
-/// ring's back, where the pass comes to it again. The pass ends at the ring's end, or once 32
-/// tenants gave no turn ([`REACH`]).
 pub(super) struct TenantFair {
-    /// The ring's next lines, read ahead of their looks: each one's place and its earliest ticket.
-    /// One read serves the looks at all of them.
     ahead: [(u64, u64); REACH],
-    /// How many lines `ahead` holds.
     held: usize,
-    /// How many of those the pass looked at.
     at: usize,
-    /// The place of the last line the pass looked at: the ring is read on behind it.
     after: u64,
-    /// How many tenants gave no turn: each one's earliest ticket did not fit, or lost its room.
-    /// The pass looks at none of them again.
     passed: usize,
-    /// Whether a line may stand behind the last one read: the read came back full, or a tenant
-    /// went to the ring's back since.
     more: bool,
 }
 
 impl Chooses for TenantFair {
-    /// The ring's pass goes ahead of the band's earliest ticket: that ticket is its tenant's, and
-    /// goes where the pass comes to that tenant. Behind a pass that ended short of it, the road
-    /// that gives such an order's turns tries it by its arrival ([`super::File::turns_ahead`]).
     const EVERY_TURN: bool = true;
 
-    /// Nothing of the ring is read here: the first look reads its front. The band's earliest
-    /// ticket is asked whether it stands in a line. While one that stands in none is the band's
-    /// earliest, the ring gives no turn, and the band goes by arrival: such a ticket may have
-    /// waited less than the one behind it ([`Order::join_line`]), and the pass asks the earliest
-    /// ticket alone its age.
+    /// While the band's earliest ticket stands in no line, the ring gives no turn and the band goes
+    /// by arrival: that ticket may have waited less than the one behind it.
     #[inline(always)]
     fn start(order: &Order, _: i32) -> Self {
         let rings = order.tenants.as_deref();
@@ -349,17 +301,6 @@ impl Chooses for TenantFair {
         }
     }
 
-    /// The earliest ticket of the ring's next tenant, where its part would fit: a look
-    /// ([`Room::candidate`]), which writes no count. A tenant whose ticket would not fit is
-    /// passed, and keeps its place.
-    ///
-    /// A ticket that does not fit is looked at once a pass: no room opens while the pass books. So
-    /// each look consumes a ticket: it takes its turn, or it counts among the 32 that end the
-    /// pass, and the looks of a pass are its turns and 32 more at the most. A lone tenant takes
-    /// each turn that its tickets fit, as a band's first tickets do under `fifo`.
-    ///
-    /// If a line's earliest ticket has no waiting record, the pass has the order drop it
-    /// ([`Look::Gone`]), counts it among the 32, and reads the ring again at its line.
     #[inline(always)]
     fn next<'t>(
         &mut self,
@@ -369,8 +310,6 @@ impl Chooses for TenantFair {
         (band, ..): Asks,
     ) -> Look<'t> {
         if self.at == self.held {
-            // The lines read are all looked at: the ring is read on, for as many tenants as may
-            // still give no turn.
             let left = REACH.saturating_sub(self.passed);
             let Some(ahead) = self.ahead.get_mut(..left) else {
                 return Look::End;
@@ -390,14 +329,12 @@ impl Chooses for TenantFair {
         self.after = place;
         let waits = |ticket: &&mut Ticket| ticket.stands == Stands::Waiting && ticket.band == band;
         let Some(ticket) = tickets.get_mut(&id).filter(waits) else {
-            // The ring is read again from the line's own place: what was read ahead stands behind
-            // a line that just changed.
             self.passed += 1;
+            // Read again from this line's own place: the line may stand there with its next ticket.
             self.after = place.saturating_sub(1);
             (self.at, self.held, self.more) = (0, 0, true);
             return Look::Gone((Reverse(band), id));
         };
-        // Judged under its band's own ceiling, as its turn would judge it.
         if room.candidate(ticket.part, ticket.pools, band) {
             return Look::Take((Reverse(band), id), ticket);
         }
@@ -405,9 +342,6 @@ impl Chooses for TenantFair {
         Look::Past
     }
 
-    /// A ticket that took its turn sends its tenant to the ring's back. One whose part did not
-    /// book keeps its tenant's place, and the pass is past it: the room its look saw went to
-    /// another request.
     #[inline(always)]
     fn went(&mut self, order: &mut Order, (Reverse(band), _): Key, booked: bool) {
         if !booked {

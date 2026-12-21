@@ -112,7 +112,6 @@ fn test_for_request_reverse_order_no_limit() {
 
     let entries = log.for_request("req-1", None);
     assert_eq!(entries.len(), 3);
-    // Newest first (reverse chronological)
     assert!(matches!(entries[0].result, DecisionResult::Pending));
     assert!(matches!(entries[1].result, DecisionResult::Denied { .. }));
     assert!(matches!(entries[2].result, DecisionResult::Approved));
@@ -148,12 +147,10 @@ fn test_for_request_with_limit() {
         DecisionSource::UserInteractive,
     );
 
-    // Limit to 1 returns only the newest entry
     let entries = log.for_request("req-1", Some(1));
     assert_eq!(entries.len(), 1);
     assert!(matches!(entries[0].result, DecisionResult::Pending));
 
-    // Limit to 2 returns the two newest entries
     let entries = log.for_request("req-1", Some(2));
     assert_eq!(entries.len(), 2);
     assert!(matches!(entries[0].result, DecisionResult::Pending));

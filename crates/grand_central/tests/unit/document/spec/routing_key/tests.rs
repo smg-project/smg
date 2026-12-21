@@ -4,8 +4,6 @@ use crate::{
     engine::Phase,
 };
 
-/// The sources this `view.routing_key` block names. The view lists
-/// `x-smg-routing-key` alone in its headers.
 fn sources(block: &str) -> KeySources {
     let document: PolicySpec = serde_json::from_str(&format!(
         r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"],"routing_key":{block}}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p"}}]}}"#
@@ -16,7 +14,6 @@ fn sources(block: &str) -> KeySources {
     KeySources::of_binding(binding, &document).expect("the binding's sources")
 }
 
-/// A request's headers as a host hands them.
 fn request<'a>(headers: &'a [(&'a str, &'a [u8])]) -> impl Fn(&str) -> Option<&'a [u8]> {
     move |name| {
         headers
@@ -44,7 +41,6 @@ fn the_first_source_that_holds_a_value_is_the_key() {
             KeySource::Header("x-smg-routing-key")
         )
     );
-    // No routing key header: the request's own id.
     let derived = sources
         .derive(request(&all[..2]), Some("rid-9"))
         .expect("a key");
@@ -52,11 +48,9 @@ fn the_first_source_that_holds_a_value_is_the_key() {
         (derived.key, derived.source),
         (Identity::plain("rid-9"), KeySource::Rid)
     );
-    // Neither: the next header, which `view.headers` does not list.
     let derived = sources.derive(request(&all[..2]), None).expect("a key");
     assert_eq!(derived.source, KeySource::Header("x-forwarded-for"));
     assert_eq!(derived.key, Identity::hashed(fingerprint(b"10.0.0.1")));
-    // No source holds a value: the request carries no key.
     assert_eq!(sources.derive(request(&[]), None), None);
     assert_eq!(
         sources.headers().collect::<Vec<_>>(),
@@ -65,8 +59,6 @@ fn the_first_source_that_holds_a_value_is_the_key() {
     assert!(sources.reads_rid());
 }
 
-/// An empty value, one past its source's byte cap and one that is not
-/// UTF-8 are passed over, and the next source is read.
 #[test]
 fn a_value_a_source_cannot_hand_is_passed_over() {
     let sources = sources(ORDERED);
@@ -78,7 +70,6 @@ fn a_value_a_source_cannot_hand_is_passed_over() {
             .expect("a key");
         assert_eq!(derived.source, KeySource::Rid, "{unusable:?}");
     }
-    // At the cap the value is the key, and an entry's cap is its own.
     let headers: [(&str, &[u8]); 1] = [("x-smg-routing-key", &long[..128])];
     assert_eq!(
         sources.derive(request(&headers), None).map(|d| d.source),
@@ -90,14 +81,11 @@ fn a_value_a_source_cannot_hand_is_passed_over() {
         sources.derive(request(&headers), None).map(|d| d.source),
         Some(KeySource::Header("cookie"))
     );
-    // The request's own id is held to its cap too.
     let rid = "r".repeat(129);
     assert_eq!(sources.derive(request(&[]), Some(rid.as_str())), None);
     assert_eq!(sources.derive(request(&[]), Some("")), None);
 }
 
-/// Under `strip_lineage` the turn and retry suffixes leave a key from
-/// any source, and a key that is nothing but suffix keys as itself.
 #[test]
 fn the_lineage_leaves_a_key_where_the_block_says_so() {
     for (key, stripped) in [
@@ -112,8 +100,7 @@ fn the_lineage_leaves_a_key_where_the_block_says_so() {
     ] {
         assert_eq!(strip_lineage(key), stripped, "{key}");
     }
-    // A suffix's counter has any number of digits, as the gateway's own
-    // strip takes it: padded turns of a conversation share its key.
+    // A suffix counter may have any number of digits, as in the gateway's own strip.
     let padded = "9".repeat(21);
     assert_eq!(strip_lineage(&format!("conv_t{padded}")), "conv");
     assert_eq!(strip_lineage(&format!("conv_t2_r{padded}")), "conv");
@@ -134,9 +121,6 @@ fn the_lineage_leaves_a_key_where_the_block_says_so() {
         strips.derive(request(&[]), Some("rid_t4")).map(|d| d.key),
         Some(Identity::plain("rid"))
     );
-    // A header is measured as sent and the request's id as the key it
-    // hands: at the cap with a suffix behind it, the header is passed
-    // over and the id keys.
     let base = "k".repeat(128);
     let suffixed = format!("{base}_t2");
     let headers: [(&str, &[u8]); 1] = [("x-smg-routing-key", suffixed.as_bytes())];
@@ -150,9 +134,6 @@ fn the_lineage_leaves_a_key_where_the_block_says_so() {
     assert_eq!(strips.derive(request(&[]), Some(&over)), None);
 }
 
-/// A client source hands the client's key and never the session's. The
-/// first of them the request carries is the one read: a value it cannot
-/// hand ends the read, and the value is read whole.
 #[test]
 fn a_client_source_hands_the_clients_key_alone() {
     let sources = sources(
@@ -186,17 +167,6 @@ fn a_client_source_hands_the_clients_key_alone() {
     );
 }
 
-/// A target source names the request's worker by a number and hands no key:
-/// neither read of a key takes its header, and a host is told no header of it
-/// to keep for a key. A number is decimal digits with one `+` ahead or none, as
-/// large as a place can be; any other text names a worker that is no place of
-/// any list. A header that is absent, empty or not visible ASCII names no
-/// worker, nor does any header under a block with no target source.
-///
-/// The gateway's policy takes the header's value where it is text and not empty
-/// (`crates/external_router/src/header_utils.rs`, `extract_target_worker`) and
-/// reads it as a number (`model_gateway/src/policies/consistent_hashing.rs`,
-/// `target_among`).
 #[test]
 fn a_target_source_names_a_place_and_hands_no_key() {
     let block = sources(
@@ -229,7 +199,6 @@ fn a_target_source_names_a_place_and_hands_no_key() {
     assert_eq!(unnamed.target(request(&only)), None);
 }
 
-/// A ring for these cases: a key stands at its text's fingerprint.
 #[derive(Debug)]
 struct Stands;
 
@@ -241,18 +210,8 @@ impl LentRing for Stands {
     fn walk(&self, _: u64, _: &mut dyn FnMut(&str) -> bool) {}
 }
 
-/// Each of a request's two keys is derived alone. Where the key a ring places
-/// the request by stands is the lent ring's own hash of the routing key's text
-/// as its source handed it, with no lineage where the block strips it, and of
-/// the client's value where the request carries no routing key.
-///
-/// The gateway's policy asks its ring for the same text: the routing key's
-/// header value, or the request id behind it, each without its lineage under
-/// the override (`model_gateway/src/policies/registry.rs`, lines 534 to 541 and
-/// 497 to 503; `consistent_hashing.rs`, lines 170 to 174), and with neither the
-/// client's `x-forwarded-for` or `cookie`, whole (lines 206 to 222). Its ring
-/// hashes the text it is asked for (`hash_ring.rs`, line 268). All lines are
-/// those of 882be6f4f.
+/// The expected ring position must be that of the text the gateway policy asks its own ring for
+/// (`model_gateway/src/policies/registry.rs`, `consistent_hashing.rs`).
 #[test]
 fn the_keys_of_a_request_state_where_its_key_stands_on_the_lent_ring() {
     let sources = sources(
@@ -267,22 +226,18 @@ fn the_keys_of_a_request_state_where_its_key_stands_on_the_lent_ring() {
     let keys = sources.derive_keys(request(&keyed), Some("rid-9"), lent);
     assert_eq!(keys.session, sources.derive(request(&keyed), Some("rid-9")));
     assert_eq!((keys.client_key, keys.ring_position), (0, stands("conv-1")));
-    // No routing key header: the request's own id, without its lineage.
     let keys = sources.derive_keys(request(&keyed[..1]), Some("rid-9_r3"), lent);
     assert_eq!(keys.session.map(|key| key.source), Some(KeySource::Rid));
     assert_eq!(keys.ring_position, stands("rid-9"));
-    // No session key: the client's value, whole.
     let keys = sources.derive_keys(request(&keyed[..1]), None, lent);
     let client = sources.derive_client(request(&keyed[..1]));
     assert_eq!((keys.session, keys.client_key), (None, client));
     assert_eq!(keys.ring_position, stands("10.0.0.1"));
-    // No key at all: no position.
     let none = sources.derive_keys(request(&[]), None, lent);
     assert_eq!(
         (none.session, none.client_key, none.ring_position),
         (None, 0, None)
     );
-    // No ring lent: the two keys, and nothing hashed for a position.
     let keys = sources.derive_keys(request(&keyed), None, None);
     assert_eq!(keys.session, sources.derive(request(&keyed), None));
     assert_eq!(keys.ring_position, None);
@@ -290,11 +245,6 @@ fn the_keys_of_a_request_state_where_its_key_stands_on_the_lent_ring() {
     assert_eq!((keys.client_key, keys.ring_position), (client, None));
 }
 
-/// A key from a header outside `view.headers` leaves as its fingerprint
-/// alone. `cookie` is on no allow-list, so its text reaches no view; and
-/// with no plain form, a plugin's frame, a record and a log line carry
-/// the fingerprint. A header the document lets a stage read, and the
-/// request's own id, leave in the clear.
 #[test]
 fn a_key_from_an_unlisted_header_leaves_as_its_fingerprint_alone() {
     let sources = sources(ORDERED);
@@ -319,9 +269,6 @@ fn a_key_from_an_unlisted_header_leaves_as_its_fingerprint_alone() {
     );
 }
 
-/// The keys behind a handed routing key are those one read of the sources
-/// derives, and the sources are read no second time: behind a key no header is
-/// read, and behind none the client's source alone.
 #[test]
 fn the_keys_behind_a_handed_routing_key_read_its_sources_no_second_time() {
     let sources = sources(
@@ -353,10 +300,6 @@ fn the_keys_behind_a_handed_routing_key_read_its_sources_no_second_time() {
     }
 }
 
-/// The keys behind a handed client's value are those one read derives for a
-/// request with no routing key. The value handed is the one the client's key is
-/// taken of: the first client source the request carries, and none where that
-/// value is empty or no visible text, with no source read behind it.
 #[test]
 fn the_keys_of_a_handed_clients_value_are_the_keys_one_read_derives() {
     let sources = sources(
@@ -384,10 +327,6 @@ fn the_keys_of_a_handed_clients_value_are_the_keys_one_read_derives() {
     }
 }
 
-/// A header's name is kept in the form an HTTP server's map of headers
-/// finds it by where that form's text is the name as the document writes
-/// it. A name the map would write another way, and one it cannot hold,
-/// keep no such form. A reader is asked by the name's own text under each.
 #[test]
 fn a_names_kept_form_reads_as_the_document_writes_it() {
     let asked = std::cell::RefCell::new(Vec::new());
@@ -416,8 +355,6 @@ fn a_names_kept_form_reads_as_the_document_writes_it() {
     }
 }
 
-/// A reader that finds a header by its kept form alone: by a name's text
-/// it holds nothing.
 #[cfg(feature = "in-process")]
 struct ByForm<'a>(&'a http::HeaderMap);
 
@@ -432,9 +369,6 @@ impl<'a> SourceRead<'a> for ByForm<'a> {
     }
 }
 
-/// The sources read a request by the kept form of each name: a reader that
-/// answers by that form alone hands the routing value, the client's value and
-/// the target number as a reader by text does.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_sources_read_a_request_by_their_kept_names() {
@@ -461,8 +395,6 @@ fn the_sources_read_a_request_by_their_kept_names() {
     assert_eq!(block.target_by(&kept), Some(Some(3)));
 }
 
-/// A rule that issues a session id. Its documents validate in the build of
-/// a host that issues ids, which is one with the engine over worker lists.
 #[cfg(feature = "in-process")]
 mod issued {
     use std::cell::RefCell;
@@ -470,9 +402,6 @@ mod issued {
     use super::*;
     use crate::stages::StageRegistry;
 
-    /// The sources of the one binding of a document that names the sticky rule
-    /// `rule`, under a view that lists `x-smg-routing-key` alone and may state
-    /// a key block.
     fn issuing(rule: &str, key: &str) -> KeySources {
         let document: PolicySpec = serde_json::from_str(&format!(
             r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]{key}}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{"sticky":{rule}}},"bindings":[{{"profile":"p","sessions":"sticky"}}]}}"#
@@ -485,24 +414,16 @@ mod issued {
         KeySources::of_binding(binding, &document).expect("the binding's sources")
     }
 
-    /// An id as a host issues one.
     const ISSUED: &str = "0123456789abcdef0123456789abcdef";
 
-    /// The whole names the rules below ask an issued id under: the reserved
-    /// part, a colon and the header the id comes back under.
     const UNDER_ROUTING_KEY: &str = ":session:x-smg-routing-key";
     const UNDER_CONVERSATION: &str = ":session:x-conversation";
 
-    /// A rule that issues an id reads it behind its own headers, under a name
-    /// of the reserved form, and keys it as the rule's header would, in the
-    /// clear. A request that brings a key is not asked the name, and the
-    /// reserved part alone is asked of nobody. No name of that form is among
-    /// the headers a host keeps of a request.
     #[test]
     fn a_rule_that_issues_an_id_reads_it_behind_its_own_headers() {
         let sources = issuing(
-            r#"{"sticky_header":"x-smg-routing-key","issue_session_id":true}"#,
-            "",
+            r#"{"issue_session_id":true}"#,
+            r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#,
         );
         assert_eq!(sources.issues(), Some("x-smg-routing-key"));
         assert_eq!(sources.headers().collect::<Vec<_>>(), ["x-smg-routing-key"]);
@@ -539,20 +460,11 @@ mod issued {
             )
         );
         assert_eq!(*asked.borrow(), ["x-smg-routing-key", UNDER_ROUTING_KEY]);
-        // A host that answers nothing under the name: no key, as under a rule
-        // that issues none. One that answers the reserved part alone is not
-        // asked it.
         assert_eq!(sources.derive(request(&[]), None), None);
         let part = |name: &str| (name == ISSUED_SESSION).then_some(ISSUED.as_bytes());
         assert_eq!(sources.derive(part, None), None);
     }
 
-    /// Under a block of sources the id stands behind every one of them, the
-    /// request's own id too. It keys as the header it comes back under would:
-    /// the first header of a session's key that takes an id's bytes. Here that
-    /// header is outside `view.headers`, so the issued key leaves as its
-    /// fingerprint alone, and a request that brings the id back under it keys
-    /// the same. An issued id stands ahead of a client's value.
     #[test]
     fn an_issued_id_keys_as_the_header_it_comes_back_under() {
         let sources = issuing(
@@ -585,21 +497,15 @@ mod issued {
         assert_eq!(keys.client_key, 0, "no client's key under a session's");
     }
 
-    /// A rule that issues none leaves the binding's sources as they are, and
-    /// they name no header an id comes back under.
     #[test]
     fn a_rule_that_issues_none_leaves_the_sources_as_they_are() {
-        let rule = |issues: &str| {
-            issuing(
-                &format!(r#"{{"sticky_header":"x-smg-routing-key"{issues}}}"#),
-                "",
-            )
-        };
-        let (silent, unset) = (rule(""), rule(r#","issue_session_id":false"#));
+        let key = r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#;
+        let rule = |issues: &str| issuing(&format!("{{{issues}}}"), key);
+        let (silent, unset) = (rule(""), rule(r#""issue_session_id":false"#));
         assert_eq!(silent, unset);
         assert_eq!(silent.issues(), None);
         assert_eq!(sources(ORDERED).issues(), None);
-        let issues = rule(r#","issue_session_id":true"#);
+        let issues = rule(r#""issue_session_id":true"#);
         assert_ne!(silent, issues);
         assert_eq!(
             silent.headers().collect::<Vec<_>>(),
@@ -608,32 +514,23 @@ mod issued {
     }
 }
 
-/// Under a view that writes no `routing_key`, bindings that name one sessions
-/// rule read the rule's own headers. An applied spec builds the rule's sources
-/// once and each such binding holds that one list, so a rule of many headers
-/// under many bindings is built as one rule. A binding that names another rule
-/// holds that rule's list, though it reads the same header.
 #[test]
-fn the_bindings_of_one_rule_share_the_rules_sources() {
+fn the_bindings_of_one_rule_share_the_views_sources() {
     let document: PolicySpec = serde_json::from_str(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"},
-                        "other":{"sticky_header":"x-talk","ttl_s":600}},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},"profiles":{"p":{"pick":"best"}},
+            "sessions":{"sticky":{},
+                        "other":{"ttl_s":600}},
             "bindings":[{"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                         {"match":{"model":"chat/*"},"profile":"p","sessions":"sticky"},
                         {"match":{"model":"*"},"profile":"p","sessions":"other"}]}"#,
     )
     .expect("a well-formed document");
-    // The one builder of the bindings' sources, which the validator's two
-    // checks of the bindings' keys read too.
     let built = KeySources::of_bindings(&document);
     let [Some(code), Some(chat), Some(rest)] = &*built else {
         panic!("three bindings with sources: {built:?}");
     };
     assert!(Arc::ptr_eq(&code.sources, &chat.sources));
-    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
-    // Asked one binding at a time, as a check that may refuse the document
-    // asks, the rule's list is still built once.
+    assert!(Arc::ptr_eq(&code.sources, &rest.sources));
     let mut each = BindingSources::of(&document);
     let asked = document.bindings.iter().take(2);
     let asked: Vec<_> = asked.map(|binding| each.of_binding(binding)).collect();
@@ -641,7 +538,6 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
         panic!("two bindings with sources: {asked:?}");
     };
     assert!(Arc::ptr_eq(&one.sources, &other.sources));
-    // An applied spec holds what that builder made.
     let applied = AppliedSpec::validate(&document).expect("the document validates");
     let of = |model| {
         let sources = applied.key_sources_for(model, Phase::Single);
@@ -649,15 +545,9 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
     };
     let (code, chat, rest) = (of("code/a"), of("chat/a"), of("other"));
     assert!(Arc::ptr_eq(&code.sources, &chat.sources));
-    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+    assert!(Arc::ptr_eq(&code.sources, &rest.sources));
 }
 
-/// Under the view's `routing_key` every binding reads the spec's one block, and
-/// its sources follow one word of the binding alone: whether the rule it names
-/// issues a session id. So the block is built twice at most and the bindings
-/// share one of the two lists whatever rules they name. The target header's
-/// text is shared as the list is: a long name stands once a form, however many
-/// bindings read the block.
 #[test]
 fn the_bindings_share_each_form_of_the_views_block() {
     let document: PolicySpec = serde_json::from_str(
@@ -686,8 +576,6 @@ fn the_bindings_share_each_form_of_the_views_block() {
     assert_eq!(&*target(bare), "x-target");
     assert_eq!(bare.issues(), None);
     assert_eq!(issuing.issues(), Some("x-session-id"));
-    // A document that writes no binding is decided under one binding of
-    // its one profile, which reads the block too.
     let mut unwritten = document;
     unwritten.bindings.clear();
     let built = KeySources::of_bindings(&unwritten);

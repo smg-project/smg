@@ -1,32 +1,16 @@
-//! The pushed load record (`common::EngineLoad`, on `KvEventBatch.load`)
-//! against the engines' `GetLoads` shapes: what a servicer fills from its
-//! engine's per-rank report. What the gateway reads back into its per-rank
-//! snapshot is the worker crate's conversion, beside both of its types; the
-//! cases here hold the fixed fields together so those figures agree under
-//! pushes and polls.
-//!
-//! The routing core (running and waiting requests, the queued token-work,
-//! KV usage, generation rate, the admission window) rides every record; the
-//! telemetry (cache hit rate, used and total tokens, and SGLang's memory,
-//! queue, speculative, LoRA and disaggregation sections, which TokenSpeed
-//! shares for memory and queues and vLLM has none of) is filled when the
-//! engine reports it and left unset otherwise. `waiting_uncached_tokens` is
-//! the servicer's to set: whether the figure is an estimate for one rank or
-//! the engine's own is a per-servicer rule.
+//! The pushed load record (`common::EngineLoad`, on `KvEventBatch.load`) against the engines'
+//! `GetLoads` shapes. `waiting_uncached_tokens` is the servicer's to set, per its own rule.
 
 use crate::{common_proto as common, sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto};
 
-/// The sections a `GetLoads` poll asks for. The optional sections beyond
-/// `core` (the disaggregation, queue and memory figures) are dropped by the
-/// engines that do not report them, so asking for every one is always safe
-/// and the routing core every reader needs is unaffected.
+/// Engines drop the optional sections beyond `core` that they do not report, so asking for every
+/// one is safe.
 pub const LOAD_SECTIONS: [&str; 4] = ["core", "disagg", "queues", "memory"];
 
 fn unsigned(value: i32) -> u32 {
     u32::try_from(value).unwrap_or(0)
 }
 
-/// The record's core from the figures every engine reports.
 fn core(
     running: i32,
     waiting: i32,
@@ -44,10 +28,7 @@ fn core(
     }
 }
 
-/// vLLM's report: the core, the cache hit rate and the token counts; no
-/// sections on its wire.
 impl From<&vllm_proto::SchedulerLoad> for common::EngineLoad {
-    /// Preserve optional input capacity when converting a poll to a pushed record.
     fn from(load: &vllm_proto::SchedulerLoad) -> Self {
         Self {
             values: load.values.clone(),
@@ -67,7 +48,6 @@ impl From<&vllm_proto::SchedulerLoad> for common::EngineLoad {
     }
 }
 
-/// The TensorRT-LLM service's report: the same shape as vLLM's, no sections.
 impl From<&trtllm_proto::SchedulerLoad> for common::EngineLoad {
     fn from(load: &trtllm_proto::SchedulerLoad) -> Self {
         Self {
@@ -86,8 +66,6 @@ impl From<&trtllm_proto::SchedulerLoad> for common::EngineLoad {
     }
 }
 
-/// SGLang's report: the core, the cache hit rate, the token counts and
-/// every optional section it carries.
 impl From<&sglang_proto::SchedulerLoad> for common::EngineLoad {
     fn from(load: &sglang_proto::SchedulerLoad) -> Self {
         Self {
@@ -144,8 +122,6 @@ impl From<&sglang_proto::SchedulerLoad> for common::EngineLoad {
     }
 }
 
-/// TokenSpeed's report: the core, the cache hit rate, the token counts, and
-/// the memory and queue sections.
 impl From<&tokenspeed_proto::SchedulerLoad> for common::EngineLoad {
     fn from(load: &tokenspeed_proto::SchedulerLoad) -> Self {
         Self {
@@ -183,8 +159,7 @@ impl From<&tokenspeed_proto::SchedulerLoad> for common::EngineLoad {
     }
 }
 
-/// Telemetry fields of the record cleared: what an event batch carries
-/// between heartbeats.
+/// Telemetry fields of the record cleared: what an event batch carries between heartbeats.
 pub fn core_only(record: &mut common::EngineLoad) {
     record.cache_hit_rate = None;
     record.num_used_tokens = None;
@@ -194,6 +169,25 @@ pub fn core_only(record: &mut common::EngineLoad) {
     record.speculative = None;
     record.lora = None;
     record.disaggregation = None;
+}
+
+/// The mask of ranks `0..count`, the proto's rank numbers of a servicer that
+/// serves `count` zero-based ranks; `None` for no rank or more than 64.
+pub fn dp_rank_mask(count: usize) -> Option<u64> {
+    (1..=64).contains(&count).then(|| u64::MAX >> (64 - count))
+}
+
+/// Bitmask of managed global DP ranks (`0 <= r < 64`); `None` if empty or if
+/// any rank is negative or past 63.
+pub fn dp_rank_mask_of(ranks: impl IntoIterator<Item = i32>) -> Option<u64> {
+    let mut mask = 0_u64;
+    for rank in ranks {
+        if !(0..64).contains(&rank) {
+            return None;
+        }
+        mask |= 1_u64 << rank;
+    }
+    (mask != 0).then_some(mask)
 }
 
 #[cfg(test)]
@@ -241,7 +235,6 @@ mod tests {
         }
     }
 
-    /// Each wire preserves the distinction between a placeholder and a legacy idle rank.
     #[test]
     fn every_engine_preserves_the_polled_placeholder_marker() {
         macro_rules! check {
@@ -267,8 +260,6 @@ mod tests {
         check!(vllm_proto);
     }
 
-    /// Every engine's poll carries the measured input capacity the same way
-    /// into the record and back to the snapshot, present or absent.
     #[test]
     fn every_engine_carries_the_measured_input_capacity_alike() {
         for rate in [Some(4_321.0), None] {
@@ -312,10 +303,6 @@ mod tests {
         }
     }
 
-    /// A rank's named values are one list on its polled answer and on its
-    /// pushed record: under the record's field number on every wire, and
-    /// read alike from either, each entry with its unit and its own age.
-    /// An answer with no list states no value.
     #[test]
     fn a_ranks_named_values_read_alike_from_its_poll_and_from_its_pushed_record() {
         let stated = vec![
@@ -362,10 +349,6 @@ mod tests {
         wire!(vllm_proto);
     }
 
-    /// A polled list is read whole, and the bounds a report holds it to keep
-    /// what a pushed record of the same entries keeps, so what leaves the
-    /// polled list is counted as what the record's read leaves out is. The
-    /// bound list holds no more room than the record's.
     #[test]
     fn a_polled_list_past_the_bounds_keeps_what_its_pushed_record_keeps() {
         let mut stated: Vec<_> = (0..70)
@@ -398,7 +381,6 @@ mod tests {
         wire!(vllm_proto);
     }
 
-    /// Polling and core-only push records preserve optional input capacity.
     #[test]
     fn prefill_capacity_survives_poll_push_and_core_only_and_clears_when_absent() {
         for rate in [Some(1234.0), None] {
@@ -449,10 +431,8 @@ mod tests {
         }
     }
 
-    /// A SGLang rank with every section set, as the Python servicer reports
-    /// one. `utilization`, `num_total_reqs` and the queued token-work are
-    /// what the record derives (KV usage, the sum, the servicer's own), so
-    /// the poll's values are set to those for the comparison.
+    /// `utilization`, `num_total_reqs` and the queued token-work are set to what the record derives
+    /// (KV usage, the sum, the servicer's own) for the comparison.
     fn sglang_rank() -> sglang_proto::SchedulerLoad {
         sglang_proto::SchedulerLoad {
             is_placeholder: false,
@@ -575,7 +555,6 @@ mod tests {
         );
     }
 
-    /// Legacy vLLM loads without measured capacity remain identical on both wires.
     #[test]
     fn a_vllm_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = vllm_proto::SchedulerLoad {
@@ -608,8 +587,6 @@ mod tests {
         );
     }
 
-    /// A TensorRT-LLM rank reads the same on both wires, the measured
-    /// capacity included.
     #[test]
     fn a_trtllm_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = trtllm_proto::SchedulerLoad {
@@ -639,9 +616,6 @@ mod tests {
         );
     }
 
-    /// Absent telemetry is absent, not zero: a core-only record converts
-    /// with the type's defaults for the caller to merge, never with a
-    /// section it did not carry.
     #[test]
     fn a_core_only_record_carries_no_sections() {
         let mut record = common::EngineLoad::from(&sglang_rank());
@@ -656,9 +630,6 @@ mod tests {
         );
     }
 
-    /// Under the worker's reader each telemetry section a record carries is
-    /// its own flag, a record cut to its core carries none, and the age and
-    /// the liveness figures are the wire's fields.
     #[test]
     fn a_record_reads_as_the_load_report_reads_it() {
         let only = |set: fn(&mut common::EngineLoad)| {
@@ -697,11 +668,13 @@ mod tests {
             memory: Some(common::EngineMemory::default()),
             queues: Some(common::EngineQueues::default()),
             disaggregation: Some(common::EngineDisaggregation::default()),
+            dp_rank_mask: Some(0b1100),
             ..Default::default()
         };
         assert_eq!(full.telemetry(), LoadTelemetry::all());
         core_only(&mut full);
         assert_eq!(full.telemetry(), LoadTelemetry::empty());
+        assert_eq!(full.managed_rank_mask(), Some(0b1100));
 
         let record = common::EngineLoad {
             running_requests: 3,
@@ -710,6 +683,7 @@ mod tests {
             engine_reports_steps: Some(true),
             prefill_pending_tokens: Some(9),
             dp_rank_count: Some(4),
+            dp_rank_mask: Some(0b1111),
             ..Default::default()
         };
         assert_eq!(record.age(), Duration::from_millis(40));
@@ -717,6 +691,7 @@ mod tests {
         assert!(record.reports_every_step());
         assert_eq!(record.prefill_pending(), Some(9));
         assert_eq!(LoadRecord::dp_rank_count(&record), Some(4));
+        assert_eq!(record.managed_rank_mask(), Some(0b1111));
         assert_eq!(record.snapshot().num_running_reqs, 3);
         let quiet = common::EngineLoad::default();
         assert_eq!(
@@ -725,9 +700,27 @@ mod tests {
                 quiet.engine_silence(),
                 quiet.prefill_pending(),
                 LoadRecord::dp_rank_count(&quiet),
+                quiet.managed_rank_mask(),
             ),
-            (Duration::ZERO, None, None, None)
+            (Duration::ZERO, None, None, None, None)
         );
         assert!(!quiet.reports_every_step());
+    }
+
+    #[test]
+    fn dp_rank_mask_helpers_cover_bounds_and_non_contiguous_ranks() {
+        assert_eq!(dp_rank_mask(0), None);
+        assert_eq!(dp_rank_mask(1), Some(0b1));
+        assert_eq!(dp_rank_mask(2), Some(0b11));
+        assert_eq!(dp_rank_mask(63), Some((1_u64 << 63) - 1));
+        assert_eq!(dp_rank_mask(64), Some(u64::MAX));
+        assert_eq!(dp_rank_mask(65), None);
+
+        assert_eq!(dp_rank_mask_of([]), None);
+        assert_eq!(dp_rank_mask_of([0, 1]), Some(0b11));
+        assert_eq!(dp_rank_mask_of([4, 5]), Some((1 << 4) | (1 << 5)));
+        assert_eq!(dp_rank_mask_of(0..64), Some(u64::MAX));
+        assert_eq!(dp_rank_mask_of([0, 64]), None);
+        assert_eq!(dp_rank_mask_of([-1, 0]), None);
     }
 }

@@ -1,11 +1,5 @@
-//! SGLang dialect: proto request → scheduler request translation and
-//! scheduler output → vLLM-proto response mapping.
-//!
-//! The scheduler side is SGLang's own, unchanged; it joins SMG's transport
-//! through the SGLang plugin in `smg_grpc_servicer.sglang` (which performs
-//! the handshake inside the scheduler process, normalizes and verifies the
-//! sampling params SMG sends, and slices each step's output to the slim
-//! batch decoded here).
+//! SGLang dialect: proto request → scheduler request translation and scheduler output → vLLM-proto
+//! response mapping.
 
 use std::collections::BTreeMap;
 
@@ -38,40 +32,24 @@ use crate::{
     structured_outputs::{ConstraintRef, StructuredOutputsSupport},
 };
 
-/// Streaming generate output for one SGLang sub-request, mapping each
-/// [`SglangOutput`] to a vLLM-proto `GenerateResponse` tagged with this sub's
-/// choice `index`.
+/// Streaming generate output for one SGLang sub-request, mapping each [`SglangOutput`] to a
+/// vLLM-proto `GenerateResponse` tagged with this sub's choice `index`.
 pub struct SglangGenerateStream {
     inner: SglangStream,
     state: StreamState,
-    /// Choice index stamped on every chunk/complete (0 for n=1; the fan-out
-    /// position for n>1).
     index: u32,
     /// Terminal `Complete` held back when the finish tick also carried new
     /// tokens: the tick's delta goes out as a `Chunk` first.
     pending: Option<vllm::GenerateResponse>,
-    /// The scheduler's running count of reasoning tokens for this choice
-    /// (hybrid-reasoning models; 0 otherwise). The vLLM-proto intermediate
-    /// has no slot for it, so the SGLang-proto mapping reads it from here.
     reasoning_tokens: u32,
     /// Whether the prompt logprobs went out on a chunk already (the proto
     /// carries them in the first token-bearing chunk only).
     input_logprobs_emitted: bool,
-    /// Selected candidate rows have no slot in the vLLM-proto intermediate.
-    /// Retain both views for the SGLang response: deltas on chunks, cumulative
-    /// rows on completion (including prefill-only scores with no output ids).
     selected_logprobs: Vec<sglang_proto::TopLogProbs>,
     selected_logprobs_delta: Vec<sglang_proto::TopLogProbs>,
-    /// The final hidden layer's vectors the scheduler reported for this
-    /// choice, when the request asked for them: the rows accumulated from
-    /// what each tick added (the plugin sends only the new rows: the prompt
-    /// positions the prefill computed, then a decode step's rows), and how
-    /// many of them the chunks before the current tick carried. The
-    /// vLLM-proto intermediate has no slot for them either: the chunk carries
-    /// the tick's rows, the completion the whole list with absolute positions.
     hidden_states: Vec<Vec<f32>>,
     hidden_states_sent: usize,
-    /// A transport error is not an acknowledgement that native resources exited.
+    /// Set only by a terminal output: a transport error does not mean native resources exited.
     native_terminal_received: bool,
 }
 
@@ -107,10 +85,15 @@ impl SglangGenerateStream {
         self.inner.request_id()
     }
 
-    /// The data-parallel rank this choice's request went to; `None` for an
-    /// engine whose identity names no index.
+    /// The data-parallel rank this choice's request went to; `None` for an engine whose identity
+    /// names no index.
     pub fn engine_index(&self) -> Option<u32> {
         self.inner.engine_index()
+    }
+
+    /// The ZMQ identity of the engine serving this choice.
+    pub fn engine_id(&self) -> &engine_zmq_client::EngineId {
+        self.inner.engine_id()
     }
 
     /// True only after a terminal scheduler output, including an acknowledged abort.
@@ -118,8 +101,8 @@ impl SglangGenerateStream {
         self.native_terminal_received
     }
 
-    /// Convert a stream item without discarding the SGLang-only rows: the
-    /// selected scores and the hidden states.
+    /// Convert one of this stream's responses to the SGLang proto under `request_id`, keeping the
+    /// SGLang-only rows: the selected scores and the hidden states.
     pub fn to_sglang_response(
         &self,
         request_id: &str,
@@ -178,13 +161,8 @@ impl finish::Parts for SglangGenerateStream {
     }
 }
 
-/// A vLLM-proto response of an SGLang stream as the SGLang proto the
-/// `SglangScheduler` service answers with, under `request_id` (the vLLM proto
-/// carries none) and the stream's `reasoning_tokens` (which it has no slot
-/// for). The two share the chunk and completion fields this wire fills; the
-/// hidden states, which the intermediate has no slot for either, are the
-/// stream's own (the method above); what the wire does not carry (speculative
-/// counters) stays at the proto defaults, as it does on the Python servicer.
+/// Convert a vLLM-proto response of an SGLang stream to the SGLang proto, adding the `request_id`
+/// and `reasoning_tokens` the vLLM proto has no slot for.
 pub fn to_sglang_response(
     request_id: &str,
     response: vllm::GenerateResponse,
@@ -259,31 +237,19 @@ pub fn to_sglang_response(
     }
 }
 
-/// The layer `GenerateComplete.all_hidden_states` names: the model's final
-/// hidden layer, the only one SGLang returns.
 const FINAL_HIDDEN_LAYER: i32 = -1;
 
-/// `GenerateStreamChunk.hidden_states`: the rows a tick added, flattened (the
-/// client splits them by the hidden size).
 fn flat_hidden_states(rows: &[Vec<f32>]) -> Vec<f32> {
     rows.iter().flatten().copied().collect()
 }
 
-/// The absolute position of the first row a request carries, from the
-/// scheduler's own counters: the last row is always the last fed-back token
-/// (position `prompt + generated - 2`), whatever prefix the radix cache
-/// served without rows, so the first is that position less the rows after
-/// it.
+/// The last row is always the last fed-back token (position `prompt + generated - 2`), whatever
+/// prefix the radix cache served without rows.
 fn first_hidden_position(prompt_tokens: u32, completion_tokens: u32, rows: usize) -> i32 {
     let first = i64::from(prompt_tokens) + i64::from(completion_tokens) - 1 - rows as i64;
     i32::try_from(first.max(0)).unwrap_or(i32::MAX)
 }
 
-/// `GenerateComplete.all_hidden_states`: one entry per position a forward
-/// ran on (the prompt positions the prefill computed, as the engine returns
-/// them, then each generated token fed back for the next; the last sampled
-/// token has no row), the final hidden layer, the positions absolute from
-/// `first_position` ([`first_hidden_position`]).
 fn all_hidden_states(rows: &[Vec<f32>], first_position: i32) -> Vec<sglang_proto::HiddenStates> {
     rows.iter()
         .enumerate()
@@ -316,14 +282,11 @@ impl MappedGenerateStream for SglangGenerateStream {
             return Err(tonic::Status::internal(error.clone()));
         }
         self.reasoning_tokens = output.reasoning_tokens;
-        // The plugin sends the rows the tick added (the prompt positions the
-        // prefill computed, then a decode step's rows): the chunk carries
-        // them, the completion the whole list.
+        // The plugin sends the rows the tick added (the prompt positions the prefill computed, then
+        // a decode step's rows): the chunk carries them, the completion the whole list.
         self.hidden_states_sent = self.hidden_states.len();
         self.hidden_states
             .extend(std::mem::take(&mut output.output_hidden_states));
-        // Selected candidate rows have no slot in the vLLM-proto intermediate:
-        // this tick's as the delta, every tick's for the completion.
         self.selected_logprobs_delta = output
             .output_token_ids_logprobs_val
             .iter()
@@ -336,21 +299,8 @@ impl MappedGenerateStream for SglangGenerateStream {
         self.selected_logprobs
             .extend(self.selected_logprobs_delta.iter().cloned());
 
-        // SGLang has no separate error finish: a request it could not serve
-        // (rejected by the plugin's validation, refused at admission, dropped
-        // from a full queue) ends as `abort` with the reason and an HTTP-style
-        // status (400 when the request is at fault). The frontend never asked
-        // for it (its own aborts drop the stream first), so it is an error to
-        // the caller, not an empty success, with the status mapped by the one
-        // table the engine's front ends share (`engine_abort_status`). The
-        // one abort the scheduler itself attributes to the request's grammar
-        // (the plugin's `err_type` stamp on the scheduler's own grammar
-        // failure, see `GRAMMAR_REJECTED_ERR_TYPE`) is the constraint failing
-        // the request: the constraint-failure status every wire ends such a
-        // request with, which a router answers for the constraint and never
-        // replays. Every other abort, a status-less one included (the
-        // scheduler aborts every running request the same bare way on an
-        // abort-all), keeps the table's status: the wire does not say more.
+        // SGLang has no error finish: an `abort` the frontend never asked for is an error to the
+        // caller. Only the plugin's grammar `err_type` stamp maps to the constraint-failure status.
         if output.finish_reason.as_deref() == Some("abort") {
             let message = format!(
                 "the scheduler aborted the request: {}",
@@ -370,7 +320,6 @@ impl MappedGenerateStream for SglangGenerateStream {
                 output.matched_stop.clone().map(matched_stop_of),
             )
         });
-        // The columns every slim wire shares, mapped once for all of them.
         Ok(map_slim_output(
             &mut self.state,
             self.index,
@@ -393,13 +342,8 @@ impl Stream for SglangGenerateStream {
     }
 }
 
-/// Split an `n > 1` SGLang proto request into `n` single-sample sub-requests
-/// (the plugin refuses `n != 1`: the frontend owns the fan-out). The SGLang
-/// proto carries no seed, so the samples are independent by construction.
-/// The `{rid}-{i}` suffix is the shared fan-out convention; note the scheduler
-/// aborts by rid *prefix*, so aborting one sub also aborts the subs whose
-/// index extends it (`r-1` covers `r-10..`). The gateway only ever drops a
-/// whole fan-out, so that over-match is harmless today.
+/// The scheduler aborts by rid prefix, so aborting `r-1` also aborts `r-10..`; harmless while the
+/// gateway only drops a whole fan-out.
 pub(crate) fn fan_out_sglang_requests(
     req: sglang_proto::GenerateRequest,
 ) -> impl ExactSizeIterator<Item = sglang_proto::GenerateRequest> {
@@ -412,33 +356,18 @@ pub(crate) fn fan_out_sglang_requests(
     })
 }
 
-/// What the translation of a request reads of its connection: the facts of
-/// the handshakes and what the servicer that launched the engine noted.
 pub(crate) struct SglangConnection<'a> {
-    /// The bound the prompt admission applies ([`admit_prompt`]): the context
-    /// window the scheduler reported at the handshake, where an empty prompt,
-    /// or one that fills the window, is refused before it reaches the
-    /// scheduler; `0` bounds no prompt from above (a scheduler that reported
-    /// no window, or one that cuts a long prompt down itself).
+    /// `0` bounds no prompt from above (a scheduler that reported no window, or one that truncates
+    /// long prompts itself).
     pub(crate) max_model_len: u64,
-    /// How many scheduler ranks are connected.
     pub(crate) ranks: usize,
-    /// How a request is placed among them ([`RankPlacement`]): by its
-    /// data-parallel pin, as the engine's own frontend places it
-    /// ([`routed_dp_rank`]), or, on the prefill side of a disaggregated pair,
-    /// by its room's residue ([`room_residue_rank`]).
     pub(crate) placement: RankPlacement,
-    /// The connection's note of a pin's yield to the room, logged at WARN
-    /// once and at DEBUG after.
     pub(crate) yields: &'a PinYieldNote,
-    /// What the ranks declared of a batch that goes on as one item an image
-    /// ([`PerImageItems`]).
     pub(crate) per_image: PerImageItems,
 }
 
-/// The `server_args` entry that names the cache partition fields that
-/// `translate_request_sglang` gives to the scheduler. The gateway reads it as
-/// a worker label.
+/// The `server_args` entry that names the cache partition fields that `translate_request_sglang`
+/// gives to the scheduler.
 pub fn cache_partition_fields_arg() -> (String, prost_types::Value) {
     let fields = ZmqDialect::Sglang
         .cache_partition_fields()
@@ -451,14 +380,6 @@ pub fn cache_partition_fields_arg() -> (String, prost_types::Value) {
     )
 }
 
-/// Translate an SGLang proto `GenerateRequest` into the scheduler's
-/// `TokenizedGenerateReqInput`, as its `connection` takes it. ZMQ mode
-/// requires pre-tokenized input (SMG tokenizes upstream). The slim output
-/// carries sampled and prompt logprobs with their ranked and selected
-/// candidates, and the hidden states a request asks for. Multimodal inputs
-/// become the scheduler's processor output ([`translate_sglang_multimodal`]),
-/// and a disaggregated request's bootstrap fields ride the scheduler's own
-/// slots, as the Python servicer forwards them.
 pub(crate) fn translate_request_sglang(
     req: sglang_proto::GenerateRequest,
     connection: &SglangConnection<'_>,
@@ -474,18 +395,10 @@ pub(crate) fn translate_request_sglang(
         .tokenized
         .ok_or_else(|| "ZMQ mode requires pre-tokenized input; no input provided".to_string())?;
     let input_ids = tokenized.input_ids;
-    // The scheduler's own bound on the prompt applies only after admission
-    // (an abort with its reason; a cut down to the bound for a scheduler
-    // started with `--allow-auto-truncate`, whose servicer then passes no
-    // window here) and nothing of its own refuses an empty prompt. An unset
-    // `max_new_tokens` stays unset: the scheduler caps it at the remaining
-    // context itself.
+    // An unset `max_new_tokens` stays unset: the scheduler caps it at the remaining context itself.
     admit_prompt(input_ids.len(), max_model_len)?;
-    // Media by reference (the encoders' input on a language-side worker)
-    // leaves the processor-output slot empty and forwards the prompt text:
-    // the scheduler's receiver rebuilds the prompt from it once the
-    // embeddings arrive, as behind the engine's own frontend, which sends the
-    // text it rendered. Preprocessed tensors take the processor-output path.
+    // The prompt text is forwarded so the scheduler's receiver can rebuild the prompt once the
+    // embeddings arrive.
     let (mm_inputs, input_text) = match req.mm_inputs {
         Some(mm) if names_encode_refs(&mm) => {
             if !req.extra_mm_inputs.is_empty() {
@@ -510,11 +423,7 @@ pub(crate) fn translate_request_sglang(
         }
         None => (None, None),
     };
-    // The prefill/decode rendezvous (the prefill side's bootstrap server and
-    // the room both sides meet in), forwarded as the Python servicer forwards
-    // it: an empty host and a zero port are unset, the room is kept as given
-    // (0 is a room: the fake-transfer probe's) whenever the message is
-    // present, and an absent message leaves the scheduler's defaults.
+    // An empty host and a zero port are unset; room 0 is a real room (the fake-transfer probe's).
     let (bootstrap_host, bootstrap_port, bootstrap_room) = match req.disaggregated_params {
         Some(params) => (
             (!params.bootstrap_host.is_empty()).then_some(params.bootstrap_host),
@@ -556,11 +465,7 @@ pub(crate) fn translate_request_sglang(
         top_logprobs_num: u32::try_from(req.top_logprobs_num).unwrap_or(0),
         token_ids_logprob: (!req.token_ids_logprob.is_empty()).then_some(req.token_ids_logprob),
         stream: req.stream,
-        // Full capture, the one mode the contract's bool can ask for; the
-        // servicer keeps the scheduler's launch-time cap ahead of this.
         return_hidden_states: req.return_hidden_states,
-        // Forwarded as the Python servicer forwards them: the scheduler
-        // resolves the adapter id and runs the processor it was started with.
         lora_id: (!req.lora_id.is_empty()).then_some(req.lora_id),
         custom_logit_processor: (!req.custom_logit_processor.is_empty())
             .then_some(req.custom_logit_processor),
@@ -578,26 +483,14 @@ pub(crate) fn translate_request_sglang(
     })
 }
 
-/// Whether a payload names media references for the encoders of an
-/// encode/prefill-disaggregated deployment: references of any modality
-/// without preprocessed tensors (the encoders' input on a language-side
-/// worker, see [`crate::sglang_encode`]). A payload carrying tensors takes the
-/// processor-output path whatever references ride beside them (the engine's
-/// frontend processes such a request locally); one naming nothing is not a
-/// dispatch. Nor is a payload whose model tensors lay its images out one by
-/// one ([`PerImageItems::claims`]): they describe pixels, and without them
-/// the payload takes the tensor path, which refuses it, as the Python
-/// servicer does. A borrowing test: the translation's guard, free of copies.
+/// False for a payload carrying tensors, or whose model tensors lay images out one by one: it takes
+/// the tensor path.
 pub(crate) fn names_encode_refs(mm: &sglang_proto::MultimodalInputs) -> bool {
     mm.pixel_values.is_none()
         && !PerImageItems::claims(mm)
         && !(mm.image_urls.is_empty() && mm.video_urls.is_empty() && mm.audio_urls.is_empty())
 }
 
-/// The media references a payload names for the encoders, by modality, each
-/// list in prompt order ([`names_encode_refs`] says whether there are any):
-/// the dispatch's own copy, taken once per choice. Whether the encoders take
-/// every modality named is the dispatch's question: it knows the transport.
 pub(crate) fn encode_media_refs(mm: &sglang_proto::MultimodalInputs) -> Option<EncodeMediaRefs> {
     names_encode_refs(mm).then(|| EncodeMediaRefs {
         image_urls: mm.image_urls.clone(),
@@ -606,11 +499,6 @@ pub(crate) fn encode_media_refs(mm: &sglang_proto::MultimodalInputs) -> Option<E
     })
 }
 
-/// Translate a single image or video batch to the scheduler's native
-/// processor output. Preserve patch offsets, modality and model tensors;
-/// the scheduler derives its hashes, padded prompt and position tensors.
-/// Media references must have been resolved by a configured native processor
-/// or dispatched to an encoder before reaching this tensor-only boundary.
 pub(crate) fn translate_sglang_multimodal(
     mm: sglang_proto::MultimodalInputs,
     extras: Vec<sglang_proto::MultimodalInputs>,
@@ -637,17 +525,12 @@ pub(crate) fn translate_sglang_multimodal(
     Ok(output)
 }
 
-/// Translate one modality with its own tensor storage and absolute prompt offsets.
-/// The batch goes on as one item, or, where its model's scheduler reads one
-/// item an image, as those items ([`PerImageItems::cut`]).
 fn translate_sglang_batch(
     mm: sglang_proto::MultimodalInputs,
     prompt_len: usize,
     per_image: PerImageItems,
 ) -> Result<SglangWireMmInputs, String> {
     let modality = if mm.modalities.iter().all(|name| name == "image") {
-        // Empty metadata and repeated image labels are accepted by the
-        // existing image contract.
         SglangWireModality::Image
     } else if mm.modalities.iter().all(|name| name == "video") {
         SglangWireModality::Video
@@ -703,7 +586,6 @@ fn translate_sglang_batch(
         offsets.push((start, end));
     }
     let offsets = if offsets.is_empty() {
-        // The Python servicer's warning, word for word in substance.
         warn!(
             "multimodal payload carries no mm_placeholders: the prompt's placeholder expansion \
              may have missed the image token; check that the placeholder token id matches the \
@@ -732,9 +614,6 @@ fn translate_sglang_batch(
     })
 }
 
-/// A proto tensor as the wire carries it: the bytes are viewed, not copied;
-/// the dtype name and the length are checked as the Python servicer's reader
-/// checks them.
 fn wire_tensor_sglang(
     name: &str,
     tensor: sglang_proto::TensorData,
@@ -747,22 +626,10 @@ fn wire_tensor_sglang(
     .map_err(|error| format!("multimodal tensor {name:?}: {error}"))
 }
 
-/// How a request is placed among the scheduler ranks: by its data-parallel
-/// pin, as the engine's own frontend places one (an aggregated engine, and
-/// the decode side of a disaggregated pair, whose own placement is free), or
-/// by the residue of its rendezvous room, as the prefill side of a
-/// disaggregated pair requires: SGLang's prefill side follows the room by
-/// default (`load_balance_method` `auto` resolves to `follow_bootstrap_room`
-/// there), its KV sender fails a request that runs on another rank than
-/// `bootstrap_room % dp_size`, and the decode side looks for the KV on that
-/// rank. Among plain data-parallel replicas the request names that rank as
-/// well (`disagg_prefill_dp_rank`): each replica is attention-DP rank 0, so
-/// the sender fails an unnamed request on every replica but the first. Under
-/// attention DP the request stays unnamed: a named one skips the sender's
-/// registration of its rank, which a decode side that asks for it waits for.
-/// The servicer that launched the engine says which
-/// (`ZmqEngineClient::note_engine_places_by_rendezvous_room`,
-/// `ZmqEngineClient::note_engine_ranks_are_replicas`).
+/// SGLang's prefill side places by `bootstrap_room % dp_size` and its KV sender fails a request on
+/// another rank. Each replica is attention-DP rank 0, so among replicas the request names its rank
+/// (`disagg_prefill_dp_rank`) or the sender fails it on all but the first. Under attention DP the
+/// request stays unnamed, or the sender skips its rank's registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RankPlacement {
     Pin,
@@ -770,13 +637,8 @@ pub(crate) enum RankPlacement {
     ReplicaRoomResidue,
 }
 
-/// The scheduler rank a disaggregated request goes to on a prefill side that
-/// follows the room: `bootstrap_room % ranks`, Python's `%` as the engine
-/// computes it (a negative room folds the same way); a pin that names
-/// another rank yields and is logged on `yields` (at WARN once per
-/// connection, at DEBUG after), never refused, since placing by the pin
-/// would fail the request at the engine's KV sender. A single rank takes
-/// everything.
+/// A pin that names another rank yields to the room and is logged, never refused, since placing by
+/// the pin would fail the request at the engine's KV sender.
 pub(crate) fn room_residue_rank(
     room: i64,
     pin: Option<i32>,
@@ -799,14 +661,8 @@ pub(crate) fn room_residue_rank(
     Some(rank)
 }
 
-/// The scheduler rank a request's data-parallel pin routes it to, by the
-/// rule of SGLang's own frontend (`TokenizerManager`, where the API's pin
-/// becomes the request's `routed_dp_rank`): no pin leaves the placement to
-/// the dispatcher (here the connector's least-loaded selection); on an
-/// engine of one rank any non-negative pin is ignored, as the frontend logs
-/// and ignores it; a pin among several ranks must name one of them, else it
-/// is refused with the frontend's 400 wording. Each scheduler rank dials the connector with its
-/// rank as its engine index, so the rank is the engine the request goes to.
+/// Each scheduler rank dials the connector with its rank as its engine index, so the rank is the
+/// engine the request goes to.
 fn routed_dp_rank(pin: Option<i32>, ranks: usize) -> Result<Option<u32>, String> {
     let Some(pin) = pin else {
         return Ok(None);
@@ -823,12 +679,6 @@ fn routed_dp_rank(pin: Option<i32>, ranks: usize) -> Result<Option<u32>, String>
     }
 }
 
-/// Translate an SGLang proto `EmbedRequest` into the scheduler's
-/// `TokenizedEmbeddingReqInput`, as the Python servicer does: the tokenized
-/// prompt with `max_new_tokens = 0` (the scheduler pools, nothing samples),
-/// token type ids for cross-encoder inputs. A multimodal payload is refused
-/// (the Python servicer drops it without a word, which no embedding model it
-/// serves depends on).
 pub(crate) fn translate_embed_request_sglang(
     req: sglang_proto::EmbedRequest,
 ) -> Result<TokenizedEmbeddingReqInput, String> {
@@ -863,9 +713,8 @@ pub(crate) fn translate_embed_request_sglang(
     })
 }
 
-/// A `StartProfile` request for the scheduler, as the Python servicer builds
-/// its `ProfileReq`; `None`s keep the scheduler side's defaults (its
-/// `SGLANG_PROFILE_*` environment).
+/// A `StartProfile` request for the scheduler, as the Python servicer builds its `ProfileReq`;
+/// `None`s keep the scheduler side's defaults (its `SGLANG_PROFILE_*` environment).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SglangProfileStart {
     pub output_dir: Option<String>,
@@ -879,7 +728,6 @@ pub struct SglangProfileStart {
 }
 
 impl SglangProfileStart {
-    /// The call's one argument: a map of the set options.
     pub(crate) fn into_opaque(self) -> OpaqueValue {
         let mut entries: Vec<(OpaqueValue, OpaqueValue)> = Vec::new();
         let mut put = |key: &str, value: OpaqueValue| {
@@ -915,8 +763,6 @@ impl SglangProfileStart {
     }
 }
 
-/// A control reply's `success` and `message` (the plugin's
-/// `ControlReplySlim` as a utility outcome).
 pub(crate) fn control_outcome(value: &OpaqueValue) -> (bool, String) {
     let mut success = false;
     let mut message = String::new();
@@ -930,9 +776,6 @@ pub(crate) fn control_outcome(value: &OpaqueValue) -> (bool, String) {
     (success, message)
 }
 
-/// Per-rank control replies as one answer, as the Python servicer aggregates
-/// its communicator results: every rank must succeed, failures report their
-/// messages joined.
 pub(crate) fn aggregate_control(results: &[(bool, String)], ok_message: &str) -> (bool, String) {
     if results.is_empty() {
         return (false, "No response from scheduler".to_string());
@@ -981,11 +824,8 @@ fn value_to_opaque(value: prost_types::Value) -> OpaqueValue {
     }
 }
 
-/// Map the proto sampling params onto SGLang's own struct, in its API-input
-/// form: the plugin runs the scheduler's `normalize()`/`verify()` on receipt.
-/// String `stop` sequences ride along: the headless scheduler keeps its
-/// tokenizer and matches them itself (the gateway's own lane strips them
-/// upstream and sends none).
+/// The plugin runs the scheduler's `normalize()`/`verify()` on receipt; string `stop` sequences are
+/// matched by the scheduler's own tokenizer.
 pub(crate) fn translate_sampling_sglang(sp: sglang_proto::SamplingParams) -> SglangSamplingParams {
     use sglang_proto::sampling_params::Constraint;
 
@@ -994,12 +834,8 @@ pub(crate) fn translate_sampling_sglang(sp: sglang_proto::SamplingParams) -> Sgl
         stop: (!sp.stop.is_empty()).then_some(sp.stop),
         stop_token_ids: (!sp.stop_token_ids.is_empty()).then_some(sp.stop_token_ids),
         temperature: f64::from(sp.temperature),
-        // proto3 cannot tell an unset scalar from its zero, and the zeros of
-        // these three are never meant: top_p 0.0 keeps the top token only,
-        // top_k 0 is an empty candidate set, and a repetition factor of 0.0
-        // sends a repeated token's positive logit to infinity (the
-        // scheduler's `verify()` refuses all three). An unset one means the
-        // neutral value: the whole distribution, every token, no penalty.
+        // proto3 cannot tell an unset scalar from its zero, and these zeros are never meant (the
+        // scheduler's `verify()` refuses them), so an unset one means the neutral value.
         top_p: if sp.top_p == 0.0 {
             1.0
         } else {
@@ -1040,9 +876,6 @@ pub(crate) fn translate_sampling_sglang(sp: sglang_proto::SamplingParams) -> Sgl
     params
 }
 
-/// The request's constraint as the shared refusal reads it
-/// ([`crate::structured_outputs::refuse_unenforceable_constraint`]): the
-/// proto `constraint` one-of by kind, with its text.
 pub(crate) fn constraint_ref(sp: &sglang_proto::SamplingParams) -> Option<ConstraintRef<'_>> {
     use sglang_proto::sampling_params::Constraint;
     Some(match sp.constraint.as_ref()? {
@@ -1053,10 +886,6 @@ pub(crate) fn constraint_ref(sp: &sglang_proto::SamplingParams) -> Option<Constr
     })
 }
 
-/// A structural tag that is a JSON answer's schema alone, swapped for that
-/// schema where the engine's backend is not the one the tag is spelled for
-/// ([`crate::structured_outputs::answer_schema_in_place_of_tag`]); every
-/// other constraint stays as it came.
 pub(crate) fn send_answer_tag_as_schema(
     sp: &mut sglang_proto::SamplingParams,
     support: StructuredOutputsSupport,
@@ -1070,16 +899,11 @@ pub(crate) fn send_answer_tag_as_schema(
     }
 }
 
-/// The `err_type` the plugin stamps on the scheduler's abort of a request
-/// whose grammar rejected a sampled token (`req.grammar.accept_token` raised
-/// in the scheduler's own grammar paths; the scheduler leaves that finish a
-/// bare `FINISH_ABORT()` that nothing on the wire tells from an abort-all).
-/// One name on both sides of the wire: the plugin's `GRAMMAR_REJECTED_ERR_TYPE`
-/// (`smg_grpc_servicer.sglang`) stamps it, this wire reads it.
+/// Must match the plugin's `GRAMMAR_REJECTED_ERR_TYPE` (`smg_grpc_servicer.sglang`); the
+/// scheduler's grammar abort is otherwise a bare `FINISH_ABORT()` like an abort-all.
 pub(crate) const GRAMMAR_REJECTED_ERR_TYPE: &str = "GrammarRejectedToken";
 
-/// Normalize a slim record's finish reason into the canonical set the
-/// gateway's response layer exact-matches (`stop`, `length`, `abort`).
+/// The gateway's response layer exact-matches `stop`, `length`, `abort`.
 pub(crate) fn normalize_finish_reason(reason: &str) -> &'static str {
     match reason {
         "stop" => "stop",
@@ -1133,8 +957,6 @@ mod tests {
         }
     }
 
-    /// The payload the gateway assembles for this wire: the pixel tensor,
-    /// one grid tensor, the placeholder ranges and the image token.
     fn media_payload() -> sglang_proto::MultimodalInputs {
         let pixels: Vec<u8> = (0..8)
             .flat_map(|i| (i as f32 * 0.5).to_le_bytes())
@@ -1158,11 +980,6 @@ mod tests {
         }
     }
 
-    /// A payload that carries `vit_grid`, the DeepSeek-V4.1 grid, is never
-    /// the encoders' input. With a reference of any modality in place of its
-    /// pixels it takes the tensor path, which refuses it; the reference path
-    /// would drop the grid and send the request on. The Python servicer
-    /// refuses the same payload.
     #[test]
     fn a_v41_grid_beside_a_reference_is_refused_not_dispatched() {
         let url = || vec!["http://example.test/a".to_string()];
@@ -1196,7 +1013,6 @@ mod tests {
     }
 
     #[test]
-    /// Preserve item metadata regardless of which modality is the primary batch.
     fn mixed_media_keeps_each_modality_tensor_offsets_and_token_id() {
         let image = media_payload();
         let mut video = media_payload();
@@ -1253,11 +1069,6 @@ mod tests {
         }
     }
 
-    /// The gateway's preprocessed media becomes the scheduler's processor
-    /// output by the Python servicer's rules: one image item, the pixel
-    /// tensor as its feature (bytes viewed, not copied), the grid beside it,
-    /// inclusive offsets, the image token id; the hash and pad slots are left
-    /// to the scheduler.
     #[test]
     fn multimodal_inputs_become_the_schedulers_processor_output() {
         let payload = media_payload();
@@ -1282,22 +1093,17 @@ mod tests {
             (grid.dtype.as_str(), grid.shape.as_slice()),
             ("int64", &[1, 3][..])
         );
-        // The prompt is handed over as it came: the scheduler pads it.
         assert_eq!(request.input_ids, vec![1, 7, 7, 7, 2]);
-        // No placeholders: the slot is left unset, as the Python servicer
-        // leaves it (with its warning).
         let mut bare = media_payload();
         bare.mm_placeholders.clear();
         let request = translate(media_request(bare)).unwrap();
         assert_eq!(request.mm_inputs.unwrap().mm_items[0].offsets, None);
-        // A text request carries none.
         let mut text = media_request(media_payload());
         text.mm_inputs = None;
         assert_eq!(translate(text).unwrap().mm_inputs, None);
     }
 
     #[test]
-    /// Preserve video grid and inclusive offsets; reject missing padding token IDs.
     fn video_tensors_preserve_modality_grid_and_offsets() {
         let mut mm = media_payload();
         mm.modalities = vec!["video".to_string()];
@@ -1328,10 +1134,6 @@ mod tests {
         assert!(!item.model_specific_data.contains_key("image_grid_thw"));
     }
 
-    /// What the Python servicer would mis-tag or drop is refused by name:
-    /// another modality, references without tensors, a dtype the wire does
-    /// not carry, a wrong byte length, a placeholder outside the prompt or
-    /// of zero length; and a media payload on an embedding request.
     #[test]
     fn malformed_multimodal_inputs_are_refused_before_the_scheduler() {
         let refused = |mm: sglang_proto::MultimodalInputs, needle: &str| {
@@ -1341,9 +1143,6 @@ mod tests {
         let mut audio = media_payload();
         audio.modalities = vec!["audio".to_string()];
         refused(audio, "unsupported SGLang tensor modalities");
-        // References without tensors are the encoders' input, taken before
-        // this translation by `encode_media_refs`; handed to the
-        // processor-output path anyway, they are refused by name.
         let mut references = media_payload();
         references.pixel_values = None;
         references.image_urls = vec!["http://example.test/a.png".to_string()];
@@ -1400,14 +1199,6 @@ mod tests {
         assert!(error.contains("embedding request"), "{error}");
     }
 
-    /// References without tensors are the encoders' input on a language-side
-    /// worker, not the scheduler's processor output: the translation leaves
-    /// the media slot empty, carries the unexpanded prompt for the
-    /// scheduler's rebuild once the embeddings land, and sets none of the
-    /// dispatch's slots (the dispatch does, once it ran). Tensors beside
-    /// references take the processor-output path. Video and audio references
-    /// are the encoders' input as well, each modality in its own list;
-    /// whether the encoders' transport takes them is the dispatch's question.
     #[test]
     fn reference_only_media_is_the_encoders_input_not_the_schedulers() {
         let mut references = media_payload();
@@ -1439,26 +1230,20 @@ mod tests {
             ),
             (None, None, None)
         );
-        // Without the prompt text the slot stays empty: nothing to rebuild from.
         assert_eq!(
             translate(media_request(references)).unwrap().input_text,
             None
         );
-        // Tensors win: references beside them are the frontend's own record.
         let mut both = media_payload();
         both.image_urls = vec!["http://example.test/a.png".to_string()];
         assert!(!names_encode_refs(&both));
         assert_eq!(encode_media_refs(&both), None);
         let translated = translate(media_request(both)).unwrap();
         assert!(translated.mm_inputs.is_some() && translated.input_text.is_none());
-        // Nothing at all is nothing to dispatch.
         let mut empty = media_payload();
         empty.pixel_values = None;
         assert!(!names_encode_refs(&empty));
         assert_eq!(encode_media_refs(&empty), None);
-        // Every modality by reference, each in its own list: the encoders'
-        // input too, translated as the image is; the HTTP transport takes it
-        // all, the gRPC transport the images alone.
         let mut every = media_payload();
         every.pixel_values = None;
         every.image_urls = vec!["http://example.test/a.png".to_string()];
@@ -1525,8 +1310,6 @@ mod tests {
 
     #[test]
     fn sglang_sampling_translation_reads_an_unset_scalar_as_its_neutral_value() {
-        // proto3 serializes an unset scalar as nothing and reads it back as
-        // its zero, so the wire cannot carry a zero for these three.
         let unset = translate_sampling_sglang(sglang_proto::SamplingParams::default());
         assert_eq!(unset.top_p, 1.0, "the whole distribution");
         assert_eq!(unset.top_k, -1, "every token (the API sentinel)");
@@ -1560,9 +1343,6 @@ mod tests {
         );
     }
 
-    /// A chat request's `min_tokens` survives the whole path to the engine:
-    /// the gateway's chat builder writes it to the proto, the translation
-    /// copies it, and the request decoded from the wire's bytes carries it.
     #[test]
     fn a_chat_requests_min_tokens_survive_the_wire() {
         use openai_protocol::chat::ChatCompletionRequest;
@@ -1586,10 +1366,6 @@ mod tests {
         assert_eq!(back.sampling_params.min_new_tokens, 30);
     }
 
-    /// The rows become the proto's shapes: a tick's rows flattened on the
-    /// chunk, one `HiddenStates` per position on the completion, the final
-    /// layer, the positions absolute from the anchor the scheduler's counters
-    /// give (a prefix the radix cache served has no rows).
     #[test]
     fn hidden_state_rows_map_to_the_chunk_and_completion_shapes() {
         let rows = vec![vec![0.5, -0.5], vec![1.0, 2.0], vec![3.0, 4.0]];
@@ -1607,8 +1383,6 @@ mod tests {
             anchored.iter().map(|hs| hs.position).collect::<Vec<_>>(),
             vec![3, 4, 5]
         );
-        // Three prompt rows and one fed-back token: the first row is position
-        // 0; a prompt of five with three served from the cache: position 3.
         assert_eq!(first_hidden_position(3, 2, 4), 0);
         assert_eq!(first_hidden_position(5, 2, 3), 3);
         assert_eq!(first_hidden_position(0, 0, 0), 0);
@@ -1647,7 +1421,6 @@ mod tests {
             .return_hidden_states,
             "hidden states ride the wire"
         );
-        // Forwarded as the Python servicer forwards them.
         let forwarded = translate(sglang_proto::GenerateRequest {
             lora_id: "adapter".into(),
             custom_logit_processor: "proc".into(),
@@ -1676,7 +1449,6 @@ mod tests {
                 OpaqueValue::F64(2.0)
             )]))
         );
-        // Prompt logprobs ride the wire now.
         let prompt = translate(sglang_proto::GenerateRequest {
             return_logprob: true,
             logprob_start_len: 0,
@@ -1699,10 +1471,6 @@ mod tests {
         assert!(ok.return_logprob && ok.stream && ok.require_reasoning);
     }
 
-    /// A disaggregated request's bootstrap fields reach the scheduler's own
-    /// slots with the Python servicer's rules: an empty host and a zero port
-    /// are unset, the room is kept as given (0 included) whenever the message
-    /// is present, and no message leaves all three unset.
     #[test]
     fn sglang_translation_forwards_the_pd_bootstrap_as_the_python_servicer_does() {
         let base = sglang_proto::GenerateRequest {
@@ -1725,7 +1493,6 @@ mod tests {
         assert_eq!(rendezvous.bootstrap_host.as_deref(), Some("10.0.0.7"));
         assert_eq!(rendezvous.bootstrap_port, Some(8998));
         assert_eq!(rendezvous.bootstrap_room, Some(41));
-        // The fake-transfer probe: a host, room 0, no port.
         let probe = translate(sglang_proto::GenerateRequest {
             disaggregated_params: Some(sglang_proto::DisaggregatedParams {
                 bootstrap_host: "2.2.2.2".into(),
@@ -1738,7 +1505,6 @@ mod tests {
         assert_eq!(probe.bootstrap_host.as_deref(), Some("2.2.2.2"));
         assert_eq!(probe.bootstrap_port, None);
         assert_eq!(probe.bootstrap_room, Some(0));
-        // An empty message is present: the room is 0, the rest unset.
         let empty = translate(sglang_proto::GenerateRequest {
             disaggregated_params: Some(sglang_proto::DisaggregatedParams::default()),
             ..base.clone()
@@ -1763,8 +1529,6 @@ mod tests {
         );
     }
 
-    /// The cache partition reaches the scheduler as its two separate fields. An
-    /// empty string is unset.
     #[test]
     fn sglang_translation_forwards_the_cache_partition() {
         let forwarded = |cache_partition| {
@@ -1796,8 +1560,6 @@ mod tests {
         }
     }
 
-    /// The direct-ZMQ lane gives both fields to the scheduler, so its worker
-    /// gets the `cache_partition_fields` label.
     #[tokio::test]
     async fn a_direct_zmq_worker_advertises_the_cache_partition_fields() {
         use smg_grpc_client::engine_labels::ServerInfo;
@@ -1815,10 +1577,6 @@ mod tests {
         );
     }
 
-    /// The data-parallel pin is placed as the engine's own frontend places
-    /// it: no pin stays unrouted, a pin names a connected rank, a pin on an
-    /// engine of one rank is ignored, and a pin past the connected ranks (or
-    /// a negative one) is refused with the frontend's 400 wording.
     #[test]
     fn sglang_translation_routes_the_data_parallel_pin_as_the_engine_frontend_does() {
         let pinned = |pin: Option<i32>| sglang_proto::GenerateRequest {
@@ -1863,20 +1621,11 @@ mod tests {
             translate_among(Some(-1), 2).unwrap_err(),
             "routed_dp_rank=-1 out of range [0, 2)"
         );
-        // The routed rank survives the wire (its slot is pinned by the wire's
-        // own tests) and is what the protocol's rank hook reads.
         let wire = translate_among(Some(1), 2).unwrap();
         let back: WireRequest = decode_msgpack(&encode_msgpack(&wire).unwrap()).unwrap();
         assert_eq!(back.routed_dp_rank, Some(1));
     }
 
-    /// On the prefill side of a disaggregated pair the room places the
-    /// request: `bootstrap_room % ranks` over two and over four ranks, a
-    /// negative room folding as the engine's `%` does; a pin that disagrees
-    /// yields to the room (and is logged on the connection's note, whose
-    /// own test pins the levels); a request without a room, the
-    /// decode side and an aggregated engine keep the pin rule; a single rank
-    /// takes everything.
     #[test]
     fn sglang_translation_places_a_prefill_sides_request_by_its_rooms_residue() {
         use RankPlacement::{Pin, RoomResidue};
@@ -1942,22 +1691,18 @@ mod tests {
             Ok(None),
             "a single rank takes everything"
         );
-        // No room: the pin rule, as on an aggregated engine.
         assert_eq!(place(RoomResidue, None, Some(1), 2), Ok(Some(1)));
         assert_eq!(place(RoomResidue, None, None, 2), Ok(None));
         assert_eq!(
             place(RoomResidue, None, Some(2), 2),
             Err("routed_dp_rank=2 out of range [0, 2)".to_string())
         );
-        // The decode side and an aggregated engine: the pin, the room's
-        // residue not consulted.
         assert_eq!(place(Pin, Some(7), Some(0), 2), Ok(Some(0)));
         assert_eq!(place(Pin, Some(7), None, 2), Ok(None));
         assert_eq!(
             place(Pin, Some(7), Some(2), 2),
             Err("routed_dp_rank=2 out of range [0, 2)".to_string())
         );
-        // The room rides the wire beside the rank it placed the request on.
         let wire = translate_request_sglang(
             disaggregated(Some(7), Some(0)),
             &SglangConnection {
@@ -2033,10 +1778,6 @@ mod tests {
         assert_eq!(ranks_of(Pin, Some(7), Some(1), 2), (Some(1), None));
     }
 
-    /// A pin's yield to the room goes through the note of the connection it
-    /// came on (the note's own test pins the WARN-once-then-DEBUG levels): a
-    /// conflicting pin marks that note, an agreeing pin marks nothing, and a
-    /// second connection's conflicting pin marks the second note.
     #[test]
     fn a_pins_yield_to_the_room_is_noted_on_the_connection() {
         let connection = PinYieldNote::default();
@@ -2058,9 +1799,6 @@ mod tests {
         assert!(other.noted(), "each connection keeps its own note");
     }
 
-    /// Prompt bounds apply before the scheduler, with or without an output
-    /// limit, under the window the handshake reported; the request's own
-    /// limit is kept as it is (an unset one stays the scheduler's to cap).
     #[test]
     fn sglang_validates_prompt_length_even_with_explicit_max_new_tokens() {
         let request = |prompt_len: usize, sampling: Option<sglang_proto::SamplingParams>| {
@@ -2088,8 +1826,6 @@ mod tests {
                 (4, 4, false),
                 (5, 4, false),
                 (1_049_692, 1_048_576, false),
-                // A scheduler that reported no window bounds nothing but
-                // emptiness.
                 (1_049_692, 0, true),
                 (0, 0, false),
             ] {
@@ -2167,12 +1903,6 @@ mod tests {
             .all(|s| s.sampling_params.as_ref().unwrap().n == 1));
     }
 
-    /// End-to-end over ipc:// to a scheduler whose plugin declared it
-    /// resolves auxiliary frames: a media request's pixel tensor leaves the
-    /// payload as the frame behind it (the payload's slot addresses it
-    /// one-based), the small grid stays inline, and the metadata frame
-    /// closes the message. The same request to a scheduler that declares
-    /// nothing is one payload with every tensor inline.
     #[tokio::test]
     async fn media_tensors_ride_as_frames_to_a_scheduler_that_resolves_them() {
         use engine_zmq_client::{
@@ -2231,11 +1961,6 @@ mod tests {
         }
     }
 
-    /// A structural tag that is a JSON answer's schema alone reaches an engine
-    /// whose backend is pinned to another name than the tags are spelled for
-    /// as that schema, its keys in the order written; a call's tag by its
-    /// `structures` and `triggers`, the spelling that backend reads, reaches
-    /// it as it came.
     #[tokio::test]
     async fn an_answer_tag_reaches_a_pinned_other_backend_as_its_schema() {
         use sglang_proto::sampling_params::Constraint;
@@ -2277,7 +2002,6 @@ mod tests {
         }
     }
 
-    /// A caller told of its sends hears of none for a request refused here.
     #[tokio::test]
     async fn a_caller_is_told_of_a_sent_request_and_of_no_refused_one() {
         let (client, _engine, _dir) = connected_pair(RuntimeType::Sglang).await;
@@ -2299,7 +2023,6 @@ mod tests {
         assert_eq!(sends, 1, "the refused request handed the engine no frame");
     }
 
-    /// A request the client refuses for an id already in flight hears of no send.
     #[tokio::test]
     async fn a_second_request_of_an_id_in_flight_is_told_of_no_send() {
         let (client, _engine, _dir) = connected_pair(RuntimeType::Sglang).await;
@@ -2321,9 +2044,6 @@ mod tests {
         assert_eq!(sends, 1, "only the first request handed the engine a frame");
     }
 
-    /// End-to-end over ipc:// for an SGLang backend: the adapter frames the
-    /// scheduler's own `TokenizedGenerateReqInput`, and maps slim batches
-    /// back to vLLM-proto responses, matched stop included.
     #[tokio::test]
     async fn generate_e2e_translates_and_streams_sglang() {
         let (client, engine, _dir) = connected_pair(RuntimeType::Sglang).await;
@@ -2443,13 +2163,10 @@ mod tests {
         );
         let done_logprobs = done.output_logprobs.unwrap();
         assert_eq!(done_logprobs.token_logprobs, vec![-0.5, -1.25]);
-        // Ranked candidates: only the second token asked for them, and the
-        // terminal Complete carries the cumulative list.
         assert_eq!(done_logprobs.top_logprobs.len(), 1);
         assert_eq!(done_logprobs.top_logprobs[0].token_ids, vec![11, 12]);
-        // The piggybacked load reached the connector: the KV term as reported,
-        // the queue counts zeroed once the rank's last request retired (the
-        // batch that carried them was sampled before that finish committed).
+        // The queue counts are zeroed once the rank's last request retired; the batch that carried
+        // them was sampled before that finish committed.
         let loads = client.get_loads();
         assert_eq!(loads.loads.len(), 1);
         assert_eq!(loads.loads[0].num_running_reqs, 0);
@@ -2465,9 +2182,6 @@ mod tests {
         assert_eq!(normalize_finish_reason("mystery"), "stop");
     }
 
-    /// `n = 2` over the SGLang wire: two single-sample sub-requests with
-    /// suffixed rids, both finished in one slim batch, demuxed back into two
-    /// indexed `Complete`s that each report the shared prompt in full.
     #[tokio::test]
     async fn generate_e2e_fans_out_n2_sglang() {
         let (client, engine, _dir) = connected_pair(RuntimeType::Sglang).await;
@@ -2541,9 +2255,6 @@ mod tests {
         engine_task.await.unwrap();
     }
 
-    /// An `abort` finish is the scheduler telling the frontend it could not
-    /// serve the request; it surfaces as an error with the reason, and the
-    /// scheduler's 400 as the caller's fault.
     #[tokio::test]
     async fn sglang_abort_finish_is_an_error_with_the_scheduler_status() {
         let (client, engine, _dir) = connected_pair(RuntimeType::Sglang).await;
@@ -2602,21 +2313,11 @@ mod tests {
         engine_task.await.unwrap();
     }
 
-    /// The scheduler's own attribution decides what an abort of a constrained
-    /// request is: the abort the plugin stamped as the grammar's rejection of
-    /// a sampled token (`GRAMMAR_REJECTED_ERR_TYPE`, bare as the scheduler's
-    /// main grammar paths leave it, or with the 500 its PD decode path adds)
-    /// is the constraint-failure status every wire ends such a request with,
-    /// the scheduler's words kept. The same bare abort without the stamp (an
-    /// abort-all, a session's end, a plugin that predates the column) stays
-    /// the internal error it was, and an abort with a status and another name
-    /// keeps the status table's entry.
     #[tokio::test]
     async fn only_the_abort_the_scheduler_attributes_to_the_grammar_is_the_constraint_failing() {
         use smg_grpc_client::is_constraint_failure;
 
         let (client, engine, _dir) = connected_pair(RuntimeType::Sglang).await;
-        // (rid, the plugin's err_type column, the status, the message, the code)
         let cases = [
             (
                 "r4",
@@ -2632,9 +2333,7 @@ mod tests {
                 "Grammar accept_token failed for req r5 with token 7: Tokens not accepted: 7",
                 tonic::Code::FailedPrecondition,
             ),
-            // The bare abort of an abort-all, from a plugin without the column.
             ("r6", None, None, "Aborted", tonic::Code::Internal),
-            // The same bare abort, the column present and empty for it.
             ("r7", Some(None), None, "Aborted", tonic::Code::Internal),
             (
                 "r8",

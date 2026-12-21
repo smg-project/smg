@@ -1,6 +1,3 @@
-//! Queue bands and the marks they reserve. Both admission and booking
-//! use the same levels, from the whole capacity down to the smallest share.
-
 use crate::document::spec::{QueueOrder, QueuePreemptible};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -21,7 +18,6 @@ impl BandTerms {
         self.bands.0 <= band && band <= self.bands.1
     }
 
-    /// FIFO and first-fit let the head take a turn in arrival order where it fits.
     pub(crate) const fn every_turn(order: QueueOrder) -> bool {
         !matches!(order, QueueOrder::Fifo | QueueOrder::FirstFit)
     }
@@ -53,20 +49,19 @@ impl Default for BandEntries {
 }
 
 impl BandEntries {
-    /// Validation bounds the number of queues.
     pub(crate) const MOST: usize = 8;
 
-    /// One level per count of reservations above a band, including none.
     pub(crate) const LEVELS: usize = Self::MOST + 1;
 
     const CHOOSES: u8 = 1;
 
     const EVERY_TURN: u8 = 2;
 
-    /// The high bit identifies orders that keep a second index by size or tenant.
     const OWN_FILING: u8 = 0x80;
 
     const BY_TENANT: u8 = 0x40;
+
+    const BY_SIZE: u8 = 0x20;
 
     pub(crate) const NONE: Self = Self {
         entries: [BandTerms {
@@ -109,7 +104,7 @@ impl BandEntries {
                 entries.chosen |= Self::OWN_FILING | Self::BY_TENANT;
             }
             if entry.queue_order == QueueOrder::SmallestFirst {
-                entries.chosen |= Self::OWN_FILING;
+                entries.chosen |= Self::OWN_FILING | Self::BY_SIZE;
             }
         }
         let table = entries.entries;
@@ -166,7 +161,6 @@ impl BandEntries {
         over.last().copied().unwrap_or(band)
     }
 
-    /// The queue that takes `band` and each queue above it, counted.
     pub(crate) fn queues_from(&self, band: i32) -> usize {
         let tops = self.tops.iter().take(usize::from(self.queues));
         tops.filter(|&&top| top >= band).count()
@@ -271,6 +265,10 @@ impl BandEntries {
         self.chosen & Self::BY_TENANT != 0
     }
 
+    pub(crate) const fn by_size(&self) -> bool {
+        self.chosen & Self::BY_SIZE != 0
+    }
+
     #[inline(always)]
     pub(crate) fn order_of(&self, band: i32) -> (QueueOrder, u32) {
         self.of_band(band).map_or((QueueOrder::Fifo, 0), |entry| {
@@ -304,7 +302,6 @@ impl BandEntries {
         (self.rights & (1 << index) != 0).then_some(entry.bands.0)
     }
 
-    /// Preemption classes use the lowest bands first.
     pub(crate) fn ranges(&self) -> ([(i32, i32, QueuePreemptible); Self::MOST], usize) {
         let listed = usize::from(self.listed);
         let mut reach = self.reaches.into_iter();
@@ -363,7 +360,6 @@ impl Hold {
         self.share == Self::FOLLOWS
     }
 
-    /// Count-only at the whole share needs no record of the pick.
     pub(crate) fn keeps(&self) -> bool {
         self.enforce || self.share < 1.0
     }

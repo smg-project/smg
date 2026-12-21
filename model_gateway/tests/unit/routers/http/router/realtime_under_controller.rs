@@ -1,18 +1,5 @@
-//! These tests require a controller build. The route asks for `realtime=true`. Under
-//! `TURNS` a controller that honors the demand picks among matching workers. If it knows
-//! workers for the model but none match, it sheds under `realtime`.
-//! A timely shed ends setup without local placement.
-//!
-//! Even if the controller ignores the demand, the route checks the primary and alternates
-//! in order. It takes the first eligible realtime worker or releases the lease if none
-//! qualify. In the tests without holds, the gateway decides locally after such a release
-//! or a late answer.
-//!
-//! With the holding spec in force here, the controller alone places setups in a held band.
-//! The controller can queue a setup. If an answer is missing and a retry is possible,
-//! the gateway can keep a controller ticket or issue its own for an unanswered first ask.
-//! The route waits before answering the upgrade and asks again if the ticket gets a turn.
-//! A local setup may finish without yielding. Retry loops yield so timeouts can run.
+//! A set-up placed locally may finish without yielding, so each retry loop yields to let its
+//! `WITHIN` timeout fire.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
@@ -49,13 +36,11 @@ use crate::{
     tenant::TenantKey,
 };
 
-/// Allow time for another task to run on a busy machine.
 const WITHIN: Duration = Duration::from_secs(20);
 
 const LABELLED: &str = "http://told-realtime:8000";
 const LABELLED_TOO: &str = "http://told-realtime-too:8000";
 const PLAIN: &str = "http://told-plain:8000";
-/// Only the gateway knows this realtime worker.
 const HERE: &str = "http://held-here:8000";
 
 pub(super) struct Served {
@@ -66,13 +51,10 @@ pub(super) struct Served {
     stop: Arc<Notify>,
 }
 
-/// The controller's sole profile uses round robin.
 const TURNS: &str = PUSHED[1];
 
-/// With no `x-talk`, this rule can issue a pinning key. The gateway issues none on realtime setup.
-const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {sticky_header: x-talk, issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
+const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n  routing_key:\n    sources:\n      - header: x-talk\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
 
-/// Runs the cases under a leader that accepts the gateway's stated name.
 pub(super) async fn under_a_controller<Cases: Future<Output = ()>>(
     spec: &str,
     cases: impl FnOnce(Served) -> Cases,
@@ -80,7 +62,6 @@ pub(super) async fn under_a_controller<Cases: Future<Output = ()>>(
     under_a_controller_behind(spec, |_| {}, cases).await;
 }
 
-/// Prove the list from the first lead so an unserved model gets a shed instead of `Busy`.
 async fn under_a_proven_controller<Cases: Future<Output = ()>>(
     spec: &str,
     cases: impl FnOnce(Served) -> Cases,
@@ -88,7 +69,6 @@ async fn under_a_proven_controller<Cases: Future<Output = ()>>(
     under_a_controller_behind(spec, proven_from_its_first_lead, cases).await;
 }
 
-/// Run `ahead` after binding and before serving.
 async fn under_a_controller_behind<Cases: Future<Output = ()>>(
     spec: &str,
     ahead: fn(&Controller),
@@ -128,14 +108,12 @@ async fn under_a_controller_behind<Cases: Future<Output = ()>>(
             stop: Arc::clone(&stop),
         };
         cases(served).await;
-        // A second word, behind a case that stopped it, wakes nobody.
         stop.notify_one();
     };
     let (serving, ()) = tokio::join!(serving, run);
     serving.expect("the controller stops clean");
 }
 
-/// Make the worker ready as registration would and return its controller row ID.
 pub(super) fn tell(served: &Served, url: &str, realtime: bool) -> WorkerId {
     let mut stated = WorkerFacts {
         key: url.to_owned(),
@@ -162,12 +140,10 @@ pub(super) fn tell(served: &Served, url: &str, realtime: bool) -> WorkerId {
     id
 }
 
-/// Wait for `told` healthy workers, then for a session with the controller.
 pub(super) async fn gateway(address: SocketAddr, told: usize) -> (Arc<AppContext>, Router) {
     Box::pin(gateway_of(RouterConfig::default(), address, told)).await
 }
 
-/// The cases box this future because it holds the router configuration.
 pub(super) async fn gateway_of(
     mut config: RouterConfig,
     address: SocketAddr,
@@ -202,7 +178,6 @@ fn hold_here(app: &AppContext) {
 
 type SetUp = Result<Arc<dyn ExternalWorker>, Response>;
 
-/// Setup emits no selection metric. A placement trace names `controller` or the local profile.
 async fn set_up(
     router: &Router,
     recorder: &PrometheusRecorder,
@@ -212,8 +187,6 @@ async fn set_up(
     (answer, by_controller)
 }
 
-/// At each ask and again at placement after the wait, look up the caller once
-/// if `Callers` indicates a tenant read or token limit. Otherwise skip the lookup.
 async fn set_up_counted(
     router: &Router,
     recorder: &PrometheusRecorder,
@@ -231,7 +204,6 @@ async fn set_up_counted(
     (answer, by_controller, lookups)
 }
 
-/// As in `holds::with_rows`, the recorder must cover every poll of the selection future.
 async fn traced<T>(recorder: &PrometheusRecorder, selection: impl Future<Output = T>) -> (T, bool) {
     let traced = cache_trace::scope(true, async {
         let answer = selection.await;
@@ -246,8 +218,6 @@ async fn traced<T>(recorder: &PrometheusRecorder, selection: impl Future<Output 
     polled.await
 }
 
-/// Omitting the demand models a controller that ignores it. Placement still applies
-/// the route's realtime filter. The session ends here.
 async fn asked(router: &Router, demanding: bool) -> Result<String, placement::SingleMiss> {
     let (workers, policies) = (&router.worker_registry, &router.policy_registry);
     let own = placement::OwnPlacer(policies.engine());
@@ -279,7 +249,6 @@ fn selection_rows(recorder: &PrometheusRecorder) -> usize {
         .count()
 }
 
-/// Each issued or dispatched lease side books one until it ends or is released.
 pub(super) fn booked(served: &Served, row: WorkerId) -> usize {
     let object = served.holder.object(row);
     let object = object.expect("the controller holds the row's object");
@@ -295,7 +264,6 @@ fn dispatched(served: &Served, row: WorkerId) -> usize {
     booked(served, row)
 }
 
-/// The handle's guard reports dispatch and keeps the lease even if the load hold ends.
 #[tokio::test]
 async fn a_set_up_under_a_controller_is_placed_by_its_answer_and_leased_to_the_handles_end() {
     let case = |served: Served| async move {
@@ -332,7 +300,6 @@ async fn a_set_up_under_a_controller_is_placed_by_its_answer_and_leased_to_the_h
     under_a_controller(TURNS, case).await;
 }
 
-/// Without the demand, round robin alternates the primary and offers the other worker as backup.
 #[tokio::test]
 async fn a_model_with_a_worker_of_no_realtime_label_places_its_set_ups_on_the_one_with_it() {
     let case = |served: Served| async move {
@@ -370,7 +337,6 @@ async fn a_model_with_a_worker_of_no_realtime_label_places_its_set_ups_on_the_on
     under_a_controller(TURNS, case).await;
 }
 
-/// A shed under `realtime` issues no lease, so there is nothing to release.
 #[tokio::test]
 async fn a_model_with_no_realtime_worker_at_the_controller_is_shed_under_the_demand() {
     let case = |served: Served| async move {
@@ -454,7 +420,6 @@ async fn a_controllers_shed_is_a_set_ups_answer() {
     under_a_proven_controller(TURNS, case).await;
 }
 
-/// The pushed spec binds only `auth:acme`, even when the gateway decides after disconnect.
 #[tokio::test]
 async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
     let case = |served: Served| async move {
@@ -507,8 +472,6 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
     under_a_controller(&binding_the_tenant_alone("auth:acme"), case).await;
 }
 
-/// Only the controller checks this limit on reported queue depth and the count of sends.
-/// With nobody serving its address, the gateway ticket gets no turn.
 #[tokio::test]
 async fn a_set_up_no_controller_answers_waits_its_whole_wait() {
     let spec = holding_spec_by(true, 300, false);
@@ -572,8 +535,6 @@ async fn a_set_up_asked_of_a_controller_is_issued_no_session_id() {
     under_a_controller(TURNS_ISSUING, case).await;
 }
 
-/// A `Hello` listing no leases under the same name within the grace period frees the old lease.
-/// The other gateway's ticket must get a turn while the first session's handle is still live.
 #[tokio::test]
 async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_session_it_left() {
     use crate::app_context::worker_follower_tests::{front_that_ends, keeper_under};
@@ -608,7 +569,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_session_it_left
         let handle = tokio::time::timeout(WITHIN, stands).await;
         let handle = handle.expect("the session's lease, dispatched");
 
-        // Port zero gives the second gateway a distinct name.
+        // Port 0 gives the second gateway a stated name of its own.
         let settings = RouterConfig {
             port: 0,
             ..RouterConfig::default()
@@ -632,8 +593,6 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_session_it_left
     Box::pin(under_a_controller(&spec, case)).await;
 }
 
-/// Reserve the only send without dispatching it to isolate the ticket's turn from send
-/// completion. A realtime setup would dispatch immediately.
 #[tokio::test]
 async fn a_set_up_its_controller_holds_waits_for_its_turn_and_is_placed() {
     let spec = holding_spec(60_000, false);

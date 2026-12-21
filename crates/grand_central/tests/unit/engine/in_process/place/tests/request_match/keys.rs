@@ -1,15 +1,10 @@
-//! A routing key defined in the view applies across bindings. Without it, the matched
-//! binding's sessions rule supplies the key, if any. Debug builds check that the binding
-//! found before key extraction agrees with the decision's binding.
-
 use super::{
     sessions::{by_size, keyed_by_binding, moved, Host},
     *,
 };
 
 const TALK_PINNED: &str = r#","sessions":"talk""#;
-const RULES: &str =
-    r#"{"talk":{"sticky_header":"x-talk","ttl_s":600},"chat":{"sticky_header":"x-chat"}}"#;
+const RULES: &str = r#"{"talk":{"ttl_s":600},"chat":{}}"#;
 
 #[test]
 fn a_routing_key_is_read_off_the_binding_that_takes_the_request() {
@@ -21,7 +16,7 @@ fn a_routing_key_is_read_off_the_binding_that_takes_the_request() {
     for again in host.four(8, &talk) {
         assert_eq!(again, pinned);
     }
-    let unkeyed = host.four(8, &chat);
+    let unkeyed = host.four(8, &());
     assert!(moved(&unkeyed), "{unkeyed:?}");
     for (_, key, at) in unkeyed {
         assert_eq!((key, at), (None, Some(0)));
@@ -30,24 +25,26 @@ fn a_routing_key_is_read_off_the_binding_that_takes_the_request() {
     for (_, key, at) in host.four(7, &chat) {
         assert_eq!((key.as_deref(), at), (Some("c-1"), Some(1)));
     }
-    for (_, key, at) in host.four(7, &talk) {
+    for (_, key, at) in host.four(7, &()) {
         assert_eq!((key, at), (None, Some(1)));
     }
     assert_eq!(host.sent(8, &talk), pinned);
 }
 
 #[test]
-fn a_request_whose_binding_names_no_source_carries_no_key() {
+fn a_request_whose_binding_names_no_rule_is_not_pinned() {
     let talk = [("x-talk", "t-1")];
     for (long, short, keyed, plain) in [(TALK_PINNED, "", 8, 7), ("", TALK_PINNED, 7, 8)] {
         let host = Host::of(by_size(long, short, RULES));
         let pinned = host.sent(keyed, &talk);
         assert_eq!(pinned.1.as_deref(), Some("t-1"), "a key on {keyed} tokens");
-        let unkeyed = host.four(plain, &talk);
-        assert!(moved(&unkeyed), "{unkeyed:?}");
+        let unpinned = host.four(plain, &talk);
+        assert!(moved(&unpinned), "{unpinned:?}");
         assert!(
-            unkeyed.iter().all(|(_, key, _)| key.is_none()),
-            "{unkeyed:?}"
+            unpinned
+                .iter()
+                .all(|(_, key, _)| key.as_deref() == Some("t-1")),
+            "{unpinned:?}"
         );
         assert_eq!(host.sent(keyed, &talk), pinned, "a key on {keyed} tokens");
     }
@@ -80,7 +77,6 @@ fn a_key_of_the_matched_header_leaves_its_lineage() {
     assert_eq!(host.sent(1, &[("x-talk", "conv_t3")]), first);
 }
 
-/// The plain ring honors a target even with binding-based keys. See `targets` for request matches.
 #[test]
 fn a_target_source_under_a_match_by_the_model_alone_places_as_before() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,

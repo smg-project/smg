@@ -1,15 +1,11 @@
-//! Registered stages can use the view's own cutoff through [`LoadReportReader`].
-
 use crate::engine::{
     view::{Candidate, LoadReportCutoff, LoadRow},
     RequestFacts,
 };
 
-/// A spec wraps built-in stages that read reports to apply `view.max_report_age_ms`.
-/// A registered stage sees raw `row.load` at any age. To share the cutoff, use the reader
-/// from [`StageBuild::load_report_reader`](crate::stages::StageBuild::load_report_reader).
-/// At decision time, age is `now_micros` minus `load_sampled_at_micros`. A report at the limit
-/// is still visible. One microsecond older reads as absent. Without a limit all ages qualify.
+/// No document states an age limit of load reports: the reader from
+/// [`StageBuild::load_report_reader`](crate::stages::StageBuild::load_report_reader)
+/// reads a row's report at any age, as a stage that reads `row.load` does.
 ///
 /// ```
 /// use smg_grand_central::{
@@ -18,7 +14,7 @@ use crate::engine::{
 ///     stages::{StageRegistry, Lifecycle},
 /// };
 ///
-/// /// Favors the rows whose report the view still reads.
+/// /// Favors the rows that hold a report.
 /// #[derive(Debug)]
 /// struct Reported(LoadReportReader);
 ///
@@ -36,7 +32,7 @@ use crate::engine::{
 ///         kept: &[u32],
 ///         out: &mut [f32],
 ///     ) -> TieBand {
-///         // One pass a decision: the cutoff is worked out here, once.
+///         // One pass a decision.
 ///         let reports = self.0.pass(facts);
 ///         for (&row, score) in kept.iter().zip(out) {
 ///             let report = reports.of(&candidates[row as usize]);
@@ -64,7 +60,7 @@ impl LoadReportReader {
         self.max_age_ms
     }
 
-    /// Reuse one pass across all rows of a decision to compute the cutoff once.
+    /// Reuse one pass across all rows of a decision.
     #[inline]
     pub fn pass(&self, facts: &RequestFacts<'_>) -> LoadReportPass {
         LoadReportPass {
@@ -83,14 +79,14 @@ impl LoadReportReader {
     }
 }
 
-/// The shared report cutoff for one request, from [`LoadReportReader::pass`].
+/// One request's reading of the rows, from [`LoadReportReader::pass`].
 #[derive(Clone, Copy, Debug)]
 pub struct LoadReportPass {
     cutoff: LoadReportCutoff,
 }
 
 impl LoadReportPass {
-    /// Returns `None` for a missing report or one past the [`LoadReportReader`] limit.
+    /// Returns `None` for a missing report.
     #[inline]
     pub fn of(self, row: &Candidate) -> Option<&LoadRow> {
         self.cutoff.load(row)

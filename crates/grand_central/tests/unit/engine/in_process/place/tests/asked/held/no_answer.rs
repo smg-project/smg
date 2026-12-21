@@ -1,9 +1,3 @@
-//! On local fallback the engine judges and charges an unanswered arrival once unless an engine
-//! ticket already booked its turn.
-//! Under a controller the host receives no load reports. For asked and direct placement, limits
-//! requiring reports count no workers, hold no requests and emit neither load-limit rows nor the
-//! zero-worker warning. Independent send limits still count local sends.
-
 use std::{cell::Cell, rc::Rc};
 
 use super::*;
@@ -16,12 +10,10 @@ fn reading() -> serde_json::Value {
     json!({ "single": [{ "limit": 64, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] })
 }
 
-/// A limit that reads reports requires a maximum report age.
 fn limited(mode: &str, load_limits: serde_json::Value) -> PolicySpec {
     let mut document = admitting(mode);
     let batch = document.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(load_limits).expect("load limits");
-    document.view.max_report_age_ms = Some(15_000);
     document
 }
 
@@ -32,7 +24,6 @@ fn charging(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// Only some bindings name the admission, so the host cannot mint its own ticket.
 fn in_part(mut document: PolicySpec) -> PolicySpec {
     let mut above = document.bindings[0].clone();
     above.admission = None;
@@ -44,21 +35,18 @@ fn in_part(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// Across all priorities and results.
 fn answers(host: &Host) -> u64 {
     let mut answers = 0;
     host.engine.admission_counts(|count| answers += count.count);
     answers
 }
 
-/// A limit refusal on the next arrival shows that the request used [`charging`]'s quota.
 fn charged(host: &Host) -> bool {
     let arrival = host.engine.place(&host.request()).map(drop);
     let refusal = arrival.err().and_then(|refused| refused.refusal());
     matches!(refusal, Some(Refusal::Limit { .. }))
 }
 
-/// Zero wait sends no ask and rules out waiting for another attempt here.
 async fn unasked<'a>(host: &Host, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
     let ask = host
         .engine
@@ -81,7 +69,6 @@ async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_that_reads_a_rep
     drop(placement);
 }
 
-/// The host charges the request as an arrival when it gives up the controller's ticket here.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_no_later_ask_mends_is_placed_under_a_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
@@ -118,8 +105,6 @@ async fn a_first_ask_of_bindings_in_part_is_placed_under_a_load_limit_that_reads
     drop(placement);
 }
 
-/// `by_signal` names `held`. A signal in the sum requires a report, as does a ceiling based on
-/// workers' signal values even when the sum counts only sends.
 async fn placed_under_a_signal(by_signal: serde_json::Value) {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
@@ -205,7 +190,6 @@ async fn an_ask_no_later_one_mends_is_placed_under_one_load_limit_of_each_kind()
     drop(placement);
 }
 
-/// The engine sees its ticket at its turn without any indication that the ask went unanswered.
 #[tokio::test(start_paused = true)]
 async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_engine() {
     let mut peer = Peer::speaking(8, 3);
@@ -250,7 +234,6 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
     drop((second, taken));
 }
 
-/// These series are common to load limits. A third counts workers without a running window.
 const LOAD_LIMIT_SERIES: [&str; 2] = [
     "smg_policy_admission_load_limit_use_ratio{",
     "smg_policy_admission_load_limit_workers{",
@@ -279,7 +262,6 @@ fn would_hold(host: &Host) -> u64 {
     counted
 }
 
-/// Capture both placement and upkeep for a route that asks no controller.
 fn placed_and_said<'a>(
     host: &Host,
     request: &PlaceRequest<'a>,
@@ -349,7 +331,6 @@ async fn the_engines_own_call_counts_no_would_hold_by_such_a_load_limit_under_a_
     drop((first, own));
 }
 
-/// The first poll of the spec reader suffices, even before a push or an unanswered ask.
 #[tokio::test(start_paused = true)]
 async fn a_host_whose_controllers_specs_are_read_is_under_a_controller_from_there() {
     let mut peer = Peer::speaking(8, 3);
@@ -372,7 +353,6 @@ async fn a_host_whose_controllers_specs_are_read_is_under_a_controller_from_ther
     drop(own);
 }
 
-/// The engine tracks whether it is under a controller across spec changes.
 #[tokio::test(start_paused = true)]
 async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
@@ -398,7 +378,6 @@ async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a
     drop(own);
 }
 
-/// Without a controller, a report-based limit still applies while it has no reports.
 #[tokio::test(start_paused = true)]
 async fn a_host_that_asks_no_controller_keeps_a_load_limit_that_counts_no_worker() {
     let mut peer = Peer::speaking(8, 3);
@@ -451,7 +430,6 @@ async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_con
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
-    // The step borrows nothing of the case: the host is never freed.
     let host: &'static Host = Box::leak(Box::new(host));
     let request = host.request();
     let first = unasked(host, &request).await;
@@ -468,7 +446,6 @@ async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_con
     behind_the_store(move || {
         let (engine, list) = (host.engine, &host.list);
         let placed = thread::scope(|scope| {
-            // A request crosses no thread: the thread states its own.
             let place = scope.spawn(move || {
                 let lists = WorkerLists::Single(list.lent());
                 let request = PlaceRequest {

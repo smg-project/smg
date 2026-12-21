@@ -10,16 +10,13 @@ use serde::{
         value::{MapDeserializer, SeqAccessDeserializer},
         DeserializeSeed, SeqAccess, Visitor,
     },
+    ser::SerializeStruct,
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::{Map, Value};
 use validator;
 
 use crate::strict_value::StrictValue;
-
-// ============================================================================
-// Default value helpers
-// ============================================================================
 
 /// A typed request as a `Value` whose `f32` fields print as the shortest
 /// decimal that round-trips the parsed value. `serde_json::to_value` stores
@@ -122,6 +119,132 @@ where
     Option::<bool>::deserialize(deserializer).map(|opt| opt.unwrap_or(false))
 }
 
+#[inline]
+pub(crate) fn cautious_arc_slice_capacity<T>(
+    size_hint: Option<usize>,
+    already_read: usize,
+) -> usize {
+    const MAX_PREALLOC_BYTES: usize = 4096;
+    let cap_limit = (MAX_PREALLOC_BYTES / size_of::<T>().max(1)).max(already_read);
+    match size_hint {
+        Some(hint) => hint.saturating_add(already_read).min(cap_limit),
+        None => 4.min(cap_limit),
+    }
+}
+
+#[inline]
+fn deserialize_arc_slice_seq<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
+    mut seq: A,
+) -> Result<Arc<[T]>, A::Error> {
+    if const { size_of::<T>() <= 16 } {
+        let Some(first) = seq.next_element::<T>()? else {
+            return Ok(Arc::from([]));
+        };
+        let Some(second) = seq.next_element::<T>()? else {
+            return Ok(Arc::from([first]));
+        };
+        let Some(third) = seq.next_element::<T>()? else {
+            return Ok(Arc::from([first, second]));
+        };
+        let cap = cautious_arc_slice_capacity::<T>(seq.size_hint(), 3);
+        let mut items = Vec::with_capacity(cap);
+        items.push(first);
+        items.push(second);
+        items.push(third);
+        while let Some(item) = seq.next_element::<T>()? {
+            items.push(item);
+        }
+        return Ok(Arc::from(items));
+    }
+
+    struct PushArcSliceItem<'a, T> {
+        single: &'a mut Option<T>,
+        items: &'a mut Option<Vec<T>>,
+        remaining_after_two: Option<usize>,
+    }
+
+    impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for PushArcSliceItem<'_, T> {
+        type Value = ();
+
+        #[inline]
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            let item = T::deserialize(deserializer)?;
+            if let Some(items) = self.items.as_mut() {
+                items.push(item);
+            } else if self.single.is_some() {
+                let cap = cautious_arc_slice_capacity::<T>(self.remaining_after_two, 2);
+                let mut items = Vec::with_capacity(cap);
+                if let Some(first) = self.single.take() {
+                    items.push(first);
+                }
+                items.push(item);
+                *self.items = Some(items);
+            } else {
+                *self.single = Some(item);
+            }
+            Ok(())
+        }
+    }
+
+    let remaining_after_two = seq.size_hint().map(|hint| hint.saturating_sub(2));
+    let mut single: Option<T> = None;
+    let mut items: Option<Vec<T>> = None;
+    while seq
+        .next_element_seed(PushArcSliceItem {
+            single: &mut single,
+            items: &mut items,
+            remaining_after_two,
+        })?
+        .is_some()
+    {}
+    if let Some(items) = items {
+        Ok(Arc::from(items))
+    } else if let Some(first) = single {
+        Ok(Arc::from([first]))
+    } else {
+        Ok(Arc::from([]))
+    }
+}
+
+/// Deserialize an `Option<Arc<[T]>>` without serde's `Vec` -> `Box<[T]>` shrink realloc.
+///
+/// Use with `#[serde(default, deserialize_with = "deserialize_optional_arc_slice")]`
+/// on derived structs; without `default`, serde rejects missing keys instead of reading `None`.
+#[inline]
+pub(crate) fn deserialize_optional_arc_slice<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Arc<[T]>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct ArcSlice<T>(Arc<[T]>);
+
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for ArcSlice<T> {
+        #[inline]
+        fn deserialize<D2: Deserializer<'de>>(deserializer: D2) -> Result<Self, D2::Error> {
+            struct ArcSliceVisitor<T>(std::marker::PhantomData<T>);
+
+            impl<'de, T: Deserialize<'de>> Visitor<'de> for ArcSliceVisitor<T> {
+                type Value = ArcSlice<T>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a sequence")
+                }
+
+                #[inline]
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    deserialize_arc_slice_seq(seq).map(ArcSlice)
+                }
+            }
+
+            deserializer.deserialize_seq(ArcSliceVisitor(std::marker::PhantomData))
+        }
+    }
+
+    Option::<ArcSlice<T>>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
+}
+
 /// Deserialize a list that also accepts JSON `null` (mapped to the empty list).
 ///
 /// Use with `#[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]`
@@ -160,10 +283,6 @@ where
 {
     Option::<bool>::deserialize(deserializer).map(|opt| opt.unwrap_or(true))
 }
-
-// ============================================================================
-// GenerationRequest Trait
-// ============================================================================
 
 /// The request fields that partition a backend's prefix cache.
 ///
@@ -243,16 +362,221 @@ pub trait GenerationRequest: Send + Sync {
     }
 }
 
-// ============================================================================
-// String/Array Utilities
-// ============================================================================
-
 /// A type that can be either a single string or an array of strings
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum StringOrArray {
     String(String),
     Array(Vec<String>),
+}
+
+pub(crate) trait FromStringOrArray: Sized {
+    fn from_string(s: String) -> Self;
+    fn from_array(v: Vec<String>) -> Self;
+}
+
+#[inline]
+pub(crate) fn cautious_capacity<T>(size_hint: Option<usize>, extra: usize) -> usize {
+    const MAX_PREALLOC_BYTES: usize = 4096;
+    size_hint.map_or(0, |hint| {
+        hint.saturating_add(extra)
+            .min(MAX_PREALLOC_BYTES / size_of::<T>().max(1))
+    })
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn untagged_enum_err<E: de::Error>(name: &'static str) -> E {
+    E::custom(format_args!(
+        "data did not match any variant of untagged enum {name}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element_seed(crate::kind_read::Checked)?.is_some() {}
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn drain_map<'de, A: de::MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_key_seed(crate::kind_read::Checked)?.is_some() {
+        map.next_value_seed(crate::kind_read::Checked)?;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn drain_seq_and_untagged_err<'de, A: SeqAccess<'de>, T>(
+    seq: A,
+    name: &'static str,
+) -> Result<T, A::Error> {
+    drain_seq(seq)?;
+    Err(untagged_enum_err(name))
+}
+
+macro_rules! untagged_reject_other {
+    ($on_other:expr $(, $($kind:ident),+ )?) => {
+        #[cold]
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_bytes<E: de::Error>(self, _: &[u8]) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            serde::de::DeserializeSeed::deserialize($crate::kind_read::Checked, d)?;
+            $on_other
+        }
+        #[cold]
+        fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            serde::de::DeserializeSeed::deserialize($crate::kind_read::Checked, d)?;
+            $on_other
+        }
+        #[cold]
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            $crate::common::drain_map(map)?;
+            $on_other
+        }
+        $($(untagged_reject_other!(@extra $kind, $on_other);)+)?
+    };
+    (@extra ints, $on_other:expr) => {
+        #[cold]
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_i128<E: de::Error>(self, _: i128) -> Result<Self::Value, E> { $on_other }
+        #[cold]
+        fn visit_u128<E: de::Error>(self, _: u128) -> Result<Self::Value, E> { $on_other }
+    };
+    (@extra str, $on_other:expr) => {
+        #[cold]
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { $on_other }
+    };
+    (@extra seq, $on_other:expr) => {
+        #[cold]
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            $crate::common::drain_seq(seq)?;
+            $on_other
+        }
+    };
+}
+pub(crate) use untagged_reject_other;
+
+enum StringOrInvalid {
+    Str(String),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for StringOrInvalid {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StringOrInvalidVisitor;
+
+        impl<'de> Visitor<'de> for StringOrInvalidVisitor {
+            type Value = StringOrInvalid;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+
+            #[inline]
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StringOrInvalid::Str(v.to_owned()))
+            }
+
+            #[inline]
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StringOrInvalid::Str(v))
+            }
+
+            #[cold]
+            fn visit_char<E: de::Error>(self, v: char) -> Result<Self::Value, E> {
+                Ok(StringOrInvalid::Str(v.to_string()))
+            }
+
+            untagged_reject_other!(Ok(StringOrInvalid::Invalid), ints, seq);
+        }
+
+        deserializer.deserialize_any(StringOrInvalidVisitor)
+    }
+}
+
+#[inline(never)]
+fn read_string_array<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Vec<String>, A::Error> {
+    let mut items = Vec::with_capacity(cautious_capacity::<String>(seq.size_hint(), 0));
+    while let Some(elem) = seq.next_element::<StringOrInvalid>()? {
+        match elem {
+            StringOrInvalid::Str(s) => items.push(s),
+            StringOrInvalid::Invalid => return drain_seq_and_untagged_err(seq, "StringOrArray"),
+        }
+    }
+    Ok(items)
+}
+
+#[inline]
+pub(crate) fn deserialize_string_or_array<'de, D: Deserializer<'de>, T: FromStringOrArray>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct StringOrArrayVisitor<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: FromStringOrArray> Visitor<'de> for StringOrArrayVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string or an array of strings")
+        }
+
+        #[inline]
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(T::from_string(v.to_owned()))
+        }
+
+        #[inline]
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(T::from_string(v))
+        }
+
+        #[cold]
+        fn visit_char<E: de::Error>(self, v: char) -> Result<Self::Value, E> {
+            Ok(T::from_string(v.to_string()))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            read_string_array(seq).map(T::from_array)
+        }
+
+        untagged_reject_other!(Err(untagged_enum_err("StringOrArray")), ints);
+    }
+
+    deserializer.deserialize_any(StringOrArrayVisitor(std::marker::PhantomData))
+}
+
+impl FromStringOrArray for StringOrArray {
+    #[inline]
+    fn from_string(s: String) -> Self {
+        Self::String(s)
+    }
+
+    #[inline]
+    fn from_array(v: Vec<String>) -> Self {
+        Self::Array(v)
+    }
+}
+
+impl<'de> Deserialize<'de> for StringOrArray {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_string_or_array(deserializer)
+    }
 }
 
 impl StringOrArray {
@@ -345,10 +669,6 @@ impl<'a> Iterator for StringOrArrayIter<'a> {
 }
 
 impl<'a> ExactSizeIterator for StringOrArrayIter<'a> {}
-
-// ============================================================================
-// Validation helpers
-// ============================================================================
 
 /// A validation error with the public API's `code` and message.
 pub(crate) fn invalid(
@@ -447,7 +767,6 @@ pub fn json_type_name(value: &Value) -> &'static str {
 /// the chat and the completion request; the serving path bounds the ids by
 /// the model's vocabulary before the map reaches an engine.
 pub fn validate_logit_bias(bias: &HashMap<String, f32>) -> Result<(), validator::ValidationError> {
-    // The key first seen for each token id.
     let mut keys_by_id = HashMap::with_capacity(bias.len());
     for (key, bias) in bias {
         let Some(id) = key.parse::<i32>().ok().filter(|id| *id >= 0) else {
@@ -551,10 +870,6 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
     }
     Ok(())
 }
-
-// ============================================================================
-// Content Parts (for multimodal messages)
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "type")]
@@ -672,10 +987,19 @@ impl ContentPart {
     }
 }
 
+/// Deserializes an `Arc<String>` directly through `Arc::new`, skipping serde's
+/// default intermediate `Box<String>` allocation.
+pub(crate) fn deserialize_arc_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<String>, D::Error> {
+    String::deserialize(deserializer).map(Arc::new)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct ImageUrl {
     /// The image's URL or `data:` URL, shared with every reader of the
     /// request (the media plan among them) instead of copied.
+    #[serde(deserialize_with = "deserialize_arc_string")]
     pub url: Arc<String>,
     /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -702,12 +1026,14 @@ pub struct ImageUrl {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct AudioUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
+    #[serde(deserialize_with = "deserialize_arc_string")]
     pub url: Arc<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct InputAudio {
     /// Base64-encoded audio bytes, shared with the readers that decode them.
+    #[serde(deserialize_with = "deserialize_arc_string")]
     pub data: Arc<String>,
     /// Encoded audio format. The OpenAI Chat API supports `wav` and `mp3`.
     pub format: String,
@@ -716,6 +1042,7 @@ pub struct InputAudio {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct VideoUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
+    #[serde(deserialize_with = "deserialize_arc_string")]
     pub url: Arc<String>,
     /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
     ///
@@ -738,10 +1065,6 @@ pub struct VideoUrl {
     pub max_long_side_pixel: Option<u32>,
 }
 
-// ============================================================================
-// Response Format (for structured outputs)
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum ResponseFormat {
@@ -749,13 +1072,8 @@ pub enum ResponseFormat {
     Text,
     #[serde(rename = "json_object")]
     JsonObject,
-    // The schema rides behind a pointer, as the tag's object below does: a
-    // format is then two words wherever a request or a route task holds one.
-    // Inline, the schema's 128 bytes had put the Gateway's chat route task,
-    // which holds a request's format three times over its awaits, over the
-    // allocator's 3,584-byte class edge on every chat request. A text or
-    // json_object format allocates nothing. No `///` here: the variant's doc
-    // would become its description in the generated OpenAPI document.
+    // Boxed so a format is two words wherever a request or route task holds one. No `///` here: the
+    // variant's doc would become its description in the generated OpenAPI document.
     #[serde(rename = "json_schema")]
     JsonSchema { json_schema: Box<JsonSchemaFormat> },
     /// A structural tag: JSON held to a schema between the tags it names, free
@@ -766,7 +1084,6 @@ pub enum ResponseFormat {
     StructuralTag {
         /// Every key but `type`, in the order they arrived; written back the
         /// same.
-        // Behind a pointer, as the schema above is.
         #[serde(flatten)]
         spec: Box<Map<String, Value>>,
     },
@@ -955,8 +1272,7 @@ impl<'de> Deserialize<'de> for ResponseFormat {
                 let mut kind: Option<ResponseFormatKind> = None;
                 let mut schema: Option<Schema> = None;
                 let mut schema_twice = false;
-                // the other keys, a structural tag's object: kept while the
-                // kind may still be one
+                // The other keys, a structural tag's object: kept while the kind may still be one.
                 let mut spec = Map::new();
                 while let Some(field) = map.next_key::<Field>()? {
                     match field {
@@ -970,16 +1286,14 @@ impl<'de> Deserialize<'de> for ResponseFormat {
                             }
                         }
                         Field::JsonSchema if kind == Some(ResponseFormatKind::StructuralTag) => {
-                            // a repeat of one read before the kind: the last
-                            // value, in the first one's place
                             schema_twice |= schema.is_some();
                             spec.insert("json_schema".to_owned(), map.next_value()?);
                         }
                         Field::JsonSchema => {
                             if schema.is_some() {
-                                // the derive reports the duplicate once the
-                                // object is read, whatever the second value;
-                                // a tag keeps the last, in the first one's place
+                                // The derive reports the duplicate once the object is read,
+                                // whatever the second value; a tag keeps the last, in the first
+                                // one's place.
                                 schema_twice = true;
                                 if kind.is_none() {
                                     spec.insert("json_schema".to_owned(), map.next_value()?);
@@ -1019,8 +1333,6 @@ impl<'de> Deserialize<'de> for ResponseFormat {
                     ResponseFormatKind::Text => ResponseFormat::Text,
                     ResponseFormatKind::JsonObject => ResponseFormat::JsonObject,
                     ResponseFormatKind::StructuralTag => {
-                        // the place kept before the kind takes its value; a
-                        // repeat of the key already took it
                         if let Some(Schema::Kept(kept)) = schema.filter(|_| !schema_twice) {
                             spec.insert("json_schema".to_owned(), Value::from(kept));
                         }
@@ -1235,10 +1547,6 @@ pub fn validate_json_schema_shape(
     Err(invalid(code, message))
 }
 
-// ============================================================================
-// Streaming
-// ============================================================================
-
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct StreamOptions {
     /// Chat Completions / Completions: include usage block at end of stream.
@@ -1263,7 +1571,7 @@ pub struct StreamOptions {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ToolCallDelta {
     pub index: u32,
     pub id: Option<String>,
@@ -1273,15 +1581,11 @@ pub struct ToolCallDelta {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct FunctionCallDelta {
     pub name: Option<String>,
     pub arguments: Option<String>,
 }
-
-// ============================================================================
-// Tools and Function Calling
-// ============================================================================
 
 /// Tool choice value for simple string options
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -1663,6 +1967,89 @@ pub struct Tool {
     pub function: Function,
 }
 
+#[inline(always)]
+fn write_fresh_slot<T>(slot: &mut T, value: T) {
+    std::mem::forget(std::mem::replace(slot, value));
+}
+
+#[cold]
+#[inline(never)]
+fn missing_required_field<E: de::Error>(seen: u8, fields: &[&'static str]) -> E {
+    let idx = seen.trailing_ones() as usize;
+    de::Error::missing_field(fields[idx.min(fields.len() - 1)])
+}
+
+#[cold]
+#[inline(never)]
+fn seq_req<'de, A: SeqAccess<'de>, T: Deserialize<'de>>(
+    seq: &mut A,
+    idx: usize,
+    expected: &'static str,
+) -> Result<T, A::Error> {
+    seq.next_element()?
+        .ok_or_else(|| de::Error::invalid_length(idx, &expected))
+}
+
+macro_rules! define_struct_field_seed {
+    ($field:ident, $seed:ident, [ $( ($var:ident, $name:literal, $idx:literal) ),+ $(,)? ]) => {
+        #[repr(u8)]
+        #[derive(Clone, Copy)]
+        enum $field { $( $var, )+ Ignore }
+
+        struct $seed;
+        impl<'de> DeserializeSeed<'de> for $seed {
+            type Value = $field;
+
+            #[inline(always)]
+            fn deserialize<D2: Deserializer<'de>>(self, d: D2) -> Result<$field, D2::Error> {
+                d.deserialize_identifier(self)
+            }
+        }
+        impl<'de> Visitor<'de> for $seed {
+            type Value = $field;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("field identifier")
+            }
+
+            #[inline(always)]
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<$field, E> {
+                Ok(match v { $( $name => $field::$var, )+ _ => $field::Ignore })
+            }
+
+            #[inline(always)]
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<$field, E> {
+                self.visit_str(v)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<$field, E> {
+                Ok(match v { $( $idx => $field::$var, )+ _ => $field::Ignore })
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<$field, E> {
+                std::str::from_utf8(v).map_or(Ok($field::Ignore), |s| self.visit_str(s))
+            }
+        }
+    };
+}
+
+macro_rules! set_unique_slot {
+    ($seen:expr, $bit:expr, $name:literal, $slot:expr, $val:expr) => {{
+        if $seen & ($bit) != 0 {
+            return Err(de::Error::duplicate_field($name));
+        }
+        $seen |= $bit;
+        write_fresh_slot(&mut $slot, $val);
+    }};
+    (seed $seen:expr, $bit:expr, $name:literal, $map:expr, $seed:expr) => {{
+        if $seen & ($bit) != 0 {
+            return Err(de::Error::duplicate_field($name));
+        }
+        $seen |= $bit;
+        $map.next_value_seed($seed)?;
+    }};
+}
+
 /// The schema a function declared without `parameters` is read with wherever
 /// a schema is needed: per the OpenAI spec, omitting the field defines a
 /// function with an empty parameter list.
@@ -1715,12 +2102,93 @@ impl Function {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, schemars::JsonSchema)]
 pub struct ToolCall {
     pub id: String,
     #[serde(rename = "type")]
     pub tool_type: String, // "function"
     pub function: FunctionCallResponse,
+}
+
+impl<'de> Deserialize<'de> for ToolCall {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        define_struct_field_seed!(
+            Field,
+            FieldSeed,
+            [(Id, "id", 0), (Type, "type", 1), (Function, "function", 2)]
+        );
+
+        struct ToolCallVisitor;
+        impl<'de> Visitor<'de> for ToolCallVisitor {
+            type Value = ToolCall;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("struct ToolCall")
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ToolCall, A::Error> {
+                let expected = "struct ToolCall with 3 elements";
+                let id = seq_req(&mut seq, 0, expected)?;
+                let tool_type = seq_req(&mut seq, 1, expected)?;
+                let mut function = FunctionCallResponse {
+                    name: String::new(),
+                    arguments: None,
+                };
+                if seq
+                    .next_element_seed(WriteFunctionCallResponse(&mut function))?
+                    .is_none()
+                {
+                    return Err(de::Error::invalid_length(2, &expected));
+                }
+                Ok(ToolCall {
+                    id,
+                    tool_type,
+                    function,
+                })
+            }
+
+            #[inline(never)]
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<ToolCall, A::Error> {
+                let mut id = String::new();
+                let mut tool_type = String::new();
+                let mut function = FunctionCallResponse {
+                    name: String::new(),
+                    arguments: None,
+                };
+                let mut seen: u8 = 0;
+                while let Some(field) = map.next_key_seed(FieldSeed)? {
+                    match field {
+                        Field::Id => set_unique_slot!(seen, 1, "id", id, map.next_value()?),
+                        Field::Type => {
+                            set_unique_slot!(seen, 2, "type", tool_type, map.next_value()?);
+                        }
+                        Field::Function => set_unique_slot!(
+                            seed seen,
+                            4,
+                            "function",
+                            map,
+                            WriteFunctionCallResponse(&mut function)
+                        ),
+                        Field::Ignore => {
+                            map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                if seen != 7 {
+                    return Err(missing_required_field(seen, &["id", "type", "function"]));
+                }
+                Ok(ToolCall {
+                    id,
+                    tool_type,
+                    function,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("ToolCall", &["id", "type", "function"], ToolCallVisitor)
+    }
 }
 
 /// Deprecated `function_call` field from the OpenAI API.
@@ -1780,7 +2248,6 @@ impl schemars::JsonSchema for FunctionCall {
         "FunctionCall".into()
     }
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        // FunctionCall is either "none", "auto", or {"name": "..."}
         let name_schema = generator.subschema_for::<String>();
         schemars::json_schema!({
             "anyOf": [
@@ -1798,7 +2265,7 @@ impl schemars::JsonSchema for FunctionCall {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, schemars::JsonSchema)]
 pub struct FunctionCallResponse {
     pub name: String,
     /// The call's arguments as JSON text, the shape the API documents and a
@@ -1807,46 +2274,319 @@ pub struct FunctionCallResponse {
     /// than the text it received); the engines accept both shapes and hand
     /// their template an object either way, so both are read here, an
     /// object kept as its JSON text.
-    #[serde(default, deserialize_with = "deserialize_arguments_text")]
+    #[serde(default)]
     pub arguments: Option<String>, // JSON string
 }
 
-/// Tool-call `arguments` as text: a JSON string as written, a JSON object as
-/// its compact JSON text (keys in their order), null or absent as none. Any
-/// other shape is refused.
-fn deserialize_arguments_text<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    match Option::<Value>::deserialize(deserializer)? {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text)),
-        Some(object @ Value::Object(_)) => Ok(Some(object.to_string())),
-        Some(Value::Array(_)) => Err(de::Error::invalid_type(
-            de::Unexpected::Seq,
-            &"a JSON string or an object",
-        )),
-        Some(Value::Bool(flag)) => Err(de::Error::invalid_type(
-            de::Unexpected::Bool(flag),
-            &"a JSON string or an object",
-        )),
-        Some(Value::Number(_)) => Err(de::Error::invalid_type(
-            de::Unexpected::Other("a number"),
-            &"a JSON string or an object",
-        )),
+const _: fn(&ToolCall, &FunctionCallResponse) = |c, f| {
+    let ToolCall {
+        id: _,
+        tool_type: _,
+        function: _,
+    } = c;
+    let FunctionCallResponse {
+        name: _,
+        arguments: _,
+    } = f;
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgOutcome {
+    Ok,
+    Seq,
+    Bool(bool),
+    Number,
+}
+
+#[cold]
+#[inline(never)]
+fn arguments_type_error<E: de::Error>(outcome: ArgOutcome) -> Result<(), E> {
+    Err(de::Error::invalid_type(
+        match outcome {
+            ArgOutcome::Seq => de::Unexpected::Seq,
+            ArgOutcome::Bool(flag) => de::Unexpected::Bool(flag),
+            ArgOutcome::Number | ArgOutcome::Ok => de::Unexpected::Other("a number"),
+        },
+        &"a JSON string or an object",
+    ))
+}
+
+struct WriteArgumentsText<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for WriteArgumentsText<'_> {
+    type Value = ();
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        let outcome = deserializer.deserialize_any(self)?;
+        if outcome != ArgOutcome::Ok {
+            return arguments_type_error(outcome);
+        }
+        Ok(())
     }
 }
 
-// ============================================================================
-// Usage and Logging
-// ============================================================================
+fn serialize_small_entries(entries: [Option<(String, Value)>; 4], len: usize) -> String {
+    if len == 0 {
+        return "{}".to_owned();
+    }
+    let mut cap = len + 1;
+    for (k, v) in entries[..len].iter().flatten() {
+        let vlen = match v {
+            Value::String(s) => s.len() + 2,
+            _ => 4,
+        };
+        cap += k.len() + 3 + vlen;
+    }
+    let mut out = String::with_capacity(cap);
+    out.push('{');
+    for (i, (k, v)) in entries.into_iter().take(len).flatten().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}:{v}", Value::String(k)));
+    }
+    out.push('}');
+    out
+}
+
+macro_rules! arg_num_visitors {
+    ($($name:ident: $ty:ty),+ $(,)?) => {
+        $( #[cold] fn $name<E: de::Error>(self, _: $ty) -> Result<ArgOutcome, E> { Ok(ArgOutcome::Number) } )+
+    };
+}
+
+impl<'de> Visitor<'de> for WriteArgumentsText<'_> {
+    type Value = ArgOutcome;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON string or an object")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<ArgOutcome, E> {
+        write_fresh_slot(self.0, Some(value.to_owned()));
+        Ok(ArgOutcome::Ok)
+    }
+
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<ArgOutcome, E> {
+        self.visit_str(value)
+    }
+
+    #[inline(always)]
+    fn visit_string<E: de::Error>(self, value: String) -> Result<ArgOutcome, E> {
+        write_fresh_slot(self.0, Some(value));
+        Ok(ArgOutcome::Ok)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<ArgOutcome, E> {
+        Ok(ArgOutcome::Ok)
+    }
+    fn visit_none<E: de::Error>(self) -> Result<ArgOutcome, E> {
+        Ok(ArgOutcome::Ok)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<ArgOutcome, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<ArgOutcome, A::Error> {
+        let mut small: [Option<(String, Value)>; 4] = [None, None, None, None];
+        let mut len = 0usize;
+        while let Some((key, value)) = map.next_entry::<String, Value>()? {
+            if let Some((_, existing)) = small[..len].iter_mut().flatten().find(|(k, _)| *k == key)
+            {
+                *existing = value;
+            } else if len < small.len() {
+                small[len] = Some((key, value));
+                len += 1;
+            } else {
+                let mut object: Map<String, Value> = small.into_iter().flatten().collect();
+                object.insert(key, value);
+                while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                    object.insert(k, v);
+                }
+                write_fresh_slot(self.0, Some(Value::Object(object).to_string()));
+                return Ok(ArgOutcome::Ok);
+            }
+        }
+        write_fresh_slot(self.0, Some(serialize_small_entries(small, len)));
+        Ok(ArgOutcome::Ok)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ArgOutcome, A::Error> {
+        while seq.next_element::<Value>()?.is_some() {}
+        Ok(ArgOutcome::Seq)
+    }
+
+    #[cold]
+    fn visit_bool<E: de::Error>(self, flag: bool) -> Result<ArgOutcome, E> {
+        Ok(ArgOutcome::Bool(flag))
+    }
+
+    arg_num_visitors!(
+        visit_i64: i64,
+        visit_u64: u64,
+        visit_f64: f64,
+        visit_i128: i128,
+        visit_u128: u128,
+    );
+}
+
+struct WriteFunctionCallResponse<'a>(&'a mut FunctionCallResponse);
+
+impl<'de> DeserializeSeed<'de> for WriteFunctionCallResponse<'_> {
+    type Value = ();
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_struct("FunctionCallResponse", &["name", "arguments"], self)
+    }
+}
+
+impl<'de> Visitor<'de> for WriteFunctionCallResponse<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("struct FunctionCallResponse")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let name = seq_req(&mut seq, 0, "struct FunctionCallResponse with 2 elements")?;
+        write_fresh_slot(&mut self.0.name, name);
+        let _ = seq.next_element_seed(WriteArgumentsText(&mut self.0.arguments))?;
+        Ok(())
+    }
+
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        define_struct_field_seed!(
+            Field,
+            FieldSeed,
+            [(Name, "name", 0), (Arguments, "arguments", 1)]
+        );
+
+        let mut seen: u8 = 0;
+        while let Some(field) = map.next_key_seed(FieldSeed)? {
+            match field {
+                Field::Name => {
+                    set_unique_slot!(seen, 1, "name", self.0.name, map.next_value()?);
+                }
+                Field::Arguments => set_unique_slot!(
+                    seed seen,
+                    2,
+                    "arguments",
+                    map,
+                    WriteArgumentsText(&mut self.0.arguments)
+                ),
+                Field::Ignore => {
+                    map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+        }
+        if seen & 1 == 0 {
+            return Err(de::Error::missing_field("name"));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for FunctionCallResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut out = FunctionCallResponse {
+            name: String::new(),
+            arguments: None,
+        };
+        WriteFunctionCallResponse(&mut out).deserialize(deserializer)?;
+        Ok(out)
+    }
+}
+
+// Distinct const slots give each hot `u32` field a single monomorphized
+// `SerializeStruct::serialize_field` site so LLVM inlines the field write and
+// folds `State::First`/`State::Rest` away without changing serialized output.
+#[repr(transparent)]
+struct InlineU32<const SLOT: u8>(u32);
+
+impl<const SLOT: u8> Serialize for InlineU32<SLOT> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.0)
+    }
+}
+
+// Preserves `serialize_some` for formats that encode `Option` tags explicitly
+// while keeping each optional field's `serialize_field` monomorphization unique.
+#[repr(transparent)]
+struct InlineSome<const SLOT: u8, T>(T);
+
+impl<const SLOT: u8, T: Serialize> Serialize for InlineSome<SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(&self.0)
+    }
+}
+
+#[repr(transparent)]
+struct InlinePromptDetails<'a>(&'a PromptTokenUsageInfo);
+
+impl Serialize for InlinePromptDetails<'_> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_fields::<3, 4, 5, 6, 7, _>(serializer)
+    }
+}
+
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below to inline hot field writes while preserving
+// Serde `Some`/`skip_field` events, wire JSON, and `JsonSchema` (not `///`).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
     pub prompt_tokens_details: Option<PromptTokenUsageInfo>,
     pub completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+impl Serialize for Usage {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            prompt_tokens_details,
+            completion_tokens_details,
+        } = self;
+        let len = 3
+            + usize::from(prompt_tokens_details.is_some())
+            + usize::from(completion_tokens_details.is_some());
+        let mut s = serializer.serialize_struct("Usage", len)?;
+        s.serialize_field("prompt_tokens", &InlineU32::<0>(*prompt_tokens))?;
+        s.serialize_field("completion_tokens", &InlineU32::<1>(*completion_tokens))?;
+        s.serialize_field("total_tokens", &InlineU32::<2>(*total_tokens))?;
+        if let Some(details) = prompt_tokens_details {
+            s.serialize_field(
+                "prompt_tokens_details",
+                &InlineSome::<22, _>(InlinePromptDetails(details)),
+            )?;
+        } else {
+            s.skip_field("prompt_tokens_details")?;
+        }
+        if let Some(details) = completion_tokens_details {
+            s.serialize_field("completion_tokens_details", &InlineSome::<23, _>(details))?;
+        } else {
+            s.skip_field("completion_tokens_details")?;
+        }
+        s.end()
+    }
 }
 
 impl Usage {
@@ -1863,9 +2603,8 @@ impl Usage {
 
     /// Add cached token details to this Usage
     pub fn with_cached_tokens(mut self, cached_tokens: u32) -> Self {
-        // Calling this builder means the backend supplied cache accounting.
-        // Zero is therefore evidence of a cold miss, not absence of support,
-        // and must remain distinguishable from `prompt_tokens_details: None`.
+        // Zero is evidence of a cold miss, not absence of support, and must remain distinguishable
+        // from `prompt_tokens_details: None`.
         self.prompt_tokens_details = Some(PromptTokenUsageInfo {
             cached_tokens,
             audio_tokens: None,
@@ -1965,7 +2704,8 @@ impl Usage {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct CompletionTokensDetails {
     pub reasoning_tokens: Option<u32>,
     pub audio_tokens: Option<u32>,
@@ -1974,9 +2714,55 @@ pub struct CompletionTokensDetails {
     pub text_tokens: Option<u32>,
 }
 
+impl Serialize for CompletionTokensDetails {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            reasoning_tokens,
+            audio_tokens,
+            accepted_prediction_tokens,
+            rejected_prediction_tokens,
+            text_tokens,
+        } = self;
+        let len = usize::from(reasoning_tokens.is_some())
+            + usize::from(audio_tokens.is_some())
+            + usize::from(accepted_prediction_tokens.is_some())
+            + usize::from(rejected_prediction_tokens.is_some())
+            + usize::from(text_tokens.is_some());
+        let mut s = serializer.serialize_struct("CompletionTokensDetails", len)?;
+        if let Some(v) = *reasoning_tokens {
+            s.serialize_field("reasoning_tokens", &InlineSome::<8, _>(v))?;
+        } else {
+            s.skip_field("reasoning_tokens")?;
+        }
+        if let Some(v) = *audio_tokens {
+            s.serialize_field("audio_tokens", &InlineSome::<9, _>(v))?;
+        } else {
+            s.skip_field("audio_tokens")?;
+        }
+        if let Some(v) = *accepted_prediction_tokens {
+            s.serialize_field("accepted_prediction_tokens", &InlineSome::<10, _>(v))?;
+        } else {
+            s.skip_field("accepted_prediction_tokens")?;
+        }
+        if let Some(v) = *rejected_prediction_tokens {
+            s.serialize_field("rejected_prediction_tokens", &InlineSome::<11, _>(v))?;
+        } else {
+            s.skip_field("rejected_prediction_tokens")?;
+        }
+        if let Some(v) = *text_tokens {
+            s.serialize_field("text_tokens", &InlineSome::<12, _>(v))?;
+        } else {
+            s.skip_field("text_tokens")?;
+        }
+        s.end()
+    }
+}
+
 /// Usage information (used by rerank and other endpoints)
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct UsageInfo {
     pub prompt_tokens: u32,
     /// Generated tokens. The public API's embeddings usage has no such key
@@ -1989,8 +2775,40 @@ pub struct UsageInfo {
     pub prompt_tokens_details: Option<PromptTokenUsageInfo>,
 }
 
+impl Serialize for UsageInfo {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            reasoning_tokens,
+            prompt_tokens_details,
+        } = self;
+        let len = 3
+            + usize::from(reasoning_tokens.is_some())
+            + usize::from(prompt_tokens_details.is_some());
+        let mut s = serializer.serialize_struct("UsageInfo", len)?;
+        s.serialize_field("prompt_tokens", &InlineU32::<13>(*prompt_tokens))?;
+        s.serialize_field("completion_tokens", &InlineU32::<14>(*completion_tokens))?;
+        s.serialize_field("total_tokens", &InlineU32::<15>(*total_tokens))?;
+        if let Some(v) = *reasoning_tokens {
+            s.serialize_field("reasoning_tokens", &InlineSome::<16, _>(v))?;
+        } else {
+            s.skip_field("reasoning_tokens")?;
+        }
+        if let Some(details) = prompt_tokens_details {
+            s.serialize_field("prompt_tokens_details", &InlineSome::<24, _>(details))?;
+        } else {
+            s.skip_field("prompt_tokens_details")?;
+        }
+        s.end()
+    }
+}
+
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct PromptTokenUsageInfo {
     /// Prompt tokens read from the cache. The public API defaults the key to
     /// zero, so details an upstream writes without it read as none cached.
@@ -2001,6 +2819,64 @@ pub struct PromptTokenUsageInfo {
     pub text_tokens: Option<u32>,
     pub image_tokens: Option<u32>,
     pub cache_write_tokens: Option<u32>,
+}
+
+impl PromptTokenUsageInfo {
+    #[inline(always)]
+    fn serialize_fields<
+        const CACHED: u8,
+        const AUDIO: u8,
+        const TEXT: u8,
+        const IMAGE: u8,
+        const CACHE_WRITE: u8,
+        S: serde::Serializer,
+    >(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let Self {
+            cached_tokens,
+            audio_tokens,
+            text_tokens,
+            image_tokens,
+            cache_write_tokens,
+        } = self;
+        let len = 1
+            + usize::from(audio_tokens.is_some())
+            + usize::from(text_tokens.is_some())
+            + usize::from(image_tokens.is_some())
+            + usize::from(cache_write_tokens.is_some());
+        let mut s = serializer.serialize_struct("PromptTokenUsageInfo", len)?;
+        s.serialize_field("cached_tokens", &InlineU32::<CACHED>(*cached_tokens))?;
+        if let Some(v) = *audio_tokens {
+            s.serialize_field("audio_tokens", &InlineSome::<AUDIO, _>(v))?;
+        } else {
+            s.skip_field("audio_tokens")?;
+        }
+        if let Some(v) = *text_tokens {
+            s.serialize_field("text_tokens", &InlineSome::<TEXT, _>(v))?;
+        } else {
+            s.skip_field("text_tokens")?;
+        }
+        if let Some(v) = *image_tokens {
+            s.serialize_field("image_tokens", &InlineSome::<IMAGE, _>(v))?;
+        } else {
+            s.skip_field("image_tokens")?;
+        }
+        if let Some(v) = *cache_write_tokens {
+            s.serialize_field("cache_write_tokens", &InlineSome::<CACHE_WRITE, _>(v))?;
+        } else {
+            s.skip_field("cache_write_tokens")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for PromptTokenUsageInfo {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_fields::<17, 18, 19, 20, 21, _>(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -2041,17 +2917,13 @@ pub struct TopLogProb {
     pub bytes: Option<Vec<u8>>,
 }
 
-// ============================================================================
-// Error Types
-// ============================================================================
-
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ErrorResponse {
     pub error: ErrorDetail,
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ErrorDetail {
     pub message: String,
     #[serde(rename = "type")]
@@ -2060,9 +2932,143 @@ pub struct ErrorDetail {
     pub code: Option<String>,
 }
 
-// ============================================================================
-// Input Types
-// ============================================================================
+// Single-caller `const SLOT` wrappers give each hot `SerializeStruct::serialize_field`
+// call its own monomorphization so LLVM inlines field framing without changing Serde events.
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+struct SomeSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SomeSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(self.0)
+    }
+}
+
+impl Serialize for ErrorResponse {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { error } = self;
+        let mut s = serializer.serialize_struct("ErrorResponse", 1)?;
+        s.serialize_field("error", error)?;
+        s.end()
+    }
+}
+
+impl Serialize for ErrorDetail {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            message,
+            error_type,
+            param,
+            code,
+        } = self;
+        let len = 2 + usize::from(param.is_some()) + usize::from(code.is_some());
+        let mut s = serializer.serialize_struct("ErrorDetail", len)?;
+        s.serialize_field("message", &SerSlot::<0, _>(message))?;
+        s.serialize_field("type", &SerSlot::<1, _>(error_type))?;
+        if let Some(p) = param {
+            s.serialize_field("param", &SomeSlot::<2, _>(p))?;
+        } else {
+            s.skip_field("param")?;
+        }
+        if let Some(c) = code {
+            s.serialize_field("code", &SomeSlot::<3, _>(c))?;
+        } else {
+            s.skip_field("code")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for ToolCall {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            tool_type,
+            function,
+        } = self;
+        let mut s = serializer.serialize_struct("ToolCall", 3)?;
+        s.serialize_field("id", &SerSlot::<4, _>(id))?;
+        s.serialize_field("type", &SerSlot::<5, _>(tool_type))?;
+        s.serialize_field("function", function)?;
+        s.end()
+    }
+}
+
+impl Serialize for FunctionCallResponse {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { name, arguments } = self;
+        let mut s = serializer.serialize_struct("FunctionCallResponse", 2)?;
+        s.serialize_field("name", &SerSlot::<6, _>(name))?;
+        s.serialize_field("arguments", &SerSlot::<7, _>(arguments))?;
+        s.end()
+    }
+}
+
+impl Serialize for ToolCallDelta {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            index,
+            id,
+            tool_type,
+            function,
+        } = self;
+        let len = 1
+            + usize::from(id.is_some())
+            + usize::from(tool_type.is_some())
+            + usize::from(function.is_some());
+        let mut s = serializer.serialize_struct("ToolCallDelta", len)?;
+        s.serialize_field("index", &SerSlot::<8, _>(index))?;
+        if let Some(id) = id {
+            s.serialize_field("id", &SomeSlot::<9, _>(id))?;
+        } else {
+            s.skip_field("id")?;
+        }
+        if let Some(tool_type) = tool_type {
+            s.serialize_field("type", &SomeSlot::<10, _>(tool_type))?;
+        } else {
+            s.skip_field("type")?;
+        }
+        if let Some(function) = function {
+            s.serialize_field("function", &SomeSlot::<11, _>(function))?;
+        } else {
+            s.skip_field("function")?;
+        }
+        s.end()
+    }
+}
+
+impl Serialize for FunctionCallDelta {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { name, arguments } = self;
+        let len = usize::from(name.is_some()) + usize::from(arguments.is_some());
+        let mut s = serializer.serialize_struct("FunctionCallDelta", len)?;
+        if let Some(name) = name {
+            s.serialize_field("name", &SomeSlot::<12, _>(name))?;
+        } else {
+            s.skip_field("name")?;
+        }
+        if let Some(arguments) = arguments {
+            s.serialize_field("arguments", &SomeSlot::<13, _>(arguments))?;
+        } else {
+            s.skip_field("arguments")?;
+        }
+        s.end()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
@@ -2184,9 +3190,6 @@ pub enum LoRAPath {
     Batch(Vec<Option<String>>),
 }
 
-// ============================================================================
-// Redacted Types
-// ============================================================================
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Redacted(pub String);
 
@@ -2195,10 +3198,6 @@ impl std::fmt::Debug for Redacted {
         f.write_str("[REDACTED]")
     }
 }
-
-// ============================================================================
-// Response Prompt
-// ============================================================================
 
 /// Reference to a prompt template and its variables.
 #[serde_with::skip_serializing_none]
@@ -2262,10 +3261,6 @@ pub enum Detail {
     Original,
 }
 
-// ============================================================================
-// Responses API: prompt-cache retention & context management
-// ============================================================================
-
 /// Retention policy for prompt-cache entries on the Responses API.
 ///
 /// Spec: `prompt_cache_retention: "in_memory" | "24h"` (`PromptCacheRetentionEnum`).
@@ -2298,10 +3293,6 @@ pub struct ContextManagementEntry {
 pub enum ContextManagementType {
     Compaction,
 }
-
-// ============================================================================
-// Responses API: conversation reference
-// ============================================================================
 
 /// Reference to a conversation the response belongs to.
 ///
@@ -2342,7 +3333,6 @@ mod tests {
     /// sorted, where a standard map gave every parse an order of its own.
     #[test]
     fn equal_requests_are_written_as_one_body_with_sorted_map_keys() {
-        // A request type, a body with every map out of order, the maps as they are written.
         fn check<T: de::DeserializeOwned + Serialize>(body: &str, sorted: &[&str]) {
             let written: HashSet<String> = (0..8)
                 .map(|_| serde_json::to_string(&serde_json::from_str::<T>(body).unwrap()).unwrap())
@@ -2448,8 +3438,6 @@ mod tests {
 
     #[test]
     fn the_logprobs_object_carries_content_and_refusal() {
-        // Parsed as an engine reports it (content only), the object leaves
-        // with both of the public API's properties, `refusal` null.
         let logprobs: ChatLogProbs = serde_json::from_value(json!({
             "content": [{"token": "Hi", "logprob": -0.1, "bytes": [72, 105], "top_logprobs": []}]
         }))
@@ -2545,8 +3533,6 @@ mod tests {
         assert_eq!(opts.continuous_usage_stats, Some(true));
         assert_eq!(opts.other.get("step_usage_chunks"), Some(&json!("all")));
 
-        // Re-serializing must round-trip the engine-specific keys, otherwise the
-        // gateway would strip them on the way to the backend.
         assert_eq!(serde_json::to_value(&opts).unwrap(), raw);
     }
 
@@ -2833,7 +3819,6 @@ mod tests {
         let r: ConversationRef = serde_json::from_value(v).expect("string form");
         assert!(matches!(r, ConversationRef::Id(ref s) if s == "conv_abc"));
         assert_eq!(r.as_id(), "conv_abc");
-        // Bare string round-trips back to a JSON string.
         assert_eq!(serde_json::to_value(&r).unwrap(), json!("conv_abc"));
     }
 
@@ -2843,7 +3828,6 @@ mod tests {
         let r: ConversationRef = serde_json::from_value(v).expect("object form");
         assert!(matches!(r, ConversationRef::Object { ref id } if id == "conv_xyz"));
         assert_eq!(r.as_id(), "conv_xyz");
-        // Object round-trips back to an object.
         assert_eq!(serde_json::to_value(&r).unwrap(), json!({"id": "conv_xyz"}));
     }
 
@@ -2901,23 +3885,16 @@ mod tests {
 
     #[test]
     fn function_deserializes_without_parameters() {
-        // Per the OpenAI spec, omitting `parameters` defines a function with
-        // an empty parameter list: no schema was given, and a consumer that
-        // needs one reads the empty schema.
         let value = json!({"name": "web_search", "description": ""});
         let function: Function = serde_json::from_value(value).expect("parameterless function");
         assert_eq!(function.parameters, None);
         assert_eq!(function.parameters_schema(), &json!({}));
 
-        // An explicit null is the same thing: `Value::Null` is not a JSON
-        // Schema and must not reach the constraint builders as one.
         let value = json!({"name": "web_search", "parameters": null});
         let function: Function = serde_json::from_value(value).expect("null parameters");
         assert_eq!(function.parameters, None);
         assert_eq!(function.parameters_schema(), &json!({}));
 
-        // Serialized, such a function leaves the field out, as the client
-        // did; a client's own `{}` stays apart from it.
         assert_eq!(
             serde_json::to_value(&function).unwrap(),
             json!({"name": "web_search"})
@@ -2926,7 +3903,6 @@ mod tests {
             serde_json::from_value(json!({"name": "web_search", "parameters": {}})).unwrap();
         assert_eq!(empty.parameters, Some(json!({})));
 
-        // A real schema passes through untouched.
         let schema = json!({"type": "object", "properties": {"q": {"type": "string"}}});
         let value = json!({"name": "web_search", "parameters": schema});
         let function: Function = serde_json::from_value(value).expect("schema");
@@ -3098,7 +4074,6 @@ mod tests {
                 ),
                 Some("/properties/a/items/anyOf/1/properties/b"),
             ),
-            // First is depth first: the node under the first name, not its nearer sibling.
             (
                 pinned(
                     "properties",
@@ -3167,7 +4142,6 @@ mod tests {
                 }),
                 Some("/allOf/0"),
             ),
-            // First in a list is its first element.
             (pinned("anyOf", json!([open(), open()])), Some("/anyOf/0")),
             (
                 pinned(
@@ -3471,7 +4445,6 @@ mod tests {
         ] {
             assert_eq!(err(text), message, "{text}");
         }
-        // the sequence form the derive read is still read
         assert!(matches!(
             serde_json::from_str::<ResponseFormat>(r#"["text"]"#).expect("text"),
             ResponseFormat::Text
@@ -3487,7 +4460,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // inside a request: the field's end, and the one moved column
         let request_err = |format: &str| {
             let text = format!(
                 r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"response_format":{format},"max_tokens":8}}"#
@@ -3581,7 +4553,6 @@ mod tests {
             spec_of(&read(structures)).keys().collect::<Vec<_>>(),
             ["structures", "triggers"]
         );
-        // `type` last: the keys before it are kept, a `json_schema` among them
         let late = read(
             r#"{"triggers":["<w>"],"json_schema":{"name":"n","name":"m"},"structures":[],"type":"structural_tag"}"#,
         );
@@ -3600,7 +4571,6 @@ mod tests {
             serde_json::to_string(&read(ordered)).expect("writes"),
             r#"{"type":"structural_tag","triggers":["<w>"],"json_schema":{"name":"m"},"structures":[]}"#
         );
-        // a repeated `json_schema`: the last value, in the first one's place
         for text in [
             r#"{"json_schema":1,"triggers":[],"json_schema":2,"type":"structural_tag"}"#,
             r#"{"type":"structural_tag","json_schema":1,"triggers":[],"json_schema":2}"#,
@@ -3612,7 +4582,6 @@ mod tests {
                 "{text}"
             );
         }
-        // inside a request: the field reads and writes back as sent
         let body = format!(
             r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"response_format":{structures}}}"#
         );
@@ -3622,7 +4591,6 @@ mod tests {
             serde_json::to_value(&request).expect("writes")["response_format"],
             serde_json::from_str::<Value>(structures).expect("json")
         );
-        // the sequence form: the kind, then the object
         assert_eq!(
             spec_of(&read(r#"["structural_tag",{"triggers":[]}]"#)),
             serde_json::from_str::<Map<String, Value>>(r#"{"triggers":[]}"#).expect("an object")
@@ -3728,8 +4696,6 @@ mod tests {
                 r#"{"json_schema":{"name":1,"name":"b","schema":{}},"type":"json_schema"}"#,
                 "invalid type: integer `1`, expected a string at line 1 column 70",
             ),
-            // the field repeated at the top level: the first value is read
-            // before the repeat is raised, as the derive's visitor does
             (
                 r#"{"json_schema":{"name":1},"json_schema":{"name":"a","schema":{}},"type":"json_schema"}"#,
                 "invalid type: integer `1`, expected a string at line 1 column 86",
@@ -3742,9 +4708,8 @@ mod tests {
                 r#"{"json_schema":{"name":"a","schema":{}},"json_schema":{},"type":"json_schema"}"#,
                 "duplicate field `json_schema` at line 1 column 78",
             ),
-            // the eager read's one difference in text: a repeated `type` after
-            // a malformed schema reads the schema's error here and
-            // `duplicate field `type`` under the derive; both refuse the body
+            // Unlike the derive, a repeated `type` after a malformed schema reports the schema's
+            // error, not `duplicate field `type``; both refuse the body.
             (
                 r#"{"type":"json_schema","json_schema":{"name":1},"type":"text"}"#,
                 "invalid type: integer `1`, expected a string at line 1 column 45",
@@ -3763,8 +4728,6 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // a kept object with a repeated unknown key is as the derive read it:
-        // the key ignored, no error
         assert!(matches!(
             serde_json::from_str::<ResponseFormat>(
                 r#"{"json_schema":{"name":"a","schema":{},"note":1,"note":2},"type":"json_schema"}"#
@@ -3941,5 +4904,93 @@ mod tests {
         assert_eq!(json_type_name(&json!("x")), "a string");
         assert_eq!(json_type_name(&json!([])), "an array");
         assert_eq!(json_type_name(&json!({})), "an object");
+    }
+
+    #[test]
+    fn optional_arc_slice_deserialize_handles_all_lengths_and_errors() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Holder {
+            #[serde(default, deserialize_with = "deserialize_optional_arc_slice")]
+            items: Option<Arc<[u32]>>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct ToolHolder {
+            #[serde(default, deserialize_with = "deserialize_optional_arc_slice")]
+            tools: Option<Arc<[Tool]>>,
+        }
+
+        assert_eq!(serde_json::from_str::<Holder>("{}").unwrap().items, None);
+        assert_eq!(
+            serde_json::from_str::<Holder>(r#"{"items":null}"#)
+                .unwrap()
+                .items,
+            None
+        );
+        assert!(serde_json::from_str::<ToolHolder>("{}")
+            .unwrap()
+            .tools
+            .is_none());
+        assert!(serde_json::from_str::<ToolHolder>(r#"{"tools":null}"#)
+            .unwrap()
+            .tools
+            .is_none());
+        for n in [0usize, 1, 2, 3, 4, 5, 8, 16, 128] {
+            let expected: Vec<u32> = (0..n as u32).collect();
+            let raw = serde_json::to_string(&json!({"items": expected})).unwrap();
+            let from_s: Holder = serde_json::from_str(&raw).unwrap();
+            assert_eq!(from_s.items.as_deref(), Some(expected.as_slice()), "n={n}");
+            let from_v: Holder = serde_json::from_value(json!({"items": expected})).unwrap();
+            assert_eq!(from_v.items.as_deref(), Some(expected.as_slice()), "n={n}");
+        }
+        for n in [0usize, 1, 2, 3, 4, 5, 8, 20] {
+            let tools: Vec<Value> = (0..n)
+                .map(|i| json!({"type": "function", "function": {"name": format!("f{i}")}}))
+                .collect();
+            let raw = serde_json::to_string(&json!({"tools": tools})).unwrap();
+            let from_s: ToolHolder = serde_json::from_str(&raw).unwrap();
+            assert_eq!(from_s.tools.as_ref().map(|t| t.len()), Some(n), "n={n}");
+            let from_v: ToolHolder = serde_json::from_value(json!({"tools": tools})).unwrap();
+            assert_eq!(from_v.tools.as_ref().map(|t| t.len()), Some(n), "n={n}");
+        }
+        for bad in [
+            r#"{"items":123}"#,
+            r#"{"items":"bad"}"#,
+            r#"{"items":{}}"#,
+            r#"{"items":[-1]}"#,
+            r#"{"items":[1,2,-1]}"#,
+        ] {
+            assert!(serde_json::from_str::<Holder>(bad).is_err(), "{bad}");
+        }
+        for syntax in [r#"{"items":[1,1e400]}"#, r#"{"items":[1,2,"\udc00"]}"#] {
+            let err = serde_json::from_str::<Holder>(syntax).unwrap_err();
+            assert_eq!(
+                err.classify(),
+                serde_json::error::Category::Syntax,
+                "{syntax}: {err}"
+            );
+        }
+
+        assert_eq!(cautious_arc_slice_capacity::<u32>(Some(1024), 3), 1024);
+        assert_eq!(
+            cautious_arc_slice_capacity::<u32>(Some(usize::MAX), 3),
+            1024
+        );
+        assert_eq!(cautious_arc_slice_capacity::<u32>(Some(5), 3), 8);
+        assert_eq!(cautious_arc_slice_capacity::<u32>(None, 3), 4);
+        let tool_cap = (4096 / size_of::<Tool>().max(1)).max(3);
+        assert_eq!(
+            cautious_arc_slice_capacity::<Tool>(Some(tool_cap), 3),
+            tool_cap
+        );
+        assert_eq!(
+            cautious_arc_slice_capacity::<Tool>(Some(usize::MAX), 3),
+            tool_cap
+        );
+        assert_eq!(cautious_arc_slice_capacity::<Tool>(Some(0), 2), 2);
+        assert_eq!(
+            cautious_arc_slice_capacity::<Tool>(None, 3),
+            4.min(tool_cap)
+        );
     }
 }

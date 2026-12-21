@@ -1,7 +1,5 @@
-//! The request's trace id reaches the request log lines and the response.
-//!
-//! Its own test binary: the logging subscriber is installed once per process,
-//! and this test needs it writing JSON lines to a directory it can read back.
+//! Its own test binary: the logging subscriber is installed once per process, and this test needs
+//! it writing JSON lines to a directory it can read back.
 
 use std::{
     fs,
@@ -22,15 +20,12 @@ use smg_test_harness as common;
 use smg_worker::test_support::RefusedAddress;
 use tower::ServiceExt;
 
-/// The trace id the caller chose; the gateway must log and echo this one.
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 
 #[tokio::test]
 async fn request_log_lines_and_the_response_carry_the_trace_id() {
-    // Tracing on, exporting towards a port nobody listens on: the spans get
-    // their ids all the same, and the exporter's failures are its own. The
-    // port is held for the whole test: a port picked and let go could be
-    // another process's listener by the time the exporter dials it.
+    // The port is held for the whole test: a port picked and let go could be another process's
+    // listener by the time the exporter dials it.
     let nobody = RefusedAddress::reserve();
     let otlp_endpoint = nobody.addr().to_string();
     otel_trace::otel_tracing_init(true, Some(&otlp_endpoint)).expect("otel init");
@@ -124,7 +119,6 @@ async fn request_log_lines_and_the_response_carry_the_trace_id() {
         parts
     };
 
-    // The caller's trace context: its trace id is echoed, with its tracestate.
     let response = app
         .clone()
         .oneshot(chat(
@@ -145,7 +139,6 @@ async fn request_log_lines_and_the_response_carry_the_trace_id() {
     );
     drop(response);
 
-    // No context: the minted trace id is echoed, and no tracestate.
     let response = app
         .clone()
         .oneshot(chat(None, None))
@@ -165,10 +158,8 @@ async fn request_log_lines_and_the_response_carry_the_trace_id() {
     drop(response);
     mock_worker.stop().await;
 
-    // The request log lines carry the same id as a span field. They reach
-    // the file on the writer thread's own time: `close_logging` waits for
-    // its flush a bounded moment, which a loaded host exceeds, so the read
-    // waits for the lines it asserts on instead of reading once.
+    // `close_logging` waits for the writer's flush only a bounded moment, which a loaded host
+    // exceeds, so the read waits for the lines it asserts on.
     logging::close_logging();
     let lines = request_log_lines_once_written(&log_dir, 2).await;
     fs::remove_dir_all(&log_dir).expect("remove log dir");
@@ -200,7 +191,6 @@ async fn request_log_lines_and_the_response_carry_the_trace_id() {
     );
 }
 
-/// The JSON lines on the `smg::request` / `smg::response` targets.
 #[expect(
     clippy::expect_used,
     reason = "test helper; a missing log file fails the test"
@@ -221,18 +211,8 @@ fn request_log_lines(log_dir: &Path) -> Vec<Value> {
     lines
 }
 
-/// How long the request log is given to hold the lines the test asserts on.
-/// The writer thread writes them on its own schedule: `close_logging` waits
-/// for it a bounded moment, which a loaded host exceeds (a file write the
-/// kernel is throttling, a thread left unscheduled), and the lines land
-/// after it has returned.
 const LOG_LINES_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The JSON lines on the `smg::request` / `smg::response` targets, read once
-/// the log holds the end lines of `requests` requests, or whatever it holds
-/// when [`LOG_LINES_DEADLINE`] passes (the assertions then name what is
-/// missing). The writer writes whole lines in the order they were logged, so
-/// a request's end line vouches for every line logged before it.
 async fn request_log_lines_once_written(log_dir: &Path, requests: usize) -> Vec<Value> {
     let deadline = Instant::now() + LOG_LINES_DEADLINE;
     loop {

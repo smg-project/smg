@@ -6,7 +6,7 @@
 //!   clocks stay local. Only durations cross the wire for those clocks.
 //! - Validation resolves built-in and registered stage names once per [`document::PolicySpec`]
 //!   (`apiVersion: smg.policy/v1`, no `kind`). Read [`document::Needs`] at apply time.
-//!   Without `view.routing_key`, use the binding's sessions headers or no key if it has no rule.
+//!   Without `view.routing_key`, no request carries a key and no binding may name a sessions rule.
 //! - Scorers and pickers allocate nothing per decision. A decision alone books nothing; issuing
 //!   a pick files its lease and books the first target. A deferred pair decode sent without a
 //!   decode call is issued at dispatch on the target actually taken. With a
@@ -58,30 +58,14 @@ pub mod worker_host;
 pub struct Draw(u64);
 
 impl Draw {
-    /// The picker and plugins draw from the decision seed. Continue after the picker's draws
-    /// to order the rows or run a full pass if none survive. Below [`engine::DRAW_FROM`] rows,
-    /// a draw of two uses a copy to preserve the stream. Success after a rank miss writes
-    /// back the advanced state. An engine pick uses the next value to seed ties in that engine.
-    ///
-    /// A pair plan seeds decode with the first value. After either side retries (e.g. on a
-    /// host admission refusal or lost rank), the full pass masks the seed to avoid reusing draws.
-    /// Stages use the derived seeds; the trace keeps the original request seed.
-    ///
-    /// When naming cuts a list at the profile's sample, holders and warming rows draw separately.
-    /// If all holders of a full cap fail, a second read may draw from its own stream. It orders
-    /// holders at one depth by one draw each from that seed XOR the holder's number or row.
+    /// A draw from `seed`; the picker draws this way from the decision seed, a stage through
+    /// [`Draw::for_stage`].
     pub const fn new(seed: u64) -> Self {
         Self(seed)
     }
 
-    /// A registered filter or scorer should use `Draw::for_stage(facts.seed, self.name())`.
-    /// Using [`Draw::new`] directly on that seed would repeat the picker's values and could
-    /// couple the worker it picks to the stage's draws. Each call restarts the stream.
-    ///
-    /// [`engine::fingerprint`] never returns zero, so this mask always differs from the
-    /// picker's zero mask. [`stages::StageRegistry`] keeps names unique. Only a 64-bit
-    /// collision can share a stream with another name or mask. A stage may cache its
-    /// name's fingerprint at build time and use `Draw::new(seed ^ fingerprint)`.
+    /// Using [`Draw::new`] directly on the decision seed would repeat the picker's values and could
+    /// couple the worker it picks to the stage's draws.
     #[must_use]
     pub fn for_stage(seed: u64, stage: &str) -> Self {
         Self(seed ^ engine::fingerprint(stage.as_bytes()))
@@ -104,13 +88,10 @@ impl Draw {
         (self.next_u64() % n as u64) as usize
     }
 
-    /// Pass this state to [`Draw::new`] to resume after the last draw.
     pub(crate) const fn state(self) -> u64 {
         self.0
     }
 
-    /// Skips `count` draws: the state `count` calls to [`Self::next_u64`] leave, without mixing
-    /// their values. A stream that skips two draws next the third value of its seed.
     pub(crate) const fn skip(self, count: u64) -> Self {
         Self(
             self.0
@@ -123,18 +104,13 @@ thread_local! {
     static NEXT: Cell<u64> = Cell::new(RandomState::new().hash_one(thread::current().id()));
 }
 
-/// Starts this thread's seeds from `stream` alone, so two runs of one program draw alike on it
-/// whatever its thread ID. A bench that compares two runs names each thread that places, before
-/// its first decision (`test-util`). Any other thread, as in a serving process, starts at random.
+/// Call on each thread that places, before its first decision; any other thread starts at random.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn same_seeds_each_run(stream: u64) {
     NEXT.with(|next| next.set(Draw::new(stream).next_u64()));
 }
 
-/// Requests on this thread get distinct seeds, including for a picker placing on its own.
-/// A fixed seed would repeat a drawing policy's pick on an unchanged pool. The randomized
-/// thread ID hash varies the starting point across threads and process runs.
 pub(crate) fn fresh_seed() -> u64 {
     NEXT.with(|next| {
         let mut draw = Draw::new(next.get());

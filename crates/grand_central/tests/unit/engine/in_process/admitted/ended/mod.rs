@@ -1,8 +1,3 @@
-//! With default timing, a limit on queued requests and local sends adds only sends still
-//! in flight since the report. Profile stages reading the same count see even ended sends
-//! until reported. A report delay shifts the cutoff. With a time limit, completion alone
-//! cannot remove a send before expiry.
-
 use std::{
     sync::Arc,
     thread,
@@ -45,16 +40,13 @@ mod counts;
 mod kept;
 mod pushes;
 
-/// `capacity` applies per worker, even without a report.
 fn sends_alone(capacity: u32) -> Value {
     json!({ "single": [{ "limit": capacity, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
-/// `batch` starts with one queued request per worker against a limit of two per worker.
 fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
     let load_limits = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut document = admitting(stock("round_robin"), 1, load_limits);
-    document.view.max_report_age_ms = Some(15_000);
+    let document = admitting(stock("round_robin"), 1, load_limits);
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -64,13 +56,11 @@ fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
     (engine, list, members)
 }
 
-/// The first ask registers the list's workers with the load limits even if dropped unsent.
 pub(super) fn asked(engine: &'static InProcess, members: &PublishedList) {
     let asked = request(0, 0, WorkerLists::Single(members.lent()));
     drop(engine.place(&asked).expect("a placement"));
 }
 
-/// Report `waiting` queued requests per worker via the same snapshot update as the engine task.
 pub(super) fn reported(engine: &InProcess, list: &[Arc<dyn Worker>], waiting: i32) {
     reported_each(engine, list, |_| waiting);
 }
@@ -94,7 +84,6 @@ pub(super) fn reported_each(
     thread::sleep(Duration::from_millis(2));
 }
 
-/// Dropping the placement signals the request's end.
 pub(super) fn sent<'a>(
     engine: &'static InProcess,
     members: &'a PublishedList,
@@ -106,7 +95,6 @@ pub(super) fn sent<'a>(
     placement
 }
 
-/// The engine task sweeps load limits once a second.
 pub(super) fn swept(engine: &InProcess) {
     engine.admitted_swept(Instant::now());
 }
@@ -137,7 +125,6 @@ fn a_load_limit_reads_its_report_alone_once_the_sends_behind_it_have_ended() {
     drop(passed);
 }
 
-/// The first binding's `batch` queue holds all negative priorities, with room for one ticket.
 fn holding(mut document: PolicySpec, load_limits: Value) -> &'static InProcess {
     let written = json!({
         "load_limits": load_limits,
@@ -158,7 +145,6 @@ fn holding(mut document: PolicySpec, load_limits: Value) -> &'static InProcess {
     )))
 }
 
-/// A sweep can give the ticket its turn without a new report.
 #[tokio::test]
 async fn a_ticket_gets_its_turn_once_the_sends_ahead_of_it_have_ended() {
     let engine = holding(stock("round_robin"), sends_alone(1));
@@ -186,7 +172,6 @@ async fn a_ticket_gets_its_turn_once_the_sends_ahead_of_it_have_ended() {
     drop(place(Some(ticket)).expect("its turn came"));
 }
 
-/// Each sweep must subtract ended sends again because the side still counts them.
 #[test]
 fn the_ended_sends_stay_out_of_a_load_limit_at_every_pass_of_the_upkeep() {
     let (engine, _list, members) = run();
@@ -199,7 +184,6 @@ fn the_ended_sends_stay_out_of_a_load_limit_at_every_pass_of_the_upkeep() {
     }
 }
 
-/// Until the host signals the end, sweeps still count the send between reports.
 #[test]
 fn a_send_in_flight_counts_until_its_end_is_told() {
     let (engine, _list, members) = run();
@@ -226,7 +210,6 @@ fn tokens_left() -> Value {
     json!({ "single": [{ "limit": 4096, "metrics": [{ "name": "sent.uncached_tokens" }] }] })
 }
 
-/// As in [`sent`], drop signals the end. Priority zero bypasses holding here.
 fn sent_of<'a>(
     engine: &'static InProcess,
     members: &'a PublishedList,
@@ -246,8 +229,6 @@ fn sent_of<'a>(
     placement
 }
 
-/// `sent.uncached_tokens` counts tokens left to prefill subject to the side's floor. With no
-/// cached blocks here, the send and its end account for the full prompt.
 #[test]
 fn a_load_limit_of_the_tokens_left_to_prefill_reads_its_sends_in_flight() {
     let engine = hosted(&admitting(stock("round_robin"), 1, tokens_left()));
@@ -271,7 +252,6 @@ fn a_load_limit_of_the_tokens_left_to_prefill_reads_its_sends_in_flight() {
     );
 }
 
-/// A report resets the ended count for sends it covers. Their ends cannot cancel later sends.
 #[test]
 fn an_end_takes_no_send_that_a_report_states() {
     let (engine, list, members) = run();
@@ -303,7 +283,6 @@ fn an_end_takes_no_send_that_a_report_states() {
     drop(next);
 }
 
-/// Here `has-room` allows at most one prior send, so two ended sends override round-robin.
 #[test]
 fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
     let mut document = stock("round_robin");
@@ -335,7 +314,6 @@ fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
     drop(later);
 }
 
-/// Ending a side twice removes one send. Release ends an unsent decode issued with its prefill.
 #[test]
 fn a_pairs_side_leaves_its_own_load_limit_at_its_own_end() {
     let load_limits = json!({
@@ -388,8 +366,6 @@ fn a_pairs_side_leaves_its_own_load_limit_at_its_own_end() {
     drop(pairs);
 }
 
-/// A load limit needs single-request completions in `enforce` and at full `share` in
-/// `count-only`. A spec without a load limit needs no extra completion events for sends.
 #[test]
 fn a_document_with_a_load_limit_takes_a_single_requests_end_in_either_mode() {
     let takes = |engine: &InProcess| {
@@ -425,8 +401,6 @@ fn a_document_with_a_load_limit_takes_a_single_requests_end_in_either_mode() {
     }
 }
 
-/// A send inside the delay survives the report until its end here. A timed count ignores
-/// ends because sends can expire between reports without resetting the ended count.
 #[test]
 fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit() {
     let load_limits = || json!({ "single": [{ "limit": 100, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
@@ -435,8 +409,7 @@ fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit()
         let profile = document.profiles.get_mut("least_load");
         let profile = profile.expect("the preset's profile");
         (profile.sent_ttl_ms, profile.sent_report_delay_ms) = (ttl_ms, delay_ms);
-        let mut document = admitting(document, 1, load_limits());
-        document.view.max_report_age_ms = Some(15_000);
+        let document = admitting(document, 1, load_limits());
         let engine = hosted(&document);
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));
@@ -470,7 +443,6 @@ fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit()
     );
 }
 
-/// All ranks of one worker share a single load-limit membership.
 #[test]
 fn a_send_to_any_rank_of_a_worker_ends_on_that_workers_member() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -494,7 +466,6 @@ fn a_send_to_any_rank_of_a_worker_ends_on_that_workers_member() {
     );
 }
 
-/// The new spec inherits the count, so its limits must handle ends for inherited sends.
 #[test]
 fn a_send_counted_under_one_document_ends_once_under_the_next() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -538,7 +509,6 @@ fn the_counts_of_a_logging_admission_follow_the_sends_in_flight() {
     drop((passed, flying, held));
 }
 
-/// When a push hands rows on unchanged, their ended counts survive even without a report.
 #[test]
 fn an_end_told_ahead_of_a_push_stays_out_behind_it() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -563,7 +533,6 @@ fn an_end_told_ahead_of_a_push_stays_out_behind_it() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// An end can use the inherited row before the new spec sees its first list.
 #[test]
 fn an_end_told_between_a_push_and_the_next_first_ask_stays_out() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -583,8 +552,7 @@ fn an_end_told_between_a_push_and_the_next_first_ask_stays_out() {
     );
 }
 
-/// At settlement a rank keeps at most 57,344 sends. Discarding the oldest outside the folds
-/// must also remove them from the ended count, even without reports.
+/// At settlement a rank keeps at most 57,344 sends.
 #[test]
 fn a_row_past_its_far_bound_reads_its_sends_in_flight() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -605,7 +573,6 @@ fn a_row_past_its_far_bound_reads_its_sends_in_flight() {
     assert_eq!(load_limits_of(engine), [(0.0, 100.0, 1)]);
 }
 
-/// With no prior row or membership change, the cutoff is zero even if dispatch order reverses.
 #[test]
 fn two_sends_decided_in_one_order_and_sent_in_the_other_both_end() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -628,8 +595,6 @@ fn two_sends_decided_in_one_order_and_sent_in_the_other_both_end() {
     assert_eq!(load_limits_of(engine), [(0.0, 100.0, 1)], "both ended");
 }
 
-/// Removal drops the row and records how far it counted. Even without a report, the next
-/// row excludes ends for sends to the previous registration.
 #[test]
 fn an_end_of_a_send_to_a_worker_that_left_takes_nothing_where_it_stands_again() {
     let engine = hosted(&admitting(stock("round_robin"), 1, sends_alone(100)));
@@ -662,7 +627,6 @@ fn counting(number: u64, ttl_ms: Option<u32>, delay_ms: Option<u32>) -> PolicySp
     admitting(under(ttl_ms, delay_ms), number, sends_alone(100))
 }
 
-/// The preset has no admission.
 fn under(ttl_ms: Option<u32>, delay_ms: Option<u32>) -> PolicySpec {
     let mut document = stock("least_load");
     let profile = document.profiles.get_mut("least_load");
@@ -671,13 +635,11 @@ fn under(ttl_ms: Option<u32>, delay_ms: Option<u32>) -> PolicySpec {
     document
 }
 
-/// The caller controls dispatch timing across a spec or membership change.
 fn decided<'a>(engine: &'static InProcess, members: &'a PublishedList) -> Placement<'a> {
     let request = request(0, 0, WorkerLists::Single(members.lent()));
     engine.place(&request).expect("a placement")
 }
 
-/// With no lease here, the plain placement reports dispatch and, under the same spec, the end.
 #[test]
 fn a_send_owed_beside_an_admission_leaves_its_load_limit_at_its_requests_end() {
     let load_limited = admitting(stock("round_robin"), 1, sends_alone(100));
@@ -713,7 +675,6 @@ fn a_send_owed_beside_an_admission_leaves_its_load_limit_at_its_requests_end() {
     );
 }
 
-/// [`beside_a_plain_model`] exempts `plain` from the other models' admission.
 fn plain(members: &PublishedList) -> PlaceRequest<'_> {
     PlaceRequest {
         priority: -100,
@@ -809,7 +770,6 @@ fn the_end_of_a_send_owed_that_a_report_stated_takes_nothing() {
     assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
 }
 
-/// A plain placement reports its end only while the spec that counted its send is in force.
 #[test]
 fn a_send_said_under_the_document_before_counts_to_its_workers_next_report() {
     let engine = hosted(&beside(1));
@@ -847,4 +807,418 @@ fn a_send_said_under_the_document_before_counts_to_its_workers_next_report() {
         [(0.0, 200.0, 2)],
         "its worker's report states it"
     );
+}
+
+#[test]
+fn requests_sent_in_turn_do_not_fill_a_sends_load_limit() {
+    let engine = holding(stock("round_robin"), sends_alone(4));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let req = request(-100, 0, WorkerLists::Single(members.lent()));
+        engine.place(&req)
+    };
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    for turn in 1..=12 {
+        let mut placement =
+            place().unwrap_or_else(|why| panic!("request {turn} of 12 was not placed: {why:?}"));
+        placement.sent(Side::Single);
+        placement.ended(Side::Single, ok);
+    }
+    let flying: Vec<_> = (13..=16)
+        .map(|turn| {
+            let mut placement = place()
+                .unwrap_or_else(|why| panic!("in-flight request {turn} was not placed: {why:?}"));
+            placement.sent(Side::Single);
+            placement
+        })
+        .collect();
+    assert!(
+        matches!(place(), Err(Unplaced::Held(_))),
+        "a fifth request must be held while four remain in flight"
+    );
+    drop(flying);
+}
+
+#[test]
+fn requests_sent_in_turn_do_not_fill_a_limit_of_one_on_running_and_sends() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 1,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }]
+        }]
+    });
+    let document = stock("round_robin");
+    let engine = holding(document, load_limits);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    let now = Instant::now();
+    let sampled = now
+        .checked_sub(Duration::from_secs(1))
+        .expect("a second before now");
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.loads[0].num_running_reqs = 0;
+    report.sampled_at = Some(sampled);
+    let loads = LoadSnapshot::from_loads_for_test([(list[0].url().to_owned(), report)].into());
+    engine.admitted_loads(&loads, now);
+    let place = || {
+        let req = request(-100, 0, WorkerLists::Single(members.lent()));
+        engine.place(&req)
+    };
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    for turn in 1..=6 {
+        let mut placement =
+            place().unwrap_or_else(|why| panic!("request {turn} of 6 was not placed: {why:?}"));
+        placement.sent(Side::Single);
+        placement.ended(Side::Single, ok);
+    }
+    let mut flying = place().expect("a request passes when the worker is idle");
+    flying.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) = place() else {
+        panic!("a second request must be held while one remains in flight");
+    };
+    engine.give_up(ticket, crate::tracking::ReleaseReason::ClientGone);
+    flying.ended(Side::Single, ok);
+    drop(flying);
+    let mut after = place().expect("ending the in-flight request reopens room at once");
+    after.sent(Side::Single);
+    after.ended(Side::Single, ok);
+}
+
+#[tokio::test]
+async fn a_waiting_ticket_gets_its_turn_at_request_end_without_a_sweep() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let engine = holding(stock("round_robin"), sends_alone(1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |ticket: Option<Ticket>| {
+        let req = PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&req)
+    };
+    let mut first = place(None).expect("room for first request");
+    first.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) = place(None) else {
+        panic!("second request must be held while first is in flight");
+    };
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    let mut wait = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "ending the in-flight send must wake the waiting ticket without a sweep"
+    );
+    drop(place(Some(ticket)).expect("the ticket's turn came"));
+}
+
+#[test]
+fn concurrent_sends_and_ends_never_drop_count_below_in_flight() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    let engine = holding(stock("round_robin"), sends_alone(2));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut anchor = engine
+        .place(&request(-100, 0, WorkerLists::Single(members.lent())))
+        .expect("anchor fits under limit 2");
+    anchor.sent(Side::Single);
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let start = Barrier::new(4);
+    let placed_count = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..100 {
+                    let req = request(-100, 0, WorkerLists::Single(members.lent()));
+                    match engine.place(&req) {
+                        Ok(mut placed) => {
+                            placed_count.fetch_add(1, Ordering::Relaxed);
+                            placed.sent(Side::Single);
+                            placed.ended(Side::Single, ok);
+                        }
+                        Err(Unplaced::Held(ticket)) => {
+                            engine.give_up(ticket, crate::tracking::ReleaseReason::ClientGone);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            });
+        }
+    });
+    assert!(
+        placed_count.load(Ordering::Relaxed) >= 4,
+        "ended sends must reopen capacity under limit 2 without a sweep"
+    );
+    let hold_two = Barrier::new(2);
+    let release_two = Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut second = engine
+                .place(&request(-100, 0, WorkerLists::Single(members.lent())))
+                .expect("second known send fits beside the anchor");
+            second.sent(Side::Single);
+            hold_two.wait();
+            release_two.wait();
+            second.ended(Side::Single, ok);
+        });
+        hold_two.wait();
+        assert!(
+            matches!(
+                engine.place(&request(-100, 0, WorkerLists::Single(members.lent()))),
+                Err(Unplaced::Held(_))
+            ),
+            "a fresh request must be held while both known sends stay in flight without a sweep"
+        );
+        swept(engine);
+        assert_eq!(
+            load_limits_of(engine),
+            [(2.0, 2.0, 1)],
+            "both known sends stay counted"
+        );
+        release_two.wait();
+    });
+    anchor.ended(Side::Single, ok);
+    drop(anchor);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(0.0, 2.0, 1)]);
+}
+
+#[test]
+fn ended_send_after_worker_join_reopens_under_zero_report_at() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy"],
+                "score": ["least-load"],
+                "pick": "best",
+                "sent_report_delay_ms": 10000
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 1,
+                        "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid spec");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid spec"),
+    )));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    thread::sleep(Duration::from_millis(2));
+    engine.joined(list[0].url());
+    asked(engine, &members);
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.loads[0].num_running_reqs = 0;
+    report.sampled_at = None;
+    let loads = LoadSnapshot::from_loads_for_test([(list[0].url().to_owned(), report)].into());
+    engine.admitted_loads(&loads, Instant::now());
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut first = engine
+        .place(&request(-100, 0, WorkerLists::Single(members.lent())))
+        .expect("first request passes on idle worker");
+    first.sent(Side::Single);
+    first.ended(Side::Single, ok);
+    drop(first);
+
+    let mut second = engine
+        .place(&request(-100, 0, WorkerLists::Single(members.lent())))
+        .expect("ending send after worker join must reopen under report_at = 0");
+    second.sent(Side::Single);
+    second.ended(Side::Single, ok);
+}
+
+#[tokio::test]
+async fn unreported_report_rule_does_not_suppress_first_fit_end_wake() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct Flag(AtomicBool);
+    impl Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    use crate::engine::Prompt;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 10, "metrics": [{ "name": "load.queued" }] },
+                        { "limit": 100, "metrics": [{ "name": "sent.tokens" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 4,
+                        "timeout_ms": 1000,
+                        "starvation_threshold_ms": 500,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid spec");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid spec"),
+    )));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens50: Vec<u32> = (0..50).collect();
+    let tokens70: Vec<u32> = (0..70).collect();
+    let place = |tokens: &[u32], ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                ticket,
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut a = place(&tokens50, None).expect("first 50 tokens fit");
+    a.sent(Side::Single);
+    let mut b = place(&tokens50, None).expect("second 50 tokens cross 100/100");
+    b.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) = place(&tokens70, None) else {
+        panic!("70-token request must wait at 100/100");
+    };
+    let flag = Arc::new(Flag(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+    let mut wait = pin!(engine.turn(ticket));
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+    a.ended(Side::Single, ok);
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    flag.0.store(false, Ordering::SeqCst);
+
+    b.ended(Side::Single, ok);
+    assert!(
+        flag.0.load(Ordering::SeqCst),
+        "second 50-token end must wake 70-token first-fit ticket despite unreported load.queued rule"
+    );
+    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop((a, b, place(&tokens70, Some(ticket)).expect("turn places")));
+}
+
+#[test]
+fn ended_send_under_sent_ttl_ms_does_not_owe_a_first_fit_wake() {
+    use crate::engine::Prompt;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy"], "pick": "round-robin", "sent_ttl_ms": 60000 }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 4,
+                        "timeout_ms": 1000,
+                        "starvation_threshold_ms": 500,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid spec");
+    let catalog = StageRegistry::builtin().holding_requests();
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid spec"),
+    )));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens50: Vec<u32> = (0..50).collect();
+    let tokens70: Vec<u32> = (0..70).collect();
+    let place = |tokens: &[u32]| {
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let mut first = place(&tokens50).expect("50 tokens fit");
+    first.sent(Side::Single);
+    let transient = place(&tokens50).expect("crosses 100/100");
+    let Err(Unplaced::Held(_ticket)) = place(&tokens70) else {
+        panic!("70-token request must wait");
+    };
+    drop(transient);
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted exists");
+    let _ = admitted.takes_owed();
+
+    admitted.ended_on((first.id(), 0));
+    assert!(
+        !admitted.takes_owed(),
+        "sent_ttl_ms end frees nothing and must not owe a wake pass"
+    );
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
 }

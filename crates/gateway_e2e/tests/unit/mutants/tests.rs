@@ -608,7 +608,6 @@ smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n"
         })
     };
 
-    // 1. Worker admin /admin/ops/all fails while /admin/received/ stays healthy.
     let loaded = make_loaded("count-err", plain_cell);
     let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
     let admin = serve_requests(|req| {
@@ -633,7 +632,6 @@ smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n"
         "{err}"
     );
 
-    // 2. Gateway metrics fetch fails at end of script.
     let loaded = make_loaded("metrics-err", plain_cell);
     let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
     with_admin(&mut bed, "only", &ok_admin(), "http:7001");
@@ -651,7 +649,6 @@ smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n"
         "{err}"
     );
 
-    // 3. No answer from gateway (connection dropped) fails rather than killing.
     let loaded = make_loaded("no-answer", plain_cell);
     let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
     with_admin(&mut bed, "only", &ok_admin(), "http:7001");
@@ -726,7 +723,6 @@ expect: [{ answers: { of: one, status: 200 } }]
 smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
 smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n";
 
-    // 1. Expectation fails with valid answer and clean invariants -> killed.
     let (findings, killed_by) = run_case(
         plain_cell,
         "apiVersion: smg.policy/v1\n",
@@ -744,7 +740,6 @@ smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"503\"} 1\n"
         "{killed_by:?}"
     );
 
-    // 2. Every expectation passes -> survivor fails.
     let (findings, killed_by) = run_case(
         plain_cell,
         "apiVersion: smg.policy/v1\n",
@@ -760,7 +755,6 @@ smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"503\"} 1\n"
         "{findings:?}"
     );
 
-    // 3. Expectation fails, but rate-limit invariant breaks -> fails rather than killing.
     let rl_spec = "\
 apiVersion: smg.policy/v1
 admissions:
@@ -799,7 +793,6 @@ smg_policy_admission_rate_limit_requests_total{admission=\"gate\",rate_limit=\"0
         "{findings:?}"
     );
 
-    // 4. Controller cell: expectation fails, but explain read fails -> fails rather than killing.
     let ctrl_cell = "
 shows: Controller cell with explain sampling.
 controller: { replicas: [lead] }
@@ -837,7 +830,6 @@ smg_worker_selection_total{policy=\"controller\"} 1\n",
         "{findings:?}"
     );
 
-    // 5. Controller cell: expectation fails, but local fallback occurred -> fails rather than killing.
     let (findings, killed_by) = run_case(
         ctrl_cell,
         "apiVersion: smg.policy/v1\n",
@@ -862,7 +854,6 @@ smg_policy_placed_without_controller_total{reason=\"late\"} 1\n",
         "{findings:?}"
     );
 
-    // 6. Script step fails (`until` times out) -> Err, never a kill.
     let until_cell = "
 shows: Waited condition that never holds.
 workers: [{ name: only }]
@@ -992,7 +983,7 @@ mutants:
   - name: pick-passthrough
     spec: { profiles: { rr: { pick: passthrough } } }
   - name: harmless-view
-    spec: { view: { max_report_age_ms: 4000 } }
+    spec: { view: { max_block_hashes: 128 } }
   - name: invalid-picker
     spec: { profiles: { rr: { pick: not-a-picker } } }
 ",

@@ -76,6 +76,49 @@ An SMG gateway runs this spec: start it with `--grand-central on --policy-spec F
 Under a controller the spec goes to the controller instead: [Several gateways](#several-gateways) says how.
 [Run Grand Central inside the gateway](run-in-the-gateway.md) has the flags, and [Try it in five minutes](try-it.md) shows a start over two mock workers.
 
+## One tenant's own amounts
+
+To give one tenant other amounts than the rest, name it under the limit's `tenants`.
+
+<!-- a host that states tenants -->
+```yaml
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  shared:
+    rate_limits:
+      - requests_per_minute: 600
+        tokens_per_minute: 2000000
+        mode: enforce
+        tenants:
+          "auth:research":
+            tokens_per_minute: 20000000
+tenants:
+  "auth:research": {}
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: shared
+```
+
+The tenant `auth:research` may send twenty million tokens a minute, and its requests keep the limit's 600.
+Every other tenant has the limit's two amounts.
+
+- Each amount goes by itself: the entry's where it states one, and the limit's own where it states none.
+- An entry states one amount at least, and only amounts that the limit itself states.
+- The tenant's bucket and its refill follow its own amounts, under the limit's `burst_s`.
+- The spec lists each such tenant under its top-level `tenants`, and `"*"` is no entry under a limit.
+- A limit names 65,536 tenants at the most, and a limit with `shared: true` names none.
+- A changed amount applies at once, and the tenant keeps what it spent.
+  A tenant whose entry is lowered or taken out then waits for the smaller refill: at 2 requests a minute, 900 spent take about 7.5 hours to pay.
+- The limit's series count a named tenant with the others: no row names it.
+
+The next section gives one tenant a budget apart from the others, with series of its own.
+
 ## One tenant's own budget
 
 To give one tenant a budget of its own, write a binding with `match.tenant` that names another admission.
@@ -136,6 +179,7 @@ An SMG gateway knows a caller as `auth:research` where its tenant API key was gi
 | `input_tokens_per_minute` | The budget in input tokens, cached or not, from 1 to 4294967295. | No budget of its own |
 | `burst_s` | The seconds of each amount that a full bucket holds, from 1 to 60: [How a budget is counted](#how-a-budget-is-counted). | `60` |
 | `mode` | `count-only` checks and counts; `enforce` also refuses. | `count-only` |
+| `tenants` | Amounts of their own for named tenants, by tenant id: [One tenant's own amounts](#one-tenants-own-amounts). | None |
 
 A limit sets one amount at least, of the six, and a request needs room in each.
 [A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last four.
@@ -355,7 +399,9 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | `admissions.NAME.rate_limits` | A fifth limit. |
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. An SMG gateway can state tenants. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times a `share` written as a number is under 1. |
+| `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
+| `admissions.NAME.rate_limits[N].tenants.ID` | An entry that sets no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler in an admission with no load limit: it holds requests for one. |
 

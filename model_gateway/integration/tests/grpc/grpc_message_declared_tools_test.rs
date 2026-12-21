@@ -1,16 +1,5 @@
-//! A chat request whose tools are all declared on messages (a provider profile that lets a
-//! system or developer message declare tools) is served as a request with tools, end to end
-//! through the gRPC router and a scripted worker: the gateway keeps the special tokens when it
-//! decodes the engine's token ids (the engine clients ask every chat request's engine for raw
-//! ids and pin the wire setting; the gateway's own decoder is where the derived setting acts),
-//! so the call markers reach the tool parser and the call comes back as a tool call rather
-//! than as text, whole and streamed. The tokenizer drops every `<|...|>` chunk when asked to
-//! skip special tokens, as a checkpoint's vocabulary does for its control tokens, so a request
-//! decoded with them skipped loses the markers. The worker records what the gateway sends.
-//!
-//! The requests do not ask for the reasoning split: the model's reasoning parser keeps the
-//! special tokens on its own account when they do, whatever the tools say, which would hide the
-//! gate under test.
+//! The requests do not ask for the reasoning split: the model's reasoning parser keeps special
+//! tokens on its own account when they do, which would hide the gate under test.
 
 use std::sync::{Arc, Mutex};
 
@@ -35,11 +24,8 @@ use validator::Validate;
 use super::{events, read, tokens};
 use crate::{common, scripted_tokenizer, scripted_worker};
 
-/// The registered Kimi checkpoint accepts message-level tools and reads the scripted output below.
 const MODEL: &str = "moonshotai/Kimi-K3";
 const EOS: &str = "<|im_end|>";
-/// The model's output: text in its response channel, then one call in its tools channel.
-/// Every `<|...|>` chunk is a special token.
 const OUTPUT: &str = concat!(
     "<|open|>response<|sep|>Checking.<|close|>response<|sep|>",
     "<|open|>tools<|sep|>",
@@ -63,8 +49,6 @@ impl Drop for Gateway {
 }
 
 impl Gateway {
-    /// `skip_special_tokens` as the worker received it with the last request: the engine is
-    /// asked for raw ids for every chat request, whichever way the tools are declared.
     #[expect(clippy::unwrap_used, clippy::expect_used, reason = "test helper")]
     fn last_skip_special_tokens(&self) -> bool {
         let requests = self.requests.lock().unwrap();
@@ -152,12 +136,10 @@ fn user() -> Value {
     json!({"role": "user", "content": "weather in Paris?"})
 }
 
-/// A system message declaring `tools`, which the model's profile reads as the request's.
 fn declaring(tools: &[Value]) -> Value {
     json!({"role": "system", "content": "", "tools": tools})
 }
 
-/// The request's tools and messages for each way of declaring the tool the model calls.
 fn request_level_only() -> Value {
     json!({"messages": [user()], "tools": [tool("get_weather")]})
 }
@@ -170,7 +152,6 @@ fn both() -> Value {
     json!({"messages": [declaring(&[tool("get_weather")]), user()], "tools": [tool("get_time")]})
 }
 
-/// A chat response in one shape for unary and streaming requests.
 #[derive(Debug, Default, PartialEq)]
 struct Chat {
     content: String,
@@ -178,8 +159,6 @@ struct Chat {
     finish: String,
 }
 
-/// A chat request as the gateway's HTTP layer hands it on: normalized and validated under
-/// the model's profile, without the reasoning split (see the module's note).
 #[expect(clippy::unwrap_used, clippy::expect_used, reason = "test helper")]
 fn chat_request(extra: Value) -> ChatCompletionRequest {
     let mut request = json!({"model": MODEL, "max_tokens": 64, "separate_reasoning": false});
@@ -276,9 +255,6 @@ fn streamed(mut extra: Value, stream: bool) -> Value {
     extra
 }
 
-/// The call markers survive the gateway's decoding and the call comes back as a call, wherever
-/// the request declares the tool: at the request level, on a message, or both. The engine is
-/// asked the same thing each time.
 #[tokio::test]
 async fn a_tool_declared_on_a_message_keeps_the_call_markers_and_comes_back_as_a_call() {
     let gateway = serve().await;
@@ -304,7 +280,6 @@ async fn a_tool_declared_on_a_message_keeps_the_call_markers_and_comes_back_as_a
     }
 }
 
-/// `tool_choice: auto`, written or defaulted, reads the same.
 #[tokio::test]
 async fn a_tool_declared_on_a_message_is_offered_under_an_explicit_auto() {
     let gateway = serve().await;
@@ -315,10 +290,6 @@ async fn a_tool_declared_on_a_message_is_offered_under_an_explicit_auto() {
     assert_eq!(chat.finish, "tool_calls");
 }
 
-/// Calls switched off leave the request's own setting and parse nothing: `tool_choice: none`
-/// over a message's declaration, and an empty request-level list beside one (the normalizer
-/// answers the empty list with `none`, as it does without the message). The markers then go
-/// with the special tokens, as the request asked, and the call's text is content.
 #[tokio::test]
 async fn calls_switched_off_leave_the_requests_special_token_setting() {
     let gateway = serve().await;

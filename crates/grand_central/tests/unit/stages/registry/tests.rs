@@ -21,7 +21,6 @@ mod kept_names;
 mod picker_parameters;
 mod scorer_parameters;
 
-/// Keeps the workers whose id is odd.
 #[derive(Debug)]
 struct OddIds;
 
@@ -35,8 +34,6 @@ impl Filter for OddIds {
     }
 }
 
-/// The share of the highest id among the rows handed: the highest id
-/// scores one.
 fn id_shares(candidates: &[Candidate], kept: &[u32], out: &mut [f32]) {
     let top = kept
         .iter()
@@ -48,7 +45,6 @@ fn id_shares(candidates: &[Candidate], kept: &[u32], out: &mut [f32]) {
     }
 }
 
-/// The highest id is the best.
 #[derive(Debug)]
 struct HighId;
 
@@ -71,7 +67,6 @@ impl Scorer for HighId {
     }
 }
 
-/// The lowest id is the best.
 #[derive(Debug)]
 struct LowId;
 
@@ -97,7 +92,6 @@ impl Scorer for LowId {
     }
 }
 
-/// Picks the survivor with the lowest score.
 #[derive(Debug)]
 struct Worst;
 
@@ -128,7 +122,6 @@ impl Picker for Worst {
     }
 }
 
-/// The stock stages and the four of this module.
 fn catalog() -> StageRegistry {
     let mut catalog = StageRegistry::builtin();
     catalog
@@ -140,7 +133,6 @@ fn catalog() -> StageRegistry {
     catalog
 }
 
-/// The highest id is the best, by state the lifecycle's calls keep.
 #[derive(Debug)]
 struct Kept;
 
@@ -167,7 +159,6 @@ impl Scorer for Kept {
     }
 }
 
-/// Picks as [`Worst`] does, by state the lifecycle's calls keep.
 #[derive(Debug)]
 struct KeptPick;
 
@@ -195,7 +186,6 @@ impl Picker for KeptPick {
     }
 }
 
-/// The module's stages and the two that need the lifecycle's calls.
 fn kept_catalog() -> StageRegistry {
     let mut catalog = catalog();
     catalog
@@ -205,7 +195,6 @@ fn kept_catalog() -> StageRegistry {
     catalog
 }
 
-/// A document of one profile, `p`, written as JSON.
 fn spec(profile: &str) -> PolicySpec {
     serde_json::from_str(&format!(
         r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{profile}}}}}"#
@@ -213,7 +202,6 @@ fn spec(profile: &str) -> PolicySpec {
     .expect("a well-formed document")
 }
 
-/// The first target of one decision over healthy workers 1 to 4.
 fn pick(engine: &Engine) -> Option<WorkerId> {
     let fleet: Vec<Candidate> = (0..4)
         .map(|position| Candidate {
@@ -254,9 +242,6 @@ fn pick_of(profile: &str) -> Option<WorkerId> {
     pick(&engine)
 }
 
-/// A host whose leases are on file builds a stage that needs the
-/// lifecycle's calls, a scorer or a picker, as a host that holds its
-/// decisions does: it makes each of them.
 #[test]
 fn a_stage_that_needs_the_lifecycle_is_built_where_the_hosts_leases_are_on_file() {
     let on_file = kept_catalog();
@@ -270,7 +255,6 @@ fn a_stage_that_needs_the_lifecycle_is_built_where_the_hosts_leases_are_on_file(
             .expect("that host makes the calls too");
         assert!(engine.needs_lifecycle(), "{profile}");
     }
-    // A shape error is refused there as in any build.
     let shape = spec(r#"{"score":["kept"],"pick":"manual"}"#)
         .validate_in(&on_file, &[])
         .err();
@@ -278,7 +262,6 @@ fn a_stage_that_needs_the_lifecycle_is_built_where_the_hosts_leases_are_on_file(
         matches!(&shape, Some(SpecError::PickerRunsNoScorer { .. })),
         "{shape:?}"
     );
-    // A document none of whose stages needs the calls says so.
     let engine =
         spec(r#"{"filter":["odd-ids"],"score":["high-id","least-requests"],"pick":"worst"}"#)
             .validate_in(&on_file, &[])
@@ -306,22 +289,18 @@ fn a_host_that_makes_the_calls_runs_a_stage_that_needs_them() {
 
 #[test]
 fn a_document_names_a_stage_in_code_as_it_names_a_built_in() {
-    // The scorer alone: the highest id of the four.
     assert_eq!(
         pick_of(r#"{"filter":["healthy"],"score":["high-id"],"pick":"best"}"#),
         Some(WorkerId(4))
     );
-    // The filter drops the even ids before the scorer reads the rest.
     assert_eq!(
         pick_of(r#"{"filter":["healthy","odd-ids"],"score":["high-id"],"pick":"best"}"#),
         Some(WorkerId(3))
     );
-    // The picker takes the lowest score of the filter's survivors.
     assert_eq!(
         pick_of(r#"{"filter":["odd-ids"],"score":["high-id"],"pick":"worst"}"#),
         Some(WorkerId(1))
     );
-    // A stage in code beside a built-in: at equal load the ids decide.
     assert_eq!(
         pick_of(r#"{"score":["least-requests","low-id"],"pick":"best"}"#),
         Some(WorkerId(1))
@@ -330,7 +309,6 @@ fn a_document_names_a_stage_in_code_as_it_names_a_built_in() {
 
 #[test]
 fn the_weight_a_document_gives_a_scorer_in_code_reaches_the_profile() {
-    // Two opposite scorers: the heavier one decides.
     assert_eq!(
         pick_of(r#"{"score":[{"high-id":{"weight":3}},{"low-id":{"weight":1}}],"pick":"best"}"#),
         Some(WorkerId(4))
@@ -339,8 +317,6 @@ fn the_weight_a_document_gives_a_scorer_in_code_reaches_the_profile() {
         pick_of(r#"{"score":[{"high-id":{"weight":1}},{"low-id":{"weight":3}}],"pick":"best"}"#),
         Some(WorkerId(1))
     );
-    // A bare name and an empty map weigh one: the opposite scorer
-    // decides at one and a half, and loses at one half.
     for one in [r#""high-id""#, r#"{"high-id":{}}"#] {
         let against = |weight: &str| {
             pick_of(&format!(
@@ -366,7 +342,6 @@ profiles:
 ";
     let read: PolicySpec = serde_yaml::from_str(document).expect("a well-formed document");
     let engine = read.validate_in(&catalog(), &[]).expect("validates");
-    // The odd ids survive, and the heavier scorer prefers the lowest.
     assert_eq!(pick(&engine), Some(WorkerId(1)));
 }
 
@@ -374,7 +349,6 @@ profiles:
 fn a_held_name_is_refused_at_registration_in_every_kind() {
     let mut catalog = catalog();
     let held = |name, held| Err(StageRegistryError::Held { name, held });
-    // A built-in's name, its own kind and another.
     assert_eq!(
         catalog
             .scorer("least-load", || Box::new(HighId))
@@ -389,14 +363,12 @@ fn a_held_name_is_refused_at_registration_in_every_kind() {
         catalog.picker("healthy", || Box::new(Worst)).map(|_| ()),
         held("healthy", StageKind::Filter)
     );
-    // The picker that takes its temperature holds its name too.
     assert_eq!(
         catalog
             .scorer("best-with-temperature", || Box::new(HighId))
             .map(|_| ()),
         held("best-with-temperature", StageKind::Picker)
     );
-    // A name registered once, in its kind and across kinds.
     assert_eq!(
         catalog.scorer("high-id", || Box::new(HighId)).map(|_| ()),
         held("high-id", StageKind::Scorer)
@@ -405,7 +377,6 @@ fn a_held_name_is_refused_at_registration_in_every_kind() {
         catalog.picker("odd-ids", || Box::new(Worst)).map(|_| ()),
         held("odd-ids", StageKind::Filter)
     );
-    // A refusal adds nothing.
     assert_eq!(catalog.scorers().count(), SCORERS.len() + 2);
 }
 
@@ -462,8 +433,6 @@ fn a_name_no_catalog_holds_is_refused_by_profile_and_name_in_both_forms() {
         ),
         scorer("by-id")
     );
-    // A built-in's name misspelt, with a built-in's own keys under it:
-    // the name is what is wrong, whatever it carries.
     assert_eq!(
         unknown(
             r#"{"score":[{"kv-presure":{"spread":0.3,"ceiling":0.9}}],"pick":"best"}"#,
@@ -489,8 +458,6 @@ fn a_name_no_catalog_holds_is_refused_by_profile_and_name_in_both_forms() {
             name: "first".into(),
         }
     );
-    // The stock build holds none of this module's four: the same
-    // document is refused by the validator that takes no catalog.
     let named = spec(r#"{"filter":["odd-ids"],"score":["high-id"],"pick":"worst"}"#);
     assert_eq!(
         named.validate().expect_err("refused"),
@@ -500,7 +467,6 @@ fn a_name_no_catalog_holds_is_refused_by_profile_and_name_in_both_forms() {
         }
     );
     assert!(named.validate_in(&catalog, &[]).is_ok());
-    // A stage is of one kind: a scorer's name is no filter and no picker.
     assert_eq!(
         unknown(r#"{"filter":["high-id"],"pick":"best"}"#, &catalog),
         SpecError::UnknownFilter {
@@ -541,9 +507,6 @@ fn a_scorer_in_code_takes_its_weight_alone() {
             "{written}"
         );
     }
-    // A built-in's parameters are its struct's: an entry that carries
-    // one as a scorer in code, which only a document built in code can,
-    // is refused at the entry.
     let mut built_in_code = spec(r#"{"score":[],"pick":"best"}"#);
     for profile in built_in_code.profiles.values_mut() {
         profile.score.push(ScoreSpec::Added {
@@ -559,14 +522,11 @@ fn a_scorer_in_code_takes_its_weight_alone() {
             reason: "a scorer added in code: a built-in's parameters are typed",
         })
     );
-    // Two keys in one entry is the parser's refusal, as for a built-in.
     let two = serde_json::from_str::<PolicySpec>(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"high-id":{},"low-id":{}}],"pick":"best"}}}"#,
     )
     .expect_err("two keys");
     assert!(two.to_string().contains("single key"), "{two}");
-    // A key written twice is the parser's refusal too, in both document
-    // forms and in a built-in's words: the map read would keep the last.
     for name in ["high-id", "least-requests"] {
         let json = format!(
             r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":[{{"{name}":{{"weight":0,"weight":2}}}}],"pick":"best"}}}}}}"#
@@ -598,10 +558,7 @@ fn each_generation_gets_a_stage_of_its_own() {
             Box::new(HighId)
         })
         .expect("a free name");
-    // The registration builds one, to read its name.
     assert_eq!(built.load(Ordering::Relaxed), 1);
-    // A registration under a held name builds none: the name is asked
-    // first.
     let count = Arc::clone(&built);
     let again = catalog.scorer("high-id", move || {
         count.fetch_add(1, Ordering::Relaxed);
@@ -609,7 +566,6 @@ fn each_generation_gets_a_stage_of_its_own() {
     });
     assert!(matches!(again, Err(StageRegistryError::Held { .. })));
     assert_eq!(built.load(Ordering::Relaxed), 1);
-    // So does a filter's registration under it, and a picker's.
     let count = Arc::clone(&built);
     let filter = catalog.filter("high-id", move || {
         count.fetch_add(1, Ordering::Relaxed);
@@ -629,7 +585,6 @@ fn each_generation_gets_a_stage_of_its_own() {
         assert_eq!(built.load(Ordering::Relaxed), 1 + generation);
         assert_eq!(pick(&engine), Some(WorkerId(4)));
     }
-    // A document that does not name it builds none.
     spec(r#"{"score":["least-requests"],"pick":"best"}"#)
         .validate_in(&catalog, &[])
         .expect("validates");
@@ -648,10 +603,6 @@ fn an_entry_of_a_scorer_in_code_is_written_as_it_was_read() {
     );
 }
 
-/// Every plain factory of the stock table builds a stage that answers the
-/// name the table holds it under: each stock filter, and each stock picker
-/// but the one the validator builds. The lookup drops a stage that answers
-/// another name, so no document could name a stock stage held so.
 #[test]
 fn each_stock_stage_answers_the_name_it_is_held_under() {
     let stock = StageRegistry::builtin();
@@ -666,14 +617,12 @@ fn each_stock_stage_answers_the_name_it_is_held_under() {
     for name in PICKERS {
         match stock.find_picker(name).expect("a stock picker") {
             Found::Built(picker) => assert_eq!(picker.name(), name),
-            // The one picker the validator builds from its parameters.
             Found::Typed => assert_eq!(name, "best-with-temperature"),
             Found::With(_) => panic!("{name}: no stock picker reads a map of its own"),
             Found::Kept => panic!("{name}: no stock picker bears a name the engine keeps"),
             Found::Misnamed(answers) => panic!("{name}: its factory answers {answers}"),
         }
     }
-    // Every scorer is the validator's to build.
     for &name in SCORERS {
         assert!(
             matches!(stock.find_scorer(name), Some(Found::Typed)),
@@ -688,8 +637,6 @@ fn the_stock_catalog_is_the_lists_the_spec_publishes() {
     assert!(stock.filters().eq(FILTERS), "{stock:?}");
     assert!(stock.scorers().eq(SCORERS.iter().copied()), "{stock:?}");
     assert!(stock.pickers().eq(PICKERS), "{stock:?}");
-    // Every bare name of the lists is held: whatever else a document
-    // that names it is refused for, it is not an unknown name.
     for filter in FILTERS {
         assert!(stock.find_filter(filter).is_some(), "{filter}");
     }
@@ -707,27 +654,18 @@ fn the_stock_catalog_is_the_lists_the_spec_publishes() {
     }
 }
 
-/// The words the catalog of a host of the placing calls says
-/// ([`StageRegistry::asking_by_placing_calls`]): its sum, word by word, and
-/// no other. A word added to this list turns a feature on at that landing
-/// in every host that says the sum, an SMG gateway among them. So the
-/// change that adds one carries a case through the gateway too.
-///
-/// The validator takes over the sum what it takes over the sum's words,
-/// and the sum opens no other refusal.
+/// A word added to the sum turns a feature on in every host that says the sum, an SMG gateway among
+/// them, so the change that adds one carries a case through the gateway too.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     let sum = StageRegistry::builtin().asking_by_placing_calls();
-    // The sum's words, each by its own call.
     let words = StageRegistry::builtin()
         .keying_by_binding()
         .following_first_decisions()
         .reading_holders_by_profile()
         .stating_deciding_places()
         .estimating_uncached_tokens();
-    // A catalog prints every word it holds, so a word that joins the sum
-    // or leaves it shows here.
     assert_eq!(format!("{sum:?}"), format!("{words:?}"));
     assert_ne!(
         format!("{sum:?}"),
@@ -736,35 +674,35 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
 
     let document = |bindings: &str| -> PolicySpec {
         let text = format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"],"routing_key":{{"sources":[{{"header":"x-session-id"}}]}}}},
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"random"}}}},
                 "bindings":[{bindings}]}}"#
         );
         serde_json::from_str(&text).expect("a well-formed document")
     };
-    // A sessions rule beside a match on a fact of the request, where the
-    // model's other binding states none: the sum's word opens it, and the
-    // stock table refuses it by the later binding's rule, with the place
-    // of the binding that states one.
     let mut ruled = document(concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
         r#""sessions":"sticky"},{"profile":"p"}"#
     ));
-    let rule =
-        serde_json::from_str(r#"{"sticky_header":"x-session-id"}"#).expect("a sessions rule");
+    let rule = serde_json::from_str(r#"{"issue_session_id":true}"#).expect("a sessions rule");
     ruled.set_rule(0, Some(rule));
-    assert!(ruled.validate_in(&sum, &[]).is_ok());
-    assert!(ruled.validate_in(&words, &[]).is_ok());
+    let issuing = StageRegistry::builtin().issuing_session_ids();
+    let issuing_sum = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .issuing_session_ids();
+    let issuing_words = StageRegistry::builtin()
+        .keying_by_binding()
+        .issuing_session_ids();
+    assert!(ruled.validate_in(&issuing_sum, &[]).is_ok());
+    assert!(ruled.validate_in(&issuing_words, &[]).is_ok());
     assert_eq!(
-        ruled.validate().err(),
+        ruled.validate_in(&issuing, &[]).err(),
         Some(SpecError::NotAlikeInBuild {
             path: "bindings[1].sessions".to_owned(),
             what: "a sessions key chosen by a fact of the request",
             other: 0,
         })
     );
-    // A canary on a pair's binding: the sum's word opens it, and the stock
-    // table refuses it by the canary's path.
     let pair: PolicySpec = serde_json::from_str(concat!(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
         r#""p":{"filter":["healthy"],"pick":"random"},"#,
@@ -782,10 +720,6 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
             what: "a canary under the pd-pair plan",
         })
     );
-    // Two profiles that read who holds a prompt by rows of their own for
-    // one model's requests: the sum's word opens them. A catalog that says
-    // the sum's other words alone keeps the refusal of the later binding,
-    // as the stock table does, by the field that names its profile.
     let aware = PolicySpec::preset("cache_aware").expect("a built-in preset");
     let aware = aware.profiles.into_values().next().expect("its profile");
     let mut apart = aware.clone();
@@ -811,10 +745,6 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     assert!(rows.validate_in(&words, &[]).is_ok());
     assert_eq!(rows.validate_in(&others, &[]).err(), Some(second()));
     assert_eq!(rows.validate().err(), Some(second()));
-    // A canary profile with a hash ring place of its own, under a host
-    // that lends its ring: the sum's word opens it. A lender that says no
-    // such word refuses it by the canary's path. The stock table lends no
-    // ring, and takes it by no word.
     let ringed: PolicySpec = serde_json::from_str(concat!(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
         r#""p":{"filter":["healthy"],"pick":"random"},"#,
@@ -836,12 +766,6 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         })
     );
     assert!(ringed.validate().is_ok());
-    // Two profiles that read a hash ring by two rules for one model's
-    // requests, in a document that matches by a fact of the request, under
-    // a host that lends its ring: the same word opens them, since each
-    // request is stated the places of the profile that decides it. A
-    // lender that says no such word refuses the later profile by its own
-    // path. The stock table lends no ring, and takes them by no word.
     let two_rules: PolicySpec = serde_json::from_str(concat!(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
         r#""near":{"filter":["healthy"],"pick":"best","#,
@@ -862,9 +786,6 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         })
     );
     assert!(two_rules.validate().is_ok());
-    // A binding that matches by a request's estimated uncached tokens: the
-    // sum's word opens it. A catalog that says the sum's other words alone
-    // refuses the field by its path, as the stock table does.
     let estimated = document(concat!(
         r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"p"},"#,
         r#"{"profile":"p"}"#
@@ -885,8 +806,6 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         Some(lacking())
     );
     assert_eq!(estimated.validate().err(), Some(lacking()));
-    // A match by a tenant asks a word of what a host states. The sum does
-    // not say it, and refuses the field as the stock table does.
     let mut tenant = document(r#"{"match":{"tenant":"acme"},"profile":"p"},{"profile":"p"}"#);
     tenant
         .tenants

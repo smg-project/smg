@@ -112,11 +112,6 @@ async fn a_mode_without_the_endpoint_refuses_it_with_the_json_error_object() {
     }
 }
 
-/// The bound on a request to a gRPC worker is opt-in: a router built from a
-/// configuration that leaves `grpc_request_timeout_secs` at its default arms
-/// no deadline on any of its pipelines, whatever the HTTP bound
-/// `request_timeout_secs` says; one that sets it arms that bound on every
-/// pipeline.
 #[tokio::test]
 async fn the_attempt_deadline_is_armed_only_by_grpc_request_timeout_secs() {
     let mcp_orchestrator = mcp_orchestrator().await;
@@ -139,10 +134,6 @@ async fn the_attempt_deadline_is_armed_only_by_grpc_request_timeout_secs() {
     }
 }
 
-/// `--grouped-dp-sticky` reaches every pipeline a regular or PD router
-/// builds, so a sticky request is pinned alike on every endpoint (a PD one
-/// through its bootstrap room): off by default, and the configured placement
-/// when the configuration names one.
 #[tokio::test]
 async fn the_grouped_dp_pinning_reaches_every_pipeline() {
     let mcp_orchestrator = mcp_orchestrator().await;
@@ -173,8 +164,6 @@ async fn the_grouped_dp_pinning_reaches_every_pipeline() {
     }
 }
 
-/// Every pipeline `router` built: the three of every mode and the optional
-/// ones its mode serves.
 fn pipelines_of(router: &GrpcRouter) -> Vec<&RequestPipeline> {
     [
         Some(&router.pipeline),
@@ -201,10 +190,6 @@ fn count_request(model: &str) -> CountMessageTokensRequest {
     .expect("count request")
 }
 
-/// count_tokens is the router's own answer, from the registry's
-/// tokenizer: the rendered prompt's token count for a served model (here
-/// a renderer that encodes itself hands back three ids), the 404
-/// model_not_found for a model nobody serves. No worker takes part.
 #[tokio::test]
 async fn count_tokens_is_answered_from_the_tokenizer() {
     let (_ctx, router) = regular_router_over_m(None, None).await;
@@ -232,13 +217,6 @@ async fn count_tokens_is_answered_from_the_tokenizer() {
     );
 }
 
-/// count_tokens shares the Messages preparation refusals: an image block
-/// to a model whose only worker runs an engine without image input in the
-/// capability matrix is refused with the sentence `/v1/messages` gives,
-/// instead of counted, before any media is fetched; to an engine that
-/// takes images the count goes on into media resolution (here, to the
-/// config lookup the test's model directory cannot satisfy: the
-/// deployment's fault, answered in the server's class).
 #[tokio::test]
 async fn count_tokens_refuses_media_no_worker_of_the_model_takes() {
     let model_dir = unreadable_model_dir();
@@ -289,13 +267,6 @@ async fn count_tokens_refuses_media_no_worker_of_the_model_takes() {
     }
 }
 
-/// The rule that refuses images for a model without a vision encoder judges
-/// the workers the router's mode sends a request's pixels to, and the router
-/// tells it its mode. One fleet, a prefill and a decode worker of `m` that
-/// both run without the encoder, under two routers: the prefill/decode
-/// router refuses an image block, since its prefill side would take the
-/// pixels; the encode/prefill/decode router does not, since its encode
-/// workers would and none is registered, so the count goes on past the rule.
 #[tokio::test]
 async fn count_tokens_judges_the_workers_the_routers_mode_sends_the_pixels_to() {
     let model_dir = unreadable_model_dir();
@@ -370,9 +341,6 @@ async fn count_tokens_judges_the_workers_the_routers_mode_sends_the_pixels_to() 
     }
 }
 
-/// count_tokens judges media of a model without a media spec by the template
-/// the count renders through, as `/v1/messages` does: the one for requests
-/// with tools when the request declares tools, the default one otherwise.
 #[tokio::test]
 async fn count_tokens_media_without_a_spec_is_judged_by_the_template_the_count_renders_through() {
     use llm_tokenizer::{chat_template::ChatTemplateContentFormat, mock::MockTokenizer};
@@ -439,9 +407,6 @@ async fn count_tokens_media_without_a_spec_is_judged_by_the_template_the_count_r
     }
 }
 
-/// A tokenizer a removed worker left in the registry does not make its
-/// model served: the count is refused as an unknown model, like every
-/// other route refuses it.
 #[tokio::test]
 async fn count_tokens_refuses_a_model_no_worker_serves_whatever_the_tokenizer_registry_holds() {
     let ctx = grpc_ctx(regular_routing_mode()).await;
@@ -465,9 +430,6 @@ async fn count_tokens_refuses_a_model_no_worker_serves_whatever_the_tokenizer_re
     );
 }
 
-/// A served model whose tokenizer the gateway has not registered yet
-/// (the window after its worker turned healthy) is not ready: a
-/// retryable 503 with a `Retry-After`, not a 500.
 #[tokio::test]
 async fn count_tokens_answers_not_ready_while_a_served_models_tokenizer_loads() {
     let ctx = grpc_ctx(regular_routing_mode()).await;
@@ -494,12 +456,10 @@ async fn count_tokens_answers_not_ready_while_a_served_models_tokenizer_loads() 
     );
 }
 
-/// A local gRPC worker of model `m`, as the pipeline tests register it.
 fn grpc_worker_for_m() -> Arc<BasicWorker> {
     grpc_worker_for_m_on(None)
 }
 
-/// The same worker, naming its engine when a test's claim depends on it.
 fn grpc_worker_for_m_on(runtime: Option<RuntimeType>) -> Arc<BasicWorker> {
     let mut builder = BasicWorkerBuilder::new("grpc://worker:30000")
         .worker_type(WorkerType::Regular)
@@ -515,12 +475,6 @@ fn grpc_worker_for_m_on(runtime: Option<RuntimeType>) -> Arc<BasicWorker> {
     Arc::new(builder.build())
 }
 
-/// A regular gRPC router over one local worker of model `m`, whose
-/// tokenizer is the mock that answers three ids: the context the count and
-/// Messages tests share. `runtime` names the worker's engine when a test's
-/// claim depends on it; `model_dir` is the tokenizer's source for a test
-/// whose request carries media, so the model's config lookup stays on this
-/// disk.
 async fn regular_router_over_m(
     runtime: Option<RuntimeType>,
     model_dir: Option<&Path>,
@@ -541,8 +495,6 @@ async fn regular_router_over_m(
     (ctx, router)
 }
 
-/// The tokenizer-registration step's input for a local gRPC worker with
-/// these labels, as the worker registration workflow hands it over.
 fn tokenizer_step_input(
     ctx: &Arc<AppContext>,
     worker: &Arc<BasicWorker>,
@@ -605,12 +557,8 @@ async fn count_tokens_answers_load_failed_without_retry_after_for_a_worker_witho
     );
 }
 
-/// A one-token tokenizer (`hello`), enough for a count.
 const MINIMAL_TOKENIZER_JSON: &str = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"BPE","vocab":{"hello":0},"merges":[]}}"#;
 
-/// A regular router over the worker of `m` under a context with a job queue
-/// and workflow engines, what a tokenizer job needs, and a tenant for its
-/// requests.
 async fn router_with_a_job_queue() -> (
     Arc<AppContext>,
     Arc<BasicWorker>,
@@ -636,8 +584,6 @@ async fn router_with_a_job_queue() -> (
     (ctx, worker, router, tenant_meta)
 }
 
-/// A directory holding the one-token tokenizer and a chat template, as a
-/// worker's `tokenizer_path` would.
 fn hello_tokenizer_dir() -> tempfile::TempDir {
     let tokenizer_dir = tempfile::tempdir().expect("tempdir");
     fs::write(
@@ -653,10 +599,6 @@ fn hello_tokenizer_dir() -> tempfile::TempDir {
     tokenizer_dir
 }
 
-/// A tokenizer registered after a failed load clears the failure: here a
-/// worker re-registering with a usable path (an operator's
-/// `POST /v1/tokenizers` takes the same job), after which the model
-/// answers again.
 #[tokio::test]
 async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
     let (ctx, worker, router, tenant_meta) = router_with_a_job_queue().await;
@@ -683,15 +625,12 @@ async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
         .execute(&mut step)
         .await
         .expect("the step runs");
-    // Submitted: the model is pending again, not failed.
     assert_eq!(ctx.tokenizer_load_failures.get("m"), None);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ctx.tokenizer_registry.contains("m") {
         assert!(Instant::now() < deadline, "the tokenizer did not register");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    // The entry the step's load registered is the worker's: the release
-    // step takes it with the model's last worker.
     let id = ctx
         .tokenizer_registry
         .get_by_name("m")
@@ -724,9 +663,8 @@ async fn a_registration_without_a_path_defers_to_the_models_load_in_flight() {
         .expect("utf-8 path")
         .to_string();
 
-    // A load of `m` held on the registry's per-name lock until the model has
-    // answered: worker A's job, submitted next, waits behind it; worker B
-    // registers without a path meanwhile.
+    // A load of `m` held on the registry's per-name lock until the model has answered: worker A's
+    // job, submitted next, waits behind it.
     let (locked, lock_taken) = oneshot::channel();
     let (release, released) = oneshot::channel::<()>();
     let held_path = path.clone();
@@ -797,14 +735,6 @@ fn sse_event(frame: &str, name: &str) -> serde_json::Value {
     serde_json::from_str(data).expect("event json")
 }
 
-/// `max_tokens: 0` is the router's own answer, as the public API's: a
-/// message with no content, `stop_reason: max_tokens` and the prompt's
-/// token count in `usage` (the renderer hands back three ids), under the
-/// id the pipeline would have given it (the client's `rid` when it sends
-/// one); streamed, that message as `message_start`, then `message_delta`
-/// with the stop reason and `message_stop`. No worker takes part; a
-/// model nobody serves is a 404, and a prompt longer than the smallest
-/// context window the model's workers advertise is the pipeline's 400.
 #[tokio::test]
 async fn max_tokens_zero_is_answered_with_an_empty_message() {
     let (ctx, router) = regular_router_over_m(None, None).await;
@@ -899,10 +829,6 @@ async fn max_tokens_zero_is_answered_with_an_empty_message() {
         "model_not_found"
     );
 
-    // The window check the pipeline makes after worker selection, here on
-    // the smallest window the model's workers advertise: a worker whose
-    // card holds the three-token prompt exactly changes nothing; one with
-    // a two-token window refuses it as the pipeline would.
     let window_worker = |url: &str, context_length: u32| {
         Arc::new(
             BasicWorkerBuilder::new(url)
@@ -945,16 +871,6 @@ async fn max_tokens_zero_is_answered_with_an_empty_message() {
     );
 }
 
-/// count_tokens answers a conversation that does not render as `/v1/messages`
-/// answers it, under the render failure's text. The 400
-/// `process_messages_failed`: where the model's template refuses the
-/// conversation through its own `raise_exception`, and where the render
-/// stops on a value (a second message the conversation does not have; a
-/// number the template iterates over on every conversation, its own bug of a
-/// kind the render cannot tell from a request's value; a macro the template
-/// declares only for a conversation that opens with `hello`). A 500
-/// `chat_template_render_failed`: where the failure is the template's own
-/// whatever the request holds (it asks for another template).
 #[tokio::test]
 async fn count_tokens_tells_a_templates_own_failure_from_a_render_a_value_stops() {
     use llm_tokenizer::traits::Tokenizer as _;
@@ -1028,10 +944,6 @@ async fn count_tokens_tells_a_templates_own_failure_from_a_render_a_value_stops(
     }
 }
 
-/// count_tokens and `max_tokens: 0` render `output_config.effort` as
-/// `/v1/messages` renders it, as the `reasoning_effort` template kwarg:
-/// the count is that of the prompt with the effort, and an effort of
-/// another type is a 400 `invalid_type`.
 #[tokio::test]
 async fn counts_render_the_output_config_effort() {
     use llm_tokenizer::traits::Tokenizer as _;
@@ -1104,11 +1016,6 @@ async fn counts_render_the_output_config_effort() {
     }
 }
 
-/// count_tokens and `max_tokens: 0` count the prompt `/v1/messages` renders,
-/// tools included as it lists them: under `tool_choice: none` a DeepSeek V4
-/// model's prompt lists no tool, as DeepSeek's API does
-/// (`ProviderProfile::prompt_tools`), so it counts as the request without
-/// tools; another model lists the tool under `none` as under `auto`.
 #[tokio::test]
 async fn counts_follow_the_tools_the_prompt_lists() {
     use llm_tokenizer::traits::Tokenizer as _;
@@ -1210,7 +1117,6 @@ async fn counts_follow_the_tools_the_prompt_lists() {
     assert!(none > bare, "{none} {bare}");
 }
 
-/// A rate-limit backend that counts the reservations closed unsettled.
 #[derive(Default)]
 struct ClosingBackend {
     closed: AtomicUsize,
@@ -1228,9 +1134,6 @@ impl RateLimitBackend for ClosingBackend {
     async fn abandon(&self, _request_charge_id: Uuid) {}
 }
 
-/// The reserved execution hands the run the canonical id, a fresh cell
-/// and the model's retry config; the reservation the run made is closed
-/// when the answer is not a 2xx and left to its own settlement when it is.
 #[tokio::test]
 async fn execute_reserved_closes_the_reservation_of_a_failed_answer() {
     let ctx = grpc_ctx(regular_routing_mode()).await;
@@ -1272,14 +1175,11 @@ async fn execute_reserved_closes_the_reservation_of_a_failed_answer() {
     }
 }
 
-/// PD-mode completion must honor a per-model retry override, not the router
-/// default.
 #[tokio::test]
 async fn pd_completion_honors_per_model_retry_override() {
     let ctx = grpc_ctx(pd_routing_mode()).await;
     let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("pd router");
 
-    // Router default differs from the override so the assertion is meaningful.
     let default_retries = router.retry_config.max_retries;
     let override_retries = default_retries + 7;
     let override_config = RetryConfig {
@@ -1299,8 +1199,6 @@ async fn pd_completion_honors_per_model_retry_override() {
     assert_eq!(fallback.max_retries, default_retries);
 }
 
-/// PD serves /v1/responses: an unknown model is rejected per-request (404),
-/// not gated behind a blanket 501, and cancel reaches storage.
 #[tokio::test]
 async fn pd_debug_counts_include_zmq_workers() {
     let ctx = grpc_ctx(pd_routing_mode()).await;
@@ -1365,7 +1263,6 @@ async fn pd_router_serves_responses_and_cancel() {
     assert_eq!(cancel.status(), StatusCode::NOT_FOUND);
 }
 
-/// EPD still 501s /v1/responses and cancel.
 #[tokio::test]
 async fn epd_router_501s_responses_and_cancel() {
     let ctx = grpc_ctx(epd_routing_mode()).await;
@@ -1384,12 +1281,6 @@ async fn epd_router_501s_responses_and_cancel() {
     assert_eq!(cancel.status(), StatusCode::NOT_IMPLEMENTED);
 }
 
-/// A Responses request addressed to an alias must reach the Responses
-/// layer under the canonical model ID. That layer builds its SSE events
-/// and tool-call responses from this request rather than from the pipeline
-/// context, so leaving the alias here is what made the streaming and
-/// tool-call paths disagree with the plain-answer path about which model
-/// ran.
 #[tokio::test]
 async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
     let ctx = grpc_ctx(pd_routing_mode()).await;
@@ -1418,8 +1309,6 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
     assert!(matches!(model_id, Cow::Borrowed(_)));
 }
 
-/// A prefill and a decode worker serving `canonical-model` under the alias
-/// `model-alias`.
 fn register_aliased_pd_workers(registry: &WorkerRegistry) {
     for (url, worker_type) in [
         ("grpc://prefill:30000", WorkerType::Prefill),
@@ -1440,11 +1329,6 @@ fn register_aliased_pd_workers(registry: &WorkerRegistry) {
     }
 }
 
-/// The helper rewrites the model id on the request it is given: the request's
-/// instructions buffer keeps its address across the call, under an alias and
-/// under the canonical id alike. This pins the helper alone; the caller's copy
-/// of the previous tree (an `into_owned` of a borrowed body) is gone with the
-/// body `Cow` itself, which the signature no longer returns.
 #[tokio::test]
 async fn canonicalisation_rewrites_the_owned_request_in_place() {
     let ctx = grpc_ctx(pd_routing_mode()).await;
@@ -1470,13 +1354,6 @@ async fn canonicalisation_rewrites_the_owned_request_in_place() {
     }
 }
 
-/// No engine behind this router applies the reasoning config's `mode`,
-/// `context` or `generate_summary`, so the router clears them before the
-/// Responses layer reads the request. That layer echoes the config into
-/// every Response object: the non-streamed body and the stored object
-/// through the response builder, the streamed terminal event as the
-/// request's config is. Each then says `effort` and `summary`, what ran,
-/// and a `pro` request does not read back as run in `pro` mode.
 #[test]
 fn the_responses_layer_sees_no_reasoning_mode_context_or_generate_summary() {
     let mut request: ResponsesRequest = serde_json::from_value(json!({
@@ -1508,16 +1385,11 @@ fn the_responses_layer_sees_no_reasoning_mode_context_or_generate_summary() {
         "the streamed terminal event"
     );
 
-    // A request without a reasoning config is left without one.
     let mut bare = responses_request("m");
     clear_unapplied_reasoning_keys(&mut bare);
     assert!(bare.reasoning.is_none());
 }
 
-/// A per-model retry override must survive an alias. The override is keyed
-/// by canonical model ID and is read before the pipeline canonicalizes, so
-/// without its own resolution an alias silently falls back to the router
-/// default.
 #[tokio::test]
 async fn retry_override_survives_a_model_alias() {
     let ctx = grpc_ctx(pd_routing_mode()).await;
@@ -1546,8 +1418,6 @@ async fn retry_override_survives_a_model_alias() {
         true,
     );
 
-    // Mirrors the real call sequence every route_*_impl uses: resolve the
-    // canonical model once, then look up the retry config for it.
     let retry_config_for = |model_id: &str| {
         router.resolve_retry_config_for_canonical(&router.resolve_canonical_model_id(model_id))
     };
@@ -1569,10 +1439,6 @@ async fn retry_override_survives_a_model_alias() {
 
 type OnGenerateHook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
-/// A gRPC engine on loopback that answers every generate call with
-/// `output_ids`: one chunk carrying them, then the complete frame. With
-/// `seen` it keeps the request it decoded; with `fail` it answers every call
-/// with that status instead (a trailers-only response).
 #[derive(Clone)]
 struct ScriptedEngine {
     output_ids: Vec<u32>,
@@ -1711,8 +1577,6 @@ impl TokenSpeedScheduler for ScriptedEngine {
     }
 }
 
-/// Serves a [`ScriptedEngine`] on a loopback port bound before it is handed
-/// out and returns the port.
 async fn spawn_engine(output_ids: Vec<u32>) -> u16 {
     let router = Server::builder().add_service(TokenSpeedSchedulerServer::new(ScriptedEngine {
         output_ids,
@@ -1723,15 +1587,12 @@ async fn spawn_engine(output_ids: Vec<u32>) -> u16 {
     serve_on_loopback(router).await.0.port()
 }
 
-/// Serves a [`ScriptedEngine`] that records what it decodes (or fails every
-/// call with `fail`) and returns the port.
 async fn spawn_recording_engine(
     seen: Arc<std::sync::Mutex<Option<ts::GenerateRequest>>>,
     fail: Option<tonic::Code>,
 ) -> u16 {
-    // The 1080p-class request is 25 MB; tonic's 4 MiB default would refuse it
-    // at the length prefix, before the handler runs (the engine servicers and
-    // the mock worker raise the same limit).
+    // The 1080p-class request is 25 MB; tonic's 4 MiB default would refuse it at the length prefix,
+    // before the handler runs.
     let router = Server::builder().add_service(
         TokenSpeedSchedulerServer::new(ScriptedEngine {
             output_ids: vec![11],
@@ -1760,10 +1621,6 @@ fn inline_tensor_item(fill: u8, len: usize) -> ts::MultimodalItem {
     }
 }
 
-/// A request with a 1080p-class inline tensor and a small part behind it goes
-/// through the client's channel as body frames and reaches the engine as the
-/// request it was; an engine that answers with a trailers-only status hands
-/// the framed call that status.
 #[tokio::test]
 async fn a_framed_request_reaches_the_engine_as_the_request_it_was() {
     let request = ts::GenerateRequest {
@@ -1812,7 +1669,6 @@ async fn a_framed_request_reaches_the_engine_as_the_request_it_was() {
     assert_eq!(error.code(), tonic::Code::Unavailable);
 }
 
-/// A gRPC worker of `worker_type` serving `card`'s model at `url`.
 fn register_worker(ctx: &AppContext, url: &str, worker_type: WorkerType, card: ModelCard) {
     let worker = BasicWorkerBuilder::new(url)
         .worker_type(worker_type)
@@ -1829,7 +1685,6 @@ fn register_worker(ctx: &AppContext, url: &str, worker_type: WorkerType, card: M
         .expect("register worker");
 }
 
-/// The worker types of a mode's roles.
 fn roles(mode: Mode) -> &'static [WorkerType] {
     match mode {
         Mode::Regular => &[WorkerType::Regular],
@@ -1846,20 +1701,13 @@ fn routing_mode(mode: Mode) -> RoutingMode {
     }
 }
 
-/// The output the `qwen3` table reads: a thought, content and
-/// one call of the declared `lookup` tool, which the engine answers as the
-/// one token the tokenizer decodes into it.
 const TABLE_OUTPUT: &str = "<think>plan</think>Hello <tool_call>\n\
                             {\"name\": \"lookup\", \"arguments\": {\"q\": 1}}\n</tool_call>";
 const TABLE_OUTPUT_ID: u32 = 100;
-/// A chat template whose generation prompt ends at the turn opener the
-/// `qwen3` table replays from.
 const CHAT_TEMPLATE: &str = "{% for message in messages %}<|im_start|>{{ message.role }}\n\
                              {{ message.content }}<|im_end|>\n{% endfor %}\
                              {% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
 
-/// A tokenizer for `model`: renders `chat_template`, encodes the prompt as
-/// three ids, and decodes the one id of `output` into its text.
 async fn register_tokenizer_for(
     ctx: &AppContext,
     model: &str,
@@ -1879,9 +1727,6 @@ async fn register_tokenizer_for(
         .expect("register the tokenizer");
 }
 
-/// One chat completion for `model` through `router` under `headers`, with
-/// the thought asked apart and one `lookup` tool declared: the status, the
-/// `x-smg-parser` response header, and the body.
 async fn chat(
     router: &GrpcRouter,
     model: &str,
@@ -1890,7 +1735,6 @@ async fn chat(
     chat_bearing(router, model, headers, "x-smg-parser").await
 }
 
-/// [`chat`], with the response header `named` in the parser header's place.
 async fn chat_bearing(
     router: &GrpcRouter,
     model: &str,
@@ -1919,7 +1763,6 @@ async fn chat_bearing(
     (status, parser, body)
 }
 
-/// The request of [`chat`] for `model`, streamed or not.
 fn chat_request(model: &str, stream: bool) -> ChatCompletionRequest {
     serde_json::from_value(json!({
         "model": model, "separate_reasoning": true, "stream": stream,
@@ -1932,10 +1775,6 @@ fn chat_request(model: &str, stream: bool) -> ChatCompletionRequest {
     .expect("chat request")
 }
 
-/// [`chat`] streamed: the status, the `x-smg-parser` response header, and
-/// the stream's chunks folded into the plain answer's shape (the deltas of
-/// the message joined in order, each call's name and arguments joined under
-/// its index, the last finish reason), so one set of checks reads both.
 async fn chat_streamed(
     router: &GrpcRouter,
     model: &str,
@@ -2000,10 +1839,6 @@ async fn chat_streamed(
     (status, parser, answer)
 }
 
-/// One Responses turn for `model` through `router` under `headers`, with
-/// one `lookup` tool declared, streamed or not: the status, the
-/// `x-smg-parser` response header, and the body (a stream's frames as one
-/// text).
 async fn responses(
     router: &GrpcRouter,
     model: &str,
@@ -2013,8 +1848,6 @@ async fn responses(
     responses_bearing(router, model, headers, stream, "x-smg-parser").await
 }
 
-/// [`responses`], with the response header `named` in the parser header's
-/// place.
 async fn responses_bearing(
     router: &GrpcRouter,
     model: &str,
@@ -2043,24 +1876,13 @@ async fn responses_bearing(
     (status, parser, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The served models of the mixed-fleet test: one the registry knows, whose
-/// workers label no parser, and one it does not know, of the family whose
-/// table the gateway's tool-call parser name selects.
 const KNOWN_MODEL: &str = "Qwen/Qwen3-8B";
 const UNKNOWN_MODEL: &str = "acme/ministral-3-14b-instruct-w4a16";
-/// The unknown model's output in its family's syntax: the thought, content
-/// and call of [`TABLE_OUTPUT`], as the `mistral_v13` table writes them.
 const V13_OUTPUT: &str = "[THINK]plan[/THINK]Hello [TOOL_CALLS]lookup[ARGS]{\"q\": 1}";
 const V13_OUTPUT_ID: u32 = 101;
-/// A chat template whose generation prompt ends at the `mistral_v13`
-/// table's turn opener.
 const V13_CHAT_TEMPLATE: &str =
     "{% for message in messages %}[INST]{{ message.content }}[/INST]{% endfor %}";
 
-/// One gateway serving two families under `--tool-call-parser mistral_v13`, in both modes: the fleet-wide name's
-/// table reads the model the registry knows, whose workers label no parser,
-/// ahead of the registry's own table, as it reads the model the registry
-/// does not know; both answers carry the thought, content and call.
 #[tokio::test]
 async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table() {
     assert_eq!(
@@ -2114,9 +1936,6 @@ async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table
     }
 }
 
-/// A worker's message above the client's receive bound ends the request as
-/// an upstream fault: the route answers `502`, not the `400` of a request
-/// the caller got wrong.
 #[tokio::test]
 async fn an_answer_above_the_receive_bound_reads_502_through_the_router() {
     let ctx = grpc_ctx_with_tool_parser(routing_mode(Mode::Regular), Some("mistral_v13")).await;
@@ -2141,7 +1960,6 @@ async fn an_answer_above_the_receive_bound_reads_502_through_the_router() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
 }
 
-/// A served name absent from the table registry preserves ordinary content.
 #[tokio::test]
 async fn an_unknown_model_returns_its_content_under_symphony() {
     let unknown = "acme/unlisted-checkpoint";
@@ -2179,7 +1997,6 @@ async fn an_unknown_model_returns_its_content_under_symphony() {
     assert_eq!(parser.as_deref(), None, "{answer}");
 }
 
-/// Chat and Responses omit parser-selection metadata on buffered and streamed responses.
 #[tokio::test]
 async fn chat_and_responses_omit_the_parser_header() {
     for mode in [Mode::Regular, Mode::PrefillDecode] {
@@ -2213,8 +2030,6 @@ async fn chat_and_responses_omit_the_parser_header() {
     }
 }
 
-/// The marked card selects the Responses format for buffered and streamed requests,
-/// including requests with a different gateway default or the retired parser header.
 #[tokio::test]
 async fn a_responses_turn_of_the_model_the_cards_mark_is_read_by_its_table() {
     let mut legacy = HeaderMap::new();
@@ -2275,13 +2090,6 @@ async fn a_responses_turn_of_the_model_the_cards_mark_is_read_by_its_table() {
     }
 }
 
-/// A Responses turn bears the session id its request was issued, under the
-/// header the chat route writes it under, on its JSON answer and on its SSE
-/// answer. The gateway's engine runs a spec whose sessions rule issues ids
-/// under `x-talk`. A request states the gateway's own id of it and brings no
-/// key: its chat answer says the id, and each Responses answer of the same
-/// own id says the same one. A request that brings the id back is issued
-/// none, and its answers bear no such header.
 #[tokio::test]
 async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     use smg_grand_central::document::PolicySpec;
@@ -2305,7 +2113,9 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     register_worker(&ctx, &url, WorkerType::Regular, ModelCard::new(KNOWN_MODEL));
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = json!({"issue_session_id": true});
     let rule = serde_json::from_value(rule).expect("a rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document.bindings[0].sessions = Some("sticky".to_owned());
@@ -2337,22 +2147,15 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     }
 }
 
-/// A served name whose id holds the part a table's row is marked by
-/// (`symphony::formats::table_for_card`).
 const MARKED_MODEL: &str = "acme/gpt-oss-test";
-/// The output the marked table reads: a thought and one call of the declared
-/// `lookup` tool.
 const MARKED_OUTPUT: &str = "<|channel|>analysis<|message|>plan<|end|><|start|>assistant\
                              <|channel|>commentary to=functions.lookup <|constrain|>json\
                              <|message|>{\"q\": 1}<|call|>";
 const MARKED_OUTPUT_ID: u32 = 102;
-/// A chat template whose generation prompt ends at the turn opener the marked
-/// table replays from.
 const MARKED_CHAT_TEMPLATE: &str = "{% for message in messages %}<|start|>{{ message.role }}\
                                     <|message|>{{ message.content }}<|end|>{% endfor %}\
                                     {% if add_generation_prompt %}<|start|>assistant{% endif %}";
 
-/// The marked table separates the thought and tool call on regular and PD workers.
 #[tokio::test]
 async fn a_model_with_a_marked_card_uses_its_table() {
     assert_eq!(
@@ -2406,13 +2209,6 @@ async fn a_model_with_a_marked_card_uses_its_table() {
     }
 }
 
-/// One Messages request for the marked model through `router`, streamed or
-/// not, with the `lookup` tool declared: the status, the `x-smg-parser`
-/// response header, and the message. A stream's events are folded into the
-/// whole message's shape (each block as its start event opens it, its
-/// thinking and text deltas joined into it, a `tool_use` block's input read
-/// from its joined `input_json_delta` parts, the stop reason of the
-/// `message_delta`), so one set of checks reads both.
 async fn marked_message(
     router: &GrpcRouter,
     stream: bool,
@@ -2499,8 +2295,6 @@ async fn marked_message(
     (status, parser, message)
 }
 
-/// The marked model's table reads both buffered and streamed Messages responses,
-/// including when the gateway has a different default format.
 #[tokio::test]
 async fn a_message_of_the_model_the_cards_mark_is_read_by_its_table() {
     for tool_parser in [None, Some("plain")] {
@@ -2541,20 +2335,8 @@ async fn a_message_of_the_model_the_cards_mark_is_read_by_its_table() {
     }
 }
 
-/// The marked table's two stop tokens as one token each of a tokenizer, under
-/// ids that are not the ones the table names for the format's own encoding.
 const MARKED_STOPS: [(&str, u32); 2] = [("<|call|>", 7_012), ("<|return|>", 7_002)];
 
-/// A chat of the marked model through the router in the
-/// encode/prefill/decode mode asks its prefill and its decode worker with
-/// the stop tokens the marked table names (`Format::engine_stops`): a text
-/// turn takes the pair by the stages every model takes, and the table's stops
-/// ride on the request both sides get. Each is sent as the id the model's
-/// tokenizer holds its text under; a tokenizer that holds the texts as no
-/// single token sends the ids the table names, those of the format's own
-/// encoding. Each stop falls back by itself: a tokenizer that holds one of
-/// the two texts sends its own id for that one and the table's id for the
-/// other.
 #[tokio::test]
 async fn a_chat_of_the_marked_model_asks_its_pair_with_the_tables_stops_in_the_epd_mode() {
     let no_stops: [(&str, u32); 0] = [];
@@ -2567,16 +2349,8 @@ async fn a_chat_of_the_marked_model_asks_its_pair_with_the_tables_stops_in_the_e
     }
 }
 
-/// A model no card marks and the registry does not know, which the marked
-/// table reads where the gateway's `--tool-call-parser` names the table.
 const NAMED_MODEL: &str = "acme/plain-test";
 
-/// A chat of a model the marked table reads by the gateway's
-/// `--tool-call-parser` alone asks its pair with the ids the model's tokenizer
-/// holds the table's stop texts under and with no other: the ids the table
-/// names are those of the format's own encoding, some other token of this
-/// model's vocabulary, so a tokenizer that holds neither text sends no stop
-/// token id and one that holds one of the two sends that one.
 #[tokio::test]
 async fn a_chat_of_a_model_a_flag_names_the_table_for_asks_its_pair_with_its_own_ids_alone() {
     assert_eq!(
@@ -2595,11 +2369,6 @@ async fn a_chat_of_a_model_a_flag_names_the_table_for_asks_its_pair_with_its_own
     }
 }
 
-/// A chat of `model` through the router in the encode/prefill/decode mode,
-/// the gateway started with `flag` as its `--tool-call-parser` and the model's
-/// tokenizer holding the texts of `held` as one token each: the marked table
-/// reads the answer, and the prefill and the decode worker are asked with the
-/// stop token ids `sent`.
 async fn the_pair_is_asked_with_the_stops(
     model: &str,
     flag: Option<&str>,
@@ -2665,9 +2434,6 @@ async fn the_pair_is_asked_with_the_stops(
     }
 }
 
-/// The per-request media series count a `max_tokens: 0` request as the
-/// route counts it, as a Messages request; a count_tokens call of the same
-/// prompt is not a request and leaves the series as they were.
 #[test]
 fn max_tokens_zero_records_the_requests_media_and_count_tokens_does_not() {
     fn items_total(body: &str) -> f64 {
@@ -2723,12 +2489,6 @@ fn max_tokens_zero_records_the_requests_media_and_count_tokens_does_not() {
     });
 }
 
-/// A streamed regular Responses request persists from a task of its own (the
-/// stream's transform), where the middleware's storage-context task-local is
-/// gone: the route hands this request's context on in the `ResponsesContext`,
-/// as the background route does, and every write of the
-/// persist reaches the store under it. A hook on the stores reads the context
-/// each operation ran under.
 #[tokio::test]
 async fn a_streamed_regular_response_persists_under_the_request_s_storage_context() {
     use smg_data_connector::{
@@ -2737,8 +2497,6 @@ async fn a_streamed_regular_response_persists_under_the_request_s_storage_contex
         StorageOperation,
     };
 
-    /// Records the `tenant_id` of the storage context every operation ran
-    /// under.
     struct ContextRecordingHook {
         seen: std::sync::Mutex<Vec<(StorageOperation, Option<String>)>>,
     }
@@ -2801,7 +2559,6 @@ async fn a_streamed_regular_response_persists_under_the_request_s_storage_contex
         WorkerType::Regular,
         ModelCard::new("m"),
     );
-    // Built at start-up, outside any request, as the gateway builds it.
     let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
 
     let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
@@ -2842,12 +2599,6 @@ async fn a_streamed_regular_response_persists_under_the_request_s_storage_contex
     );
 }
 
-/// The router is built at start-up, outside any request: the storage context
-/// its Responses contexts store is `None` by construction, not a read of
-/// whatever task-local happens to cover the constructor. Every Responses
-/// branch derives this request's context in the request task, and the inline
-/// paths run under the middleware's live task-local; a router built inside a
-/// storage-context scope stores none all the same.
 #[tokio::test]
 async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context() {
     use smg_data_connector::{with_request_context, RequestContext as StorageRequestContext};
@@ -2872,10 +2623,6 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
     );
 }
 
-/// The gRPC pipeline holds each request's selection tag from the cache-aware
-/// pick to the stream that answers from it: a streamed chat answer over two
-/// workers files its first token under its pick's class, the first request
-/// of a prompt a miss, under the model `smg_router_ttft_seconds` names.
 #[tokio::test]
 async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
     let config = grpc_config(regular_routing_mode())
@@ -2942,8 +2689,6 @@ async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
     );
 }
 
-/// The gRPC routers of one context fetch media under the one resolved
-/// setting, so they hold one media connector between them, not one each.
 #[tokio::test]
 async fn the_grpc_routers_of_one_context_hold_one_media_connector() {
     let ctx = grpc_ctx(regular_routing_mode()).await;
@@ -2962,8 +2707,6 @@ async fn the_grpc_routers_of_one_context_hold_one_media_connector() {
     }
 }
 
-/// Where the multimodal components of a router fail, the context holds no
-/// media connector: each router builds its own and fails as the first did.
 #[tokio::test]
 async fn a_failed_components_build_leaves_no_media_connector_behind() {
     let mut config = grpc_config(regular_routing_mode()).build_unchecked();
@@ -3056,7 +2799,6 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
         Some(tls_ctx),
     ));
 
-    // Valid pool succeeds on both `/v1/messages/count_tokens` and `max_tokens: 0`.
     let resp = regular_router
         .route_messages_count_tokens(
             None,
@@ -3076,7 +2818,6 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
         .await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Empty pool fails closed with 503 inference_pool_unavailable on both paths.
     for resp in [
         regular_router
             .route_messages_count_tokens(
@@ -3102,7 +2843,6 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
         );
     }
 
-    // BackendTLSPolicy on gRPC InferencePool fails closed with 502 backend_tls_unsupported.
     for resp in [
         regular_router
             .route_messages_count_tokens(
@@ -3128,7 +2868,6 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
         );
     }
 
-    // Disaggregated gRPC fails closed with 503 inference_pool_unsupported_mode.
     for resp in [
         pd_router
             .route_messages_count_tokens(
@@ -3152,6 +2891,62 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
             error::extract_error_code_from_response(&resp),
             "inference_pool_unsupported_mode"
         );
+    }
+}
+
+/// Dispatch uses the canonical worker but keeps the same stream contract as HTTP.
+#[tokio::test]
+async fn m31_flash_batching_follows_the_requested_alias() {
+    use openai_protocol::profile::ProviderProfile;
+
+    use crate::routers::grpc::{
+        context::{ClientSelection, ExecutionPlanKind, PlanSettings, RequestContext},
+        regular::stages::{
+            chat::{ChatPreparationStage, ChatRequestBuildingStage},
+            testing::mock_backend_client,
+        },
+        spec::ResponseSpec,
+        wire::Wire,
+    };
+
+    let aliases = [
+        ("MiniMax-M3-strict", "MiniMax-M3.1-Flash-worker"),
+        ("MiniMax-M3.1-Flash-fast", "MiniMax-M3-worker"),
+        ("MiniMax-M3.1-Flash-public", "shared-chat-worker"),
+        ("MiniMax-M3-public", "shared-chat-worker"),
+    ];
+    ProviderProfile::register_model_aliases(aliases);
+    let stage = ChatRequestBuildingStage::new(PlanSettings {
+        inject_pd_metadata: false,
+        plan_kind: ExecutionPlanKind::Single,
+    });
+    for (alias, canonical) in aliases {
+        let app = grpc_ctx(regular_routing_mode()).await;
+        register_tokenizer_for(&app, canonical, CHAT_TEMPLATE, ("Hello", 100)).await;
+        register_worker(
+            &app,
+            "grpc://127.0.0.1:30001",
+            WorkerType::Regular,
+            ModelCard::new(canonical).with_alias(alias),
+        );
+        let router = GrpcRouter::new(&app, Mode::Regular).expect("router");
+        let (body, id) = router
+            .chat_request_for_pipeline(Arc::new(chat_request(alias, true)), alias)
+            .expect("valid chat request");
+        let mut ctx = RequestContext::for_resolved_chat(body, None, id, router.shared_components);
+        assert_eq!(ctx.chat_request_arc().model, canonical);
+        ChatPreparationStage::new(&[])
+            .prepare(&mut ctx)
+            .await
+            .expect("prepared");
+        let (client, engine) = mock_backend_client(canonical).await;
+        ctx.state.clients = Some(ClientSelection::Single { client });
+        let built = stage.build_plan(&mut ctx).await.expect("built");
+        engine.abort();
+        let ResponseSpec::Chat(spec) = built.spec else {
+            panic!("a chat spec");
+        };
+        assert_eq!(spec.wire, Wire::for_model(alias), "{alias}");
     }
 }
 

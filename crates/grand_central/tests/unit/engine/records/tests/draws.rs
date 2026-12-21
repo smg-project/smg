@@ -1,13 +1,9 @@
-//! The draw, which writes a worker's record when it asks about the worker:
-//! the floor it draws from, and its targets beside the whole write's.
-
 use super::*;
 use crate::{
     document::spec::{ProfileNames, ShadowSpec},
     engine::decision::{LiftedVeto, ShedReason},
 };
 
-/// Every target of a decision, by position and id; none for a shed.
 pub(super) fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
     decision.pick().map_or_else(Vec::new, |pick| {
         pick.targets
@@ -17,9 +13,6 @@ pub(super) fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
     })
 }
 
-/// What a case reads of a decision ([`answer`]): its kind, a shed's reason
-/// and the stage that emptied the list, its targets and the veto lifted
-/// for them.
 type Answer = (
     u8,
     Option<ShedReason>,
@@ -28,7 +21,6 @@ type Answer = (
     LiftedVeto,
 );
 
-/// What a case reads of `decision`.
 pub(super) fn answer(decision: &Decision) -> Answer {
     let (kind, reason, stage) = match decision {
         Decision::Pick(_) => (0, None, ""),
@@ -44,9 +36,6 @@ pub(super) fn answer(decision: &Decision) -> Answer {
     )
 }
 
-/// A fleet of `workers` whose reports and states differ worker by worker:
-/// queued work that falls and rises over the list, one worker in seven not
-/// ready, one in eleven overloaded, and a few requests in flight.
 pub(super) fn mixed_fleet(workers: usize) -> (Vec<Arc<dyn Worker>>, Arc<LoadSnapshot>) {
     let fleet = fleet(workers);
     for (at, worker) in fleet.iter().enumerate() {
@@ -67,14 +56,6 @@ pub(super) fn mixed_fleet(workers: usize) -> (Vec<Arc<dyn Worker>>, Arc<LoadSnap
     (fleet, loads)
 }
 
-/// Asserts that, for `seeds` seeds, the decision that writes a worker's
-/// record when its draw asks about the worker ([`decide`]) hands out the
-/// targets of the decision over every worker's record written first, under
-/// two engines of `document` asked the same requests in the same order.
-/// `converted` says whether the drawing side's list holds its snapshot's
-/// rows before the draws: a draw then copies a worker's report from them,
-/// and looks the report up itself where the list holds none. Returns how
-/// many of the decisions were a draw's.
 fn assert_drawn_as_written(
     document: &PolicySpec,
     workers: &[Arc<dyn Worker>],
@@ -140,8 +121,6 @@ fn assert_drawn_as_written(
             matches!(whole, Decision::Shed(_))
         );
     }
-    // Where every decision was a draw's, the list was converted one time, ahead
-    // of them or by them: the targets above are the whole write's either side.
     if draws as u64 == seeds {
         assert_eq!(drawn_pool.conversions(), 1);
     }
@@ -169,8 +148,6 @@ fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
         }
     }
 
-    // The sampled best draws for a request that names rows, and the rows
-    // named join the rows drawn: their records are written too.
     let holders = [
         AffinityHolder {
             row: 9,
@@ -197,20 +174,12 @@ fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
             "cache_aware: a request that names rows is drawn for"
         );
     }
-    // A request that names none is the whole pass's, and decides the same.
     assert_eq!(
         assert_drawn_as_written(&document, &workers, &loads, None, 50, false),
         0
     );
 }
 
-/// Under a temperature or a decay the cache-aware preset weighs every
-/// holder: its lists are named whole beside its sample of sixteen. A
-/// request named no more rows than the sample in each list is its draw's,
-/// before the records as behind them, and each row named has its record
-/// written beside the rows drawn. A request named one row more in either
-/// list is no draw's: every record is written first, and the decision is
-/// the one the engine makes over them.
 #[test]
 fn a_profile_that_weighs_every_holder_draws_before_the_records_within_its_sample() {
     use crate::document::spec::{ScoreSpec, ScoreStage};
@@ -258,8 +227,6 @@ fn a_profile_that_weighs_every_holder_draws_before_the_records_within_its_sample
 
 #[test]
 fn a_draw_that_keeps_nobody_widens_to_every_record() {
-    // One worker in sixty-four is ready: nearly every draw of two lands on
-    // refused workers alone, and the whole pass finds the one.
     let (workers, loads) = mixed_fleet(64);
     for (at, worker) in workers.iter().enumerate() {
         if at != 29 {
@@ -286,12 +253,6 @@ fn a_draw_that_keeps_nobody_widens_to_every_record() {
     assert_eq!(picked(&decision).0, 29);
 }
 
-/// Under the floor every profile draws from, a pick of two draws only over
-/// a list whose every worker publishes its routing state available. A list
-/// with a worker that does not is written whole, as every list of that size
-/// was before a pick of two drew there: no refused row costs it a draw, and
-/// the decision reads the routing state of every worker. From that floor on
-/// a draw is asked of every list, as it was.
 #[test]
 fn a_pick_of_two_draws_under_the_floor_only_over_a_list_that_stands() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
@@ -324,9 +285,6 @@ fn a_pick_of_two_draws_under_the_floor_only_over_a_list_that_stands() {
     }
 }
 
-/// The floor a pick of two draws from, by its number: seven workers are
-/// written whole and read by the pass, and of eight the two drawn alone
-/// are written.
 #[test]
 fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
@@ -371,19 +329,12 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     assert!(drew.trace().drew_first(), "eight workers: a draw");
 }
 
-/// The model the pick-of-two profile is bound to beside another profile
-/// ([`pair_alone_and_beside`]).
 const PAIR_MODEL: &str = "pair-model";
 
-/// The pick-of-two preset alone, and its profile bound to [`PAIR_MODEL`]
-/// beside the least-load preset: under the draw's floor of every profile
-/// the second document asks no draw, so its decision is the whole pass's.
 fn pair_alone_and_beside() -> (AppliedSpec, AppliedSpec) {
     pair_filtered_by(None)
 }
 
-/// [`pair_alone_and_beside`] with `filter` behind the pick-of-two profile's
-/// own filters, in both documents.
 pub(super) fn pair_filtered_by(filter: Option<FilterSpec>) -> (AppliedSpec, AppliedSpec) {
     let mut alone = PolicySpec::preset("power_of_two").expect("a built-in preset");
     let mut mixed = PolicySpec::preset("least_load").expect("a built-in preset");
@@ -401,13 +352,6 @@ pub(super) fn pair_filtered_by(filter: Option<FilterSpec>) -> (AppliedSpec, Appl
     (applied_of(alone), applied_of(mixed))
 }
 
-/// Under the draw's floor of every profile a pick of two is its draw's only
-/// where no filter refuses a row. A request that names a worker tried or
-/// excluded, carries a session key, is held to places or stands under a
-/// veto of its host is written whole, and its targets are the whole pass's
-/// for that seed: the ones the same profile hands out beside another kind,
-/// where no draw is asked. A request that refuses nothing draws, and hands
-/// out the same.
 #[test]
 fn a_request_that_refuses_a_row_is_the_whole_pass_under_the_floor_to_the_seed() {
     let (alone, mixed) = pair_alone_and_beside();
@@ -471,11 +415,6 @@ fn a_request_that_refuses_a_row_is_the_whole_pass_under_the_floor_to_the_seed() 
     }
 }
 
-/// A retry over nine workers that names one of them tried leads evenly
-/// among the other eight: the whole pass decides it, by its own law. The
-/// case holds that law alone: it passes with the floor of the draw and
-/// without it. The road and the pick of such a retry are held by the case
-/// of a request that refuses a row.
 #[test]
 fn a_retry_under_the_floor_leads_evenly_among_the_workers_not_tried() {
     const SEEDS: u32 = 16_384;
@@ -496,18 +435,12 @@ fn a_retry_under_the_floor_leads_evenly_among_the_workers_not_tried() {
         leads[picked(&decision).0 as usize] += 1;
     }
     assert_eq!(leads[0], 0, "the tried worker leads no decision");
-    // An even lead is one in eight: 12.5 percent, here within 0.8.
     let band = SEEDS * 117 / 1000..=SEEDS * 133 / 1000;
     for (at, count) in leads.iter().enumerate().skip(1) {
         assert!(band.contains(count), "worker {at} leads {count} of {SEEDS}");
     }
 }
 
-/// Beside a profile of another kind a pick of two keeps the floor every
-/// profile draws from: eight workers are written whole and read by the pass
-/// under either profile, as before a pick of two drew there, and no list of
-/// that size is asked whether it stands. A document of pick-of-two profiles
-/// alone draws over them.
 #[test]
 fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() {
     let ((alone, mixed), clock) = (pair_alone_and_beside(), DecisionClock::new());
@@ -530,16 +463,6 @@ fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() 
     assert!(decided(&mixed, PAIR_MODEL, DRAW_FROM).trace().drew_first());
 }
 
-/// A pick of two whose profile holds a filter the engine does not fold into
-/// its one test of a row, here the room rule, keeps the floor every profile
-/// draws from, though every profile of its document draws two. Such a
-/// filter may refuse a row of a list that stands under a request that
-/// refuses none: the pass draws among the rows it keeps and a draw among
-/// all of them, so a draw whose two rows miss the refused one would hand
-/// out another pick than the pass. Under that floor the decision is written
-/// whole and its targets are the whole pass's for every seed, the ones the
-/// same profile hands out beside another kind, and no list of that size is
-/// asked whether it stands. From the floor on the profile draws, as before.
 #[test]
 fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_profile() {
     let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
@@ -595,10 +518,6 @@ fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_pro
     assert!(from_the_floor.trace().drew_first(), "{DRAW_FROM} workers");
 }
 
-/// Under the draw's floor of every profile a pick of two over a list that
-/// stands is its draw's whatever its workers report and hold in flight, and
-/// the draw hands out the targets of the whole write for every seed: the
-/// two rows drawn are compared as the pass compares them.
 #[test]
 fn a_pick_of_two_under_the_floor_hands_out_the_whole_writes_targets_over_loads_that_differ() {
     let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
@@ -664,8 +583,6 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
     assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
     assert_eq!(written.get(), 2, "two records of 512");
 
-    // A pick of two draws under the draw's size too, from its own floor
-    // on: such a pool's records are written as they are drawn.
     let few = fleet(DRAW_FROM - 1);
     let pool = PoolRecords::new(&few, &spec, &clock);
     let unsaid = pool.facts(&live, false);
@@ -674,7 +591,6 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         .drawn_for(&facts, &unsaid, pool.len())
         .is_some());
 
-    // Under that floor every record is written: the pool is small.
     let fewer = fleet(WRITTEN_PAIR_FROM - 1);
     let pool = PoolRecords::new(&fewer, &spec, &clock);
     let unsaid = pool.facts(&live, false);
@@ -683,7 +599,6 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         .drawn_for(&facts, &unsaid, pool.len())
         .is_none());
 
-    // A profile that scores every worker is no draw's.
     let scores = applied("least_load");
     let pool = PoolRecords::new(&workers, &scores, &clock);
     let unsaid = pool.facts(&live, false);
@@ -693,15 +608,6 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         .is_none());
 }
 
-/// A pick of two by the fewest session keys is its draw's before the
-/// records are written, as it is behind them, under the plain picker and
-/// under the one that compares the requests in flight first. The record a
-/// draw writes of a worker carries the worker's count of session keys,
-/// read off the worker's object. So over workers whose counts differ the
-/// draw hands out the whole write's targets for every seed. Of 512 ready
-/// workers a decision writes two records under either picker, whatever
-/// the list holds of the workers' reports, and counts no other worker's
-/// keys. Of the two workers drawn the one that holds fewer keys leads.
 #[test]
 fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
     let by_sessions = |pick: &'static str| {
@@ -712,7 +618,6 @@ fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
         }
         document
     };
-    // A worker holds as many keys as its place leaves over five.
     let keyed = |workers: &[Arc<dyn Worker>]| {
         for (at, worker) in workers.iter().enumerate() {
             for key in 0..at % 5 {
@@ -730,12 +635,6 @@ fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
         }
     }
 
-    // Of 512 workers that are all ready, each decision writes the two
-    // records of its draw and no other, under either picker: with no
-    // report, with reports the list holds no rows of, and with reports
-    // whose rows it holds before the draws. No worker holds a request in
-    // flight, so the counts of the picker that compares them first are
-    // equal, and the scores decide there too: the fewer keys lead.
     let workers = fleet(512);
     keyed(&workers);
     let queued: Vec<i32> = (0..512).map(|at| (at * 37 + 11) % 97 * 40).collect();
@@ -781,8 +680,6 @@ fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
     }
 }
 
-/// Adds a second profile `next` to `document` and wires it as binding 0's canary (`percent`)
-/// or single shadow (`None`).
 fn with_second(
     mut document: PolicySpec,
     next: ProfileSpec,
@@ -801,7 +698,6 @@ fn with_second(
     document
 }
 
-/// Two identical `power_of_two` profiles, wired as a 100% canary or as a twin shadow.
 fn twin_power_of_two(canary_percent: Option<u8>) -> PolicySpec {
     let document = PolicySpec::preset("power_of_two").expect("a built-in preset");
     let own = document
@@ -812,8 +708,6 @@ fn twin_power_of_two(canary_percent: Option<u8>) -> PolicySpec {
     with_second(document, own, canary_percent)
 }
 
-/// Under a draw-first canary, a decision over a ready fleet from [`DRAW_FROM`] up writes only
-/// the drawn workers' records across 16, 64 and 512 workers.
 #[test]
 fn canary_draw_writes_only_the_drawn_workers_records() {
     let canary_spec = applied_of(twin_power_of_two(Some(100)));
@@ -848,8 +742,6 @@ fn canary_draw_writes_only_the_drawn_workers_records() {
     }
 }
 
-/// Under a draw-first shadow, a decision over a ready fleet from [`DRAW_FROM`] up writes only
-/// the drawn workers' records across 16, 64 and 512 workers, and never reads a worker twice.
 #[test]
 fn shadow_draw_writes_only_the_drawn_workers_records() {
     use crate::engine::{decision::ShadowKind, explain::shadow::Shadow};
@@ -908,8 +800,6 @@ fn shadow_draw_writes_only_the_drawn_workers_records() {
         }
     }
 
-    // Distinct draw-first shadow (`power_of_two` live + `random` shadow) writes only the union
-    // of the rows the two draws touch (at most 2 + 4 = 6 of 64).
     let random_profile = PolicySpec::preset("random")
         .expect("preset")
         .profiles
@@ -949,9 +839,6 @@ fn shadow_draw_writes_only_the_drawn_workers_records() {
     }
 }
 
-/// Seed-for-seed parity of `decide_by_canary` and `with_shadow::decide` against whole writes,
-/// including ties, `DRAW_BOUND` refusal fallbacks, `first_alone` takeback, `ShadowRows::Unnamed`,
-/// `ShadowKind::Skipped`, and non-draw-first shadows (best/ranked, assignment, session rule).
 #[test]
 fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
     use crate::engine::{
@@ -1116,7 +1003,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         (saw_fallback, saw_differ)
     };
 
-    // 1. Mixed fleets across pool sizes (below and above DRAW_FROM), including ties.
     for size in [7, 8, 16, 64] {
         let (workers, loads) = mixed_fleet(size);
         let cx = Constraints::default();
@@ -1143,7 +1029,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         );
     }
 
-    // 2. Heavy refusal fleet: 56 of 64 workers NotReady forces DRAW_BOUND (8) fallbacks and ties.
     let sparse = fleet(64);
     for (at, worker) in sparse.iter().enumerate() {
         if at % 8 != 0 {
@@ -1177,7 +1062,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         "sparse fleet must exercise DRAW_BOUND fallback"
     );
 
-    // 3. Distinct draw-first shadow (power-of-two live + random shadow): writes few rows, produces Agree & Differ.
     let random_profile = PolicySpec::preset("random")
         .expect("preset")
         .profiles
@@ -1205,7 +1089,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         saw_differ,
         "distinct draw-first shadow must exercise AnotherTarget"
     );
-    // Same distinct shadow on the sparse fleet (both live and shadow hit DRAW_BOUND fallback).
     let (saw_fallback, _) = check_shadow(
         "shadow-random-fallback",
         p2_with_random,
@@ -1222,7 +1105,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         "sparse fleet under distinct shadow must exercise fallback"
     );
 
-    // 4. Canary with first_alone = true still returns up to 4 targets (round-robin canary).
     let rr_profile = PolicySpec::preset("round_robin")
         .expect("preset")
         .profiles
@@ -1256,7 +1138,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         "canary takes back first_alone"
     );
 
-    // 5. Round-robin shadow does not advance the pool's turn word and matches whole write.
     let p2_rr_shadow = with_second(
         PolicySpec::preset("power_of_two").expect("preset"),
         rr_profile,
@@ -1274,7 +1155,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         32,
     );
 
-    // 6. Whole-pass shadows (best/ranked, assignment, session rule) and skipped budget keep whole write.
     let best_profile = PolicySpec::preset("least_load")
         .expect("preset")
         .profiles
@@ -1356,8 +1236,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         16,
     );
 
-    // 7. Unnamed canary and shadow (`named` rows present for live profile that reads affinity,
-    // while canary/shadow profile reads none).
     let cache_doc = PolicySpec::preset("cache_aware").expect("preset");
     let p2_profile = PolicySpec::preset("power_of_two")
         .expect("preset")
@@ -1385,7 +1263,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         &cx,
         32,
     );
-    // With `named` rows within sample, `cache_aware` draws too: both live and shadow draw.
     check_shadow(
         "shadow-unnamed-drawn",
         with_second(cache_doc.clone(), p2_profile.clone(), None),
@@ -1397,7 +1274,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         false,
         32,
     );
-    // Without `named` rows, `cache_aware` takes the whole pass: shadow must keep whole write.
     check_shadow(
         "shadow-unnamed-whole",
         with_second(cache_doc, p2_profile, None),
@@ -1410,7 +1286,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         16,
     );
 
-    // 8. Canary held to places (`cx.places`) matches whole write seed-for-seed.
     let places = [1u32, 3, 7, 15];
     let held_cx = Constraints {
         places: Some(&places),
@@ -1428,9 +1303,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
     );
 }
 
-/// Round-robin retries (`attempt != 0` or nonempty `tried`) must not enter the canary or shadow
-/// draw-first path: `RoundRobin::draw_first` declines retries, which would otherwise fall back
-/// without `PoolRecords::say_whole`.
 #[test]
 fn round_robin_retries_skip_canary_and_shadow_draws() {
     use crate::engine::{decision::ShadowKind, explain::shadow::Shadow};
@@ -1534,9 +1406,6 @@ fn round_robin_retries_skip_canary_and_shadow_draws() {
     }
 }
 
-/// A delegated round-robin canary with a session key and pool rotation word claims its worker on
-/// the first request via `PoolRecords::claim` and follows that pin on the next without advancing
-/// the rotation again.
 #[test]
 fn canary_round_robin_session_claim_pins_and_follows() {
     use std::sync::atomic::Ordering;
@@ -1589,7 +1458,6 @@ fn canary_round_robin_session_claim_pins_and_follows() {
         .expect("delegated round-robin canary claims");
     assert!(drawn.claims() && !unnamed);
 
-    // First request claims its worker via PoolRecords::claim and advances the rotation word once.
     RECORDS_WRITTEN.with(|w| w.set(0));
     let mut facts = first_facts;
     let first = decide_by_canary(
@@ -1611,7 +1479,6 @@ fn canary_round_robin_session_claim_pins_and_follows() {
     );
     assert_eq!(draw_word.load(Ordering::Relaxed), 1);
 
-    // Second request with the same key follows the standing pin without advancing the rotation.
     let mut facts = first_facts;
     let second = decide_by_canary(
         drawing.engine(),
@@ -1633,7 +1500,6 @@ fn canary_round_robin_session_claim_pins_and_follows() {
         "following the pin must not advance rotation"
     );
 
-    // Parity against the whole-write canary path for both requests.
     let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
     let live = Live::at(writing.engine(), &clock, now, None, None).turning(&whole_word);
     for (label, got) in [("first", &first), ("second", &second)] {
@@ -1658,8 +1524,6 @@ fn canary_round_robin_session_claim_pins_and_follows() {
     );
 }
 
-/// When live's draw falls back to the whole pass, the shadow reuses live's populated rows and
-/// `reported` flag instead of running the candidate-list fallback scan a second time.
 #[test]
 fn shadow_fallback_reuses_live_written_rows_without_rescanning() {
     use crate::engine::{
@@ -1742,8 +1606,6 @@ fn shadow_fallback_reuses_live_written_rows_without_rescanning() {
     }
 }
 
-/// A canary draw that exhausts `DRAW_BOUND` over unavailable workers writes each worker once,
-/// without rereading workers already drawn before widening to the whole pass.
 #[test]
 fn canary_draw_fallback_writes_each_worker_once() {
     let spec = applied_of(twin_power_of_two(Some(100)));
@@ -1769,5 +1631,171 @@ fn canary_draw_fallback_writes_each_worker_once() {
             written, DRAW_FROM as u32,
             "canary fallback seed {seed}: expected {DRAW_FROM} writes, got {written}"
         );
+    }
+}
+
+#[test]
+fn plain_draw_through_pool_records_writes_an_overlapping_holder_and_warming_row_once() {
+    use crate::engine::view::Cap;
+
+    let spec = applied("cache_aware");
+    let workers = fleet(64);
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let cx = Constraints::default();
+
+    let single_holder = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 8,
+        predicted_blocks: 0,
+    }];
+    let mixed_holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 12,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 3,
+            overlap_blocks: 8,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 7,
+            overlap_blocks: 4,
+            predicted_blocks: 0,
+        },
+    ];
+    struct Case<'a> {
+        label: &'a str,
+        holders: &'a [AffinityHolder],
+        overlapping_warming: &'a [u32],
+        disjoint_warming: &'a [u32],
+    }
+    let cases = [
+        Case {
+            label: "same-row",
+            holders: &single_holder,
+            overlapping_warming: &[0],
+            disjoint_warming: &[],
+        },
+        Case {
+            label: "mixed-overlap",
+            holders: &mixed_holders,
+            overlapping_warming: &[0, 2, 7, 12],
+            disjoint_warming: &[2, 12],
+        },
+    ];
+
+    let mut rows = Vec::new();
+    let mut scratch = Scratch::default();
+    for Case {
+        label,
+        holders,
+        overlapping_warming,
+        disjoint_warming,
+    } in cases
+    {
+        for seed in [7u64, 0, 1, 2, 3, 4, 5, 6] {
+            let now = Instant::now();
+            let live = Live::at(spec.engine(), &clock, now, None, None);
+            for (again, cap) in [
+                (false, Cap::Unsaid),
+                (true, Cap::Filled),
+                (true, Cap::ReadPast),
+            ] {
+                let mut overlap_facts = RequestFacts {
+                    seed,
+                    named: Some(AffinityRows {
+                        holders,
+                        warming: overlapping_warming,
+                        cap,
+                        ..AffinityRows::default()
+                    }),
+                    ..single()
+                };
+                RECORDS_WRITTEN.with(|w| w.set(0));
+                let overlap = if again {
+                    decide_or_again(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut overlap_facts,
+                        &cx,
+                    )
+                } else {
+                    decide(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut overlap_facts,
+                        &cx,
+                    )
+                };
+                let overlap_writes = RECORDS_WRITTEN.with(Cell::get);
+
+                let mut disjoint_facts = RequestFacts {
+                    seed,
+                    named: Some(AffinityRows {
+                        holders,
+                        warming: disjoint_warming,
+                        cap,
+                        ..AffinityRows::default()
+                    }),
+                    ..single()
+                };
+                RECORDS_WRITTEN.with(|w| w.set(0));
+                let disjoint = if again {
+                    decide_or_again(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut disjoint_facts,
+                        &cx,
+                    )
+                } else {
+                    decide(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut disjoint_facts,
+                        &cx,
+                    )
+                };
+                let disjoint_writes = RECORDS_WRITTEN.with(Cell::get);
+
+                assert!(
+                    overlap.trace().drew_first() && disjoint.trace().drew_first(),
+                    "{label} again={again} cap={cap:?} seed {seed}: must draw"
+                );
+                assert_eq!(
+                    overlap_writes, disjoint_writes,
+                    "{label} again={again} cap={cap:?} seed {seed}: overlapping row wrote twice"
+                );
+
+                let whole_facts = RequestFacts {
+                    named: Some(AffinityRows {
+                        holders,
+                        warming: overlapping_warming,
+                        cap: Cap::Unsaid,
+                        ..AffinityRows::default()
+                    }),
+                    ..overlap_facts
+                };
+                let (whole_rows, pool_facts) = pool.write(&workers, &live, &mut rows);
+                let whole =
+                    spec.engine()
+                        .decide(&whole_facts, &pool_facts, whole_rows, &cx, &mut scratch);
+                assert_eq!(
+                    targets(&overlap),
+                    targets(&whole),
+                    "{label} again={again} cap={cap:?} seed {seed}: drawn targets match whole pass"
+                );
+            }
+        }
     }
 }
