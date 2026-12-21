@@ -896,19 +896,39 @@ impl<H: KvEventHost> KvEventCollector<H> {
 
     /// Ends an active subscription held by `worker` while it remains registered.
     pub async fn stop_worker_stream(&self, worker: &Arc<dyn Worker>) {
+        self.leave_held(worker, None).await;
+    }
+
+    /// Restarts an active `kind` subscription held by `worker`, or starts one if none runs.
+    pub async fn restart_worker_stream(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
+        self.leave_held(worker, Some(kind)).await;
+        self.on_worker_added(worker, kind).await;
+    }
+
+    async fn leave_held(&self, worker: &Arc<dyn Worker>, kind: Option<SubscriptionKind>) {
         let url = worker.url();
         let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
-            let Some(k) = handles.key_of(url).filter(|k| handles.holds(k, worker)) else {
+            let (start, stopped) = (self.start(), self.stopped.load(Ordering::Relaxed));
+            let Some(k) = handles.key_of(url).filter(|k| match kind {
+                Some(w) => {
+                    !stopped && Self::still_held(&start, worker) && handles.holds_kind(k, worker, w)
+                }
+                None => handles.holds(k, worker),
+            }) else {
                 return;
             };
             let key = k.to_owned();
             handles.leave(&key, url);
-            let settled = Self::settle(&mut handles, &self.start(), &key, true);
+            let settled = Self::settle(&mut handles, &start, &key, true);
             (key, settled)
         };
         if matches!(settled, Settled::Stop(_)) {
-            info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a worker whose stream was turned off");
+            let msg = match kind {
+                Some(_) => "Restarting KV event subscription for a fresh snapshot",
+                None => "Ending the KV event subscription of a worker whose stream was turned off",
+            };
+            info!(worker_url = %Endpoint::redacted_str(url), "{msg}");
         }
         self.finish_removal(&key, settled).await;
     }
@@ -1554,6 +1574,45 @@ mod tests {
 
         collector.stop_worker_stream(&worker).await;
         assert_eq!(collector.slot_ids(&url).await, (None, None));
+        assert!(logs_contain("whose stream was turned off"));
+        collector.stop().await;
+    }
+
+    #[traced_test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_worker_stream_logs_fresh_snapshot_and_checks_registry() {
+        let collector = Arc::new(new_collector());
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+        let worker = unconnected_grpc_worker();
+        let url = worker.url().to_string();
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .restart_worker_stream(&worker, SubscriptionKind::Events)
+            .await;
+        let started = collector.slot_ids(&url).await.0.expect("started stream");
+        assert!(!logs_contain("for a fresh snapshot"));
+
+        let other = unconnected_grpc_worker();
+        collector
+            .restart_worker_stream(&other, SubscriptionKind::Events)
+            .await;
+        assert_eq!(
+            collector.slot_ids(&url).await.0,
+            Some(started),
+            "unregistered worker does not restart active stream"
+        );
+
+        collector
+            .restart_worker_stream(&worker, SubscriptionKind::Events)
+            .await;
+        let restarted = collector.slot_ids(&url).await.0.expect("restarted stream");
+        assert_ne!(restarted, started);
+        assert!(logs_contain(
+            "Restarting KV event subscription for a fresh snapshot"
+        ));
+        assert!(!logs_contain("whose stream was turned off"));
         collector.stop().await;
     }
 

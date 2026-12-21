@@ -605,6 +605,7 @@ impl Kept {
         Some(Reservation(hold))
     }
 
+    /// Read `signals_revision` ahead of `checkpoint` so a restatement during the copy misses it.
     fn at_head(
         &self,
         objects: &Objects<Members>,

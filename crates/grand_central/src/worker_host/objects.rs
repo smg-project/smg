@@ -242,8 +242,13 @@ pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
 }
 
 fn rank0_streaming(held: &Held, engine: &str) -> Option<ObjectId> {
-    let &(_, r0) = held.ranks.get(engine)?.iter().find(|&&(r, _)| r == 0)?;
-    let (oid, laid) = held.objects.get(&r0)?;
+    let rows = held.ranks.get(engine)?;
+    let r0 = |&(r, id): &(u16, WorkerId)| (r == 0).then(|| held.objects.get(&id)).flatten();
+    let (oid, laid) = rows
+        .iter()
+        .filter_map(r0)
+        .find(|(_, l)| l.object.url() != engine)
+        .or_else(|| rows.iter().filter_map(r0).next())?;
     laid.remainder.signals.events.then(|| oid.clone())
 }
 

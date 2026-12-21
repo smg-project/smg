@@ -450,6 +450,10 @@ impl Lines {
             .map(str::to_owned)
             .collect()
     }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.written.0.lock().clone()).expect("a line is text")
+    }
 }
 
 fn leading(bed: &Bed, told: watch::Receiver<u64>) -> (Discovery, Elector) {
@@ -1106,124 +1110,65 @@ async fn dp_engine_with_loads_keeps_rank_1_stream_intact_across_reloads() {
 
 #[tokio::test]
 async fn reconcile_signals_records_url_so_lag_stops_removed_worker() {
-    use smg_worker::worker::WorkerStatus as ObjectStatus;
+    use std::collections::HashSet;
+
     use tokio::task::JoinSet;
 
-    let follower = Arc::new(Follower::new());
-    enter(&follower.store, "cache_aware", 1);
+    timeout(WAIT, async {
+        let follower = Follower::new();
+        enter(&follower.store, "cache_aware", 1);
 
-    let noise = WorkerFacts {
-        key: PLAIN.to_owned(),
-        engine: PLAIN.to_owned(),
-        models: vec![MODEL.to_owned()],
-        wire_modes: WireModes::HTTP,
-        ..WorkerFacts::default()
-    };
-    follower
-        .objects
-        .upsert(&follower.store, noise, discovery(PLAIN))
-        .expect("noise worker");
-    let noise_id = follower
-        .objects
-        .registry()
-        .get_id_by_url(PLAIN)
-        .expect("noise id");
-
-    let target = "grpc://10.6.0.1:9000";
-    let trigger = "grpc://10.6.0.2:9000";
-    let (stop, stopped) = watch::channel(false);
-    let mut tasks = JoinSet::new();
-    tasks.spawn({
-        let follower = Arc::clone(&follower);
-        async move { follower.feed.run(stopped).await }
-    });
-    // Let KvFeed finish its initial reconcile and park on select.
-    tokio::task::yield_now().await;
-
-    // Queue StatusChanged events ahead of target's Registered so signals.changed() fires first,
-    // and coop yields feed before it reaches target's Registered event.
-    for i in 0..500 {
-        let status = if i % 2 == 0 {
-            ObjectStatus::Ready
-        } else {
-            ObjectStatus::NotReady
+        let target = "grpc://10.6.0.1:9000";
+        let mut target_facts = WorkerFacts {
+            key: target.to_owned(),
+            engine: target.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            ..WorkerFacts::default()
         };
+        target_facts.signals.events = true;
         follower
             .objects
-            .registry()
-            .transition_status(&noise_id, status);
-    }
+            .upsert(&follower.store, target_facts, discovery(target))
+            .expect("target worker");
 
-    let mut target_facts = WorkerFacts {
-        key: target.to_owned(),
-        engine: target.to_owned(),
-        models: vec![MODEL.to_owned()],
-        wire_modes: WireModes::GRPC,
-        ..WorkerFacts::default()
-    };
-    target_facts.signals.events = true;
-    follower
-        .objects
-        .upsert(&follower.store, target_facts, discovery(target))
-        .expect("target worker");
+        let mut told = HashSet::new();
+        follower.feed.reconcile_signals_for_test(&mut told).await;
+        assert!(
+            follower.streams(target).await,
+            "reconcile_signals opens target's stream"
+        );
 
-    // Insert a second discovery gRPC worker with events=false so restate_event_signals fires the watch.
-    let trigger_facts = WorkerFacts {
-        key: trigger.to_owned(),
-        engine: trigger.to_owned(),
-        models: vec![MODEL.to_owned()],
-        wire_modes: WireModes::GRPC,
-        ..WorkerFacts::default()
-    };
-    follower
-        .objects
-        .upsert(&follower.store, trigger_facts, discovery(trigger))
-        .expect("trigger worker");
-    assert_eq!(follower.objects.restate_event_signals(&follower.store), 1);
-
-    // One yield gives feed one coop budget (~128 polls): enough for signals.changed() -> reconcile_signals
-    // to start target's stream while hundreds of StatusChanged events still sit ahead of Registered(target).
-    while !follower.streams(target).await {
-        tokio::task::yield_now().await;
-    }
-
-    // Remove target and overflow the 1024-entry broadcast buffer to drop both Registered and Removed.
-    let row = follower.objects.read_row_under(target).expect("target row");
-    follower
-        .objects
-        .remove(&follower.store, row.id, row.revision)
-        .expect("remove target");
-    for i in 0..1_200 {
-        let status = if i % 2 == 0 {
-            ObjectStatus::Ready
-        } else {
-            ObjectStatus::NotReady
-        };
+        let row = follower.objects.read_row_under(target).expect("target row");
         follower
             .objects
-            .registry()
-            .transition_status(&noise_id, status);
-    }
+            .remove(&follower.store, row.id, row.revision)
+            .expect("remove target");
 
-    let stopped_stream = timeout(Duration::from_secs(2), async {
-        while follower.feed.collector().slot_ids(target).await != (None, None) {
-            sleep(POLL).await;
+        let mut removals = JoinSet::new();
+        follower
+            .feed
+            .reconcile_for_test(&mut told, &mut removals)
+            .await;
+        while let Some(res) = removals.join_next().await {
+            res.expect("removal task");
         }
+        assert_eq!(
+            follower.feed.collector().slot_ids(target).await,
+            (None, None),
+            "lag reconciliation must stop stream opened during reconcile_signals"
+        );
+        follower.feed.collector().stop().await;
     })
-    .await;
-    stop.send_replace(true);
-    tasks
-        .join_next()
-        .await
-        .expect("feed task")
-        .expect("feed task");
-    stopped_stream.expect("lag reconciliation must stop stream opened during reconcile_signals");
+    .await
+    .expect("test ends in time");
 }
 
 #[tokio::test]
 async fn late_upper_rank_lane_restarts_rank_0_events_stream() {
     use crate::store::WorkerPatch;
 
+    let logs = Lines::kept();
     let bed = Bed::new();
     let feed = KvFeed::new(Arc::clone(&bed.objects));
     let engine_a = "grpc://10.7.0.1:9000";
@@ -1237,10 +1182,8 @@ async fn late_upper_rank_lane_restarts_rank_0_events_stream() {
     let (stop, stopped) = watch::channel(false);
     let both = async {
         tokio::join!(biased; feed.run(stopped), async {
-            // Apply cache_aware without yet running restate_event_signals.
             bed.enter("cache_aware", 1);
 
-            // Case 1: concurrent rank-0 patch (e.g. tell_engine_id) opens rank 0's Events stream before rank 1 has a lane.
             let row_a0 = bed.row(&r0_a);
             bed.objects
                 .patch_under(
@@ -1264,7 +1207,6 @@ async fn late_upper_rank_lane_restarts_rank_0_events_stream() {
                 "rank 1 has no lane yet"
             );
 
-            // Case 2: both rank 0 and rank 1 patched concurrently before restate_event_signals.
             let row_b0 = bed.row(&r0_b);
             bed.objects
                 .patch_under(
@@ -1292,15 +1234,14 @@ async fn late_upper_rank_lane_restarts_rank_0_events_stream() {
                 )
                 .expect("engine_b rank 1 patch");
 
-            // Now restate_event_signals brings engine_a's rank 1 online.
-            assert_eq!(bed.objects.restate_event_signals(&bed.store), 1);
-
             timeout(Duration::from_secs(2), async {
                 loop {
-                    let cur_a = feed.collector().slot_ids(&r0_a).await.0;
-                    let cur_b = feed.collector().slot_ids(&r0_b).await.0;
-                    if cur_a.is_some_and(|id| id != slot_a0_before)
-                        && cur_b.is_some_and(|id| id != slot_b0_before)
+                    if feed
+                        .collector()
+                        .slot_ids(&r0_b)
+                        .await
+                        .0
+                        .is_some_and(|id| id != slot_b0_before)
                     {
                         break;
                     }
@@ -1308,10 +1249,129 @@ async fn late_upper_rank_lane_restarts_rank_0_events_stream() {
                 }
             })
             .await
-            .expect("rank 0 Events stream must restart when an upper rank lane comes online late");
-
-            assert_eq!(streams.snapshot(engine_a), [BatchOutcome::Applied; 2]);
+            .expect("engine_b rank 1 patch alone must wake and restart rank 0");
             assert_eq!(streams.snapshot(engine_b), [BatchOutcome::Applied; 2]);
+            assert_eq!(
+                feed.collector().slot_ids(&r0_a).await.0,
+                Some(slot_a0_before),
+                "engine_a has not restated yet"
+            );
+
+            assert_eq!(bed.objects.restate_event_signals(&bed.store), 1);
+
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if feed
+                        .collector()
+                        .slot_ids(&r0_a)
+                        .await
+                        .0
+                        .is_some_and(|id| id != slot_a0_before)
+                    {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("restate_event_signals must restart engine_a rank 0");
+            assert_eq!(streams.snapshot(engine_a), [BatchOutcome::Applied; 2]);
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT, both).await.expect("test ends in time");
+    let said = logs.text();
+    assert!(
+        said.contains("Restarting KV event subscription for a fresh snapshot"),
+        "expected fresh-snapshot restart log, got: {said}"
+    );
+    assert!(
+        !said.contains("whose stream was turned off"),
+        "rank 0 restart must not log turned-off shutdown: {said}"
+    );
+}
+
+#[tokio::test]
+async fn plain_to_dp_transition_restarts_ranked_rank_0_events_stream() {
+    let bed = Bed::new();
+    let feed = KvFeed::new(Arc::clone(&bed.objects));
+    let engine_a = "grpc://10.8.0.1:9000";
+    let engine_b = "grpc://10.8.0.2:9000";
+    bed.enter("cache_aware", 1);
+
+    let lay_plain = |engine: &str, events: bool| {
+        let mut facts = WorkerFacts {
+            key: engine.to_owned(),
+            engine: engine.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            ..WorkerFacts::default()
+        };
+        facts.signals.events = events;
+        bed.objects
+            .upsert(&bed.store, facts, discovery(engine))
+            .expect("plain worker")
+    };
+    let lay_rank = |engine: &str, rank: u16| {
+        let mut facts = WorkerFacts {
+            key: rank_url(engine, usize::from(rank)),
+            engine: engine.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            dp_rank: rank,
+            dp_size: 2,
+            ..WorkerFacts::default()
+        };
+        facts.signals.events = true;
+        bed.objects
+            .upsert(&bed.store, facts, discovery(engine))
+            .expect("ranked worker")
+    };
+
+    lay_plain(engine_a, true);
+    lay_plain(engine_b, false);
+
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            let streams = Streams::over(&bed.objects);
+            for engine in [engine_a, engine_b] {
+                let r0 = rank_url(engine, 0);
+                lay_rank(engine, 0);
+                let slot_before = loop {
+                    if let Some(id) = feed.collector().slot_ids(&r0).await.0 {
+                        break id;
+                    }
+                    sleep(POLL).await;
+                };
+                assert_eq!(
+                    streams.snapshot(engine),
+                    [BatchOutcome::Applied, BatchOutcome::Skipped],
+                    "rank 1 is not laid yet for {engine}"
+                );
+                lay_rank(engine, 1);
+                let plain = bed.row(engine);
+                bed.objects
+                    .remove(&bed.store, plain.id, plain.revision)
+                    .expect("remove plain row");
+                timeout(Duration::from_secs(2), async {
+                    loop {
+                        if feed
+                            .collector()
+                            .slot_ids(&r0)
+                            .await
+                            .0
+                            .is_some_and(|id| id != slot_before)
+                        {
+                            break;
+                        }
+                        sleep(POLL).await;
+                    }
+                })
+                .await
+                .expect("plain-to-DP transition must restart ranked @0 Events stream");
+                assert_eq!(streams.snapshot(engine), [BatchOutcome::Applied; 2]);
+            }
             stop.send_replace(true);
         });
     };

@@ -125,9 +125,10 @@ impl<G: Generation> KvFeed<G> {
             match self.stream_of(&id, &worker) {
                 Some(kind) => {
                     if kind == SubscriptionKind::Events && reset.contains(&id) {
-                        self.collector.stop_worker_stream(&worker).await;
+                        self.collector.restart_worker_stream(&worker, kind).await;
+                    } else {
+                        self.collector.on_worker_added(&worker, kind).await;
                     }
-                    self.collector.on_worker_added(&worker, kind).await;
                     told.insert(worker.url().to_owned());
                 }
                 None => self.collector.stop_worker_stream(&worker).await,

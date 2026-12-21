@@ -170,6 +170,7 @@ impl Feed {
 
     /// The kept cut is named by its place with its term, never by a sequence alone: a restore can
     /// leave one sequence over other rows.
+    /// Also keyed by `signals_revision` read ahead of `checkpoint` so concurrent restatements miss.
     fn rows_at_head(
         &self,
         objects: &Objects<Members>,
