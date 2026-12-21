@@ -22,7 +22,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
 use super::{
@@ -1834,10 +1834,17 @@ impl Held {
         object(&self.worker)
     }
 
+    fn resolve_runtime(&self, reads_if: bool) -> Option<Arc<WorkerRuntime>> {
+        #[cfg(test)]
+        tests::run_the_join_step(reads_if, &*self.worker);
+        reads_if.then(|| self.worker.runtime_state()).flatten()
+    }
+
     /// Replaces the registration, returning the old one to drop after the pass publishes.
     fn stand_as(
         &mut self,
         new: Self,
+        runtime: Option<Arc<WorkerRuntime>>,
         key: Key,
         wake: Option<&InFlightWake>,
         parked: &mut Parked,
@@ -1847,8 +1854,8 @@ impl Held {
             member.since.gone();
             park_member(parked, &old.worker, key, member);
         }
-        for member in old.of {
-            self.join(&member.load_limits, member.pool, key, wake, parked);
+        for m in old.of {
+            self.join(&m.load_limits, m.pool, key, wake, parked, Some(&runtime));
         }
         old.worker
     }
@@ -1860,6 +1867,7 @@ impl Held {
         (id, first): Key,
         wake: Option<&InFlightWake>,
         parked: &Parked,
+        resolved: Option<&Option<Arc<WorkerRuntime>>>,
     ) -> bool {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
@@ -1867,9 +1875,10 @@ impl Held {
             return false;
         }
         let reads_if = pool == 0 && load_limits.reads_in_flight();
-        #[cfg(test)]
-        tests::run_the_join_step(reads_if, &*self.worker);
-        let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
+        let runtime = match resolved {
+            Some(rt) => reads_if.then(|| rt.clone()).flatten(),
+            None => self.resolve_runtime(reads_if),
+        };
         let unobservable = reads_if && runtime.is_none();
         let since = if let Some(since) = take_parked(parked, (load_limits, pool, (id, first)), self)
         {
@@ -2175,12 +2184,14 @@ fn rebind_held(
     tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
+    let reads_if = |m: &Member| m.pool == 0 && m.load_limits.reads_in_flight();
+    let runtime = incoming.resolve_runtime(held.of.iter().any(reads_if));
     if held.filed != incoming.filed {
         unindex_url(by_url, &held.filed, key);
         index_url(by_url, &incoming.filed, key);
     }
     update_expiry(expiries, key, old_valid, 0);
-    held.stand_as(incoming, key, wake, parked)
+    held.stand_as(incoming, runtime, key, wake, parked)
 }
 
 fn mark_dirty(dirty: &mut FxHashMap<Key, u16>, key: Key, ranks: u16) {
@@ -2816,7 +2827,7 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            if held.join(load_limits, pool, key, wake, parked) {
+            if held.join(load_limits, pool, key, wake, parked, None) {
                 mark_dirty(dirty, key, held.ranks);
             }
             if held.of.last().is_some_and(|m| m.unobservable) {
@@ -3050,6 +3061,7 @@ impl Admitted {
                 places.filter_map(move |place| list.get(place)).map(object)
             });
             let named: FxHashSet<_> = objects.collect();
+            let mut unnamed = Vec::new();
             for (key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
                     let at = at_of(&member.load_limits);
@@ -3073,14 +3085,15 @@ impl Admitted {
                         park_member(parked, &held.worker, *key, &member);
                     }
                 }
-                if !named.contains(&held.object()) {
+                if held.in_a_pool() && !named.contains(&held.object()) {
                     for member in held.of.iter().filter(|m| expired(m)) {
                         park_member(parked, &held.worker, *key, member);
                     }
+                    unnamed.push(*key);
                 }
             }
-            for (key, held) in workers.iter_mut() {
-                if !named.contains(&held.object()) {
+            for key in &unnamed {
+                if let Some(held) = workers.get_mut(key) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
                         let (at, _) = keys.iter().find(|(_, named)| named == key)?;

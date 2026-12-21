@@ -2004,7 +2004,6 @@ async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
     assert!(!woke.0.load(SeqCst));
 
     drop(kept_first);
-    engine.upkeep(Instant::now());
     assert!(
         woke.0.load(SeqCst),
         "releasing the revived booking must wake the waiting ticket"
@@ -2153,7 +2152,6 @@ async fn rebind_to_surviving_registration_preserves_outgoing_unsent_booking() {
     assert!(!woke.0.load(SeqCst));
 
     drop(kept_a);
-    engine.upkeep(Instant::now());
     assert!(woke.0.load(SeqCst));
     assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
     let _placed = engine
@@ -2212,7 +2210,6 @@ async fn revival_preserves_reopen_threshold_across_publication_expiry() {
     assert!(!woke.0.load(SeqCst));
 
     drop(b3);
-    engine.upkeep(Instant::now());
     assert!(woke.0.load(SeqCst));
     assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
     let _placed = engine
@@ -2295,4 +2292,99 @@ async fn relisting_after_other_model_join_expires_publication_wakes_unsized_fifo
         .expect("woken FIFO waiter places");
     engine.give_up(ticket2, ReleaseReason::ClientGone);
     drop((pub_b, pub_a2));
+}
+
+#[tokio::test]
+async fn relisting_both_sides_of_pd_pair_grants_one_turn_for_one_available_pair() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::Ordering::SeqCst,
+        task::{Context, Poll},
+    };
+
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&holding(presets, 1, load_limits, 8));
+    let one_pair = |prefill_name, decode_name| Sides {
+        published: [
+            side(prefill_name, WorkerType::Prefill, 1),
+            side(decode_name, WorkerType::Decode, 1),
+        ]
+        .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+
+    let (kept_first, t1, t2) = {
+        let sides1 = one_pair("pd-relist-p1", "pd-relist-d1");
+        let kept_first = engine
+            .place(&sides1.request(false))
+            .expect("first pair fills sent.requests = 1 per side")
+            .kept();
+        let Err(Unplaced::Held(t1)) = engine.place(&sides1.request(false)) else {
+            panic!("first waiter must queue behind full pair");
+        };
+        let Err(Unplaced::Held(t2)) = engine.place(&sides1.request(false)) else {
+            panic!("second waiter must queue behind first waiter");
+        };
+        (kept_first, t1, t2)
+    };
+
+    let (woke1, waker1) = in_flight::recording_waker();
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut turn1 = pin!(engine.turn(t1));
+    assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Pending);
+    assert!(!woke1.0.load(SeqCst));
+
+    let (woke2, waker2) = in_flight::recording_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    let mut turn2 = pin!(engine.turn(t2));
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Pending);
+    assert!(!woke2.0.load(SeqCst));
+
+    let sides2 = one_pair("pd-relist-p2", "pd-relist-d2");
+    let Err(Unplaced::Held(t3)) = engine.place(&sides2.request(false)) else {
+        panic!("incoming request must queue behind earlier FIFO waiters");
+    };
+
+    assert!(
+        woke1.0.load(SeqCst),
+        "relisting a fresh idle pair must wake the first waiter"
+    );
+    assert_eq!(turn1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+    assert!(
+        !woke2.0.load(SeqCst),
+        "only one turn may be granted for one available pair"
+    );
+    assert_eq!(
+        turn2.as_mut().poll(&mut cx2),
+        Poll::Pending,
+        "second waiter must stay Pending when only one pair is available"
+    );
+
+    let placed1 = engine
+        .place(&request(
+            -100,
+            0,
+            Some(t1),
+            WorkerLists::Pair(sides2.lists()),
+        ))
+        .expect("first woken ticket places on the fresh pair")
+        .kept();
+    assert!(!woke2.0.load(SeqCst));
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Pending);
+
+    drop(placed1);
+    assert!(
+        woke2.0.load(SeqCst),
+        "dropping the placed pair must synchronously wake the second waiter"
+    );
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+
+    engine.give_up(t2, ReleaseReason::ClientGone);
+    engine.give_up(t3, ReleaseReason::ClientGone);
+    drop((kept_first, sides2));
 }

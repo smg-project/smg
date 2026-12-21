@@ -4097,3 +4097,106 @@ fn revival_preserves_band_overload_marks_and_balances_owes() {
     admitted.unbook(Key::Seed(1), FIRST);
     drop((token2, slice));
 }
+
+#[test]
+fn rebind_runtime_state_panic_preserves_other_models_live_in_flight_pool() {
+    let mut admitted = Admitted::new(2);
+    for (at, name) in ["model-a-if", "model-b-if"].into_iter().enumerate() {
+        admitted.admit(
+            name,
+            (i32::MIN, -1),
+            vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+            COUNT_ONLY,
+            [at],
+        );
+    }
+    let lim_a = admitted.load_limits(0, MODEL).expect("model A");
+    let lim_b = admitted.load_limits(1, "model-b").expect("model B");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let url = "http://rebind-rt-panic:8000";
+    let w1 = ready_worker(url, MODEL);
+    let id = worker_id(&*w1);
+    let list_a1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+    let list_b1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+    admitted.staffed(&lim_a, 0, (&list_a1, &[id], None), None, &clock, now);
+    admitted.staffed(&lim_b, 0, (&list_b1, &[id], None), None, &clock, now);
+    assert!(lim_a.open() && lim_b.open());
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false)
+    );
+
+    let w2 = ready_worker(url, MODEL);
+    let w2_addr = (&*w2 as *const dyn Worker as *const ()).addr();
+    let list_a2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w2)]);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hook = on_join_runtime_state(move |worker| {
+            let addr = (worker as *const dyn Worker as *const ()).addr();
+            assert_ne!(
+                addr, w2_addr,
+                "simulated runtime_state panic on replacement"
+            );
+        });
+        admitted.staffed(
+            &lim_a,
+            0,
+            (&list_a2, &[id], None),
+            None,
+            &clock,
+            now + Duration::from_secs(1),
+        );
+    }));
+    assert!(
+        unwound.is_err(),
+        "replacement runtime_state panic must unwind"
+    );
+
+    assert!(
+        lim_b.open(),
+        "second model pool must remain open immediately after failed replacement rebind"
+    );
+    assert!(admitted
+        .kept
+        .lock()
+        .workers
+        .get(&(id, 0))
+        .is_some_and(|h| h.holds(&w1)));
+
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert!(
+        lim_b.open(),
+        "second model pool must stay open across subsequent sweep"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "second model membership must remain serviceable across subsequent sweep"
+    );
+    assert!(admitted.member_of(&lim_b, 0, (id, 0)).is_some());
+    let target = Target {
+        id,
+        ..Target::default()
+    };
+    assert!(
+        admitted.record(Key::Seed(1), &lim_b, Part::default(), FIRST, &target),
+        "second model pool must still accept bookings after sweep"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim_b, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true)
+    );
+    admitted.unbook(Key::Seed(1), FIRST);
+    assert!(lim_b.open());
+
+    drop((list_a1, list_b1, list_a2));
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    assert!(admitted.senders.load().is_empty());
+}

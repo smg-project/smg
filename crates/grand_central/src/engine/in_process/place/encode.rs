@@ -350,9 +350,12 @@ fn asked_then_paired<'a>(
     lists: &EncodeLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
+    let mut staffed = super::super::admitted::Staffed::default();
     if engine.members_of(lists.pair.prefill).may_gate_encoders() {
         let encoders = engine.members_of(lists.encoders);
-        super::super::admitted::encoders_asked(engine, encoders, request.model);
+        staffed = super::super::admitted::encoders_asked(engine, encoders, request.model);
     }
-    pair::place(engine, request, &lists.pair, call)
+    let placed = pair::place(engine, request, &lists.pair, call);
+    staffed.finish_now(engine);
+    placed
 }

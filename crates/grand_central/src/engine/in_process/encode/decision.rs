@@ -264,7 +264,8 @@ fn asked_or_sized<'m>(
         if load_limited && own.members_of(lists.pair.prefill).may_gate_encoders() {
             let encoders = own.members_of(lists.encoders);
             let place = (facts.model, facts.phase);
-            super::super::admitted::encoders_asked_over(own, encoders, place, loads, now);
+            super::super::admitted::encoders_asked_over(own, encoders, place, loads, now)
+                .finish(own, now);
         }
         return Step::Go;
     }
@@ -325,8 +326,10 @@ fn asked_with_encoders<'m>(
         return asked_over(own, facts, &three, entry, loads, now);
     }
     let place = (facts.model, facts.phase);
-    super::super::admitted::encoders_asked_over(own, encoders, place, loads, now);
-    asked_over(own, facts, pair, entry, loads, now)
+    let staffed = super::super::admitted::encoders_asked_over(own, encoders, place, loads, now);
+    let step = asked_over(own, facts, pair, entry, loads, now);
+    staffed.finish(own, now);
+    step
 }
 
 #[inline(always)]
@@ -415,7 +418,8 @@ fn sized_over<'m>(
     if gated && !item {
         let place = (facts.model, facts.phase);
         let encoders = own.members_of(lists.encoders);
-        super::super::admitted::encoders_asked_over(own, encoders, place, loads, now);
+        super::super::admitted::encoders_asked_over(own, encoders, place, loads, now)
+            .finish(own, now);
     }
     Some(sized)
 }
