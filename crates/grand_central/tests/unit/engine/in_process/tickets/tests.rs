@@ -63,7 +63,23 @@ impl Turned {
 
     #[cfg(feature = "controller")]
     pub(crate) fn tell_named(&self, lease: u64) -> bool {
-        self.name(lease)
+        let took = self.name(lease);
+        if took {
+            self.wake.notify_one();
+        }
+        took
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn lock_named(&self) -> MutexGuard<'_, Vec<u64>> {
+        self.named.lock()
+    }
+}
+
+#[cfg(feature = "controller")]
+impl InProcess {
+    pub(crate) fn tickets_file_is_locked(&self) -> bool {
+        self.tickets.file.0.try_lock().is_none()
     }
 }
 

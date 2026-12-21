@@ -37,10 +37,13 @@ use crate::tracking::lease::ReleaseReason;
 use crate::{
     document::spec::QueueOrder,
     engine::{
-        framework::admission::{
-            booked::Measure,
-            put_out::{Carried, PutOut},
-            BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
+        framework::{
+            admission::{
+                booked::Measure,
+                put_out::{Carried, PutOut},
+                BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
+            },
+            contained,
         },
         view::Phase,
     },
@@ -571,8 +574,6 @@ impl Turned {
         if takes {
             named.push(lease);
             self.any_named.store(true, Ordering::Release);
-            drop(named);
-            self.wake.notify_one();
         }
         takes
     }
@@ -630,34 +631,88 @@ impl Turned {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) enum Wakes {
-    #[default]
-    None,
+#[derive(Debug)]
+enum WakeOne {
     Waiter(Arc<Waiter>),
     Turned(Arc<Turned>),
-    Many(Vec<Self>),
 }
 
+impl WakeOne {
+    fn notify(self) {
+        match self {
+            Self::Waiter(waiter) => waiter.wake.notify_one(),
+            Self::Turned(turned) => turned.wake.notify_one(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+enum WakesInner {
+    #[default]
+    None,
+    One(WakeOne),
+    Many(Vec<WakeOne>),
+}
+
+/// Dropping it notifies its waiters: a caller drops it only after releasing its own locks (such as
+/// `telling` or `listed.lock_handoff()`), since a synchronous waker may take them again.
+#[derive(Debug, Default)]
+pub(crate) struct Wakes(WakesInner);
+
 impl Wakes {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        matches!(self.0, WakesInner::None)
+    }
+
     #[cold]
     #[inline(never)]
-    fn push(&mut self, next: Self) {
-        match self {
-            Self::None => *self = next,
-            Self::Many(list) => list.push(next),
-            slot => *slot = Self::Many(vec![std::mem::take(slot), next]),
+    fn push(&mut self, next: WakeOne) {
+        match &mut self.0 {
+            WakesInner::None => self.0 = WakesInner::One(next),
+            WakesInner::Many(list) => list.push(next),
+            WakesInner::One(_) => {
+                let WakesInner::One(prev) = std::mem::take(&mut self.0) else {
+                    return;
+                };
+                self.0 = WakesInner::Many(vec![prev, next]);
+            }
         }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(super) fn push_waiter(&mut self, waiter: Arc<Waiter>) {
+        self.push(WakeOne::Waiter(waiter));
     }
 
     #[cold]
     #[inline(never)]
     fn notify_cold(&mut self) {
-        match self {
-            Self::None => {}
-            Self::Waiter(waiter) => waiter.wake.notify_one(),
-            Self::Turned(turned) => turned.wake.notify_one(),
-            Self::Many(list) => drop(std::mem::take(list)),
+        match std::mem::take(&mut self.0) {
+            WakesInner::None => {}
+            WakesInner::One(one) => {
+                if std::thread::panicking() {
+                    contained(|| one.notify());
+                } else {
+                    one.notify();
+                }
+            }
+            WakesInner::Many(list) => {
+                let mut first = None;
+                for one in list {
+                    if std::thread::panicking() || first.is_some() {
+                        contained(|| one.notify());
+                    } else {
+                        first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            one.notify();
+                        }))
+                        .err();
+                    }
+                }
+                if let Some(panic) = first {
+                    std::panic::resume_unwind(panic);
+                }
+            }
         }
     }
 }
@@ -665,7 +720,7 @@ impl Wakes {
 impl Drop for Wakes {
     #[inline(always)]
     fn drop(&mut self) {
-        if !matches!(self, Self::None) {
+        if !self.is_empty() {
             self.notify_cold();
         }
     }
@@ -698,7 +753,7 @@ struct FileMutex(Mutex<File>);
 impl FileMutex {
     #[inline(always)]
     fn lock(&self) -> FileLock<'_> {
-        FileLock(self.0.lock(), Wakes::None)
+        FileLock(self.0.lock(), Wakes::default())
     }
 }
 
@@ -730,7 +785,7 @@ impl DerefMut for FileLock<'_> {
 impl Drop for FileLock<'_> {
     #[inline(always)]
     fn drop(&mut self) {
-        if !matches!(self.0.turned.wakes, Wakes::None) {
+        if !self.0.turned.wakes.is_empty() {
             self.1 = std::mem::take(&mut self.0.turned.wakes);
         }
     }
@@ -1581,15 +1636,29 @@ impl File {
     #[inline(always)]
     fn tell(turned: &mut Told, ticket: &Ticket, id: u64) {
         if Arc::strong_count(&ticket.waiter) > 1 {
-            turned.wakes.push(Wakes::Waiter(Arc::clone(&ticket.waiter)));
+            turned
+                .wakes
+                .push(WakeOne::Waiter(Arc::clone(&ticket.waiter)));
         }
         if ticket.gateway != GatewayId::LOCAL {
             if let Some(place) = ticket.place(id) {
                 let list = turned.gateways.entry(ticket.gateway).or_default();
                 list.list(place);
-                turned.wakes.push(Wakes::Turned(Arc::clone(list)));
+                turned.wakes.push(WakeOne::Turned(Arc::clone(list)));
             }
         }
+    }
+
+    #[cfg(feature = "controller")]
+    #[cold]
+    #[inline(never)]
+    fn name_out(&mut self, gateway: GatewayId, lease: u64) -> bool {
+        let Some(turned) = self.turned.get(&gateway).filter(|t| t.name(lease)) else {
+            return false;
+        };
+        let turned = Arc::clone(turned);
+        self.turned.wakes.push(WakeOne::Turned(turned));
+        true
     }
 
     fn leave(&mut self, id: u64) -> Option<(Ticket, bool)> {
@@ -2371,8 +2440,7 @@ impl Tickets {
                 PutOut::Evicted(_) => {
                     #[cfg(feature = "controller")]
                     if let Some((gateway, lease)) = put_out::take_named() {
-                        let turned = self.file.lock().turned.get(&gateway).cloned();
-                        if !turned.is_some_and(|turned| turned.name(lease)) {
+                        if !self.file.lock().name_out(gateway, lease) {
                             self.tries.untold();
                         }
                     }
@@ -2839,7 +2907,7 @@ impl Tickets {
             ticket.place(id).filter(|_| own)
         };
         if turned.also(file.tickets.iter().filter_map(stands)) {
-            file.turned.wakes.push(Wakes::Turned(Arc::clone(&turned)));
+            file.turned.wakes.push(WakeOne::Turned(Arc::clone(&turned)));
         }
         turned
     }
@@ -2953,7 +3021,7 @@ impl Tickets {
                 if Arc::strong_count(&ticket.waiter) > 1 {
                     file.turned
                         .wakes
-                        .push(Wakes::Waiter(Arc::clone(&ticket.waiter)));
+                        .push(WakeOne::Waiter(Arc::clone(&ticket.waiter)));
                 }
                 ended += 1;
             }

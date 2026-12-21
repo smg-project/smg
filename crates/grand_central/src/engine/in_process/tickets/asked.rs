@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 
-use super::{unanswered, Terms, Wait, Waiter, UNANSWERED};
+use super::{unanswered, Terms, Wait, Waiter, Wakes, UNANSWERED};
 use crate::{
     engine::{
         decision::{Queue, ShedReason, ADMISSION, ADMISSION_CLOSED},
@@ -572,13 +572,14 @@ impl InProcess {
             held.iter().filter_map(waits).collect()
         };
         let count = closed.len();
+        let mut wakes = Wakes::default();
         for (id, link, waiter) in closed {
             if wired(id) {
                 link.lets_go_with(id, wire::ticket_released(id, ReleaseReason::Abandoned));
             } else {
                 let_go(&link, id);
             }
-            waiter.wake.notify_one();
+            wakes.push_waiter(waiter);
         }
         if !minted.is_empty() {
             let document = self.in_force();
@@ -586,6 +587,7 @@ impl InProcess {
                 ended(document.spec.engine(), mine, TicketEnd::Closed, now);
             }
         }
+        drop(wakes);
         count
     }
 
