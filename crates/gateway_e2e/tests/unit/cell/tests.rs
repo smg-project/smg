@@ -3552,6 +3552,80 @@ expect:
 }
 
 #[test]
+fn epd_refuses_per_request_encode_checks_after_held_send() {
+    let base = "
+shows: EPD sends around a held image send.
+workers:
+  - { name: e1, wire: grpc, role: encode }
+  - { name: p1, wire: grpc, role: prefill }
+  - { name: d1, wire: grpc, role: decode }
+script:
+  - send:
+      as: before
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,AA==\" } }
+  - send:
+      as: hold
+      open: true
+      held: true
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,BB==\" } }
+  - until:
+      metric: { name: smg_policy_admission_held, is: 1 }
+  - send:
+      as: after
+      count: 2
+      body:
+        model: mock-model
+        messages:
+          - role: user
+            content:
+              - { type: image_url, image_url: { url: \"data:image/png;base64,CC==\" } }
+expect:
+  - answers: { of: before, status: 200, worker: { e1: 2, d1: 2 }, in_turn: true }
+  - answers: { of: after, status: 200, worker: { d1: 2 } }
+";
+    parse(base).unwrap();
+
+    let pair_only = base
+        .replace("  - { name: e1, wire: grpc, role: encode }\n", "")
+        .replace("worker: { e1: 2, d1: 2 }", "worker: { d1: 2 }")
+        .replace(
+            "of: after, status: 200, worker: { d1: 2 }",
+            "of: after, status: 200, worker: { d1: 2 }, in_turn: true",
+        );
+    parse(&pair_only).unwrap();
+
+    let after_in_turn = base.replace(
+        "of: after, status: 200, worker: { d1: 2 }",
+        "of: after, status: 200, worker: { d1: 2 }, in_turn: true",
+    );
+    let after_encode_worker = base.replace(
+        "of: after, status: 200, worker: { d1: 2 }",
+        "of: after, status: 200, worker: { e1: 2, d1: 2 }",
+    );
+    let after_text_in_turn = after_in_turn.replace(
+        "      as: after\n      count: 2\n      body:\n        model: mock-model\n        messages:\n          - role: user\n            content:\n              - { type: image_url, image_url: { url: \"data:image/png;base64,CC==\" } }",
+        "      as: after\n      count: 2",
+    );
+
+    let want = "the send `after` reads each encoder's count around its requests, and the held requests of step 2 may reach an encoder at any time";
+    for text in [after_in_turn, after_encode_worker, after_text_in_turn] {
+        let got = refusal(&text);
+        assert!(got.contains(want), "expected `{want}`, got `{got}`");
+    }
+}
+
+#[test]
 fn send_cancel_parses_and_refuses_where_it_does_not_apply() {
     let cell = |send: &str| {
         format!(

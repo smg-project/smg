@@ -847,6 +847,14 @@ impl Cell {
                     ]) {
                         return Err(not_supported_yet(word)).with_context(at);
                     }
+                    if let Some(held) = held_at.filter(|&held| send_at[of] >= held) {
+                        ensure!(
+                            !(turn || names_encode),
+                            "{}: the send `{of}` reads each encoder's count around its requests, \
+                             and the held requests of step {held} may reach an encoder at any time",
+                            at()
+                        );
+                    }
                     ensure!(
                         !answers.took_ms.is_some_and(|bound| bound.holds_of_all()),
                         "{}: `took_ms` holds of every time",
