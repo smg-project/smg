@@ -36,7 +36,7 @@ The gateway's `G` holds the model's workers and its lists by role and protocol (
 The controller's `G` holds its lists by role alone, with the workers of every protocol in one list.
 
 The controller's holder lends each role's list with its cell (section 5.2) and with what its rows state of each worker (`Objects::lent`).
-It stages row facts on the writer thread so `Members::of` cuts each model generation before publication; `Objects::lent` is O(1), while stray writes and the fleet generation fall back lazily.
+It stages row facts on the writer thread so `Members::of` (and `Members::of_model` under `controller`) cuts each model generation before publication; `Objects::lent` is O(1), while stray writes and uncarried fleet generations fall back lazily.
 Each cell carries its role's routing summary, which the worker crate builds with the generation (`PoolRoutingSummary::by_worker_type`): no request builds one.
 A list that leaves a member out is lent with no summary, and the engine asks its workers.
 

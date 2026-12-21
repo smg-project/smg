@@ -1,4 +1,5 @@
 mod breaker;
+mod ended;
 mod kept_stages;
 mod lease_on_file;
 mod pair_on_file;
@@ -31,6 +32,7 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::{holder, ready},
+            frame_loads::tests::silent,
             gateways::tests::lease,
         },
         proto::{
@@ -1342,7 +1344,7 @@ fn a_stage_that_panics_at_a_dispatch_leaves_the_send_counted_and_the_pin_moved()
 fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    tells(&store, &objects);
+    tells(&store, &objects, silent());
     let t0 = Instant::now();
     let left = ready(
         &store,
@@ -1381,7 +1383,7 @@ fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
 fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stands() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    tells(&store, &objects);
+    tells(&store, &objects, silent());
     let t0 = Instant::now();
     let [prefill, stays, left] = ["p", "a", "b"].map(|key| {
         ready(
@@ -1421,7 +1423,7 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
 fn a_pair_filed_again_counts_its_decode_at_the_issue_told_again() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    tells(&store, &objects);
+    tells(&store, &objects, silent());
     let t0 = Instant::now();
     let [prefill, decode] = ["p", "a"].map(|key| {
         ready(
@@ -1458,7 +1460,7 @@ fn a_pair_filed_again_counts_its_decode_at_the_issue_told_again() {
 fn a_single_filed_again_is_counted_at_the_dispatch_that_filed_it_whatever_its_issue_counted() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    tells(&store, &objects);
+    tells(&store, &objects, silent());
     let t0 = Instant::now();
     let served = ready(
         &store,

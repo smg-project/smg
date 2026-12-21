@@ -32,7 +32,7 @@ No filter takes a parameter under its bare name.
   Even when every prefill is overloaded, the decode profile keeps its overload check if any eligible partner of the chosen prefill passes.
 - Under a steering policy with `has-capacity`, admission waits if every compatible prefill is overloaded and out of slots.
   The prefill picker takes no turn while the request waits.
-- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 `worker_overload_protection_shed`, with `Retry-After`.
+- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 (or `refusal.status`) `worker_overload_protection_shed`, with `Retry-After` and any `refusal.headers` of the refusing profile.
 - The binding's older `overload.shed_when_all_vetoed: true` refuses the same way.
   A profile that writes `false` conflicts with that setting.
 - The binding's own profiles, its canary and every profile a request can name share one rule.

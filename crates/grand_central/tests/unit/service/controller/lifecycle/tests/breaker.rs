@@ -21,7 +21,10 @@ use super::{
 use crate::{
     engine::view::{Role, WireModes, WorkerId},
     service::{
-        controller::decision_slots::tests::{holder, ready},
+        controller::{
+            decision_slots::tests::{holder, ready},
+            frame_loads::tests::silent,
+        },
         proto::{self, completed::Class},
     },
     store::{Hand, LeaseState, MemoryStore},
@@ -39,7 +42,10 @@ const CLOSE_ID: u64 = CLOSE as u64;
 fn bed() -> (Arc<MemoryStore>, Arc<Objects<Members>>, [WorkerId; 2]) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    assert!(tells(&store, &objects), "the store's first word is kept");
+    assert!(
+        tells(&store, &objects, silent()),
+        "the store's first word is kept"
+    );
     let workers = ["a", "b"].map(|key| {
         ready(
             &store,
