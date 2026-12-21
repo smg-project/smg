@@ -357,11 +357,30 @@ fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
     short_expected.sort_unstable();
     assert_eq!(kept, short_expected);
 
+    // Cap 2 fills `kept` with depths 2 and 3, so raising the cut keeps `nums[0]` while `nums[8]` joins.
+    for (pick, tie) in [(0u32, nums[1]), (1u32, nums[8])] {
+        let mut asked = Vec::new();
+        let mut ask = |n: u32| {
+            asked.push(n);
+            pick
+        };
+        index.deepest_into(&[11, 22, 33], 4, &short_mask, 2, &mut ask, &mut kept);
+        assert_eq!(kept, [(nums[0], 3), (tie, 2)]);
+        assert_eq!(asked, [2], "drawn between the two depth-2 workers");
+    }
+
     let all_mask = mask_of(&nums);
     let mut winners = Vec::with_capacity(deepest_ids.len());
     for pick in 0..4u32 {
         let mut one = Vec::new();
-        index.deepest_into(&[11, 22, 33], 4, &all_mask, 1, &mut |_| pick, &mut one);
+        let mut asked = Vec::new();
+        let mut draw = |n: u32| {
+            assert_eq!(n, 4, "drawn among the four depth-3 workers");
+            asked.push(n);
+            pick
+        };
+        index.deepest_into(&[11, 22, 33], 4, &all_mask, 1, &mut draw, &mut one);
+        assert_eq!(asked, [4]);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].1, 3);
         assert!(
@@ -582,11 +601,19 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
     remove_one(rows[0], 4, 2, 33);
     assert!(index.holds_a_block());
 
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let started = Barrier::new(2);
     let done = AtomicBool::new(false);
     let reads = AtomicUsize::new(0);
     let (mut seq0, mut seq8) = (4u64, 0u64);
     std::thread::scope(|scope| {
+        let _stop = Stop(&done);
         scope.spawn(|| {
             started.wait();
             loop {
@@ -615,9 +642,80 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
             seq8 += 1;
             remove_one(rows[8], seq8, seq8 - 1, 44);
         }
-        done.store(true, Ordering::Release);
     });
     assert!(reads.load(Ordering::Relaxed) > 0);
+    assert!(index.holds_a_block());
+
+    let started = Barrier::new(3);
+    let done = AtomicBool::new(false);
+    let concurrent_reads = AtomicUsize::new(0);
+    let turn = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let _stop = Stop(&done);
+        scope.spawn(|| {
+            let _stop = Stop(&done);
+            started.wait();
+            for step in 0..200usize {
+                while !done.load(Ordering::Acquire) && turn.load(Ordering::Acquire) != step * 3 {
+                    std::hint::spin_loop();
+                }
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+                seq8 += 1;
+                assert_eq!(
+                    stored_chain(&bed.tables, rows[8], seq8, &[44]),
+                    BatchOutcome::Applied
+                );
+                turn.store(step * 3 + 1, Ordering::Release);
+                while !done.load(Ordering::Acquire) && turn.load(Ordering::Acquire) != step * 3 + 2
+                {
+                    std::hint::spin_loop();
+                }
+                while !done.load(Ordering::Acquire) && index.worker_blocks(n0) == 0 {
+                    std::hint::spin_loop();
+                }
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+                seq8 += 1;
+                remove_one(rows[8], seq8, seq8 - 1, 44);
+                turn.store((step + 1) * 3, Ordering::Release);
+            }
+        });
+        scope.spawn(|| {
+            let _stop = Stop(&done);
+            started.wait();
+            loop {
+                assert!(index.holds_a_block());
+                concurrent_reads.fetch_add(1, Ordering::Relaxed);
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        started.wait();
+        for step in 0..200usize {
+            while !done.load(Ordering::Acquire) && turn.load(Ordering::Acquire) != step * 3 + 1 {
+                std::hint::spin_loop();
+            }
+            if done.load(Ordering::Acquire) {
+                break;
+            }
+            seq0 += 1;
+            clear_lane(rows[0], seq0);
+            turn.store(step * 3 + 2, Ordering::Release);
+            seq0 += 1;
+            assert_eq!(
+                stored_chain(&bed.tables, rows[0], seq0, &[11]),
+                BatchOutcome::Applied
+            );
+        }
+        while !done.load(Ordering::Acquire) && turn.load(Ordering::Acquire) != 200 * 3 {
+            std::hint::spin_loop();
+        }
+    });
+    assert!(concurrent_reads.load(Ordering::Relaxed) > 0);
     assert!(index.holds_a_block());
 
     seq0 += 1;
@@ -637,4 +735,317 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
     assert!(index.holds_a_block());
     bed.leaves(rows[8]);
     assert!(!index.holds_a_block());
+}
+
+#[test]
+fn cross_shard_prefix_handoff_never_false_misses() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    use kv_index::SequenceHash;
+    use smg_worker::kv_events::port::BatchFacts;
+
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let bed = Bed::new();
+    let rows: Vec<_> = (0..10usize)
+        .map(|at| bed.row(&format!("http://p{at}:8000"), MODEL))
+        .collect();
+    let index = bed.index();
+    let n0 = index.worker_number("http://p0:8000").expect("shard 0");
+    let n8 = index.worker_number("http://p8:8000").expect("shard 1");
+    assert!(n0 < 128 && (128..256).contains(&n8));
+
+    // Anchor both shards nonempty throughout the handoff.
+    assert_eq!(
+        stored_chain(&bed.tables, rows[1], 1, &[99]),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        stored_chain(&bed.tables, rows[9], 1, &[88]),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        stored_chain(&bed.tables, rows[0], 1, &[11, 22]),
+        BatchOutcome::Applied
+    );
+
+    let clear_lane = |row: WorkerId, seq: u64| {
+        let facts = BatchFacts {
+            sequence: seq,
+            ..BatchFacts::default()
+        };
+        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
+            let mut map = std::mem::take(lane.map());
+            lane.cleared(&mut map);
+            *lane.map() = map;
+        });
+        assert_eq!(outcome, BatchOutcome::Applied);
+    };
+    let remove_pair = |row: WorkerId, seq: u64, stored_seq: u64| {
+        let facts = BatchFacts {
+            sequence: seq,
+            ..BatchFacts::default()
+        };
+        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
+            let mut map = std::mem::take(lane.map());
+            lane.removed(
+                &[
+                    SequenceHash(1_000 * stored_seq + 11),
+                    SequenceHash(1_000 * stored_seq + 22),
+                ],
+                &mut map,
+            );
+            *lane.map() = map;
+        });
+        assert_eq!(outcome, BatchOutcome::Applied);
+    };
+
+    let mut both = vec![0u64; (n8 as usize + 1).div_ceil(64)];
+    both[n0 as usize / 64] |= 1u64 << (n0 % 64);
+    both[n8 as usize / 64] |= 1u64 << (n8 % 64);
+
+    let started = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let (mut seq0, mut seq8) = (1u64, 0u64);
+    std::thread::scope(|scope| {
+        let _stop = Stop(&done);
+        scope.spawn(|| {
+            started.wait();
+            let mut kept = Vec::new();
+            loop {
+                index.deepest_into(&[11, 22], 4, &both, 4, &mut |_| 0, &mut kept);
+                assert!(
+                    !kept.is_empty() && kept.iter().all(|&(_, d)| d == 2),
+                    "false miss during cross-shard prefix handoff: {kept:?}"
+                );
+                reads.fetch_add(1, Ordering::Relaxed);
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        started.wait();
+        for _ in 0..500 {
+            seq8 += 1;
+            assert_eq!(
+                stored_chain(&bed.tables, rows[8], seq8, &[11, 22]),
+                BatchOutcome::Applied
+            );
+            seq0 += 1;
+            clear_lane(rows[0], seq0);
+
+            seq0 += 1;
+            assert_eq!(
+                stored_chain(&bed.tables, rows[0], seq0, &[11, 22]),
+                BatchOutcome::Applied
+            );
+            seq8 += 1;
+            remove_pair(rows[8], seq8, seq8 - 1);
+        }
+    });
+    assert!(reads.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn deepest_sharded_retries_negative_probe_when_generation_changes() {
+    use kv_index::{
+        ChainBlockMap, ContentHash, GroupViews, SequenceHash, ShardedChainIndex, StoredBlock,
+    };
+
+    let index = ShardedChainIndex::new(2, 128);
+    let w0 = index.intern_worker_in(0, "w0").expect("w0");
+    let w1 = index.intern_worker_in(1, "w1").expect("w1");
+    let (mut m0, mut m1) = (ChainBlockMap::new(), ChainBlockMap::new());
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    };
+    index
+        .apply_stored(w0, &[blk(99)], None, &mut m0)
+        .expect("anchor shard 0");
+    index
+        .apply_stored(w1, &[blk(88)], None, &mut m1)
+        .expect("anchor shard 1");
+
+    let groups = GroupViews::new();
+    let both = [1u64, 0, 1u64, 0];
+    let mut kept = Vec::new();
+
+    let mut calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |_| {
+            calls += 1;
+            0
+        },
+        &[11, 22],
+        4,
+        &both,
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert!(kept.is_empty());
+    assert_eq!(calls, 4, "before + after across 2 shards with no retry");
+
+    let mut single_calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |_| {
+            single_calls += 1;
+            0
+        },
+        &[11, 22],
+        4,
+        &[1u64, 0],
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert!(kept.is_empty());
+    assert_eq!(single_calls, 0, "single shard skips generation checks");
+
+    let mut tick = 0u64;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |_| {
+            tick += 1;
+            tick
+        },
+        &[11, 22],
+        4,
+        &both,
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert!(kept.is_empty());
+    assert!(tick > 4, "retried and stopped at the attempt bound");
+
+    let mut handoff_calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |shard| {
+            handoff_calls += 1;
+            if handoff_calls == 4 && shard == 1 {
+                index
+                    .apply_stored(w0, &[blk(11), blk(22)], None, &mut m0)
+                    .expect("handoff store");
+                1
+            } else {
+                0
+            }
+        },
+        &[11, 22],
+        4,
+        &both,
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(0, 2)]);
+
+    // Retry from the `holding == 1` per-shard walk (prefix held on shard 1 outside `within`).
+    let w1_other = index.intern_worker_in(1, "w1_other").expect("w1_other");
+    let mut m1_other = ChainBlockMap::new();
+    index
+        .apply_stored(w1_other, &[blk(31), blk(32)], None, &mut m1_other)
+        .expect("outside within");
+    let mut walk_calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |shard| {
+            walk_calls += 1;
+            if walk_calls == 4 && shard == 1 {
+                index
+                    .apply_stored(w0, &[blk(31), blk(32)], None, &mut m0)
+                    .expect("walk handoff");
+                1
+            } else {
+                0
+            }
+        },
+        &[31, 32],
+        4,
+        &both,
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(0, 2)]);
+
+    // Retry from the `active == 0` empty-index path.
+    let empty_index = ShardedChainIndex::new(2, 128);
+    let ew0 = empty_index.intern_worker_in(0, "ew0").expect("ew0");
+    let mut em0 = ChainBlockMap::new();
+    let mut empty_calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &empty_index,
+        2,
+        &groups,
+        |shard| {
+            empty_calls += 1;
+            if empty_calls == 4 && shard == 1 {
+                empty_index
+                    .apply_stored(ew0, &[blk(41)], None, &mut em0)
+                    .expect("active-0 handoff");
+                1
+            } else {
+                0
+            }
+        },
+        &[41],
+        4,
+        &both,
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(0, 1)]);
+
+    // Retry from the `score_into` path when `groups` is non-empty.
+    let _ = groups.get_or_create(1);
+    let mut score_calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |shard| {
+            score_calls += 1;
+            if score_calls == 4 && shard == 1 {
+                index
+                    .apply_stored(w0, &[blk(51), blk(52)], None, &mut m0)
+                    .expect("score_into handoff");
+                1
+            } else {
+                0
+            }
+        },
+        &[51, 52],
+        4,
+        &both,
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(0, 2)]);
 }

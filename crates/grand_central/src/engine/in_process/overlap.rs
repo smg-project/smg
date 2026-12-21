@@ -171,105 +171,93 @@ pub fn deepest_within_groups(
 }
 
 #[cfg(feature = "controller")]
-const SHARDED_CUT_WORDS: usize = 16;
-
-#[cfg(feature = "controller")]
-struct TopCap<'a> {
-    cap: usize,
-    kept: &'a mut Vec<(u32, u32)>,
-    cut_depth: u32,
-    cut_count: u32,
-    cut_mask: u16,
-    cut_words: [u64; SHARDED_CUT_WORDS],
+#[derive(Default)]
+struct Cut {
+    depth: u32,
+    count: u32,
+    mask: u16,
+    words: [u64; 16],
 }
 
 #[cfg(feature = "controller")]
-impl TopCap<'_> {
-    fn new(cap: usize, kept: &mut Vec<(u32, u32)>) -> TopCap<'_> {
-        kept.clear();
-        TopCap {
-            cap,
-            kept,
-            cut_depth: 0,
-            cut_count: 0,
-            cut_mask: 0,
-            cut_words: [0; SHARDED_CUT_WORDS],
-        }
+impl Cut {
+    #[inline]
+    fn add(&mut self, worker: u32) {
+        let (i, bit) = (worker as usize / 64, 1u64 << (worker % 64));
+        self.count += u32::from(self.words[i] & bit == 0);
+        self.words[i] |= bit;
+        self.mask |= 1u16 << i;
     }
 
     #[inline]
-    fn add_cut(&mut self, worker: u32) {
-        let (idx, bit) = (worker as usize / 64, 1u64 << (worker % 64));
-        if self.cut_words[idx] & bit == 0 {
-            self.cut_words[idx] |= bit;
-            self.cut_mask |= 1u16 << idx;
-            self.cut_count += 1;
-        }
-    }
-
-    fn raise_cut(&mut self) {
-        let Some(min_depth) = self.kept.iter().map(|&(_, depth)| depth).min() else {
-            return;
-        };
-        self.cut_words = [0; SHARDED_CUT_WORDS];
-        (self.cut_mask, self.cut_count, self.cut_depth) = (0, 0, min_depth);
-        let mut write = 0;
-        for read in 0..self.kept.len() {
-            let (worker, depth) = self.kept[read];
-            if depth == min_depth {
-                self.add_cut(worker);
-            } else {
-                self.kept[write] = (worker, depth);
-                write += 1;
-            }
-        }
-        self.kept.truncate(write);
-    }
-
-    #[inline]
-    fn record(&mut self, bounded: bool, worker: u32, depth: u32) {
+    fn record(
+        &mut self,
+        bounded: bool,
+        kept: &mut Vec<(u32, u32)>,
+        cap: usize,
+        w: u32,
+        depth: u32,
+    ) {
         if !bounded {
-            self.kept.push((worker, depth));
-            return;
-        }
-        if depth > self.cut_depth {
-            self.kept.push((worker, depth));
-            if self.kept.len() == self.cap {
-                self.raise_cut();
+            kept.push((w, depth));
+        } else if depth > self.depth {
+            kept.push((w, depth));
+            if kept.len() == cap {
+                let min = kept.iter().map(|&(_, d)| d).min().unwrap_or(0);
+                self.words = [0; 16];
+                (self.mask, self.count, self.depth) = (0, 0, min);
+                kept.retain(|&(id, d)| {
+                    if d == min {
+                        self.add(id);
+                    }
+                    d != min
+                });
             }
-        } else if depth == self.cut_depth && depth != 0 {
-            self.add_cut(worker);
+        } else if depth == self.depth && depth != 0 {
+            self.add(w);
         }
     }
 
-    fn finish(mut self, below: &mut dyn FnMut(u32) -> u32) {
-        let room = self.cap.saturating_sub(self.kept.len());
-        let draw = self.cut_count as usize > room;
-        for _ in 0..room.min(self.cut_count as usize) {
-            let mut nth = if draw && self.cut_count > 1 {
-                below(self.cut_count).min(self.cut_count - 1)
-            } else {
-                0
-            };
-            let mut mask = self.cut_mask;
+    fn finish(mut self, kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u32) -> u32) {
+        let room = cap.saturating_sub(kept.len());
+        let draw = self.count as usize > room;
+        for _ in 0..room.min(self.count as usize) {
+            let mut nth = 0;
+            if draw {
+                nth = below(self.count).min(self.count - 1);
+            }
+            let mut mask = self.mask;
             while mask != 0 {
-                let idx = mask.trailing_zeros() as usize;
+                let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let word = self.cut_words[idx];
-                let ones = word.count_ones();
-                if nth < ones {
-                    let bit = (0..nth).fold(word, |w, _| w & (w - 1)).trailing_zeros();
-                    let next = word & !(1u64 << bit);
-                    self.cut_words[idx] = next;
-                    self.cut_mask &= !(u16::from(next == 0) << idx);
-                    self.cut_count -= 1;
-                    self.kept.push(((idx * 64) as u32 + bit, self.cut_depth));
-                    break;
+                let (word, ones) = (self.words[i], self.words[i].count_ones());
+                if nth >= ones {
+                    nth -= ones;
+                    continue;
                 }
-                nth -= ones;
+                let bit = (0..nth).fold(word, |w, _| w & (w - 1)).trailing_zeros();
+                self.words[i] = word & !(1u64 << bit);
+                self.mask &= !(u16::from(self.words[i] == 0) << i);
+                self.count -= 1;
+                kept.push(((i * 64) as u32 + bit, self.depth));
+                break;
             }
         }
     }
+}
+
+#[cfg(feature = "controller")]
+fn load_gens(gens: &mut [u64; 64], mut mask: u64, gen_of: &mut impl FnMut(usize) -> u64) -> bool {
+    use std::sync::atomic::fence;
+    fence(Ordering::Acquire);
+    let mut changed = false;
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let now = gen_of(s);
+        changed |= mem::replace(&mut gens[s], now) != now;
+    }
+    changed
 }
 
 /// [`deepest_within_groups`] over a sharded index whose caller numbers workers densely: worker
@@ -279,13 +267,14 @@ impl TopCap<'_> {
 #[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the lookup's own arguments, beside the sharded index and its groups"
+    reason = "lookup arguments beside sharded index and gens"
 )]
 pub(crate) fn deepest_sharded_within_groups(
     index: &kv_index::ShardedChainIndex,
     words_per_shard: usize,
     groups: &GroupViews,
-    block_hashes: &[u64],
+    mut shard_gen: impl FnMut(usize) -> u64,
+    hashes: &[u64],
     block_size: u32,
     within: &[u64],
     cap: usize,
@@ -293,95 +282,99 @@ pub(crate) fn deepest_sharded_within_groups(
     kept: &mut Vec<(u32, u32)>,
 ) {
     debug_assert!(words_per_shard > 0 && index.shards() <= 64);
-    let mut active = 0u64;
-    for shard in 0..index.shards().min(64) {
-        let base = shard * words_per_shard;
-        if base >= within.len() {
-            break;
-        }
-        let end = (base + words_per_shard).min(within.len());
-        if within[base..end].iter().any(|&word| word != 0) && !index.shard(shard).is_empty() {
-            active |= 1u64 << shard;
+    let shards = index.shards().min(64);
+    let mut within_mask = 0u64;
+    for (s, c) in within.chunks(words_per_shard).enumerate() {
+        if s < shards && c.iter().any(|&w| w != 0) {
+            within_mask |= 1u64 << s;
         }
     }
-    if active == 0 || cap == 0 || block_hashes.is_empty() {
+    if within_mask == 0 || cap == 0 || hashes.is_empty() {
         kept.clear();
         return;
     }
-    if groups.is_empty() {
-        let single = active.count_ones() == 1;
-        let holding = if single {
-            1
-        } else {
-            index.shards_holding_head(block_hashes[0])
-        };
-        if holding == 0 {
-            kept.clear();
-            return;
-        }
-        if holding == 1 {
-            let (mut mask, mut found, mut probe) = (active, false, Vec::new());
-            kept.clear();
-            while mask != 0 {
-                let shard = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let base = shard * words_per_shard;
-                let slice = &within[base..(base + words_per_shard).min(within.len())];
-                let (dst, want) = if found {
-                    (&mut probe, 1)
-                } else {
-                    (&mut *kept, cap)
-                };
-                index.shard(shard).deepest_into(
-                    block_hashes,
-                    |h| *h,
-                    slice,
-                    want,
-                    &mut *below,
-                    dst,
-                );
-                if found && !probe.is_empty() {
-                    found = false;
-                    break;
-                }
-                if !found && !kept.is_empty() {
-                    if base != 0 {
-                        let offset = (base * 64) as u32;
-                        kept.iter_mut().for_each(|(w, _)| *w += offset);
-                    }
-                    found = true;
-                }
-            }
-            if single || found || probe.is_empty() {
+    let multi = !within_mask.is_power_of_two();
+    let mut gens = [0u64; 64];
+    if multi {
+        load_gens(&mut gens, within_mask, &mut shard_gen);
+    }
+    let mut pass = |active: u64, kept: &mut Vec<(u32, u32)>| {
+        if groups.is_empty() {
+            let holding = if active.is_power_of_two() {
+                1
+            } else {
+                index.shards_holding_head(hashes[0])
+            };
+            if holding == 0 {
                 return;
             }
-        }
-    }
-    let use_top = groups.is_empty() && within.len() <= SHARDED_CUT_WORDS;
-    let mut top = TopCap::new(cap, kept);
-    let mut mask = active;
-    while mask != 0 {
-        let shard = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let base = shard * words_per_shard;
-        let slice = &within[base..(base + words_per_shard).min(within.len())];
-        let offset = (base * 64) as u32;
-        index.shard(shard).score_into(
-            block_hashes,
-            |h| *h,
-            false,
-            |local, depth| {
-                if is_set(slice, local as usize) {
-                    top.record(use_top, offset + local, depth);
+            if holding == 1 {
+                let (mut mask, mut found, mut probe) = (active, false, Vec::new());
+                while mask != 0 {
+                    let s = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let base = s * words_per_shard;
+                    let slice = &within[base..(base + words_per_shard).min(within.len())];
+                    let (dst, want) = if found {
+                        (&mut probe, 1)
+                    } else {
+                        (&mut *kept, cap)
+                    };
+                    let shard = index.shard(s);
+                    shard.deepest_into(hashes, |h| *h, slice, want, &mut *below, dst);
+                    if !probe.is_empty() {
+                        break;
+                    }
+                    if !found && !kept.is_empty() {
+                        kept.iter_mut().for_each(|(w, _)| *w += (base * 64) as u32);
+                        found = true;
+                    }
                 }
-            },
-        );
-    }
-    if use_top {
-        top.finish(below);
-    } else {
-        let groups = (!groups.is_empty()).then_some(groups);
-        keep_within_groups(groups, block_hashes, block_size, cap, below, kept);
+                if probe.is_empty() {
+                    return;
+                }
+            }
+        }
+        let use_top = groups.is_empty() && within.len() <= 16;
+        let mut cut = Cut::default();
+        kept.clear();
+        let mut mask = active;
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let base = s * words_per_shard;
+            let slice = &within[base..(base + words_per_shard).min(within.len())];
+            let off = (base * 64) as u32;
+            let mut on_hit = |local, depth| {
+                if is_set(slice, local as usize) {
+                    cut.record(use_top, kept, cap, off + local, depth);
+                }
+            };
+            index
+                .shard(s)
+                .score_into(hashes, |h| *h, false, &mut on_hit);
+        }
+        if use_top {
+            cut.finish(kept, cap, below);
+        } else {
+            let g = (!groups.is_empty()).then_some(groups);
+            keep_within_groups(g, hashes, block_size, cap, below, kept);
+        }
+    };
+    for _ in 0..16 {
+        let (mut active, mut mask) = (0u64, within_mask);
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            active |= u64::from(!index.shard(s).is_empty()) << s;
+        }
+        kept.clear();
+        if active != 0 {
+            pass(active, kept);
+        }
+        if !kept.is_empty() || !multi || !load_gens(&mut gens, within_mask, &mut shard_gen) {
+            return;
+        }
     }
 }
 

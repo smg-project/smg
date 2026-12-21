@@ -1857,3 +1857,49 @@ fn pick_shard_follows_band_and_least_loaded_order() {
         );
     }
 }
+
+#[test]
+fn dense_sharded_tracks_nonempty_and_shard_gens() {
+    use kv_index::ContentHash;
+
+    let sharded = super::Index::new().chain;
+    let w0 = sharded.intern_worker("w0").expect("w0");
+    let mut map = ChainBlockMap::new();
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    };
+    assert!(sharded.is_empty());
+    assert_eq!(sharded.shard_gen(0), 0);
+
+    sharded.apply_removed(w0, &[SequenceHash(9)], &mut map);
+    sharded.apply_cleared(w0, &mut map);
+    assert!(sharded.is_empty());
+    assert_eq!(sharded.shard_gen(0), 0);
+
+    sharded
+        .apply_stored(w0, &[], None, &mut map)
+        .expect("empty store");
+    assert!(sharded.is_empty());
+    assert_eq!(sharded.shard_gen(0), 0);
+
+    sharded
+        .apply_stored(w0, &[blk(1)], None, &mut map)
+        .expect("first store");
+    assert!(!sharded.is_empty());
+    assert_eq!(sharded.shard_gen(0), 0);
+
+    sharded
+        .apply_stored(w0, &[blk(2)], None, &mut map)
+        .expect("second store");
+    assert_eq!(sharded.shard_gen(0), 1);
+
+    sharded.apply_removed(w0, &[SequenceHash(2)], &mut map);
+    assert!(!sharded.is_empty());
+    assert_eq!(sharded.shard_gen(0), 2);
+
+    sharded.apply_cleared(w0, &mut map);
+    assert!(sharded.is_empty());
+    assert_eq!(sharded.shard_gen(0), 3);
+    assert_eq!(sharded.shard_gen(1), 0);
+}

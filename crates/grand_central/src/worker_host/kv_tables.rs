@@ -40,7 +40,10 @@ const SHARD_WORKERS: usize = INDEX_WORKERS / INDEX_SHARDS;
 const WORDS_PER_SHARD: usize = SHARD_WORKERS / 64;
 const SHARD_BAND: usize = 8;
 const _: () = assert!(
-    INDEX_WORKERS == INDEX_SHARDS * SHARD_WORKERS && WORDS_PER_SHARD == 2 && INDEX_SHARDS <= 64
+    INDEX_WORKERS == INDEX_SHARDS * SHARD_WORKERS
+        && SHARD_WORKERS == WORDS_PER_SHARD * 64
+        && WORDS_PER_SHARD == 2
+        && INDEX_SHARDS <= 64
 );
 
 fn to_sharded(dense: u32) -> Option<u32> {
@@ -53,23 +56,22 @@ fn from_sharded(id: u32) -> u32 {
 }
 
 fn pick_shard(live: &[u64; INDEX_WORKERS / 64]) -> Option<usize> {
-    let count = |s: usize| -> usize {
-        let base = s * WORDS_PER_SHARD;
-        (live[base].count_ones() + live[base + 1].count_ones()) as usize
-    };
-    (0..INDEX_SHARDS)
-        .find(|&s| count(s) < SHARD_BAND)
-        .or_else(|| {
-            (0..INDEX_SHARDS)
-                .filter(|&s| count(s) < SHARD_WORKERS)
-                .min_by_key(|&s| count(s))
-        })
+    let n = |s: usize| (live[s * 2].count_ones() + live[s * 2 + 1].count_ones()) as usize;
+    (0..INDEX_SHARDS).find(|&s| n(s) < SHARD_BAND).or_else(|| {
+        (0..INDEX_SHARDS)
+            .filter(|&s| n(s) < SHARD_WORKERS)
+            .min_by_key(|&s| n(s))
+    })
 }
+
+#[repr(align(64))]
+struct ShardGen(AtomicU64);
 
 struct DenseSharded {
     index: ShardedChainIndex,
     live: Mutex<[u64; INDEX_WORKERS / 64]>,
     nonempty_workers: AtomicU32,
+    gens: [ShardGen; INDEX_SHARDS],
 }
 
 impl DenseSharded {
@@ -78,21 +80,25 @@ impl DenseSharded {
         if let Some(id) = self.index.worker_id(name) {
             return Some(from_sharded(id));
         }
-        let shard = pick_shard(&live)?;
-        let id = self.index.intern_worker_in(shard, name).ok()?;
-        let dense = from_sharded(id);
+        let dense = from_sharded(self.index.intern_worker_in(pick_shard(&live)?, name).ok()?);
         live[dense as usize / 64] |= 1u64 << (dense % 64);
         Some(dense)
     }
 
-    fn track_blocks<R>(&self, worker: u32, op: impl FnOnce(u32) -> R) -> Option<R> {
+    fn track_blocks<R>(&self, worker: u32, stores: bool, op: impl FnOnce(u32) -> R) -> Option<R> {
         let id = to_sharded(worker)?;
         let had = self.index.worker_block_count(id) != 0;
+        // Count a first block before it lands and uncount a last one after it leaves; bump the
+        // shard generation before any op that can drop a block so cross-shard handoffs retry.
+        if had {
+            self.gens[ShardedChainIndex::shard_of(id)]
+                .0
+                .fetch_add(1, Ordering::AcqRel);
+        } else if stores {
+            self.nonempty_workers.fetch_add(1, Ordering::AcqRel);
+        }
         let out = op(id);
-        let has = self.index.worker_block_count(id) != 0;
-        if !had && has {
-            self.nonempty_workers.fetch_add(1, Ordering::Release);
-        } else if had && !has {
+        if (had || stores) && self.index.worker_block_count(id) == 0 {
             self.nonempty_workers.fetch_sub(1, Ordering::Release);
         }
         Some(out)
@@ -100,45 +106,46 @@ impl DenseSharded {
 
     fn apply_stored(
         &self,
-        worker: u32,
+        w: u32,
         blocks: &[StoredBlock],
         parent: Option<SequenceHash>,
         map: &mut ChainBlockMap,
     ) -> Result<(), ApplyError> {
-        self.track_blocks(worker, |id| {
-            self.index.apply_stored(id, blocks, parent, map)
-        })
-        .unwrap_or(Err(ApplyError::WorkerNotTracked))
+        let op = |id| self.index.apply_stored(id, blocks, parent, map);
+        self.track_blocks(w, !blocks.is_empty(), op)
+            .unwrap_or(Err(ApplyError::WorkerNotTracked))
     }
 
-    fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        self.track_blocks(worker, |id| self.index.apply_removed(id, hashes, map));
+    fn apply_removed(&self, w: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
+        self.track_blocks(w, false, |id| self.index.apply_removed(id, hashes, map));
     }
 
     fn apply_cleared(&self, worker: u32, map: &mut ChainBlockMap) {
-        self.track_blocks(worker, |id| self.index.apply_cleared(id, map));
+        self.track_blocks(worker, false, |id| self.index.apply_cleared(id, map));
     }
 
     fn remove_worker(&self, worker: u32, mut map: ChainBlockMap) {
-        let Some(id) = to_sharded(worker) else {
-            return;
-        };
-        // Cleared ahead of `live` so bulk block removal never holds the leaf lock.
-        self.apply_cleared(worker, &mut map);
-        let mut live = self.live.lock();
-        self.index.remove_worker(id, map);
-        live[worker as usize / 64] &= !(1u64 << (worker % 64));
+        if let Some(id) = to_sharded(worker) {
+            // Cleared ahead of `live` so bulk block removal never holds the leaf lock.
+            self.apply_cleared(worker, &mut map);
+            let mut live = self.live.lock();
+            self.index.remove_worker(id, map);
+            live[worker as usize / 64] &= !(1u64 << (worker % 64));
+        }
     }
 
     fn worker_block_count(&self, worker: u32) -> usize {
         to_sharded(worker).map_or(0, |id| self.index.worker_block_count(id))
     }
 
+    #[cfg(any(feature = "controller", test))]
+    fn shard_gen(&self, shard: usize) -> u64 {
+        self.gens[shard].0.load(Ordering::Acquire)
+    }
+
     #[cfg(feature = "controller")]
     fn ids_reused(&self) -> u64 {
-        (0..INDEX_SHARDS)
-            .map(|s| self.index.shard(s).ids_reused())
-            .sum()
+        (0..INDEX_SHARDS).fold(0, |n, s| n + self.index.shard(s).ids_reused())
     }
 
     #[cfg(any(feature = "controller", test))]
@@ -394,6 +401,7 @@ impl Index {
                 index: ShardedChainIndex::new(INDEX_SHARDS, SHARD_WORKERS),
                 live: Mutex::new([0u64; INDEX_WORKERS / 64]),
                 nonempty_workers: AtomicU32::new(0),
+                gens: array::from_fn(|_| ShardGen(AtomicU64::new(0))),
             },
             groups: GroupViews::new(),
         }
@@ -446,6 +454,7 @@ impl LentIndex {
             &self.index.chain.index,
             WORDS_PER_SHARD,
             &self.index.groups,
+            |s| self.index.chain.shard_gen(s),
             block_hashes,
             block_size,
             within,
