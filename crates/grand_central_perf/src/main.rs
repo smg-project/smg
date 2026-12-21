@@ -346,10 +346,7 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Run(cmd) => {
             let (settings, gates) = prepare_run(&cmd)?;
             let bars = cmd.bars.as_deref().map_or_else(Bars::builtin, Bars::load)?;
-            let growth = cmd
-                .growth
-                .as_deref()
-                .map_or_else(Growth::builtin, Growth::load)?;
+            let growth = Growth::load_for_run(cmd.growth.as_deref(), &settings.head.table)?;
             run_cells_loaded(&settings, &gates, &bars, &growth)
         }
         Cmd::Report(cmd) => run_report(&cmd),
