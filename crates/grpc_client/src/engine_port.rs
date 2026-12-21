@@ -17,10 +17,7 @@ use crate::{
         connect_channel_with_timeout, connect_channel_with_tls, Channel, GrpcTlsConfig,
         DEFAULT_CONNECT_TIMEOUT,
     },
-    common_proto::{
-        FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest,
-        SubscribeKvEventsRequest,
-    },
+    common_proto::{FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest},
     engine_labels::{ModelInfo, ServerInfo},
     engine_load::LOAD_SECTIONS,
     trtllm_service, MlxEngineClient, NoopTraceInjector, SglangSchedulerClient,
@@ -29,15 +26,6 @@ use crate::{
 
 fn load_sections() -> Vec<String> {
     LOAD_SECTIONS.into_iter().map(String::from).collect()
-}
-
-fn kv_event_request(start_sequence_number: u64) -> SubscribeKvEventsRequest {
-    SubscribeKvEventsRequest {
-        start_sequence_number,
-        load_records_before_first_batch: true,
-        loads_only: false,
-        content_hashes_only: true,
-    }
 }
 
 fn profile_request(options: &ProfileOptions) -> StartProfileRequest {
@@ -265,8 +253,7 @@ impl EngineConnection for SglangSchedulerClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_request(kv_event_request(start_seq))
-            .await
+        self.subscribe_kv_events_asking(start_seq, true, true).await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -321,8 +308,7 @@ impl EngineConnection for VllmEngineClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_request(kv_event_request(start_seq))
-            .await
+        self.subscribe_kv_events_asking(start_seq, true, true).await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -375,8 +361,7 @@ impl EngineConnection for TrtllmServiceClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_request(kv_event_request(start_seq))
-            .await
+        self.subscribe_kv_events_asking(start_seq, true, true).await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -485,8 +470,7 @@ impl EngineConnection for TokenSpeedSchedulerClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_with_request(kv_event_request(start_seq))
-            .await
+        self.subscribe_kv_events_asking(start_seq, true, true).await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {

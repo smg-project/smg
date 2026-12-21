@@ -248,6 +248,284 @@ fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
     assert_eq!(window_sink.block_size("m"), Some(32));
 }
 
+#[test]
+fn in_batch_clear_still_learns_pre_clear_admitted_main_width() {
+    use smg_worker::kv_events::{batch_facts, port::BatchOutcome};
+
+    let store_ev = |id: u64, h: i64, c: &[u64], sz: u32, g: Option<u32>, kind: Option<&str>| {
+        common::KvCacheEvent {
+            event_id: id,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![h],
+                content_hashes: c.to_vec(),
+                block_size: sz,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: g,
+                kv_cache_spec_kind: kind.map(str::to_string),
+                ..Default::default()
+            })),
+        }
+    };
+    let clear_ev = |id: u64| common::KvCacheEvent {
+        event_id: id,
+        data: Some(kv_cache_event::Data::Cleared(common::KvCacheCleared {
+            ownership: None,
+        })),
+    };
+    let mk = |seq: u64, events: Vec<common::KvCacheEvent>| KvEventBatch {
+        sequence_number: seq,
+        events,
+        ..Default::default()
+    };
+
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    sink.set_block_size("m", 64);
+    let (feed, row_id) = sink
+        .open(Arc::clone(&index), "m", "grpc://w1:9000", None, None)
+        .expect("worker opens")
+        .into_feed();
+    let b1 = mk(
+        1,
+        vec![
+            store_ev(1, 1, &[0x11], 16, Some(0), Some("full_attention")),
+            clear_ev(2),
+            store_ev(3, 2, &[0x22], 0, Some(0), Some("full_attention")),
+        ],
+    );
+    assert_eq!(
+        feed.admit(row_id, 0, batch_facts(&b1), &b1),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(16));
+
+    let b2 = mk(
+        2,
+        vec![
+            store_ev(4, 3, &[0x33], 64, Some(1), Some("mamba")),
+            clear_ev(5),
+        ],
+    );
+    assert_eq!(
+        feed.admit(row_id, 0, batch_facts(&b2), &b2),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(16));
+
+    let b3 = mk(
+        3,
+        vec![
+            store_ev(6, 4, &[0x44], 32, Some(0), Some("full_attention")),
+            clear_ev(7),
+            store_ev(8, 5, &[0x55], 16, Some(0), Some("full_attention")),
+        ],
+    );
+    assert_eq!(
+        feed.admit(row_id, 0, batch_facts(&b3), &b3),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(32));
+
+    let win_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    win_sink.set_block_size("w", 64);
+    let (win_feed, win_row) = win_sink
+        .open(Arc::clone(&index), "w", "grpc://w2:9000", Some(0), None)
+        .expect("window worker opens")
+        .into_feed();
+    let bw = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![
+            store_ev(1, 10, &[0xaa], 32, Some(0), Some("sliding_window")),
+            clear_ev(2),
+            store_ev(3, 11, &[0xbb], 0, Some(0), Some("sliding_window")),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        win_feed.admit(win_row, 0, batch_facts(&bw), &bw),
+        BatchOutcome::Applied
+    );
+    assert_eq!(win_sink.block_size("w"), Some(32));
+
+    let inf_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (inf_feed, inf_row) = inf_sink
+        .open(Arc::clone(&index), "k", "grpc://w3:9000", None, None)
+        .expect("kindless worker opens")
+        .into_feed();
+    let bi1 = mk(1, vec![store_ev(1, 1, &[0x10], 16, Some(1), None)]);
+    let bi2 = mk(
+        2,
+        vec![
+            clear_ev(2),
+            store_ev(3, 1, &[0x10], 16, Some(0), Some("full_attention")),
+            store_ev(4, 1, &[], 64, Some(1), None),
+            store_ev(5, 2, &[0x20], 64, Some(1), None),
+            clear_ev(6),
+        ],
+    );
+    for b in [bi1, bi2] {
+        assert_eq!(
+            inf_feed.admit(inf_row, 0, batch_facts(&b), &b),
+            BatchOutcome::Applied
+        );
+    }
+    assert_eq!(inf_sink.block_size("k"), Some(16));
+}
+
+#[test]
+fn snapshot_abandoned_then_seq_zero_clear_keeps_shown_synced_and_learns_width() {
+    use smg_worker::kv_events::{
+        apply::GroupsShown,
+        batch_facts,
+        port::{BatchOutcome, ResyncReason},
+    };
+
+    let store_ev = |id: u64, h: i64, c: &[u64], sz: u32, g: u32| common::KvCacheEvent {
+        event_id: id,
+        data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+            block_hashes: vec![h],
+            content_hashes: c.to_vec(),
+            block_size: sz,
+            tier: Some(common::KvCacheTier::Device as i32),
+            group_idx: Some(g),
+            ..Default::default()
+        })),
+    };
+    let clear_ev = |id: u64| common::KvCacheEvent {
+        event_id: id,
+        data: Some(kv_cache_event::Data::Cleared(common::KvCacheCleared {
+            ownership: None,
+        })),
+    };
+
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (feed, row_id) = sink
+        .open(Arc::clone(&index), "m", "grpc://w-ab:9000", None, None)
+        .expect("worker opens")
+        .into_feed();
+    let wid = index.worker_id("grpc://w-ab:9000").expect("interned");
+
+    let snap0 = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        snapshot: Some(common::KvSnapshotChunk {
+            index: 0,
+            count: 2,
+            blocks: 1,
+            unknown_before: 0,
+        }),
+        events: vec![store_ev(1, 1, &[0x10], 16, 1)],
+        ..Default::default()
+    };
+    assert_eq!(
+        feed.admit(row_id, 0, batch_facts(&snap0), &snap0),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(16));
+
+    feed.resync(row_id, Some(0), ResyncReason::SnapshotAbandoned);
+
+    let live0 = KvEventBatch {
+        sequence_number: 0,
+        dp_rank: Some(0),
+        events: vec![
+            store_ev(2, 1, &[], 64, 1),
+            store_ev(3, 2, &[0x20], 32, 1),
+            clear_ev(4),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        feed.admit(row_id, 0, batch_facts(&live0), &live0),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(32));
+    assert!(index.groups().get(wid).is_none());
+    assert_eq!(sink.shown_for(row_id, -1), Some(GroupsShown::default()));
+
+    let live1 = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![store_ev(5, 3, &[0x30], 64, 1)],
+        ..Default::default()
+    };
+    assert_eq!(
+        feed.admit(row_id, 0, batch_facts(&live1), &live1),
+        BatchOutcome::Applied
+    );
+    assert_eq!(sink.block_size("m"), Some(64));
+    assert_eq!(index.current_size(), 1);
+    assert!(index.groups().get(wid).is_none());
+
+    let live_index = Arc::new(KvIndex::chain());
+    let live_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (live_feed, live_row) = live_sink
+        .open(Arc::clone(&live_index), "r", "grpc://w-re:9000", None, None)
+        .expect("worker opens")
+        .into_feed();
+    let live_wid = live_index.worker_id("grpc://w-re:9000").expect("interned");
+    let first0 = KvEventBatch {
+        sequence_number: 0,
+        dp_rank: Some(0),
+        events: vec![store_ev(1, 1, &[0x10], 16, 1)],
+        ..Default::default()
+    };
+    assert_eq!(
+        live_feed.admit(live_row, 0, batch_facts(&first0), &first0),
+        BatchOutcome::Applied
+    );
+    assert_eq!(live_sink.block_size("r"), Some(16));
+    assert_eq!(
+        live_feed.admit(live_row, 0, batch_facts(&live0), &live0),
+        BatchOutcome::Applied
+    );
+    assert_eq!(live_sink.block_size("r"), Some(16));
+    assert!(live_index.groups().get(live_wid).is_some());
+    assert_ne!(
+        live_sink.shown_for(live_row, -1),
+        Some(GroupsShown::default())
+    );
+
+    let st_index = Arc::new(KvIndex::chain());
+    let st_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (st_feed, st_row) = st_sink
+        .open(Arc::clone(&st_index), "s", "grpc://w-st:9000", None, None)
+        .expect("worker opens")
+        .into_feed();
+    let st_wid = st_index.worker_id("grpc://w-st:9000").expect("interned");
+    for (seq, rank) in [(5, 0), (5, 1), (1, 0)] {
+        let b = KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(rank),
+            events: vec![store_ev(seq, seq as i64, &[0x10], 16, 1)],
+            ..Default::default()
+        };
+        assert_eq!(
+            st_feed.admit(st_row, rank as u16, batch_facts(&b), &b),
+            BatchOutcome::Applied
+        );
+    }
+    let r1_seq0 = KvEventBatch {
+        sequence_number: 0,
+        dp_rank: Some(1),
+        events: vec![
+            store_ev(10, 1, &[], 64, 1),
+            store_ev(11, 2, &[0x20], 32, 1),
+            clear_ev(12),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        st_feed.admit(st_row, 1, batch_facts(&r1_seq0), &r1_seq0),
+        BatchOutcome::Applied
+    );
+    assert_eq!(st_sink.block_size("s"), Some(32));
+    assert!(st_index.groups().get(st_wid).is_none());
+    assert_eq!(st_sink.shown_for(st_row, -1), Some(GroupsShown::default()));
+}
+
 enum Subscribe {
     Hang,
     Unimplemented,
