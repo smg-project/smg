@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::HashMap, fmt};
 
-use serde::{de, Deserialize, Deserializer, Serialize};
+use serde::{de, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use validator::{Validate, ValidateArgs, ValidationError, ValidationErrors};
 
@@ -419,8 +419,9 @@ impl<'v_a> ValidateArgs<'v_a> for RerankRequest {
 /// score and `text` for the document (the Cohere-style and the
 /// embeddings-server contracts), and a document given as the `{text}`
 /// object.
+// `Serialize` is hand-written below; `skip_serializing_none` is retained for `JsonSchema`.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct RerankResult {
     /// Relevance score for the document
     #[serde(alias = "relevance_score")]
@@ -594,7 +595,8 @@ impl<'de> Deserialize<'de> for RerankWorkerResponse {
 }
 
 /// Rerank response containing sorted results
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct RerankResponse {
     /// Ranked results sorted by score (highest first)
     pub results: Vec<RerankResult>,
@@ -649,6 +651,74 @@ impl RerankResponse {
         for result in &mut self.results {
             result.document = None;
         }
+    }
+}
+
+// A distinct `SLOT` per field (0..=5 on RerankResponse, 10..=13 on RerankResult) gives each
+// `serialize_field` specialization a single caller so it inlines; reusing a slot undoes that.
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+struct SomeSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SomeSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(self.0)
+    }
+}
+
+impl Serialize for RerankResult {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            score,
+            document,
+            index,
+            meta_info,
+        } = self;
+        let len = 2 + usize::from(document.is_some()) + usize::from(meta_info.is_some());
+        let mut state = serializer.serialize_struct("RerankResult", len)?;
+        state.serialize_field("score", &SerSlot::<10, _>(score))?;
+        if let Some(doc) = document {
+            state.serialize_field("document", &SomeSlot::<11, str>(doc.as_str()))?;
+        } else {
+            state.skip_field("document")?;
+        }
+        state.serialize_field("index", &SerSlot::<12, _>(index))?;
+        if let Some(meta) = meta_info {
+            state.serialize_field("meta_info", &SomeSlot::<13, _>(meta))?;
+        } else {
+            state.skip_field("meta_info")?;
+        }
+        state.end()
+    }
+}
+
+impl Serialize for RerankResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            results,
+            model,
+            usage,
+            object,
+            id,
+            created,
+        } = self;
+        let mut state = serializer.serialize_struct("RerankResponse", 6)?;
+        state.serialize_field("results", &SerSlot::<0, [RerankResult]>(results.as_slice()))?;
+        state.serialize_field("model", &SerSlot::<1, str>(model.as_str()))?;
+        state.serialize_field("usage", &SerSlot::<2, _>(usage))?;
+        state.serialize_field("object", &SerSlot::<3, str>(object.as_str()))?;
+        state.serialize_field("id", &SerSlot::<4, _>(id))?;
+        state.serialize_field("created", &SerSlot::<5, _>(created))?;
+        state.end()
     }
 }
 

@@ -120,10 +120,6 @@ impl ChainIndex {
             loop {
                 let (run, coverage) = self.slab.run_and_coverage(run_id);
                 let (window, version) = run.snapshot();
-                if version & HOT_DIRECT != 0 {
-                    self.switch_hot_to_combined(run_id);
-                    continue;
-                }
                 if (version >> 32) as u32 != expected {
                     break;
                 }
@@ -135,6 +131,9 @@ impl ChainIndex {
                 let mut held = [0u64; MAX_WORDS];
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
+                }
+                if version & HOT_DIRECT != 0 {
+                    self.or_hot_cov(version, &mut held[..words]);
                 }
                 // A worker moving from a prefix to the whole run gains its bit before it loses its
                 // entry, so the coverage word is read again after the partial table and a bit seen
@@ -157,6 +156,9 @@ impl ChainIndex {
                     }
                     for (index, word) in held[..words].iter_mut().enumerate() {
                         *word |= coverage.word(index);
+                    }
+                    if version & HOT_DIRECT != 0 {
+                        self.or_hot_cov(version, &mut held[..words]);
                     }
                 }
                 let next = if position + matched < content_hashes.len() {

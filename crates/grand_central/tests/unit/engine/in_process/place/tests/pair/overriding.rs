@@ -159,8 +159,11 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
         let mut document = spec(&format!(
             r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }}, "sessions": "sticky""#
         ));
-        let rule =
-            format!(r#"{{ "sticky_header": "x-session-id", "inflight_cap": 65535{sides} }}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                .expect("a routing key"),
+        );
+        let rule = format!(r#"{{ "inflight_cap": 65535{sides} }}"#);
         document.set_rule(
             0,
             Some(serde_json::from_str(&rule).expect("a sessions rule")),

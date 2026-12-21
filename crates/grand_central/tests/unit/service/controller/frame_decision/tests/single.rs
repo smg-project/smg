@@ -1127,13 +1127,16 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
         let text = format!(
             r#"{{
               "apiVersion": "smg.policy/v1",
-              "view": {{ "headers": ["x-long", "x-short", "x-session", "x-user"] }},
+              "view": {{
+                "headers": ["x-session"],
+                "routing_key": {{ "sources": [{{ "header": "x-session" }}] }}
+              }},
               "profiles": {{ "cold": {cold}, "warm": {warm} }},
               "sessions": {{
-                "long": {{ "sticky_header": "x-long" }},
-                "short": {{ "sticky_header": "x-short" }},
-                "session": {{ "sticky_header": "x-session" }},
-                "user": {{ "sticky_header": "x-user" }}
+                "long": {{ "issue_session_id": true }},
+                "short": {{}},
+                "session": {{ "issue_session_id": true }},
+                "user": {{}}
               }},
               "bindings": [
                 {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {first} }},
@@ -1185,12 +1188,11 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
 
 #[test]
 fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
-    // A view with explicit key sources precludes a sessions rule that names its own header.
     let shaped = |ring: &str, range: &str, key: &str, rest: &str, behind: &str| {
         let rules = if rest.is_empty() {
             ""
         } else {
-            r#""sessions": { "sticky": { "sticky_header": "x-session" } },"#
+            r#""sessions": { "sticky": {} },"#
         };
         let text = format!(
             r#"{{
@@ -1229,8 +1231,8 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
         told("view.routing_key", key)
     );
     assert_eq!(
-        checked("", most, "", sticky, ""),
-        told("bindings[0].sessions", key)
+        checked("", most, keyed, sticky, ""),
+        told("view.routing_key", key)
     );
     assert_eq!(checked("", most, "", "", ""), Ok(()));
     let hashed = r#""score": [{ "consistent-hash": { "prefix_tokens": 256 } }],"#;

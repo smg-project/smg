@@ -30,7 +30,7 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
 
     let sessions = spec_with_rule(
         r#""profile":"p""#,
-        r#"{"sticky_header":"x-session-id","ttl_s":600,"assignment":"min_load"}"#,
+        r#"{"ttl_s":600,"assignment":"min_load"}"#,
     );
     let built = sessions
         .validate()
@@ -43,42 +43,17 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         "the rule's needs are the binding's phase needs"
     );
     assert_eq!(
-        spec_with_rule(r#""profile":"p""#, r#"{"sticky_header":"x-other"}"#)
-            .validate()
-            .err(),
-        Some(SpecError::HeaderNotAllowed {
-            path: "sessions.sticky.sticky_header".into(),
-            name: "x-other".into()
-        })
-    );
-    assert_eq!(
-        bad_field(&spec_with_rule(
-            r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","headers":["x-session-id"],"ttl_s":0}"#
-        )),
+        bad_field(&spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":0}"#)),
         "sessions.sticky.ttl_s"
     );
     assert_eq!(
-        bad_field(&spec_with_rule(
-            r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","headers":["x-request-id"]}"#
-        )),
-        "sessions.sticky.sticky_header"
-    );
-    assert_eq!(
-        bad_field(&spec_with_rule(
-            r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","inflight_cap":0}"#
-        )),
+        bad_field(&spec_with_rule(r#""profile":"p""#, r#"{"inflight_cap":0}"#)),
         "sessions.sticky.inflight_cap"
     );
     assert_eq!(
-        spec_with_rule(
-            r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}"#
-        )
-        .validate()
-        .err(),
+        spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":600,"sweep_s":4294967295}"#)
+            .validate()
+            .err(),
         Some(SpecError::BadField {
             path: "sessions.sticky.sweep_s".into(),
             value: "4294967295".into(),
@@ -86,15 +61,12 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         })
     );
     let rule = |sessions: &str| {
-        spec_with_rule(
-            r#""profile":"p""#,
-            &format!(r#"{{"sticky_header":"x-session-id",{sessions}}}"#),
-        )
-        .validate()
-        .expect("a sessions rule")
-        .binding("m", Phase::Single)
-        .and_then(|binding| binding.sessions)
-        .map(|rule| (rule.ttl_micros, rule.sweep_micros))
+        spec_with_rule(r#""profile":"p""#, &format!("{{{sessions}}}"))
+            .validate()
+            .expect("a sessions rule")
+            .binding("m", Phase::Single)
+            .and_then(|binding| binding.sessions)
+            .map(|rule| (rule.ttl_micros, rule.sweep_micros))
     };
     assert_eq!(
         rule(r#""ttl_s":4294967295,"sweep_s":4294967295"#),
@@ -108,22 +80,21 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
     assert_eq!(
         not_in_build(&spec_with_rule(
             r#""profile":"p""#,
-            r#"{"sticky_header":"x-session-id","issue_session_id":true}"#
+            r#"{"issue_session_id":true}"#
         )),
         (
             "sessions.sticky.issue_session_id".to_string(),
             "issuing a session id"
         )
     );
+    let mut no_key = spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":1}"#);
+    no_key.view.routing_key = None;
     assert_eq!(
-        spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":1}"#)
-            .validate()
-            .err(),
-        Some(SpecError::BadSessions {
-            index: 0,
-            rule: "sticky".into(),
-            name: "sticky_header",
-            reason: "named while the spec names no view.routing_key",
+        no_key.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].sessions".into(),
+            value: r#""sticky""#.into(),
+            reason: "left out while the spec names no view.routing_key",
         })
     );
 
@@ -525,29 +496,6 @@ fn a_routing_key_block_is_checked_in_shape() {
             .err()
     };
     assert_eq!(beside(r#"{"ttl_s":600}"#), None);
-    let spelled_twice = || {
-        Some(SpecError::BadField {
-            path: "sessions.sticky.sticky_header".into(),
-            value: "x-session-id".into(),
-            reason: "left out while the spec names view.routing_key",
-        })
-    };
-    assert_eq!(
-        beside(r#"{"sticky_header":"x-session-id"}"#),
-        spelled_twice()
-    );
-    let rule = r#"{"sticky_header":"x-session-id"}"#;
-    let mut unused = spec_with_session_sources(rule, r#"{"rid":true}"#);
-    unused.bindings[0].sessions = None;
-    assert_eq!(unused.validate().err(), spelled_twice());
-    assert_eq!(
-        beside(r#"{"headers":["x-session-id"]}"#),
-        Some(SpecError::BadField {
-            path: "sessions.sticky.headers".into(),
-            value: r#"["x-session-id"]"#.into(),
-            reason: "left out while the rule names no sticky_header",
-        })
-    );
 }
 
 #[test]
@@ -879,8 +827,8 @@ fn under_override_allowed_a_profile_needs_the_filter_where_the_binding_can_name_
                   sticky:\n    pick: manual\n";
     let rule = |sides: &str| {
         format!(
-            "view: {{ headers: [x-session-id] }}\nsessions:\n  \
-             sticky: {{ sticky_header: x-session-id, sides: {sides} }}\n"
+            "view: {{ headers: [x-session-id], routing_key: {{ sources: [{{ header: x-session-id }}] }} }}\nsessions:\n  \
+             sticky: {{ sides: {sides} }}\n"
         )
     };
     for (head, binding, profiles, refused) in [
@@ -938,8 +886,8 @@ fn the_names_a_binding_can_take_are_asked_of_the_submitted_document_once() {
         &extra,
     );
     let pair = yaml(
-        "view: { headers: [x-session-id] }\nsessions:\n  \
-         sticky: { sticky_header: x-session-id, sides: [prefill] }\n",
+        "view: { headers: [x-session-id], routing_key: { sources: [{ header: x-session-id }] } }\nsessions:\n  \
+         sticky: { sides: [prefill] }\n",
         &format!(
             "{{ plan: pd-pair, profile: {{ prefill: chat, decode: chat }}, sessions: sticky, {on} }}"
         ),

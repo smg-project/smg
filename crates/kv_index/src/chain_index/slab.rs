@@ -31,7 +31,8 @@ pub(super) struct Window {
 
 /// Reader-hot run header, kept separate from writer locks and fields.
 pub(super) struct Run {
-    /// Generation in the high half, seqlock in the low half: odd while an update is in flight.
+    /// Generation in bits 32..64, hot tag in bits 24..32 (`HOT_MASK | HOT_DIRECT`),
+    /// and a 24-bit wrapping seqlock in bits 0..24 (odd while an update is in flight).
     pub(super) version: AtomicU64,
     pub(super) start: AtomicU32,
     pub(super) block: AtomicU32,
@@ -154,8 +155,10 @@ impl Run {
         self.version.load(Ordering::Relaxed) == version
     }
 
+    /// Opens a seqlock step; callers must hold `meta` (load+store, wraps at 2^24 without carry).
     pub(super) fn begin_update(&self) {
-        // SeqCst against inserters' `inflight` and active writers' `active_runs`.
+        // SeqCst against inserters' `inflight` and active writers' `active_runs`; the Release
+        // fence orders the step's stores so a reader seeing any of them fails its version check.
         let v = self.version.load(Ordering::Relaxed);
         self.version
             .store((v & !SEQ_MASK) + ((v + 1) & SEQ_MASK), Ordering::SeqCst);
@@ -166,12 +169,14 @@ impl Run {
         self.end_update_flags(0, 0);
     }
 
+    /// Closes a seqlock step and updates bits 24..32; callers must hold `meta`.
     pub(super) fn end_update_flags(&self, clear: u64, set: u64) {
         let v = self.version.load(Ordering::Relaxed);
         let next = (v & !(SEQ_MASK + clear)) + set + ((v + 1) & SEQ_MASK);
         self.version.store(next, Ordering::Release);
     }
 
+    /// Advances the generation and resets the window; callers must hold `meta`.
     pub(super) fn reincarnate(
         &self,
         writer: &RunWriter,
@@ -450,7 +455,8 @@ impl RunSlab {
                     + words * size_of::<AtomicU64>()
                     + size_of::<OnceLock<Box<[AtomicU64]>>>()
             })
-            .sum()
+            .sum::<usize>()
+            + self.hot_bytes()
     }
 }
 

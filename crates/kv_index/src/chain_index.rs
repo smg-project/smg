@@ -18,10 +18,10 @@
 //! - A **lookup** walks from the root comparing the request's hashes against each run (one
 //!   compare loop per run) and ANDing the alive set with the run's coverage; a worker that drops
 //!   out scores the position where it dropped. Readers take no locks, allocate nothing but the
-//!   result map and write no memory: runs, hash arrays and child tables live in an arena
-//!   addressed by integer ids, and a run's window `(hash array, base, length, children)` is read
-//!   under a seqlock version checked again after the hashes, coverage and child entry are read,
-//!   so a split, growth, unlink or reuse of the run is atomic to a reader.
+//!   result map and write at most a relaxed mode hint on a hot run: runs, hash arrays and child
+//!   tables live in an arena addressed by integer ids, and a run's window `(hash array, base,
+//!   length, children)` is read under a seqlock version checked again after the hashes, coverage
+//!   and child entry are read, so a split, growth, unlink or reuse of the run is atomic.
 //! - **Writers** (the event lanes, one per engine worker) lock one run at a time, plus its
 //!   parent while unlinking an empty run. A decode extension of the worker's own leaf appends in
 //!   place. A split shares the hash array between prefix and suffix and leaves a forwarding
@@ -53,8 +53,8 @@
 //! no read into the index per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
-//! worker holding the chain, each rounded up to a size class (`array_class`) behind two header
-//! words, with about 12% slack: 16 bytes per distinct block when a run fills its class, about
+//! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
+//! one two-word header if the pair fits a chunk, else two: 16 bytes/block full, about
 //! 23 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
 //! table per branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
@@ -95,6 +95,7 @@ use crate::{
 
 mod arena;
 mod hot;
+mod pair;
 mod slab;
 #[cfg(test)]
 #[path = "../tests/unit/chain_index/tests.rs"]
@@ -202,6 +203,7 @@ pub struct ChainIndex {
     worker_blocks: Box<[CachePadded<AtomicUsize>]>,
     distinct_blocks: Box<[CachePadded<AtomicIsize>]>,
     active_runs: Box<[CachePadded<AtomicU32>]>,
+    hot_misses: [AtomicU64; 64],
     engine_conflicts: AtomicUsize,
     cap_refusals: AtomicUsize,
     landing_mismatches: AtomicUsize,
@@ -405,6 +407,7 @@ impl ChainIndex {
             active_runs: (0..max_workers)
                 .map(|_| CachePadded::new(AtomicU32::new(GONE)))
                 .collect(),
+            hot_misses: std::array::from_fn(|_| AtomicU64::new(0)),
             engine_conflicts: AtomicUsize::new(0),
             cap_refusals: AtomicUsize::new(0),
             landing_mismatches: AtomicUsize::new(0),
@@ -794,11 +797,6 @@ impl ChainIndex {
         loop {
             writer.inflight.fetch_add(1, Ordering::SeqCst);
             let version = run.version.load(Ordering::SeqCst);
-            if version & 1 == 1 {
-                writer.inflight.fetch_sub(1, Ordering::SeqCst);
-                std::hint::spin_loop();
-                continue;
-            }
             if version != planned {
                 writer.inflight.fetch_sub(1, Ordering::SeqCst);
                 return Claim::Changed;
@@ -855,8 +853,7 @@ impl ChainIndex {
         run.partials.store(NONE, Ordering::Relaxed);
         writer.forwards.store(NONE, Ordering::Relaxed);
         self.end_kill(run_id, run, v);
-        self.arena.array_release(block);
-        self.arena.array_release(engine);
+        self.arena.pair_release(block, engine);
         self.arena.free_partials(partials);
         self.arena.free_table(forwards);
         meta.dead = true;
@@ -867,29 +864,6 @@ impl ChainIndex {
     /// run's lock and reviving a dead id never waits on the dead id's lock.
     fn recycle(&self, freed: &mut FreedRuns) {
         freed.drain_into(|id| self.slab.free.push(id));
-    }
-
-    #[inline(always)]
-    fn has_cov(&self, cov: Coverage<'_>, v: u64, w: u32) -> bool {
-        self.slab
-            .hot_get(v)
-            .map_or_else(|| has(cov, w), |h| h.has(w))
-    }
-
-    #[inline(always)]
-    fn is_empty_cov(&self, cov: Coverage<'_>, v: u64) -> bool {
-        self.slab.hot_get(v).map_or_else(
-            || coverage_is_empty(cov, self.coverage_words()),
-            |h| h.witness.load(Ordering::Acquire) == GONE,
-        )
-    }
-
-    fn set_full(&self, id: u32, cov: Coverage<'_>, v: u64, w: u32, op: Flip) {
-        match (v & HOT_MASK != 0, op) {
-            (true, _) => self.hot_write_locked(id, w, op),
-            (false, Flip::Join) => set(cov, w),
-            (false, Flip::Leave) => clear(cov, w),
-        }
     }
 
     fn holding(&self, run_id: u32, worker: u32) -> Holding {
@@ -1132,12 +1106,10 @@ impl ChainIndex {
                 return Err(AtCap);
             };
             self.arena.array_retain(block);
-            self.arena.array_retain(engine);
             let (suffix, suffix_coverage) = self.slab.run_and_coverage(suffix_id);
-            if let Some(h) = self.slab.hot_get(v) {
-                h.copy_into(suffix_coverage, words, usize::MAX);
-            } else {
-                coverage.copy_into(suffix_coverage, words);
+            match self.slab.hot_get(v) {
+                Some(h) => h.copy_into(suffix_coverage, &self.slab, &self.interned_workers),
+                None => coverage.copy_into(suffix_coverage, words),
             }
             for &(_, child, _) in &moved {
                 self.slab
@@ -1418,19 +1390,13 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     }
                     let head = remaining[0].content_hash.0;
-                    // Nothing is published before all three are taken: at the end of the arena
+                    // Nothing is published until pair and run are taken: at the end of the arena
                     // or the slab the store is declined as at a cap, with what it took given back.
-                    let Some(block) = self.arena.alloc_array(
+                    let Some((block, engine)) = self.arena.alloc_pair(
                         remaining.iter().map(|stored| stored.content_hash.0),
+                        remaining.iter().map(|stored| stored.seq_hash.0),
                         capacity_for(remaining.len()),
                     ) else {
-                        return Walk::AtCap(0);
-                    };
-                    let Some(engine) = self.arena.alloc_array(
-                        remaining.iter().map(|stored| stored.seq_hash.0),
-                        self.arena.array_capacity(block),
-                    ) else {
-                        self.arena.array_release(block);
                         return Walk::AtCap(0);
                     };
                     let Some(new_id) = self.slab.alloc(
@@ -1446,8 +1412,7 @@ impl ChainIndex {
                             forwards: NONE,
                         },
                     ) else {
-                        self.arena.array_release(block);
-                        self.arena.array_release(engine);
+                        self.arena.pair_release(block, engine);
                         return Walk::AtCap(0);
                     };
                     set(self.slab.coverage(new_id), worker);
@@ -1507,7 +1472,10 @@ impl ChainIndex {
                     offset = 0;
                 }
                 Plan::Lock => {
-                    let mut meta = self.lock_run(run_id, writer);
+                    let mut meta = writer
+                        .meta
+                        .try_lock()
+                        .unwrap_or_else(|| self.lock_slow(run_id, writer, expected));
                     if meta.dead || run.generation() != expected || offset > run.len() {
                         return Walk::Restart;
                     }
@@ -1740,20 +1708,14 @@ impl ChainIndex {
             if !self.arena.array_fits(capacity_for(remaining.len())) {
                 return Err(AtCap);
             }
-            let block = self
+            let (block, engine) = self
                 .arena
-                .alloc_array(
+                .alloc_pair(
                     remaining.iter().map(|stored| stored.content_hash.0),
+                    remaining.iter().map(|stored| stored.seq_hash.0),
                     capacity_for(remaining.len()),
                 )
                 .ok_or(AtCap)?;
-            let Some(engine) = self.arena.alloc_array(
-                remaining.iter().map(|stored| stored.seq_hash.0),
-                self.arena.array_capacity(block),
-            ) else {
-                self.arena.array_release(block);
-                return Err(AtCap);
-            };
             let Some(new_id) = self.slab.alloc(
                 run.start() + offset,
                 run_id,
@@ -1767,8 +1729,7 @@ impl ChainIndex {
                     forwards: NONE,
                 },
             ) else {
-                self.arena.array_release(block);
-                self.arena.array_release(engine);
+                self.arena.pair_release(block, engine);
                 return Err(AtCap);
             };
             set(self.slab.coverage(new_id), worker);
@@ -1835,37 +1796,28 @@ impl ChainIndex {
         }
         let grown = len + blocks.len();
         let standing = self.arena.words(block + base as u32, len);
-        let new_block = self
+        let standing_engines = self.arena.words(engine + base as u32, len);
+        let (new_block, new_engine) = self
             .arena
-            .alloc_array(
+            .alloc_pair(
                 (0..grown).map(|at| match standing.get(at) {
                     Some(slot) => slot.load(Ordering::Relaxed),
                     None => blocks[at - len].content_hash.0,
                 }),
+                (0..grown).map(|at| match standing_engines.get(at) {
+                    Some(slot) => slot.load(Ordering::Relaxed),
+                    None => blocks[at - len].seq_hash.0,
+                }),
                 capacity_for(grown),
             )
             .ok_or(AtCap)?;
-        // The engine array must hold at least what the content array can: an in-place append
-        // claims room from the content array's header and writes both.
-        let standing = self.arena.words(engine + base as u32, len);
-        let Some(new_engine) = self.arena.alloc_array(
-            (0..grown).map(|at| match standing.get(at) {
-                Some(slot) => slot.load(Ordering::Relaxed),
-                None => blocks[at - len].seq_hash.0,
-            }),
-            self.arena.array_capacity(new_block),
-        ) else {
-            self.arena.array_release(new_block);
-            return Err(AtCap);
-        };
         run.begin_update();
         run.block.store(new_block, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
         writer.engine.store(new_engine, Ordering::Relaxed);
         run.len.store(grown as u32, Ordering::Release);
         run.end_update();
-        self.arena.array_release(block);
-        self.arena.array_release(engine);
+        self.arena.pair_release(block, engine);
         Ok(())
     }
 
@@ -1955,7 +1907,7 @@ impl ChainIndex {
         {
             return false;
         }
-        let mut meta = self.lock_run(run_id, writer);
+        let mut meta = writer.meta.lock();
         if meta.dead || generation.is_some_and(|expected| expected != run.generation()) {
             return false;
         }
@@ -1963,11 +1915,10 @@ impl ChainIndex {
         if forwards != NONE {
             reforward(&self.arena, forwards, offsets, work);
         }
-        let held = offsets.first().map_or(0, |_| self.held_by(run_id, worker));
-        if held == 0 {
+        if offsets.is_empty() || self.held_by(run_id, worker) == 0 {
             return false;
         }
-        let forgot = self.remove_ranges(worker, run_id, &mut meta, offsets, held);
+        let forgot = self.remove_ranges(worker, run_id, &mut meta, offsets);
         if !self.has_holders(run_id) && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(run_id, &mut meta, freed);
         }
@@ -1980,9 +1931,9 @@ impl ChainIndex {
         run_id: u32,
         meta: &mut RunMeta,
         offsets: &mut [u32],
-        mut held: usize,
     ) -> bool {
         offsets.sort_unstable();
+        let mut held = self.held_by(run_id, worker);
         // Contiguous ranges, highest first, so earlier ranges keep their offsets after the splits
         // a later range causes.
         // Sorted offsets: stop at `held`; `offset <= *high + 1` absorbs repeats too.

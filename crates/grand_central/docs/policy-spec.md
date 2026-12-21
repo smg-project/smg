@@ -514,11 +514,11 @@ At the scheduler's cap of tickets the next request is shed under `admission`.
 A request's priority picks its queue in `scheduler.queues` and plays no part in the order within it.
 Each queue's `size` and `timeout_ms` set its cap and longest wait.
 A queue at its `size` sheds the same way, while the other queues still take tickets.
-A queue's `reserved_share` keeps that share of each worker's ceiling free of the bands under the queue.
-For such a band a worker is overloaded at the band's own mark, while a request of the queue's bands is still placed.
+A queue's `limit_percent` is the percent of each worker's ceiling under which a request of its bands passes.
+What the queue leaves over that part stays free for the bands above, and no queue states more than the queue above it.
 
 A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band.
-No reserve holds such a ticket back: it is judged by each worker's whole ceiling.
+Such a ticket is judged by each worker's whole ceiling, whatever its queue's `limit_percent`.
 
 A queue that ages may also state `order`.
 Under `first-fit` the earliest ticket in the queue that fits one worker's remaining capacity goes where the queue's first one does not.
@@ -595,7 +595,7 @@ admissions:                          # at most 16
         - priority:                  # one whole number; unset = the top queue, one at most
           size:                      # required; the most tickets of the queue's bands
           timeout_ms:                # required; the longest that a ticket of the queue waits
-          reserved_share: 0          # the share of each worker's ceiling that the bands under the queue leave free
+          limit_percent: 100         # the percent of each worker's ceiling the queue's bands may fill
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
           can_preempt: false         # true only over a queue that writes preemptible: before_first_byte or always
@@ -682,7 +682,7 @@ A queue states what the scheduler keeps for the priorities it holds:
 | `priority` | The queue's priority, a signed 32-bit integer. The reader refuses a range here. | Unset: the top queue, holding every priority above the others (one queue at most) |
 | `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
-| `reserved_share` | The share of each worker's ceiling that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
+| `limit_percent` | The percent of each worker's ceiling under which those bands' requests pass, but for a starved ticket: a whole number, 1 to 100, at most that of the queue above. | `100` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower queue out. `true` only over a queue that writes a `preemptible` other than `never`. | `false` |
@@ -741,14 +741,16 @@ A queue states what the scheduler keeps for the priorities it holds:
 - Under a controller a queue's `size` is the fleet's, as the scheduler's cap is.
   Where its controller gives no answer, a gateway bounds its own tickets by each queue's `size` too.
 
-- An example of a reserve: a worker's ceiling is 10, and the queue above a band reserves a share of 0.2.
-  For that band the worker is overloaded from a load of 8 on, and the last 2 stay free for the bands above.
+- An example of `limit_percent`: a worker's ceiling is 10, and the lower queue writes `limit_percent: 80`.
+  For that queue's bands the worker is overloaded from a load of 8 on, and the last 2 stay free for the bands above.
 
-- A band's mark on a worker is the worker's ceiling, less the `reserved_share` of every queue above the band.
-  A worker is overloaded for a band at that mark, and has capacity again at `reopen_at_percent` percent of it.
+- A band's mark on a worker is its queue's `limit_percent` of the worker's ceiling.
+  A worker is overloaded for a band at that mark, and reopens at `reopen_at_percent` percent of it.
+  Under `count-only` a request with no worker under its mark is placed and counted `would-hold`.
 
-- The `reserved_share` of a scheduler's queues sum under 1, so the lowest band keeps a part of every worker's ceiling.
-  Under `count-only` a request that finds no worker with capacity for its band is placed and counted `would-hold`.
+- No queue states a higher `limit_percent` than the queue above it: the same percent is taken.
+  A queue that leaves the word out states 100, so it is refused under a queue that states less.
+  The highest queue may state less than 100, and so may a scheduler's one queue.
 
 - An idle worker has capacity for every band.
   A request may pass on arrival even when its size exceeds its band's mark.
@@ -769,7 +771,7 @@ A queue states what the scheduler keeps for the priorities it holds:
   A starved turn that is taken up counts as `aged` among the tickets' ends.
 
 - A starved ticket uses each worker's whole ceiling.
-  It skips both the `reserved_share` of higher queues and the size check of `first-fit` or `best-fit`.
+  It skips both its queue's `limit_percent` and the size check of `first-fit` or `best-fit`.
 
 - A queue that states no threshold does not age.
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.
@@ -1901,8 +1903,6 @@ Among what sends it elsewhere: the rule's cap (`inflight_cap`), a filter that re
 
 | `sessions.<name>` field | Default | Meaning |
 |---|---|---|
-| `sticky_header` | Required without `view.routing_key` | A header that holds the key. It must be listed in `view.headers`. |
-| `headers` | Empty: the sticky header alone | The headers looked up in order. A list that is not empty contains the sticky header. Each name is unique and listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time picks its worker. |
 | `ttl_s` | 14400 | Seconds an idle key stays pinned. Above zero. 4294967295 means no expiry. |
 | `sweep_s` | 120 | Seconds between sweeps of idle keys. Above zero. With a finite `ttl_s` the sweep is finite too. |
@@ -2079,7 +2079,6 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   The request that was issued the id bears no such header: a stage that reads that header in the view sees none on it.
 
 - The id comes back under the first header the binding reads a session's key from that takes 32 bytes.
-  A rule's own headers take them.
 
 - The target's header takes none where the key reads it too: its value names a worker.
   A rule is refused where no header of the key takes the id.
@@ -2131,6 +2130,9 @@ A host that issues none refuses a spec whose binding names a rule that issues id
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   chat:
     filter: [healthy, not-overloaded, not-tried]
@@ -2138,7 +2140,6 @@ profiles:
     pick: best
 sessions:
   sticky:
-    sticky_header: x-session-id
     issue_session_id: true
 bindings:
   - match: { model: "*" }
@@ -2365,12 +2366,10 @@ bindings:
 
 **A spec names its sources once.**
 
-- With `view.routing_key`, a sessions rule names neither `sticky_header` nor `headers`: a name there is refused.
-  The rule pins the key that the block reads.
+- A sessions rule names no key: `sticky_header` and `headers` are refused and point to `view.routing_key.sources`.
+  The rule pins the key that `view.routing_key` reads, and a binding that names a sessions rule requires `view.routing_key`.
 
-- Without it, a rule's own headers are the sources of its binding's requests.
-
-- A binding with no rule, in a spec with no `view.routing_key`, gives its requests no key.
+- A spec with no `view.routing_key` gives its requests no key.
   A `consistent-hash` scorer with no `prefix_tokens` scores every worker 0 for such a request.
 
 - A spec where such a binding names a profile of such a scorer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
@@ -2796,7 +2795,7 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
   A canary decides for its own binding alone.
 
 - A canary by `percent` draws a keyed request by its key there, read off the binding that takes the request.
-  The key comes of the spec's `view.routing_key`, or of that binding's `sessions` rule's own headers.
+  The key comes from the spec's `view.routing_key`.
   So a session stays on one side.
 
 - A request that carries no key is drawn by its decision's seed.

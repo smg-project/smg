@@ -12,11 +12,13 @@ use std::{
 
 use smg_worker::load::state::LoadSnapshot;
 
+#[cfg(feature = "follower")]
+use super::overlap::ToldBlockSizes;
 use super::{
     document::InForce,
     hold,
     made::{first_ask, Made},
-    pair::PairLists,
+    pair::{self, PairLists},
     request::PlaceRequest,
     short_eq::eq as str_eq,
     tickets::{Rooms, TRUED_UP},
@@ -958,6 +960,35 @@ impl InProcess {
         self.hosts.store(hosts.get(), Release);
     }
 
+    // Serializes hashing-cell binding, generation checks, and `hosts` stores with claim and retire.
+    #[cfg(feature = "follower")]
+    pub(crate) fn claim_hosts_writer(&self, told: Arc<ToldBlockSizes>) -> u64 {
+        let mut generation = self.hosts_generation.lock();
+        self.affinity.set_told_block_sizes(told);
+        *generation += 1;
+        *generation
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn retire_hosts_writer(&self, generation: u64) {
+        let mut current = self.hosts_generation.lock();
+        if *current == generation {
+            *current += 1;
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn set_hosts_for(&self, generation: u64, hosts: Option<NonZeroU32>) -> bool {
+        let current = self.hosts_generation.lock();
+        if *current != generation {
+            return false;
+        }
+        if let Some(hosts) = hosts {
+            self.set_hosts(hosts);
+        }
+        true
+    }
+
     /// The answer turns `false` at the engine's next upkeep after the first count, not at the call.
     #[must_use]
     pub fn awaits_hosts(&self) -> bool {
@@ -1019,14 +1050,15 @@ impl InProcess {
     #[inline(never)]
     fn woken(&self, document: &InForce) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.woken(document, now);
+        pair::keeping_turns(document.spec.engine(), || self.tickets.woken(document, now));
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.wake_one((room, model), document, now);
+        let wake = || self.tickets.wake_one((room, model), document, now);
+        pair::keeping_turns(document.spec.engine(), wake);
     }
 }
 

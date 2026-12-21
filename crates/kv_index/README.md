@@ -55,12 +55,13 @@ stops covering the piece that holds it and nothing else; a lookup stops there fo
 the chain matches up to the hole and no further, which is what the engine would serve. A later
 store from the hole on heals it.
 
-**Lookups write nothing.** A lookup walks from the root, compares the request's content hashes
+**Lookups take no locks.** A lookup walks from the root, compares the request's content hashes
 against each run on the path (one compare loop per run, not one probe per block) and ANDs the alive
 set with the run's coverage; a worker scores the position where it drops out, and its partial
 cutoff is applied when it has one. Readers take no locks, allocate nothing but the result map (or
-nothing at all through `score_into`) and store to no shared memory: every run header, hash array
-and child table lives in an arena addressed by integer ids, and a run's window (hash array, base,
+nothing at all through `score_into`) and mutate no index structure (at most a one-time relaxed hint
+flag on a newly promoted hot run so writers switch it to contiguous coverage): every run header,
+hash array and child table lives in an arena addressed by integer ids, and a run's window (hash array, base,
 length, coverage, partial table, child entry) is read under a seqlock version that is checked
 again after the reads, so a split, a growth, an unlink or a reuse of the run is atomic to a
 reader. Stale reads before the version check are clamped and probed with bounds checks, never
