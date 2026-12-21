@@ -56,6 +56,7 @@ mod in_flight;
 mod in_flight_pair;
 mod limits;
 mod order;
+mod owed_wakes;
 mod pushed;
 mod put_out;
 mod put_out_frees;
