@@ -4845,3 +4845,244 @@ async fn owned_clear_before_unowned_clear_at_cursor_still_restarts() {
     assert_eq!(second.sequence_number, 1);
     assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
 }
+
+fn apply_batch_to_chain(
+    batch: &common::KvEventBatch,
+    worker: u32,
+    index: &kv_index::ChainIndex,
+    held: &mut kv_index::ChainBlockMap,
+) {
+    use kv_index::{
+        salt::{content_hash_with_seed, namespace_seed},
+        ContentHash, SequenceHash, StoredBlock,
+    };
+
+    for event in &batch.events {
+        match &event.data {
+            Some(kv_cache_event::Data::Cleared(_)) => index.apply_cleared(worker, held),
+            Some(kv_cache_event::Data::Removed(removed)) => {
+                let hashes: Vec<SequenceHash> = removed
+                    .block_hashes
+                    .iter()
+                    .map(|&h| SequenceHash::from(h))
+                    .collect();
+                index.apply_removed(worker, &hashes, held);
+            }
+            Some(kv_cache_event::Data::Stored(stored)) => {
+                let blocks: Vec<StoredBlock> = if stored.content_hashes.is_empty() {
+                    let seed =
+                        namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
+                    stored
+                        .blocks
+                        .iter()
+                        .map(|block| StoredBlock {
+                            seq_hash: SequenceHash::from(block.block_hash),
+                            content_hash: content_hash_with_seed(&block.token_ids, seed),
+                        })
+                        .collect()
+                } else {
+                    stored
+                        .block_hashes
+                        .iter()
+                        .zip(&stored.content_hashes)
+                        .map(|(&seq, &content)| StoredBlock {
+                            seq_hash: SequenceHash::from(seq),
+                            content_hash: ContentHash(content),
+                        })
+                        .collect()
+                };
+                let parent = stored.parent_block_hash.map(SequenceHash::from);
+                if index.apply_stored(worker, &blocks, parent, held).is_err() {
+                    let _ = index.apply_stored(worker, &blocks, None, held);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn namespaced_store_payload(
+    ts: f64,
+    hashes: &[i64],
+    parent: Option<i64>,
+    tokens: &[u32],
+    lora_name: Option<&str>,
+    cache_salt: Option<&str>,
+) -> Vec<u8> {
+    let batch = serde_json::json!([ts, [{
+        "type": "BlockStored",
+        "block_hashes": hashes,
+        "parent_block_hash": parent,
+        "token_ids": tokens,
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+        "lora_name": lora_name,
+        "cache_salt": cache_salt,
+    }], 0]);
+    rmp_serde::to_vec_named(&batch).expect("encodes")
+}
+
+#[tokio::test]
+async fn content_hashes_only_live_replay_and_snapshot_match_legacy_chain_index() {
+    use prost::Message;
+
+    let mut lab = start_lab(3, false).await;
+    lab.prime().await;
+
+    let fast_req = |cursor| common::SubscribeKvEventsRequest {
+        start_sequence_number: cursor,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+
+    let mut fast = lab.relay.subscribe(fast_req(0)).expect("fast sub");
+    let _ = read(&mut fast).await;
+
+    let p1 = namespaced_store_payload(1.0, &[10, 11], None, &[1, 2, 3, 4, 5, 6, 7, 8], None, None);
+    let p2 = namespaced_store_payload(
+        2.0,
+        &[12],
+        Some(11),
+        &[9, 10, 11, 12],
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
+    let p3 = namespaced_store_payload(
+        3.0,
+        &[20, 21],
+        None,
+        &[101, 102, 103, 104, 105, 106, 107, 108],
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
+
+    lab.publish(1, &p1).await;
+    lab.publish(2, &p2).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let f1 = read(&mut fast).await;
+    let f2 = read(&mut fast).await;
+    for batch in [&f1, &f2] {
+        let wire = batch.encode_to_vec();
+        let decoded = common::KvEventBatch::decode(wire.as_slice()).expect("decodes");
+        let Some(kv_cache_event::Data::Stored(s)) = &decoded.events[0].data else {
+            panic!("expected stored event");
+        };
+        assert!(s.blocks.is_empty(), "flat wire omits KvBlock");
+        assert!(!s.content_hashes.is_empty());
+        assert_eq!(s.block_hashes.len(), s.content_hashes.len());
+        assert_eq!(s.block_size, 4);
+    }
+
+    let mut fast_replay = lab.relay.subscribe(fast_req(1)).expect("fast replay");
+    let r2 = read(&mut fast_replay).await;
+    assert_eq!(r2.events, f2.events);
+
+    let legacy_resume_err = refused(lab.subscribe(1));
+    assert_eq!(legacy_resume_err.code(), tonic::Code::OutOfRange);
+
+    let mut legacy_mixed = lab.subscribe(0).expect("legacy joins via snapshot");
+    let legacy_snap = read(&mut legacy_mixed).await;
+    assert!(legacy_snap.snapshot.is_some());
+    assert!(legacy_snap.events.iter().any(|e| matches!(
+        &e.data,
+        Some(kv_cache_event::Data::Stored(s)) if !s.blocks.is_empty() && s.content_hashes.is_empty()
+    )));
+
+    lab.publish(3, &p3).await;
+    wait_relayed(&lab.relay, 4).await;
+    let f3 = read(&mut fast).await;
+    let l3 = read(&mut legacy_mixed).await;
+    let Some(kv_cache_event::Data::Stored(fs3)) = &f3.events[0].data else {
+        panic!("fast stored");
+    };
+    let Some(kv_cache_event::Data::Stored(ls3)) = &l3.events[0].data else {
+        panic!("legacy stored");
+    };
+    assert!(fs3.blocks.is_empty() && fs3.content_hashes.len() == 2);
+    assert!(ls3.content_hashes.is_empty() && ls3.blocks.len() == 2);
+    assert!(!ls3.blocks[0].token_ids.is_empty());
+
+    drop(legacy_mixed);
+    drop(fast_replay);
+    lab.publish(4, &remove_payload(&[10])).await;
+    wait_relayed(&lab.relay, 5).await;
+    let f4 = read(&mut fast).await;
+
+    let mut fast_snap_stream = lab.relay.subscribe(fast_req(0)).expect("fast snapshot");
+    let fast_snap = read(&mut fast_snap_stream).await;
+    assert!(fast_snap.snapshot.is_some());
+    assert!(fast_snap.events.iter().any(|e| matches!(
+        &e.data,
+        Some(kv_cache_event::Data::Stored(s)) if s.blocks.is_empty() && !s.content_hashes.is_empty()
+    )));
+
+    let fast_idx = kv_index::ChainIndex::with_max_workers(16);
+    let legacy_idx = kv_index::ChainIndex::with_max_workers(16);
+    let snap_idx = kv_index::ChainIndex::with_max_workers(16);
+    let (fw, lw, sw) = (
+        fast_idx.intern_worker("w").unwrap(),
+        legacy_idx.intern_worker("w").unwrap(),
+        snap_idx.intern_worker("w").unwrap(),
+    );
+    let (mut fheld, mut lheld, mut sheld) = (
+        kv_index::ChainBlockMap::default(),
+        kv_index::ChainBlockMap::default(),
+        kv_index::ChainBlockMap::default(),
+    );
+    for b in [&f1, &f2, &f3, &f4] {
+        apply_batch_to_chain(b, fw, &fast_idx, &mut fheld);
+    }
+    for b in [&legacy_snap, &l3, &f4] {
+        apply_batch_to_chain(b, lw, &legacy_idx, &mut lheld);
+    }
+    apply_batch_to_chain(&fast_snap, sw, &snap_idx, &mut sheld);
+
+    let q_ns = kv_index::salt::namespaced_request_content_hashes(
+        &[101, 102, 103, 104, 105, 106, 107, 108],
+        4,
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
+    assert_eq!(
+        fast_idx.find_matches(&q_ns, false).scores.get(&fw),
+        Some(&2)
+    );
+    assert_eq!(
+        fast_idx.find_matches(&q_ns, false).scores.get(&fw),
+        legacy_idx.find_matches(&q_ns, false).scores.get(&lw),
+    );
+    assert_eq!(
+        fast_idx.find_matches(&q_ns, false).scores.get(&fw),
+        snap_idx.find_matches(&q_ns, false).scores.get(&sw),
+    );
+
+    drop(fast_snap_stream);
+    drop(fast);
+    let shared = lock(&lab.relay.shared);
+    assert_eq!(shared.fast_subscribers, 0);
+    assert_eq!(shared.legacy_subscribers, 0);
+    assert_eq!(lab.relay.live.receiver_count(), 0);
+}
+
+#[tokio::test]
+async fn subscriber_guard_decrements_counts_on_unwind() {
+    let lab = start_lab(2, false).await;
+    let shared_arc = Arc::clone(&lab.relay.shared);
+    for content_hashes_only in [true, false] {
+        let arc = Arc::clone(&shared_arc);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = {
+                let mut shared = lock(&arc);
+                SubscriberGuard::register(Arc::clone(&arc), &mut shared, content_hashes_only)
+            };
+            panic!("simulated panic before subscriber construction");
+        }));
+        assert!(result.is_err());
+        let shared = lock(&shared_arc);
+        assert_eq!(shared.fast_subscribers, 0);
+        assert_eq!(shared.legacy_subscribers, 0);
+    }
+}

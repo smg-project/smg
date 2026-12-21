@@ -29,7 +29,7 @@ use zeromq::{
 
 use crate::{
     engine_link::EngineLink,
-    kv_history::{EncodedBatch, History, Window},
+    kv_history::{project_batch_prehashed, EncodedBatch, History, HistoryBatch, Window},
     kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
     kv_wire::{
         is_owned_clear, is_residency_agent_event, is_unowned_clear, low64_big_endian,
@@ -906,6 +906,8 @@ struct Shared {
     event_id: u64,
     failed: Option<String>,
     subscribed: usize,
+    fast_subscribers: usize,
+    legacy_subscribers: usize,
     snapshot_build: Weak<SnapshotBuild>,
 }
 
@@ -1053,12 +1055,12 @@ impl Shared {
         self.ranks.iter().any(|record| record.cursor.is_some())
     }
 
-    fn complete_from_start(&self) -> bool {
+    fn complete_from_start_for(&self, content_hashes_only: bool) -> bool {
         self.relayed_anything()
-            && self
-                .ranks
-                .iter()
-                .all(|record| record.history.is_empty() || record.history.complete_from_start())
+            && self.ranks.iter().all(|record| {
+                record.history.is_empty()
+                    || record.history.complete_from_start_for(content_hashes_only)
+            })
     }
 
     fn window(&self) -> usize {
@@ -1094,6 +1096,7 @@ fn lock(shared: &parking_lot::Mutex<Shared>) -> MutexGuard<'_, Shared> {
 #[derive(Clone)]
 enum Live {
     Batch(Arc<LiveBatch>),
+    FlatBatch(Arc<common::KvEventBatch>),
     Restart { generation: u64 },
     Failed(String),
 }
@@ -1214,6 +1217,8 @@ impl KvEventRelay {
                 event_id: 0,
                 failed: None,
                 subscribed: 0,
+                fast_subscribers: 0,
+                legacy_subscribers: 0,
                 snapshot_build: Weak::new(),
             })),
             config: Arc::new(config),
@@ -1346,10 +1351,11 @@ impl KvEventRelay {
         self.start();
         let cursor = request.start_sequence_number;
         let records_before_first_batch = request.load_records_before_first_batch;
+        let content_hashes_only = request.content_hashes_only;
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
-        let (rx, generation, serve) = {
+        let (guard, rx, generation, serve) = {
             let mut shared = lock(&self.shared);
             if let Some(error) = &shared.failed {
                 return Err(relay_down(label, error));
@@ -1359,7 +1365,7 @@ impl KvEventRelay {
             let rx = self.live.subscribe();
             let generation = shared.generation;
             let serve = if cursor == 0 {
-                if shared.complete_from_start() {
+                if shared.complete_from_start_for(content_hashes_only) {
                     shared.counts.served_from_history += 1;
                     Serve::History {
                         batches: shared
@@ -1371,7 +1377,7 @@ impl KvEventRelay {
                     }
                 } else if shared.relayed_anything() {
                     shared.counts.served_snapshots += 1;
-                    match self.join_snapshot(&shared, &mut rejected_build) {
+                    match self.join_snapshot(&shared, content_hashes_only, &mut rejected_build) {
                         Some((build, replay)) => Serve::Snapshot {
                             build,
                             replay,
@@ -1453,7 +1459,7 @@ impl KvEventRelay {
                         "SubscribeKvEvents: the relay has no publisher to resume from",
                     ));
                 };
-                match record.history.after(cursor) {
+                match record.history.after_for(cursor, content_hashes_only) {
                     Ok(batches) => {
                         let last_sent = BTreeMap::from([(Some(source.rank), cursor)]);
                         shared.counts.served_from_history += 1;
@@ -1496,7 +1502,12 @@ impl KvEventRelay {
                     }
                 }
             };
-            (rx, generation, serve)
+            let guard = SubscriberGuard::register(
+                Arc::clone(&self.shared),
+                &mut shared,
+                content_hashes_only,
+            );
+            (guard, rx, generation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -1535,6 +1546,7 @@ impl KvEventRelay {
             snapshot,
             replay: replay.into(),
             rx,
+            guard,
             generation,
             sent,
             ranks: self
@@ -1543,7 +1555,6 @@ impl KvEventRelay {
                 .iter()
                 .map(|source| source.rank)
                 .collect(),
-            shared: Arc::clone(&self.shared),
             endpoint: label.to_string(),
             done: false,
             source: self.load_source.get().cloned(),
@@ -1574,10 +1585,11 @@ impl KvEventRelay {
     fn join_snapshot(
         &self,
         shared: &Shared,
+        content_hashes_only: bool,
         rejected: &mut Option<Arc<SnapshotBuild>>,
-    ) -> Option<(Arc<SnapshotBuild>, Vec<EncodedBatch>)> {
+    ) -> Option<(Arc<SnapshotBuild>, Vec<HistoryBatch>)> {
         let build = shared.snapshot_build.upgrade()?;
-        match self.since_cut(shared, &build) {
+        match self.since_cut(shared, &build, content_hashes_only) {
             Some(replay) => Some((build, replay)),
             None => {
                 *rejected = Some(build);
@@ -1586,7 +1598,12 @@ impl KvEventRelay {
         }
     }
 
-    fn since_cut(&self, shared: &Shared, build: &SnapshotBuild) -> Option<Vec<EncodedBatch>> {
+    fn since_cut(
+        &self,
+        shared: &Shared,
+        build: &SnapshotBuild,
+        content_hashes_only: bool,
+    ) -> Option<Vec<HistoryBatch>> {
         let failed = match &*build.built.borrow() {
             Some(built) => built.is_err(),
             // A build whose sender is gone without an outcome stopped.
@@ -1599,9 +1616,14 @@ impl KvEventRelay {
         for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
             let since = match build.cuts.get(&Some(source.rank)) {
                 Some(cut) if cut.unknown_before != record.unknown_before() => return None,
-                Some(cut) => record.history.after(cut.through).ok()?,
+                Some(cut) => record
+                    .history
+                    .after_for(cut.through, content_hashes_only)
+                    .ok()?,
                 None if record.history.is_empty() => Vec::new(),
-                None if record.history.complete_from_start() => record.history.all(),
+                None if record.history.complete_from_start_for(content_hashes_only) => {
+                    record.history.all()
+                }
                 None => return None,
             };
             replay.extend(since);
@@ -1747,12 +1769,12 @@ impl PendingCopy {
 
 enum Serve {
     History {
-        batches: Vec<EncodedBatch>,
+        batches: Vec<HistoryBatch>,
         last_sent: BTreeMap<Option<i32>, u64>,
     },
     Snapshot {
         build: Arc<SnapshotBuild>,
-        replay: Vec<EncodedBatch>,
+        replay: Vec<HistoryBatch>,
         copy: Option<PendingCopy>,
     },
     Live,
@@ -1777,16 +1799,51 @@ pub(crate) fn unix_seconds() -> f64 {
 
 type Item = Result<common::KvEventBatch, Status>;
 
+struct SubscriberGuard {
+    shared: Arc<parking_lot::Mutex<Shared>>,
+    content_hashes_only: bool,
+}
+
+impl SubscriberGuard {
+    fn register(
+        shared_arc: Arc<parking_lot::Mutex<Shared>>,
+        shared: &mut Shared,
+        content_hashes_only: bool,
+    ) -> Self {
+        if content_hashes_only {
+            shared.fast_subscribers += 1;
+        } else {
+            shared.legacy_subscribers += 1;
+        }
+        Self {
+            shared: shared_arc,
+            content_hashes_only,
+        }
+    }
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        let mut shared = lock(&self.shared);
+        if self.content_hashes_only {
+            shared.fast_subscribers = shared.fast_subscribers.saturating_sub(1);
+        } else {
+            shared.legacy_subscribers = shared.legacy_subscribers.saturating_sub(1);
+        }
+    }
+}
+
 struct Subscriber {
     snapshot: SnapshotPhase,
-    replay: VecDeque<EncodedBatch>,
+    replay: VecDeque<HistoryBatch>,
     rx: broadcast::Receiver<Live>,
+    /// Declared after `rx` so `rx` leaves `live` before subscriber counts decrement.
+    guard: SubscriberGuard,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
     generation: u64,
     sent: BTreeMap<Option<i32>, u64>,
     ranks: Vec<i32>,
-    shared: Arc<parking_lot::Mutex<Shared>>,
     endpoint: String,
     done: bool,
     source: Option<Arc<dyn LoadSource>>,
@@ -1956,8 +2013,11 @@ impl Subscriber {
                     continue;
                 }
                 SnapshotPhase::Serving { chunks, next, .. } => {
-                    if let Some(chunk) = chunks.chunk(*next) {
+                    if let Some(mut chunk) = chunks.chunk(*next) {
                         *next += 1;
+                        if self.guard.content_hashes_only {
+                            project_batch_prehashed(&mut chunk);
+                        }
                         return Some(Ok(self.stamped(chunk)));
                     }
                     self.snapshot = SnapshotPhase::None;
@@ -1965,7 +2025,7 @@ impl Subscriber {
                 SnapshotPhase::None => {}
             }
             if let Some(encoded) = self.replay.pop_front() {
-                let Some(batch) = encoded.decode() else {
+                let Some(batch) = encoded.decode_for(self.guard.content_hashes_only) else {
                     continue;
                 };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
@@ -2000,7 +2060,7 @@ impl Subscriber {
                         live.pass();
                         continue;
                     }
-                    let Some(batch) = live.claim() else {
+                    let Some(mut batch) = live.claim() else {
                         error!(
                             rank = ?live.rank,
                             sequence = live.sequence,
@@ -2008,8 +2068,23 @@ impl Subscriber {
                         );
                         continue;
                     };
+                    if self.guard.content_hashes_only {
+                        project_batch_prehashed(&mut batch);
+                    }
                     self.sent.insert(live.rank, live.sequence);
                     return Some(Ok(self.stamped(batch)));
+                }
+                Ok(Live::FlatBatch(batch)) => {
+                    if !self.guard.content_hashes_only
+                        || self
+                            .sent
+                            .get(&batch.dp_rank)
+                            .is_some_and(|&last| batch.sequence_number <= last)
+                    {
+                        continue;
+                    }
+                    self.sent.insert(batch.dp_rank, batch.sequence_number);
+                    return Some(Ok(self.stamped(common::KvEventBatch::clone(&batch))));
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
@@ -2020,8 +2095,9 @@ impl Subscriber {
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     // A rank this stream sent nothing of yet is owed its whole window, which only a
                     // window from the publisher's start can be.
-                    let refill: Result<Vec<EncodedBatch>, RefillRefused> = (|| {
-                        let mut shared = lock(&self.shared);
+                    let content_hashes_only = self.guard.content_hashes_only;
+                    let refill: Result<Vec<HistoryBatch>, RefillRefused> = (|| {
+                        let mut shared = lock(&self.guard.shared);
                         if let Some(error) = &shared.failed {
                             return Err(RefillRefused::Failed(error.clone()));
                         }
@@ -2032,9 +2108,12 @@ impl Subscriber {
                         let mut batches = Vec::new();
                         for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
                             let owed = match self.sent.get(&Some(*rank)) {
-                                Some(&last) => record.history.after(last),
+                                Some(&last) => record.history.after_for(last, content_hashes_only),
                                 None if record.history.is_empty() => Ok(Vec::new()),
-                                None if record.history.complete_from_start() => {
+                                None if record
+                                    .history
+                                    .complete_from_start_for(content_hashes_only) =>
+                                {
                                     Ok(record.history.all())
                                 }
                                 None => Err(Window::Empty),
@@ -2306,22 +2385,20 @@ impl Relaying<'_> {
     /// The socket's rank wins over the payload's, as in the Python relay: it is what the gateway
     /// keys its cursors by.
     fn relay_from(&mut self, sequence: u64, decoded: Decoded, replayed: Option<PayloadDigest>) {
-        let (batch, undecodable) = match decoded {
+        let (mut batch, encoded, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
-                // The batch's run of event ids, reserved under the lock;
-                // the normalization runs off it.
-                let mut event_id = {
+                let (mut event_id, has_legacy) = {
                     let mut shared = lock(self.shared);
                     let first = shared.event_id;
                     shared.event_id += batch.events.len() as u64;
-                    first
+                    (first, shared.legacy_subscribers > 0)
                 };
-                (
-                    self.normalizer
-                        .normalize_batch(batch, sequence, &mut event_id),
-                    false,
-                )
+                let batch = self
+                    .normalizer
+                    .normalize_batch(batch, sequence, &mut event_id);
+                let encoded = has_legacy.then(|| EncodedBatch::new(&batch));
+                (batch, encoded, false)
             }
             Decoded::Undecodable => (
                 common::KvEventBatch {
@@ -2329,15 +2406,13 @@ impl Relaying<'_> {
                     dp_rank: Some(self.source.rank),
                     ..common::KvEventBatch::default()
                 },
+                None,
                 true,
             ),
         };
-        // Encoded off the lock, so the hold is only the push, the state's apply and the send.
-        let encoded = EncodedBatch::new(&batch);
         {
             let mut shared = lock(self.shared);
             let record = &mut shared.ranks[self.index];
-            record.history.push(sequence, encoded);
             if record.started_at.is_none() {
                 record.started_at = Some(sequence);
             }
@@ -2374,7 +2449,22 @@ impl Relaying<'_> {
             // Sent under the lock in which subscribers join, so the receivers counted here are the
             // ones this batch reaches and the last to claim takes it uncopied.
             let receivers = self.live.receiver_count();
-            if receivers > 0 {
+            if receivers == 0 {
+                shared.ranks[self.index]
+                    .history
+                    .push_shared(sequence, Arc::new(batch));
+            } else if shared.legacy_subscribers == 0 && shared.fast_subscribers > 0 {
+                project_batch_prehashed(&mut batch);
+                let batch = Arc::new(batch);
+                shared.ranks[self.index]
+                    .history
+                    .push_shared(sequence, Arc::clone(&batch));
+                let _ = self.live.send(Live::FlatBatch(batch));
+            } else {
+                shared.ranks[self.index].history.push(
+                    sequence,
+                    encoded.unwrap_or_else(|| EncodedBatch::new(&batch)),
+                );
                 let _ = self
                     .live
                     .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));

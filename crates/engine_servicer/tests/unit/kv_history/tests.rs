@@ -18,10 +18,10 @@ fn batch(seq: u64, events: usize) -> KvEventBatch {
     }
 }
 
-fn seqs(batches: &[EncodedBatch]) -> Vec<u64> {
+fn seqs(batches: &[HistoryBatch]) -> Vec<u64> {
     batches
         .iter()
-        .map(|b| b.decode().expect("decodes").sequence_number)
+        .map(|b| b.decode_for(false).expect("decodes").sequence_number)
         .collect()
 }
 
@@ -37,7 +37,7 @@ fn serves_cursors_inside_the_window_and_names_why_not_otherwise() {
     assert_eq!(seqs(&history.after(2).unwrap()), vec![3, 4, 5, 6, 7]);
     assert_eq!(seqs(&history.after(5).unwrap()), vec![6, 7]);
     assert_eq!(
-        history.after(6).unwrap()[0].decode(),
+        history.after(6).unwrap()[0].decode_for(false),
         Some(batch(7, 1)),
         "a replayed batch is the one pushed"
     );
@@ -145,4 +145,162 @@ fn a_non_contiguous_append_is_ignored() {
     history.push(0, EncodedBatch::new(&batch(0, 1)));
     history.push(5, EncodedBatch::new(&batch(5, 1)));
     assert_eq!(history.newest(), Some(0));
+}
+
+#[test]
+fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
+    let legacy_batch = KvEventBatch {
+        sequence_number: 0,
+        timestamp: 1.0,
+        events: vec![KvCacheEvent {
+            event_id: 1,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: 10,
+                    token_ids: vec![1, 2, 3, 4],
+                    block_size: 4,
+                    cache_level: Some(1),
+                    ..Default::default()
+                }],
+                tier: Some(99),
+                lora_name: Some("adapter".to_string()),
+                cache_salt: Some("salt".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let seed = kv_index::salt::namespace_seed(Some("adapter"), Some("salt"));
+    let expected_hash = kv_index::salt::content_hash_with_seed(&[1, 2, 3, 4], seed).0;
+    let flat_batch = KvEventBatch {
+        sequence_number: 1,
+        timestamp: 2.0,
+        events: vec![KvCacheEvent {
+            event_id: 2,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                block_hashes: vec![11],
+                content_hashes: vec![kv_index::salt::content_hash_with_seed(&[5, 6, 7, 8], seed).0],
+                block_size: 4,
+                tier: Some(KvCacheTier::Device as i32),
+                lora_name: Some("adapter".to_string()),
+                cache_salt: Some("salt".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+
+    let mut history = History::new(2, usize::MAX);
+    history.push(0, EncodedBatch::new(&legacy_batch));
+    history.push_shared(1, Arc::new(flat_batch.clone()));
+
+    assert!(history.complete_from_start_for(true));
+    assert!(!history.complete_from_start_for(false));
+    assert_eq!(
+        history.after_for(0, false),
+        Err(Window::Behind { oldest: 0 })
+    );
+
+    let replayed_fast: Vec<KvEventBatch> = history
+        .all()
+        .into_iter()
+        .map(|entry| entry.decode_for(true).expect("decodes"))
+        .collect();
+    let Some(kv_cache_event::Data::Stored(projected)) = &replayed_fast[0].events[0].data else {
+        panic!("expected projected stored event");
+    };
+    assert!(projected.blocks.is_empty());
+    assert_eq!(projected.block_hashes, vec![10]);
+    assert_eq!(projected.content_hashes, vec![expected_hash]);
+    assert_eq!(projected.block_size, 4);
+    assert_eq!(projected.tier, Some(KvCacheTier::Host as i32));
+    assert_eq!(replayed_fast[1], flat_batch);
+
+    history.push(2, EncodedBatch::new(&batch(2, 1)));
+    history.push(3, EncodedBatch::new(&batch(3, 1)));
+    assert_eq!(history.after_for(1, false).unwrap().len(), 2);
+
+    let content_only = KvEventBatch {
+        sequence_number: 4,
+        events: vec![KvCacheEvent {
+            event_id: 5,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                content_hashes: vec![expected_hash],
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    history.push_shared(4, Arc::new(content_only));
+    assert_eq!(
+        history.after_for(3, false),
+        Err(Window::Behind { oldest: 3 })
+    );
+}
+
+#[test]
+fn shared_history_byte_estimate_evicts_large_extra_key_blobs() {
+    use smg_grpc_client::common_proto::KvMultimodalKey;
+
+    let blob_len = 8_192;
+    let make_blob_batch = |seq: u64| KvEventBatch {
+        sequence_number: seq,
+        events: vec![KvCacheEvent {
+            event_id: seq + 1,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: vec![KvBlock {
+                    block_hash: seq as i64 + 1,
+                    token_ids: vec![1, 2, 3, 4],
+                    block_size: 4,
+                    extra_keys: vec![
+                        KvBlockExtraKey {
+                            key: Some(kv_block_extra_key::Key::Blob(vec![0xAB; blob_len])),
+                        },
+                        KvBlockExtraKey {
+                            key: Some(kv_block_extra_key::Key::Text("extra-text".to_string())),
+                        },
+                        KvBlockExtraKey {
+                            key: Some(kv_block_extra_key::Key::Multimodal(KvMultimodalKey {
+                                identifier: "mm-ident".to_string(),
+                                offset: 0,
+                            })),
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                medium: Some("GPU".to_string()),
+                kv_cache_spec_kind: Some("full_attention".to_string()),
+                ownership: Some("engine".to_string()),
+                session_id: Some("sess-12345".to_string()),
+                lora_name: Some("adapter-a".to_string()),
+                cache_salt: Some("salt-b".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+
+    let b0 = make_blob_batch(0);
+    let est = batch_byte_estimate(&b0);
+    assert!(
+        est >= blob_len
+            + size_of::<KvEventBatch>()
+            + size_of::<KvCacheEvent>()
+            + size_of::<KvBlock>(),
+        "estimate {est} must account for blob payload and struct overhead"
+    );
+
+    let mut history = History::new(16, est + ENTRY_OVERHEAD + 64);
+    history.push_shared(0, Arc::new(b0));
+    assert_eq!(history.len(), 1);
+    assert!(history.bytes() >= blob_len);
+
+    history.push_shared(1, Arc::new(make_blob_batch(1)));
+    assert_eq!(
+        history.len(),
+        1,
+        "second large blob batch must evict the first"
+    );
+    assert_eq!(history.oldest(), Some(1));
+    assert_eq!(history.newest(), Some(1));
 }

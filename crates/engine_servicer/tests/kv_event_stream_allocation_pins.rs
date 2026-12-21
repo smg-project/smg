@@ -14,6 +14,7 @@ use engine_servicer::kv_events::{
     KvEventRelay, RankSource, RelayConfig, DEFAULT_HISTORY_BATCHES, DEFAULT_HISTORY_BYTES,
 };
 use futures::StreamExt;
+use prost::Message;
 use serde_json::json;
 use smg_grpc_client::common_proto;
 use zeromq::{prelude::*, PubSocket, ZmqMessage};
@@ -23,7 +24,6 @@ static GLOBAL: Counting = Counting;
 
 const BLOCKS_PER_BATCH: usize = 64;
 const BLOCK_SIZE: usize = 16;
-const TOKENS_PER_BATCH: usize = BLOCKS_PER_BATCH * BLOCK_SIZE;
 const BATCHES: u64 = 64;
 const TAKER_CEILING: usize = 4;
 const COPIER_CEILING: usize = 70;
@@ -43,8 +43,8 @@ fn token(seed: u64) -> u32 {
     (x & 0x7FFF) as u32
 }
 
-fn payload(chain: u64) -> Vec<u8> {
-    let token_ids: Vec<u32> = (0..TOKENS_PER_BATCH as u64)
+fn payload_with_bs(chain: u64, block_size: usize) -> Vec<u8> {
+    let token_ids: Vec<u32> = (0..(BLOCKS_PER_BATCH * block_size) as u64)
         .map(|i| token(chain * 4_096 + i))
         .collect();
     let events = vec![json!({
@@ -52,7 +52,7 @@ fn payload(chain: u64) -> Vec<u8> {
         "block_hashes": hashes(chain),
         "parent_block_hash": null,
         "token_ids": token_ids,
-        "block_size": BLOCK_SIZE,
+        "block_size": block_size,
         "lora_id": null,
         "medium": "GPU",
         "lora_name": null,
@@ -60,6 +60,10 @@ fn payload(chain: u64) -> Vec<u8> {
         "kv_cache_spec_kind": "full_attention",
     })];
     rmp_serde::to_vec_named(&json!([1_700_000_000.0, events, 0])).expect("encodes")
+}
+
+fn payload(chain: u64) -> Vec<u8> {
+    payload_with_bs(chain, BLOCK_SIZE)
 }
 
 fn frame(seq: u64, body: &[u8]) -> ZmqMessage {
@@ -231,4 +235,82 @@ fn a_subscriber_stream_allocates_this_much_per_relayed_batch() {
         "a second stream adds {second} allocation calls per batch (ceiling {COPIER_CEILING}: \
          one copy of the batch)"
     );
+    runtime.block_on(pin_flat_wire());
+}
+
+async fn pin_flat_wire() {
+    for block_size in [16usize, 64] {
+        let mut bed = Bed::start().await;
+        let mut legacy = Box::pin(
+            bed.relay
+                .subscribe(common_proto::SubscribeKvEventsRequest::default())
+                .expect("legacy"),
+        );
+        let mut fast = Box::pin(
+            bed.relay
+                .subscribe(common_proto::SubscribeKvEventsRequest {
+                    content_hashes_only: true,
+                    ..Default::default()
+                })
+                .expect("fast"),
+        );
+        let _ = legacy.next().await;
+        let _ = fast.next().await;
+        let body = payload_with_bs(1, block_size);
+        bed.publisher.send(frame(1, &body)).await.expect("publish");
+        let legacy_batch = legacy.next().await.expect("open").expect("batch");
+        let fast_batch = fast.next().await.expect("open").expect("batch");
+
+        let legacy_wire = legacy_batch.encode_to_vec();
+        let fast_wire = fast_batch.encode_to_vec();
+        let before = counting_alloc::total_calls();
+        let dec_legacy =
+            common_proto::KvEventBatch::decode(legacy_wire.as_slice()).expect("decode legacy");
+        let legacy_dec_calls = counting_alloc::total_calls() - before;
+        drop(dec_legacy);
+
+        let before = counting_alloc::total_calls();
+        let dec_fast =
+            common_proto::KvEventBatch::decode(fast_wire.as_slice()).expect("decode fast");
+        let fast_dec_calls = counting_alloc::total_calls() - before;
+        drop(dec_fast);
+
+        eprintln!(
+            "flat_wire bs={block_size}: wire bytes legacy={} fast={} ({:.2}x smaller); \
+             prost decode allocs legacy={} fast={} ({:.1}x fewer)",
+            legacy_wire.len(),
+            fast_wire.len(),
+            legacy_wire.len() as f64 / fast_wire.len() as f64,
+            legacy_dec_calls,
+            fast_dec_calls,
+            legacy_dec_calls as f64 / fast_dec_calls.max(1) as f64,
+        );
+        assert!(fast_wire.len() * 4 < legacy_wire.len());
+        assert!(fast_dec_calls * 8 < legacy_dec_calls);
+    }
+
+    let mut bed = Bed::start().await;
+    let mut fast_streams: Vec<Stream> = vec![bed
+        .relay
+        .subscribe(common_proto::SubscribeKvEventsRequest {
+            content_hashes_only: true,
+            ..Default::default()
+        })
+        .expect("fast")];
+    let flat_1 = calls_per_window(&mut bed, &mut fast_streams).await / BATCHES as usize;
+    fast_streams.push(
+        bed.relay
+            .subscribe(common_proto::SubscribeKvEventsRequest {
+                content_hashes_only: true,
+                ..Default::default()
+            })
+            .expect("fast 2"),
+    );
+    let flat_2 = calls_per_window(&mut bed, &mut fast_streams).await / BATCHES as usize;
+    eprintln!(
+        "content_hashes_only relay allocs/batch: 1 sub={flat_1}, 2 subs={flat_2} \
+         (second sub adds {})",
+        flat_2.saturating_sub(flat_1)
+    );
+    assert!(flat_2.saturating_sub(flat_1) <= 16);
 }
