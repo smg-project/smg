@@ -735,9 +735,213 @@ fn reload_with_more_than_eight_models_preserves_hot_entries_and_fleet_carry() {
     );
     let _ = Objects::<Members>::take_ring_counts();
     let _ = holder.ring(&model_gen(&holder, &uncached), &uncached);
-    let [_, hashed_uncached, _] = Objects::<Members>::take_ring_counts();
+    let [carried_uncached, hashed_uncached, _] = Objects::<Members>::take_ring_counts();
     assert_eq!(
-        hashed_uncached, 1,
-        "uncached model falls back to the fleet carry entry and hashes only its joiner"
+        carried_uncached, 0,
+        "named-model cache miss on deciding thread must not scan the cached fleet ring"
+    );
+    assert_eq!(
+        hashed_uncached, 3,
+        "named-model cache miss on deciding thread hashes its own 3 members directly"
+    );
+
+    let global = holder.registry().global_generation();
+    let _ = Objects::<Members>::take_ring_counts();
+    let _ = holder.ring(&global, UNKNOWN_MODEL_ID);
+    let [_, hashed_global, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        hashed_global, 2,
+        "fleet carry entry still carries all 24 prior workers and hashes only the 2 joiners"
+    );
+}
+
+#[test]
+fn overload_switch_flip_warms_newly_indexed_refreshed_model_cards() {
+    let (store, holder, door) = stating();
+    let ids = register_on(&store, &holder, "w", MODEL, 4);
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+
+    let registry = holder.registry();
+    let card = openai_protocol::model_card::ModelCard::new;
+    for name in ["w0", "w1"] {
+        let object = registry
+            .get_id_by_url(&format!("http://{name}:8000"))
+            .expect("registered object");
+        let worker = registry.get(&object).expect("registered worker");
+        assert!(registry.refresh_models(&worker, vec![card(MODEL), card("added"), card("added2")]));
+    }
+
+    let seen_added = parking_lot::Mutex::new(Vec::new());
+    let laid = holder.state_overload_switch(&store, false, &|| {
+        if let Some(added) = registry.model_generation("added") {
+            let added2 = model_gen(&holder, "added2");
+            assert!(
+                added.has_ring(),
+                "newly indexed refreshed model generation must be warmed before publication"
+            );
+            assert!(
+                added2.has_ring(),
+                "sibling refreshed model generation must be warmed before publication"
+            );
+            assert!(
+                ptr::eq(holder.ring(&added, "added"), holder.ring(&added2, "added2")),
+                "sibling refreshed models with identical membership share one staged ring"
+            );
+            seen_added.lock().push(added.members().len());
+        }
+        true
+    });
+    assert_eq!(laid, 4);
+    assert!(
+        seen_added.lock().len() >= 2,
+        "observed intermediate refreshed model generations during flip"
+    );
+
+    let added = model_gen(&holder, "added");
+    let added2 = model_gen(&holder, "added2");
+    assert_eq!(added.members().len(), 2);
+    assert!(added.has_ring() && added2.has_ring());
+    assert!(ptr::eq(
+        holder.ring(&added, "added"),
+        holder.ring(&added2, "added2"),
+    ));
+    let _ = Objects::<Members>::take_ring_counts();
+    let walked = walk_ids(holder.ring(&added, "added"), 0);
+    let [carried, hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!((carried, hashed), (0, 0));
+    assert_eq!(walked.len(), 2);
+    assert!(walked.contains(&ids[0]) && walked.contains(&ids[1]));
+    assert!(model_gen(&holder, MODEL).has_ring());
+    assert!(registry.global_generation().has_ring());
+}
+
+#[test]
+fn cold_reload_shares_rings_across_same_membership_cards_and_carries_large_subsets() {
+    let write_multi =
+        |store: &MemoryStore, holder: &Objects<Members>, name: &str, models: &[&str]| {
+            let key = format!("http://{name}:8000");
+            written_ready(
+                store,
+                holder,
+                WorkerFacts {
+                    key: key.clone(),
+                    engine: key,
+                    incarnation: 1,
+                    role: Role::Single,
+                    wire_modes: WireModes::GRPC,
+                    models: models.iter().map(|m| (*m).to_owned()).collect(),
+                    dp_size: 1,
+                    max_running: Some(4),
+                    ..WorkerFacts::default()
+                },
+            )
+        };
+
+    let (store, holder, door) = stating();
+    let g0: Vec<WorkerId> = (0..4)
+        .map(|i| {
+            write_multi(
+                &store,
+                &holder,
+                &format!("g0_{i}"),
+                &["a0", "a1", "a2", "a3"],
+            )
+        })
+        .collect();
+    let g1: Vec<WorkerId> = (0..4)
+        .map(|i| {
+            write_multi(
+                &store,
+                &holder,
+                &format!("g1_{i}"),
+                &["b0", "b1", "b2", "b3"],
+            )
+        })
+        .collect();
+    yaml(&door, POWER_OF_TWO).expect("power_of_two applies");
+
+    let _ = Objects::<Members>::take_ring_counts();
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+    let [carried, hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        hashed, 8,
+        "cold warm hashes only the 8 fleet workers; both 4-worker groups carry from fleet and share across cards"
+    );
+    assert_eq!(
+        carried,
+        2 * 8 * 150,
+        "each distinct large-subset membership scans the fleet ring once across all its cards"
+    );
+    let a0 = model_gen(&holder, "a0");
+    let b0 = model_gen(&holder, "b0");
+    let a0_ring = holder.ring(&a0, "a0");
+    let b0_ring = holder.ring(&b0, "b0");
+    assert!(!ptr::eq(a0_ring, b0_ring));
+    for m in ["a1", "a2", "a3"] {
+        assert!(ptr::eq(holder.ring(&model_gen(&holder, m), m), a0_ring));
+    }
+    for m in ["b1", "b2", "b3"] {
+        assert!(ptr::eq(holder.ring(&model_gen(&holder, m), m), b0_ring));
+    }
+    let a_walk = walk_ids(a0_ring, 0);
+    let b_walk = walk_ids(b0_ring, 0);
+    assert!(a_walk.len() == 4 && g0.iter().all(|id| a_walk.contains(id)));
+    assert!(b_walk.len() == 4 && g1.iter().all(|id| b_walk.contains(id)));
+
+    let (small_store, small_holder, small_door) = stating();
+    for i in 0..8 {
+        let model = format!("s{i}");
+        write_multi(&small_store, &small_holder, &format!("s{i}"), &[&model]);
+    }
+    for i in 0..2 {
+        write_multi(
+            &small_store,
+            &small_holder,
+            &format!("p{i}"),
+            &["p0", "p1", "p2", "p3"],
+        );
+    }
+    yaml(&small_door, POWER_OF_TWO).expect("small power_of_two");
+
+    let _ = Objects::<Members>::take_ring_counts();
+    yaml(&small_door, CONSISTENT_HASHING).expect("small consistent_hashing");
+    let [small_carried, small_hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        small_carried, 0,
+        "subsets smaller than 1/4 of the fleet avoid fleet point scans"
+    );
+    assert_eq!(
+        small_hashed,
+        10 + 8 + 2,
+        "small multi-card group hashes its 2 workers once and shares the ring across all 4 cards"
+    );
+    let p0 = model_gen(&small_holder, "p0");
+    let p0_ring = small_holder.ring(&p0, "p0");
+    for m in ["p1", "p2", "p3"] {
+        assert!(ptr::eq(
+            small_holder.ring(&model_gen(&small_holder, m), m),
+            p0_ring,
+        ));
+    }
+
+    let (almost_store, almost_holder, almost_door) = stating();
+    for i in 0..9 {
+        write_multi(&almost_store, &almost_holder, &format!("k{i}"), &["almost"]);
+    }
+    write_multi(&almost_store, &almost_holder, "extra", &["extra"]);
+    yaml(&almost_door, POWER_OF_TWO).expect("almost power_of_two");
+
+    let _ = Objects::<Members>::take_ring_counts();
+    yaml(&almost_door, CONSISTENT_HASHING).expect("almost consistent_hashing");
+    let [almost_carried, almost_hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        almost_carried,
+        10 * 150,
+        "9-of-10 subset carries from fleet ring while 1-of-10 subset builds independently"
+    );
+    assert_eq!(
+        almost_hashed,
+        10 + 1,
+        "9-of-10 subset reuses fleet points with zero extra worker hashes"
     );
 }

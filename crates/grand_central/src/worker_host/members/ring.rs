@@ -213,16 +213,11 @@ impl MembersRing {
     }
 
     pub(crate) fn key(&self) -> (usize, u64) {
-        let sum = self.workers.iter().fold(0_u64, |s, (u, id)| {
-            s.wrapping_add(FxBuildHasher.hash_one((&**u, *id)))
-        });
-        (self.workers.len(), sum)
+        Self::key_of(self.workers.iter().map(|(u, id)| (&**u, *id)))
     }
 
-    pub(super) fn lists_key(lists: &[LentList<'_>; 4]) -> (usize, u64) {
-        list_workers(lists).fold((0, 0_u64), |(n, s), pair| {
-            (n + 1, s.wrapping_add(FxBuildHasher.hash_one(pair)))
-        })
+    pub(crate) fn lists_key(lists: &[LentList<'_>; 4]) -> (usize, u64) {
+        Self::key_of(Self::list_workers(lists))
     }
 
     pub(crate) fn carry_or_over(lists: [LentList<'_>; 4], before: Option<&Arc<Self>>) -> Arc<Self> {
@@ -232,15 +227,25 @@ impl MembersRing {
         Arc::new(Self::over(lists.into_iter(), before.map(Arc::as_ref)))
     }
 
+    pub(crate) fn same_ring(&self, other: &Self) -> bool {
+        let w = other.workers.iter().map(|(u, id)| (&**u, *id));
+        self.same_set(other.workers.len(), w)
+    }
+
     pub(crate) fn same_workers(&self, lists: &[LentList<'_>; 4]) -> bool {
         #[cfg(test)]
         COUNTS.with(|c| c[2].set(c[2].get() + 1));
-        if lists.iter().map(|l| l.workers.len()).sum::<usize>() != self.workers.len() {
+        let n = lists.iter().map(|l| l.workers.len()).sum();
+        self.same_set(n, Self::list_workers(lists))
+    }
+
+    fn same_set<'a>(&self, len: usize, workers: impl Iterator<Item = (&'a str, WorkerId)>) -> bool {
+        if len != self.workers.len() {
             return false;
         }
         let mut rest: Option<FxHashMap<&str, WorkerId>> = None;
         let mut at = 0;
-        for (url, id) in list_workers(lists) {
+        for (url, id) in workers {
             if rest.is_none() && (&*self.workers[at].0, self.workers[at].1) == (url, id) {
                 at += 1;
             } else if rest
@@ -253,19 +258,23 @@ impl MembersRing {
         }
         true
     }
-}
 
-#[cfg(feature = "controller")]
-fn list_workers<'a>(lists: &'a [LentList<'a>; 4]) -> impl Iterator<Item = (&'a str, WorkerId)> {
-    lists.iter().flat_map(|l| {
-        l.workers.iter().enumerate().map(|(i, w)| {
-            let id = l.facts.and_then(|f| f.get(i)?.id);
-            (
-                w.url(),
-                id.unwrap_or_else(|| WorkerId::from_address(w.url())),
-            )
+    fn key_of<'a>(workers: impl Iterator<Item = (&'a str, WorkerId)>) -> (usize, u64) {
+        let hash = |(n, s), p| (n + 1, u64::wrapping_add(s, FxBuildHasher.hash_one(p)));
+        workers.fold((0, 0_u64), hash)
+    }
+
+    fn list_workers<'a>(lists: &'a [LentList<'a>; 4]) -> impl Iterator<Item = (&'a str, WorkerId)> {
+        lists.iter().flat_map(|l| {
+            l.workers.iter().enumerate().map(|(i, w)| {
+                let id = l.facts.and_then(|f| f.get(i)?.id);
+                (
+                    w.url(),
+                    id.unwrap_or_else(|| WorkerId::from_address(w.url())),
+                )
+            })
         })
-    })
+    }
 }
 
 #[cfg(test)]

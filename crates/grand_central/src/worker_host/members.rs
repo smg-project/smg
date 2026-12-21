@@ -25,7 +25,7 @@ use crate::engine::{FixedFacts, LentList, ListCell, Role};
 /// the worker crate builds role summaries without blocking, and [`Members::of`] cuts lists, facts
 /// and reach before publication from row data staged on the writer thread (lazy fallback for stray
 /// writes and uncarried [`Members::of_fleet`]; under `controller` staged carry rings also cut
-/// [`Members::of_fleet`] and seed matching rings). [`Generation::again`] shares summaries and cut.
+/// [`Members::of_fleet`] and seed rings). [`Generation::again`] shares summaries and cut.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
@@ -116,6 +116,27 @@ pub(super) struct Staged {
 
 #[cfg(feature = "controller")]
 pub(super) type CarriedRings = FxHashMap<(usize, u64), Vec<Arc<MembersRing>>>;
+
+#[cfg(feature = "controller")]
+pub(super) fn find_carried(
+    rings: &CarriedRings,
+    key: (usize, u64),
+    lists: &[LentList<'_>; 4],
+) -> Option<Arc<MembersRing>> {
+    let found = rings.get(&key)?.iter().find(|r| r.same_workers(lists))?;
+    Some(Arc::clone(found))
+}
+
+#[cfg(feature = "controller")]
+pub(super) fn insert_carried(rings: &mut CarriedRings, ring: Arc<MembersRing>) {
+    let b = rings.entry(ring.key()).or_default();
+    let has = b
+        .iter()
+        .any(|k| Arc::ptr_eq(k, &ring) || k.same_ring(&ring));
+    if !has {
+        b.push(ring);
+    }
+}
 
 #[cfg(feature = "controller")]
 thread_local! {
@@ -296,14 +317,17 @@ impl Members {
         let by_role = self.with_cells(self.cut(stated));
         #[cfg(feature = "controller")]
         CARRY_RINGS.with(|slot| {
-            let rings = slot.borrow();
+            let mut rings = slot.borrow_mut();
             if !rings.is_empty() {
                 let lists = std::array::from_fn(|at| by_role.lent(at));
-                if let Some(ring) = rings
-                    .get(&MembersRing::lists_key(&lists))
-                    .and_then(|b| b.iter().find(|r| r.same_workers(&lists)))
-                {
-                    let _ = by_role.cut.ring.set(Arc::clone(ring));
+                let key = MembersRing::lists_key(&lists);
+                if key.0 > 0 {
+                    let ring = find_carried(&rings, key, &lists).unwrap_or_else(|| {
+                        let ring = Arc::new(MembersRing::over(lists.into_iter(), None));
+                        insert_carried(&mut rings, Arc::clone(&ring));
+                        ring
+                    });
+                    let _ = by_role.cut.ring.set(ring);
                 }
             }
         });
