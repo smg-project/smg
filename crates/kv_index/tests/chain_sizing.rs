@@ -1,6 +1,8 @@
 //! Slab, arena, and [`ChainBlockMap`] sizing invariants of [`ChainIndex`]: single-word coverage
-//! chunks for up to 64 workers, forwarding-table slot reuse across splits, power-of-two growth
-//! of partial-holder tables, and exact 3/4-load batch capacity.
+//! chunks for up to 64 workers, forwarding-table slot reuse across splits, power-of-two and
+//! double-headroom growth of partial-holder tables, exact 3/4-load batch capacity, hash-pair size
+//! classes, in-place append bounds, fit-span recycling, exact `arena_free_bytes` accounting, and
+//! suffix partial-table sizing.
 
 use kv_index::{
     compute_content_hash, request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndex,
@@ -9,6 +11,8 @@ use kv_index::{
 
 const RUN_CHUNK: usize = 1024;
 const PARTIAL_HEADER_WORDS: usize = 2;
+const ARRAY_HEADER_WORDS: usize = 2;
+const TABLE_HEADER_WORDS: usize = 2;
 const WORD_BYTES: usize = size_of::<u64>();
 
 fn chain_blocks(stream: u32, len: usize) -> Vec<StoredBlock> {
@@ -284,9 +288,6 @@ fn chain_block_map_keeps_exact_three_quarter_load_capacity_on_batch_store() {
     assert_eq!(index.worker_block_count(w2), 25);
 }
 
-const ARRAY_HEADER_WORDS: usize = 2;
-const TABLE_HEADER_WORDS: usize = 2;
-
 const fn hash_pair_bytes(capacity_words: usize) -> usize {
     (ARRAY_HEADER_WORDS + 2 * capacity_words) * WORD_BYTES
 }
@@ -373,10 +374,9 @@ fn freeing_grown_partial_table_reports_exact_arena_free_bytes() {
     }
     let after_drop = index.stats();
     assert_eq!(after_drop.partial_entries, 0);
-    assert!(after_drop.arena_free_bytes <= after_drop.arena_bytes);
     assert_eq!(
-        after_drop.arena_free_bytes - before_drop.arena_free_bytes,
-        partial_table_bytes(8)
+        after_drop.arena_free_bytes,
+        partial_table_bytes(2) + partial_table_bytes(8)
     );
 
     index.apply_cleared(w0, &mut map0);
@@ -479,7 +479,9 @@ fn partial_table_growth_at_non_power_of_two_needed_keeps_double_headroom() {
 
     for _ in 0..8 {
         index.apply_cleared(w9, &mut map9);
+        assert_eq!(index.stats().partial_entries, 8);
         index.apply_stored(w9, prefix, None, &mut map9).unwrap();
+        assert_eq!(index.stats().partial_entries, 9);
         assert_eq!(index.stats().arena_bytes - before, expected_growth);
     }
 
@@ -493,6 +495,7 @@ fn partial_table_growth_at_non_power_of_two_needed_keeps_double_headroom() {
 
 #[test]
 fn mid_run_split_sizes_suffix_partial_table_with_exact_double_headroom() {
+    // Each split also takes the prefix's forwarding table (2 slots) and child table (4 slots).
     let split_fixed_bytes = table_bytes(2) + table_bytes(4);
 
     for (n, expected_slots, extra_partials) in [
