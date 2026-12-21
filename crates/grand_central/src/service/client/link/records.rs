@@ -177,20 +177,37 @@ pub(super) struct Held {
 pub(super) struct Decode {
     pub(super) side: Held,
     named: Option<[(u64, u32); MAX_TARGETS]>,
+    call: u64,
 }
 
 impl Decode {
     #[inline]
     pub(super) fn of(side: Held) -> Self {
         let named = side.named();
-        Self { side, named }
+        Self {
+            side,
+            named,
+            call: 0,
+        }
     }
 
     #[inline]
-    pub(super) fn called(&mut self, called: Held) {
-        if self.side.still_chosen() {
-            self.side.replaced_by(called);
+    pub(super) fn called(&mut self, called: Held, call: u64) -> Option<Held> {
+        if !self.side.still_chosen() {
+            return None;
         }
+        self.call = call;
+        Some(self.side.replaced_by(called))
+    }
+
+    #[inline]
+    pub(super) fn restore(&mut self, call: u64, previous: Held) -> bool {
+        if self.call != call || self.side.sent.is_some() {
+            return false;
+        }
+        self.call = 0;
+        let _ = self.side.replaced_by(previous);
+        true
     }
 
     #[inline]
@@ -230,6 +247,7 @@ impl Decode {
 
     pub(super) fn taken_back(&mut self) {
         if let Some(named) = self.named {
+            self.call = 0;
             self.side.chosen_again(named);
         }
     }
@@ -336,10 +354,11 @@ impl Held {
         }
     }
 
-    fn replaced_by(&mut self, called: Self) {
+    fn replaced_by(&mut self, called: Self) -> Self {
         let wait = self.wait.take();
-        *self = called;
+        let previous = mem::replace(self, called);
         self.wait = wait;
+        previous
     }
 
     pub(super) fn wait(&self) -> Option<Arc<Mark>> {

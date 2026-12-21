@@ -493,6 +493,24 @@ fn states_demand(request: &DecideRequest) -> bool {
         .is_some_and(|demands| demands != Demands::default())
 }
 
+struct ReplacedDecode {
+    lease: u64,
+    call: u64,
+    previous: Held,
+}
+
+#[derive(Default)]
+struct Provisional {
+    entered: Option<u64>,
+    decode: Option<ReplacedDecode>,
+}
+
+impl Provisional {
+    fn is_for(&self, lease: u64) -> bool {
+        self.entered == Some(lease) || self.decode.as_ref().is_some_and(|d| d.lease == lease)
+    }
+}
+
 #[derive(Debug)]
 struct State {
     floor: u64,
@@ -516,6 +534,7 @@ struct State {
     unanswered: Unanswered,
     leases: FxHashMap<u64, Held>,
     decodes: FxHashMap<u64, Decode>,
+    decode_calls: u64,
     pins: Pins,
     paged: bool,
     unpaged: bool,
@@ -765,16 +784,52 @@ impl State {
         self.open.as_mut().or(self.seated.as_mut())
     }
 
-    fn enter(&mut self, lease: u64, own: Option<Held>, decode: Option<Held>) {
+    fn enter(&mut self, lease: u64, own: Option<Held>, decode: Option<Held>) -> Provisional {
         let Some(own) = own else {
             if let (Some(called), Some(pair_decode)) = (decode, self.decodes.get_mut(&lease)) {
-                pair_decode.called(called);
+                let call = self.decode_calls.wrapping_add(1).max(1);
+                if let Some(previous) = pair_decode.called(called, call) {
+                    self.decode_calls = call;
+                    return Provisional {
+                        entered: None,
+                        decode: Some(ReplacedDecode {
+                            lease,
+                            call,
+                            previous,
+                        }),
+                    };
+                }
             }
-            return;
+            return Provisional::default();
         };
-        self.leases.insert(lease, own);
+        let entered = self.leases.insert(lease, own).is_none().then_some(lease);
         if let Some(side) = decode {
             self.decodes.insert(lease, Decode::of(side));
+        }
+        Provisional {
+            entered,
+            decode: None,
+        }
+    }
+
+    fn rollback(&mut self, provisional: Provisional, ended: Option<(u64, Side)>) {
+        if provisional.entered.is_some() {
+            self.left(ended);
+            return;
+        }
+        if let Some(ReplacedDecode {
+            lease,
+            call,
+            previous,
+        }) = provisional.decode
+        {
+            let restored = self
+                .decodes
+                .get_mut(&lease)
+                .is_some_and(|decode| decode.restore(call, previous));
+            if restored && !self.leases.contains_key(&lease) {
+                self.left(Some((lease, Side::Decode)));
+            }
         }
     }
 

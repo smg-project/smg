@@ -31,8 +31,9 @@ use tracing::warn;
 use super::{
     catching,
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Open, Queued, State, Waiting, Wakes, DECIDE_ENDED,
-    ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
+    states_demand, DecisionUnavailable, Open, Provisional, Queued, State, Waiting, Wakes,
+    DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS,
+    WINDOW_GRAIN,
 };
 use crate::{
     engine::{
@@ -214,6 +215,7 @@ impl Shared {
                 unanswered: Unanswered::default(),
                 leases: FxHashMap::default(),
                 decodes: FxHashMap::default(),
+                decode_calls: 0,
                 pins: Pins::default(),
                 paged: false,
                 unpaged: false,
@@ -1199,11 +1201,10 @@ impl Shared {
         if left {
             open.pending.remove(id);
         }
-        let mut entered = false;
+        let mut provisional = Provisional::default();
         if deliver {
             if let Some((lease, own, decode)) = held {
-                entered = own.is_some() && !state.leases.contains_key(&lease);
-                state.enter(lease, own, decode);
+                provisional = state.enter(lease, own, decode);
             }
             if let Some((ticket, wait)) = queued {
                 let now = Instant::now();
@@ -1218,15 +1219,15 @@ impl Shared {
             _ => Some(answer),
         };
         if let Some(Answer::Decision(decision, _)) = undelivered {
-            self.release_decision(decision, entered);
+            self.release_decision(decision, provisional);
         }
     }
 
     pub(super) fn release(&self, decision: Decision) {
-        self.release_decision(decision, false);
+        self.release_decision(decision, Provisional::default());
     }
 
-    fn release_decision(&self, decision: Decision, rollback: bool) {
+    fn release_decision(&self, decision: Decision, mut provisional: Provisional) {
         let mut leases = decision.leases.iter().peekable();
         while let Some(lease) = leases.next() {
             // A pair's two sides come under one id; one frame that names no side gives back both
@@ -1243,12 +1244,12 @@ impl Shared {
                 // An unknown side gives back the whole lease.
                 side: side.into(),
             });
-            if rollback {
+            if provisional.is_for(lease.id) {
                 let mut state = self.state.lock();
-                // Roll back only a lease `read_decide` newly entered and failed to deliver, even
-                // while its release waits in `line`: it was never dispatched and the release still
-                // follows, whereas other late releases stay listed until sent.
-                state.left(ended(&frame));
+                // Undo a lease or decode replacement `read_decide` provisionally entered before
+                // send failed, even while its release waits in `line`: it was never dispatched and
+                // the release still follows, whereas other late releases stay listed until sent.
+                state.rollback(mem::take(&mut provisional), ended(&frame));
                 Self::report_locked(state, frame, side == Side::Single);
             } else {
                 self.report(frame, side == Side::Single);

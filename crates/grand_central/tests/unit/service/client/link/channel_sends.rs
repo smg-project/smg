@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use tokio::{runtime::Builder, sync::Notify};
 
 use super::*;
-use crate::service::proto::{Dispatched, Pair, Pick};
+use crate::service::proto::{Dispatched, LeaseKind, Pair, Pick};
 
 struct FnWaker<F: Fn() + Send + Sync> {
     ran: AtomicBool,
@@ -178,6 +178,7 @@ fn picked_prefill_with_chosen_decode(
     decide_answer::Answer::Decision(Decision {
         leases: vec![Lease {
             id: lease,
+            kind: LeaseKind::Credit.into(),
             side: Side::Prefill.into(),
             dispatch_ttl_ms: 10_000,
             ..Lease::default()
@@ -200,6 +201,7 @@ fn picked_decode_call(lease: u64, prefill: u64, decode: u64) -> decide_answer::A
     decide_answer::Answer::Decision(Decision {
         leases: vec![Lease {
             id: lease,
+            kind: LeaseKind::Credit.into(),
             side: Side::Decode.into(),
             session_key: 10,
             dispatch_ttl_ms: 10_000,
@@ -739,10 +741,22 @@ fn late_decode_of_reply_with_closed_reports_preserves_pair_decode_on_hello() {
                 .iter()
                 .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
                 .expect("decode listed");
-            assert_eq!((prefill.worker_id, prefill.dispatched), (70, true));
             assert_eq!(
-                (decode.worker_id, decode.dispatched, decode.chosen),
-                (80, false, true)
+                (
+                    prefill.worker_id,
+                    prefill.dispatched,
+                    prefill.lease.as_ref().map(Lease::kind),
+                ),
+                (70, true, Some(LeaseKind::Credit))
+            );
+            assert_eq!(
+                (
+                    decode.worker_id,
+                    decode.dispatched,
+                    decode.chosen,
+                    decode.lease.as_ref().map(Lease::kind),
+                ),
+                (80, false, true, Some(LeaseKind::Credit))
             );
 
             // Raced Pending::drop between is_closed() and send() on decode_of also keeps decode.
@@ -830,12 +844,234 @@ fn late_decode_of_reply_with_closed_reports_preserves_pair_decode_on_hello() {
             }
             let (raced_count, raced_listed) = hello_leases(&raced_link);
             assert_eq!(raced_count, 2);
-            assert!(raced_listed.iter().any(|a| {
-                a.lease.as_ref().map(Lease::side) == Some(Side::Prefill) && a.dispatched
+            assert_eq!(raced_listed.len(), 2);
+            let raced_prefill = raced_listed
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Prefill))
+                .expect("prefill listed");
+            let raced_decode = raced_listed
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("decode listed");
+            assert_eq!(
+                (
+                    raced_prefill.worker_id,
+                    raced_prefill.dispatched,
+                    raced_prefill.lease.as_ref().map(Lease::kind),
+                ),
+                (70, true, Some(LeaseKind::Credit))
+            );
+            assert_eq!(
+                (
+                    raced_decode.worker_id,
+                    raced_decode.dispatched,
+                    raced_decode.chosen,
+                    raced_decode.request_id.as_slice(),
+                    raced_decode
+                        .lease
+                        .as_ref()
+                        .map(|l| (l.kind(), l.session_key)),
+                ),
+                (80, false, true, &[3u8][..], Some((LeaseKind::Credit, 0)))
+            );
+        },
+    );
+}
+
+#[test]
+fn raced_decode_of_rollback_skips_superseded_and_prunes_after_prefill_end() {
+    block_in_thread(
+        "raced decode_of rollback guards superseding retry and ended prefill",
+        || async {
+            // Superseding retry (`again: true`) with the same request id and worker must stay.
+            let mut peer = Peer::speaking(8, PAGED_FROM);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+
+            let pair_pending = link
+                .shared
+                .begin_kept(request(1), None, 0)
+                .expect("pair ask queued");
+            let _ = within(peer.requests.next()).await.expect("pair ask sent");
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![1],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(93, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair_pending.wait())
+                .await
+                .expect("prefill pair delivered");
+            link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+                lease_id: 93,
+                target_index: 0,
+                side: Side::Prefill.into(),
+                since_decision_micros: 0,
             }));
-            assert!(raced_listed.iter().any(|a| {
-                a.lease.as_ref().map(Lease::side) == Some(Side::Decode) && !a.dispatched
+            let _ = within(peer.reports.next())
+                .await
+                .expect("prefill dispatch reported");
+
+            let raced_decode = link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(93),
+                        ..request(2)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of ask queued");
+            let _ = within(peer.requests.next())
+                .await
+                .expect("decode_of ask sent");
+            peer.reports = Box::pin(tokio_stream::empty());
+
+            let retry_slot = Arc::new(Mutex::new(None));
+            let retry_hook = Arc::clone(&retry_slot);
+            let link_hook = link.clone();
+            let _clear = session::test_hook::on_before_decide_send(move || {
+                drop(raced_decode);
+                let retry = link_hook
+                    .shared
+                    .begin_kept(
+                        DecideRequest {
+                            decode_of: Some(93),
+                            again: true,
+                            ..request(2)
+                        },
+                        None,
+                        0,
+                    )
+                    .expect("retry decode_of queued");
+                link_hook.shared.read_decide(
+                    session,
+                    DecideAnswer {
+                        request_id: vec![2],
+                        term: WELCOME_TERM,
+                        answer: Some(picked_decode_call(93, 70, 82)),
+                        encode: None,
+                    },
+                );
+                *retry_hook.lock() = Some(retry);
+            });
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![2],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(93, 70, 82)),
+                    encode: None,
+                },
+            );
+            let retry = retry_slot.lock().take().expect("retry installed");
+            let _ = within(retry.wait()).await.expect("retry delivered");
+            let (count, listed) = hello_leases(&link);
+            assert_eq!(count, 2);
+            let decode = listed
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("decode listed");
+            assert_eq!(
+                (
+                    decode.worker_id,
+                    decode.dispatched,
+                    decode.chosen,
+                    decode.request_id.as_slice(),
+                    decode.lease.as_ref().map(|l| (l.kind(), l.session_key)),
+                ),
+                (82, false, false, &[2u8][..], Some((LeaseKind::Credit, 10)))
+            );
+
+            // Prefill completing while unlocked must not leave a restored chosen decode behind.
+            let mut end_peer = Peer::speaking(8, PAGED_FROM);
+            end_peer.read_hello().await;
+            let end_link = end_peer.link.clone();
+            let end_session = end_link.session().expect("session stands");
+
+            let pair_pending = end_link
+                .shared
+                .begin_kept(request(3), None, 0)
+                .expect("pair ask queued");
+            let _ = within(end_peer.requests.next())
+                .await
+                .expect("pair ask sent");
+            end_link.shared.read_decide(
+                end_session,
+                DecideAnswer {
+                    request_id: vec![3],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(94, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair_pending.wait())
+                .await
+                .expect("prefill pair delivered");
+            let wait = end_link.waits_put_out(94).expect("pair wait stands");
+            end_link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+                lease_id: 94,
+                target_index: 0,
+                side: Side::Prefill.into(),
+                since_decision_micros: 0,
             }));
+            let _ = within(end_peer.reports.next())
+                .await
+                .expect("prefill dispatch reported");
+
+            let raced_decode = end_link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(94),
+                        ..request(4)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of ask queued");
+            let _ = within(end_peer.requests.next())
+                .await
+                .expect("decode_of ask sent");
+            let reports = mem::replace(&mut end_peer.reports, Box::pin(tokio_stream::empty()));
+            let end_hook = end_link.clone();
+            let _clear = session::test_hook::on_before_decide_send(move || {
+                drop(raced_decode);
+                end_hook.queue_frame(gateway_frame::Frame::Completed(Completed {
+                    lease_id: 94,
+                    side: Side::Prefill.into(),
+                    ..Completed::default()
+                }));
+                drop(reports);
+            });
+            end_link.shared.read_decide(
+                end_session,
+                DecideAnswer {
+                    request_id: vec![4],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(94, 70, 82)),
+                    encode: None,
+                },
+            );
+            {
+                let state = end_link.shared.state();
+                assert!(!state.leases.contains_key(&94));
+                assert!(
+                    !state.decodes.contains_key(&94),
+                    "restored chosen decode must leave once its prefill already ended"
+                );
+                assert_eq!(state.line.len(), 1);
+            }
+            assert!(
+                !wait.put_out(),
+                "wait mark ends with restored chosen decode"
+            );
+            assert_eq!(hello_leases(&end_link), (0, Vec::new()));
         },
     );
 }
