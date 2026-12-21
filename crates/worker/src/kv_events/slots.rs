@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
 };
 
 use tokio::sync::watch;
@@ -57,6 +60,7 @@ pub(super) struct Slots<T> {
     /// Each member's slot, by the member's URL: a URL has one member.
     keys: HashMap<String, String>,
     pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
+    pub(super) retire_cancels: HashMap<String, (Arc<AtomicBool>, Option<String>)>,
 }
 
 impl<T> Default for Slots<T> {
@@ -65,6 +69,7 @@ impl<T> Default for Slots<T> {
             engines: HashMap::new(),
             keys: HashMap::new(),
             leaving: HashMap::new(),
+            retire_cancels: HashMap::new(),
         }
     }
 }
@@ -82,10 +87,6 @@ impl<T> Slots<T> {
         self.engines.values().filter_map(|slot| slot.task.as_ref())
     }
 
-    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.engines.values_mut().filter_map(|s| s.task.as_mut())
-    }
-
     pub(super) fn insert(&mut self, key: String, task: T) {
         self.engines.entry(key).or_default().task = Some(task);
     }
@@ -99,6 +100,7 @@ impl<T> Slots<T> {
     /// Empty every slot: the members are dropped and the tasks handed out.
     pub(super) fn drain(&mut self) -> Vec<(String, T)> {
         self.keys.clear();
+        self.retire_cancels.clear();
         self.engines
             .drain()
             .filter_map(|(key, slot)| Some((key, slot.task?)))
@@ -125,6 +127,9 @@ impl<T> Slots<T> {
         let filed = self.keys.get(worker.url()).filter(|old| *old != key);
         if let Some(old) = filed.cloned() {
             self.leave(&old, worker.url());
+        }
+        if let Some((cancel, _)) = self.retire_cancels.remove(worker.url()) {
+            cancel.store(true, Ordering::Relaxed);
         }
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
@@ -184,13 +189,9 @@ impl<T> Slots<T> {
             .is_some_and(|member| std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)))
     }
 
-    pub(super) fn member_kind(
-        &self,
-        key: &str,
-        worker: &Arc<dyn Worker>,
-    ) -> Option<SubscriptionKind> {
-        let member = self.engines.get(key)?.members.get(worker.url())?;
-        std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)).then_some(member.kind)
+    pub(super) fn member_kind(&self, key: &str, w: &Arc<dyn Worker>) -> Option<SubscriptionKind> {
+        let member = self.engines.get(key)?.members.get(w.url())?;
+        std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(w)).then_some(member.kind)
     }
 
     pub(super) fn urls(&self) -> Vec<String> {
@@ -426,5 +427,31 @@ mod tests {
         assert!(!slots.has_events_member("m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);
+    }
+
+    #[test]
+    fn join_cancels_only_joining_urls_pending_retirement_token() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut slots = Slots::<u8>::default();
+        let (rank0, rank1) = (rank_worker(0), rank_worker(1));
+        let token0 = Arc::new(AtomicBool::new(false));
+        let token1 = Arc::new(AtomicBool::new(false));
+        slots
+            .retire_cancels
+            .insert(rank0.url().to_string(), (Arc::clone(&token0), None));
+        slots.retire_cancels.insert(
+            rank1.url().to_string(),
+            (Arc::clone(&token1), Some(ENGINE.to_string())),
+        );
+
+        slots.join(ENGINE, &rank0, "m".to_string(), Loads);
+        assert!(token0.load(Ordering::Relaxed));
+        assert!(!token1.load(Ordering::Relaxed));
+        assert!(!slots.retire_cancels.contains_key(rank0.url()));
+        assert!(slots.retire_cancels.contains_key(rank1.url()));
+
+        slots.drain();
+        assert!(slots.retire_cancels.is_empty());
     }
 }
