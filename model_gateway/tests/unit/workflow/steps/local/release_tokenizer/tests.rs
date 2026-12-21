@@ -259,6 +259,10 @@ async fn removing_a_multi_model_worker_releases_every_unserved_model_tokenizer()
 }
 
 #[tokio::test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
 async fn removing_last_canonical_worker_clears_terminal_failure_and_keeps_in_flight() {
     let app_context = app_context();
     let endpoint: Arc<dyn Worker> = Arc::new(
@@ -310,6 +314,10 @@ async fn removing_last_canonical_worker_clears_terminal_failure_and_keeps_in_fli
 }
 
 #[tokio::test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
 async fn cleanup_does_not_erase_concurrent_replacement_no_source_failure() {
     let app_context = app_context();
     let sentinel = model_on_other_shard(&app_context.tokenizer_load_failures, "m");

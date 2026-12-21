@@ -143,6 +143,12 @@ impl ModelLoadState {
             }
         }
     }
+
+    fn set_terminal(&mut self, failure: TokenizerLoadFailure) -> bool {
+        let newly = self.failure.as_ref() != Some(&failure);
+        self.failure = Some(failure);
+        newly
+    }
 }
 
 /// A model is pending while any accepted load is in flight, regardless of earlier failures.
@@ -158,8 +164,8 @@ impl TokenizerLoadFailures {
         Self::default()
     }
 
-    /// Count the load and clear any failure while holding the queue slot, just before handoff.
-    /// Even a job that finishes immediately must find its count.
+    /// Count an untracked load and clear any prior failure; pair with
+    /// [`note_tokenizer_load_outcome`]. Internal queue jobs call `load_started_job`.
     pub fn load_started(&self, model: &str) {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         state.in_flight += 1;
@@ -181,17 +187,29 @@ impl TokenizerLoadFailures {
 
     /// Returns `true` when no loads remain for this model, including when [`Self::load_started`]
     /// was never called. In that case this creates no state.
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `note_tokenizer_load_outcome`, which finalizes loads and deletion markers atomically"
+    )]
     pub fn load_ended(&self, model: &str) -> bool {
+        let mut warn_removed = false;
         let Some(mut state) = self.by_model.get_mut(model) else {
             return true;
         };
         state.in_flight = state.in_flight.saturating_sub(1);
         let last = state.in_flight == 0;
         if last {
+            let removed = state.is_removed();
             state.clear_flight();
+            if removed {
+                warn_removed = state.set_terminal(TokenizerLoadFailure::Removed);
+            }
         }
         drop(state);
         self.forget_if_blank(model);
+        if warn_removed {
+            warn_tokenizer_removed(model);
+        }
         last
     }
 
@@ -219,14 +237,19 @@ impl TokenizerLoadFailures {
         newly
     }
 
-    /// Clear the failure after success. Returns whether there was one.
+    /// Clear a recorded failure without disturbing in-flight load or deletion state.
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `note_tokenizer_load_outcome`, which preserves deletion markers under the entry lock"
+    )]
     pub fn clear(&self, model: &str) -> bool {
         let Some(mut state) = self.by_model.get_mut(model) else {
             return false;
         };
         let had = state.failure.take().is_some();
-        state.removed_during_flight = false;
-        state.pending_recoveries.clear();
+        if state.in_flight == 0 {
+            state.clear_flight();
+        }
         drop(state);
         self.forget_if_blank(model);
         had
@@ -302,6 +325,7 @@ impl TokenizerLoadFailures {
         model: &str,
         job_id: Option<&str>,
     ) {
+        let mut warn_removed = false;
         let Some(mut s) = self.by_model.get_mut(model) else {
             return;
         };
@@ -320,9 +344,11 @@ impl TokenizerLoadFailures {
             s.pending_recoveries.clear();
             if s.in_flight == 0 {
                 s.clear_flight();
-                s.failure = workers
-                    .contains_model(model)
-                    .then_some(TokenizerLoadFailure::Removed);
+                if workers.contains_canonical_model(model) {
+                    warn_removed = s.set_terminal(TokenizerLoadFailure::Removed);
+                } else {
+                    s.failure = None;
+                }
             } else {
                 s.removed_during_flight = true;
             }
@@ -334,6 +360,9 @@ impl TokenizerLoadFailures {
         }
         drop(s);
         self.forget_if_blank(model);
+        if warn_removed {
+            warn_tokenizer_removed(model);
+        }
     }
 
     /// Resolve a failed load under the entry lock: retire `job_id`'s candidate, hand off to the
@@ -347,6 +376,7 @@ impl TokenizerLoadFailures {
         error: &str,
         is_ready: impl Fn(&PendingReadyRecovery) -> bool,
     ) -> Option<(String, TokenizerCandidate)> {
+        let mut warn_removed = false;
         let mut warn_failed = false;
         let mut debug_unserved = false;
         if let Some(mut s) = self.by_model.get_mut(model) {
@@ -375,14 +405,15 @@ impl TokenizerLoadFailures {
             s.clear_flight();
             if published {
                 s.failure = None;
-            } else if workers.contains_model(model) {
+            } else if workers.contains_canonical_model(model) {
                 let failure = if removed {
                     TokenizerLoadFailure::Removed
                 } else {
                     TokenizerLoadFailure::Failed(error.to_owned())
                 };
-                warn_failed = !removed && s.failure.as_ref() != Some(&failure);
-                s.failure = Some(failure);
+                let newly = s.set_terminal(failure);
+                warn_removed = removed && newly;
+                warn_failed = !removed && newly;
             } else {
                 s.failure = None;
                 debug_unserved = true;
@@ -390,18 +421,16 @@ impl TokenizerLoadFailures {
             drop(s);
             self.forget_if_blank(model);
         } else if !registry.contains(model) {
-            if workers.contains_model(model) {
+            if workers.contains_canonical_model(model) {
                 warn_failed = self.record(model, TokenizerLoadFailure::Failed(error.to_owned()));
             } else {
                 debug_unserved = true;
             }
         }
-        if warn_failed {
-            warn!(
-                model = %model,
-                error = %error,
-                "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
-            );
+        if warn_removed {
+            warn_tokenizer_removed(model);
+        } else if warn_failed {
+            warn_tokenizer_failed(model, error);
         } else if debug_unserved {
             debug!(
                 name = %model,
@@ -420,6 +449,8 @@ impl TokenizerLoadFailures {
         job_id: &str,
         error: &str,
     ) {
+        let mut warn_removed = false;
+        let mut warn_failed = false;
         if let Some(mut s) = self.by_model.get_mut(model) {
             if s.handoff_job_id.as_deref() != Some(job_id) {
                 return;
@@ -429,16 +460,26 @@ impl TokenizerLoadFailures {
             if s.in_flight == 0 {
                 let removed = s.is_removed();
                 s.clear_flight();
-                if !registry.contains(model) && workers.contains_model(model) {
-                    s.failure = Some(if removed {
+                if !registry.contains(model) && workers.contains_canonical_model(model) {
+                    let failure = if removed {
                         TokenizerLoadFailure::Removed
                     } else {
                         TokenizerLoadFailure::Failed(error.to_owned())
-                    });
+                    };
+                    let newly = s.set_terminal(failure);
+                    warn_removed = removed && newly;
+                    warn_failed = !removed && newly;
+                } else {
+                    s.failure = None;
                 }
             }
         }
         self.forget_if_blank(model);
+        if warn_removed {
+            warn_tokenizer_removed(model);
+        } else if warn_failed {
+            warn_tokenizer_failed(model, error);
+        }
     }
 
     /// Models holding a terminal failure with no load in flight.
@@ -457,17 +498,38 @@ impl TokenizerLoadFailures {
     }
 }
 
-/// Call when a worker, operator or startup registration job succeeds. Clears any recorded
-/// failure while preserving [`TokenizerLoadFailure::Removed`] if the tokenizer was deleted
-/// between publication and completion.
+fn warn_tokenizer_failed(model: &str, error: &str) {
+    warn!(
+        model = %model,
+        error = %error,
+        "Tokenizer load failed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
+    );
+}
+
+fn warn_tokenizer_removed(model: &str) {
+    warn!(
+        model = %model,
+        "Tokenizer removed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
+    );
+}
+
+/// Call when an untracked registration job ends. Success clears any recorded failure while
+/// preserving [`TokenizerLoadFailure::Removed`] if the tokenizer was deleted between
+/// publication and completion; failure records on the last load in flight for a canonically
+/// served model without a published tokenizer.
 pub fn note_tokenizer_load_outcome(
     failures: &TokenizerLoadFailures,
     registry: &TokenizerRegistry,
     workers: &WorkerRegistry,
     model: &str,
-    job_id: Option<&str>,
+    result: &Result<String, String>,
 ) {
-    failures.finish_successful_load(registry, workers, model, job_id);
+    match result {
+        Ok(_) => failures.finish_successful_load(registry, workers, model, None),
+        Err(error) => {
+            failures.finish_failed_load(registry, workers, model, None, error, |_| false);
+        }
+    }
 }
 
 /// Record [`TokenizerLoadFailure::Removed`] for a still-served model unless a load is in flight.
@@ -476,11 +538,8 @@ pub fn note_tokenizer_removed(
     workers: &WorkerRegistry,
     name: &str,
 ) {
-    if workers.contains_model(name) && failures.record_removed(name) {
-        warn!(
-            model = %name,
-            "Tokenizer removed for a served model; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
-        );
+    if workers.contains_canonical_model(name) && failures.record_removed(name) {
+        warn_tokenizer_removed(name);
     }
 }
 

@@ -1054,6 +1054,10 @@ async fn register_worker_grpc_recovers_failed_tokenizer_when_worker_becomes_read
 }
 
 #[tokio::test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
 async fn status_changed_to_ready_skips_removed_in_flight_and_deregistered_imports() {
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
@@ -1521,7 +1525,6 @@ async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_o
             Some(TokenizerLoadFailure::Removed)
         );
 
-        app.tokenizer_load_failures.clear("m");
         app.tokenizer_load_failures
             .load_started_job("m", "j3", cand.clone());
         assert!(!app

@@ -18,9 +18,7 @@ use super::{
         submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
         ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
     },
-    tokenizer_registration::{
-        note_tokenizer_load_outcome, PendingReadyRecovery, TokenizerConfigRequest,
-    },
+    tokenizer_registration::{PendingReadyRecovery, TokenizerConfigRequest},
 };
 use crate::{app_context::AppContext, routers::common::snapshot::WorkerRegistry};
 
@@ -228,8 +226,7 @@ pub(crate) async fn finish_tokenizer_load(
     result: &Result<String, String>,
 ) {
     let Err(error) = result else {
-        note_tokenizer_load_outcome(
-            &context.tokenizer_load_failures,
+        context.tokenizer_load_failures.finish_successful_load(
             &context.tokenizer_registry,
             &context.worker_registry,
             model,
