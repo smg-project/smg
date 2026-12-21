@@ -602,6 +602,8 @@ pub(crate) struct LoadLimits {
     outs: Option<Box<put_out::List>>,
     listing: Weak<Self>,
     unobservable_in_flight: AtomicU32,
+    unobservable_free: [AtomicI32; BandEntries::LEVELS],
+    unobservable_partial: AtomicBool,
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
 }
@@ -671,6 +673,8 @@ impl LoadLimits {
             outs: put_out::List::of(&hold.entries, of.0),
             listing: Weak::clone(of.1),
             unobservable_in_flight: AtomicU32::new(0),
+            unobservable_free: [const { AtomicI32::new(0) }; BandEntries::LEVELS],
+            unobservable_partial: AtomicBool::new(false),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
         }
@@ -723,6 +727,11 @@ impl LoadLimits {
     }
 
     #[inline(always)]
+    pub(crate) fn unobservable_partial(&self) -> bool {
+        self.unobservable_partial.load(SeqCst)
+    }
+
+    #[inline(always)]
     fn unobservable_stale_gen(&self) -> u64 {
         self.unobservable_stale.load(SeqCst)
     }
@@ -742,7 +751,9 @@ impl LoadLimits {
 
     #[inline]
     pub(crate) fn needs_unobservable_recheck(&self) -> bool {
-        self.unobservable_in_flight.load(Acquire) != 0 || self.unobservable_stale.load(Acquire) != 0
+        self.unobservable_in_flight.load(Acquire) != 0
+            || self.unobservable_stale.load(Acquire) != 0
+            || self.unobservable_partial.load(Acquire)
     }
 
     fn unobservable_joined(&self) {
@@ -854,7 +865,7 @@ impl LoadLimits {
     /// also reports the hold so eviction defers.
     pub(super) fn lacking_checked(&self, level: usize) -> (u8, bool) {
         let mut lacking = 0;
-        let mut saw_unbooking = false;
+        let mut saw_unbooking = self.unobservable_partial();
         for (pool, room) in self.pools.iter().enumerate() {
             if self.enforced_queue_pools() & (1 << pool) == 0 {
                 continue;
@@ -865,7 +876,7 @@ impl LoadLimits {
                 lacking |= 1 << pool;
             }
         }
-        (lacking, saw_unbooking)
+        (lacking, saw_unbooking || self.unobservable_partial())
     }
 
     fn closed_by(&self, room: &PoolRoom) -> u64 {
@@ -2693,6 +2704,7 @@ impl Admitted {
                 }
             }
         }
+        reopened |= load_limits.unobservable_partial.swap(false, SeqCst);
         if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
             reopened = true;
         }
@@ -2706,24 +2718,36 @@ impl Admitted {
         load_limits: &LoadLimits,
         reopened: booked::Reopened,
     ) -> booked::Verified {
-        let Some(key) = reopened
-            .first()
-            .filter(|_| load_limits.unobservable_in_flight.load(Acquire) != 0)
-        else {
+        if load_limits.unobservable_in_flight.load(Acquire) == 0 {
+            return booked::Verified::default();
+        }
+        let Some(key) = reopened.first() else {
+            load_limits.unobservable_partial.store(true, SeqCst);
             return booked::Verified::default();
         };
         let kept = self.kept.lock();
         let room = kept.unobservable.get(&load_limits.number());
         let since = if let Some(since) = room.and_then(|r| r.get(&key)) {
+            let others = room.is_some_and(|r| r.len() > 1);
+            if others {
+                load_limits.unobservable_partial.store(true, SeqCst);
+            }
             let _ = since.recheck_unobservable(false);
+            if !others {
+                load_limits.unobservable_partial.store(false, SeqCst);
+            }
             Arc::clone(since)
-        } else if let Some(m) = kept.workers.get(&key).and_then(|h| {
-            h.of.iter()
-                .find(|m| m.pool == 0 && std::ptr::eq(&*m.load_limits, load_limits))
-        }) {
-            Arc::clone(&m.since)
         } else {
-            return booked::Verified::default();
+            if room.is_some_and(|r| !r.is_empty()) {
+                load_limits.unobservable_partial.store(true, SeqCst);
+            }
+            let Some(m) = kept.workers.get(&key).and_then(|h| {
+                h.of.iter()
+                    .find(|m| m.pool == 0 && std::ptr::eq(&*m.load_limits, load_limits))
+            }) else {
+                return booked::Verified::default();
+            };
+            Arc::clone(&m.since)
         };
         let checked = since.load.over.load(SeqCst);
         booked::Verified(Some((since, checked)))
@@ -3033,6 +3057,11 @@ impl Admitted {
             }
             through
         };
+        if whole {
+            for known in known.iter() {
+                reopened |= known.load_limits.unobservable_partial.swap(false, SeqCst);
+            }
+        }
         for (known, stale_gen) in known.iter().zip(stale_gens) {
             if stale_gen != 0 && known.load_limits.clear_unobservable_stale(stale_gen) {
                 reopened = true;

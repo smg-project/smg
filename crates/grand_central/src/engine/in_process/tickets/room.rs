@@ -62,7 +62,7 @@ impl Room for LoadLimits {
     }
 
     fn unbooking_closed(&self) -> bool {
-        Self::unbooking_closed(self)
+        Self::unbooking_closed(self) || Self::unobservable_partial(self)
     }
 
     fn unstaffed(&self) -> bool {

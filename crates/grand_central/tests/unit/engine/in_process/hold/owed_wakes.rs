@@ -1166,6 +1166,14 @@ async fn unticketed_sent_in_flight_booking_end_excludes_unverified_unobservable_
         "partial refresh of w0 must not grant a second FIFO turn for one available worker while t1 is outstanding"
     );
 
+    engine.tickets.woken(&*engine.in_force(), Instant::now());
+    assert!(
+        t2_turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "non-refresh wake_owed must keep unverified unobservable capacity excluded until reconciliation"
+    );
+    assert_eq!(full_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(w1_reads.load(Ordering::SeqCst), 0);
+
     engine.sweep(Instant::now());
     assert!(
         t2_turn.as_mut().poll(&mut noop_cx).is_pending(),
@@ -1338,11 +1346,15 @@ async fn unticketed_pair_decode_only_reopen_revalidates_paired_unobservable_pref
 #[tokio::test]
 async fn unticketed_pair_sent_requests_booking_end_wakes_runtime_less_prefill_on_decode_reopen() {
     let limits = json!({
-        "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }],
-        "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+        "prefill": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }],
+        "decode": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ],
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    let spec = holding(presets, 1, limits, 8);
+    let mut spec = holding(presets, 1, limits, 8);
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let catalog = StageRegistry::builtin()
         .holding_requests()
         .counting_worker_load();
@@ -1357,41 +1369,51 @@ async fn unticketed_pair_sent_requests_booking_end_wakes_runtime_less_prefill_on
     );
     let d0 = side("decode", WorkerType::Decode, 1)[0].clone();
     let p0_url = p0.url().to_owned();
+    let p1_url = p1.url().to_owned();
+    let d0_url = d0.url().to_owned();
     let sides: &'static Sides = Box::leak(Box::new(Sides {
         published: [
             PublishedList::new(Arc::from([Arc::clone(&p0), Arc::clone(&p1)])),
             PublishedList::new(Arc::from([Arc::clone(&d0)])),
         ],
-        classes: PartnerClasses::number(1, [&[0_u32, 0][..], &[0][..]]),
+        classes: PartnerClasses::number(1, [&[0_u32][..], &[0][..]]),
     }));
 
+    let pin_p0 = |w: &dyn Worker| w.url() == p0_url || w.url() == d0_url;
     let mut fill_p0 = engine
         .place(&PlaceRequest {
-            admits: Some(&|w| w.url() == p0_url),
+            admits: Some(&pin_p0),
             ..sides.request(true)
         })
         .expect("fill p0 fits")
         .kept();
     fill_p0.sent(Side::Decode);
+    let fill_slot = Rc::new(RefCell::new(Some(fill_p0)));
+    let fill_end = Rc::clone(&fill_slot);
 
-    let mut first = engine
-        .place(&PlaceRequest {
-            admits: Some(&|w| w.url() == p0_url),
-            ..sides.request(true)
-        })
-        .expect("first pair on P0 + D0 fits")
-        .kept();
-    first.sent(Side::Decode);
+    let p1_reads = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
+    let p1_reads_hook = Arc::clone(&p1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
+    let p0_url_hook = p0_url.clone();
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == p1_url {
+            p1_reads_hook.fetch_add(1, Ordering::SeqCst);
+            if engine.tickets.file_locked() {
+                locked_hook.store(true, Ordering::SeqCst);
+            }
+        } else if worker.url() == p0_url_hook && engine.tickets.file_locked() {
+            locked_hook.store(true, Ordering::SeqCst);
+        }
+    });
 
-    let first_slot = Rc::new(RefCell::new(Some(first)));
-    let first_end = Rc::clone(&first_slot);
     let ended = Rc::new(Cell::new(false));
     let mark_ended = Rc::clone(&ended);
     let d0_served = worker_id(d0.as_ref());
     let ticket = late_mark_with(
         move || {
-            if let Some(first) = first_end.borrow_mut().as_mut() {
-                first.ended(
+            if let Some(fill) = fill_end.borrow_mut().as_mut() {
+                fill.ended(
                     Side::Decode,
                     Outcome {
                         side: Side::Decode,
@@ -1408,17 +1430,50 @@ async fn unticketed_pair_sent_requests_booking_end_wakes_runtime_less_prefill_on
             }
             mark_ended.set(true);
         },
-        move || {
-            let res = engine.place(&sides.request(true));
-            match res {
-                Err(Unplaced::Held(ticket)) => ticket,
-                _ => panic!("expected pair ticket to queue"),
-            }
-        },
+        move || queue_on_step(engine, FIRST | DECODES),
     );
 
-    assert!(ended.get(), "decode send ended during crossing");
-    let ticket = ticket.take().expect("pair ticket must queue");
+    let wake_entered = Arc::new(AtomicUsize::new(0));
+    let full_scans = Arc::new(AtomicUsize::new(0));
+    let scan_saw_file_locked = Arc::new(AtomicBool::new(false));
+    let g_p0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let entered_hook = Arc::clone(&wake_entered);
+    let scans_hook = Arc::clone(&full_scans);
+    let scan_locked_hook = Arc::clone(&scan_saw_file_locked);
+    let p1_zero = Arc::clone(&p1_reads);
+    let locked_zero = Arc::clone(&saw_file_locked);
+    let g_p0_hook = Arc::clone(&g_p0);
+    let p0_hook = Arc::clone(&p0);
+    at_the_wake_one(move || {
+        entered_hook.fetch_add(1, Ordering::SeqCst);
+        p1_zero.store(0, Ordering::SeqCst);
+        locked_zero.store(false, Ordering::SeqCst);
+        scans_hook.store(0, Ordering::SeqCst);
+        scan_locked_hook.store(false, Ordering::SeqCst);
+        let scans_inner = Arc::clone(&scans_hook);
+        let scan_locked_inner = Arc::clone(&scan_locked_hook);
+        at_the_unobservable_recheck(move |_| {
+            scans_inner.fetch_add(1, Ordering::SeqCst);
+            if engine.tickets.file_locked() {
+                scan_locked_inner.store(true, Ordering::SeqCst);
+            }
+        });
+        *g_p0_hook.lock() = Some(Placed::from(p0_hook).guard(None));
+    });
+
+    let first = engine
+        .place(&PlaceRequest {
+            admits: Some(&pin_p0),
+            ..sides.request(true)
+        })
+        .expect("first pair on P0 + D0 fits");
+    assert!(ended.get(), "fill_p0 decode send ended during crossing");
+    assert_eq!(wake_entered.load(Ordering::SeqCst), 1);
+
+    let ticket = ticket
+        .take()
+        .expect("pair ticket must queue while decode late mark stands");
     let mut turn = pin!(engine.turn(ticket));
     let mut noop_cx = Context::from_waker(Waker::noop());
     assert_eq!(
@@ -1426,6 +1481,421 @@ async fn unticketed_pair_sent_requests_booking_end_wakes_runtime_less_prefill_on
         Poll::Ready(Turn::Now),
         "pair ticket in runtime-less prefill room must wake when decode reopens"
     );
-    drop(fill_p0);
-    drop(first_slot);
+    assert_eq!(
+        full_scans.load(Ordering::SeqCst),
+        0,
+        "keyed wake must not run a full-room scan on unticketed Booking::end"
+    );
+    assert_eq!(
+        p1_reads.load(Ordering::SeqCst),
+        0,
+        "keyed wake must not scan unrelated runtime-less prefill p1"
+    );
+    assert!(
+        !scan_saw_file_locked.load(Ordering::SeqCst) && !saw_file_locked.load(Ordering::SeqCst),
+        "keyed prefill revalidation must run with Tickets::file unlocked"
+    );
+
+    let third = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("pair ticket places on free runtime-less p1 + d0");
+    drop((fill_slot, first, third, g_p0));
+}
+
+#[tokio::test]
+async fn unticketed_pair_decode_only_reopen_preserves_observable_prefill_capacity_past_full_unobservable_prefills(
+) {
+    let limits = json!({
+        "prefill": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }],
+        "decode": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ],
+    });
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut spec = holding(presets, 1, limits, 8);
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let prefills = side("prefill", WorkerType::Prefill, 4);
+    let p0 = smg_worker::test_support::without_runtime_state(prefills[0].clone());
+    let p1 = smg_worker::test_support::without_runtime_state(prefills[1].clone());
+    let p2 = prefills[2].clone();
+    let p3 = prefills[3].clone();
+    let decodes = side("decode", WorkerType::Decode, 2);
+    let d0 = decodes[0].clone();
+    let d1 = decodes[1].clone();
+    let p0_url = p0.url().to_owned();
+    let p1_url = p1.url().to_owned();
+    let p2_url = p2.url().to_owned();
+    let d0_url = d0.url().to_owned();
+    let d1_url = d1.url().to_owned();
+    let sides: &'static Sides = Box::leak(Box::new(Sides {
+        published: [
+            PublishedList::new(Arc::from([
+                Arc::clone(&p0),
+                Arc::clone(&p1),
+                Arc::clone(&p2),
+                Arc::clone(&p3),
+            ])),
+            PublishedList::new(Arc::from([Arc::clone(&d0), Arc::clone(&d1)])),
+        ],
+        classes: PartnerClasses::number(
+            2,
+            [&[0_u32, 1][..], &[0, 1][..], &[0, 1][..], &[0, 1][..]],
+        ),
+    }));
+
+    let pin_p0_d0 = |w: &dyn Worker| w.url() == p0_url || w.url() == d0_url;
+    let pin_p2_d0 = |w: &dyn Worker| w.url() == p2_url || w.url() == d0_url;
+    let pin_p2_d1 = |w: &dyn Worker| w.url() == p2_url || w.url() == d1_url;
+
+    let mut fill_p0 = engine
+        .place(&PlaceRequest {
+            admits: Some(&pin_p0_d0),
+            ..sides.request(true)
+        })
+        .expect("fill p0 + d0 fits")
+        .kept();
+    fill_p0.sent(Side::Decode);
+
+    let g_p1 = [
+        Placed::from(Arc::clone(&p1)).guard(None),
+        Placed::from(Arc::clone(&p1)).guard(None),
+        Placed::from(Arc::clone(&p1)).guard(None),
+    ];
+    engine.sweep(Instant::now());
+
+    let fill_d0 = engine
+        .place(&PlaceRequest {
+            admits: Some(&pin_p2_d0),
+            ..sides.request(true)
+        })
+        .expect("fill d0 second slot");
+    let fill_d1_a = engine
+        .place(&PlaceRequest {
+            admits: Some(&pin_p2_d1),
+            ..sides.request(true)
+        })
+        .expect("fill d1 first slot");
+    let fill_d1_b = engine
+        .place(&PlaceRequest {
+            admits: Some(&pin_p2_d1),
+            ..sides.request(true)
+        })
+        .expect("fill d1 second slot");
+    let Err(Unplaced::Held(t1)) = engine.place(&sides.request(true)) else {
+        panic!("expected t1 to queue while both decodes are full");
+    };
+    drop((fill_d0, fill_d1_a, fill_d1_b));
+    let mut t1_turn = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        t1_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "t1 holds one outstanding pair turn"
+    );
+
+    let fill_slot = Rc::new(RefCell::new(Some(fill_p0)));
+    let fill_end = Rc::clone(&fill_slot);
+    let p1_reads = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
+    let p1_reads_hook = Arc::clone(&p1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
+    let p0_url_hook = p0_url.clone();
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == p1_url {
+            p1_reads_hook.fetch_add(1, Ordering::SeqCst);
+            if engine.tickets.file_locked() {
+                locked_hook.store(true, Ordering::SeqCst);
+            }
+        } else if worker.url() == p0_url_hook && engine.tickets.file_locked() {
+            locked_hook.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let ended = Rc::new(Cell::new(false));
+    let mark_ended = Rc::clone(&ended);
+    let d0_served = worker_id(d0.as_ref());
+    let t2_cell = late_mark_with(
+        move || {
+            if let Some(fill) = fill_end.borrow_mut().as_mut() {
+                fill.ended(
+                    Side::Decode,
+                    Outcome {
+                        side: Side::Decode,
+                        served: d0_served,
+                        status: 200,
+                        class: TransportClass::Ok,
+                        ttft_micros: 0,
+                        duration_micros: 0,
+                        tokens_in: 1,
+                        tokens_out: 1,
+                        tokens_cached: 0,
+                    },
+                );
+            }
+            mark_ended.set(true);
+        },
+        move || queue_on_step(engine, FIRST | DECODES),
+    );
+
+    let wake_entered = Arc::new(AtomicUsize::new(0));
+    let full_scans = Arc::new(AtomicUsize::new(0));
+    let g_p0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let entered_hook = Arc::clone(&wake_entered);
+    let scans_hook = Arc::clone(&full_scans);
+    let p1_zero = Arc::clone(&p1_reads);
+    let locked_zero = Arc::clone(&saw_file_locked);
+    let g_p0_hook = Arc::clone(&g_p0);
+    let p0_hook = Arc::clone(&p0);
+    at_the_wake_one(move || {
+        entered_hook.fetch_add(1, Ordering::SeqCst);
+        p1_zero.store(0, Ordering::SeqCst);
+        locked_zero.store(false, Ordering::SeqCst);
+        scans_hook.store(0, Ordering::SeqCst);
+        let scans_inner = Arc::clone(&scans_hook);
+        at_the_unobservable_recheck(move |_| {
+            scans_inner.fetch_add(1, Ordering::SeqCst);
+        });
+        *g_p0_hook.lock() = Some(Placed::from(p0_hook).guard(None));
+    });
+
+    let first = engine
+        .place(&PlaceRequest {
+            admits: Some(&pin_p0_d0),
+            ..sides.request(true)
+        })
+        .expect("first pair on p0 + d0 fits");
+    assert!(ended.get(), "fill_p0 decode send ended during crossing");
+    assert_eq!(wake_entered.load(Ordering::SeqCst), 1);
+    assert_eq!(full_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(p1_reads.load(Ordering::SeqCst), 0);
+    assert!(!saw_file_locked.load(Ordering::SeqCst));
+
+    let t2 = t2_cell
+        .take()
+        .expect("t2 must queue while d0 late mark leaves decode free == turns_out");
+    let mut t2_turn = pin!(engine.turn(t2));
+    assert_eq!(
+        t2_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "full unobservable prefills must not hide genuinely free observable prefills"
+    );
+
+    let placed_1 = engine
+        .place(&PlaceRequest {
+            ticket: Some(t1),
+            ..sides.request(true)
+        })
+        .expect("t1 places on free observable prefill");
+    let placed_2 = engine
+        .place(&PlaceRequest {
+            ticket: Some(t2),
+            ..sides.request(true)
+        })
+        .expect("t2 places on second free observable prefill");
+    drop((fill_slot, first, placed_1, placed_2, g_p0, g_p1));
+}
+
+#[tokio::test]
+async fn unticketed_sent_in_flight_booking_end_preserves_deferred_seek_until_full_refresh() {
+    let limits = json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+        ]
+    });
+    let spec = put_out::putting_out(holding(stock("round_robin"), 1, limits, 8));
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let raw = pool(2);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let w0_url = w0.url().to_owned();
+    let w1_url = w1.url().to_owned();
+    let both: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+    ]))));
+    let place_on = |worker: &Arc<dyn Worker>, priority: i32| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                admits: Some(&admits),
+                ..request(priority, 0, None, WorkerLists::Single(both.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let mut first = place_on(&w0, -100).expect("w0 first fits");
+    first.sent(Side::Single);
+    let (vic_res, vic_preempted) = engine.preemptible(|| place_on(&w1, -100));
+    let vic = vic_res.expect("victim places on w1");
+    let vic_side = Box::new(vic.sides().0);
+    let vic_guard = Placed::by_engine(Arc::clone(&w1), Some(vic_side), None).guard(None);
+    let vic_preempted = vic_preempted.expect("victim is listed for preemption");
+    let mut vic_wait = pin!(vic_preempted.preempted());
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(vic_wait.as_mut().poll(&mut noop_cx).is_pending());
+
+    let fill_w0 = place_on(&w0, -100).expect("w0 fill fits");
+    let fill_w1 = place_on(&w1, -100).expect("w1 fill fits");
+    let Err(Unplaced::Held(t1)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(both.lent())))
+    else {
+        panic!("expected t1 to queue while both workers are at limit");
+    };
+    drop(fill_w1);
+    let mut t1_turn = pin!(engine.turn(t1));
+    assert_eq!(
+        t1_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "t1 holds the single outstanding turn against w1"
+    );
+    drop(fill_w0);
+
+    let w1_reads = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
+    let w1_reads_hook = Arc::clone(&w1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == w1_url {
+            w1_reads_hook.fetch_add(1, Ordering::SeqCst);
+            if engine.tickets.file_locked() {
+                locked_hook.store(true, Ordering::SeqCst);
+            }
+        } else if worker.url() == w0_url && engine.tickets.file_locked() {
+            locked_hook.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let g_w0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let g_w0_cross = Arc::clone(&g_w0);
+    let w0_cross = Arc::clone(&w0);
+    let ended = Rc::new(Cell::new(false));
+    let mark_ended = Rc::clone(&ended);
+    let high_cell = late_mark_with(
+        move || {
+            first.ended(
+                Side::Single,
+                Outcome {
+                    side: Side::Single,
+                    served: worker_id(first.worker.as_ref()),
+                    status: 200,
+                    class: TransportClass::Ok,
+                    ttft_micros: 0,
+                    duration_micros: 0,
+                    tokens_in: 1,
+                    tokens_out: 1,
+                    tokens_cached: 0,
+                },
+            );
+            *g_w0_cross.lock() = Some(Placed::from(w0_cross).guard(None));
+            mark_ended.set(true);
+        },
+        move || {
+            let doc = engine.in_force();
+            let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("admission room");
+            assert!(
+                room.begin_unbook_hold(),
+                "unobservable room must enter unbook hold"
+            );
+            let facts = RequestFacts {
+                model: MODEL,
+                priority: -5,
+                ..RequestFacts::default()
+            };
+            let filed = match step(
+                engine.under(&doc),
+                &room,
+                &facts,
+                FIRST,
+                None,
+                None,
+                Instant::now(),
+                true,
+            ) {
+                Step::Answer(Decision::Queue(q)) => Some(Ticket {
+                    id: q.ticket,
+                    max_wait_micros: q.max_wait_micros,
+                }),
+                _ => None,
+            };
+            room.end_unbook_hold();
+            filed
+        },
+    );
+
+    let wake_entered = Arc::new(AtomicUsize::new(0));
+    let full_scans = Arc::new(AtomicUsize::new(0));
+    let g_w1: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let entered_hook = Arc::clone(&wake_entered);
+    let scans_hook = Arc::clone(&full_scans);
+    let w1_zero = Arc::clone(&w1_reads);
+    let locked_zero = Arc::clone(&saw_file_locked);
+    let g_w0_wake = Arc::clone(&g_w0);
+    let g_w1_wake = Arc::clone(&g_w1);
+    let w1_wake = Arc::clone(&w1);
+    at_the_wake_one(move || {
+        entered_hook.fetch_add(1, Ordering::SeqCst);
+        w1_zero.store(0, Ordering::SeqCst);
+        locked_zero.store(false, Ordering::SeqCst);
+        scans_hook.store(0, Ordering::SeqCst);
+        let scans_inner = Arc::clone(&scans_hook);
+        at_the_unobservable_recheck(move |_| {
+            scans_inner.fetch_add(1, Ordering::SeqCst);
+        });
+        *g_w1_wake.lock() = Some(Placed::from(w1_wake).guard(None));
+        drop(g_w0_wake.lock().take());
+    });
+
+    let second = place_on(&w0, -100).expect("unticketed second on w0 fits");
+    assert!(ended.get(), "first send ended during crossing");
+    assert_eq!(wake_entered.load(Ordering::SeqCst), 1);
+    assert_eq!(full_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(w1_reads.load(Ordering::SeqCst), 0);
+    assert!(!saw_file_locked.load(Ordering::SeqCst));
+
+    let t_high = high_cell
+        .take()
+        .expect("high-band ticket must queue with deferred seek");
+    let mut high_turn = pin!(engine.turn(t_high));
+    assert!(
+        high_turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "partial refresh must not grant a second turn while t1 is outstanding"
+    );
+    assert!(
+        vic_wait.as_mut().poll(&mut noop_cx).is_pending(),
+        "partial wake must preserve deferred seek rather than claiming against stale capacity"
+    );
+
+    engine.tickets.woken(&*engine.in_force(), Instant::now());
+    assert!(
+        vic_wait.as_mut().poll(&mut noop_cx).is_pending(),
+        "non-refresh wake_owed must preserve deferred seek until full refresh"
+    );
+
+    engine.sweep(Instant::now());
+    assert!(
+        vic_wait.as_mut().poll(&mut noop_cx).is_ready(),
+        "full refresh must resolve w1 and execute the preserved deferred eviction"
+    );
+
+    drop((vic_guard, g_w1, second));
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    engine.give_up(t_high, ReleaseReason::ClientGone);
 }

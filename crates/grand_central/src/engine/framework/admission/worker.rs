@@ -302,14 +302,13 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) {
+    pub(super) fn moved(&self, pool: usize, unobservable: bool, was: u64, is: u64) {
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
-            let free = self.pools[pool].free.iter().enumerate();
-            for (level, free) in free.take(self.hold.entries.levels()) {
+            for level in 0..self.hold.entries.levels() {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
-                    free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    self.add_free(pool, unobservable, level, i32::from(has) - i32::from(had));
                 }
             }
         }
@@ -326,8 +325,14 @@ impl LoadLimits {
         }
     }
 
-    fn add_free(&self, pool: usize, level: usize, by: i32) {
+    fn add_free(&self, pool: usize, unobservable: bool, level: usize, by: i32) {
+        if pool == 0 && unobservable && by > 0 {
+            self.unobservable_free[level].fetch_add(by, SeqCst);
+        }
         self.pools[pool].free[level].fetch_add(by, SeqCst);
+        if pool == 0 && unobservable && by < 0 {
+            self.unobservable_free[level].fetch_add(by, SeqCst);
+        }
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -356,16 +361,18 @@ impl LoadLimits {
 struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
+    unobs: bool,
     deltas: [i32; BandEntries::LEVELS],
     any: bool,
 }
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
+    fn new(load_limits: &'a LoadLimits, pool: usize, unobs: bool) -> Self {
         Self {
             load_limits,
             pool,
+            unobs,
             deltas: [0; BandEntries::LEVELS],
             any: false,
         }
@@ -409,7 +416,7 @@ impl<'a> PendingFree<'a> {
                     *deferred -= cancel;
                     let rem = delta + cancel;
                     if rem != 0 {
-                        self.load_limits.add_free(self.pool, level, rem);
+                        self.load_limits.add_free(self.pool, self.unobs, level, rem);
                         decreased = true;
                     }
                 } else if delta > 0 {
@@ -440,7 +447,8 @@ impl<'a> PendingFree<'a> {
         {
             let amount = std::mem::replace(delta, 0);
             if amount != 0 {
-                self.load_limits.add_free(self.pool, level, amount);
+                self.load_limits
+                    .add_free(self.pool, self.unobs, level, amount);
                 if amount > 0 {
                     restored = true;
                 }
@@ -654,7 +662,7 @@ impl Since {
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
-                load_limits.moved(self.pool, was, was | marks);
+                load_limits.moved(self.pool, self.unobservable, was, was | marks);
                 true
             }
         };
@@ -705,7 +713,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     fn stabilize(&self, notify_resized: bool, owe: bool) -> bool {
-        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+        let mut pending = PendingFree::new(&self.load_limits, self.pool, self.unobservable);
         let mut net_cleared = 0u64;
         let mut resized = false;
         let mut notify = notify_resized;
@@ -856,7 +864,8 @@ impl Since {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
+                        self.load_limits
+                            .moved(self.pool, self.unobservable, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
@@ -880,7 +889,8 @@ impl Since {
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
-        self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        self.load_limits
+            .moved(self.pool, self.unobservable, was, was | UNCOUNTED);
     }
 }
 

@@ -182,7 +182,7 @@ impl LoadLimits {
             #[cfg(test)]
             super::tests::run_the_set_step();
             let unbooking = self.unbooking_closed();
-            let free = self.available_free(pool, level, v);
+            let free = self.available_free(pool, level, i64::from(out), v);
             stands &= !unbooking && free > i64::from(out);
         }
         if stands && self.before_count() {
@@ -224,29 +224,31 @@ impl LoadLimits {
             if self.unbooking_closed() {
                 return false;
             }
-            self.available_free(pool, level, v) > i64::from(out)
+            self.available_free(pool, level, i64::from(out), v) > i64::from(out)
         })
     }
 
     #[inline(always)]
-    fn available_free(&self, pool: usize, level: usize, v: Option<&Verified>) -> i64 {
+    fn available_free(&self, pool: usize, level: usize, out: i64, v: Option<&Verified>) -> i64 {
         let slot = self.pools[pool].free.get(level);
         let read = || i64::from(slot.map_or(0, |f| f.load(SeqCst)));
-        let Some(v) = v.filter(|_| pool == 0) else {
+        if pool != 0 || out <= 0 || (v.is_none() && !self.unobservable_partial.load(SeqCst)) {
             return read();
-        };
-        let (before, free) = (self.unobservable_in_flight.load(SeqCst), read());
-        let unobs = before.max(self.unobservable_in_flight.load(SeqCst));
+        }
+        let u_slot = self.unobservable_free.get(level);
+        let read_u = || i64::from(u_slot.map_or(0, |f| f.load(SeqCst)));
+        let (before, free) = (read_u(), read());
+        let unobs = before.max(read_u()).max(0);
         if unobs == 0 {
             return free;
         }
-        let (v_unobs, v_free) = v.0.as_ref().map_or((0, 0), |(s, checked)| {
+        let v_free = v.and_then(|v| v.0.as_ref()).map_or(0, |(s, checked)| {
             let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
             let alive = w & RETIRED == 0;
             let open = alive && has_room(*checked & q, level) && has_room(w & q, level);
-            (i64::from(alive && s.unobservable), i64::from(open))
+            i64::from(open && s.unobservable)
         });
-        let unver = (i64::from(unobs) - v_unobs).max(0);
+        let unver = (unobs - v_free).max(0);
         (free - unver).max(v_free).min(free)
     }
 
