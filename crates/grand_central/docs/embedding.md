@@ -1000,7 +1000,7 @@ These calls belong to a host's own code, not to a spec.
 
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 
-- The host reads `view.routing_key` for every binding, or the binding's sessions headers where the view names no key.
+- The host reads `view.routing_key` for every binding.
   Sending the header in a `DecideRequest` alone creates no key.
 
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.

@@ -312,3 +312,16 @@ fn a_slot_claimed_by_generation_one_is_shared_with_generation_zero() {
     );
     drop(claim2);
 }
+
+#[cfg(feature = "controller")]
+impl Admitted {
+    pub(crate) fn out_was_put_out(&self, lease: u64) -> bool {
+        use super::{Key, OfLease};
+
+        let standing = self.bookings.of(Key::Lease(lease)).lock();
+        matches!(
+            standing.outs.get(&lease),
+            Some(OfLease::Listed { listed, .. }) if listed.was_put_out()
+        )
+    }
+}

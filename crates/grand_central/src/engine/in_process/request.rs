@@ -206,6 +206,13 @@ pub trait PromptEntry {
     /// ids.
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>>;
 
+    /// The lookup key of the prompt's token ids for the prefill side when it differs from
+    /// [`Self::token_key`]; `None` by default.
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        let _ = page;
+        None
+    }
+
     /// The lookup key of the prompt's text in a borrowed string tree; `None` by default.
     fn text_key(&self) -> Option<TextKey<'_>> {
         None

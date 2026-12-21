@@ -143,6 +143,7 @@ pub(super) fn kept_three_sided() -> PolicySpec {
             document.view.headers.push(header);
         }
     }
+    document.view.routing_key = pair.view.routing_key;
     document.sessions = pair.sessions;
     document.bindings[0].sessions = pair.bindings[0].sessions.take();
     document
