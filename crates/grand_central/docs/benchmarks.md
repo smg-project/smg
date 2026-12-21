@@ -190,7 +190,7 @@ Where the base has no such bench file, the two store gates judge nothing either:
 Beside the gate files, the main cost gate is [`crates/grand_central_perf`](../../grand_central_perf/README.md).
 It runs Grand Central's bench programs base against head at 8, 64 and 512 workers.
 [Its workflow](../../../.github/workflows/benchmark-grand-central-perf.yml) runs for a pull request to `main` that changes a path it lists.
-That run fails on allocation calls, on valgrind instruction counts of the steady cells, on a gated cell gone from the head, and on scaling (`growth.toml`).
+That run fails on the 12-cell layout check (`test_layout.py`), allocation calls, steady valgrind instruction counts, a gated cell gone from the head, and scaling (`growth.toml`).
 Resident memory and time are reported only, and the speed bars are not read there.
 
 ## How a gate judges

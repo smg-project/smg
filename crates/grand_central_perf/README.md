@@ -277,7 +277,7 @@ Its figure has an id of its own, so no table reads it beside `perf stat`'s.
 [`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every pull-request cell at every size on a pull request that touches Grand Central's code or its benches.
 It builds both sides on a hosted runner and counts instructions under valgrind.
 It posts `failures.md` and `summary.md` as a comment that each run updates, and writes `failures.md`, `summary.md`, `scaling.md`, `numbers.md` and `gate.md` to the job's summary.
-It fails on allocation calls over their 1 % gate, steady valgrind instruction counts over their 1 % gate, dropped gated cells, 512/64 growth bounds in `growth.toml`, and run errors.
+It fails on the head build's layout check (`test_layout.py`, on the 12 cheap cells in its `CELLS`), allocation calls over their 1 % gate, steady valgrind instruction counts over their 1 % gate, dropped gated cells, 512/64 growth bounds in `growth.toml`, and run errors.
 Failing instruction or growth cells are re-counted in a second repeat (`--confirm-counted`) before failing.
 The nine unsteady clock and queue cells stay report-only under valgrind, along with memory and time.
 

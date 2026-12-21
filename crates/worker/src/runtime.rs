@@ -671,6 +671,10 @@ pub struct WorkerRuntime {
     drained_at: AtomicU64,
     /// Packed: stall (0..2), request-only (2), overload (3), engine-stalled (4), failed_ms (5..64).
     liveness_word: AtomicU64,
+    /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
+    /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
+    /// outside `publish_lock` and `prefill`.
+    liveness_lock: Mutex<()>,
     liveness_signalled: AtomicBool,
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
     /// and `STALE_BIT` when a retired instance marked it.
@@ -1026,6 +1030,7 @@ impl WorkerRuntime {
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
             liveness_word: AtomicU64::new(0),
+            liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
             publish_seq: AtomicU64::new(0),
@@ -1366,6 +1371,10 @@ impl WorkerRuntime {
     /// last gauge write.
     pub fn publish_lock(&self) -> MutexGuard<'_, ()> {
         self.publish_lock.lock()
+    }
+
+    pub(crate) fn liveness_lock(&self) -> MutexGuard<'_, ()> {
+        self.liveness_lock.lock()
     }
 
     pub fn note_contact(&self) {
