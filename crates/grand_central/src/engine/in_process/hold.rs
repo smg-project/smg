@@ -31,7 +31,7 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::{BookingKey, Key},
+                booked::{BookingKey, Key, Reopened},
                 put_out::Carried,
                 Admitted, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
@@ -194,7 +194,7 @@ impl Drop for RollbackBooking<'_> {
 impl Booking<'_> {
     /// Return the turn before waking the next ticket.
     #[inline(always)]
-    fn end(self, own: Loaded<'_, '_>, reopened: bool) {
+    fn end(self, own: Loaded<'_, '_>, reopened: Reopened) {
         if self.flags != 0 {
             return self.end_turn(own, reopened);
         }
@@ -202,8 +202,9 @@ impl Booking<'_> {
             self.load_limits.prices_sends(),
             "booked only where sends are priced"
         );
-        if reopened && self.load_limits.has_waiters() {
-            own.wake_one(own.document, self.load_limits, self.load_limits.model());
+        if reopened != [None; 2] && self.load_limits.has_waiters() {
+            let model = self.load_limits.model();
+            own.wake_one(own.document, self.load_limits, model, Some(&reopened));
         }
     }
 
@@ -216,13 +217,15 @@ impl Booking<'_> {
 
     #[cold]
     #[inline(never)]
-    fn end_turn(mut self, own: Loaded<'_, '_>, mut reopened: bool) {
+    fn end_turn(mut self, own: Loaded<'_, '_>, reopened: Reopened) {
         if self.turn.is_none() {
-            if reopened && self.load_limits.has_waiters() {
-                own.wake_one(own.document, self.load_limits, self.load_limits.model());
+            if reopened != [None; 2] && self.load_limits.has_waiters() {
+                let model = self.load_limits.model();
+                own.wake_one(own.document, self.load_limits, model, Some(&reopened));
             }
             return self.finish_paid(false);
         }
+        let mut reopened = reopened != [None; 2];
         let load_limits = self.load_limits;
         let unobservable = load_limits.needs_unobservable_recheck();
         let admitted = unobservable
@@ -245,7 +248,7 @@ impl Booking<'_> {
         }
         let lifted = hold.finish();
         if (released || lifted || reopened) && load_limits.has_waiters() {
-            own.wake_one(own.document, load_limits, &model);
+            own.wake_one(own.document, load_limits, &model, None);
         }
         self.finish_paid(false);
     }
@@ -272,12 +275,12 @@ impl Booking<'_> {
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
-        let mut reopened = false;
+        let mut reopened = [None; 2];
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
             let picked = pick.targets.first().filter(|_| heard != 0);
             let kept = picked.is_some_and(|on| {
-                let (kept, woke) = admitted.record(key, self.load_limits, self.part, heard, on);
-                reopened |= woke;
+                let (kept, put) = admitted.record(key, self.load_limits, self.part, heard, on);
+                reopened = put;
                 kept
             });
             if kept {
@@ -297,7 +300,8 @@ impl Booking<'_> {
                 } else {
                     // A pick that takes no word tells no end: its record
                     // goes, and its part comes off its workers with it.
-                    reopened |= admitted.unbook_quiet(key, heard);
+                    let unbooked = admitted.unbook_quiet(key, heard);
+                    reopened = [reopened[0].or(unbooked[0]), reopened[1].or(unbooked[1])];
                 }
             }
         }
@@ -336,7 +340,7 @@ impl Booking<'_> {
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
-        let mut reopened = false;
+        let mut reopened = [None; 2];
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
             rollback = Some(RollbackBooking {
                 admitted,
@@ -358,15 +362,15 @@ impl Booking<'_> {
                         rollback.charged_unrecorded = None;
                     }
                 }
-                self.end(own, false);
+                self.end(own, [None; 2]);
                 if let Some(mut rollback) = rollback {
                     rollback.armed = false;
                 }
                 return;
             };
-            let (booked, stored, woke) =
+            let (booked, stored, put) =
                 admitted.record_charged(key, (self.load_limits, self.part, heard, &on), charged);
-            reopened |= woke;
+            reopened = put;
             if stored {
                 if let Some(rollback) = rollback.as_mut() {
                     rollback.charged_stored = true;
@@ -382,7 +386,8 @@ impl Booking<'_> {
                         rollback.pools = heard;
                     }
                 } else {
-                    reopened |= admitted.unbook_quiet(key, heard);
+                    let unbooked = admitted.unbook_quiet(key, heard);
+                    reopened = [reopened[0].or(unbooked[0]), reopened[1].or(unbooked[1])];
                 }
             }
         }
@@ -402,7 +407,7 @@ impl Booking<'_> {
             .map(|leased| Key::Lease(leased.lease.id.0));
         match key {
             Some(key) => self.keep(own, on, key, &mut of.decision),
-            None => self.end(own, false),
+            None => self.end(own, [None; 2]),
         }
     }
 
@@ -496,7 +501,7 @@ pub(super) fn keep_pair_charged(
         .map(|leased| Key::Lease(leased.lease.id.0))
     else {
         if let Some(booking) = booking {
-            booking.end(own, false);
+            booking.end(own, [None; 2]);
         }
         return;
     };

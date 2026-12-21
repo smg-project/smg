@@ -950,9 +950,11 @@ impl LoadLimits {
             .is_some_and(|room| room.sizing.is_some())
     }
 
-    fn resized(&self, pool: usize) -> bool {
+    fn resized(&self, pool: usize, owe: bool) -> bool {
         if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
-            self.owes.0.store(true, SeqCst);
+            if owe {
+                self.owes.0.store(true, SeqCst);
+            }
             return true;
         }
         false
@@ -2680,7 +2682,7 @@ impl Admitted {
         let mut reopened = false;
         if let Some(members) = kept.unobservable.get(&load_limits.number()) {
             for since in members.values() {
-                reopened |= since.recheck_unobservable();
+                reopened |= since.recheck_unobservable(true);
             }
         }
         if stale_gen != 0 {
@@ -2695,6 +2697,26 @@ impl Admitted {
             reopened = true;
         }
         reopened
+    }
+
+    /// Revalidates only `members`'s unobservable `sent.in_flight` entries by key under `kept`.
+    pub(crate) fn recheck_unobservable_members(
+        &self,
+        load_limits: &LoadLimits,
+        members: &booked::Reopened,
+    ) {
+        if load_limits.unobservable_in_flight.load(Acquire) == 0 {
+            return;
+        }
+        let kept = self.kept.lock();
+        let Some(room) = kept.unobservable.get(&load_limits.number()) else {
+            return;
+        };
+        for (pool, key) in members.iter().enumerate() {
+            if let Some(since) = key.and_then(|k| room.get(&k)).filter(|s| s.pool == pool) {
+                let _ = since.recheck_unobservable(false);
+            }
+        }
     }
 
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
@@ -3205,7 +3227,7 @@ impl Admitted {
                 {
                     since.rejudged();
                 } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
-                    since.load_limits.resized(since.pool);
+                    since.load_limits.resized(since.pool, true);
                 }
             }
         }

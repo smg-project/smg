@@ -143,7 +143,7 @@ pub(crate) fn released(admitted: &Admitted, pool: usize) {
     for members in admitted.senders.load().values() {
         let of_pool = members.iter().filter(|member| member.pool == pool);
         for member in of_pool.filter(|member| member.load.on.read().0 > 0) {
-            member.unpicked(Part::default(), 0, true);
+            let _ = member.unpicked(Part::default(), 0, true, true);
         }
     }
 }

@@ -476,6 +476,9 @@ impl<B: Booked> Booked for Under<B> {
 
 const SHARDS: usize = 16;
 
+/// Reopened member keys per pool (`[first, decode]`) from a quiet pick or unbook.
+pub(crate) type Reopened = [Option<(WorkerId, u16)>; 2];
+
 /// One request whose part stands on the workers that its placing call
 /// picked: the member it stands on in each pool, the pools where it still
 /// stands, whether its decodes' part stands on to the decode's send
@@ -518,11 +521,11 @@ impl Booking {
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         named: (WorkerId, u16),
-    ) -> bool {
-        let Some(member) = member_among(senders, load_limits, pool, named) else {
-            return false;
-        };
-        let reopened = member.picked_quiet(self.part, self.left_in(pool));
+    ) -> Option<(WorkerId, u16)> {
+        let member = member_among(senders, load_limits, pool, named)?;
+        let reopened = member
+            .picked::<false>(self.part, self.left_in(pool))
+            .then(|| member.key());
         if let Some(on) = self.on.get_mut(pool) {
             *on = Some(Arc::clone(member));
         }
@@ -545,18 +548,16 @@ impl Booking {
         let _ = self.ends_with(pools, true);
     }
 
-    fn ends_with(&mut self, pools: u8, owe: bool) -> bool {
+    fn ends_with(&mut self, pools: u8, owe: bool) -> Reopened {
         let (ending, release_first_in_flight) = self.take_pools(pools);
-        let mut reopened = false;
+        let mut reopened = [None; 2];
         for (pool, member) in self.on.iter().enumerate() {
             if ending & (1 << pool) != 0 {
                 if let Some(member) = member {
-                    reopened |= member.unpicked_with(
-                        self.part,
-                        self.left_in(pool),
-                        pool == 0 && release_first_in_flight,
-                        owe,
-                    );
+                    let release = pool == 0 && release_first_in_flight;
+                    if member.unpicked(self.part, self.left_in(pool), release, owe) {
+                        reopened[pool] = Some(member.key());
+                    }
                 }
             }
         }
@@ -650,7 +651,7 @@ impl Booking {
             0
         };
         if memberships == 0 {
-            member.unpicked(self.part, left, release_in_flight);
+            let _ = member.unpicked(self.part, left, release_in_flight, true);
             return false;
         }
         member.went((self.part, left), (part, member.left_of(part, held)));
@@ -676,16 +677,14 @@ impl Ending {
         let _ = self.unpick_with(true);
     }
 
-    fn unpick_with(self, owe: bool) -> bool {
-        let mut reopened = false;
+    fn unpick_with(self, owe: bool) -> Reopened {
+        let mut reopened = [None; 2];
         for (pool, entry) in self.on.into_iter().enumerate() {
             if let Some((member, left)) = entry {
-                reopened |= member.unpicked_with(
-                    self.part,
-                    left,
-                    pool == 0 && self.release_first_in_flight,
-                    owe,
-                );
+                let release = pool == 0 && self.release_first_in_flight;
+                if member.unpicked(self.part, left, release, owe) {
+                    reopened[pool] = Some(member.key());
+                }
             }
         }
         reopened
@@ -761,12 +760,12 @@ struct Standing {
 
 impl Standing {
     /// Keeps under `key` the booking that `made` makes
-    /// ([`Admitted::record`]): the answer is whether it is kept. A key
-    /// that keeps one already makes none.
+    /// ([`Admitted::record`]): returns `(kept, reopened)` without setting
+    /// shared `owes`. A key that keeps one already makes none.
     #[inline(always)]
-    fn record(&mut self, key: Key, made: impl FnOnce() -> (Booking, bool)) -> (bool, bool) {
+    fn record(&mut self, key: Key, made: impl FnOnce() -> (Booking, Reopened)) -> (bool, Reopened) {
         match self.booked.entry(key) {
-            Entry::Occupied(_) => (false, false),
+            Entry::Occupied(_) => (false, [None; 2]),
             Entry::Vacant(free) => {
                 let (booking, reopened) = made();
                 free.insert(booking);
@@ -930,10 +929,11 @@ impl Admitted {
     /// A request's placing call picked its workers: its `part` goes on
     /// the workers that `picked` names in `pools` of `load_limits`, and
     /// stands there under `key`, so that the words of its request's lease
-    /// end it ([`Self::unbook`], [`Self::sent_booked`]). The answer is
-    /// whether it is kept: no, where a booking stands under the key
-    /// already, as under a host that states one seed for two requests.
-    /// Nothing is put on a worker then.
+    /// end it ([`Self::unbook_quiet`], [`Self::sent_booked`]). The answer is
+    /// whether it is kept (no where the key keeps one already, and nothing
+    /// is put on a worker then) and the member keys whose part reopened
+    /// room without setting shared `owes`: the caller wakes `load_limits`.
+    #[inline]
     pub(crate) fn record(
         &self,
         key: Key,
@@ -941,7 +941,7 @@ impl Admitted {
         part: Part,
         pools: u8,
         picked: &Target,
-    ) -> (bool, bool) {
+    ) -> (bool, Reopened) {
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -953,7 +953,7 @@ impl Admitted {
         part: Part,
         pools: u8,
         picked: &Target,
-    ) -> (Booking, bool) {
+    ) -> (Booking, Reopened) {
         let left = if load_limits.sized() {
             i64::from(Left(part).whole().uncached)
         } else {
@@ -969,13 +969,13 @@ impl Admitted {
             in_flight: None,
         };
         let senders = self.senders.load();
-        let mut reopened = false;
+        let mut reopened = [None; 2];
         if pools & FIRST_POOL != 0 {
-            reopened |= booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
+            reopened[0] = booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
         }
         if let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) {
             let decode = (pair.decode_id, pair.decode_dp_rank);
-            reopened |= booking.put(&senders, load_limits, 1, decode);
+            reopened[1] = booking.put(&senders, load_limits, 1, decode);
         }
         (booking, reopened)
     }
@@ -1057,7 +1057,9 @@ impl Admitted {
         self.bookings().unbook(key, pools);
     }
 
-    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> bool {
+    /// Ends the booking under `key` on `pools` without setting shared `owes`; returns reopened
+    /// member keys for the caller to wake.
+    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> Reopened {
         self.bookings().unbook_quiet(key, pools)
     }
 
@@ -1089,7 +1091,8 @@ impl Bookings {
         self.end(key, pools, false);
     }
 
-    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> bool {
+    /// [`Self::unbook`] without setting shared `owes`; returns reopened member keys for the caller.
+    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> Reopened {
         self.end_with(key, pools, false, false)
     }
 
@@ -1108,10 +1111,10 @@ impl Bookings {
         let _ = self.end_with(key, pools, released, true);
     }
 
-    fn end_with(&self, key: Key, pools: u8, released: bool, owe: bool) -> bool {
+    fn end_with(&self, key: Key, pools: u8, released: bool, owe: bool) -> Reopened {
         let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
-            return false;
+            return [None; 2];
         };
         let booking = record.get_mut();
         let asked = booking.asked && released;
@@ -1196,7 +1199,7 @@ impl Bookings {
             let (member, part) = (booking.on[1].clone(), booking.part);
             drop(kept);
             if let Some(member) = member {
-                member.picked(part, 0);
+                let _ = member.picked::<true>(part, 0);
             }
         }
     }
@@ -1279,13 +1282,15 @@ impl Admitted {
         }
     }
 
-    /// Returns `(booked, charged_stored, reopened)`.
+    /// Returns `(booked, charged_stored, reopened)`; sets no shared `owes`, so the caller wakes
+    /// `load_limits`.
+    #[inline]
     pub(crate) fn record_charged(
         &self,
         key: Key,
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
-    ) -> (bool, bool, bool) {
+    ) -> (bool, bool, Reopened) {
         let mut kept = self.bookings.of(key).lock();
         let (booked, reopened) = kept.record(key, || self.put_on(load_limits, part, pools, picked));
         let stored = if charged.any() {

@@ -7682,7 +7682,7 @@ async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
     assert!(room.has_waiters());
     engine
         .tickets
-        .wake_one((&room, MODEL), &*doc, Instant::now());
+        .wake_one((&room, MODEL), None, &*doc, Instant::now());
     assert!(
         !room.has_waiters(),
         "wake_one must clear a stale WAITS flag when the order is empty"
@@ -7700,7 +7700,7 @@ async fn wake_one_clears_stale_waits_on_empty_order_without_refreshing() {
     assert!(room.has_waiters());
     engine
         .tickets
-        .wake_one((&room, MODEL), &*doc, Instant::now());
+        .wake_one((&room, MODEL), None, &*doc, Instant::now());
     assert!(
         !room.has_waiters(),
         "wake_one must clear a stale WAITS flag when file.tickets is empty"

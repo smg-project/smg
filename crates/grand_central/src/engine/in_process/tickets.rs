@@ -39,7 +39,7 @@ use crate::{
     engine::{
         framework::{
             admission::{
-                booked::Measure,
+                booked::{Measure, Reopened},
                 put_out::{Carried, PutOut},
                 BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
             },
@@ -317,6 +317,7 @@ pub(crate) trait Rooms {
     }
     fn refresh_unobservable(&self, _room: &Self::Room<'_>) {}
     fn refresh_unobservable_limits(&self, _room: &LoadLimits) {}
+    fn refresh_unobservable_members(&self, _room: &LoadLimits, _members: &Reopened) {}
 
     fn number(&self) -> u64;
 
@@ -3364,13 +3365,19 @@ impl Tickets {
     }
 
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
-    pub(crate) fn wake_one(&self, on: (&Arc<LoadLimits>, &str), rooms: &impl Rooms, at: Instant) {
+    /// When `members` is `Some`, revalidates only those reopened keys instead of scanning the room.
+    pub(crate) fn wake_one(
+        &self,
+        (room, model): (&Arc<LoadLimits>, &str),
+        members: Option<&Reopened>,
+        rooms: &impl Rooms,
+        at: Instant,
+    ) {
         #[cfg(test)]
         {
             tests::run_at_the_file();
             tests::run_at_the_wake_one();
         }
-        let (room, model) = on;
         let under = rooms.number();
         let deferred = {
             let mut file = self.file.lock();
@@ -3380,7 +3387,10 @@ impl Tickets {
             let admission = room.name();
             let mut has_waiting = file.order_has_waiting(admission, model);
             if has_waiting && room.needs_unobservable_recheck() {
-                file.unlocked(|| rooms.refresh_unobservable_limits(room));
+                file.unlocked(|| match members {
+                    Some(members) => rooms.refresh_unobservable_members(room, members),
+                    None => rooms.refresh_unobservable_limits(room),
+                });
                 if under != file.under || !room.has_waiters() {
                     return;
                 }
@@ -3591,6 +3601,12 @@ impl Rooms for InForce {
         }
         if let Some(admitted) = self.spec.engine().admitted() {
             let _ = admitted.recheck_unobservable_in_flight(room);
+        }
+    }
+
+    fn refresh_unobservable_members(&self, room: &LoadLimits, members: &Reopened) {
+        if let Some(admitted) = self.spec.engine().admitted() {
+            admitted.recheck_unobservable_members(room, members);
         }
     }
 

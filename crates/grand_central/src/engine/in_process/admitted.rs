@@ -29,8 +29,8 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts,
-                DECODES, ENCODERS, FIRST,
+                self, booked::Reopened, AdmissionCount, AdmissionLoadLimitUse, Admitted,
+                LoadLimits, Verdicts, DECODES, ENCODERS, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
@@ -1055,9 +1055,15 @@ impl InProcess {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
+    pub(super) fn wake_one(
+        &self,
+        document: &InForce,
+        room: &Arc<LoadLimits>,
+        model: &str,
+        members: Option<&Reopened>,
+    ) {
         let now = tokio::time::Instant::now().into_std();
-        let wake = || self.tickets.wake_one((room, model), document, now);
+        let wake = || self.tickets.wake_one((room, model), members, document, now);
         pair::keeping_turns(document.spec.engine(), wake);
     }
 }

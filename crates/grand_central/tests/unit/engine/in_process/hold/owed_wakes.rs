@@ -9,20 +9,26 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use smg_worker::identity::basic::WorkerLoadGuard;
+
 use super::*;
 use crate::{
     engine::{
         framework::admission::{
+            at_the_unobservable_recheck,
             booked::{
                 tests::{at_the_crossing, at_the_rejudge, released},
                 DECODES,
             },
             on_worker_load, Part,
         },
-        in_process::tickets::Rooms,
+        in_process::{
+            hold::{step, Step},
+            tickets::{tests::at_the_wake_one, Rooms},
+        },
         records::worker_id,
     },
-    tracking::Placement,
+    tracking::{Placed, Placement},
 };
 
 fn two_decodes() -> (&'static InProcess, &'static Sides) {
@@ -253,11 +259,12 @@ fn single_sent_requests_fixture() -> (&'static InProcess, &'static PublishedList
     (engine, members)
 }
 
-fn end_first_under_late_mark(
+fn end_first_under_late_mark_with(
     engine: &'static InProcess,
     model: &'static str,
     members: &'static PublishedList,
     mut first: Placement<'static>,
+    after_file: impl FnOnce() + 'static,
 ) -> (Rc<Cell<bool>>, Rc<Cell<Option<Ticket>>>) {
     let ended = Rc::new(Cell::new(false));
     let mark_ended = Rc::clone(&ended);
@@ -284,13 +291,24 @@ fn end_first_under_late_mark(
                 priority: -100,
                 ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
             };
-            match engine.place(&req) {
+            let filed = match engine.place(&req) {
                 Err(Unplaced::Held(t)) => Some(t),
                 _ => None,
-            }
+            };
+            after_file();
+            filed
         },
     );
     (ended, ticket)
+}
+
+fn end_first_under_late_mark(
+    engine: &'static InProcess,
+    model: &'static str,
+    members: &'static PublishedList,
+    first: Placement<'static>,
+) -> (Rc<Cell<bool>>, Rc<Cell<Option<Ticket>>>) {
+    end_first_under_late_mark_with(engine, model, members, first, || {})
 }
 
 fn assert_woke_and_placed(
@@ -332,6 +350,12 @@ async fn unticketed_sent_requests_booking_end_wakes_ticket_filed_under_late_mark
     let (ended, ticket) = end_first_under_late_mark(engine, MODEL, members, first);
 
     let second = ask().expect("unticketed second single fits");
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    assert!(
+        !admitted.takes_owed(),
+        "unticketed quiet recheck must not set shared Admitted::owes"
+    );
     let third = assert_woke_and_placed(
         engine,
         MODEL,
@@ -387,6 +411,12 @@ async fn paid_unticketed_sent_requests_booking_end_wakes_ticket_filed_under_late
 
     let decision = ask_controller(Some(paid_ticket.ticket), term3).expect("paid arrival places");
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    assert!(
+        !admitted.takes_owed(),
+        "paid unticketed quiet recheck must not set shared Admitted::owes"
+    );
     let third = assert_woke_and_placed(
         engine,
         MODEL,
@@ -509,9 +539,19 @@ async fn unticketed_sent_requests_booking_end_skips_unrelated_first_fit_workers_
         }
     });
 
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room_b = Rooms::room(&*doc, "mixed_ff", "model-b", FIRST).expect("room_b");
+
     let mut first_a = place_a().expect("first model-a fits");
     first_a.sent(Side::Single);
-    let (ended, ticket_a) = end_first_under_late_mark(engine, "model-a", members_a, first_a);
+    let room_b_hook = Arc::clone(&room_b);
+    let (ended, ticket_a) =
+        end_first_under_late_mark_with(engine, "model-a", members_a, first_a, move || {
+            assert!(room_b_hook.has_waiters(), "model-b waiter still stands");
+            assert!(room_b_hook.book(Part::default(), FIRST));
+            room_b_hook.unbook(FIRST);
+        });
 
     b_reads.store(0, Ordering::SeqCst);
     let second_a = place_a().expect("unticketed second model-a fits");
@@ -519,6 +559,14 @@ async fn unticketed_sent_requests_booking_end_skips_unrelated_first_fit_workers_
         b_reads.load(Ordering::SeqCst),
         0,
         "unticketed send-count Booking::end must not scan unrelated first-fit workers"
+    );
+    assert!(
+        admitted.takes_owed(),
+        "pending shared Admitted::owes for another room must survive active unticketed wake"
+    );
+    assert!(
+        !admitted.takes_owed(),
+        "draining model-b's owed bit leaves shared Admitted::owes clear"
     );
     let third_a = assert_woke_and_placed(
         engine,
@@ -532,32 +580,7 @@ async fn unticketed_sent_requests_booking_end_skips_unrelated_first_fit_workers_
         turn_b.as_mut().poll(&mut noop_cx).is_pending(),
         "unrelated first-fit waiter stays pending"
     );
-
-    let doc = engine.in_force();
-    let admitted = doc.spec.engine().admitted().expect("admitted");
-    let room_b = Rooms::room(&*doc, "mixed_ff", "model-b", FIRST).expect("room_b");
-    assert!(
-        !admitted.takes_owed(),
-        "model-a recheck must not leave shared Admitted::owes set"
-    );
     drop((second_a, third_a));
-
-    assert!(room_b.has_waiters(), "model-b waiter still stands");
-    assert!(room_b.book(Part::default(), FIRST));
-    room_b.unbook(FIRST);
-
-    b_reads.store(0, Ordering::SeqCst);
-    let fourth_a = place_a().expect("another unticketed model-a fits");
-    assert_eq!(
-        b_reads.load(Ordering::SeqCst),
-        0,
-        "unticketed Booking::end must not drain another room's owed wake or scan its workers"
-    );
-    assert!(
-        admitted.takes_owed(),
-        "pending shared Admitted::owes for another room must be preserved"
-    );
-    drop(fourth_a);
 
     let gw = GatewayId(22);
     let term1 = 1 << LeaseId::MINTED_UNDER;
@@ -606,8 +629,13 @@ async fn unticketed_sent_requests_booking_end_skips_unrelated_first_fit_workers_
         "model-b first-fit waiter must be live for paid unticketed check"
     );
 
+    let room_b_paid = Arc::clone(&room_b);
     let (paid_ended, paid_ticket_a) =
-        end_first_under_late_mark(engine, "model-a", members_a, paid_first);
+        end_first_under_late_mark_with(engine, "model-a", members_a, paid_first, move || {
+            assert!(room_b_paid.has_waiters(), "model-b waiter still stands");
+            assert!(room_b_paid.book(Part::default(), FIRST));
+            room_b_paid.unbook(FIRST);
+        });
 
     b_reads.store(0, Ordering::SeqCst);
     let decision = ask_controller_a(Some(paid_ticket.ticket), term3).expect("paid arrival places");
@@ -616,6 +644,10 @@ async fn unticketed_sent_requests_booking_end_skips_unrelated_first_fit_workers_
         b_reads.load(Ordering::SeqCst),
         0,
         "paid unticketed Booking::end_turn must not scan unrelated first-fit workers"
+    );
+    assert!(
+        admitted.takes_owed(),
+        "pending shared Admitted::owes for another room must survive active paid unticketed wake"
     );
     let paid_third = assert_woke_and_placed(
         engine,
@@ -626,13 +658,349 @@ async fn unticketed_sent_requests_booking_end_skips_unrelated_first_fit_workers_
         "paid unticketed model-a Booking::end_turn",
     );
     assert!(
-        !admitted.takes_owed(),
-        "paid unticketed model-a recheck must not leave shared Admitted::owes set"
-    );
-    assert!(
         turn_b2.as_mut().poll(&mut noop_cx).is_pending(),
         "unrelated first-fit waiter stays pending across paid unticketed wake"
     );
 
     drop((paid_third, b0, b1, g0, g1, turn_b, turn_b2));
+}
+
+fn end_first_under_late_mark_step(
+    engine: &'static InProcess,
+    mut first: Placement<'static>,
+) -> (Rc<Cell<bool>>, Rc<Cell<Option<Ticket>>>) {
+    let ended = Rc::new(Cell::new(false));
+    let mark_ended = Rc::clone(&ended);
+    let ticket = late_mark_with(
+        move || {
+            first.ended(
+                Side::Single,
+                Outcome {
+                    side: Side::Single,
+                    served: worker_id(first.worker.as_ref()),
+                    status: 200,
+                    class: TransportClass::Ok,
+                    ttft_micros: 0,
+                    duration_micros: 0,
+                    tokens_in: 1,
+                    tokens_out: 1,
+                    tokens_cached: 0,
+                },
+            );
+            mark_ended.set(true);
+        },
+        move || {
+            let doc = engine.in_force();
+            let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("admission room");
+            let facts = RequestFacts {
+                model: MODEL,
+                priority: -100,
+                ..RequestFacts::default()
+            };
+            let filed = match step(
+                engine.under(&doc),
+                &room,
+                &facts,
+                FIRST,
+                None,
+                None,
+                Instant::now(),
+                true,
+            ) {
+                Step::Answer(Decision::Queue(q)) => Some(Ticket {
+                    id: q.ticket,
+                    max_wait_micros: q.max_wait_micros,
+                }),
+                _ => None,
+            };
+            filed
+        },
+    );
+    (ended, ticket)
+}
+
+fn unobservable_in_flight_fixture() -> (
+    &'static InProcess,
+    Arc<dyn Worker>,
+    Arc<dyn Worker>,
+    &'static PublishedList,
+    &'static PublishedList,
+) {
+    let limits = json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 2, "metrics": [{ "name": "sent.in_flight" }] },
+        ]
+    });
+    let spec = holding(stock("round_robin"), 1, limits, 8);
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let raw = pool(2);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let both: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+    ]))));
+    let only_w0: &'static PublishedList =
+        Box::leak(Box::new(PublishedList::new(Arc::from([Arc::clone(&w0)]))));
+    (engine, w0, w1, both, only_w0)
+}
+
+#[tokio::test]
+async fn unticketed_sent_in_flight_booking_end_revalidates_only_reopened_unobservable_member() {
+    let (engine, w0, w1, both, only_w0) = unobservable_in_flight_fixture();
+    let w0_url = w0.url().to_owned();
+    let w1_url = w1.url().to_owned();
+    let place_on = |worker: &Arc<dyn Worker>| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                admits: Some(&admits),
+                ..request(-100, 0, None, WorkerLists::Single(both.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let mut w1_s1 = place_on(&w1).expect("w1 first fits");
+    w1_s1.sent(Side::Single);
+    let mut w1_s2 = place_on(&w1).expect("w1 second fills limit");
+    w1_s2.sent(Side::Single);
+
+    let w0_reads = Arc::new(AtomicUsize::new(0));
+    let w1_reads = Arc::new(AtomicUsize::new(0));
+    let w0_reads_hook = Arc::clone(&w0_reads);
+    let w1_reads_hook = Arc::clone(&w1_reads);
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == w0_url {
+            w0_reads_hook.fetch_add(1, Ordering::SeqCst);
+        } else if worker.url() == w1_url {
+            w1_reads_hook.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let arm_wake_counters = || {
+        let wake_entered = Arc::new(AtomicUsize::new(0));
+        let full_scans = Arc::new(AtomicUsize::new(0));
+        let entered_hook = Arc::clone(&wake_entered);
+        let scans_hook = Arc::clone(&full_scans);
+        let w0_zero = Arc::clone(&w0_reads);
+        let w1_zero = Arc::clone(&w1_reads);
+        at_the_wake_one(move || {
+            entered_hook.fetch_add(1, Ordering::SeqCst);
+            w0_zero.store(0, Ordering::SeqCst);
+            w1_zero.store(0, Ordering::SeqCst);
+            scans_hook.store(0, Ordering::SeqCst);
+            let scans_inner = Arc::clone(&scans_hook);
+            at_the_unobservable_recheck(move |_| {
+                scans_inner.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+        (wake_entered, full_scans)
+    };
+
+    let mut first = place_on(&w0).expect("w0 first fits");
+    first.sent(Side::Single);
+    let (ended, ticket) = end_first_under_late_mark_step(engine, first);
+    let (wake_entered, full_scans) = arm_wake_counters();
+
+    let second = place_on(&w0).expect("unticketed second on w0 fits");
+    assert_eq!(
+        wake_entered.load(Ordering::SeqCst),
+        1,
+        "unticketed Booking::end must enter scoped wake"
+    );
+    assert_eq!(
+        full_scans.load(Ordering::SeqCst),
+        0,
+        "unticketed Booking::end must not run a full-room unobservable refresh under the ticket lock"
+    );
+    assert_eq!(
+        w1_reads.load(Ordering::SeqCst),
+        0,
+        "unticketed Booking::end must not read unrelated unobservable workers in the same room"
+    );
+    assert!(
+        w0_reads.load(Ordering::SeqCst) > 0,
+        "unticketed Booking::end must revalidate the reopened unobservable member by key"
+    );
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    assert!(
+        !admitted.takes_owed(),
+        "key-based unobservable revalidation must not set shared Admitted::owes"
+    );
+    let third = assert_woke_and_placed(
+        engine,
+        MODEL,
+        both,
+        &ended,
+        &ticket,
+        "unticketed unobservable Booking::end",
+    );
+    drop((second, third));
+
+    let gw = GatewayId(23);
+    let term1 = 1 << LeaseId::MINTED_UNDER;
+    let term3 = 3 << LeaseId::MINTED_UNDER;
+    let now = Instant::now();
+    let ask_controller = |ticket: Option<u64>, term: u64| {
+        let mut asks = Asks::of(stated(), Some(only_w0));
+        asks.request.facts.priority = -100;
+        let asker = Asker {
+            ticket,
+            wait_left: None,
+            minted_under: term,
+            holds: true,
+            gateway: gw,
+            body_tokens: 0,
+        };
+        let in_force = engine.in_force();
+        engine
+            .under(&in_force)
+            .for_ticket(ticket, gw)
+            .decide_without_lease_beside(&asks, Some(&asker), now, None)
+            .map(|(decision, _)| decision)
+    };
+
+    let mut paid_first = place_on(&w0).expect("paid first on w0 fits");
+    paid_first.sent(Side::Single);
+    let filler = place_on(&w0).expect("filler fills w0 limit");
+    let Decision::Queue(paid_ticket) = ask_controller(None, term1).expect("queues while full")
+    else {
+        panic!("expected queued paid ticket while both workers are at limit");
+    };
+    drop(filler);
+    assert!(engine.tickets.lead_taken(&*doc, term3, now));
+
+    let (paid_ended, paid_ticket_a) = end_first_under_late_mark_step(engine, paid_first);
+    let (paid_entered, paid_scans) = arm_wake_counters();
+
+    let decision = ask_controller(Some(paid_ticket.ticket), term3).expect("paid arrival places");
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(
+        paid_entered.load(Ordering::SeqCst),
+        1,
+        "paid unticketed Booking::end_turn must enter scoped wake"
+    );
+    assert_eq!(
+        paid_scans.load(Ordering::SeqCst),
+        0,
+        "paid unticketed Booking::end_turn must not run a full-room unobservable refresh"
+    );
+    assert_eq!(
+        w1_reads.load(Ordering::SeqCst),
+        0,
+        "paid unticketed Booking::end_turn must not read unrelated unobservable workers"
+    );
+    assert!(
+        w0_reads.load(Ordering::SeqCst) > 0,
+        "paid unticketed Booking::end_turn must revalidate the reopened unobservable member by key"
+    );
+    assert!(
+        !admitted.takes_owed(),
+        "paid key-based unobservable revalidation must not set shared Admitted::owes"
+    );
+    let paid_third = assert_woke_and_placed(
+        engine,
+        MODEL,
+        both,
+        &paid_ended,
+        &paid_ticket_a,
+        "paid unticketed unobservable Booking::end_turn",
+    );
+    drop((paid_third, w1_s1, w1_s2));
+}
+
+#[tokio::test]
+async fn unticketed_sent_in_flight_booking_end_blocks_stale_wake_when_reopened_member_refills() {
+    let (engine, w0, w1, both, _) = unobservable_in_flight_fixture();
+    let w1_url = w1.url().to_owned();
+    let place_on = |worker: &Arc<dyn Worker>| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                admits: Some(&admits),
+                ..request(-100, 0, None, WorkerLists::Single(both.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let mut w1_s1 = place_on(&w1).expect("w1 first fits");
+    w1_s1.sent(Side::Single);
+    let mut w1_s2 = place_on(&w1).expect("w1 second fills limit");
+    w1_s2.sent(Side::Single);
+
+    let w1_reads = Arc::new(AtomicUsize::new(0));
+    let w1_reads_hook = Arc::clone(&w1_reads);
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == w1_url {
+            w1_reads_hook.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mut first = place_on(&w0).expect("w0 first fits");
+    first.sent(Side::Single);
+    let (ended, ticket) = end_first_under_late_mark_step(engine, first);
+
+    let wake_entered = Arc::new(AtomicUsize::new(0));
+    let full_scans = Arc::new(AtomicUsize::new(0));
+    let g_race: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let entered_hook = Arc::clone(&wake_entered);
+    let scans_hook = Arc::clone(&full_scans);
+    let w1_zero = Arc::clone(&w1_reads);
+    let g_race_hook = Arc::clone(&g_race);
+    let w0_hook = Arc::clone(&w0);
+    at_the_wake_one(move || {
+        entered_hook.fetch_add(1, Ordering::SeqCst);
+        w1_zero.store(0, Ordering::SeqCst);
+        scans_hook.store(0, Ordering::SeqCst);
+        let scans_inner = Arc::clone(&scans_hook);
+        at_the_unobservable_recheck(move |_| {
+            scans_inner.fetch_add(1, Ordering::SeqCst);
+        });
+        let guard = Placed::from(Arc::clone(&w0_hook)).guard(None);
+        *g_race_hook.lock() = Some(guard);
+    });
+
+    let second = place_on(&w0).expect("unticketed second on w0 fits");
+    assert!(ended.get(), "first send ended during crossing");
+    assert_eq!(wake_entered.load(Ordering::SeqCst), 1);
+    assert!(
+        g_race.lock().is_some(),
+        "classic guard must be acquired before scoped wake locks file"
+    );
+    assert_eq!(full_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        w1_reads.load(Ordering::SeqCst),
+        0,
+        "revalidating w0 must not read unrelated unobservable worker w1"
+    );
+
+    let ticket = ticket
+        .take()
+        .expect("ticket must be filed while late overload mark stands");
+    let mut turn = pin!(engine.turn(ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(
+        turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "key-based revalidation under ticket lock must observe racing guard on w0 and hold ticket at 2/2"
+    );
+
+    drop(g_race.lock().take());
+    engine.sweep(Instant::now());
+    assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    let third = engine
+        .place(&request(
+            -100,
+            0,
+            Some(ticket),
+            WorkerLists::Single(both.lent()),
+        ))
+        .expect("ticket places once racing guard drops");
+    drop((second, third, w1_s1, w1_s2));
 }

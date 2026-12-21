@@ -483,17 +483,12 @@ impl Since {
     }
 
     #[inline(always)]
-    pub(super) fn picked(&self, part: Part, left: i64) {
-        let _ = self.picked_with::<true>(part, left);
+    pub(super) const fn key(&self) -> (WorkerId, u16) {
+        (self.worker.0, self.worker.1)
     }
 
     #[inline(always)]
-    pub(super) fn picked_quiet(&self, part: Part, left: i64) -> bool {
-        self.picked_with::<false>(part, left)
-    }
-
-    #[inline(always)]
-    fn picked_with<const OWE: bool>(&self, part: Part, left: i64) -> bool {
+    pub(super) fn picked<const OWE: bool>(&self, part: Part, left: i64) -> bool {
         self.load.on.add(part, left);
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
@@ -568,11 +563,7 @@ impl Since {
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))
     }
 
-    pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
-        let _ = self.unpicked_with(part, left, release_in_flight, true);
-    }
-
-    pub(super) fn unpicked_with(
+    pub(super) fn unpicked(
         &self,
         part: Part,
         left: i64,
@@ -697,19 +688,19 @@ impl Since {
     /// value, avoiding per-request wake passes under a steady backlog.
     #[cold]
     #[inline(never)]
-    pub(super) fn recheck_unobservable(&self) -> bool {
+    pub(super) fn recheck_unobservable(&self, owe: bool) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false, true);
+        let cleared = self.stabilize(false, owe);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false, true);
+            return self.stabilize(false, owe);
         }
         if cleared {
             return true;
         }
         if after < prev {
-            return self.load_limits.resized(self.pool);
+            return self.load_limits.resized(self.pool, owe);
         }
         false
     }
@@ -817,16 +808,7 @@ impl Since {
                     }
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
-                let resized = if notify_resized {
-                    if owe {
-                        let _ = load_limits.resized(self.pool);
-                        false
-                    } else {
-                        load_limits.sized_pool(self.pool) && load_limits.has_waiters()
-                    }
-                } else {
-                    false
-                };
+                let resized = notify_resized && load_limits.resized(self.pool, owe) && !owe;
                 return RecheckStep {
                     cleared: 0,
                     added: 0,
