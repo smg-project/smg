@@ -1556,9 +1556,7 @@ fn issue_decode_apart(
             let kept = !lease_events::stages_hear(decision, Side::Decode);
             hold::decode_taken_charged(own, first, lease, kept);
         } else if lease_events::stages_hear(decision, Side::Decode) {
-            if !current && engine.admitted().is_some_and(|a| a.reads_sends()) {
-                own.object.wake_owed(document);
-            } else {
+            if current || !engine.admitted().is_some_and(|a| a.reads_sends()) {
                 hold::decode_taken(own, first, lease);
             }
         } else {
