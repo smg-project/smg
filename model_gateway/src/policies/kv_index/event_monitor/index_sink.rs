@@ -182,24 +182,24 @@ impl KvEventMonitor {
         batch: &KvEventBatch,
     ) {
         let mut shown = GroupsShown::default();
-        shown.show_batch(&batch.events);
         for event in &batch.events {
             let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
                 continue;
             };
-            if !tokenful(stored) || stored_tier(stored).is_none() {
+            if !tokenful(stored)
+                || stored_tier(stored).is_none()
+                || (stored.kv_cache_spec_kind.is_none() && stored.group_idx.is_some())
+            {
                 continue;
             }
-            if !matches!(
-                shown.admit(
-                    stored.kv_cache_spec_kind.as_deref(),
-                    stored.group_idx,
-                    true,
-                    stored.locality,
-                    stored.ownership.as_deref(),
-                ),
-                Admission::Main | Admission::MainSignal | Admission::MainAndGroup(_)
-            ) {
+            if shown.admit(
+                stored.kv_cache_spec_kind.as_deref(),
+                stored.group_idx,
+                true,
+                stored.locality,
+                stored.ownership.as_deref(),
+            ) != Admission::Main
+            {
                 continue;
             }
             let Some(tokens) = store_width(stored).and_then(|width| usize::try_from(width).ok())

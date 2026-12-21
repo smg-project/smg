@@ -159,10 +159,27 @@ fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
         }],
         ..Default::default()
     };
+    let kindless_grouped = KvEventBatch {
+        sequence_number: 4,
+        events: vec![common::KvCacheEvent {
+            event_id: 4,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![3],
+                content_hashes: vec![0x9999_aaaa_bbbb_cccc],
+                block_size: 64,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
 
     let sizes: DashMap<String, KvBlockSize> = DashMap::new();
     KvEventMonitor::learn_block_size(&sizes, "m", &main_flat(1, 1));
     KvEventMonitor::learn_block_size(&sizes, "m", &mamba_flat(2, 1));
+    KvEventMonitor::learn_block_size(&sizes, "m", &mamba_tokenful);
+    KvEventMonitor::learn_block_size(&sizes, "m", &kindless_grouped);
     assert_eq!(learned(&sizes), Some(16));
 
     let index = Arc::new(KvIndex::chain());
@@ -171,13 +188,50 @@ fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
         .open(Arc::clone(&index), "m", "grpc://w1:9000", None, None)
         .expect("worker opens")
         .into_feed();
-    for batch in [main_flat(1, 1), mamba_flat(2, 1), mamba_tokenful] {
+    for batch in [main_flat(1, 1), mamba_flat(2, 1), mamba_tokenful.clone()] {
         feed.admit(row_id, 0, batch_facts(&batch), &batch);
     }
     assert_eq!(sink.block_size("m"), Some(16));
     let worker_id = index.worker_id("grpc://w1:9000").expect("worker interned");
     let view = index.groups().get(worker_id).expect("group view");
     assert_eq!(view.groups()[0].width, 64);
+
+    let other_rank_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (other_feed, other_row) = other_rank_sink
+        .open(Arc::clone(&index), "m", "grpc://w2:9000", Some(1), None)
+        .expect("rank-1 worker opens")
+        .into_feed();
+    for mut batch in [main_flat(1, 1), mamba_tokenful, kindless_grouped] {
+        batch.dp_rank = Some(0);
+        other_feed.admit(other_row, 0, batch_facts(&batch), &batch);
+    }
+    assert_eq!(other_rank_sink.block_size("m"), Some(16));
+
+    let window_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (window_feed, window_row) = window_sink
+        .open(Arc::clone(&index), "m", "grpc://w3:9000", Some(0), None)
+        .expect("window-only worker opens")
+        .into_feed();
+    let window_only = KvEventBatch {
+        sequence_number: 1,
+        dp_rank: Some(0),
+        events: vec![common::KvCacheEvent {
+            event_id: 1,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![10],
+                content_hashes: vec![0xdead_beef_cafe_babe],
+                block_size: 32,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(0),
+                kv_cache_spec_kind: Some("sliding_window".to_string()),
+                kv_cache_spec_sliding_window: Some(64),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    window_feed.admit(window_row, 0, batch_facts(&window_only), &window_only);
+    assert_eq!(window_sink.block_size("m"), Some(32));
 }
 
 enum Subscribe {
