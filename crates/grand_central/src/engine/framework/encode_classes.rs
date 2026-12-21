@@ -255,7 +255,7 @@ impl EncoderClasses {
         places: Option<&[u32]>,
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
         open: impl Fn(&Candidate) -> bool,
-        overloaded: impl Fn(&Candidate) -> bool,
+        record_overloaded: bool,
     ) -> bool {
         let width = encoders.len() + 1;
         self.open.reset(width);
@@ -276,7 +276,7 @@ impl EncoderClasses {
                     if !self.open.insert(of.class) {
                         self.far_open.push(of.class);
                     }
-                } else if row.health.overloaded && overloaded(row) {
+                } else if record_overloaded && row.health.overloaded {
                     self.overloaded.push(at);
                 }
             }
@@ -289,18 +289,25 @@ impl EncoderClasses {
         any_member
     }
 
-    /// `open` is asked with the overload veto lifted; returns whether an encoder is open now.
+    /// `open` is asked with the overload veto lifted over recorded overloaded encoders.
     #[cold]
     #[inline(never)]
     pub(super) fn read_lifted(
         &mut self,
         encoders: &[Candidate],
         facts: &[EncoderFacts],
-        places: Option<&[u32]>,
-        takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
         open: impl Fn(&Candidate) -> bool,
     ) -> bool {
-        self.read(encoders, facts, places, takes, open, |_| false);
+        for at in self.overloaded.drain(..) {
+            if encoders.get(at as usize).is_some_and(&open) {
+                self.opened.push(at);
+                let class = facts.get(at as usize).map_or(0, |of| of.class);
+                if !self.open.insert(class) {
+                    self.far_open.push(class);
+                }
+            }
+        }
+        self.far_open.sort_unstable();
         self.any_open()
     }
 
@@ -320,12 +327,10 @@ impl EncoderClasses {
         if !self.overloaded.is_empty() {
             self.reached.clear();
             number(&self.overloaded, places, &mut self.reached);
-            let mut kept = 0;
-            for &from in &self.reached {
+            for (kept, &from) in self.reached.iter().enumerate() {
                 self.overloaded[kept] = self.overloaded[from as usize];
-                kept += 1;
             }
-            self.overloaded.truncate(kept);
+            self.overloaded.truncate(self.reached.len());
         }
         self.open.reset(width);
         self.far_open.clear();
@@ -337,39 +342,44 @@ impl EncoderClasses {
         }
     }
 
-    /// Indexes overloaded classes when one lies outside `open()`; leaves `open()` and `opened()`
-    /// intact.
+    /// Evaluates lifted hard filters once over overloaded encoders outside `open()`; leaves
+    /// `open()` and `opened()` intact.
     #[cold]
     #[inline(never)]
-    pub(super) fn widen_overloaded(&mut self, facts: &[EncoderFacts]) -> bool {
-        let class_of = |at: u32| facts.get(at as usize).map_or(0, |of| of.class);
-        if !self
-            .overloaded
-            .iter()
-            .any(|&at| !self.open().holds(class_of(at)))
-        {
-            return false;
-        }
-        self.over.reset(facts.len() + 1);
-        self.far_over.clear();
-        for &at in &self.overloaded {
-            let class = class_of(at);
-            if !self.over.insert(class) {
-                self.far_over.push(class);
+    pub(super) fn widen_overloaded(
+        &mut self,
+        encoders: &[Candidate],
+        facts: &[EncoderFacts],
+        open: impl Fn(&Candidate) -> bool,
+    ) -> bool {
+        let (open_words, far_open) = (self.open.words(), &self.far_open);
+        let (over, far_over) = (&mut self.over, &mut self.far_over);
+        let mut any = false;
+        self.overloaded.retain(|&at| {
+            let class = facts.get(at as usize).map_or(0, |of| of.class);
+            let keep = !holds_in(open_words, far_open, class)
+                && encoders.get(at as usize).is_some_and(&open);
+            if keep {
+                if !any {
+                    over.reset(facts.len() + 1);
+                    far_over.clear();
+                    any = true;
+                }
+                if !over.insert(class) {
+                    far_over.push(class);
+                }
             }
+            keep
+        });
+        if any {
+            far_over.sort_unstable();
         }
-        self.far_over.sort_unstable();
-        true
+        any
     }
 
     #[inline(always)]
     pub(super) fn serves_widened(&self, class: u32) -> bool {
         self.open().holds(class) || holds(&self.over, &self.far_over, class)
-    }
-
-    #[inline(always)]
-    pub(super) fn every_widened(&self, classes: &[u32]) -> bool {
-        classes.iter().all(|&class| self.serves_widened(class))
     }
 
     #[inline(always)]

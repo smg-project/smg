@@ -872,13 +872,8 @@ pub(super) fn paired<const SHADOW: bool>(
     if both_open {
         let classes = scratch.pool_partners::<SHADOW>(table, &decode);
         if standing.any(|row| classed(classes, row.pair_class)) {
-            if !SHADOW && steers {
-                scratch.overload_pair = has_overload_pair(
-                    [prefill, decode],
-                    table,
-                    &mut scratch.decode.before_soft,
-                    &mut scratch.marks,
-                );
+            if !SHADOW && steers && scratch.want_overload_pair {
+                scratch.overload_pair = has_overload_pair([prefill, decode], table, scratch);
             }
             return None;
         }
@@ -934,22 +929,30 @@ pub(super) fn paired<const SHADOW: bool>(
 fn has_overload_pair(
     [prefill, decode]: [Half<'_>; 2],
     table: &PairTable<'_>,
-    classes: &mut Vec<u32>,
-    marks: &mut ClassBits,
+    scratch: &mut Scratch,
 ) -> bool {
-    let prefill_cx = lifted_cx(prefill.cx, true, false);
-    let decode_cx = lifted_cx(decode.cx, true, false);
-    let open = decode
+    let pcx = lifted_cx(prefill.cx, true, false);
+    let dcx = lifted_cx(decode.cx, true, false);
+    let (open, pool) = (&scratch.classes, &scratch.firsts);
+    let (wanted, marks) = (&mut scratch.decode.before_soft, &mut scratch.marks);
+    wanted.clear();
+    for row in prefill
         .places()
-        .filter(|row| row.pair_class != 0 && decode.stands(row, &decode_cx))
-        .map(|row| row.pair_class);
-    table.partnered(open, classes, marks);
-    !classes.is_empty()
-        && prefill.places().any(|row| {
-            row.pair_class != 0
-                && classed(classes, row.pair_class)
-                && prefill.stands(row, &prefill_cx)
-        })
+        .filter(|r| r.pair_class != 0 && classed(pool, r.pair_class) && prefill.stands(r, &pcx))
+    {
+        if decode.facts.tried.is_empty() && classed(open, row.pair_class) {
+            return true;
+        }
+        wanted.push(row.pair_class);
+    }
+    !wanted.is_empty() && {
+        wanted.sort_unstable();
+        wanted.dedup();
+        table.listed(wanted, marks);
+        decode
+            .places()
+            .any(|r| r.pair_class != 0 && classed(wanted, r.pair_class) && decode.stands(r, &dcx))
+    }
 }
 
 impl Scratch {

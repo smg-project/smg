@@ -828,7 +828,7 @@ fn overloaded_encoder_fallback_evaluates_encoder_filters_without_rescanning_pool
     assert_eq!(
         asked.load(Ordering::Relaxed),
         6,
-        "4 open + 1 overloaded in read, plus 1 in run_profile; no pool rescan"
+        "4 open in read + 1 overloaded in widen_overloaded, plus 1 in run_profile; no pool rescan"
     );
 
     asked.store(0, Ordering::Relaxed);
@@ -846,6 +846,173 @@ fn overloaded_encoder_fallback_evaluates_encoder_filters_without_rescanning_pool
     assert_eq!(
         asked.load(Ordering::Relaxed),
         9,
-        "4 open + 1 overloaded in read, plus 4 open in run_profile; no retain rescan"
+        "4 open + 1 overloaded in widen_overloaded, plus 4 open in run_profile; no retain rescan"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    bed.prefills[1].health.stalled = false;
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision.pick().expect("open encoder serves healthy pair");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(pick.trace.lifted, LiftedVeto::None);
+    assert!(placed.encoders()[0].position < 4);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        8,
+        "hot path skips lifted filters on overloaded encoder 4 (4 in read + 4 in run_profile)"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    bed.encoders = (0..4)
+        .map(|at| overloaded(row(at, Role::Encode, 0, 0)))
+        .collect();
+    bed.facts = vec![pushing(1); 4];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0)];
+    bed.prefill_classes = vec![1];
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision
+        .pick()
+        .expect("all-overloaded pool places after lifting overload");
+    assert_eq!(placed.encoders().len(), 1);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        8,
+        "all-overloaded pool runs lifted filters once (4 in read_lifted + 4 in run_profile)"
+    );
+}
+
+#[test]
+fn a_stalled_pair_behind_an_open_encoder_survives_a_retry_that_finds_no_pair() {
+    let steering = engine();
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    let mut stalled_prefill = row(0, Role::Prefill, 1, 0);
+    stalled_prefill.health.stalled = true;
+    bed.prefills = vec![stalled_prefill, row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    let mut stalled_decode = row(1, Role::Decode, 2, 0);
+    stalled_decode.health.stalled = true;
+    bed.decodes = vec![row(0, Role::Decode, 1, 0), stalled_decode];
+    let mut scratch = Scratch::new();
+    let (facts, pool) = bed.asked();
+    let (decision, placed) = bed.decide_asked_in(&steering, &facts, &pool, &mut scratch);
+    let pick = decision
+        .pick()
+        .expect("the stalled pair behind open encoder 0 still places");
+    assert_eq!(pair_of(&decision), (0, 0));
+    assert_eq!(placed.encoders().len(), 1);
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+    assert_eq!(scratch.shed_over(), None);
+}
+
+#[test]
+fn plain_pd_and_non_widening_encode_skip_overload_pair_scan() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let mut steering = engine();
+    let decode = steering
+        .profiles()
+        .iter()
+        .position(|profile| profile.name == "decode")
+        .expect("decode profile");
+    own(&mut steering.profiles[decode])
+        .filters
+        .push(Box::new(CountsItsAsks(Arc::clone(&asked))));
+    refold(&mut steering);
+
+    let mut bed = Bed::new();
+    let mut stalled_prefill = row(1, Role::Prefill, 2, 0);
+    stalled_prefill.health.stalled = true;
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), stalled_prefill];
+    bed.decodes = vec![
+        overloaded(row(0, Role::Decode, 1, 0)),
+        row(1, Role::Decode, 2, 0),
+    ];
+
+    assert_eq!(
+        shed_of(&bed.pair(&steering)),
+        (ShedReason::NoEndpoints, "partnered")
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        3,
+        "plain PD skips has_overload_pair on steered early None"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 0)];
+    bed.facts = vec![pushing(1), pushing(2)];
+    bed.prefill_classes = vec![1, 2];
+    assert_eq!(
+        shed_of(&bed.decide_with(&steering).0),
+        (ShedReason::NoEndpoints, "partnered")
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        3,
+        "encode pass with every_prefill (lift == false) skips has_overload_pair"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    bed.encoders = vec![row(0, Role::Encode, 0, 0)];
+    bed.facts = vec![pushing(1)];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 2, 0)];
+    assert_eq!(
+        shed_of(&bed.decide_with(&steering).0),
+        (ShedReason::NoEndpoints, "partnered")
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        3,
+        "encode pass with no overloaded encoders skips has_overload_pair"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    let mut stalled_decode = row(0, Role::Decode, 1, 0);
+    stalled_decode.health.stalled = true;
+    bed.prefills = vec![
+        row(0, Role::Prefill, 1, 0),
+        overloaded(row(1, Role::Prefill, 2, 0)),
+        row(2, Role::Prefill, 3, 0),
+    ];
+    bed.prefill_classes = vec![1, 1, 2];
+    bed.decodes = vec![
+        stalled_decode,
+        row(1, Role::Decode, 2, 0),
+        row(2, Role::Decode, 3, 0),
+    ];
+    assert!(bed.decide_with(&steering).0.pick().is_none());
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        3,
+        "has_overload_pair reuses open_classes without rescanning decodes"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    bed.decodes = vec![
+        overloaded(row(0, Role::Decode, 1, 0)),
+        row(1, Role::Decode, 2, 0),
+        row(2, Role::Decode, 2, 0),
+    ];
+    assert_eq!(
+        shed_of(&bed.decide_with(&steering).0),
+        (ShedReason::NoEndpoints, "partnered")
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        5,
+        "has_overload_pair tests only partner classes and short-circuits on the first hit"
     );
 }
