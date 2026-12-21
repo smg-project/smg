@@ -421,30 +421,34 @@ fn push_message_with_cold_tools<S: crate::kind_read::Sink<ChatMessage>>(
     out: &mut S,
     fit: bool,
 ) {
+    let out = out.ensure_vec(fit);
     match tools {
-        ColdMessageTools::User(tools) => out.push(
+        ColdMessageTools::User(tools) => crate::kind_read::Sink::push(
+            out,
             ChatMessage::User {
                 content,
                 name,
                 ext: KimiUserExt { tools },
             },
-            fit,
+            false,
         ),
-        ColdMessageTools::System(tools) => out.push(
+        ColdMessageTools::System(tools) => crate::kind_read::Sink::push(
+            out,
             ChatMessage::System {
                 content,
                 name,
                 ext: KimiSystemExt { tools },
             },
-            fit,
+            false,
         ),
-        ColdMessageTools::None => out.push(
+        ColdMessageTools::None => crate::kind_read::Sink::push(
+            out,
             ChatMessage::System {
                 content,
                 name,
                 ext: KimiSystemExt { tools: None },
             },
-            fit,
+            false,
         ),
     }
 }
@@ -520,23 +524,26 @@ fn push_user_or_system_message<
                 push_message_with_cold_tools(content, name, tools, self.out, self.fit);
                 return Ok(());
             }
+            let out = self.out.ensure_vec(self.fit);
             if is_user {
-                self.out.push(
+                crate::kind_read::Sink::push(
+                    out,
                     ChatMessage::User {
                         content,
                         name,
                         ext: KimiUserExt { tools: None },
                     },
-                    self.fit,
+                    false,
                 );
             } else {
-                self.out.push(
+                crate::kind_read::Sink::push(
+                    out,
                     ChatMessage::System {
                         content,
                         name,
                         ext: KimiSystemExt { tools: None },
                     },
-                    self.fit,
+                    false,
                 );
             }
             Ok(())
@@ -664,7 +671,9 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
 
             let reasoning =
                 AssistantReasoning::from_pair(reasoning_content.flatten(), reasoning.flatten())?;
-            self.out.push(
+            let out = self.out.ensure_vec(self.fit);
+            crate::kind_read::Sink::push(
+                out,
                 ChatMessage::Assistant {
                     content: content.flatten(),
                     refusal: refusal.flatten(),
@@ -677,7 +686,7 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
                         tools: tools.flatten(),
                     },
                 },
-                self.fit,
+                false,
             );
             Ok(())
         }
@@ -698,12 +707,14 @@ fn push_tool_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
         tool_call_id: String,
     }
     let fields = ToolFields::deserialize(rest)?;
-    out.push(
+    let out = out.ensure_vec(fit);
+    crate::kind_read::Sink::push(
+        out,
         ChatMessage::Tool {
             content: fields.content,
             tool_call_id: fields.tool_call_id,
         },
-        fit,
+        false,
     );
     Ok(())
 }
@@ -721,12 +732,14 @@ fn push_function_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<Ch
         name: String,
     }
     let fields = FunctionFields::deserialize(rest)?;
-    out.push(
+    let out = out.ensure_vec(fit);
+    crate::kind_read::Sink::push(
+        out,
         ChatMessage::Function {
             content: fields.content,
             name: fields.name,
         },
-        fit,
+        false,
     );
     Ok(())
 }
@@ -745,7 +758,9 @@ fn push_developer_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
         tools: Option<DeclaredTools>,
     }
     let fields = DeveloperFields::deserialize(rest)?;
-    out.push(
+    let out = out.ensure_vec(fit);
+    crate::kind_read::Sink::push(
+        out,
         ChatMessage::Developer {
             content: fields.content,
             name: fields.name,
@@ -753,7 +768,7 @@ fn push_developer_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
                 tools: fields.tools,
             },
         },
-        fit,
+        false,
     );
     Ok(())
 }
@@ -775,14 +790,16 @@ fn push_root_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
         current_location: Option<String>,
     }
     let fields = RootFields::deserialize(rest)?;
-    out.push(
+    let out = out.ensure_vec(fit);
+    crate::kind_read::Sink::push(
+        out,
         ChatMessage::Root {
             content: fields.content,
             name: fields.name,
             current_date: fields.current_date,
             current_location: fields.current_location,
         },
-        fit,
+        false,
     );
     Ok(())
 }
