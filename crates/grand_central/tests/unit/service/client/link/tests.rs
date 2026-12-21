@@ -40,6 +40,7 @@ mod breaker_tells;
 mod counts;
 mod documents;
 mod sessions;
+mod shared_drop;
 mod tells;
 mod vetoes;
 

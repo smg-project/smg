@@ -30,6 +30,7 @@ use tonic::Status;
 use tracing::warn;
 
 use super::{
+    catching,
     records::{ended, Held, Id, Keys, Pins, Unanswered},
     states_demand, DecisionUnavailable, Open, Queued, State, Waiting, Wakes, DECIDE_ENDED,
     ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
@@ -62,15 +63,17 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
+type Pushed = Option<(u64, Arc<SpecPush>)>;
+
 #[derive(Debug)]
 pub(super) struct Shared {
     state: Mutex<State>,
     dialing: AsyncMutex<()>,
-    spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
+    spec: Option<watch::Sender<Pushed>>,
     // The count of gateways a frame of the controller stated last (`ControllerFrame.gateways`):
     // 0 until one states a count, and 1 where no controller is to state one. Written under
     // the state's lock (`Self::count`).
-    gateways: watch::Sender<u32>,
+    gateways: Option<watch::Sender<u32>>,
     hashing: Arc<ToldBlockSizes>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
@@ -225,8 +228,8 @@ impl Shared {
                 roomless: BTreeSet::new(),
             }),
             dialing: AsyncMutex::new(()),
-            spec: watch::Sender::new(None),
-            gateways: watch::Sender::new(0),
+            spec: Some(watch::Sender::new(None)),
+            gateways: Some(watch::Sender::new(0)),
             hashing: Arc::default(),
             says_breaker: AtomicBool::new(false),
             keys: Mutex::default(),
@@ -254,12 +257,16 @@ impl Shared {
         self.dialing.lock().await
     }
 
-    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<(u64, Arc<SpecPush>)>> {
-        self.spec.subscribe()
+    pub(super) fn spec_pushes(&self) -> watch::Receiver<Pushed> {
+        self.spec
+            .as_ref()
+            .map_or_else(|| watch::channel(None).1, watch::Sender::subscribe)
     }
 
     pub(super) fn gateways(&self) -> watch::Receiver<u32> {
-        self.gateways.subscribe()
+        self.gateways
+            .as_ref()
+            .map_or_else(|| watch::channel(0).1, watch::Sender::subscribe)
     }
 
     #[inline]
@@ -277,18 +284,23 @@ impl Shared {
     /// the frame's term at or above the floor: counts are kept in frame order, none of a session
     /// let go. [`Self::welcomed`] and [`Self::alone`] keep 1 where no controller is to state one.
     fn count(&self, gateways: Option<u32>) -> bool {
+        let Some(sender) = &self.gateways else {
+            return false;
+        };
         gateways
             .filter(|&gateways| gateways != 0)
             .is_some_and(|gateways| {
-                self.gateways
-                    .send_if_modified(|last| mem::replace(last, gateways) != gateways)
+                sender.send_if_modified(|last| mem::replace(last, gateways) != gateways)
             })
     }
 
     fn alone(&self, welcome: &Arc<Welcome>) {
         let state = self.state.lock();
         // Read in a statement of its own: the count's writer takes the lock that this read holds.
-        let none = *self.gateways.borrow() == 0;
+        let none = self
+            .gateways
+            .as_ref()
+            .is_some_and(|gateways| *gateways.borrow() == 0);
         let alone = none && Arc::ptr_eq(&state.welcome, welcome) && self.count(Some(1));
         drop(state);
         if alone {
@@ -302,7 +314,11 @@ impl Shared {
 
     fn awaits_alone(&self, welcome: &Arc<Welcome>) -> bool {
         let state = self.state.lock();
-        Arc::ptr_eq(&state.welcome, welcome) && *self.gateways.borrow() == 0
+        Arc::ptr_eq(&state.welcome, welcome)
+            && self
+                .gateways
+                .as_ref()
+                .is_some_and(|gateways| *gateways.borrow() == 0)
     }
 
     async fn sleep_alone(shared: Weak<Self>, welcome: Arc<Welcome>) {
@@ -324,7 +340,7 @@ impl Shared {
     }
 
     fn fail_on_panic(
-        self: &Arc<Self>,
+        self: Arc<Self>,
         session: u64,
         welcome: Option<Arc<Welcome>>,
         panic: Box<dyn Any + Send>,
@@ -333,6 +349,7 @@ impl Shared {
         if let Some(welcome) = welcome {
             contained(|| self.schedule_alone(welcome));
         }
+        contained(move || drop(self));
         resume_unwind(panic);
     }
 
@@ -506,7 +523,7 @@ impl Shared {
         drop(line);
         // Notify before spawning readers; close and arm grace fallback if a waker panics.
         if let Some(panic) = wakes.flush() {
-            self.fail_on_panic(session, Some(welcome), panic);
+            Arc::clone(self).fail_on_panic(session, Some(welcome), panic);
         }
         Some([
             self.reader(
@@ -1049,7 +1066,10 @@ impl Shared {
                 Self::end(state, session, Error::NotLeader(not_leader.leader_address));
             }
             Some(controller_frame::Frame::Spec(push)) => {
-                let before = self.spec.send_replace(Some((session, Arc::new(push))));
+                let before = self
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.send_replace(Some((session, Arc::new(push)))));
                 drop(state);
                 drop(before);
             }
@@ -1251,6 +1271,28 @@ impl Shared {
         }
         #[cfg(test)]
         test_hook::after_lets_go(id);
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        let open = state.open.take();
+        let seated = state.seated.take();
+        let spec = self.spec.take();
+        let gateways = self.gateways.take();
+        let mut first = None;
+        if let Some(open) = open {
+            catching(&mut first, move || open.drop_contained());
+        }
+        if let Some(seated) = seated {
+            catching(&mut first, move || seated.drop_contained());
+        }
+        catching(&mut first, move || drop(spec));
+        catching(&mut first, move || drop(gateways));
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
     }
 }
 
