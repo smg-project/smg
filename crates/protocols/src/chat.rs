@@ -1627,6 +1627,77 @@ fn wire_default_chat_request() -> ChatCompletionRequest {
     }
 }
 
+struct ChatCompletionRequestVisitor<'a>(&'a mut ChatCompletionRequest);
+
+impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("struct ChatCompletionRequest")
+    }
+
+    // Keep the map loop out of `deserialize`'s inlined wrapper so callers stay small.
+    #[inline(never)]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        const REQUIRED_MASK: u64 = ChatRequestField::Messages.bit() | ChatRequestField::Model.bit();
+
+        let req = self.0;
+        let mut seen: u64 = 0;
+        let mut unknown_key: Option<String> = None;
+        while let Some(field) = map.next_key_seed(ChatRequestKeySeed::<true>(&mut unknown_key))? {
+            match field {
+                Some(known) => {
+                    let bit = known.bit();
+                    if seen & bit != 0 {
+                        return Err(de::Error::duplicate_field(known.name()));
+                    }
+                    seen |= bit;
+                    match known {
+                        ChatRequestField::Messages => {
+                            write_fresh_field(
+                                &mut req.messages,
+                                map.next_value_seed(ChatMessageListSeed)?,
+                            );
+                        }
+                        ChatRequestField::Model => {
+                            write_fresh_field(&mut req.model, map.next_value()?);
+                        }
+                        optional => {
+                            seen = finish_chat_request_with_optional_fields(
+                                optional, &mut map, req, seen,
+                            )?;
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    insert_unknown_chat_field(&mut req.other, &mut unknown_key, &mut map)?;
+                }
+            }
+        }
+        if seen & REQUIRED_MASK != REQUIRED_MASK {
+            return Err(missing_required_chat_field(seen));
+        }
+        Ok(())
+    }
+}
+
+impl ChatCompletionRequest {
+    #[cfg(feature = "axum")]
+    #[inline(always)]
+    pub(crate) fn wire_default() -> Self {
+        wire_default_chat_request()
+    }
+
+    #[inline(always)]
+    pub(crate) fn deserialize_into<'de, D: Deserializer<'de>>(
+        &mut self,
+        deserializer: D,
+    ) -> Result<(), D::Error> {
+        deserializer.deserialize_map(ChatCompletionRequestVisitor(self))
+    }
+}
+
 /// Hand-written `Deserialize` for [`ChatCompletionRequest`]: initializes one
 /// request with its wire defaults in place, tracks seen known fields in a `u64`
 /// bitmask, and inserts unknown keys directly into `other` without
@@ -1634,70 +1705,12 @@ fn wire_default_chat_request() -> ChatCompletionRequest {
 impl<'de> Deserialize<'de> for ChatCompletionRequest {
     #[inline(always)]
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ChatCompletionRequestVisitor<'a>(&'a mut ChatCompletionRequest);
-
-        impl<'de> de::Visitor<'de> for ChatCompletionRequestVisitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("struct ChatCompletionRequest")
-            }
-
-            // Keep the map loop out of `deserialize`'s inlined wrapper so callers stay small.
-            #[inline(never)]
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-                const REQUIRED_MASK: u64 =
-                    ChatRequestField::Messages.bit() | ChatRequestField::Model.bit();
-
-                let req = self.0;
-                let mut seen: u64 = 0;
-                let mut unknown_key: Option<String> = None;
-                while let Some(field) =
-                    map.next_key_seed(ChatRequestKeySeed::<true>(&mut unknown_key))?
-                {
-                    match field {
-                        Some(known) => {
-                            let bit = known.bit();
-                            if seen & bit != 0 {
-                                return Err(de::Error::duplicate_field(known.name()));
-                            }
-                            seen |= bit;
-                            match known {
-                                ChatRequestField::Messages => {
-                                    write_fresh_field(
-                                        &mut req.messages,
-                                        map.next_value_seed(ChatMessageListSeed)?,
-                                    );
-                                }
-                                ChatRequestField::Model => {
-                                    write_fresh_field(&mut req.model, map.next_value()?);
-                                }
-                                optional => {
-                                    seen = finish_chat_request_with_optional_fields(
-                                        optional, &mut map, req, seen,
-                                    )?;
-                                    break;
-                                }
-                            }
-                        }
-                        None => {
-                            insert_unknown_chat_field(&mut req.other, &mut unknown_key, &mut map)?;
-                        }
-                    }
-                }
-                if seen & REQUIRED_MASK != REQUIRED_MASK {
-                    return Err(missing_required_chat_field(seen));
-                }
-                Ok(())
+        let mut out: Result<Self, D::Error> = Ok(wire_default_chat_request());
+        if let Ok(req) = &mut out {
+            if let Err(err) = req.deserialize_into(deserializer) {
+                out = Err(err);
             }
         }
-
-        // Built as `Ok` so the request is filled in the caller's result; the `else` arm never runs.
-        let mut out: Result<Self, D::Error> = Ok(wire_default_chat_request());
-        let Ok(req) = &mut out else {
-            return out;
-        };
-        deserializer.deserialize_map(ChatCompletionRequestVisitor(req))?;
         out
     }
 }
