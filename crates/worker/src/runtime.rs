@@ -634,6 +634,23 @@ impl LoadTimeline {
     }
 }
 
+/// Identity shared by handles of one registration, independent of URL-level load.
+#[derive(Debug, Default)]
+pub struct WorkerRegistration {
+    retired: AtomicBool,
+}
+
+impl WorkerRegistration {
+    /// Draining alone still allows requests already placed to finish.
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+}
+
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {

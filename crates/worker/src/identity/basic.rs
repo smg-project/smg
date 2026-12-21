@@ -61,7 +61,7 @@ use crate::{
 };
 pub use crate::{
     load::inflight::{GuardKept, WorkerLoadGuard, WorkerRoutingKeyLoad},
-    runtime::{PdTry, RoutingState, StallReason, WorkerRuntime},
+    runtime::{PdTry, RoutingState, StallReason, WorkerRegistration, WorkerRuntime},
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 
@@ -210,6 +210,11 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
     /// Set the worker's lifecycle status.
     fn set_status(&self, status: WorkerStatus);
+
+    /// The registration selected for a handoff, shared across metadata updates.
+    fn registration(&self) -> Option<Arc<WorkerRegistration>> {
+        None
+    }
 
     /// Adopt the shared runtime state of `other`, the worker this one replaces; `false` when this
     /// worker cannot adopt from that kind of worker.
@@ -995,6 +1000,7 @@ pub struct BasicWorker {
     pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
     pub(crate) prepared_input: Option<Arc<PreparedInputCapability>>,
+    pub(crate) registration: ArcSwap<WorkerRegistration>,
     pub runtime: ArcSwap<WorkerRuntime>,
     pub circuit_breaker: ArcSwap<CircuitBreaker>,
     pub engine_connection: Arc<EngineConnectionCache>,
@@ -1043,6 +1049,7 @@ impl Clone for BasicWorker {
             prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
+            registration: ArcSwap::from(self.registration.load_full()),
             runtime: ArcSwap::from(self.runtime.load_full()),
             circuit_breaker: ArcSwap::from(self.circuit_breaker.load_full()),
             engine_connection: Arc::clone(&self.engine_connection),
@@ -1267,6 +1274,15 @@ impl BasicWorker {
     }
 
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
+        // The registry retires the previous registration before a new admission.
+        // Only a metadata rebuild inherits a live registration.
+        let registration = other.registration.load_full();
+        if !registration.is_retired() {
+            self.registration.store(registration);
+        } else if !std::ptr::eq(self, other) && self.registration.load().is_retired() {
+            // A clone of the old worker may still carry the retired registration.
+            self.registration.store(Arc::default());
+        }
         let shared_runtime = other.shared_runtime();
         shared_runtime.bump_revision();
         self.runtime.store(shared_runtime);
@@ -1584,6 +1600,10 @@ impl Worker for BasicWorker {
         self.runtime.load().set_status(status);
         Metrics::set_worker_health(self.url(), status == WorkerStatus::Ready);
         self.publish_state();
+    }
+
+    fn registration(&self) -> Option<Arc<WorkerRegistration>> {
+        Some(self.registration.load_full())
     }
 
     fn inherit_shared_state_from(&self, other: &dyn Worker) -> bool {

@@ -497,6 +497,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
+            registration: ArcSwap::from_pointee(Default::default()),
             runtime: ArcSwap::from_pointee(WorkerRuntime::new(&metadata.spec.url, initial_status)),
             circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
                 self.circuit_breaker_config,

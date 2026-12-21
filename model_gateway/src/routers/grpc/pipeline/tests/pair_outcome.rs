@@ -11,6 +11,7 @@
 //! once, and the one whose pairs go out one behind the other.
 
 use openai_protocol::worker::WorkerStatus;
+use smg_worker::identity::endpoint::Endpoint as WorkerEndpoint;
 use vllm_proto::vllm_engine_server::{VllmEngine, VllmEngineServer};
 
 use super::{outcome::complete, *};
@@ -961,6 +962,64 @@ async fn a_prefill_that_falls_silent_is_told_its_timeout_through_its_load() {
     tokio::join!(
         one(Shape::Parallel, DECODE_DROPPED),
         one(Shape::Sequential, DECODE_NEVER_SENT)
+    );
+}
+
+#[tokio::test]
+async fn a_retired_decode_receives_no_grpc_handoff_or_retry_at_its_old_address() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let prefill = GatedScheduler {
+        call_gate: Some(Arc::clone(&gate)),
+        ..Default::default()
+    };
+    let decode = GatedScheduler::default();
+    let (pipeline, components, workers) = placed_by(
+        Shape::Sequential,
+        Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+        prefill.clone(),
+        vec![decode.clone()],
+        NO_DEADLINE,
+    )
+    .await;
+    let replace = async {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while prefill.started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the prefill was never called");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let registry = &components.worker_registry;
+        let url = workers[1].url();
+        let id = registry.get_id_by_url(url).unwrap();
+        registry.remove(&id).unwrap();
+        let next = register_worker_of_runtime(
+            registry,
+            WorkerEndpoint::parse(url).unwrap().port().unwrap(),
+            WorkerType::Decode,
+            RuntimeType::Vllm,
+            &[],
+        );
+        gate.store(true, Ordering::SeqCst);
+        next
+    };
+    let retry = fast_retry_config(2);
+    let request = complete(
+        &pipeline,
+        &components,
+        completion_request(false),
+        Some(&retry),
+    );
+    let (response, next) = tokio::join!(request, replace);
+    assert_eq!(decode.started.load(Ordering::SeqCst), 0);
+    assert_eq!(prefill.started.load(Ordering::SeqCst), 1);
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "worker_retired"
+    );
+    assert!(!is_retryable_response(&response));
+    assert_eq!(
+        (workers[0].load(), workers[1].load(), next.load()),
+        (0, 0, 0)
     );
 }
 

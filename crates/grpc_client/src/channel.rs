@@ -127,8 +127,9 @@ impl Service<Request<tonic::body::Body>> for Channel {
         let shared = Arc::clone(&self.shared);
         let policy = self.policy.clone();
         Box::pin(async move {
-            let mut connection = shared.ready().await?;
-            // A queued call or a retained client's Abort can outlive plaintext permission.
+            let ready = shared.ready().await;
+            // A queued call can lose permission or its decode registration while
+            // waiting. A local refusal takes precedence even if the dial failed.
             if let Some(policy) = policy {
                 policy.check().map_err(|reason| {
                     let mut status = tonic::Status::unavailable(reason);
@@ -136,6 +137,7 @@ impl Service<Request<tonic::body::Body>> for Channel {
                     status
                 })?;
             }
+            let mut connection = ready?;
             let (response, stream) = connection
                 .requests
                 .send_request(request, ended)
@@ -445,6 +447,32 @@ impl Channel {
             shared,
             policy: dial.policy_guard().cloned(),
         }
+    }
+
+    /// Add a check to this clone only. Keep the dial's transport policy
+    /// in force even when a caller adds a request-specific condition.
+    pub(crate) fn add_send_check(
+        &mut self,
+        check: impl Fn() -> Result<(), &'static str> + Send + Sync + 'static,
+    ) {
+        struct Checked<F> {
+            prior: Option<Arc<dyn GrpcSendPolicy>>,
+            check: F,
+        }
+
+        impl<F: Fn() -> Result<(), &'static str> + Send + Sync> GrpcSendPolicy for Checked<F> {
+            fn check(&self) -> Result<(), &'static str> {
+                let prior = self.prior.as_ref().map_or(Ok(()), |policy| policy.check());
+                // A retired decode must prevent replay even if the dial policy also refused.
+                (self.check)()?;
+                prior
+            }
+        }
+
+        self.policy = Some(Arc::new(Checked {
+            prior: self.policy.take(),
+            check,
+        }));
     }
 
     pub(crate) fn peer(&self) -> String {

@@ -2,7 +2,24 @@ use std::fmt::Display;
 
 use axum::{http::StatusCode, response::Response};
 
+use super::retry::mark_non_retryable;
 use crate::{observability::metrics::metrics_labels, routers::error};
+
+/// Before either side sends, the retry loop can still select another pair.
+pub(crate) fn unsent_retired_decode() -> Response {
+    error::service_unavailable(
+        "worker_retired",
+        "The selected decode worker registration was retired",
+    )
+}
+
+/// Once either side has been dispatched, replay could repeat a KV transfer
+/// or a decode whose connection failed before its response.
+pub(crate) fn retired_decode() -> Response {
+    let mut response = unsent_retired_decode();
+    mark_non_retryable(&mut response);
+    response
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdSide {

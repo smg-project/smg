@@ -828,6 +828,57 @@ async fn a_request_body_that_fails_ends_the_call_with_its_error() {
 }
 
 #[tokio::test]
+async fn a_decode_waiting_to_redial_checks_its_registration_before_opening_a_stream() {
+    check_retired_redial(false).await;
+}
+
+#[tokio::test]
+async fn a_decode_waiting_to_redial_is_refused_even_if_the_peer_stops() {
+    check_retired_redial(true).await;
+}
+
+async fn check_retired_redial(stop_peer: bool) {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let client = crate::VllmEngineClient::connect(&peer.url).await.unwrap();
+    let mut decode = client.clone();
+    let retired = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&retired);
+    decode.guard_generate(move || {
+        if flag.load(Ordering::Acquire) {
+            Err("retired")
+        } else {
+            Ok(())
+        }
+    });
+
+    // Force a fresh dial and hold it until the original registration leaves.
+    let shared = &client.channel().shared;
+    let held = shared.dial.lock().await;
+    shared.live.lock().unwrap().take();
+    let send = decode.generate_framed(crate::vllm_proto::GenerateRequest::default());
+    tokio::pin!(send);
+    assert!(futures::poll!(&mut send).is_pending());
+    retired.store(true, Ordering::Release);
+    let dials = shared.dials.load(Ordering::Acquire);
+    let peer = if stop_peer {
+        peer.stop().await;
+        None
+    } else {
+        Some(peer)
+    };
+    drop(held);
+    let status = send.await.err().expect("the queued call was refused");
+    assert_eq!(super::policy_refusal(&status), Some("retired"));
+    assert!(!is_transport_failure(&status));
+    assert_eq!(shared.dials.load(Ordering::Acquire), dials + 1);
+    if let Some(peer) = peer {
+        client.health_check().await.unwrap();
+        assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+        peer.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn a_dead_connection_is_redialled_once_under_the_next_calls() {
     let peer = OkPeer::start("127.0.0.1:0").await;
     let client = TokenSpeedSchedulerClient::connect(&peer.url)

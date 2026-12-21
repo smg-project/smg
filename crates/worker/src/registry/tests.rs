@@ -1184,7 +1184,8 @@ fn remove_remote_only_removes_mesh_origin_workers() {
 
     registry.on_remote_worker_state(&remote_state("peer-w1", "http://remote:8080", true, vec![]));
     let mesh_id = registry.get_id_by_url("http://remote:8080").unwrap();
-    assert!(registry.remove_remote(&mesh_id).is_some());
+    let removed = registry.remove_remote(&mesh_id).unwrap();
+    assert!(removed.registration().unwrap().is_retired());
     assert!(registry.get_by_url("http://remote:8080").is_none());
 
     let local: Arc<dyn Worker> = Arc::new(
@@ -1194,6 +1195,12 @@ fn remove_remote_only_removes_mesh_origin_workers() {
     );
     let local_id = registry.register(local).unwrap();
     assert!(registry.remove_remote(&local_id).is_none());
+    assert!(!registry
+        .get(&local_id)
+        .unwrap()
+        .registration()
+        .unwrap()
+        .is_retired());
     assert!(
         registry.get(&local_id).is_some(),
         "a locally-owned worker survives a remote tombstone"
@@ -2511,6 +2518,27 @@ fn replacement_pair() -> (Arc<dyn Worker>, Arc<dyn Worker>) {
 }
 
 #[test]
+fn removal_retires_every_handle_of_the_registration_but_not_the_next_one() {
+    let registry = WorkerRegistry::new();
+    let (first, replacement) = replacement_pair();
+    let id = registry.register(Arc::clone(&first)).unwrap();
+    let held = first.registration().unwrap();
+    assert!(registry.replace(&id, Arc::clone(&replacement)));
+    assert!(!held.is_retired());
+    assert!(registry.remove_if(&id, |_| false).is_none());
+    assert!(!held.is_retired());
+
+    registry.remove(&id).unwrap();
+    assert!(held.is_retired());
+    assert!(replacement.registration().unwrap().is_retired());
+
+    let (next, _) = replacement_pair();
+    registry.register(Arc::clone(&next)).unwrap();
+    assert!(!next.registration().unwrap().is_retired());
+    assert!(held.is_retired());
+}
+
+#[test]
 fn test_replace_same_url_refreshes_all_model_indexes() {
     let registry = WorkerRegistry::new();
 
@@ -2680,6 +2708,8 @@ fn a_registration_starting_anew_reads_pending_with_its_probes_counted_anew() {
     assert_eq!(current.status(), WorkerStatus::Pending);
     assert_eq!(probe_counts(&current), (0, 0, 0));
     assert_eq!(current.load(), 1, "the request in flight");
+    assert!(first.registration().unwrap().is_retired());
+    assert!(!second.registration().unwrap().is_retired());
     let mut told = Vec::new();
     while let Ok(event) = events.try_recv() {
         told.push(match event {
@@ -2694,6 +2724,40 @@ fn a_registration_starting_anew_reads_pending_with_its_probes_counted_anew() {
 }
 
 #[test]
+fn starting_anew_requires_a_distinct_worker() {
+    let registry = WorkerRegistry::new();
+    let (_, worker, _) = a_ready_worker_and_its_replacement(&registry);
+    let held = worker.registration().unwrap();
+    registry.register_or_replace_starting_anew(Arc::clone(&worker), false);
+    assert!(!held.is_retired());
+    assert_eq!(worker.status(), WorkerStatus::Ready);
+}
+
+#[test]
+fn resubmitting_the_current_worker_cannot_clear_its_own_drain() {
+    let registry = WorkerRegistry::new();
+    let (id, worker, replacement) = a_ready_worker_and_its_replacement(&registry);
+    registry
+        .transition_status(&id, WorkerStatus::Draining)
+        .unwrap();
+    let held = worker.registration().unwrap();
+    let revision = worker.revision();
+    let mut events = registry.subscribe_events();
+    let upserted = registry.register_or_replace_clearing_drain(Arc::clone(&worker));
+    assert_eq!(upserted, id);
+    assert!(!held.is_retired());
+    assert_eq!(worker.status(), WorkerStatus::Draining);
+    assert_eq!(worker.revision(), revision);
+    assert!(Arc::ptr_eq(&held, &worker.registration().unwrap()));
+    assert!(events.try_recv().is_err());
+
+    registry.register_or_replace_clearing_drain(Arc::clone(&replacement));
+    assert!(held.is_retired());
+    assert_eq!(replacement.status(), WorkerStatus::Pending);
+    assert!(!replacement.registration().unwrap().is_retired());
+}
+
+#[test]
 fn a_registration_starting_anew_keeps_a_drain_unless_it_is_asked_to_clear_it() {
     let asked = [
         (false, WorkerStatus::Draining),
@@ -2701,13 +2765,15 @@ fn a_registration_starting_anew_keeps_a_drain_unless_it_is_asked_to_clear_it() {
     ];
     for (clear_drain, reads) in asked {
         let registry = WorkerRegistry::new();
-        let (id, _first, second) = a_ready_worker_and_its_replacement(&registry);
+        let (id, first, second) = a_ready_worker_and_its_replacement(&registry);
         registry
             .transition_status(&id, WorkerStatus::Draining)
             .expect("the mark is written");
 
         registry.register_or_replace_starting_anew(Arc::clone(&second), clear_drain);
 
+        assert!(first.registration().unwrap().is_retired());
+        assert!(!second.registration().unwrap().is_retired());
         assert_eq!(second.status(), reads, "clear_drain {clear_drain}");
         assert_eq!(probe_counts(&second), (0, 0, 0));
     }
@@ -2717,7 +2783,7 @@ fn a_registration_starting_anew_keeps_a_drain_unless_it_is_asked_to_clear_it() {
 fn the_other_registrations_hand_the_status_and_the_probe_counts_on() {
     for clearing_drain in [false, true] {
         let registry = WorkerRegistry::new();
-        let (id, _first, second) = a_ready_worker_and_its_replacement(&registry);
+        let (id, first, second) = a_ready_worker_and_its_replacement(&registry);
         let created = registry.register(Arc::clone(&second));
         assert!(created.is_none(), "a create over a taken URL");
 
@@ -2728,6 +2794,9 @@ fn the_other_registrations_hand_the_status_and_the_probe_counts_on() {
         };
 
         assert_eq!(upserted, id);
+        let original = first.registration().unwrap();
+        assert!(!original.is_retired());
+        assert!(Arc::ptr_eq(&original, &second.registration().unwrap()));
         assert_eq!(second.status(), WorkerStatus::Ready, "{clearing_drain}");
         assert_eq!(probe_counts(&second), (1, 1, 1), "{clearing_drain}");
     }

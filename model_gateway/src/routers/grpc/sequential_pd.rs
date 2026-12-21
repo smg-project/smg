@@ -19,7 +19,7 @@ use crate::{
                 connector_mode_for_worker, is_moriio_worker, mooncake_decode_params,
                 mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
             },
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{retired_decode, PdSide, SidePhase},
             placement::{self, CountAtSend, Placed},
             prefill_admission::PrefillLoadGuard,
             retry::mark_non_retryable,
@@ -27,6 +27,7 @@ use crate::{
         error,
         grpc::{
             backend_client::BackendClient,
+            client::GrpcClient,
             common::stages::{
                 request_execution::{
                     decode_silence_response, dispatch_prefill_within,
@@ -43,8 +44,8 @@ use crate::{
             },
             multimodal::worker_language_model_only,
             proto_wrapper::{
-                FirstItem, PrefillCachedTokens, PrefillTicket, ProtoGenerateRequest,
-                ProtoInputLogProbs, ProtoResponseVariant, ProtoStream,
+                cleanup_generate_request_shm, FirstItem, PrefillCachedTokens, PrefillTicket,
+                ProtoGenerateRequest, ProtoInputLogProbs, ProtoResponseVariant, ProtoStream,
             },
             utils::{
                 account_pd_side_failure, mark_error_reason,
@@ -54,6 +55,8 @@ use crate::{
         },
     },
 };
+
+const RETIRED_DECODE: &str = "decode registration retired";
 
 /// Tells a decode side's silence verdict from an engine's own `DEADLINE_EXCEEDED`.
 const DECODE_SIDE_SILENCE_MESSAGE: &str = "decode side produced nothing within";
@@ -268,6 +271,11 @@ fn sequential_decode_failure(
     ledger: &AttemptLedger,
     connection: &'static str,
 ) -> Response {
+    // Only a local send check can supply this source. The engine did not
+    // receive a request, so it earns no breaker sample.
+    if smg_grpc_client::channel::policy_refusal(e) == Some(RETIRED_DECODE) {
+        return retired_decode();
+    }
     if let Some(status) = e.breaker_status() {
         workers.record_outcome_decode(ledger, status);
     }
@@ -283,6 +291,10 @@ fn sequential_decode_answer(
 ) -> Response {
     if is_decode_side_silence(e) {
         if let Some(decode) = workers.decode_worker() {
+            // The timeout can win the race with a send check or arrive after dispatch.
+            if decode.registration().is_some_and(|r| r.is_retired()) {
+                return retired_decode();
+            }
             return decode_silence_response(e, decode);
         }
     }
@@ -748,6 +760,27 @@ pub(crate) async fn execute_sequential_pd(
         kv_params,
         media_identity,
     )?;
+    // Check the final decode placement for both gRPC and direct ZMQ,
+    // including a decode that moved after prefill.
+    if let Some(registration) = workers
+        .decode_worker()
+        .and_then(|worker| worker.registration())
+    {
+        if registration.is_retired() {
+            cleanup_generate_request_shm(&decode_request);
+            return Err(retired_decode());
+        }
+        // The gRPC channel may have to reconnect before it can send.
+        if let BackendClient::Grpc(GrpcClient::Vllm(client)) = &mut decode_client {
+            client.guard_generate(move || {
+                if registration.is_retired() {
+                    Err(RETIRED_DECODE)
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
     if let (Some(guards), Some(decode)) = (guards, workers.decode()) {
         guards.map_decode(|ahead| decode.sent(ahead));
     }
@@ -1217,6 +1250,43 @@ mod tests {
             is_retryable_response(&response),
             "another decode worker may take the request"
         );
+    }
+
+    #[test]
+    fn a_silent_decode_can_only_be_retried_while_its_registration_is_live() {
+        use crate::routers::common::snapshot::test_support::registry_with;
+
+        for phase in ["dispatch", "first_response"] {
+            let workers = connector_pair(NIXL_CONNECTOR, None);
+            let decode = workers.decode_worker().expect("a pair");
+            let registry = registry_with(vec![Arc::clone(decode)]);
+            let connection = metrics_labels::CONNECTION_GRPC;
+            let timeout = || {
+                let status = decode_side_silent(
+                    decode,
+                    connection,
+                    "request",
+                    256,
+                    Duration::from_secs(3),
+                    phase,
+                );
+                sequential_decode_failure(&status, &workers, &AttemptLedger::default(), connection)
+            };
+            let live = timeout();
+            assert_eq!(live.status(), http::StatusCode::GATEWAY_TIMEOUT);
+            assert!(is_retryable_response(&live), "{phase}");
+
+            registry
+                .remove_by_url(decode.url())
+                .expect("registered decode");
+            let retired = timeout();
+            assert_eq!(retired.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&retired),
+                "worker_retired"
+            );
+            assert!(!is_retryable_response(&retired), "{phase}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -1406,7 +1406,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// [`Self::register_or_replace`] that lifts a drain: a `Draining` worker it replaces reads
-    /// `Pending`, a `Failed` one starts its probes anew.
+    /// `Pending`, a `Failed` one starts its probes anew. Passing the current object does nothing.
     pub fn register_or_replace_clearing_drain(&self, worker: Arc<dyn Worker>) -> WorkerId {
         self.upsert(
             worker,
@@ -1415,7 +1415,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// [`Self::register_or_replace`] for a registration of the URL as another worker than the one
-    /// that stands there: the replacement is admitted anew.
+    /// that stands there: the replacement is admitted anew. Passing the current object does nothing.
     pub fn register_or_replace_starting_anew(
         &self,
         worker: Arc<dyn Worker>,
@@ -1626,6 +1626,17 @@ impl<G: Generation> WorkerRegistry<G> {
             return false;
         }
 
+        // A new registration needs a distinct object: in-flight requests still hold the old one.
+        if Arc::ptr_eq(&old_worker, &new_worker)
+            && matches!(
+                status_policy,
+                ReplacementStatus::StartAnew { .. }
+                    | ReplacementStatus::AdmitRegistration { clear_drain: true }
+            )
+        {
+            return true;
+        }
+
         // Capture before deindexing untracks `old_worker`, so the monitor
         // event names every group it leaves.
         let old_indexed_models = self.indexed_model_ids(&old_worker);
@@ -1643,6 +1654,20 @@ impl<G: Generation> WorkerRegistry<G> {
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         let mut promote_to_ready = false;
         let prepare = || {
+            // A revision-pinned removal skips the new registration. Retire
+            // the old one before inheriting load or clearing its drain.
+            let new_registration = match status_policy {
+                ReplacementStatus::StartAnew { .. } => true,
+                ReplacementStatus::AdmitRegistration { clear_drain } => {
+                    clear_drain && old_worker.status() == WorkerStatus::Draining
+                }
+                ReplacementStatus::Inherit | ReplacementStatus::Carry { .. } => false,
+            };
+            if new_registration {
+                if let Some(registration) = old_worker.registration() {
+                    registration.retire();
+                }
+            }
             if !new_worker.inherit_shared_state_from(&*old_worker) {
                 tracing::warn!(
                     worker_id = %worker_id.as_str(),
@@ -2268,6 +2293,9 @@ impl<G: Generation> WorkerRegistry<G> {
         let (removed, mut update) =
             self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
                 if let Some(worker) = &leaving {
+                    if let Some(registration) = worker.registration() {
+                        registration.retire();
+                    }
                     self.demote_before_removal(worker);
                 }
             });

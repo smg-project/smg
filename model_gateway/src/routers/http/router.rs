@@ -3045,16 +3045,27 @@ async fn untraced<F: Future>(future: F) -> F::Output {
 pub(crate) async fn send_with_stale_conn_retry(
     builder: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    send_with_checked_retry(builder, || Ok(())).await
+}
+
+/// Check the destination before each send. A worker can leave while the
+/// first connection is failing, before the retry opens a new one.
+pub(super) async fn send_with_checked_retry<E: From<reqwest::Error>>(
+    builder: reqwest::RequestBuilder,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<reqwest::Response, E> {
     let retry = builder.try_clone();
+    check()?;
     match untraced(builder.send()).await {
         Err(e) if is_pre_response_transport_error(&e) => match retry {
             Some(retry) => {
+                check()?;
                 Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
-                untraced(retry.send()).await
+                untraced(retry.send()).await.map_err(E::from)
             }
-            None => Err(e),
+            None => Err(e.into()),
         },
-        other => other,
+        other => other.map_err(E::from),
     }
 }
 
