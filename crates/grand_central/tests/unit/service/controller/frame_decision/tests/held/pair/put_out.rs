@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicBool;
 
 use super::{
-    super::put_out::{counted_out, granting, pass, session_of, tries, turned},
+    super::put_out::{counted_out, granting, pass, ranked_facts, session_of, tries, turned},
     *,
 };
 use crate::{service::proto::completed::Class, store::Hand};
@@ -420,27 +420,6 @@ fn abandoned_decode(lease: &Lease) -> proto::Released {
     }
 }
 
-fn ranked_decode_facts(name: &str, dp_size: u16, dp_rank: u16) -> WorkerFacts {
-    let engine = format!("http://{name}:8000");
-    let key = if dp_rank == 0 {
-        engine.clone()
-    } else {
-        format!("{engine}@{dp_rank}")
-    };
-    WorkerFacts {
-        key,
-        engine,
-        incarnation: 1,
-        role: Role::Decode,
-        wire_modes: WireModes::HTTP,
-        models: vec![PAIRED.to_owned()],
-        dp_size,
-        dp_rank,
-        max_running: Some(4),
-        ..WorkerFacts::default()
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 enum DecodeMove {
     IssuedFallback,
@@ -574,8 +553,8 @@ fn an_index_zero_decode_dispatch_after_resize_does_not_rebind_discarded_credit()
         for name in ["p0", "p1"] {
             side_member(&store, &objects, name, Role::Prefill, None);
         }
-        let d0_facts = ranked_decode_facts("d0", 2, 0);
-        let d1_facts = ranked_decode_facts("d1", 2, 0);
+        let d0_facts = ranked_facts("d0", Role::Decode, PAIRED, 2, 0);
+        let d1_facts = ranked_facts("d1", Role::Decode, PAIRED, 2, 0);
         let d0 = written_ready(&store, &objects, d0_facts.clone());
         let _d1 = written_ready(&store, &objects, d1_facts.clone());
         MemoryStore::set_term(&store, 1);
@@ -666,8 +645,16 @@ fn an_undispatched_moved_decode_on_a_nonzero_dp_rank_frees_that_rank_on_release(
     for name in ["p0", "p1"] {
         side_member(&store, &objects, name, Role::Prefill, None);
     }
-    let d0 = written_ready(&store, &objects, ranked_decode_facts("d0", 1, 0));
-    let d1 = written_ready(&store, &objects, ranked_decode_facts("d1", 2, 1));
+    let d0 = written_ready(
+        &store,
+        &objects,
+        ranked_facts("d0", Role::Decode, PAIRED, 1, 0),
+    );
+    let d1 = written_ready(
+        &store,
+        &objects,
+        ranked_facts("d1", Role::Decode, PAIRED, 2, 1),
+    );
     MemoryStore::set_term(&store, 1);
     let bed = (store, objects);
     let (store, objects) = &bed;
@@ -1038,8 +1025,8 @@ fn a_replayed_deferred_decode_after_dp_resize_frees_surviving_rank_on_eviction()
         for name in ["p0", "p1"] {
             side_member(&store, &objects, name, Role::Prefill, None);
         }
-        let d0_facts = ranked_decode_facts("d0", 2, 0);
-        let d1_facts = ranked_decode_facts("d1", 2, 0);
+        let d0_facts = ranked_facts("d0", Role::Decode, PAIRED, 2, 0);
+        let d1_facts = ranked_facts("d1", Role::Decode, PAIRED, 2, 0);
         let d0 = written_ready(&store, &objects, d0_facts.clone());
         let _d1 = written_ready(&store, &objects, d1_facts.clone());
         MemoryStore::set_term(&store, 1);

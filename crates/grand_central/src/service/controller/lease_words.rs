@@ -193,23 +193,20 @@ fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<
 
 fn stood_on(found: &Sides, said: Said) -> Target {
     let record = &found.record;
-    // `found` stands as before the word: a single's dispatch names its worker by its own index.
-    let single_index = match said {
-        Said::Dispatched(dispatch, _) if found.decode.is_none() => Some(dispatch.target_index),
+    // `found` stands as before the word: a dispatch names its worker by its own index.
+    let dispatched = match said {
+        Said::Dispatched(dispatch, _) => Some(dispatch),
         _ => None,
     };
-    let own = single_index
-        .and_then(|index| record.target_at(index))
+    let own = dispatched
+        .filter(|_| found.decode.is_none())
+        .and_then(|dispatch| record.target_at(dispatch.target_index))
         .or_else(|| record.target_at(record.lease.target_index));
     let (id, dp_rank) = own.unwrap_or((record.target, 0));
-    // `found` stands as before the word: a decode's dispatch names its worker by its own index.
-    let decode_index = match said {
-        Said::Dispatched(d, _) if d.side == Side::Decode => Some(d.target_index),
-        _ => None,
-    };
     let pair = found.decode.map(|decode| {
-        let stands = decode_index
-            .and_then(|index| decode.target_at(index))
+        let stands = dispatched
+            .filter(|dispatch| dispatch.side == Side::Decode)
+            .and_then(|dispatch| decode.target_at(dispatch.target_index))
             .or_else(|| decode.target_at(decode.target_index));
         let (decode_id, decode_dp_rank) = stands.unwrap_or((decode.target, 0));
         Pair {
