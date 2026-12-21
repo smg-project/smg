@@ -1662,13 +1662,12 @@ impl File {
 
     /// A booking on an older spec's room is not released: those load limits are gone.
     /// May release `Tickets::file`; callers must revalidate state read before the call.
-    fn left<'a, R: Rooms>(
+    fn release_ticket<'a, R: Rooms>(
         (tickets, file): (&Tickets, &mut MutexGuard<'_, Self>),
         (ticket, mut emptied): (&Ticket, bool),
         (end, until): (TicketEnd, Instant),
         rooms: &'a R,
-        now: Instant,
-    ) -> Option<DeferredSeek<R::Room<'a>>> {
+    ) -> Option<R::Room<'a>> {
         let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
         // A turn survives a push even if its admission does not.
         if let Some(on) = ticket.booked_room() {
@@ -1703,6 +1702,17 @@ impl File {
             }
             return None;
         }
+        (under == file.under).then_some(room)
+    }
+
+    fn left<'a, R: Rooms>(
+        (tickets, file): (&Tickets, &mut MutexGuard<'_, Self>),
+        (ticket, emptied): (&Ticket, bool),
+        ended: (TicketEnd, Instant),
+        rooms: &'a R,
+        now: Instant,
+    ) -> Option<DeferredSeek<R::Room<'a>>> {
+        let room = Self::release_ticket((tickets, file), (ticket, emptied), ended, rooms)?;
         let ages = room.entries().ages();
         file.wake(
             &ticket.admission,
@@ -3268,14 +3278,24 @@ fn drain_left<'a, R: Rooms>(
     (rooms, now): (&'a R, Instant),
 ) -> Vec<DeferredSeek<R::Room<'a>>> {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    use crate::engine::framework;
     let (mut deferred, mut panic) = (Vec::<DeferredSeek<_>>::new(), None);
     for (end, ticket) in gone {
         let emptied = !file.order_has_waiting(&ticket.admission, &ticket.model);
-        let f = AssertUnwindSafe(|| File::left((own, file), (&ticket, emptied), end, rooms, now));
+        let f = AssertUnwindSafe(|| {
+            if panic.is_some() {
+                File::release_ticket((own, file), (&ticket, emptied), end, rooms);
+                None
+            } else {
+                File::left((own, file), (&ticket, emptied), end, rooms, now)
+            }
+        });
         match catch_unwind(f) {
             Ok(Some(seek)) if !deferred.iter().any(|d| d.0 == seek.0) => deferred.push(seek),
             Err(err) if panic.is_none() => panic = Some(err),
-            Ok(_) | Err(_) => {}
+            Err(err) => MutexGuard::unlocked(file, || framework::release(err)),
+            Ok(_) => {}
         }
         file.spare_waiters.keep(ticket.waiter);
     }

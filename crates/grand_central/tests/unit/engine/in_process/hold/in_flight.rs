@@ -9037,3 +9037,302 @@ async fn let_go_unwind_in_refresh_releases_remaining_detached_booked_turns() {
     let p2 = placed_guard(place(None).expect("second slot must be usable after let_go panic"));
     drop((p1, p2));
 }
+
+#[tokio::test]
+async fn sweep_wake_panic_does_not_double_book_live_waiter() {
+    use crate::tracking::lease::DISPATCH_TTL;
+
+    struct PanicWake;
+    impl Wake for PanicWake {
+        fn wake(self: Arc<Self>) {
+            panic!("waker panic during sweep wake");
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            panic!("waker panic during sweep wake");
+        }
+    }
+
+    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let spec = queued(
+        random_spec(1, limits, 4),
+        json!([{ "priority": -1, "size": 4, "timeout_ms": 60_000 }]),
+    );
+    let engine = counting_hosted(&spec);
+    let raw = pool(2);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs room"));
+    let g0 = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1 = Placed::from(Arc::clone(&w1)).guard(None);
+    let Err(Unplaced::Held(_t1)) = place(None) else {
+        panic!("t1 must hold");
+    };
+    let Err(Unplaced::Held(_t2)) = place(None) else {
+        panic!("t2 must hold");
+    };
+    drop((g0, g1));
+
+    let doc = engine.in_force();
+    engine.tickets.reported(&*doc, Instant::now());
+    assert_eq!(stood(engine).1, 2, "both tickets must hold booked turns");
+
+    let Err(Unplaced::Held(live)) = place(None) else {
+        panic!("live waiter must hold while both booked turns occupy the room");
+    };
+    let panic_waker = Waker::from(Arc::new(PanicWake));
+    let mut panic_cx = Context::from_waker(&panic_waker);
+    let mut live_turn = pin!(engine.turn(live));
+    assert!(live_turn.as_mut().poll(&mut panic_cx).is_pending());
+
+    let far = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
+    let err = catch_unwind(AssertUnwindSafe(|| engine.tickets.sweep(&*doc, far)))
+        .expect_err("sweep must propagate the waiter waker panic");
+    assert_eq!(
+        err.downcast_ref::<&str>().copied(),
+        Some("waker panic during sweep wake")
+    );
+    assert_eq!(
+        stood(engine).1,
+        1,
+        "live waiter must be booked once, not double-booked when wake panics during sweep"
+    );
+
+    engine.give_up(live, ReleaseReason::ClientGone);
+    assert_eq!(
+        stood(engine).1,
+        0,
+        "releasing the live waiter must leave zero booked turns"
+    );
+    let p1 = placed_guard(place(None).expect("first slot must be usable"));
+    let p2 = placed_guard(place(None).expect("second slot must be usable"));
+    drop((p1, p2));
+}
+
+#[tokio::test]
+async fn let_go_wake_panic_does_not_double_book_live_waiter() {
+    use crate::{
+        engine::{
+            framework::admission::Part,
+            in_process::tickets::{Admitted, Asked},
+        },
+        tracking::lease::LeaseId,
+    };
+
+    struct PanicWake;
+    impl Wake for PanicWake {
+        fn wake(self: Arc<Self>) {
+            panic!("waker panic during let_go wake");
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            panic!("waker panic during let_go wake");
+        }
+    }
+
+    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let spec = random_spec(1, limits, 4);
+    let engine = counting_hosted(&spec);
+    let raw = pool(2);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs room"));
+    let g0 = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1 = Placed::from(Arc::clone(&w1)).guard(None);
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+    doc.refresh_unobservable_limits(&room);
+    let remote = GatewayId(7);
+    let now = Instant::now();
+    for seed in [1u64, 2] {
+        let admitted = engine.tickets.admit(
+            &Asked {
+                admission: "batch",
+                model: MODEL,
+                band: -100,
+                part: Part::default(),
+                pools: FIRST,
+                seed,
+                tenant: 0,
+                ticket: None,
+                wait_left: None,
+                minted_under: LeaseId::OWN,
+                holds: true,
+                gateway: remote,
+                held_tokens: 0,
+            },
+            &*room,
+            &*doc,
+            now,
+        );
+        assert!(matches!(admitted, Admitted::Held { .. }));
+    }
+    drop((g0, g1));
+
+    engine.tickets.reported(&*doc, Instant::now());
+    assert_eq!(
+        stood(engine).1,
+        2,
+        "both remote tickets must hold booked turns"
+    );
+
+    let Err(Unplaced::Held(live)) = place(None) else {
+        panic!("live waiter must hold while both booked turns occupy the room");
+    };
+    let panic_waker = Waker::from(Arc::new(PanicWake));
+    let mut panic_cx = Context::from_waker(&panic_waker);
+    let mut live_turn = pin!(engine.turn(live));
+    assert!(live_turn.as_mut().poll(&mut panic_cx).is_pending());
+
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        engine.tickets.let_go(remote, &*doc, Instant::now())
+    }))
+    .expect_err("let_go must propagate the waiter waker panic");
+    assert_eq!(
+        err.downcast_ref::<&str>().copied(),
+        Some("waker panic during let_go wake")
+    );
+    assert_eq!(
+        stood(engine).1,
+        1,
+        "live waiter must be booked once, not double-booked when wake panics during let_go"
+    );
+
+    engine.give_up(live, ReleaseReason::ClientGone);
+    assert_eq!(
+        stood(engine).1,
+        0,
+        "releasing the live waiter must leave zero booked turns"
+    );
+    let p1 = placed_guard(place(None).expect("first slot must be usable"));
+    let p2 = placed_guard(place(None).expect("second slot must be usable"));
+    drop((p1, p2));
+}
+
+#[tokio::test]
+async fn sweep_panicking_secondary_payload_drop_still_releases_third_detached_booking() {
+    use crate::tracking::lease::DISPATCH_TTL;
+
+    struct PanicOnDrop {
+        engine: &'static InProcess,
+        ran: Arc<AtomicBool>,
+        saw_locked: Arc<AtomicBool>,
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            self.ran.store(true, Ordering::SeqCst);
+            if self.engine.tickets.file_locked() {
+                self.saw_locked.store(true, Ordering::SeqCst);
+            }
+            panic!("secondary payload destructor panic");
+        }
+    }
+
+    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let spec = random_spec(1, limits, 6);
+    let engine = counting_hosted(&spec);
+    let raw = pool(3);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let w2 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[2]));
+    let members = PublishedList::new(Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+        Arc::clone(&w2),
+    ]));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs room"));
+    let g0 = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1 = Placed::from(Arc::clone(&w1)).guard(None);
+    let g2 = Placed::from(Arc::clone(&w2)).guard(None);
+    let Err(Unplaced::Held(_t1)) = place(None) else {
+        panic!("t1 must hold");
+    };
+    let Err(Unplaced::Held(_t2)) = place(None) else {
+        panic!("t2 must hold");
+    };
+    let Err(Unplaced::Held(_t3)) = place(None) else {
+        panic!("t3 must hold");
+    };
+    drop((g0, g1, g2));
+
+    let doc = engine.in_force();
+    engine.tickets.reported(&*doc, Instant::now());
+    assert_eq!(
+        stood(engine).1,
+        3,
+        "all three tickets must hold booked turns"
+    );
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let ran_hook = Arc::clone(&ran);
+    let saw_locked_hook = Arc::clone(&saw_locked);
+    at_the_unobservable_recheck(move |_| {
+        let ran_inner = Arc::clone(&ran_hook);
+        let saw_locked_inner = Arc::clone(&saw_locked_hook);
+        at_the_unobservable_recheck(move |_| {
+            panic_any(PanicOnDrop {
+                engine,
+                ran: Arc::clone(&ran_inner),
+                saw_locked: Arc::clone(&saw_locked_inner),
+            });
+        });
+        panic!("first refresh panic during sweep");
+    });
+
+    let far = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
+    let err = catch_unwind(AssertUnwindSafe(|| engine.tickets.sweep(&*doc, far)))
+        .expect_err("sweep must resume the first refresh panic");
+    assert_eq!(
+        err.downcast_ref::<&str>().copied(),
+        Some("first refresh panic during sweep"),
+        "original panic must not be replaced by secondary payload drop panic"
+    );
+    assert!(
+        ran.load(Ordering::SeqCst),
+        "secondary panic payload destructor must have run"
+    );
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "secondary panic payload must drop while Tickets::file is unlocked"
+    );
+
+    engine.tickets.sweep(&*doc, far + Duration::from_secs(1));
+    assert_eq!(
+        stood(engine).1,
+        0,
+        "third detached booked turn must be released despite panicking secondary payload drop"
+    );
+    let p1 = placed_guard(place(None).expect("first slot must be usable"));
+    let p2 = placed_guard(place(None).expect("second slot must be usable"));
+    let p3 = placed_guard(place(None).expect("third slot must be usable"));
+    drop((p1, p2, p3));
+}
