@@ -308,6 +308,7 @@ jobs:
           path: |
             grand-central-perf.log
             grand-central-perf/cells.json
+            grand-central-perf/head-cells.json
             grand-central-perf/results.json
             grand-central-perf/results.txt
             grand-central-perf/summary.md

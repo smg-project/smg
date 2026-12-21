@@ -3664,7 +3664,7 @@ fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
     assert!(!tree.root_tenants.contains(t0.slot()));
 
     tree.insert_from(
-        (0, None),
+        (0, None, None),
         &leaf2,
         t0.clone(),
         next_timestamp(),
@@ -3698,7 +3698,7 @@ fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
     tree.drop_count_at_zero(&tenant("t0"));
     assert!(!tree.tenant_token_count.contains_key(&t0));
     tree.insert_from(
-        (0, None),
+        (0, None, None),
         &leaf2,
         t0.clone(),
         next_timestamp(),
@@ -3853,7 +3853,7 @@ fn remove_tenant_all_clears_root_row_restored_by_delayed_credit() {
 
     let t0 = intern_tenant("t0");
     tree.insert_from(
-        (0, None),
+        (0, None, None),
         &leaf2,
         t0.clone(),
         next_timestamp(),
@@ -5141,6 +5141,27 @@ fn partial_hit_revalidates_parent_after_sampling_tenant_and_holders() {
             "rejected partial probe must not bump LFU hits on unmatched split suffix"
         );
     }
+
+    {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        tree.insert_tokens(&pq, "a");
+        let fired = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_fired = Arc::clone(&fired);
+        let p_hook = p.clone();
+        let res = with_after_snapshot_hook(
+            move || {
+                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
+                    hook_tree.insert_tokens(&p_hook, "a");
+                }
+            },
+            || tree.match_prefix_with_counts(&pq),
+        );
+        assert!(fired.load(Ordering::Acquire) >= 3);
+        assert_eq!(res.matched_token_count, 2 * PAGE_SIZE);
+        assert_eq!(res.tenant.as_ref(), "a");
+        assert_eq!(hit_counts(&path_nodes(&tree, &pq)), vec![3, 2]);
+    }
 }
 
 #[test]
@@ -5374,6 +5395,83 @@ fn insert_from_restarts_when_parent_detached_or_split_after_early_credit() {
         assert_eq!(tree.tenant_token_size(&tenant("owner-c")), PAGE_SIZE);
         assert_eq!(reachable_tokens(&tree, "owner-b"), 2 * PAGE_SIZE);
         assert_eq!(reachable_tokens(&tree, "owner-c"), PAGE_SIZE);
+    }
+
+    {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        tree.insert_tokens(&p, "owner-a");
+        let step = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_step = Arc::clone(&step);
+        with_before_insert_step_hook(
+            move || {
+                if hook_step.fetch_add(1, Ordering::AcqRel) == 1 {
+                    hook_tree.evict_tenant(&tenant("owner-b"), 0);
+                    assert_eq!(hook_tree.tenant_token_size(&tenant("owner-b")), 0);
+                }
+            },
+            || tree.insert_tokens(&pq, "owner-b"),
+        );
+        assert!(step.load(Ordering::Acquire) >= 3);
+        assert_eq!(hit_counts(&path_nodes(&tree, &pq)), vec![2, 1]);
+        assert_eq!(tree.tenant_token_size(&tenant("owner-a")), PAGE_SIZE);
+        assert_eq!(tree.tenant_token_size(&tenant("owner-b")), 2 * PAGE_SIZE);
+        assert_eq!(reachable_tokens(&tree, "owner-a"), PAGE_SIZE);
+        assert_eq!(reachable_tokens(&tree, "owner-b"), 2 * PAGE_SIZE);
+    }
+
+    {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        tree.insert_tokens(&pq, "owner-a");
+        let step = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_step = Arc::clone(&step);
+        let p_hook = p.clone();
+        with_before_insert_step_hook(
+            move || {
+                if hook_step.fetch_add(1, Ordering::AcqRel) == 1 {
+                    hook_tree.insert_tokens(&p_hook, "owner-c");
+                    hook_tree.evict_tenant(&tenant("owner-b"), 0);
+                    assert_eq!(hook_tree.tenant_token_size(&tenant("owner-b")), 0);
+                }
+            },
+            || tree.insert_tokens(&pqr, "owner-b"),
+        );
+        assert!(step.load(Ordering::Acquire) >= 4);
+        assert_eq!(hit_counts(&path_nodes(&tree, &pqr)), vec![3, 2, 1]);
+        for (name, expected) in [
+            ("owner-a", 2 * PAGE_SIZE),
+            ("owner-b", 3 * PAGE_SIZE),
+            ("owner-c", PAGE_SIZE),
+        ] {
+            assert_eq!(tree.tenant_token_size(&tenant(name)), expected);
+            assert_eq!(reachable_tokens(&tree, name), expected);
+        }
+    }
+
+    {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        tree.insert_tokens(&p, "resume-lfu-a");
+        tree.insert_tokens(&pq, "resume-lfu-a");
+        let step = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_step = Arc::clone(&step);
+        with_before_insert_step_hook(
+            move || {
+                if hook_step.fetch_add(1, Ordering::AcqRel) == 0 {
+                    hook_tree.evict_tenant(&tenant("resume-lfu-b"), 0);
+                    assert_eq!(hook_tree.tenant_token_size(&tenant("resume-lfu-b")), 0);
+                }
+            },
+            || tree.match_and_insert(&pqr, "resume-lfu-b"),
+        );
+        assert!(step.load(Ordering::Acquire) >= 3);
+        assert_eq!(hit_counts(&path_nodes(&tree, &pqr)), vec![4, 3, 1]);
+        assert_eq!(
+            tree.tenant_token_size(&tenant("resume-lfu-b")),
+            3 * PAGE_SIZE
+        );
+        assert_eq!(reachable_tokens(&tree, "resume-lfu-b"), 3 * PAGE_SIZE);
     }
 
     {
@@ -6255,6 +6353,57 @@ fn evict_tenant_retries_stale_candidates_and_forgets_hash() {
         );
         assert_eq!(calls.load(Ordering::Acquire), 2);
         assert!(tree.root.children.is_empty());
+    }
+
+    {
+        let tree = Arc::new(TokenTree::new());
+        let r = make_tokens(80_200, 1);
+        let mut pqr = pq.clone();
+        pqr.extend_from_slice(&r);
+        tree.insert_tokens(&p, "ev-race");
+        tree.insert_tokens(&pq, "ev-race");
+        tree.insert_tokens(&pqr, "ev-race");
+        let nodes = path_nodes(&tree, &pqr);
+        assert_eq!(nodes.len(), 3);
+        let (p_node, r_node) = (Arc::clone(&nodes[0]), Arc::clone(&nodes[2]));
+        let before_calls = Arc::new(AtomicUsize::new(0));
+        let after_calls = Arc::new(AtomicUsize::new(0));
+        let bt = Arc::clone(&tree);
+        let bc = Arc::clone(&before_calls);
+        let at = Arc::clone(&tree);
+        let ac = Arc::clone(&after_calls);
+        with_before_collect_leaves_hook(
+            move || {
+                if bc.fetch_add(1, Ordering::AcqRel) == 1 {
+                    let t = Arc::clone(&bt);
+                    thread::scope(|s| {
+                        s.spawn(move || t.evict_tenant(&tenant("ev-race"), PAGE_SIZE));
+                    });
+                    assert_eq!(bt.tenant_token_size(&tenant("ev-race")), PAGE_SIZE);
+                }
+            },
+            || {
+                with_after_collect_leaves_hook(
+                    move || {
+                        if ac.fetch_add(1, Ordering::AcqRel) == 0 {
+                            let taken = at.remove_tenant_and_cleanup(&r_node, &tenant("ev-race")).0;
+                            assert_eq!(taken, PAGE_SIZE);
+                            at.sub_tenant_tokens(&tenant("ev-race"), taken);
+                        }
+                    },
+                    || tree.evict_tenant(&tenant("ev-race"), PAGE_SIZE),
+                );
+            },
+        );
+        assert_eq!(before_calls.load(Ordering::Acquire), 2);
+        assert_eq!(after_calls.load(Ordering::Acquire), 2);
+        assert_eq!(tree.tenant_token_size(&tenant("ev-race")), PAGE_SIZE);
+        assert_eq!(reachable_tokens(&tree, "ev-race"), PAGE_SIZE);
+        assert!(p_node.tenant_last_access_time.contains_key("ev-race"));
+        assert_eq!(
+            tree.match_prefix_with_counts(&pqr).matched_token_count,
+            PAGE_SIZE
+        );
     }
 }
 
