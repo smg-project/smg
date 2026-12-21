@@ -40,7 +40,6 @@ use crate::engine::{
     in_process::lists::LentList,
     records::{with_shadow::Lends, HeldCells, Live, PoolRecords},
     view::{AffinityFacts, Constraints, Phase, RequestFacts, Role, Session, SessionCountedUnder},
-    TokenKey,
 };
 
 mod decision;
@@ -319,7 +318,7 @@ impl EncodeLists<'_> {
         request: &mut Request<'_>,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
-        token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        token_key: impl overlap::SideKeys<'p>,
         sends_to: impl Fn(&Target) -> bool,
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
@@ -647,6 +646,7 @@ impl EncodeLists<'_> {
                 || listed(decode, decode_records),
                 &mut buffers.columns,
                 &mut buffers.scratch,
+                token_key,
                 sends,
                 over_columns,
                 |_, _, _, _| {},
@@ -742,7 +742,7 @@ impl Loaded<'_, '_> {
             self.cut_asked(request, asker);
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
-            let token_key = |page| maker.token_key(page);
+            let token_key = overlap::MakerKeys(maker);
             let counted = || maker.session_counted_under();
             let spec = &self.document.spec;
             let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
@@ -803,7 +803,7 @@ impl Loaded<'_, '_> {
             let later = request.constraints.decode_later;
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
-            let token_key = |page| maker.token_key(page);
+            let token_key = overlap::MakerKeys(maker);
             let counted = || maker.session_counted_under();
             let spec = &self.document.spec;
             let lends = |shadow| maker.shadow_ring(spec, shadow);
