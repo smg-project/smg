@@ -223,7 +223,6 @@ fn readiness_observer_allocates_nothing_on_transitions_or_overload_toggles() {
         let guard = rt.publish_lock();
         rt.mark_published_stale();
         drop(guard);
-        rt.flush_readiness_notifications();
     });
     let (_, allocs_recover) =
         calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)));

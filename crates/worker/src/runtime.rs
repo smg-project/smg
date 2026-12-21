@@ -113,17 +113,17 @@ impl Drop for ReadinessNotifyDefer {
     }
 }
 
-#[derive(Debug)]
-struct PublishFlushGuard<'a>(&'a Arc<WorkerRuntime>, PendingBatch);
+struct PublishFlushGuard<'a>(&'a Arc<WorkerRuntime>);
+
+impl fmt::Debug for PublishFlushGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublishFlushGuard").finish_non_exhaustive()
+    }
+}
 
 impl Drop for PublishFlushGuard<'_> {
     fn drop(&mut self) {
-        let pending = self.0.take_pending_readiness();
-        let (first, rest) = std::mem::take(&mut self.1);
-        for (count, cutoff) in first.into_iter().chain(rest) {
-            self.0.push_pending_readiness(count, cutoff);
-        }
-        self.0.flush_pending_batch(pending);
+        self.0.flush_pending_batch(self.0.take_pending_readiness());
     }
 }
 
@@ -1403,7 +1403,7 @@ impl WorkerRuntime {
         (previous, readiness_changed || stale_marked)
     }
 
-    fn push_pending_readiness(&self, add: usize, cutoff: u64) {
+    fn push_pending_readiness(&self, cutoff: u64) {
         let id = self.readiness_scope_id;
         let _ = PENDING_READINESS.try_with(|c| {
             let (inl, ovf) = &mut *c.borrow_mut();
@@ -1413,15 +1413,15 @@ impl WorkerRuntime {
                 .chain(inl.iter_mut().rev())
                 .find(|e| e.0 == id);
             if let Some((_, n, _)) = tail.filter(|e| e.2 == cutoff) {
-                *n = n.saturating_add(add);
+                *n = n.saturating_add(1);
             } else if let Some(s) = ovf
                 .is_empty()
                 .then(|| inl.iter_mut().find(|e| e.0 == 0))
                 .flatten()
             {
-                *s = (id, add, cutoff);
+                *s = (id, 1, cutoff);
             } else {
-                ovf.push_back((id, add, cutoff));
+                ovf.push_back((id, 1, cutoff));
             }
         });
     }
@@ -1486,13 +1486,12 @@ impl WorkerRuntime {
             fence(Ordering::SeqCst);
             if self.has_readiness_observers.load(Ordering::Acquire) {
                 let cutoff = self.next_readiness_observer_id.load(Ordering::Acquire);
-                self.push_pending_readiness(1, cutoff);
+                self.push_pending_readiness(cutoff);
             }
         }
     }
 
-    /// Called under [`Self::publish_lock`]; dropping the guard or calling
-    /// [`Self::flush_readiness_notifications`] on the same thread dispatches notifications.
+    /// Called under [`Self::publish_lock`]; dropping the guard dispatches readiness notifications.
     pub fn mark_published_stale(&self) {
         let (_, notify) = self
             .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None);
@@ -1500,7 +1499,7 @@ impl WorkerRuntime {
     }
 
     /// Called under [`Self::publish_lock`]; returns the previous code (0 when none). A change moves
-    /// [`published_word`] after the code is written and notifies on guard drop or same-thread flush.
+    /// [`published_word`] after the code is written and notifies when the publish guard drops.
     pub fn swap_published_state(&self, code: u8) -> u8 {
         let ready = (code & STALE_BIT == 0).then(|| {
             matches!(code, AVAILABLE_CODE | OVERLOADED_CODE)
@@ -1513,10 +1512,12 @@ impl WorkerRuntime {
     }
 
     /// The lock a publish of the `smg_worker_state` series holds from the read of the facts to its
-    /// last gauge write; unlocks, flushes pending transitions, and drains deferred callbacks on drop.
+    /// last gauge write. Takes `&Arc<Self>` so dropping the returned [`PublishGuard`] unlocks,
+    /// flushes pending readiness transitions, and drains deferred callbacks (with unwind-isolated
+    /// observer drops) outside the mutex.
     pub fn publish_lock(self: &Arc<Self>) -> PublishGuard<'_> {
         let _guard = self.publish_lock.lock();
-        let _flush = PublishFlushGuard(self, self.take_pending_readiness());
+        let _flush = PublishFlushGuard(self);
         let _defer = Self::defer_readiness_notifications();
         PublishGuard {
             _guard,
@@ -1529,12 +1530,6 @@ impl WorkerRuntime {
     pub fn with_publish_lock<R>(self: &Arc<Self>, f: impl FnOnce() -> R) -> R {
         let _publish = self.publish_lock();
         f()
-    }
-
-    /// Dispatch readiness observers queued on this thread outside [`Self::publish_lock`]; call only
-    /// when no publish lock is held.
-    pub fn flush_readiness_notifications(self: &Arc<Self>) {
-        self.flush_pending_batch(self.take_pending_readiness());
     }
 
     pub(crate) fn liveness_lock(&self) -> LivenessGuard<'_> {
@@ -1931,7 +1926,7 @@ impl WorkerRuntime {
     }
 
     fn unregister_load_observer(&self, id: u64) {
-        let _write = self.load_observers_write.lock();
+        let write = self.load_observers_write.lock();
         let current = self.load_observers.load();
         let Some(entries) = current.as_deref() else {
             self.has_load_observers.store(false, Ordering::Release);
@@ -1942,13 +1937,13 @@ impl WorkerRuntime {
             .filter(|(entry_id, _)| *entry_id != id)
             .cloned()
             .collect();
-        if next.is_empty() {
+        let swapped = (!next.is_empty()).then(|| Arc::new(next.into_boxed_slice()));
+        if swapped.is_none() {
             self.has_load_observers.store(false, Ordering::Release);
-            self.load_observers.store(None);
-        } else {
-            self.load_observers
-                .store(Some(Arc::new(next.into_boxed_slice())));
         }
+        let old = self.load_observers.swap(swapped);
+        drop(write);
+        drop((current, old));
     }
 
     #[inline]
@@ -3498,19 +3493,29 @@ mod tests {
 
         let a_unlocked = Arc::new(Barrier::new(2));
         let b_done = Arc::new(Barrier::new(2));
-        let (a_prev, (b_prev, b_count)) = thread::scope(|scope| {
+        let ((a_prev, a_still_pending), (b_prev, b_count)) = thread::scope(|scope| {
             let rt_a = Arc::clone(&runtime);
             let a_u = Arc::clone(&a_unlocked);
             let b_d = Arc::clone(&b_done);
             let ha = scope.spawn(move || {
-                let defer = WorkerRuntime::defer_readiness_notifications();
-                let lock = rt_a.publish_lock();
+                let PublishGuard {
+                    _guard,
+                    _flush,
+                    _defer,
+                } = rt_a.publish_lock();
                 let prev = rt_a.swap_published_state(DRAINING_CODE);
-                drop(lock);
+                drop(_guard);
+                let still_pending = PENDING_READINESS.with(|c| {
+                    c.borrow()
+                        .0
+                        .iter()
+                        .any(|&(id, count, _)| id == rt_a.readiness_scope_id && count == 1)
+                });
                 a_u.wait();
                 b_d.wait();
-                drop(defer);
-                prev
+                drop(_flush);
+                drop(_defer);
+                (prev, still_pending)
             });
             let rt_b = Arc::clone(&runtime);
             let ctr_b = Arc::clone(&counter);
@@ -3523,28 +3528,11 @@ mod tests {
             });
             (ha.join().expect("thread A"), hb.join().expect("thread B"))
         });
+        assert!(a_still_pending);
         assert_eq!(a_prev, AVAILABLE_CODE);
         assert_eq!(b_prev, DRAINING_CODE);
         assert_eq!(b_count, 1);
         assert_eq!(counter.0.load(Ordering::SeqCst), 2);
-
-        assert_eq!(runtime.swap_published_state(DRAINING_CODE), AVAILABLE_CODE);
-        assert_eq!(
-            runtime.with_publish_lock(|| runtime.swap_published_state(DRAINING_CODE)),
-            DRAINING_CODE
-        );
-        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
-        runtime.flush_readiness_notifications();
-        assert_eq!(counter.0.load(Ordering::SeqCst), 3);
-
-        assert_eq!(runtime.swap_published_state(AVAILABLE_CODE), DRAINING_CODE);
-        assert_eq!(
-            runtime.with_publish_lock(|| runtime.swap_published_state(DRAINING_CODE)),
-            AVAILABLE_CODE
-        );
-        assert_eq!(counter.0.load(Ordering::SeqCst), 4);
-        runtime.flush_readiness_notifications();
-        assert_eq!(counter.0.load(Ordering::SeqCst), 5);
     }
 
     #[test]
@@ -3750,26 +3738,7 @@ mod tests {
         drop(lock);
         assert_eq!(standing.0.load(Ordering::SeqCst), 4);
         assert_eq!(manual.0.load(Ordering::SeqCst), 1);
-        runtime.flush_readiness_notifications();
-        assert_eq!(standing.0.load(Ordering::SeqCst), 4);
-        assert_eq!(manual.0.load(Ordering::SeqCst), 1);
         drop(g_manual);
-
-        let outer_mid = Arc::new(Counter::default());
-        assert_eq!(runtime.swap_published_state(DRAINING_CODE), AVAILABLE_CODE);
-        let g_outer_mid =
-            runtime.register_readiness_observer(
-                Arc::clone(&outer_mid) as Arc<dyn WorkerReadinessObserver>
-            );
-        assert_eq!(runtime.swap_published_state(AVAILABLE_CODE), DRAINING_CODE);
-        runtime.with_publish_lock(|| {
-            assert_eq!(runtime.swap_published_state(DRAINING_CODE), AVAILABLE_CODE);
-            assert_eq!(runtime.swap_published_state(AVAILABLE_CODE), DRAINING_CODE);
-        });
-        assert_eq!(outer_mid.0.load(Ordering::SeqCst), 2);
-        runtime.flush_readiness_notifications();
-        assert_eq!(outer_mid.0.load(Ordering::SeqCst), 3);
-        drop(g_outer_mid);
     }
 
     #[test]
@@ -4035,6 +4004,120 @@ mod tests {
         assert_eq!(calls6.load(Ordering::SeqCst), 2);
         assert_eq!(drops6.load(Ordering::SeqCst), 2);
         drop(pair_guards);
+    }
+
+    #[test]
+    fn readiness_observer_publish_guard_debug_does_not_recurse_through_observer_runtime() {
+        #[derive(Debug)]
+        struct Spy {
+            runtime: Arc<WorkerRuntime>,
+        }
+
+        impl WorkerReadinessObserver for Spy {
+            fn on_readiness_changed(&self) {
+                let _ = self.runtime.published_routing();
+            }
+        }
+
+        let runtime = Arc::new(WorkerRuntime::new(
+            "http://dbg-guard:8000",
+            WorkerStatus::Ready,
+        ));
+        let _obs = runtime.register_readiness_observer(Arc::new(Spy {
+            runtime: Arc::clone(&runtime),
+        }));
+        let guard = runtime.publish_lock();
+        let formatted = format!("{guard:?}");
+        assert!(formatted.contains("PublishGuard"), "{formatted}");
+        assert!(formatted.contains("PublishFlushGuard"), "{formatted}");
+        assert!(!formatted.contains("WorkerRuntime"), "{formatted}");
+        drop(guard);
+    }
+
+    #[test]
+    fn readiness_observer_load_unregister_drops_observer_outside_load_observers_write_lock() {
+        use std::sync::mpsc;
+
+        #[derive(Debug)]
+        struct NoopLoadObserver;
+        impl WorkerLoadObserver for NoopLoadObserver {
+            fn on_load_incremented(&self) {}
+            fn on_load_decremented(&self) {}
+        }
+
+        #[derive(Debug)]
+        struct StaleOnDropLoadObserver {
+            runtime: Arc<WorkerRuntime>,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl WorkerLoadObserver for StaleOnDropLoadObserver {
+            fn on_load_incremented(&self) {}
+            fn on_load_decremented(&self) {}
+        }
+        impl Drop for StaleOnDropLoadObserver {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                let guard = self.runtime.publish_lock();
+                self.runtime.mark_published_stale();
+                drop(guard);
+            }
+        }
+
+        #[derive(Debug)]
+        struct DropOtherLoadGuard {
+            other: Mutex<Option<LoadObserverGuard>>,
+            calls: AtomicUsize,
+        }
+        impl WorkerReadinessObserver for DropOtherLoadGuard {
+            fn on_readiness_changed(&self) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                drop(self.other.lock().take());
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let runtime = Arc::new(WorkerRuntime::new(
+                "http://load-unreg-reent:8000",
+                WorkerStatus::Ready,
+            ));
+            let _ = runtime.with_publish_lock(|| runtime.swap_published_state(AVAILABLE_CODE));
+
+            let other_load_guard = runtime.register_load_observer(Arc::new(NoopLoadObserver));
+            let readiness = Arc::new(DropOtherLoadGuard {
+                other: Mutex::new(Some(other_load_guard)),
+                calls: AtomicUsize::new(0),
+            });
+            let _readiness_guard = runtime.register_readiness_observer(
+                Arc::clone(&readiness) as Arc<dyn WorkerReadinessObserver>
+            );
+
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let first_load_guard =
+                runtime.register_load_observer(Arc::new(StaleOnDropLoadObserver {
+                    runtime: Arc::clone(&runtime),
+                    dropped: Arc::clone(&dropped),
+                }));
+
+            drop(first_load_guard);
+            assert_eq!(dropped.load(Ordering::SeqCst), 1);
+            assert_eq!(readiness.calls.load(Ordering::SeqCst), 1);
+            assert!(readiness.other.lock().is_none());
+            assert!(!runtime.has_load_observers.load(Ordering::Acquire));
+
+            let _ = tx.send(());
+        });
+
+        assert!(
+            !matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "unregister_load_observer deadlocked reentrant readiness callback on load_observers_write"
+        );
+        handle
+            .join()
+            .expect("unregister_load_observer reentrant test thread panicked");
     }
 
     #[test]

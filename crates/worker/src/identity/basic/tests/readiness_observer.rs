@@ -361,7 +361,6 @@ fn basic_worker_readiness_observer_publish_helpers_defer_past_publish_lock() {
         rt.mark_published_stale();
         assert_eq!(spy.calls(), 0);
         drop(lock);
-        rt.flush_readiness_notifications();
         assert_eq!(spy.calls(), 2);
         assert_eq!(spy.take_observed(), vec![true, true]);
 
@@ -369,7 +368,6 @@ fn basic_worker_readiness_observer_publish_helpers_defer_past_publish_lock() {
         assert_eq!(rt.swap_published_state(CIRCUIT_OPEN_CODE), AVAILABLE_CODE);
         assert_eq!(spy.calls(), 2);
         drop(lock);
-        rt.flush_readiness_notifications();
         assert_eq!(spy.calls(), 4);
         assert_eq!(spy.take_observed(), vec![true, true]);
 
@@ -409,7 +407,6 @@ fn basic_worker_readiness_observer_publish_helpers_defer_past_publish_lock() {
         assert_eq!(rt.swap_published_state(DRAINING_CODE), AVAILABLE_CODE);
         assert_eq!(writer.calls.load(Ordering::SeqCst), 0);
         drop(lock);
-        rt.flush_readiness_notifications();
         assert_eq!(writer.calls.load(Ordering::SeqCst), 2);
         assert_eq!(worker.status(), WorkerStatus::Ready);
         assert!(worker.routing_state().eligible_ignoring_overload());
@@ -1102,7 +1099,6 @@ fn basic_worker_readiness_observer_returned_publish_lock_defers_until_unlock() {
         drop(raw_b);
         assert_eq!(spy_a.calls.load(Ordering::SeqCst), 1);
         assert_eq!(std::mem::take(&mut *spy_a.observed.lock()), vec![true]);
-        rt_b.flush_readiness_notifications();
         assert_eq!(spy_b.calls(), 4);
         let _ = tx.send(());
     });
@@ -1150,7 +1146,6 @@ fn basic_worker_readiness_observer_raw_publish_lock_flushes_when_deferred_observ
             rt_a.mark_published_stale();
             assert_eq!(spy_a.calls(), 0);
             drop(guard_a);
-            rt_a.flush_readiness_notifications();
         }))
         .expect_err("panicking B observer must propagate");
         assert_eq!(
