@@ -544,52 +544,30 @@ impl LeastLoad {
         let kv = facts
             .decode_kv
             .filter(|_| c0.decode_comparable() && c1.decode_comparable());
+        let decode_slot = |c: &Candidate| c.decode_slot.filter(|_| c.role == Role::Decode);
         let (a0, a1, pool_mean) = match kv {
-            Some(view) => {
-                #[cfg(feature = "in-process")]
-                if view.pool_rows == 2 {
-                    (
-                        (c0.role == Role::Decode)
-                            .then(|| c0.decode_slot.and_then(|slot| view.slot_tokens(slot)))
-                            .flatten(),
-                        (c1.role == Role::Decode)
-                            .then(|| c1.decode_slot.and_then(|slot| view.slot_tokens(slot)))
-                            .flatten(),
-                        view.mean_active_tokens,
-                    )
-                } else {
-                    let s0 = (c0.role == Role::Decode)
-                        .then(|| c0.decode_slot.and_then(|slot| view.slot(slot)))
-                        .flatten();
-                    let s1 = (c1.role == Role::Decode)
-                        .then(|| c1.decode_slot.and_then(|slot| view.slot(slot)))
-                        .flatten();
-                    let mut accum = DecodeActiveKvMean::default();
-                    if let Some(cell) = s0 {
-                        accum.record_slot(cell);
-                    }
-                    if let Some(cell) = s1 {
-                        accum.record_slot(cell);
-                    }
-                    (
-                        s0.map(DecodeSlot::active_tokens),
-                        s1.map(DecodeSlot::active_tokens),
-                        accum.mean_active_tokens(),
-                    )
+            #[cfg(feature = "in-process")]
+            Some(view) if view.pool_rows != 2 => {
+                let s0 = decode_slot(c0).and_then(|slot| view.slot(slot));
+                let s1 = decode_slot(c1).and_then(|slot| view.slot(slot));
+                let mut accum = DecodeActiveKvMean::default();
+                if let Some(cell) = s0 {
+                    accum.record_slot(cell);
                 }
-                #[cfg(not(feature = "in-process"))]
-                {
-                    (
-                        (c0.role == Role::Decode)
-                            .then(|| c0.decode_slot.and_then(|slot| view.slot_tokens(slot)))
-                            .flatten(),
-                        (c1.role == Role::Decode)
-                            .then(|| c1.decode_slot.and_then(|slot| view.slot_tokens(slot)))
-                            .flatten(),
-                        view.mean_active_tokens,
-                    )
+                if let Some(cell) = s1 {
+                    accum.record_slot(cell);
                 }
+                (
+                    s0.map(DecodeSlot::active_tokens),
+                    s1.map(DecodeSlot::active_tokens),
+                    accum.mean_active_tokens(),
+                )
             }
+            Some(view) => (
+                decode_slot(c0).and_then(|slot| view.slot_tokens(slot)),
+                decode_slot(c1).and_then(|slot| view.slot_tokens(slot)),
+                view.mean_active_tokens,
+            ),
             None => (None, None, 0),
         };
         let owed = |c: &Candidate, r, active_tokens: Option<u32>| {

@@ -48,6 +48,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
+    load::state::decode_member_tag,
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -244,16 +245,25 @@ pub struct PoolRoutingSummary {
     counts: [AtomicUsize; 4],
     seq: AtomicU64,
     pending_init: AtomicUsize,
+    decode_members: (u32, u64, u64),
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize) -> Arc<Self> {
+    fn new_empty(len: usize, decode_members: (u32, u64, u64)) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
+            decode_members,
         })
+    }
+
+    /// Precomputed `(count, xor, sum)` over the worker incarnation tags in this published pool,
+    /// passed to [`crate::load::state::LoadSnapshot::decode_active_kv_mean_for_pool`].
+    #[inline]
+    pub const fn decode_members(&self) -> (u32, u64, u64) {
+        self.decode_members
     }
 
     fn complete_init_step(&self) {
@@ -275,7 +285,7 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len());
+        let summary = Self::new_empty(runtimes.len(), (0, 0, 0));
         let mut initial = [0usize; 4];
         for rt in runtimes {
             if let Some(state) = rt.attach_routing_summary(&summary) {
@@ -296,7 +306,19 @@ impl PoolRoutingSummary {
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let summary = Self::new_empty(workers.len());
+        let mut member_xor = 0u64;
+        let mut member_sum = 0u64;
+        for worker in workers {
+            let tag = decode_member_tag(worker.as_ref());
+            member_xor ^= tag;
+            member_sum = member_sum.wrapping_add(tag);
+        }
+        let decode_members = (
+            u32::try_from(workers.len()).unwrap_or(0),
+            member_xor,
+            member_sum,
+        );
+        let summary = Self::new_empty(workers.len(), decode_members);
         let mut initial = [0usize; 4];
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();

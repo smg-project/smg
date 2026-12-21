@@ -122,6 +122,7 @@ impl DecodeSlot {
                 } else {
                     c.effective_requests
                 };
+                debug_assert!(denom <= u64::from(DECODE_DENOM_MASK));
                 denom.min(u64::from(DECODE_DENOM_MASK)) as u32
                     | if c.clean { DECODE_DENOM_CLEAN_BIT } else { 0 }
             }
@@ -141,18 +142,12 @@ impl DecodeSlot {
     }
 }
 
-/// Deterministic 64-bit membership tag for a decode worker URL, used to verify in O(1) whether a
-/// router's decode list matches a worker-owned model bucket in [`LoadSnapshot`].
+/// Deterministic 64-bit incarnation tag for a decode worker handle, matching the pointer-identity
+/// check in [`LoadSnapshot::scored_for`] so same-URL replacements cannot reuse a predecessor's
+/// bucket membership.
 #[inline]
-pub const fn decode_member_tag(url: &str) -> u64 {
-    let bytes = url.as_bytes();
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    let mut i = 0;
-    while i < bytes.len() {
-        h ^= bytes[i] as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
+pub(crate) fn decode_member_tag(worker: &dyn Worker) -> u64 {
+    let mut h = (worker as *const dyn Worker as *const () as usize) as u64;
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^= h >> 27;
@@ -256,11 +251,13 @@ impl Reading {
                         None => (worker.load() as u64, false),
                     };
                     let effective = reported.max(local);
+                    let clean = known_baseline && reported > 0 && local <= reported;
+                    let cap = u64::from(DECODE_DENOM_MASK);
                     (effective > 0).then_some(DecodeContribution {
                         active_tokens: tokens,
-                        reported_requests: reported,
-                        effective_requests: effective,
-                        clean: known_baseline && reported > 0 && local <= reported,
+                        reported_requests: reported.min(cap),
+                        effective_requests: effective.min(cap),
+                        clean,
                     })
                 } else {
                     None
@@ -270,7 +267,7 @@ impl Reading {
                     self.decode_mean = Some(counts.add_mean(
                         contrib.unwrap_or_default(),
                         models,
-                        decode_member_tag(worker.url()),
+                        decode_member_tag(worker),
                     ));
                 }
             } else {
@@ -3495,5 +3492,135 @@ mod tests {
         let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
         assert!(synthetic.changed().is_none());
         assert!(synthetic.changed_since(c1).is_none());
+    }
+
+    #[test]
+    fn decode_pool_membership_tag_rejects_same_count_mismatch_and_same_url_replacement() {
+        use crate::{model_card::ModelCard, runtime::PoolRoutingSummary};
+
+        let (registry, state) = setup();
+        let make_decode = |url: &str| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .models(vec![ModelCard::new("m")])
+                    .worker_type(WorkerType::Decode)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+        let d0 = make_decode("http://tag-d0:8000");
+        let d1 = make_decode("http://tag-d1:8000");
+        let d2 = make_decode("http://tag-d2:8000");
+        for _ in 0..4 {
+            d0.increment_load();
+        }
+        for _ in 0..2 {
+            d1.increment_load();
+        }
+        registry.register(Arc::clone(&d0)).unwrap();
+        registry.register(Arc::clone(&d1)).unwrap();
+
+        let make_report = |running: i32, waiting: i32, active: f64| {
+            Arc::new(WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: running,
+                    num_waiting_reqs: waiting,
+                    max_total_num_tokens: 1_000_000,
+                    token_usage: active,
+                    active_token_usage: Some(active),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        state.publish(vec![
+            (
+                Arc::clone(&d0),
+                LoadOutcome::report(make_report(4, 0, 0.60)),
+            ),
+            (
+                Arc::clone(&d1),
+                LoadOutcome::report(make_report(2, 0, 0.20)),
+            ),
+        ]);
+        let snap = state.snapshot();
+
+        // Exact pool [d0, d1] matches.
+        let exact = PoolRoutingSummary::from_workers(&[Arc::clone(&d0), Arc::clone(&d1)]).unwrap();
+        let (c, x, s) = exact.decode_members();
+        assert_eq!(
+            snap.decode_active_kv_mean_for_pool("m", c, x, s),
+            (133_333, true)
+        );
+
+        // Same count (2) but different member [d0, d2] must NOT match.
+        let different =
+            PoolRoutingSummary::from_workers(&[Arc::clone(&d0), Arc::clone(&d2)]).unwrap();
+        let (c, x, s) = different.decode_members();
+        assert_eq!(
+            snap.decode_active_kv_mean_for_pool("m", c, x, s),
+            (133_333, false)
+        );
+
+        // Same-URL replacement creates a new Arc incarnation before snapshot eviction: must NOT match.
+        let d1_replacement = make_decode("http://tag-d1:8000");
+        let replaced =
+            PoolRoutingSummary::from_workers(&[Arc::clone(&d0), Arc::clone(&d1_replacement)])
+                .unwrap();
+        let (c, x, s) = replaced.decode_members();
+        assert_eq!(
+            snap.decode_active_kv_mean_for_pool("m", c, x, s),
+            (133_333, false)
+        );
+
+        // Denominator above DECODE_DENOM_MASK (2^31 - 1): exact and slot-folded means agree.
+        let big = make_decode("http://tag-big:8000");
+        let small = make_decode("http://tag-small:8000");
+        registry.register(Arc::clone(&big)).unwrap();
+        registry.register(Arc::clone(&small)).unwrap();
+        let huge_report = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 2_000_000_000,
+                num_waiting_reqs: 2_000_000_000,
+                max_total_num_tokens: 2_000_000_000,
+                token_usage: 1.0,
+                active_token_usage: Some(1.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let unit_report = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                max_total_num_tokens: 2_000_000_000,
+                token_usage: 1.0,
+                active_token_usage: Some(1.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let big_state = LoadState::new(Arc::clone(&registry));
+        big_state.publish(vec![
+            (Arc::clone(&big), LoadOutcome::report(huge_report)),
+            (Arc::clone(&small), LoadOutcome::report(unit_report)),
+        ]);
+        let big_snap = big_state.snapshot();
+        let slots = [
+            big_snap.decode_report(big.as_ref()).unwrap().2.unwrap(),
+            big_snap.decode_report(small.as_ref()).unwrap().2.unwrap(),
+        ];
+        assert_eq!(
+            big_snap.decode_active_kv_mean("m"),
+            big_snap.decode_active_kv_mean_for_slots(slots),
+            "exact bucket total and packed slot fold must cap denominators identically"
+        );
     }
 }

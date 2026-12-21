@@ -416,6 +416,7 @@ fn decode_kv_uses_fleet_aggregate_for_wildcard_placement() {
 
     use smg_worker::{
         load::state::{one_rank_load, LoadSnapshot},
+        runtime::PoolRoutingSummary,
         test_support::worker_with_model_aliases,
         worker::WorkerType,
         UNKNOWN_MODEL_ID,
@@ -452,7 +453,9 @@ fn decode_kv_uses_fleet_aggregate_for_wildcard_placement() {
         |url| mixed.iter().find(|w| w.url() == url).cloned(),
     );
     let spec = AppliedSpec::validate(&PolicySpec::preset("least_load").unwrap()).unwrap();
-    let records = PoolRecords::new(&mixed, &spec, &clock);
+    let mut records = PoolRecords::new(&mixed, &spec, &clock);
+    let summary = PoolRoutingSummary::from_workers(&mixed).expect("basic worker summary");
+    records.set_summary(&summary);
     let live_mixed = Live::at(spec.engine(), &clock, now, Some(&mixed_loads), None);
     let wildcard_view = live_mixed
         .decode_kv(spec.engine(), &records, UNKNOWN_MODEL_ID)
