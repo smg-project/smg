@@ -112,6 +112,14 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    /// `each` must not read the holder: the objects stay read-locked across every call.
+    #[cfg(feature = "controller")]
+    pub(crate) fn each_object(&self, mut each: impl FnMut(WorkerId, &dyn Worker)) {
+        for (&id, (_, laid)) in &self.held.read().objects {
+            each(id, laid.object.as_ref());
+        }
+    }
+
     /// `read` runs under the entries' lock and in no turn: it must not ask the holder. It is handed
     /// the instant only where the object stands in the status last dated ([`Self::date_status`]);
     /// the object can move behind this read, so `read` tells the instant only beside what that

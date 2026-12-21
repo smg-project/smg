@@ -13,6 +13,7 @@ use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 mod capacity_resync;
 mod connection_reset;
 mod memory_reclaim;
+mod partitions;
 mod stream_recovery;
 
 fn stored(sequence: u64, first_token: u32, rank: Option<i32>) -> KvEventBatch {
