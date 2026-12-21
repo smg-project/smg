@@ -2818,17 +2818,11 @@ impl HuggingFaceTokenizer {
             .apply_messages(messages, params, WideOwnedMessage::Lazy)
     }
 
-    /// The Jinja renderer of a plain checkpoint and the GLM renderer encode
-    /// from their text. A renderer with an encoder of its own, and the Jinja
-    /// renderer of a checkpoint with `structural_controls`, render their
-    /// control tokens marked (see `encoders::marks`) and the prompt is
-    /// encoded by segments, so that a control-token spelling typed in a
-    /// message stays text: as text all the same when the flat encode would
-    /// cut out exactly the renderer's control tokens (the ids are then the
-    /// same, and the text takes every path and cache a flat encode takes),
-    /// else as a deferred encode of the segments.
-    /// Messages the caller handed over go to the Jinja renderer and the V4.1
-    /// encoder as their own; every other renderer reads them borrowed.
+    /// Plain Jinja and GLM renderers encode from their flat text. Inkling2
+    /// emits typed segments and DeepSeek V3.2 emits flat text with control
+    /// spans directly; marked Jinja, DeepSeek V4, and DeepSeek V4.1 render
+    /// marked control tokens (`encoders::marks`) and select `FromText` or
+    /// `Deferred` segment encoding so request text cannot forge a control.
     fn apply_with_encoding(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -4124,8 +4118,8 @@ impl MarkedPrompt {
 }
 
 impl HuggingFaceTokenizer {
-    /// The prompt of a renderer with an encoder of its own, its control
-    /// tokens marked (see `encoders::marks`); the Jinja renderer has none.
+    /// Marked prompt for marked Jinja, DeepSeek V4, and DeepSeek V4.1
+    /// (DeepSeek V3.2 emits control spans directly).
     fn render_marked(
         &self,
         messages: Cow<'_, [serde_json::Value]>,
@@ -4159,7 +4153,8 @@ impl HuggingFaceTokenizer {
         }
     }
 
-    /// Direct-span path for DeepSeek V3.2: bypasses `marks::flatten`.
+    /// Direct-span path for DeepSeek V3.2; kept out of line so
+    /// `apply_with_encoding`'s prologue stays small for other renderers.
     #[inline(never)]
     fn apply_deepseek_v32_with_encoding(
         &self,
@@ -4167,6 +4162,8 @@ impl HuggingFaceTokenizer {
         params: &ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
+        // V3.2 writes the header inside user/developer/tool renders before any
+        // trailing system text, so the final message's role decides.
         let last_is_assistant = final_message_is_assistant(messages);
         let mut spans =
             apply_deepseek_v32_spans(messages, params, assistant_prefix.map_or(0, str::len))?;

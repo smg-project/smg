@@ -579,8 +579,8 @@ pub fn encode_messages(
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
-/// Shared V3.2 rendering core: strips request marks to match `main`'s output
-/// bytes, applies `drop_thinking`, and emits text and control tokens into `S`.
+/// Shared V3.2 rendering core: strips request marks, applies `drop_thinking`,
+/// and emits text and control tokens into `S`.
 fn render_into<S: PromptSink>(
     messages: &[Value],
     thinking_mode: ThinkingMode,
