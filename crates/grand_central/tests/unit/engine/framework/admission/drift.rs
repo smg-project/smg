@@ -245,7 +245,13 @@ impl Bed {
             &self.clock,
             now,
         );
-        self.restated(None);
+        for worker in 0..SIZES[pool] {
+            if self.kept[pool][worker].counted {
+                let held = self.live(pool, worker);
+                let kept = &mut self.kept[pool][worker];
+                (kept.held, kept.since) = (held, [0; 3]);
+            }
+        }
     }
 
     fn live(&self, pool: usize, worker: usize) -> [i64; 3] {

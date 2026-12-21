@@ -96,16 +96,10 @@ impl Fixture {
         list
     }
 
-    fn empty_join(&self) {
+    fn empty_join_on(&self, limits: &Arc<LoadLimits>) {
         let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-        self.admitted.staffed(
-            &self.other,
-            0,
-            (&empty, &[], None),
-            None,
-            &self.clock,
-            self.now,
-        );
+        self.admitted
+            .staffed(limits, 0, (&empty, &[], None), None, &self.clock, self.now);
     }
 }
 
@@ -240,7 +234,7 @@ async fn a_key_that_returns_at_another_address_leaves_no_entry_at_the_old_one() 
         .staffed(&f.plain, 0, (&list, &ids, None), Some(&s0), &f.clock, f.now);
     for worker in &workers[1..] {
         drop(list);
-        f.empty_join();
+        f.empty_join_on(&f.plain);
         list = Arc::from([Arc::clone(worker)]);
         f.admitted
             .staffed(&f.plain, 0, (&list, &ids, None), Some(&s0), &f.clock, f.now);
@@ -489,7 +483,7 @@ fn a_drop_panic_in_a_retirement_leaves_the_index_matching_bindings() {
                 if via_sweep {
                     f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
                 } else {
-                    f.empty_join();
+                    f.empty_join_on(&f.plain);
                 }
             }));
             armed.store(false, SeqCst);
@@ -901,7 +895,7 @@ fn a_concurrent_pass_does_not_see_a_discarded_list_as_live_while_deferred_drops_
     drop(outgoing_list);
     drop(outgoing);
 
-    f.empty_join();
+    f.empty_join_on(&f.plain);
     let kept = f.admitted.kept.lock();
     let held = kept.workers.get(&(id, 0)).expect("held survives");
     assert!(
