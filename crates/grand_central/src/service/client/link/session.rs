@@ -1199,8 +1199,10 @@ impl Shared {
         if left {
             open.pending.remove(id);
         }
+        let mut entered = false;
         if deliver {
             if let Some((lease, own, decode)) = held {
+                entered = own.is_some() && !state.leases.contains_key(&lease);
                 state.enter(lease, own, decode);
             }
             if let Some((ticket, wait)) = queued {
@@ -1216,11 +1218,15 @@ impl Shared {
             _ => Some(answer),
         };
         if let Some(Answer::Decision(decision, _)) = undelivered {
-            self.release(decision);
+            self.release_decision(decision, entered);
         }
     }
 
     pub(super) fn release(&self, decision: Decision) {
+        self.release_decision(decision, false);
+    }
+
+    fn release_decision(&self, decision: Decision, rollback: bool) {
         let mut leases = decision.leases.iter().peekable();
         while let Some(lease) = leases.next() {
             // A pair's two sides come under one id; one frame that names no side gives back both
@@ -1237,10 +1243,16 @@ impl Shared {
                 // An unknown side gives back the whole lease.
                 side: side.into(),
             });
-            let mut state = self.state.lock();
-            // Drop any provisional entry even when the release waits in `line` for redial.
-            state.left(ended(&frame));
-            Self::report_locked(state, frame, side == Side::Single);
+            if rollback {
+                let mut state = self.state.lock();
+                // Roll back only a lease `read_decide` newly entered and failed to deliver, even
+                // while its release waits in `line`: it was never dispatched and the release still
+                // follows, whereas other late releases stay listed until sent.
+                state.left(ended(&frame));
+                Self::report_locked(state, frame, side == Side::Single);
+            } else {
+                self.report(frame, side == Side::Single);
+            }
         }
         // Letting the ticket go first keeps a turn that crosses the release out of the turns kept.
         if let Some(decision::Outcome::Queue(queue)) = &decision.outcome {

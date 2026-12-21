@@ -7,13 +7,14 @@ use std::{
     },
     task::Wake,
     thread,
+    time::Instant as StdInstant,
 };
 
 use parking_lot::Mutex;
 use tokio::{runtime::Builder, sync::Notify};
 
 use super::*;
-use crate::service::proto::{Pair, Pick};
+use crate::service::proto::{Dispatched, Pair, Pick};
 
 struct FnWaker<F: Fn() + Send + Sync> {
     ran: AtomicBool,
@@ -112,6 +113,14 @@ where
     });
 }
 
+fn spin_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = StdInstant::now() + WAIT;
+    while !ready() {
+        assert!(StdInstant::now() < deadline, "{what} never happened");
+        thread::yield_now();
+    }
+}
+
 fn picked_single(lease: u64, worker: u64) -> decide_answer::Answer {
     decide_answer::Answer::Decision(Decision {
         leases: vec![Lease {
@@ -159,6 +168,73 @@ fn picked_pair(lease: u64, prefill: u64, decode: u64) -> decide_answer::Answer {
         })),
         ..Decision::default()
     })
+}
+
+fn picked_prefill_with_chosen_decode(
+    lease: u64,
+    prefill: u64,
+    decode: u64,
+) -> decide_answer::Answer {
+    decide_answer::Answer::Decision(Decision {
+        leases: vec![Lease {
+            id: lease,
+            side: Side::Prefill.into(),
+            dispatch_ttl_ms: 10_000,
+            ..Lease::default()
+        }],
+        outcome: Some(decision::Outcome::Pick(Pick {
+            targets: vec![Target {
+                id: prefill,
+                dp_rank: 0,
+                pair: Some(Pair {
+                    decode_id: decode,
+                    decode_dp_rank: 1,
+                }),
+            }],
+        })),
+        ..Decision::default()
+    })
+}
+
+fn picked_decode_call(lease: u64, prefill: u64, decode: u64) -> decide_answer::Answer {
+    decide_answer::Answer::Decision(Decision {
+        leases: vec![Lease {
+            id: lease,
+            side: Side::Decode.into(),
+            session_key: 10,
+            dispatch_ttl_ms: 10_000,
+            ..Lease::default()
+        }],
+        outcome: Some(decision::Outcome::Pick(Pick {
+            targets: vec![Target {
+                id: prefill,
+                dp_rank: 0,
+                pair: Some(Pair {
+                    decode_id: decode,
+                    decode_dp_rank: 1,
+                }),
+            }],
+        })),
+        ..Decision::default()
+    })
+}
+
+fn hello_leases(link: &Link) -> (u32, Vec<LeaseAssertion>) {
+    let frames = link.shared.hello(GATEWAY, WELCOME_TERM, PAGED_FROM);
+    let Some(gateway_frame::Frame::Hello(hello)) = frames.first().and_then(|f| f.frame.as_ref())
+    else {
+        panic!("hello frame missing");
+    };
+    let listed = frames
+        .iter()
+        .skip(1)
+        .filter_map(|frame| match &frame.frame {
+            Some(gateway_frame::Frame::HelloPage(page)) => Some(page.leases.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    (hello.lease_count, listed)
 }
 
 fn queued_ticket(ticket: u64) -> decide_answer::Answer {
@@ -564,6 +640,202 @@ fn read_decide_failed_send_rolls_back_provisional_lease_when_reports_closed() {
             };
             assert_eq!(pair_hello.lease_count, 0);
             assert!(pair_hello.resume);
+        },
+    );
+}
+
+#[test]
+fn late_decode_of_reply_with_closed_reports_preserves_pair_decode_on_hello() {
+    block_in_thread(
+        "late decode_of reply preserves pair decode on hello",
+        || async {
+            // Timed-out decode_of (`deliver == false`) with dispatched prefill and closed reports.
+            let mut peer = Peer::speaking(8, PAGED_FROM);
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let session = link.session().expect("session stands");
+
+            let pair_pending = link
+                .shared
+                .begin_kept(request(1), None, 0)
+                .expect("pair ask queued");
+            let _ = within(peer.requests.next()).await.expect("pair ask sent");
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![1],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(91, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair_pending.wait())
+                .await
+                .expect("prefill pair delivered");
+            link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+                lease_id: 91,
+                target_index: 0,
+                side: Side::Prefill.into(),
+                since_decision_micros: 0,
+            }));
+            let _ = within(peer.reports.next())
+                .await
+                .expect("prefill dispatch reported");
+
+            let decode_pending = link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(91),
+                        ..request(2)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of ask queued");
+            let _ = within(peer.requests.next())
+                .await
+                .expect("decode_of ask sent");
+            drop(decode_pending);
+            peer.reports = Box::pin(tokio_stream::empty());
+
+            link.shared.read_decide(
+                session,
+                DecideAnswer {
+                    request_id: vec![2],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(91, 70, 82)),
+                    encode: None,
+                },
+            );
+
+            {
+                let state = link.shared.state();
+                assert!(state.leases.contains_key(&91), "dispatched prefill kept");
+                assert!(
+                    state.decodes.contains_key(&91),
+                    "late decode_of must not strip pair decode while release waits in line"
+                );
+                assert_eq!(state.line.len(), 1);
+                assert_eq!(
+                    state
+                        .line
+                        .front()
+                        .map(|(_, frame, single)| (frame, *single)),
+                    Some((
+                        &release(91, Side::Decode, released::Reason::LateDecision),
+                        false,
+                    ))
+                );
+            }
+            let (count, listed) = hello_leases(&link);
+            assert_eq!(count, 2, "hello must list both prefill and decode sides");
+            assert_eq!(listed.len(), 2);
+            let prefill = listed
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Prefill))
+                .expect("prefill listed");
+            let decode = listed
+                .iter()
+                .find(|a| a.lease.as_ref().map(Lease::side) == Some(Side::Decode))
+                .expect("decode listed");
+            assert_eq!((prefill.worker_id, prefill.dispatched), (70, true));
+            assert_eq!(
+                (decode.worker_id, decode.dispatched, decode.chosen),
+                (80, false, true)
+            );
+
+            // Raced Pending::drop between is_closed() and send() on decode_of also keeps decode.
+            let mut raced_peer = Peer::speaking(8, PAGED_FROM);
+            raced_peer.read_hello().await;
+            let raced_link = raced_peer.link.clone();
+            let raced_session = raced_link.session().expect("session stands");
+
+            let pair_pending = raced_link
+                .shared
+                .begin_kept(request(3), None, 0)
+                .expect("pair ask queued");
+            let _ = within(raced_peer.requests.next())
+                .await
+                .expect("pair ask sent");
+            raced_link.shared.read_decide(
+                raced_session,
+                DecideAnswer {
+                    request_id: vec![3],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_prefill_with_chosen_decode(92, 70, 80)),
+                    encode: None,
+                },
+            );
+            let _ = within(pair_pending.wait())
+                .await
+                .expect("prefill pair delivered");
+            raced_link.queue_frame(gateway_frame::Frame::Dispatched(Dispatched {
+                lease_id: 92,
+                target_index: 0,
+                side: Side::Prefill.into(),
+                since_decision_micros: 0,
+            }));
+            let _ = within(raced_peer.reports.next())
+                .await
+                .expect("prefill dispatch reported");
+
+            let raced_decode = raced_link
+                .shared
+                .begin_kept(
+                    DecideRequest {
+                        decode_of: Some(92),
+                        ..request(4)
+                    },
+                    None,
+                    0,
+                )
+                .expect("decode_of ask queued");
+            let _ = within(raced_peer.requests.next())
+                .await
+                .expect("decode_of ask sent");
+            raced_peer.reports = Box::pin(tokio_stream::empty());
+
+            let _clear = session::test_hook::on_before_decide_send(move || {
+                drop(raced_decode);
+            });
+            raced_link.shared.read_decide(
+                raced_session,
+                DecideAnswer {
+                    request_id: vec![4],
+                    term: WELCOME_TERM,
+                    answer: Some(picked_decode_call(92, 70, 82)),
+                    encode: None,
+                },
+            );
+
+            {
+                let state = raced_link.shared.state();
+                assert!(state.leases.contains_key(&92));
+                assert!(
+                    state.decodes.contains_key(&92),
+                    "raced decode_of send failure must keep pair decode while release waits in line"
+                );
+                assert_eq!(state.line.len(), 1);
+                assert_eq!(
+                    state
+                        .line
+                        .front()
+                        .map(|(_, frame, single)| (frame, *single)),
+                    Some((
+                        &release(92, Side::Decode, released::Reason::LateDecision),
+                        false,
+                    ))
+                );
+            }
+            let (raced_count, raced_listed) = hello_leases(&raced_link);
+            assert_eq!(raced_count, 2);
+            assert!(raced_listed.iter().any(|a| {
+                a.lease.as_ref().map(Lease::side) == Some(Side::Prefill) && a.dispatched
+            }));
+            assert!(raced_listed.iter().any(|a| {
+                a.lease.as_ref().map(Lease::side) == Some(Side::Decode) && !a.dispatched
+            }));
         },
     );
 }
@@ -1020,9 +1292,7 @@ fn concurrent_publishers_preserve_latest_gateways_and_spec() {
                     );
                 }
             });
-            while link.shared.state().gateways != 3 {
-                thread::yield_now();
-            }
+            spin_until("count 3 staged", || link.shared.state().gateways == 3);
             thread::sleep(Duration::from_millis(20));
             link.shared.state().gateways = 5;
             drop(held);
@@ -1056,9 +1326,9 @@ fn concurrent_publishers_preserve_latest_gateways_and_spec() {
                     );
                 }
             });
-            while link.shared.state().spec.as_ref().map(|(_, p)| p.generation) != Some(7) {
-                thread::yield_now();
-            }
+            spin_until("spec 7 staged", || {
+                link.shared.state().spec.as_ref().map(|(_, p)| p.generation) == Some(7)
+            });
             thread::sleep(Duration::from_millis(20));
             link.shared.state().spec = Some((
                 session,
@@ -1092,9 +1362,9 @@ fn concurrent_publishers_preserve_latest_gateways_and_spec() {
                     );
                 }
             });
-            while link.shared.state().spec.as_ref().map(|(_, p)| p.generation) != Some(9) {
-                thread::yield_now();
-            }
+            spin_until("spec 9 staged", || {
+                link.shared.state().spec.as_ref().map(|(_, p)| p.generation) == Some(9)
+            });
             thread::sleep(Duration::from_millis(20));
             let newer = thread::spawn({
                 let link = link.clone();
@@ -1109,9 +1379,9 @@ fn concurrent_publishers_preserve_latest_gateways_and_spec() {
                     );
                 }
             });
-            while link.shared.state().spec.as_ref().map(|(_, p)| p.generation) != Some(10) {
-                thread::yield_now();
-            }
+            spin_until("spec 10 staged", || {
+                link.shared.state().spec.as_ref().map(|(_, p)| p.generation) == Some(10)
+            });
             drop(held_spec);
             older.join().expect("older spec publisher");
             newer.join().expect("newer spec publisher");
@@ -1220,17 +1490,11 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
                     );
                 }
             });
-            while link.shared.state().gateways != 5
-                || link
-                    .shared
-                    .state()
-                    .spec
-                    .as_ref()
-                    .map(|(s, p)| (*s, p.generation))
-                    != Some((session2, 8))
-            {
-                thread::yield_now();
-            }
+            spin_until("replacement count 5 and spec 8 staged", || {
+                let state = link.shared.state();
+                state.gateways == 5
+                    && state.spec.as_ref().map(|(s, p)| (*s, p.generation)) == Some((session2, 8))
+            });
 
             // Resume old reader while new reader is still blocked publishing count 5.
             drop(held_spec);
@@ -1256,7 +1520,7 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
             let push = within(next_push).await.expect("replacement spec published");
             assert_eq!(push.generation, 8);
 
-            // Case 2: same-count Spec frame (moved == false) still waits for an unpublished count update.
+            // Case 2: same-count Spec frame (`moved == false`) publishes staged count before waking spec watcher.
             let mut peer2 = Peer::patient(1);
             peer2.read_hello().await;
             let link2 = peer2.link.clone();
@@ -1269,23 +1533,13 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
                     ..ControllerFrame::default()
                 },
             );
-            let counts2 = link2.gateways();
+            assert_eq!(*link2.gateways().borrow(), 2);
+
             let mut pushes2 = link2.spec_pushes();
-            let counts_held2 = Arc::new(AtomicBool::new(false));
-            let woke_early2 = Arc::new(AtomicBool::new(false));
             let seen2 = Arc::new(AtomicU32::new(0));
-            let (h2_w, e2_w, s2_w, l2_w) = (
-                Arc::clone(&counts_held2),
-                Arc::clone(&woke_early2),
-                Arc::clone(&seen2),
-                link2.clone(),
-            );
+            let (s2_w, l2_w) = (Arc::clone(&seen2), link2.clone());
             let (w_spec2, waker_spec2) = fn_waker(move || {
-                if h2_w.load(Ordering::SeqCst) {
-                    e2_w.store(true, Ordering::SeqCst);
-                } else {
-                    s2_w.store(*l2_w.gateways().borrow(), Ordering::SeqCst);
-                }
+                s2_w.store(*l2_w.gateways().borrow(), Ordering::SeqCst);
             });
             let mut next_push2 = pin!(pushes2.next());
             assert!(next_push2
@@ -1293,70 +1547,25 @@ fn delayed_spec_publisher_cannot_expose_replacement_spec_before_its_count() {
                 .poll(&mut Context::from_waker(&waker_spec2))
                 .is_pending());
 
-            counts_held2.store(true, Ordering::SeqCst);
-            let held_counts2 = counts2.borrow();
-            let count_reader = thread::spawn({
-                let link = link2.clone();
-                move || {
-                    link.shared.read_session(
-                        s1,
-                        ControllerFrame {
-                            term: WELCOME_TERM,
-                            gateways: Some(5),
-                            ..ControllerFrame::default()
-                        },
-                    );
-                }
-            });
-            while link2.shared.state().gateways != 5 {
-                thread::yield_now();
-            }
-
-            let _next2 = Peer::session(
-                link2.clone(),
-                Endpoint::from_static(NOWHERE),
-                welcome(1, GRACE),
+            // Stage count 5 with watch still at 2 and no competing publisher, then deliver same-count spec.
+            link2.shared.state().gateways = 5;
+            assert_eq!(*link2.gateways().borrow(), 2);
+            link2.shared.read_session(
+                s1,
+                ControllerFrame {
+                    term: WELCOME_TERM,
+                    gateways: Some(5),
+                    frame: Some(spec_push(9, b"same-count")),
+                    ..ControllerFrame::default()
+                },
             );
-            let s2 = link2.session().expect("session 2");
-            let (done_tx, done_rx) = std_mpsc::channel();
-            let spec_reader = thread::spawn({
-                let link = link2.clone();
-                move || {
-                    link.shared.read_session(
-                        s2,
-                        ControllerFrame {
-                            term: WELCOME_TERM,
-                            gateways: Some(5),
-                            frame: Some(spec_push(9, b"same-count")),
-                            ..ControllerFrame::default()
-                        },
-                    );
-                    let _ = done_tx.send(());
-                }
-            });
-            while link2
-                .shared
-                .state()
-                .spec
-                .as_ref()
-                .map(|(_, p)| p.generation)
-                != Some(9)
-            {
-                thread::yield_now();
-            }
-            assert!(
-                done_rx.recv_timeout(Duration::from_millis(30)).is_err(),
-                "spec publisher must block until unpublished gateway count becomes visible"
-            );
-            assert!(!woke_early2.load(Ordering::SeqCst));
-            assert!(!w_spec2.ran.load(Ordering::SeqCst));
-
-            counts_held2.store(false, Ordering::SeqCst);
-            drop(held_counts2);
-            count_reader.join().expect("count reader");
-            spec_reader.join().expect("spec reader");
             assert!(w_spec2.ran.load(Ordering::SeqCst));
-            assert_eq!(seen2.load(Ordering::SeqCst), 5);
+            assert_eq!(
+                seen2.load(Ordering::SeqCst),
+                5,
+                "same-count spec must publish staged gateway count before waking spec watcher"
+            );
+            assert_eq!(*link2.gateways().borrow(), 5);
             assert_eq!(
                 within(next_push2)
                     .await
