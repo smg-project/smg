@@ -2930,9 +2930,10 @@ mod tests {
                     "{target:?}: overflow refusal must not take or retain any pooled buffer"
                 );
             }
+            type RefusalCase<'a> = (&'a str, &'a DynamicImage, Option<u32>, &'a [(u32, u32)]);
             let wrap_side = u32::MAX / 336 * 336;
             let square_512 = DynamicImage::ImageRgb8(gradient(512, 512, 3));
-            let cases: &[(&str, &DynamicImage, Option<u32>, &[(u32, u32)])] = &[
+            let cases: &[RefusalCase<'_>] = &[
                 ("wrap_pinpoint", &img, None, &[(wrap_side, wrap_side)]),
                 (
                     "over_isize_pinpoint",
@@ -2977,7 +2978,6 @@ mod tests {
                     EncoderDtype::BFloat16,
                     EncoderDtype::Float16,
                     EncoderDtype::Float32,
-                    EncoderDtype::Uint8,
                 ] {
                     assert!(
                         matches!(
@@ -2987,6 +2987,11 @@ mod tests {
                         "{label} {pinpoints:?} {dtype}: preprocess_wire must return ShapeError"
                     );
                 }
+                assert!(
+                    proc.preprocess_wire(&[case_img], EncoderDtype::Uint8)
+                        .is_none(),
+                    "{label} {pinpoints:?}: uint8 wire must decline to preprocess()"
+                );
                 assert_eq!(
                     take_wire_road_counts().next_direct_canvas,
                     0,

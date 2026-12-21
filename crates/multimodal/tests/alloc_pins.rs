@@ -3308,7 +3308,6 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
         EncoderDtype::BFloat16,
         EncoderDtype::Float16,
         EncoderDtype::Float32,
-        EncoderDtype::Uint8,
     ] {
         let (wire_res, wire_count) = counted(|| processor.preprocess_wire(&[&image], dtype));
         assert!(
@@ -3320,6 +3319,9 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
             "{dtype}: wire refusal allocated: {wire_count:?}"
         );
     }
+    let (u8_res, u8_count) = counted(|| processor.preprocess_wire(&[&image], EncoderDtype::Uint8));
+    assert!(u8_res.is_none(), "uint8 wire declines to preprocess()");
+    assert_eq!(u8_count.large, 0, "uint8 decline allocated: {u8_count:?}");
 }
 
 #[test]
