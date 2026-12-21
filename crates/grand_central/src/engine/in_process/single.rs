@@ -111,6 +111,13 @@ pub(super) fn alone_by(
             let Some(position) = own.pick_assigned(members, eligible) else {
                 return Ahead::Made;
             };
+            if asks == AloneAsks::RingKey
+                && spec
+                    .engine()
+                    .is_retired_at(profile.0, || members.id_at(position))
+            {
+                return Ahead::Made;
+            }
             position
         }
     };
@@ -155,7 +162,10 @@ pub(super) fn alone_by_request(
         AloneAsks::SessionKey | AloneAsks::RingKey
             if !made.states_key_at(spec, at, asks == AloneAsks::RingKey) =>
         {
-            own.pick_assigned(members, eligible)
+            own.pick_assigned(members, eligible).filter(|&p| {
+                asks != AloneAsks::RingKey
+                    || !spec.engine().is_retired_at(profile.0, || members.id_at(p))
+            })
         }
         _ => None,
     };

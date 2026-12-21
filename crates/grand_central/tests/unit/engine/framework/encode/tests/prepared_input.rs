@@ -296,3 +296,64 @@ fn an_answer_names_the_run_of_items_each_encoder_takes() {
     assert!(decision.pick().is_none(), "a shed, not {decision:?}");
     assert_eq!(placed.runs(7).count(), 0);
 }
+
+#[test]
+fn retired_encoder_is_excluded_before_availability_overload_steering_and_load_bounds() {
+    use crate::{
+        document::spec::OverloadSpec, engine::decision::ShedReason, stages::Lifecycle as _,
+        tracking::lease::Membership,
+    };
+
+    let engine = encoding_by("consistent_hashing");
+    let mut bed = Bed::new();
+    bed.encoders = addressed(2);
+    bed.encoders[0].in_flight = 0;
+    bed.encoders[1].in_flight = 4;
+    bed.facts = vec![prepared(1); 2];
+    bed.keys = vec![Identity::plain(TEXTS[0])];
+    bed.ring = Some(Box::new(reaches(&[0, 1])));
+    engine.on_membership(&Membership::Removed(bed.encoders[0].id));
+    assert_eq!(
+        encoders_of(&bed, &engine),
+        [1],
+        "idle retired encoder must not starve live encoder under load bound"
+    );
+
+    let mut over_bed = Bed::new();
+    over_bed.encoders = addressed(2);
+    over_bed.encoders[1].health.overloaded = true;
+    over_bed.facts = vec![prepared(1); 2];
+    over_bed.keys = vec![Identity::plain(TEXTS[0])];
+    let (over_decision, over_placed) = over_bed.decide_with(&engine);
+    let over_pick = over_decision
+        .pick()
+        .expect("overload steering keeps live encoder");
+    assert_eq!(over_pick.trace.lifted, LiftedVeto::Overload);
+    let chosen: Vec<u32> = over_placed.encoders().iter().map(|t| t.position).collect();
+    assert_eq!(chosen, [1]);
+
+    let mut shed_doc =
+        PolicySpec::epd_presets("consistent_hashing", "power_of_two", "power_of_two")
+            .expect("the presets");
+    shed_doc.bindings[0].overload = Some(OverloadSpec {
+        shed_when_all_vetoed: true,
+        ..OverloadSpec::default()
+    });
+    let shed_engine = shed_doc.validate().expect("shed epd validates");
+    let mut sat_bed = Bed::new();
+    sat_bed.encoders = addressed(2);
+    sat_bed.encoders[0].health.overloaded = true;
+    sat_bed.encoders[1] = unready(sat_bed.encoders[1]);
+    sat_bed.facts = vec![prepared(1); 2];
+    sat_bed.keys = vec![Identity::plain(TEXTS[0])];
+    shed_engine.on_membership(&Membership::Removed(sat_bed.encoders[0].id));
+    let (sat_decision, _) = sat_bed.decide_with(&shed_engine);
+    let Decision::Shed(sat_shed) = sat_decision else {
+        panic!("retired overloaded + unhealthy live must shed, got {sat_decision:?}");
+    };
+    assert_eq!(
+        sat_shed.reason,
+        ShedReason::NoEndpoints,
+        "retired overloaded encoder must not report Saturated"
+    );
+}

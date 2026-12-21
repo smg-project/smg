@@ -355,9 +355,11 @@ impl Engine {
         );
         // The prefill pool narrows to prefills with a partner the decode hard filters keep, before
         // the prefill picker truncates to its targets, so a pair that exists is found.
+        let decode_retired = decode_profile.active_fences();
         let mut open = places::rows(decodes, decode_cx)
             .filter(|d| {
                 d.pair_class != 0
+                    && !decode_retired.contains(d.id)
                     && decode_profile
                         .hard_filters()
                         .all(|f| f.keep(&decode_facts, d, decode_cx))
@@ -387,7 +389,11 @@ impl Engine {
                 };
                 let hard = || decode_profile.hard_filters();
                 let mut kept = places::rows(decodes, decode_cx)
-                    .filter(|d| d.pair_class != 0 && hard().all(|f| f.keep(&all, d, &pass)))
+                    .filter(|d| {
+                        d.pair_class != 0
+                            && !decode_retired.contains(d.id)
+                            && hard().all(|f| f.keep(&all, d, &pass))
+                    })
                     .map(|d| d.pair_class);
                 key = table.partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
                 if asked_whole {
@@ -1128,9 +1134,11 @@ impl Engine {
         let class = prefill.pair_class;
         let first = pools.first.of(class);
         let firsts = !first.is_empty() && {
+            let retired = profile.active_fences();
             let hard = || profile.hard_filters();
             let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
-                let kept = |d: &Candidate| hard().all(|f| f.keep(facts, d, cx));
+                let kept =
+                    |d: &Candidate| !retired.contains(d.id) && hard().all(|f| f.keep(facts, d, cx));
                 places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
             };
             let all = RequestFacts {

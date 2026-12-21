@@ -164,12 +164,22 @@ impl Engine {
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
         debug_assert!(self.may_key(facts), "a pin is followed for a session key");
+        let retired = self.plans[usize::from(index)].active_fences();
         let key = facts.session();
         let test = self.row_test_at(index, facts, cx)?;
+        if retired.0.is_some()
+            && self
+                .sessions
+                .pins_at(key, facts.now_micros)
+                .into_iter()
+                .any(|p| p != WorkerId(0) && retired.contains(p))
+        {
+            return None;
+        }
         let pins = self.sessions.pins_renewed(key, facts.now_micros, rule);
         let pinned = pins
             .iter()
-            .filter(|pin| **pin != WorkerId(0))
+            .filter(|pin| **pin != WorkerId(0) && !retired.contains(**pin))
             .filter_map(|pin| rows.read(rows.place_of(*pin)?))
             .find(|row| test.keeps(row))?;
         if Self::at_cap(rule, &pinned) {
@@ -205,6 +215,7 @@ impl Engine {
             ..*cx
         };
         let test = self.row_test_at(index, facts, if kept { &lifted } else { cx })?;
+        let retired = self.plans[usize::from(index)].active_fences();
         let mut targets = Targets::new();
         let mut steps = [(WorkerId(0), 0.0); MAX_TARGETS];
         let stands = Cell::new(false);
@@ -217,7 +228,7 @@ impl Engine {
             let Some(row) = rows.read(place) else {
                 return false;
             };
-            if !test.keeps(&row) {
+            if retired.contains(row.id) || !test.keeps(&row) {
                 return false;
             }
             stands.set(stands.get() | NotOverloaded.keep(facts, &row, cx));

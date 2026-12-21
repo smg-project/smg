@@ -1,8 +1,20 @@
-use std::{ops::Deref, slice::Iter, sync::atomic::Ordering};
+use std::{ops::Deref, slice::Iter};
 
-use super::{Arc, AtomicBool, Engine, Filter, Profile, RowTests};
+use super::{Arc, Buffers, Candidate, Engine, Filter, Profile, RowTests, WorkerId};
+use crate::stages::retired_workers::{LiveFence, RetiredFence};
 
-type Fences = Box<[Arc<AtomicBool>]>;
+type FenceList = [(&'static str, Arc<RetiredFence>)];
+type Fences = Box<FenceList>;
+
+pub(super) struct ActiveFences<'a>(pub(super) Option<LiveFence>, &'a FenceList);
+
+impl ActiveFences<'_> {
+    #[inline(always)]
+    pub(super) fn contains(&self, id: WorkerId) -> bool {
+        let Some(live) = &self.0 else { return false };
+        live.contains(id) || self.1.iter().any(|(_, f)| f.has(id))
+    }
+}
 
 /// Per-profile stage metadata: `(hard_count, filter_count, interleaved_indices, non_unit_shares, fences)`.
 #[derive(Debug)]
@@ -40,7 +52,7 @@ impl StagePlan {
         });
         let fences: Fences = s
             .iter()
-            .filter_map(|w| w.scorer.retirement_flag())
+            .filter_map(|w| Some((w.scorer.name(), w.scorer.retirement_fence()?)))
             .collect();
         Self(hard as u32, len as u32, split, shares, fences)
     }
@@ -59,10 +71,20 @@ impl StagePlan {
     pub(super) fn share_fences(&mut self, other: &Self) {
         self.4.clone_from(&other.4);
     }
-
     #[inline(always)]
     pub(super) fn has_retired(&self) -> bool {
-        self.4.iter().any(|flag| flag.load(Ordering::Acquire))
+        self.4.iter().any(|(_, f)| f.is_active())
+    }
+    #[inline(always)]
+    pub(super) fn active_fences(&self) -> ActiveFences<'_> {
+        let mut rest = &*self.4;
+        while let Some(((_, f), tail)) = rest.split_first() {
+            rest = tail;
+            if let Some(live) = f.live() {
+                return ActiveFences(Some(live), rest);
+            }
+        }
+        ActiveFences(None, &[])
     }
 }
 
@@ -96,8 +118,16 @@ impl<'a> Planned<'a> {
         self.1 .3.is_none()
     }
     #[inline(always)]
-    pub(super) fn has_retired(self) -> bool {
-        self.1.has_retired()
+    pub(super) fn active_fences(self) -> ActiveFences<'a> {
+        self.1.active_fences()
+    }
+    #[inline(always)]
+    pub(super) fn prune(self, rows: &[Candidate], buf: &mut Buffers) -> Option<&'static str> {
+        self.1 .4.iter().find_map(|&(stage, ref f)| {
+            let live = f.live()?;
+            buf.retain(|row| !live.contains(rows[row as usize].id));
+            buf.is_empty().then_some(stage)
+        })
     }
     #[inline(always)]
     pub(super) fn filter_parts(self) -> FilterParts<'a> {
@@ -160,5 +190,11 @@ impl Engine {
     pub(super) fn fold_at(&self, at: usize) -> Option<RowTests> {
         let rows = self.row_tests[at]?;
         (!self.plans[at].has_retired()).then_some(rows)
+    }
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn is_retired_at(&self, index: u16, id: impl FnOnce() -> WorkerId) -> bool {
+        let plan = &self.plans[usize::from(index)];
+        plan.has_retired() && plan.active_fences().contains(id())
     }
 }

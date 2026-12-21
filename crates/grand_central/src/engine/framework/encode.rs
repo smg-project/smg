@@ -490,10 +490,13 @@ fn saturation(
     encode: &EncodePool<'_>,
     wanted: &Wanted<'_>,
 ) -> Option<&'static str> {
+    let retired = profile.active_fences();
     let hard = || profile.hard_filters();
     let taken = || {
         reached(encode, cx.places)
-            .filter(|(at, row, of)| of.class != 0 && wanted.takes(*at, row, **of))
+            .filter(|(at, row, of)| {
+                of.class != 0 && !retired.contains(row.id) && wanted.takes(*at, row, **of)
+            })
             .map(|(_, row, _)| row)
     };
     let last = taken()
@@ -747,9 +750,10 @@ impl Engine {
         let steered;
         let mut key_cx = encode_cx;
         let mut held_off = false;
+        let retired = profile.active_fences();
         let open = |cx: &Constraints<'_>, row: &Candidate| {
             let hard = profile.hard_filters();
-            hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
+            !retired.contains(row.id) && hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
         if needs {
             let any_member = side.encoders.read(

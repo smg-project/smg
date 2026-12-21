@@ -1,16 +1,7 @@
 //! The `consistent_hashing` policy: the ring owner of a decision's key scores first and the ring's
 //! next members after it, so a commit that misses the owner falls to the member the key walks to.
 
-use std::{
-    cell::RefCell,
-    cmp::Ordering,
-    iter, mem,
-    sync::{
-        atomic::{self, AtomicBool},
-        Arc,
-    },
-    time::Instant,
-};
+use std::{cell::RefCell, cmp::Ordering, iter, mem, sync::Arc, time::Instant};
 
 use parking_lot::{RwLock, RwLockReadGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -27,7 +18,10 @@ use crate::{
         prefix_hash::{prefix_key, HeadRule, Prefix},
         standard_filters,
     },
-    stages::{lifecycle::Lifecycle, retired_workers::RetiredWorkers},
+    stages::{
+        lifecycle::Lifecycle,
+        retired_workers::{RetiredFence, RetiredWorkers},
+    },
     tracking::lease::Membership,
     Draw,
 };
@@ -540,8 +534,8 @@ pub struct ConsistentHash {
     bounded: Option<(f64, u32)>,
     prefix: Option<Prefix>,
     ring: RwLock<Ring>,
-    /// Set under the ring write lock while a fence stands; cleared lazily once expired.
-    fenced: Arc<AtomicBool>,
+    /// Published under the ring write lock on membership changes; cleared lock-free once expired.
+    fence: Arc<RetiredFence>,
 }
 
 impl ConsistentHash {
@@ -551,7 +545,7 @@ impl ConsistentHash {
                 .map(|rule| (rule.factor.unwrap_or(1.25), rule.abs_margin.unwrap_or(10))),
             prefix: None,
             ring: RwLock::new(Ring::new()),
-            fenced: Arc::new(AtomicBool::new(false)),
+            fence: Arc::new(RetiredFence::new()),
         }
     }
 
@@ -562,16 +556,6 @@ impl ConsistentHash {
         let rows = candidates.iter().map(|row| (row.id, row.key));
         let now = Instant::now();
         self.ring.write().show(epoch, pool, ordered, rows, now);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn prune_retired(&self, candidates: &[Candidate], kept: &mut Vec<u32>) {
-        let (now, ring) = (Instant::now(), self.ring.read());
-        if !ring.fence.has_live(now) {
-            return self.fenced.store(false, atomic::Ordering::Relaxed);
-        }
-        kept.retain(|&row| !ring.is_retired(candidates[row as usize].id, now));
     }
 
     /// Key a request with no routing key by its block hashes through the deepest of `boundaries` it
@@ -875,8 +859,7 @@ impl Lifecycle for ConsistentHash {
             Membership::Snapshot(ids) => ring.retain_only(ids, now),
             Membership::Relabelled(_) | Membership::Resized(_) | Membership::Left { .. } => return,
         }
-        self.fenced
-            .store(ring.fence.has_live(now), atomic::Ordering::Release);
+        self.fence.publish(&mut ring.fence, now);
     }
 }
 
@@ -965,16 +948,14 @@ impl Scorer for ConsistentHash {
         place_of: &dyn Fn(WorkerId) -> Option<u32>,
         keep: &mut dyn FnMut(u32) -> bool,
     ) -> usize {
-        if self.bounded.is_some()
-            || self.prefix.is_some()
-            || self.fenced.load(atomic::Ordering::Acquire)
-        {
+        if self.bounded.is_some() || self.prefix.is_some() {
             return 0;
         }
         let most = most.clamp(1, MAX_TARGETS);
         let Some((ring, position, _)) = Self::lent(facts) else {
             return 0;
         };
+        let retired = self.fence.live();
         let mut met = [FREE; MAX_TARGETS + DRAW_BOUND as usize];
         let (mut asked, mut kept, mut refused) = (0usize, 0usize, 0u32);
         let (mut ended, mut decided) = (false, false);
@@ -990,7 +971,7 @@ impl Scorer for ConsistentHash {
                 *slot = place;
             }
             asked += 1;
-            if keep(place) {
+            if !retired.as_ref().is_some_and(|fence| fence.contains(id)) && keep(place) {
                 kept += 1;
             } else {
                 refused += 1;
@@ -1052,14 +1033,8 @@ impl Scorer for ConsistentHash {
         TieBand::NORMALIZED
     }
 
-    fn retirement_flag(&self) -> Option<Arc<AtomicBool>> {
-        Some(Arc::clone(&self.fenced))
-    }
-
-    fn retain_unretired(&self, candidates: &[Candidate], kept: &mut Vec<u32>) {
-        if self.fenced.load(atomic::Ordering::Acquire) && !kept.is_empty() {
-            self.prune_retired(candidates, kept);
-        }
+    fn retirement_fence(&self) -> Option<Arc<RetiredFence>> {
+        Some(Arc::clone(&self.fence))
     }
 
     fn needs(&self) -> Needs {

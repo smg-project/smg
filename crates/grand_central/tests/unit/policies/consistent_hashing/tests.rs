@@ -3,7 +3,7 @@ use std::sync::atomic::{self, AtomicU32};
 pub(crate) use super::lent_ring::tests::InOrder;
 use super::*;
 use crate::{
-    document::spec::{AppliedSpec, PolicySpec},
+    document::spec::{AppliedSpec, Assignment, PolicySpec},
     engine::{
         decision::{Decision, LiftedVeto},
         framework::PoolRows,
@@ -12,7 +12,10 @@ use crate::{
         Engine, Scratch,
     },
     stages::retired_workers::RETIRED_WORKER_TTL,
-    tracking::prefix_predictor,
+    tracking::{
+        lease::{Lease, Side},
+        prefix_predictor,
+    },
 };
 
 fn ids(n: u64) -> Vec<WorkerId> {
@@ -1876,41 +1879,210 @@ fn a_retired_worker_is_excluded_on_lent_ring_and_keyed_paths() {
 }
 
 #[test]
-fn retired_fence_has_live_trims_admitted_back_and_clears_fenced_after_ttl() {
+fn retired_fence_live_entries_and_lock_free_expiry_clear_after_ttl() {
     let t0 = Instant::now();
     let mut fence = RetiredWorkers::default();
-    assert!(!fence.has_live(t0));
+    let view = RetiredFence::new();
+    view.publish(&mut fence, t0);
+    assert!(!view.is_active());
     fence.retire(WorkerId(1), t0);
     fence.retire(WorkerId(2), t0 + RETIRED_WORKER_TTL / 2);
-    assert!(fence.has_live(t0 + RETIRED_WORKER_TTL));
+    view.publish(&mut fence, t0 + RETIRED_WORKER_TTL);
+    assert!(view.is_active());
+    let live = view.load_live().expect("newer entry live");
+    assert!(!live.contains(WorkerId(1)));
+    assert!(live.contains(WorkerId(2)));
     fence.admit(WorkerId(2));
-    assert!(
-        !fence.has_live(t0 + RETIRED_WORKER_TTL),
-        "admitting the newer entry exposes the expired older entry"
-    );
-    assert!(fence.has_live(t0 + RETIRED_WORKER_TTL / 2));
-    fence.admit(WorkerId(1));
-    assert!(!fence.has_live(t0));
+    view.publish(&mut fence, t0 + RETIRED_WORKER_TTL);
+    assert!(!view.is_active());
 
     let scorer = ConsistentHash::new(None);
     let rows: Vec<Candidate> = (0..2).map(|i| candidate(i, 0)).collect();
     scorer.on_membership(&Membership::Removed(rows[0].id));
-    assert!(scorer.fenced.load(atomic::Ordering::Acquire));
-    let mut kept = vec![0u32, 1];
-    scorer.retain_unretired(&rows, &mut kept);
-    assert_eq!(kept, [1]);
+    assert!(scorer.fence.is_active());
+    let live = scorer.fence.load_live().expect("active fence");
+    assert!(live.contains(rows[0].id));
+    assert!(!live.contains(rows[1].id));
 
     let expired = Instant::now().checked_sub(RETIRED_WORKER_TTL * 2);
     if let Some(past) = expired {
         let mut ring = scorer.ring.write();
         ring.fence = RetiredWorkers::default();
         ring.fence.retire(rows[0].id, past);
+        scorer.fence.publish(&mut ring.fence, past);
         drop(ring);
-        scorer.fenced.store(true, atomic::Ordering::Release);
-        let mut kept = vec![0u32, 1];
-        scorer.retain_unretired(&rows, &mut kept);
-        assert_eq!(kept, [0, 1]);
-        assert!(!scorer.fenced.load(atomic::Ordering::Acquire));
+        assert!(scorer.fence.is_active());
+        assert!(scorer.fence.load_live().is_none());
+        assert!(!scorer.fence.is_active());
         assert!(!scorer.ring().fence.is_empty());
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_kept_profile_still_fences_a_retired_worker() {
+    let standing = preset_applied("consistent_hashing");
+    let mut next = preset_applied("consistent_hashing");
+    next.keep_from(&standing);
+    let rows: Vec<Candidate> = (0..2).map(|i| candidate(i, 0)).collect();
+    let none = view::Engines::default();
+    let ids = target_ids(&decide_pool(next.engine(), &keyed(7), &rows, none, 1));
+    standing
+        .engine()
+        .on_membership(&Membership::Removed(ids[0]));
+    let after = decide_pool(next.engine(), &keyed(7), &rows, none, 1);
+    assert_eq!(target_ids(&after), [ids[1]]);
+}
+
+#[test]
+fn disjoint_pool_keeps_lent_ring_shortcut_while_another_worker_is_retired() {
+    let applied = preset_applied("consistent_hashing");
+    let engine = applied.engine();
+    let pool_a = addressed(2);
+    let pool_b: Vec<Candidate> = (2..4)
+        .map(|i| Candidate {
+            position: i - 2,
+            id: WorkerId::from_address(&format!("w{i}")),
+            key: 100 + i,
+            ..candidate(i - 2, 0)
+        })
+        .collect();
+    let ring_a = reaches(&[0, 1]);
+    let ring_b = reaches(&[2, 3]);
+    let retired_a = pool_a[0].id;
+    let live_a = pool_a[1].id;
+    engine.on_membership(&Membership::Removed(retired_a));
+
+    let at = [0u64];
+    let disjoint_keyed = engine
+        .decide_keyed(
+            &lent(&ring_b, &at),
+            &SliceRows(&pool_b),
+            &Constraints::default(),
+        )
+        .expect("disjoint pool keeps lent-ring shortcut while another worker is retired");
+    assert_eq!(target_ids(&disjoint_keyed), [pool_b[0].id, pool_b[1].id]);
+
+    let affected_keyed = engine
+        .decide_keyed(
+            &lent(&ring_a, &at),
+            &SliceRows(&pool_a),
+            &Constraints::default(),
+        )
+        .expect("stale lent ring skips retired member in O(1) without falling back");
+    assert_eq!(target_ids(&affected_keyed), [live_a]);
+
+    let mut over_a = pool_a.clone();
+    over_a[1].health.overloaded = true;
+    let shrunk_a = reaches(&[1]);
+    let first_only = engine.decide_keyed_among(
+        &lent(&shrunk_a, &at),
+        &SliceRows(&over_a),
+        &Constraints::default(),
+        true,
+        || true,
+    );
+    assert!(
+        first_only.is_none(),
+        "retired neighbor must not clear overload-lift defer on first_alone walk"
+    );
+}
+
+#[test]
+fn keyed_session_shortcut_excludes_retired_pinned_owner() {
+    let mut document = PolicySpec::preset("consistent_hashing").expect("consistent_hashing");
+    document.generation = 1;
+    let manual = PolicySpec::preset("manual").expect("manual");
+    let mut rule = manual.rule(0).cloned().expect("manual session rule");
+    rule.assignment = Assignment::Delegate;
+    document.set_rule(0, Some(rule));
+    let applied = AppliedSpec::validate(&document).expect("ruled ring validates");
+    let engine = applied.engine();
+
+    let rows: Vec<Candidate> = (0..2).map(|i| candidate(i, 0)).collect();
+    let pool_b: Vec<Candidate> = (0..2)
+        .map(|i| Candidate {
+            position: i,
+            id: WorkerId(5_000 + u64::from(i)),
+            key: 5_000 + i,
+            ..candidate(i, 0)
+        })
+        .collect();
+    let cx = Constraints::default();
+    let key_a = RequestFacts {
+        now_micros: 10,
+        ..keyed(7)
+    };
+    let placed_a = decide_pool(engine, &key_a, &rows, view::Engines::default(), 1);
+    let pick_a = placed_a.pick().expect("initial pick");
+    let retired = pick_a.targets.as_slice()[0].id;
+    let live = rows.iter().find(|r| r.id != retired).expect("live").id;
+    engine.on_dispatched(
+        &Lease {
+            session: key_a.session(),
+            session_verdict: pick_a.session_verdict,
+            issued_micros: 10,
+            ..Lease::default()
+        },
+        &pick_a.targets.as_slice()[0],
+        Side::Single,
+        0,
+    );
+    let held_before = engine.sessions().held(key_a.session()).expect("pin held");
+
+    let key_b = RequestFacts {
+        now_micros: 10,
+        ..keyed(99)
+    };
+    let placed_b = decide_pool(engine, &key_b, &pool_b, view::Engines::default(), 1);
+    let pick_b = placed_b.pick().expect("pool b pick");
+    let owner_b = pick_b.targets.as_slice()[0].id;
+    engine.on_dispatched(
+        &Lease {
+            session: key_b.session(),
+            session_verdict: pick_b.session_verdict,
+            issued_micros: 10,
+            ..Lease::default()
+        },
+        &pick_b.targets.as_slice()[0],
+        Side::Single,
+        0,
+    );
+
+    engine.on_membership(&Membership::Removed(retired));
+
+    let later_a = RequestFacts {
+        now_micros: 3_600_000_000,
+        ..key_a
+    };
+    assert!(
+        engine
+            .decide_keyed(&later_a, &SliceRows(&rows), &cx)
+            .is_none(),
+        "decide_keyed must not follow a retired pinned owner"
+    );
+    #[cfg(feature = "in-process")]
+    assert!(
+        engine
+            .decide_pin_among(&later_a, &SliceRows(&rows), &cx)
+            .is_none(),
+        "decide_pin_among must not follow a retired pinned owner"
+    );
+    let held_after = engine.sessions().held(key_a.session()).expect("pin stands");
+    assert_eq!(
+        held_after.1, held_before.1,
+        "retired pin must not be renewed by follow_pin"
+    );
+
+    let full = decide_pool(engine, &later_a, &rows, view::Engines::default(), 1);
+    assert_eq!(target_ids(&full), [live]);
+
+    let later_b = RequestFacts {
+        now_micros: 3_600_000_000,
+        ..key_b
+    };
+    let followed_b = engine
+        .decide_keyed(&later_b, &SliceRows(&pool_b), &cx)
+        .expect("live pin on disjoint pool still follows shortcut");
+    assert_eq!(target_ids(&followed_b), [owner_b]);
 }

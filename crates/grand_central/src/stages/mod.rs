@@ -13,6 +13,8 @@ pub use filters::{HasCapacity, HasRoom, Healthy, NotOverloaded, NotTried};
 pub use lifecycle::Lifecycle;
 pub use pickers::{Best, BestWithTemperature, CountFirst, SampledBest};
 pub use registry::{Callers, StageBuild, StageError, StageKind, StageRegistry, StageRegistryError};
+#[doc(hidden)]
+pub use retired_workers::RetiredFence;
 pub use retired_workers::RETIRED_WORKER_TTL;
 pub use scorers::{
     score_costs, FewestSessions, LeastCost, LeastRequests, ResidentWork, SessionAffinity,

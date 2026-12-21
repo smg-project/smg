@@ -2609,3 +2609,183 @@ fn a_round_robin_pair_populates_prefill_key_during_class_building() {
         "delegated session restricted",
     );
 }
+
+fn ready_classed(role: Role, base: u64, classes: &[u32]) -> Vec<Candidate> {
+    classes
+        .iter()
+        .enumerate()
+        .map(|(i, &pair_class)| Candidate {
+            pair_class,
+            key: (base + i as u64) as u32,
+            ..Candidate::ready(i as u32, WorkerId(base + i as u64), role)
+        })
+        .collect()
+}
+
+#[test]
+fn pair_recovery_excludes_retired_prefill_and_decoder() {
+    let document =
+        PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("pair presets");
+    let engine = document.validate().expect("pair engine validates");
+    let prefills = ready_classed(Role::Prefill, 100, &[1]);
+    let decodes = ready_classed(Role::Decode, 200, &[1]);
+    let mut scratch = Scratch::new();
+    let facts = RequestFacts {
+        session_key: Identity::plain("pair-retired"),
+        ..request(7)
+    };
+    engine.on_membership(&Membership::Removed(prefills[0].id));
+    let shed = engine.decide_pair(
+        &facts,
+        &PoolFacts::default(),
+        PairPools::of(&prefills, &decodes),
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let Decision::Shed(shed) = shed else {
+        panic!("retired prefill must shed, got {shed:?}");
+    };
+    assert_eq!(shed.reason, ShedReason::NoEndpoints);
+    assert_eq!(shed.emptied_by, "consistent-hash");
+
+    let engine = document.validate().expect("pair engine validates");
+    let mut over_prefills = ready_classed(Role::Prefill, 100, &[1]);
+    over_prefills[0].health.overloaded = true;
+    let mut decodes = ready_classed(Role::Decode, 200, &[1, 1]);
+    decodes[1].health.overloaded = true;
+    let retired_decode = decodes[0].id;
+    let live_decode = decodes[1].id;
+    engine.on_membership(&Membership::Removed(retired_decode));
+    let decision = engine.decide_pair(
+        &facts,
+        &PoolFacts::default(),
+        PairPools::of(&over_prefills, &decodes),
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let pick = decision
+        .pick()
+        .unwrap_or_else(|| panic!("overloaded live pair survives, got {decision:?}"));
+    let decode_ids: Vec<WorkerId> = pick
+        .targets
+        .iter()
+        .filter_map(|t| Some(t.pair?.decode_id))
+        .collect();
+    assert_eq!(decode_ids, [live_decode]);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+}
+
+#[test]
+fn pair_retired_preferred_decoder_falls_back_to_healthy_and_overloaded_partners() {
+    let document =
+        PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("pair presets");
+    let engine = document.validate().expect("pair engine validates");
+    let prefills = ready_classed(Role::Prefill, 100, &[1]);
+    let decodes = ready_classed(Role::Decode, 200, &[1, 2]);
+    let (ends, classes) = table_of(&[&[1, 2]]);
+    let (first_ends, first_classes) = table_of(&[&[1]]);
+    let retired_preferred = decodes[0].id;
+    let fallback_live = decodes[1].id;
+    engine.on_membership(&Membership::Removed(retired_preferred));
+
+    let facts = RequestFacts {
+        session_key: Identity::plain("preferred-decode"),
+        ..request(11)
+    };
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: PairTable::new(&ends, &classes),
+        first: FirstPartners::new(&first_ends, &first_classes),
+        ..PairPools::default()
+    };
+    let mut scratch = Scratch::new();
+    let initial = engine.decide_pair(
+        &facts,
+        &PoolFacts::default(),
+        pools,
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let initial_pick = initial
+        .pick()
+        .unwrap_or_else(|| panic!("healthy fallback partner is chosen, got {initial:?}"));
+    assert_eq!(
+        initial_pick
+            .targets
+            .first()
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_id),
+        Some(fallback_live)
+    );
+
+    let again = engine.decide_decode(
+        &facts,
+        &PoolFacts::default(),
+        pools,
+        (prefills[0].id, prefills[0].position),
+        None,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let again_pick = again
+        .pick()
+        .expect("decide_decode falls back to live partner");
+    assert_eq!(
+        again_pick
+            .targets
+            .first()
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_id),
+        Some(fallback_live)
+    );
+
+    let mut over_decodes = decodes.clone();
+    over_decodes[1].health.overloaded = true;
+    let over_pools = PairPools {
+        decodes: &over_decodes,
+        ..pools
+    };
+    let lifted = engine.decide_pair(
+        &facts,
+        &PoolFacts::default(),
+        over_pools,
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let lifted_pick = lifted.pick().expect("lifted fallback partner is chosen");
+    assert_eq!(
+        lifted_pick
+            .targets
+            .first()
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_id),
+        Some(fallback_live)
+    );
+    assert_eq!(lifted_pick.trace.lifted, LiftedVeto::Overload);
+
+    let lifted_again = engine.decide_decode(
+        &facts,
+        &PoolFacts::default(),
+        over_pools,
+        (prefills[0].id, prefills[0].position),
+        None,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let lifted_again_pick = lifted_again
+        .pick()
+        .expect("lifted decide_decode falls back");
+    assert_eq!(
+        lifted_again_pick
+            .targets
+            .first()
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_id),
+        Some(fallback_live)
+    );
+}

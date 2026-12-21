@@ -280,8 +280,10 @@ pub(super) fn emptied(
 ) -> &'static str {
     if let Some(classes) = set.partnered {
         if emptied_by == HasCapacity.name() && !cx.overload_lifted {
+            let retired = profile.active_fences();
             for row in places::rows(set.candidates, cx) {
-                if row.has_capacity
+                if !retired.contains(row.id)
+                    && row.has_capacity
                     && row.health.overloaded
                     && classed(classes, row.pair_class)
                     && earlier_hard_keep(profile, emptied_by, facts, row, cx)
@@ -584,7 +586,15 @@ impl<'a> Half<'a> {
     }
 
     fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
-        self.hard().all(|f| f.keep(self.facts, row, cx))
+        self.stands_in(&self.profile.active_fences(), row, cx)
+    }
+    fn stands_in(
+        &self,
+        r: &super::ActiveFences<'_>,
+        row: &Candidate,
+        cx: &Constraints<'_>,
+    ) -> bool {
+        !r.contains(row.id) && self.hard().all(|f| f.keep(self.facts, row, cx))
     }
 
     fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> + '_ {
@@ -629,10 +639,11 @@ impl<'a> Half<'a> {
     #[cold]
     #[inline(never)]
     pub(super) fn count(&self, rows: impl Iterator<Item = &'a Candidate>) -> Count<'a> {
+        let retired = self.profile.active_fences();
         let lifted = lifted_cx(self.cx, false, true);
         let veto = self.tests_overload();
         let (mut first, mut over) = (None, None);
-        for row in rows {
+        for row in rows.filter(|row| !retired.contains(row.id)) {
             first = first.or(Some(row));
             if !Healthy.keep(self.facts, &with_no_doubt(row), &lifted) {
                 continue;
@@ -667,6 +678,9 @@ impl<'a> Half<'a> {
         if buf.is_empty() {
             return None;
         }
+        if let Some(stage) = self.profile.prune(self.rows, buf) {
+            return Some(stage);
+        }
         let aside = self.limit_aside();
         for hard in aside.hard() {
             buf.retain_by(hard, self.facts, self.rows, self.cx);
@@ -685,11 +699,12 @@ impl<'a> Half<'a> {
     }
 
     pub(super) fn usable(&self, lifted: LiftedVeto, steers: bool, buf: &mut Buffers) {
+        let r = self.profile.active_fences();
         let doubt = lifted == LiftedVeto::Liveness;
         let pass = lifted_cx(self.cx, steers, doubt);
         let own = doubt && self.rows.iter().any(|row| row.health.stalled);
         buf.with_undoubted(own, self.rows, |buf, read| {
-            buf.keep_lifted(lifted, read, self.cx, |row| self.stands(row, &pass));
+            buf.keep_lifted(lifted, read, self.cx, |row| self.stands_in(&r, row, &pass));
         });
     }
 
@@ -708,10 +723,11 @@ impl<'a> Half<'a> {
     /// The gateway's prefill pool excludes classes with no decode anywhere,
     /// before a request's places or filters apply (`pair_index.rs:158-161`).
     fn partner_classes(&self) -> impl Iterator<Item = u32> + '_ {
-        self.rows.iter().map(|row| {
+        let retired = self.profile.active_fences();
+        self.rows.iter().filter_map(move |row| {
             #[cfg(test)]
             tests::PARTNER_ROWS.set(tests::PARTNER_ROWS.get() + 1);
-            row.pair_class
+            (!retired.contains(row.id)).then_some(row.pair_class)
         })
     }
 

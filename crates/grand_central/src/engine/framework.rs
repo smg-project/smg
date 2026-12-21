@@ -7,10 +7,7 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     ops::{Deref, Range},
-    sync::{
-        atomic::{AtomicBool, AtomicU64},
-        Arc,
-    },
+    sync::{atomic::AtomicU64, Arc},
 };
 
 use rustc_hash::FxHashMap;
@@ -114,7 +111,7 @@ pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
 pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
-use stage_plan::{FilterParts, Planned, StagePlan};
+use stage_plan::{ActiveFences, FilterParts, Planned, StagePlan};
 use stage_run::{
     combine_stages, keep_folded_rows, retain_rows, retain_soft_stage, STAGE_BATCH,
     STAGE_BATCH_MAX_ROWS,
@@ -412,13 +409,11 @@ pub trait Scorer: Lifecycle + Debug {
         false
     }
 
-    /// Shared flag set while a retirement fence stands on this scorer; read once at build.
-    fn retirement_flag(&self) -> Option<Arc<AtomicBool>> {
+    /// Opaque retirement-fence handle when this scorer fences retired workers; read once at build.
+    #[doc(hidden)]
+    fn retirement_fence(&self) -> Option<Arc<crate::stages::RetiredFence>> {
         None
     }
-
-    /// Drop rows fenced as retired from `kept` in place, allocating nothing.
-    fn retain_unretired(&self, _candidates: &[Candidate], _kept: &mut Vec<u32>) {}
 }
 
 /// Two counts over the survivors a picker's narrowing reordered, not a list
@@ -2496,19 +2491,6 @@ fn only(classes: &[u32]) -> Option<u32> {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn retain_unretired(
-    profile: Planned<'_>,
-    candidates: &[Candidate],
-    buf: &mut Buffers,
-) -> Option<&'static str> {
-    profile.scorers.iter().find_map(|w| {
-        w.scorer.retain_unretired(candidates, &mut buf.kept);
-        buf.is_empty().then(|| w.scorer.name())
-    })
-}
-
 fn filter(
     profile: Planned<'_>,
     facts: &RequestFacts<'_>,
@@ -2589,10 +2571,8 @@ fn filter(
             return Some(VISION);
         }
     }
-    if profile.has_retired() {
-        if let Some(stage) = retain_unretired(profile, candidates, buf) {
-            return Some(vetoed::emptied(stage, profile, facts, cx, buf, set));
-        }
+    if let Some(stage) = profile.prune(candidates, buf) {
+        return Some(vetoed::emptied(stage, profile, facts, cx, buf, set));
     }
     let (hard, soft) = match profile.filter_parts() {
         FilterParts::InOrder(hard, soft) => (hard, soft),

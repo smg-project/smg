@@ -336,6 +336,11 @@ impl PoolMembers {
         &self.workers
     }
 
+    pub(super) fn id_at(&self, at: usize) -> WorkerId {
+        let listed = self.records.get().and_then(|r| r.ids().get(at).copied());
+        listed.unwrap_or_else(|| super::records::worker_id(self.workers[at].as_ref()))
+    }
+
     fn ruled_draw_word(&self) -> u64 {
         self.ruled_draws.0.load(Ordering::Relaxed)
     }

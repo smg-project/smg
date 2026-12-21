@@ -407,3 +407,77 @@ fn a_request_stated_ahead_says_whether_it_states_a_clients_key() {
     assert!(keyed.states_client_key(&spec));
     assert!(!keyed.states_session_key(&spec), "no session's key");
 }
+
+#[test]
+fn keyless_ring_request_excludes_retired_worker_on_both_alone_paths() {
+    let engine = preset("consistent_hashing");
+    let one = pool(1);
+    let members = PublishedList::new(Arc::clone(&one));
+    engine.forget(one[0].url());
+    let says = Says::neither(request(), &members);
+    let decided = decided_for(&engine, &says);
+    assert!(
+        decided.decision.pick().is_none(),
+        "alone_by must shed a retired lone worker, got {:?}",
+        decided.decision
+    );
+
+    let two = pool(2);
+    let members_two = PublishedList::new(Arc::clone(&two));
+    let engine_two = preset("consistent_hashing");
+    engine_two.forget(two[0].url());
+    let live_id = worker_id(two[1].as_ref());
+    let says_two = Says::neither(request(), &members_two);
+    for round in 0..32 {
+        match answered_to(&engine_two, &says_two) {
+            Decided::Alone(pick) => {
+                assert_eq!(
+                    pick.place, 1,
+                    "round {round}: alone_by picked retired worker"
+                );
+            }
+            Decided::Whole(decided, _) => {
+                let ids: Vec<WorkerId> = decided
+                    .decision
+                    .pick()
+                    .expect("live worker survives")
+                    .targets
+                    .iter()
+                    .map(|t| t.id)
+                    .collect();
+                assert_eq!(ids, [live_id], "round {round}");
+            }
+        }
+    }
+
+    let by_req_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-tier"]},
+        "profiles":{
+          "ring":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"ring"},
+          {"match":{"model":"*"},"profile":"ring"}]}"#;
+    let by_req_doc: PolicySpec = serde_json::from_str(by_req_spec).expect("valid spec");
+    let by_req_engine: &'static InProcess = Box::leak(Box::new(engine_of(&by_req_doc)));
+    assert!(by_req_engine.in_force().matches_requests);
+    let stale_one = pool(1);
+    let stale_members = PublishedList::new(Arc::clone(&stale_one));
+    let gold = [("x-tier", "gold")];
+    let live_outcome = by_req_engine.place(&crate::engine::PlaceRequest {
+        headers: &gold,
+        ..crate::engine::PlaceRequest::of(MODEL, WorkerLists::Single(stale_members.lent()))
+    });
+    assert!(
+        live_outcome.is_ok(),
+        "live worker placed via alone_by_request"
+    );
+    by_req_engine.forget(stale_one[0].url());
+    let outcome = by_req_engine.place(&crate::engine::PlaceRequest {
+        headers: &gold,
+        ..crate::engine::PlaceRequest::of(MODEL, WorkerLists::Single(stale_members.lent()))
+    });
+    assert!(
+        outcome.is_err(),
+        "alone_by_request must shed a retired lone worker, got {outcome:?}"
+    );
+}

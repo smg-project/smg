@@ -378,6 +378,10 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
             .as_ref()
             .is_some_and(|fallback| fallback.reads_session_pins())
     }
+
+    fn retirement_fence(&self) -> Option<Arc<crate::stages::RetiredFence>> {
+        self.fallback.as_ref()?.retirement_fence()
+    }
 }
 
 /// The plugin's `pick` stage: the plugin names one surviving position, the host ranks the
