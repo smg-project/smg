@@ -27,34 +27,6 @@ fn take_direct_resample_calls() -> usize {
     DIRECT_RESAMPLE_CALLS.with(|c| c.replace(0))
 }
 
-struct ShelfGuard {
-    buf: Vec<f32>,
-    from_shelf: bool,
-}
-
-impl ShelfGuard {
-    fn new(buf: Vec<f32>, from_shelf: bool) -> Self {
-        Self { buf, from_shelf }
-    }
-
-    fn as_mut(&mut self) -> &mut Vec<f32> {
-        &mut self.buf
-    }
-
-    fn take(mut self) -> Vec<f32> {
-        self.from_shelf = false;
-        std::mem::take(&mut self.buf)
-    }
-}
-
-impl Drop for ShelfGuard {
-    fn drop(&mut self) {
-        if self.from_shelf && self.buf.capacity() > 0 {
-            scratch::give_f32_to_shelf(std::mem::take(&mut self.buf));
-        }
-    }
-}
-
 pub const NEMOTRON_AUDIO_LENGTH_KEY: &str = "audio_signal_length";
 
 /// Limit on the padded output batch (256 MiB), independent of the decoder's per-clip byte limit;
@@ -261,13 +233,12 @@ impl NemotronTranscribeAudioProcessor {
             width = width.max(length);
         }
         let elements = padded_batch_elements(batch_size, width, max_bytes)?;
-        let (buf, from_shelf) = scratch::try_take_f32_from_shelf_tracked(elements)
+        let mut samples_lease = scratch::try_take_f32_from_shelf_lease(elements)
             .map_err(|error| reserve_refused("failed to allocate padded audio batch", error))?;
-        let mut samples_guard = ShelfGuard::new(buf, from_shelf);
         let mut lengths = reserved_vec(batch_size, "audio lengths")?;
         let mut counts = reserved_vec(batch_size, "audio token counts")?;
         let mut sizes = reserved_vec(batch_size, "audio item sizes")?;
-        let samples = samples_guard.as_mut();
+        let samples = samples_lease.as_mut();
         samples.clear();
         for clip in clips {
             let expected_resampled = resampled_length(
@@ -314,12 +285,12 @@ impl NemotronTranscribeAudioProcessor {
             sizes.push((size, 1));
             counts.push(self.params.token_count(length));
         }
-        if samples_guard.as_mut().len() != elements {
+        if samples_lease.as_mut().len() != elements {
             return Err(TransformError::ShapeError(
                 "padded audio batch element count mismatch".to_string(),
             ));
         }
-        let samples = samples_guard.take();
+        let samples = samples_lease.into_vec();
         let batch = Array2::from_shape_vec((batch_size, width), samples)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         Ok(
@@ -857,14 +828,15 @@ mod tests {
     fn single_resampled_clip_returns_shelf_buffer_on_error_and_budget_refusal() {
         static ERR_SHELF: scratch::Shelf<f32> = scratch::Shelf::new();
         let processor = NemotronTranscribeAudioProcessor::from_config(&config()).unwrap();
-        // Prime source rate triggers MAX_RESAMPLE_KERNEL_FLOATS after shelf take.
-        let bad_rate_clip = DecodedAudio {
-            samples: vec![0.1_f32; 17_000_000],
-            sample_rate: 1_000_003,
-        };
-        let expected_width = resampled_length(bad_rate_clip.samples.len(), 1_000_003, 16_000)
-            .unwrap()
-            .max(160);
+        // Coprime source rate exceeds MAX_RESAMPLE_KERNEL_VALUES without overflowing 32-bit usize.
+        let bad_rate_clip = clip(257 * 17, 257);
+        let expected_width = resampled_length(
+            bad_rate_clip.samples.len(),
+            bad_rate_clip.sample_rate,
+            16_000,
+        )
+        .unwrap()
+        .max(160);
         assert!(expected_width * size_of::<f32>() >= (1 << 20));
         let valid_clip = clip(48_000 * 10, 48_000);
 
@@ -907,6 +879,24 @@ mod tests {
                     before_held,
                     "shelf held bytes must match after resample error"
                 );
+
+                // After one trim moves the buffer to `aside` (leaving `came_back` at capacity 0),
+                // a failing take from `aside` must reserve a slot and keep `held` exact.
+                assert_eq!(scratch::trim_shelf_if_quiet(), 0);
+                assert_eq!(ERR_SHELF.held(), before_held);
+                let _ = scratch::take_f32_shelf_counts();
+                let err = processor
+                    .preprocess_decoded(std::slice::from_ref(&bad_rate_clip))
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, TransformError::ShapeError(m) if m.contains("no resampling kernel")),
+                    "post-trim aside error expected kernel size error, got {err:?}"
+                );
+                assert_eq!(scratch::take_f32_shelf_counts(), (1, 1));
+                assert_eq!(ERR_SHELF.held(), before_held);
+                assert_eq!(scratch::trim_shelf_if_quiet(), 0);
+                assert_eq!(scratch::trim_shelf_if_quiet(), before_held);
+                assert_eq!(ERR_SHELF.held(), 0);
 
                 // Multi-clip batch error must also return the warm taken shelf buffer.
                 let batch_elems = 2 * expected_width;

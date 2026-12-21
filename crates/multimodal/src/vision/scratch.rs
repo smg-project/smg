@@ -88,7 +88,7 @@ impl<T> Shelf<T> {
         }
         let turned_away = {
             let mut kept = self.kept();
-            if kept.held + bytes > SHELF_BOUND {
+            if kept.held + bytes > SHELF_BOUND || kept.came_back.try_reserve(1).is_err() {
                 Some(buffer)
             } else {
                 kept.held += bytes;
@@ -174,8 +174,40 @@ pub(crate) fn trim_shelf_if_quiet() -> usize {
     active_f32_shelf().trim_if_quiet()
 }
 
+#[cfg(test)]
 pub(crate) fn give_f32_to_shelf(v: Vec<f32>) {
     active_f32_shelf().give(v);
+}
+
+/// Owned handle to a buffer taken from the `f32` shelf (or reserved fresh on a miss). Dropping
+/// before [`Self::into_vec`] returns shelf-sourced buffers to the shelf and drops fresh ones.
+pub(crate) struct F32ShelfLease {
+    buf: Vec<f32>,
+    shelf: Option<&'static Shelf<f32>>,
+}
+
+impl F32ShelfLease {
+    #[inline]
+    pub(crate) fn as_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.buf
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(mut self) -> Vec<f32> {
+        self.shelf = None;
+        mem::take(&mut self.buf)
+    }
+}
+
+impl Drop for F32ShelfLease {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(shelf) = self.shelf.take() {
+            if self.buf.capacity() > 0 {
+                shelf.give(mem::take(&mut self.buf));
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -292,17 +324,20 @@ pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserve
     try_take_f32_from(active_f32_shelf(), cap)
 }
 
-/// Like [`try_take_f32_from_shelf`], also reporting whether the buffer came from the shelf.
-pub(crate) fn try_take_f32_from_shelf_tracked(
-    cap: usize,
-) -> Result<(Vec<f32>, bool), TryReserveError> {
+/// Like [`try_take_f32_from_shelf`], returning an [`F32ShelfLease`] that returns shelf-sourced
+/// buffers on early drop and drops fresh miss reservations.
+#[inline]
+pub(crate) fn try_take_f32_from_shelf_lease(cap: usize) -> Result<F32ShelfLease, TryReserveError> {
     let shelf = active_f32_shelf();
-    if let Some(v) = shelf.take(cap) {
-        return Ok((v, true));
+    if let Some(buf) = shelf.take(cap) {
+        return Ok(F32ShelfLease {
+            buf,
+            shelf: Some(shelf),
+        });
     }
-    let mut v = Vec::new();
-    v.try_reserve_exact(cap)?;
-    Ok((v, false))
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(cap)?;
+    Ok(F32ShelfLease { buf, shelf: None })
 }
 
 fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryReserveError> {
