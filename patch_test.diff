@@ -1,0 +1,100 @@
+--- crates/grand_central/tests/unit/engine/in_process/hold/owed_wakes.rs
++++ crates/grand_central/tests/unit/engine/in_process/hold/owed_wakes.rs
+@@ -1334,3 +1334,81 @@
+     drop((first_slot, second, third));
+ }
++
++#[tokio::test]
++async fn unticketed_pair_sent_requests_booking_end_wakes_runtime_less_prefill_on_decode_reopen() {
++    let limits = json!({
++        "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }],
++        "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
++    });
++    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
++    let spec = holding(presets, 1, limits, 8);
++    let catalog = StageRegistry::builtin()
++        .holding_requests()
++        .counting_worker_load();
++    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
++    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
++
++    let p0 = smg_worker::test_support::without_runtime_state(
++        side("prefill", WorkerType::Prefill, 1)[0].clone(),
++    );
++    let p1 = smg_worker::test_support::without_runtime_state(
++        side("prefill_2", WorkerType::Prefill, 1)[0].clone(),
++    );
++    let d0 = side("decode", WorkerType::Decode, 1)[0].clone();
++    let p0_url = p0.url().to_owned();
++    let sides: &'static Sides = Box::leak(Box::new(Sides {
++        published: [
++            PublishedList::new(Arc::from([Arc::clone(&p0), Arc::clone(&p1)])),
++            PublishedList::new(Arc::from([Arc::clone(&d0)])),
++        ],
++        classes: PartnerClasses::number(1, [&[0_u32, 0][..], &[0][..]]),
++    }));
++
++    let mut fill_p0 = engine
++        .place(&PlaceRequest {
++            admits: Some(&|w| w.url() == p0_url),
++            ..sides.request(true)
++        })
++        .expect("fill p0 fits")
++        .kept();
++    fill_p0.sent(Side::Decode);
++
++    let mut first = engine
++        .place(&PlaceRequest {
++            admits: Some(&|w| w.url() == p0_url),
++            ..sides.request(true)
++        })
++        .expect("first pair on P0 + D0 fits")
++        .kept();
++    first.sent(Side::Decode);
++
++    let first_slot = Rc::new(RefCell::new(Some(first)));
++    let first_end = Rc::clone(&first_slot);
++    let ended = Rc::new(Cell::new(false));
++    let mark_ended = Rc::clone(&ended);
++    let d0_served = worker_id(d0.as_ref());
++    let ticket = late_mark_with(
++        move || {
++            if let Some(first) = first_end.borrow_mut().as_mut() {
++                first.ended(
++                    Side::Decode,
++                    Outcome {
++                        side: Side::Decode,
++                        served: d0_served,
++                        status: 200,
++                        class: TransportClass::Ok,
++                        ttft_micros: 0,
++                        duration_micros: 0,
++                        tokens_in: 1,
++                        tokens_out: 1,
++                        tokens_cached: 0,
++                    },
++                );
++            }
++            mark_ended.set(true);
++        },
++        move || {
++            let res = engine.place(&sides.request(true));
++            match res {
++                Err(Unplaced::Held(ticket)) => ticket,
++                _ => panic!("expected pair ticket to queue"),
++            }
++        },
++    );
++
++    assert!(ended.get(), "decode send ended during crossing");
++    let ticket = ticket.take().expect("pair ticket must queue");
++    let mut turn = pin!(engine.turn(ticket));
++    let mut noop_cx = Context::from_waker(Waker::noop());
++    assert_eq!(
++        turn.as_mut().poll(&mut noop_cx),
++        Poll::Ready(Turn::Now),
++        "pair ticket in runtime-less prefill room must wake when decode reopens"
++    );
++    drop(fill_p0);
++    drop(first_slot);
++}

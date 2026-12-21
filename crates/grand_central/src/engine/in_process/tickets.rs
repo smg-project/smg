@@ -3435,6 +3435,32 @@ impl Tickets {
                     verified: Some(&verified),
                 };
                 file.wake(admission, model, &handed, ages, under, at);
+
+                if file.order_has_waiting(admission, model) {
+                    let head_id = file
+                        .held
+                        .get(admission)
+                        .and_then(|h| h.orders.get(model))
+                        .and_then(|o| o.first().map(|&(_, id)| id));
+                    if let Some(id) = head_id {
+                        if let Some(ticket) = file.tickets.get(&id) {
+                            let raw = Handed {
+                                room,
+                                left: Cell::new(true),
+                                verified: None,
+                            };
+                            if raw.candidate(ticket.part, ticket.pools, ticket.band) {
+                                file.unlocked(|| rooms.refresh_unobservable_limits(room));
+                                if under == file.under
+                                    && room.has_waiters()
+                                    && file.order_has_waiting(admission, model)
+                                {
+                                    file.wake(admission, model, &**room, ages, under, at);
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 file.wake(admission, model, &**room, ages, under, at);
             }
