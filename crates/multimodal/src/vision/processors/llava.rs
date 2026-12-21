@@ -1029,10 +1029,10 @@ impl LlavaNextProcessor {
 
     /// A sample that leaves the grid no row is counted by the target and the model's image size:
     /// the reference divides by zero there.
-    fn feature_grid(&self, original_size: (u32, u32)) -> ((u32, u32), (u32, u32)) {
+    fn feature_grid(&self, size: (u32, u32), best: (u32, u32)) -> ((u32, u32), (u32, u32)) {
         let patch_size = self.base.patch_size;
         let (sample_h, sample_w) = self.sample_size();
-        let (best_w, best_h) = self.select_best_resolution(original_size);
+        let (best_w, best_h) = best;
         let (rows, columns) = (sample_h / patch_size, sample_w / patch_size);
         let grid_rows = rows * best_h.checked_div(sample_h).unwrap_or(0);
         if grid_rows != 0 {
@@ -1040,7 +1040,7 @@ impl LlavaNextProcessor {
             return ((rows, columns), (grid_rows, grid_columns));
         }
         let npatches = self.base.target_side() / patch_size;
-        let (grid_w, grid_h) = self.get_anyres_grid_shape(original_size);
+        let (grid_w, grid_h) = self.get_anyres_grid_shape(size);
         ((npatches, npatches), (npatches * grid_h, npatches * grid_w))
     }
 
@@ -1121,13 +1121,6 @@ impl LlavaNextProcessor {
             resized
         }
     }
-    fn validated_best_resolution(&self, size: (u32, u32)) -> Result<(u32, u32), TransformError> {
-        let side = self.base.target_side();
-        checked_rgb_len(side, side, "LLaVA-NeXT overview")?;
-        let best = self.select_best_resolution(size);
-        checked_rgb_len(best.0, best.1, "LLaVA-NeXT canvas")?;
-        Ok(best)
-    }
 
     fn samples(&self, images: &[&DynamicImage]) -> Result<NextSamples, TransformError> {
         TransformError::if_empty(images)?;
@@ -1144,8 +1137,9 @@ impl LlavaNextProcessor {
         for image in images {
             let original_size = image.dimensions();
             item_sizes.push(original_size);
+            feature_token_counts.push(self.calculate_num_tokens(original_size.0, original_size.1)?);
 
-            let best_resolution = self.validated_best_resolution(original_size)?;
+            let best_resolution = self.select_best_resolution(original_size);
             let image_padded = self.resize_and_pad_image(image, best_resolution);
             let image_original_resize =
                 resize_as_reference(image, target_size, target_size, filter).into_owned();
@@ -1154,8 +1148,6 @@ impl LlavaNextProcessor {
             samples.extend(self.divide_to_samples(&image_padded, sample_side));
 
             per_image.push(samples);
-
-            feature_token_counts.push(self.calculate_num_tokens(original_size.0, original_size.1)?);
         }
         Ok(NextSamples {
             per_image,
@@ -1180,7 +1172,8 @@ impl LlavaNextProcessor {
         let mut max_patches = 0usize;
         for image in images {
             let size = image.dimensions();
-            let target = self.validated_best_resolution(size)?;
+            feature_token_counts.push(self.calculate_num_tokens(size.0, size.1)?);
+            let target = self.select_best_resolution(size);
             let (tw, th) = target;
             if tw == 0 || th == 0 || !tw.is_multiple_of(side) || !th.is_multiple_of(side) {
                 return Ok(None);
@@ -1189,7 +1182,6 @@ impl LlavaNextProcessor {
             max_patches = max_patches.max(grid.0 * grid.1 + 1);
             plans.push(NextCanvasPlan { target, grid });
             item_sizes.push(size);
-            feature_token_counts.push(self.calculate_num_tokens(size.0, size.1)?);
         }
         Ok(Some(NextDirectBatch {
             side,
@@ -1212,8 +1204,8 @@ impl LlavaNextProcessor {
         let filter = self.base.transforms.filter;
         let shape = [images.len(), batch.max_patches, 3, side, side];
         let elem = dtype.element_size();
+        let patch_bytes = batch_len(&[3, side, side], elem, "LLaVA-NeXT patch")?;
         let len = batch_len(&shape, elem, "LLaVA-NeXT patch output")?;
-        let patch_bytes = 3 * side * side * elem;
         let mut wire = take_pooled(len, "LLaVA-NeXT patch output")?;
         let written = (|| -> Result<(), TransformError> {
             let slots = wire.chunks_exact_mut(batch.max_patches * patch_bytes);
@@ -1294,11 +1286,6 @@ impl LlavaNextProcessor {
         let transforms = &self.base.transforms;
         if let Some(batch) = self.plan_direct_batch(images)? {
             let side = batch.side as usize;
-            let patch_bytes = batch_len(
-                &[3, side, side],
-                W::DTYPE.element_size(),
-                "LLaVA-NeXT overview",
-            )?;
             let splitter = RgbSplitter::detect();
             let mut scratch = [[0u8; PLANES_STRIP_PIXELS]; 3];
             return self.write_direct_wire(images, batch, W::DTYPE, |dst, rgb, plan| match plan {
@@ -1316,6 +1303,7 @@ impl LlavaNextProcessor {
                 }
                 Some(plan) => {
                     let canvas_w = plan.target.0 as usize;
+                    let patch_bytes = dst.len() / (plan.grid.0 * plan.grid.1);
                     for (index, slot) in dst.chunks_exact_mut(patch_bytes).enumerate() {
                         let origin = ((index % plan.grid.0) * side, (index / plan.grid.0) * side);
                         #[cfg(test)]
@@ -1554,9 +1542,12 @@ impl VisionPreProcessor for LlavaNextProcessor {
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
-        let _ = self.validated_best_resolution((width, height))?;
+        let side = self.base.target_side();
+        checked_rgb_len(side, side, "LLaVA-NeXT overview")?;
+        let best = self.select_best_resolution((width, height));
+        checked_rgb_len(best.0, best.1, "LLaVA-NeXT canvas")?;
         let ((sample_rows, sample_columns), (grid_rows, grid_columns)) =
-            self.feature_grid((width, height));
+            self.feature_grid((width, height), best);
 
         let base_features = sample_rows as usize * sample_columns as usize;
 
@@ -1703,8 +1694,8 @@ fn checked_rgb_len(width: u32, height: u32, what: &str) -> Result<usize, Transfo
     if let Some((bytes, limit)) =
         buffer_over_decoder_limit(u64::from(width), u64::from(height), RGB_PIXEL_BYTES)
     {
-        return Err(TransformError::ReserveRefused(format!(
-            "cannot reserve {what} ({width}x{height}): {bytes} bytes exceeds decoder limit {limit}"
+        return Err(TransformError::ShapeError(format!(
+            "{what} ({width}x{height}) needs {bytes} bytes, above the {limit} bytes decoder limit"
         )));
     }
     batch_len(&[width as usize, height as usize], 3, what)
@@ -2905,9 +2896,15 @@ mod tests {
         static REFUSAL_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         let img = DynamicImage::ImageRgb8(gradient(64, 64, 1));
         assert!(checked_rgb_len(13_377, 13_377, "decoder limit").is_ok());
+        let mut at_limit = LlavaNextProcessor::new();
+        at_limit.image_grid_pinpoints = vec![(13_377, 13_377)];
+        assert!(
+            at_limit.calculate_num_tokens(64, 64).is_ok(),
+            "13_377x13_377 must pass token preflight"
+        );
         assert!(matches!(
             checked_rgb_len(13_378, 13_378, "decoder limit"),
-            Err(TransformError::ReserveRefused(_))
+            Err(TransformError::ShapeError(_))
         ));
         buffer_pool::with_pool(&REFUSAL_POOL, || {
             let sentinel = buffer_pool::try_take(512 * 1024).unwrap();
@@ -2920,10 +2917,13 @@ mod tests {
                 (1 << 30, 1 << 30),
                 (13_378, 13_378),
             ] {
-                assert!(matches!(
-                    resize_and_pad_canvas(&img, target, FilterType::CatmullRom),
-                    Err(TransformError::ReserveRefused(_))
-                ));
+                assert!(
+                    matches!(
+                        resize_and_pad_canvas(&img, target, FilterType::CatmullRom),
+                        Err(TransformError::ShapeError(_))
+                    ),
+                    "{target:?}: expected ShapeError"
+                );
                 assert_eq!(
                     REFUSAL_POOL.held(),
                     sentinel_cap,
@@ -2932,38 +2932,70 @@ mod tests {
             }
             let wrap_side = u32::MAX / 336 * 336;
             let square_512 = DynamicImage::ImageRgb8(gradient(512, 512, 3));
-            let cases: &[(&DynamicImage, &[(u32, u32)])] = &[
-                (&img, &[(wrap_side, wrap_side)]),
-                (&img, &[(2_477_260_801, 2_477_260_801)]),
-                (&img, &[(13_378, 13_378)]),
-                (&square_512, &[(336, 336), (1 << 30, 1 << 30)]),
+            let cases: &[(&str, &DynamicImage, Option<u32>, &[(u32, u32)])] = &[
+                ("wrap_pinpoint", &img, None, &[(wrap_side, wrap_side)]),
+                (
+                    "over_isize_pinpoint",
+                    &img,
+                    None,
+                    &[(2_477_260_801, 2_477_260_801)],
+                ),
+                ("over_limit_pinpoint", &img, None, &[(13_378, 13_378)]),
+                (
+                    "huge_vs_336",
+                    &square_512,
+                    None,
+                    &[(336, 336), (1 << 30, 1 << 30)],
+                ),
+                ("over_limit_overview", &img, Some(13_378), &[(336, 336)]),
             ];
-            for &(case_img, pinpoints) in cases {
+            for &(label, case_img, overview_side, pinpoints) in cases {
                 let mut proc = LlavaNextProcessor::new();
+                if let Some(side) = overview_side {
+                    proc.base.image_size = side;
+                    proc.base.transforms.crop_size = None;
+                    proc.base.transforms.target_size = None;
+                }
                 proc.image_grid_pinpoints = pinpoints.to_vec();
                 let (w, h) = case_img.dimensions();
-                assert!(matches!(
-                    proc.calculate_num_tokens(w, h),
-                    Err(TransformError::ReserveRefused(_))
-                ));
+                assert!(
+                    matches!(
+                        proc.calculate_num_tokens(w, h),
+                        Err(TransformError::ShapeError(_))
+                    ),
+                    "{label} {pinpoints:?}: calculate_num_tokens must return ShapeError"
+                );
                 let _ = take_wire_road_counts();
-                assert!(matches!(
-                    proc.preprocess(&[case_img]),
-                    Err(TransformError::ReserveRefused(_))
-                ));
-                assert!(matches!(
-                    proc.preprocess_wire(&[case_img], EncoderDtype::BFloat16),
-                    Some(Err(TransformError::ReserveRefused(_)))
-                ));
+                assert!(
+                    matches!(
+                        proc.preprocess(&[case_img]),
+                        Err(TransformError::ShapeError(_))
+                    ),
+                    "{label} {pinpoints:?}: preprocess must return ShapeError"
+                );
+                for dtype in [
+                    EncoderDtype::BFloat16,
+                    EncoderDtype::Float16,
+                    EncoderDtype::Float32,
+                    EncoderDtype::Uint8,
+                ] {
+                    assert!(
+                        matches!(
+                            proc.preprocess_wire(&[case_img], dtype),
+                            Some(Err(TransformError::ShapeError(_)))
+                        ),
+                        "{label} {pinpoints:?} {dtype}: preprocess_wire must return ShapeError"
+                    );
+                }
                 assert_eq!(
                     take_wire_road_counts().next_direct_canvas,
                     0,
-                    "{pinpoints:?}: refusal must happen before allocating any canvas"
+                    "{label} {pinpoints:?}: refusal must happen before allocating any canvas"
                 );
                 assert_eq!(
                     REFUSAL_POOL.held(),
                     sentinel_cap,
-                    "{pinpoints:?}: refusal must leave pool untouched"
+                    "{label} {pinpoints:?}: refusal must leave pool untouched"
                 );
             }
             let _ = REFUSAL_POOL.trim_if_quiet() + REFUSAL_POOL.trim_if_quiet();
@@ -2972,25 +3004,32 @@ mod tests {
     }
 
     #[test]
-    fn llava_next_direct_canvas_refuses_overflowing_f32_patch_bytes_in_debug() {
+    fn llava_next_direct_canvas_refuses_overflowing_f32_patch_bytes() {
         let mut proc = LlavaNextProcessor::new();
         let huge = 1_400_000_000u32;
+        let empty_batch = NextDirectBatch {
+            side: huge,
+            max_patches: 0,
+            plans: Vec::new(),
+            feature_token_counts: Vec::new(),
+            item_sizes: Vec::new(),
+        };
+        assert!(matches!(
+            proc.write_direct_wire(&[], empty_batch, EncoderDtype::Float32, |_, _, _| {}),
+            Err(TransformError::ReserveRefused(_))
+        ));
         proc.base.image_size = huge;
         proc.base.transforms.crop_size = None;
         proc.base.transforms.target_size = None;
-        proc.image_grid_pinpoints = vec![(huge, huge)];
+        proc.image_grid_pinpoints = vec![(336, 336)];
         let img = DynamicImage::ImageRgb8(gradient(64, 64, 7));
         assert!(matches!(
             proc.calculate_num_tokens(64, 64),
-            Err(TransformError::ReserveRefused(_))
+            Err(TransformError::ShapeError(_))
         ));
         assert!(matches!(
             proc.preprocess_wire(&[&img], EncoderDtype::Float32),
-            Some(Err(TransformError::ReserveRefused(_)))
-        ));
-        assert!(matches!(
-            batch_len(&[3, huge as usize, huge as usize], 4, "LLaVA-NeXT overview"),
-            Err(TransformError::ReserveRefused(_))
+            Some(Err(TransformError::ShapeError(_)))
         ));
     }
 
@@ -3019,11 +3058,13 @@ mod tests {
         cfg224.size = Some([("shortest_edge".to_string(), 224)].into_iter().collect());
         let proc224 = LlavaNextProcessor::new().with_preprocessor_config(&cfg224);
         let img800 = DynamicImage::ImageRgb8(gradient(800, 400, 13));
+        let img400 = DynamicImage::ImageRgb8(gradient(400, 800, 15));
         let img1366 = DynamicImage::ImageRgb8(gradient(1366, 768, 17));
         let grid_cases: &[(&str, &[&DynamicImage], bool)] = &[
-            ("800x400 fallback", &[&img800], false),
+            ("800x400 th fallback", &[&img800], false),
+            ("400x800 tw fallback", &[&img400], false),
             ("1366x768 direct 3x3", &[&img1366], true),
-            ("mixed fallback", &[&img800, &img1366], false),
+            ("mixed fallback second", &[&img1366, &img800], false),
         ];
         for &(label, batch, want_direct) in grid_cases {
             let two_pass = proc224.preprocess(batch).unwrap();
@@ -3067,7 +3108,8 @@ mod tests {
         for (label, w, h) in [
             ("bilinear letterbox", 1024u32, 768u32),
             ("bilinear pillarbox", 768, 1024),
-            ("bilinear exact-fit", 672, 336),
+            ("bilinear exact-fit resized", 1000, 500),
+            ("bilinear exact-fit borrowed", 672, 336),
         ] {
             let image = DynamicImage::ImageRgb8(gradient(w, h, (w + h) as usize));
             let two_pass = bilinear.preprocess(&[&image]).unwrap();
@@ -3130,7 +3172,7 @@ mod tests {
             };
             assert!(matches!(
                 processor.write_direct_wire(&[&img], batch, EncoderDtype::BFloat16, |_, _, _| {}),
-                Err(TransformError::ReserveRefused(_))
+                Err(TransformError::ShapeError(_))
             ));
             assert_eq!(
                 MID_ERR_POOL.held(),
@@ -3154,7 +3196,7 @@ mod tests {
                     EncoderDtype::Float32,
                     |_, _, _| {}
                 ),
-                Err(TransformError::ReserveRefused(_))
+                Err(TransformError::ShapeError(_))
             ));
             let held_after_over = MID_ERR_POOL.held();
             let probe = buffer_pool::try_take(buffer_pool::LARGEST + 16).unwrap();
