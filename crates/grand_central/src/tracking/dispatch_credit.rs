@@ -54,7 +54,7 @@ pub struct DispatchCredit {
     follows: OnceLock<Arc<DispatchCredit>>,
     /// `u64::MAX` where the profile sets no time limit: no clock reaches a cutoff that far back.
     ttl_micros: u64,
-    report_delay_micros: u64,
+    pub(crate) report_delay_micros: u64,
     limited: bool,
     floor: u32,
     /// The settings as the document writes them: a later profile of the document under equal ones
@@ -157,16 +157,16 @@ impl DispatchCredit {
     pub(crate) fn completed(
         &self,
         rank: (WorkerId, u16),
-        sent_micros: u64,
-        ended_micros: u64,
-        delay_micros: u64,
-        seed: impl FnOnce() -> Option<(u64, u64, u64)>,
+        (sent, ended): (u64, u64),
+        delay: u64,
+        latest: Option<(u64, u64)>,
+        sampled: impl FnOnce() -> u64,
     ) {
         if let Some(row) = self.credits().tally.load().get(&rank) {
-            if let Some((p, s, t)) = row.needs_report(delay_micros).then(seed).flatten() {
-                row.count_behind(p, || s, delay_micros, t);
+            if let Some((publication, told)) = latest {
+                row.count_behind(publication, sampled, delay, told);
             }
-            row.completed(sent_micros, ended_micros);
+            row.completed(sent, ended);
         }
     }
 

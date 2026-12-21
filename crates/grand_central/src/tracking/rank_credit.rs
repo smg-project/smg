@@ -753,7 +753,6 @@ impl RankCredit {
         let current = self.done.load(Ordering::Relaxed) >> DONE_BITS;
         let told = self.told();
         let prev_through = told.since.swap(through, Ordering::Relaxed);
-        self.told_delay().store(delay_micros, Ordering::Release);
         if current < publication {
             told.sends[0].store(told_micros as i64, Ordering::Relaxed);
             self.done.store(publication << DONE_BITS, Ordering::Release);
@@ -764,6 +763,7 @@ impl RankCredit {
             let oldest = self.release_from.load(Ordering::Relaxed);
             self.oldest_micros.store(oldest, Ordering::Release);
         }
+        self.told_delay().store(delay_micros, Ordering::Release);
     }
 
     /// Counts a completed request when the newest report reflects its send and was told ahead of
@@ -782,18 +782,20 @@ impl RankCredit {
         }
     }
 
-    #[cfg(feature = "controller")]
-    pub(crate) fn needs_report(&self, delay_micros: u64) -> bool {
-        self.done.load(Ordering::Acquire) >> DONE_BITS == 0
-            || self.told_delay().load(Ordering::Acquire) != delay_micros
-    }
-
     #[cold]
     #[inline(never)]
-    pub(crate) fn release_counting(&self, through_micros: u64, publication: u64) -> u32 {
-        self.release_through(through_micros);
+    pub(crate) fn release_counting(&self, through: u64, publication: u64, delay: u64) -> u32 {
+        self.release_through(through);
+        #[cfg(not(feature = "controller"))]
+        let _ = delay;
+        #[cfg(feature = "controller")]
+        let before = self.told_delay().load(Ordering::Acquire);
         let done = self.done.load(Ordering::Acquire);
         if done >> DONE_BITS != publication {
+            return 0;
+        }
+        #[cfg(feature = "controller")]
+        if before < delay || self.told_delay().load(Ordering::Acquire) < delay {
             return 0;
         }
         (done & DONE_MASK) as u32

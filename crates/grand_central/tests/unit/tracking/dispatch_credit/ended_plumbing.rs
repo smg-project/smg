@@ -84,17 +84,17 @@ fn reported_and_completed_respect_delay_and_entry_exposes_row_cutoff() {
     );
 
     sent.reported(rank, 1, || 10_000, 5_000, 10_100);
-    sent.completed(rank, 8_000, 10_500, 5_000, || None);
+    sent.completed(rank, (8_000, 10_500), 5_000, None, || 0);
     let pass = sent.pass(&facts_at(10_600));
     let rows = pass.rows();
     let row = candidate_of(rank.0, rank.1, 10_000, 1);
     let (entry, through) = rows.entry(&row).expect("rank present");
     assert_eq!(through, 5_000);
-    assert_eq!(entry.release_counting(through, 1), 0);
+    assert_eq!(entry.release_counting(through, 1, 5_000), 0);
 
     sent.reported(rank, 2, || 10_000, 0, 10_200);
-    sent.completed(rank, 8_000, 10_500, 0, || None);
-    assert_eq!(entry.release_counting(10_000, 2), 1);
+    sent.completed(rank, (8_000, 10_500), 0, None, || 0);
+    assert_eq!(entry.release_counting(10_000, 2, 0), 1);
 
     let unlimited = DispatchCredit::new(SentSettings::default());
     unlimited.dispatched(
@@ -134,12 +134,12 @@ fn counting_ended_uses_active_generation_delay_across_reload() {
 
     let (count, delay) = kept[0];
     count.reported(rank, 7, || 10_000, delay, 10_100);
-    count.completed(rank, 8_000, 10_500, delay, || None);
+    count.completed(rank, (8_000, 10_500), delay, None, || 0);
     let row = candidate_of(rank.0, rank.1, 10_000, 7);
     let pass = lowered.engine().sent_credits[0].pass(&facts_at(10_600));
     let rows = pass.rows();
     let (entry, _) = rows.entry(&row).expect("rank present");
-    assert_eq!(entry.release_counting(10_000, 7), 1);
+    assert_eq!(entry.release_counting(10_000, 7, delay), 1);
 
     let base = doc_with_delay(
         1,
@@ -164,11 +164,13 @@ fn counting_ended_uses_active_generation_delay_across_reload() {
     assert!(std::ptr::eq(kept[0].0, &*base_count));
     assert_eq!(kept[0].1, 5_000);
     kept[0].0.reported(rank, 9, || 10_000, kept[0].1, 10_100);
-    kept[0].0.completed(rank, 8_000, 10_500, kept[0].1, || None);
+    kept[0]
+        .0
+        .completed(rank, (8_000, 10_500), kept[0].1, None, || 0);
     let pass = base_count.pass(&facts_at(10_600));
     let rows = pass.rows();
     let (entry, _) = rows.entry(&row).expect("rank present");
-    assert_eq!(entry.release_counting(5_000, 9), 0);
+    assert_eq!(entry.release_counting(5_000, 9, kept[0].1), 0);
 }
 
 #[test]
@@ -189,13 +191,13 @@ fn reported_leaves_missing_ranks_empty_and_completed_seeds_new_row_once() {
         || true,
     );
     let mut seeds = 0u32;
-    sent.completed(rank, 8_000, 10_500, 0, || {
+    sent.completed(rank, (8_000, 10_500), 0, Some((7, 10_100)), || {
         seeds += 1;
-        Some((7, 10_000, 10_100))
+        10_000
     });
-    sent.completed(rank, 8_000, 10_600, 0, || {
+    sent.completed(rank, (8_000, 10_600), 0, Some((7, 10_100)), || {
         seeds += 1;
-        Some((7, 10_000, 10_100))
+        10_000
     });
     assert_eq!(
         seeds, 1,
@@ -205,7 +207,7 @@ fn reported_leaves_missing_ranks_empty_and_completed_seeds_new_row_once() {
     let pass = sent.reads_unlimited();
     let rows = pass.rows();
     let (entry, _) = rows.entry(&row).expect("rank present");
-    assert_eq!(entry.release_counting(10_000, 7), 2);
+    assert_eq!(entry.release_counting(10_000, 7, 0), 2);
 }
 
 #[test]
@@ -224,7 +226,7 @@ fn counting_ended_refreshes_already_told_publication_when_reload_changes_delay()
     let (count1, delay1) = standing.engine().counting_ended().next().expect("gen 1");
     assert_eq!(delay1, 5_000);
     count1.reported(rank, 7, || 10_000, delay1, 10_100);
-    count1.completed(rank, 4_000, 10_300, delay1, || None);
+    count1.completed(rank, (4_000, 10_300), delay1, None, || 0);
 
     let mut lowered = doc_with_delay(2, None, json!("least-load"));
     lowered.engine().sent_credits[0].count_ended();
@@ -247,26 +249,27 @@ fn counting_ended_refreshes_already_told_publication_when_reload_changes_delay()
         !duplicate_called,
         "same publication and delay is idempotent"
     );
-    count2.completed(rank, 8_000, 10_500, delay2, || None);
+    count2.completed(rank, (8_000, 10_500), delay2, None, || 0);
 
     let row = candidate_of(rank.0, rank.1, 10_000, 7);
     let pass = lowered.engine().sent_credits[0].pass(&facts_at(10_600));
     let rows = pass.rows();
     let (entry, _) = rows.entry(&row).expect("rank present");
-    assert_eq!(entry.release_counting(10_000, 7), 2);
+    assert_eq!(entry.release_counting(10_000, 7, delay2), 2);
 
-    // Raising delay back on the same publication shrinks the cutoff and clears the count.
+    // Raising delay back on the same publication rejects stale counts immediately and resets on tell.
     let mut raised = doc_with_delay(3, Some(5), json!("least-load"));
     raised.engine().sent_credits[0].count_ended();
     raised.keep_from(&lowered);
     let (count3, delay3) = raised.engine().counting_ended().next().expect("gen 3");
     assert_eq!(delay3, 5_000);
+    assert_eq!(entry.release_counting(5_000, 7, delay3), 0);
     count3.reported(rank, 7, || 10_000, delay3, 10_600);
-    assert_eq!(entry.release_counting(5_000, 7), 0);
-    count3.completed(rank, 8_000, 10_700, delay3, || None);
-    assert_eq!(entry.release_counting(5_000, 7), 0);
-    count3.completed(rank, 4_000, 10_700, delay3, || None);
-    assert_eq!(entry.release_counting(5_000, 7), 1);
+    assert_eq!(entry.release_counting(5_000, 7, delay3), 0);
+    count3.completed(rank, (8_000, 10_700), delay3, None, || 0);
+    assert_eq!(entry.release_counting(5_000, 7, delay3), 0);
+    count3.completed(rank, (4_000, 10_700), delay3, None, || 0);
+    assert_eq!(entry.release_counting(5_000, 7, delay3), 1);
 }
 
 #[test]

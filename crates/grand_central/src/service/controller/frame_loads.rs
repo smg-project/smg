@@ -7,11 +7,9 @@ use smg_worker::{
 use tokio::sync::watch;
 
 use crate::{
-    engine::{
-        records::{stated_rank, stated_ranks},
-        view::WorkerId,
-    },
-    store::{MemoryStore, StoreSnapshot},
+    engine::records::{stated_rank, stated_ranks},
+    store::{LeaseState, MemoryStore, Sides, StoreSnapshot},
+    tracking::lease::{Outcome, Side, TransportClass},
     worker_host::{Members, Objects},
 };
 
@@ -69,24 +67,62 @@ fn sample_at(world: &StoreSnapshot, worker: &dyn Worker, sample: LoadSample<'_>)
         let t = r.sampled_at.unwrap_or(at);
         (n + 1, Some(lo.map_or(t, |p: Instant| p.min(t))))
     });
-    let min_ranks = stated_ranks(&worker.metadata().spec);
-    if !report.lists_every_rank() || n != report.loads.len() || n < min_ranks {
+    let min = stated_ranks(&worker.metadata().spec);
+    if !report.lists_every_rank() || n != report.loads.len() || n < min {
         return 0;
     }
     world.micros(oldest.unwrap_or(at))
 }
 
-pub(crate) fn seed_rank(
+pub(crate) fn completed(
+    store: &MemoryStore,
     world: &StoreSnapshot,
     objects: &Objects<Members>,
-    (id, rank): (WorkerId, u16),
-) -> Option<(u64, u64, u64)> {
-    let last = objects.last_loads.load();
-    let (loads, told) = last.as_deref()?;
-    let w = objects.object_of(id)?;
-    let (s, _) = loads.scored_for(&*w)?;
-    (stated_rank(&w.metadata().spec) == rank)
-        .then(|| (s.publication, sample_at(world, &*w, s), world.micros(*told)))
+    found: &Sides,
+    outcome: &Outcome,
+) {
+    let Some((lease, LeaseState::Dispatched { at })) = found.side(outcome.side) else {
+        return;
+    };
+    let picked = match (outcome.side, found.decode) {
+        (Side::Decode, Some(d)) => d.picked,
+        (Side::Single, None) if lease.side == Side::Single => found.record.picked,
+        _ => return,
+    };
+    let skip = outcome.class != TransportClass::Ok || lease.booked != outcome.served;
+    if skip || picked.untaken() || picked.restored() {
+        return;
+    }
+    let rank = found.target_of(outcome.side, lease.target_index);
+    let rank = rank.unwrap_or((lease.booked, 0));
+    // The end is dated from the side's issue, not the `Dispatched` receipt: `duration_micros`
+    // runs from the gateway's dispatch, so the date is never past the real end. A restored
+    // record's issue is its restore, which is why `restored()` skips it above.
+    let span = picked.issued_after() + u64::from(outcome.duration_micros);
+    let record = |w: &StoreSnapshot| {
+        let mut counts = w.spec().engine().counting_ended().peekable();
+        if counts.peek().is_none() {
+            return;
+        }
+        let ended = w.micros(found.record.issued_at).saturating_add(span);
+        let last = objects.last_loads.load();
+        let obj = last.as_deref().and_then(|_| objects.object_of(rank.0));
+        let row = last.as_deref().zip(obj.as_deref()).and_then(|(loads, o)| {
+            let (s, at) = (loads.scored_for(o)?.0, loads.published_at_for(o)?);
+            (stated_rank(&o.metadata().spec) == rank.1).then_some((o, s, at))
+        });
+        let latest = row.map(|(_, s, at)| (s.publication, w.micros(at)));
+        let mut c = None;
+        let mut f = || *c.get_or_insert_with(|| row.map_or(0, |(o, s, _)| sample_at(w, o, s)));
+        for (count, delay) in counts {
+            count.completed(rank, (w.micros(at), ended), delay, latest, &mut f);
+        }
+    };
+    if world.front().still_in_force() {
+        record(world);
+    } else {
+        store.with_snapshot(record);
+    }
 }
 
 pub(crate) fn tell(
@@ -96,20 +132,17 @@ pub(crate) fn tell(
     now: Instant,
 ) {
     world.applied().reported(newest, now);
-    let last = Arc::new((Arc::clone(newest), now));
-    objects.last_loads.store(Some(last));
-    let counts = || world.spec().engine().counting_ended();
-    if counts().next().is_none() {
+    objects.last_loads.store(Some(Arc::clone(newest)));
+    if world.spec().engine().counting_ended().next().is_none() {
         return;
     }
-    let told = world.micros(now);
-    objects.each_object(|id, worker| {
-        if let Some((s, _)) = newest.scored_for(worker) {
-            let rank = (id, stated_rank(&worker.metadata().spec));
+    objects.each_object(|id, w| {
+        if let (Some((s, _)), Some(at)) = (newest.scored_for(w), newest.published_at_for(w)) {
+            let (rank, told) = ((id, stated_rank(&w.metadata().spec)), world.micros(at));
             let mut cached = None;
-            let mut at = || *cached.get_or_insert_with(|| sample_at(world, worker, s));
-            for (count, delay) in counts() {
-                count.reported(rank, s.publication, &mut at, delay, told);
+            let mut sampled = || *cached.get_or_insert_with(|| sample_at(world, w, s));
+            for (count, delay) in world.spec().engine().counting_ended() {
+                count.reported(rank, s.publication, &mut sampled, delay, told);
             }
         }
     });

@@ -137,7 +137,7 @@ async fn controller_routes_next_request_to_freed_worker_under_stale_running_repo
                 .tally
                 .load()
                 .get(&(freed_worker, 0))
-                .is_some_and(|row| row.release_counting(world.micros(sample_at), freed_pub) == 1)
+                .is_some_and(|row| row.release_counting(world.micros(sample_at), freed_pub, 0) == 1)
         })
     })
     .await;
@@ -147,6 +147,6 @@ async fn controller_routes_next_request_to_freed_worker_under_stale_running_repo
     assert_eq!(
         picked(&next),
         freed_worker,
-        "#13000: controller must route to the newly idle worker despite stale running=1 report"
+        "controller must route to the newly idle worker despite stale running=1 report"
     );
 }

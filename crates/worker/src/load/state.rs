@@ -154,6 +154,7 @@ impl Reading {
 struct LoadEntry {
     source: Weak<dyn Worker>,
     publication: u64,
+    published_at: Instant,
     sample: Option<Reading>,
 }
 
@@ -518,6 +519,13 @@ impl LoadSnapshot {
         Some((entry.update().sample()?, scored.decode_slot))
     }
 
+    /// When `worker`'s current publication entered the snapshot.
+    #[inline]
+    pub fn published_at_for(&self, worker: &dyn Worker) -> Option<Instant> {
+        let entry = self.entries.get(worker.url())?;
+        entry.matches_worker(worker).then_some(entry.published_at)
+    }
+
     /// [`Self::report_for`] with the report's publication number and whether
     /// it is a starting record.
     pub fn sample_for(&self, worker: &Arc<dyn Worker>) -> Option<LoadSample<'_>> {
@@ -651,6 +659,7 @@ impl LoadSnapshot {
                 let entry = LoadEntry {
                     source,
                     publication,
+                    published_at: at,
                     sample: Some(sample),
                 };
                 (Arc::<str>::from(url.as_str()), entry)
@@ -725,6 +734,7 @@ impl TestFeed {
                 let entry = LoadEntry {
                     source: LoadSnapshot::no_source(),
                     publication,
+                    published_at: sample.sampled_at,
                     sample: Some(sample),
                 };
                 (Arc::<str>::from(url), entry)
@@ -762,6 +772,7 @@ impl TestFeed {
                 let entry = LoadEntry {
                     source: LoadSnapshot::no_source(),
                     publication,
+                    published_at: sampled_at,
                     sample: Some(sample),
                 };
                 (Arc::<str>::from(url.as_str()), entry)
@@ -983,6 +994,7 @@ impl<G: Generation> LoadState<G> {
             let entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 publication,
+                published_at: sample.as_ref().map_or(now, |s| now.max(s.sampled_at)),
                 sample,
             };
             let mut was_scored = false;
@@ -1447,14 +1459,20 @@ mod tests {
             LoadOutcome::report(Arc::clone(&base)),
         )]);
         let p1 = pub_of(&state.snapshot());
+        let observed1 = state.snapshot().published_at_for(worker.as_ref());
+        assert!(observed1.is_some());
         let count1 = state.publish_count();
 
-        // Exact replay leaves publication and snapshot publish_count unchanged.
+        // Exact replay leaves publication, observation instant, and snapshot publish_count unchanged.
         state.publish(vec![(
             Arc::clone(&worker),
             LoadOutcome::report(Arc::clone(&base)).replayed(),
         )]);
         assert_eq!(pub_of(&state.snapshot()), p1);
+        assert_eq!(
+            state.snapshot().published_at_for(worker.as_ref()),
+            observed1
+        );
         assert_eq!(state.publish_count(), count1);
 
         // Each case starts from `base` so only its own field differs.

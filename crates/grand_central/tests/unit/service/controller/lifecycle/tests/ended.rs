@@ -94,9 +94,9 @@ fn ended_on(store: &MemoryStore, rank: (WorkerId, u16), at: Instant, publication
             .next()
             .expect("count");
         let tally = count.credits().tally.load();
-        tally
-            .get(&rank)
-            .map_or(0, |row| row.release_counting(world.micros(at), publication))
+        tally.get(&rank).map_or(0, |row| {
+            row.release_counting(world.micros(at), publication, 0)
+        })
     })
 }
 
@@ -138,7 +138,7 @@ fn delayed_dispatch_receipt_does_not_discount_already_finished_request() {
     let hand = Hand::new(GW);
     let t0 = Instant::now();
 
-    // GlnCm: issued at t0 (0 ms), Dispatched received late at 8 ms, duration 10 ms (ended <= 10 ms).
+    // Issued at t0 (0 ms), Dispatched received late at 8 ms, duration 10 ms (ended <= 10 ms).
     // Report sampled at 11 ms, told at 12 ms: already reflects completion, so ended must stay 0.
     let rec1 = single_record(&store, 1, w, t0);
     store.issue(rec1).expect("issue 1");
@@ -178,7 +178,7 @@ fn delayed_dispatch_receipt_does_not_discount_already_finished_request() {
     assert_eq!(
         ended_on(&store, (w, 0), t0 + Duration::from_millis(11), publication),
         0,
-        "GlnCm: delayed Dispatched receipt + duration must not discount an already-finished request"
+        "delayed Dispatched receipt + duration must not discount an already-finished request"
     );
 
     // Converse: Lease 2 has issued_at (0 ms) + duration (15 ms) = 15 ms > told (12 ms): MUST count!
@@ -283,7 +283,7 @@ fn hello_restored_single_and_decode_leases_are_excluded_from_ended_counts() {
             s_pub
         ),
         0,
-        "GlnCm: Hello-restored single lease must be excluded from ended counts"
+        "Hello-restored single lease must be excluded from ended counts"
     );
     assert_eq!(
         ended_on(
@@ -293,7 +293,7 @@ fn hello_restored_single_and_decode_leases_are_excluded_from_ended_counts() {
             d_pub
         ),
         0,
-        "GlnCm: Hello-restored decode lease must be excluded from ended counts"
+        "Hello-restored decode lease must be excluded from ended counts"
     );
 
     // Converse: a normally issued pair's decode side DOES count on completion.
@@ -416,7 +416,7 @@ fn report_before_queued_dispatch_drains_seeds_row_on_completion_without_precreat
     });
     assert!(
         !holds_any(&store),
-        "GlnCp: frame_loads::tell must leave holds_any() false (no precreated rows)"
+        "frame_loads::tell must leave holds_any() false (no precreated rows)"
     );
 
     // Drain Dispatched: row is created with done == 0.
@@ -431,7 +431,7 @@ fn report_before_queued_dispatch_drains_seeds_row_on_completion_without_precreat
     assert_eq!(
         ended_on(&store, (w, 0), t0 + Duration::from_millis(5), publication),
         1,
-        "GlnCp: row created after tell() must be seeded from last_loads and count completion"
+        "row created after tell() must be seeded from last_loads and count completion"
     );
 
     // Removing the worker leaves zero zombie rows even if tell() runs again.
@@ -444,5 +444,491 @@ fn report_before_queued_dispatch_drains_seeds_row_on_completion_without_precreat
     assert!(
         !holds_any(&store),
         "tell() after removal must leave zero zombie rows"
+    );
+}
+
+#[test]
+fn completion_naming_wrong_worker_does_not_discount_booked_worker() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    assert!(tells(&store, &objects));
+    store.apply(least_load_doc(1, false)).expect("apply");
+    store.set_term(1);
+    let w1 = ready(
+        &store,
+        &objects,
+        "w-b1",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let w2 = ready(
+        &store,
+        &objects,
+        "w-b2",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let d1 = ready(
+        &store,
+        &objects,
+        "d-b1",
+        MODEL,
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let d2 = ready(
+        &store,
+        &objects,
+        "d-b2",
+        MODEL,
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let w1_url = objects.object_of(w1).expect("w1").url().to_owned();
+    let d1_url = objects.object_of(d1).expect("d1").url().to_owned();
+    let hand = Hand::new(GW);
+    let t0 = Instant::now();
+
+    store
+        .issue(single_record(&store, 1, w1, t0))
+        .expect("issue single");
+    dispatched(
+        &store,
+        &hand,
+        &a_dispatched(1),
+        t0 + Duration::from_millis(1),
+    )
+    .expect("disp w1");
+
+    let mut targets = Targets::new();
+    targets.push(Target {
+        id: w1,
+        pair: Some(Pair {
+            decode_id: d1,
+            decode_dp_rank: 0,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    });
+    let prefill = LeaseRecord {
+        lease: Lease {
+            id: LeaseId(2),
+            kind: LeaseKind::Credit,
+            side: Side::Prefill,
+            booked: w1,
+            generation: 1,
+            issued_micros: store.micros(t0),
+            tokens: 512,
+            ..Lease::default()
+        },
+        gateway: GW,
+        request: 2,
+        target: w1,
+        picked: PickRecord::of(&targets),
+        decode: Some(DecodeMark),
+        untold: false,
+        term: 1,
+        issued_at: t0,
+        dispatch_deadline: t0 + DISPATCH_TTL,
+        state: LeaseState::ISSUED,
+    };
+    let decode = DecodeSide {
+        target: d1,
+        picked: PickRecord::of_decodes(&targets),
+        session: Default::default(),
+        session_verdict: Default::default(),
+        state: LeaseState::ISSUED,
+        tokens: 512,
+        target_index: 0,
+        untold: false,
+    };
+    store.issue_pair(prefill, decode).expect("issue pair");
+    store.deciding(|world| {
+        world.spec().engine().decode_issued(
+            &decode.lease(&prefill.lease),
+            &Target {
+                id: d1,
+                ..Target::default()
+            },
+            || objects.lists_rank(d1, 0),
+        );
+    });
+    let d_disp = proto::Dispatched {
+        side: proto::Side::Decode.into(),
+        ..a_dispatched(2)
+    };
+    dispatched(&store, &hand, &d_disp, t0 + Duration::from_millis(1)).expect("disp d1");
+
+    let mut s_rep = one_rank_load(1, 0.1, 10.0);
+    s_rep.sampled_at = Some(t0 + Duration::from_millis(5));
+    s_rep.loads[0].sampled_at = Some(t0 + Duration::from_millis(5));
+    let mut d_rep = one_rank_load(1, 0.1, 10.0);
+    d_rep.sampled_at = Some(t0 + Duration::from_millis(5));
+    d_rep.loads[0].sampled_at = Some(t0 + Duration::from_millis(5));
+    let snap = LoadSnapshot::from_loads_for_test(vec![(w1_url, s_rep), (d1_url, d_rep)]);
+    let w1_pub = snap
+        .scored_for(objects.object_of(w1).expect("w1").as_ref())
+        .expect("w1 sample")
+        .0
+        .publication;
+    let d1_pub = snap
+        .scored_for(objects.object_of(d1).expect("d1").as_ref())
+        .expect("d1 sample")
+        .0
+        .publication;
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap, t0 + Duration::from_millis(6));
+    });
+
+    let mut bad_single = a_completed(1, w2);
+    bad_single.duration_micros = 10_000;
+    completed(&store, &hand, &bad_single).expect("complete wrong single");
+
+    let mut bad_decode = a_completed(2, d2);
+    bad_decode.side = proto::Side::Decode.into();
+    bad_decode.duration_micros = 10_000;
+    completed(&store, &hand, &bad_decode).expect("complete wrong decode");
+
+    assert_eq!(
+        ended_on(&store, (w1, 0), t0 + Duration::from_millis(5), w1_pub),
+        0,
+        "completion naming another worker must not discount the booked single worker"
+    );
+    assert_eq!(
+        ended_on(&store, (d1, 0), t0 + Duration::from_millis(5), d1_pub),
+        0,
+        "completion naming another worker must not discount the booked decode worker"
+    );
+}
+
+#[test]
+fn separately_issued_decode_dates_completion_from_decode_issue_time() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    assert!(tells(&store, &objects));
+    store.apply(least_load_doc(1, false)).expect("apply");
+    store.set_term(1);
+    let prefill_w = ready(
+        &store,
+        &objects,
+        "p-lat",
+        MODEL,
+        Role::Prefill,
+        WireModes::HTTP,
+    );
+    let decode_w = ready(
+        &store,
+        &objects,
+        "d-lat",
+        MODEL,
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let d_url = objects.object_of(decode_w).expect("d").url().to_owned();
+    let hand = Hand::new(GW);
+    let t0 = Instant::now();
+
+    let mut targets = Targets::new();
+    targets.push(Target {
+        id: prefill_w,
+        pair: Some(Pair {
+            decode_id: decode_w,
+            decode_dp_rank: 0,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    });
+    let pair_prefill = |id| LeaseRecord {
+        lease: Lease {
+            id: LeaseId(id),
+            kind: LeaseKind::Credit,
+            side: Side::Prefill,
+            booked: prefill_w,
+            generation: 1,
+            issued_micros: store.micros(t0),
+            tokens: 512,
+            ..Lease::default()
+        },
+        gateway: GW,
+        request: id,
+        target: prefill_w,
+        picked: PickRecord::of(&targets),
+        decode: Some(DecodeMark),
+        untold: false,
+        term: 1,
+        issued_at: t0,
+        dispatch_deadline: t0 + DISPATCH_TTL,
+        state: LeaseState::ISSUED,
+    };
+    let chosen_decode = || DecodeSide {
+        target: decode_w,
+        picked: PickRecord::of_decodes(&targets),
+        session: Default::default(),
+        session_verdict: Default::default(),
+        state: LeaseState::Chosen,
+        tokens: 512,
+        target_index: 0,
+        untold: false,
+    };
+    let issued_decode = || DecodeSide {
+        state: LeaseState::ISSUED,
+        ..chosen_decode()
+    };
+
+    for id in [1u64, 2] {
+        store
+            .issue_pair(pair_prefill(id), chosen_decode())
+            .expect("issue chosen pair");
+        let p_disp = proto::Dispatched {
+            side: proto::Side::Prefill.into(),
+            ..a_dispatched(id)
+        };
+        dispatched(&store, &hand, &p_disp, t0 + Duration::from_millis(1)).expect("disp prefill");
+        let decode_at = t0 + Duration::from_millis(100);
+        store
+            .issue_decided_decode(GW, LeaseId(id), issued_decode(), decode_at, |lease| {
+                store.deciding(|world| {
+                    let issued = Lease {
+                        issued_micros: world.micros(decode_at),
+                        ..*lease
+                    };
+                    world.spec().engine().decode_issued(
+                        &issued,
+                        &Target {
+                            id: decode_w,
+                            ..Target::default()
+                        },
+                        || objects.lists_rank(decode_w, 0),
+                    );
+                });
+            })
+            .expect("issue decode at 100 ms");
+        let d_disp = proto::Dispatched {
+            side: proto::Side::Decode.into(),
+            ..a_dispatched(id)
+        };
+        dispatched(&store, &hand, &d_disp, t0 + Duration::from_millis(101)).expect("disp decode");
+    }
+
+    let snap = snap_for(&d_url, 2, t0 + Duration::from_millis(105));
+    let d_pub = snap
+        .scored_for(objects.object_of(decode_w).expect("d").as_ref())
+        .expect("d sample")
+        .0
+        .publication;
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap, t0 + Duration::from_millis(106));
+    });
+
+    // Issued at 100 ms, duration 20 ms -> ended at 120 ms > 106 ms: must count 1.
+    let mut c1 = a_completed(1, decode_w);
+    c1.side = proto::Side::Decode.into();
+    c1.duration_micros = 20_000;
+    completed(&store, &hand, &c1).expect("complete decode 1");
+    assert_eq!(
+        ended_on(
+            &store,
+            (decode_w, 0),
+            t0 + Duration::from_millis(105),
+            d_pub
+        ),
+        1,
+        "separately issued decode must date completion from decode issue time"
+    );
+
+    // Converse: issued at 100 ms, duration 5 ms -> ended at 105 ms <= 106 ms: must not count.
+    let mut c2 = a_completed(2, decode_w);
+    c2.side = proto::Side::Decode.into();
+    c2.duration_micros = 5_000;
+    completed(&store, &hand, &c2).expect("complete decode 2");
+    assert_eq!(
+        ended_on(
+            &store,
+            (decode_w, 0),
+            t0 + Duration::from_millis(105),
+            d_pub
+        ),
+        1,
+        "decode whose conservative end precedes report observation must not count"
+    );
+}
+
+#[test]
+fn completion_racing_newer_load_publication_reconciles_row_before_counting() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    assert!(tells(&store, &objects));
+    store.apply(least_load_doc(1, false)).expect("apply");
+    store.set_term(1);
+    let w = ready(
+        &store,
+        &objects,
+        "w-race",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let url = objects.object_of(w).expect("w").url().to_owned();
+    let hand = Hand::new(GW);
+    let t0 = Instant::now();
+
+    store.issue(single_record(&store, 1, w, t0)).expect("issue");
+    dispatched(
+        &store,
+        &hand,
+        &a_dispatched(1),
+        t0 + Duration::from_millis(10),
+    )
+    .expect("disp");
+
+    let snap1 = snap_for(&url, 1, t0 + Duration::from_millis(5));
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap1, t0 + Duration::from_millis(6));
+    });
+
+    // Expose a newer publication in last_loads before tell()'s rank loop reaches w.
+    let snap2 = snap_for(&url, 1, t0 + Duration::from_millis(15));
+    let pub2 = snap2
+        .scored_for(objects.object_of(w).expect("w").as_ref())
+        .expect("sample")
+        .0
+        .publication;
+    objects.last_loads.store(Some(Arc::clone(&snap2)));
+
+    let mut done = a_completed(1, w);
+    done.duration_micros = 25_000;
+    completed(&store, &hand, &done).expect("complete racing tell");
+
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap2, t0 + Duration::from_millis(16));
+    });
+    assert_eq!(
+        ended_on(&store, (w, 0), t0 + Duration::from_millis(15), pub2),
+        1,
+        "completion racing a newer load publication must survive tell() updating the row"
+    );
+}
+
+#[tokio::test]
+async fn unrelated_worker_publication_keeps_queued_dispatch_observation_instant() {
+    use smg_worker::{
+        common_proto::EngineLoad, load::monitor::WorkerMonitor, test_support::LoadReaders,
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    assert!(tells(&store, &objects));
+    store.apply(least_load_doc(1, true)).expect("apply");
+    store.set_term(1);
+    let wa = ready(
+        &store,
+        &objects,
+        "w-qa",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let wb = ready(
+        &store,
+        &objects,
+        "w-qb",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let wc = ready(
+        &store,
+        &objects,
+        "w-qc",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let obj_a = objects.object_of(wa).expect("wa");
+    let obj_b = objects.object_of(wb).expect("wb");
+    let obj_c = objects.object_of(wc).expect("wc");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(objects.registry()),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let hand = Hand::new(GW);
+    let t0 = Instant::now();
+
+    store
+        .issue(single_record(&store, 1, wa, t0))
+        .expect("issue wa");
+    store
+        .issue(single_record(&store, 2, wc, t0))
+        .expect("issue wc");
+    let mut work = store.at_work();
+    work.work();
+    dispatched(&store, &hand, &a_dispatched(1), t0 + Duration::from_secs(2)).expect("disp wa");
+    dispatched(&store, &hand, &a_dispatched(2), t0 + Duration::from_secs(2)).expect("disp wc");
+
+    let busy = EngineLoad {
+        running_requests: 1,
+        ..EngineLoad::default()
+    };
+    // Workers A and C publish first (at ~6 s) before their tally rows exist.
+    monitor.apply_pushed_load(&obj_a, 0, &busy, t0 + Duration::from_secs(6));
+    monitor.apply_pushed_load(&obj_c, 0, &busy, t0 + Duration::from_secs(6));
+    monitor.flush_pushed_for_test();
+    let snap_ac = monitor.load_snapshot();
+    let pub_a = snap_ac.scored_for(obj_a.as_ref()).expect("a").0.publication;
+    let pub_c = snap_ac.scored_for(obj_c.as_ref()).expect("c").0.publication;
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap_ac, t0 + Duration::from_secs(6));
+    });
+
+    // Unrelated worker B publishes later at 16 s while A and C keep their publications.
+    monitor.apply_pushed_load(&obj_b, 0, &busy, t0 + Duration::from_secs(16));
+    monitor.flush_pushed_for_test();
+    let snap_abc = monitor.load_snapshot();
+    assert_eq!(
+        snap_abc
+            .scored_for(obj_a.as_ref())
+            .expect("a kept")
+            .0
+            .publication,
+        pub_a
+    );
+    assert_eq!(
+        snap_abc.published_at_for(obj_a.as_ref()),
+        snap_ac.published_at_for(obj_a.as_ref()),
+        "unrelated publish must keep worker A's snapshot observation instant"
+    );
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap_abc, t0 + Duration::from_secs(16));
+    });
+
+    // Drain Dispatched: A is lazily seeded on Completed; C is seeded by a subsequent tell().
+    work.apply();
+    let mut done_a = a_completed(1, wa);
+    done_a.duration_micros = 10_000_000;
+    completed(&store, &hand, &done_a).expect("complete wa");
+
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap_abc, t0 + Duration::from_secs(16));
+    });
+    let mut done_c = a_completed(2, wc);
+    done_c.duration_micros = 10_000_000;
+    completed(&store, &hand, &done_c).expect("complete wc");
+    work.rest();
+    monitor.stop().await;
+
+    assert_eq!(
+        ended_on(&store, (wa, 0), t0 + Duration::from_secs(6), pub_a),
+        1,
+        "unrelated worker publication must not overwrite A's earlier observation instant"
+    );
+    assert_eq!(
+        ended_on(&store, (wc, 0), t0 + Duration::from_secs(6), pub_c),
+        1,
+        "tell() loop after row creation must also keep C's earlier observation instant"
     );
 }

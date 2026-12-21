@@ -3,7 +3,6 @@ use std::{
     time::Instant,
 };
 
-use super::frame_loads;
 use crate::{
     engine::{
         decision::{Decision, Pair, Target},
@@ -18,8 +17,7 @@ use crate::{
         view::WorkerId,
     },
     store::{DecodeSide, LeaseState, MemoryStore, Sides, StoreSnapshot},
-    tracking::lease::{Dispatch, Lease, LeaseId, Outcome, Said, Side, TransportClass},
-    worker_host::{Members, Objects},
+    tracking::lease::{Dispatch, Lease, LeaseId, Said, Side},
 };
 
 /// Returns `true` where a stage's call panicked and was held, for the first of a streak. It runs
@@ -209,46 +207,6 @@ fn stood_on(found: &Sides) -> Target {
         dp_rank,
         pair,
         ..Target::default()
-    }
-}
-
-pub(crate) fn count_ended(
-    store: &MemoryStore,
-    world: &StoreSnapshot,
-    objects: &Objects<Members>,
-    found: &Sides,
-    outcome: &Outcome,
-) {
-    if outcome.class != TransportClass::Ok || !matches!(outcome.side, Side::Single | Side::Decode) {
-        return;
-    }
-    let on = stood_on(found);
-    let (picked, went) = match (found.decode, on.pair) {
-        (Some(d), Some(p)) if outcome.side == Side::Decode => {
-            (d.picked, (p.decode_id, p.decode_dp_rank))
-        }
-        _ => (found.record.picked, (on.id, on.dp_rank)),
-    };
-    let skip = picked.untaken() || picked.restored();
-    let (Some((_, LeaseState::Dispatched { at })), false) = (found.side(outcome.side), skip) else {
-        return;
-    };
-    let span = u64::from(outcome.duration_micros);
-    let record = |w: &StoreSnapshot| {
-        let (sent, ended) = (
-            w.micros(at),
-            w.micros(found.record.issued_at).saturating_add(span),
-        );
-        let mut seeded = None;
-        let mut seed = || *seeded.get_or_insert_with(|| frame_loads::seed_rank(w, objects, went));
-        for (count, delay) in w.spec().engine().counting_ended() {
-            count.completed(went, sent, ended, delay, &mut seed);
-        }
-    };
-    if world.front().still_in_force() {
-        record(world);
-    } else {
-        store.with_snapshot(record);
     }
 }
 

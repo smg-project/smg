@@ -112,6 +112,7 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    /// `each` must not read the holder: the objects stay read-locked across every call.
     #[cfg(feature = "controller")]
     pub(crate) fn each_object(&self, mut each: impl FnMut(WorkerId, &dyn Worker)) {
         for (&id, (_, laid)) in &self.held.read().objects {

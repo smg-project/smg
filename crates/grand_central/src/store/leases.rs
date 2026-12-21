@@ -48,13 +48,26 @@ impl LeaseState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickExtra {
+    Stated(Overlap),
+    #[cfg(feature = "controller")]
+    After([u8; 4]),
+}
+
+impl Default for PickExtra {
+    fn default() -> Self {
+        Self::Stated(Overlap::NONE)
+    }
+}
+
 /// Kept inline: a record is filed inside a decision's clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PickRecord {
     /// `WorkerId(0)` is no target.
     rest: [WorkerId; MAX_TARGETS - 1],
     ranks: [u16; MAX_TARGETS],
-    stated: Overlap,
+    stated: PickExtra,
     /// The marks are a bit each, in one byte, so the record stays 40 bytes.
     #[cfg(feature = "controller")]
     marks: u8,
@@ -67,8 +80,6 @@ impl PickRecord {
     const UNTAKEN: u8 = 1 << 1;
     #[cfg(feature = "controller")]
     const ISSUE_COUNTED: u8 = 1 << 2;
-    #[cfg(feature = "controller")]
-    const RESTORED: u8 = 1 << 3;
 
     /// What a record keeps of the pick `targets`.
     pub fn of(targets: &Targets) -> Self {
@@ -96,18 +107,6 @@ impl PickRecord {
     #[cfg(feature = "controller")]
     pub(crate) const fn untaken(&self) -> bool {
         self.marks & Self::UNTAKEN != 0
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) const fn restored(&self) -> bool {
-        self.marks & Self::RESTORED != 0
-    }
-
-    #[cfg(feature = "controller")]
-    #[must_use]
-    pub(crate) const fn as_restored(mut self) -> Self {
-        self.marks |= Self::RESTORED;
-        self
     }
 
     #[cfg(feature = "controller")]
@@ -150,7 +149,7 @@ impl PickRecord {
     #[cfg(feature = "controller")]
     #[must_use]
     pub(crate) fn stating(mut self, stated: Overlap) -> Self {
-        self.stated = stated;
+        self.stated = PickExtra::Stated(stated);
         self
     }
 
@@ -163,6 +162,35 @@ impl PickRecord {
         // A side books the pick's first target at its issue: the others stand behind it.
         let id = *self.rest.get(place.checked_sub(1)?)?;
         (id != WorkerId(0)).then_some((id, rank))
+    }
+}
+
+#[cfg(feature = "controller")]
+impl PickRecord {
+    const RESTORED: u8 = 1 << 3;
+
+    pub(crate) const fn restored(&self) -> bool {
+        self.marks & Self::RESTORED != 0
+    }
+
+    #[must_use]
+    pub(crate) const fn as_restored(mut self) -> Self {
+        self.marks |= Self::RESTORED;
+        self
+    }
+
+    pub(crate) const fn issued_after(&self) -> u64 {
+        let PickExtra::After(bytes) = self.stated else {
+            return 0;
+        };
+        u32::from_le_bytes(bytes) as u64
+    }
+
+    pub(crate) fn set_issued_after(&mut self, from: Instant, at: Instant) {
+        let micros = at.saturating_duration_since(from).as_micros();
+        if micros != 0 {
+            self.stated = PickExtra::After(u32::try_from(micros).unwrap_or(u32::MAX).to_le_bytes());
+        }
     }
 }
 
@@ -534,7 +562,13 @@ impl Sides {
 
     #[inline]
     fn stating(&self, said: Said) -> Option<Decision> {
-        let stated = self.record.picked.stated;
+        #[cfg(feature = "controller")]
+        let stated = match self.record.picked.stated {
+            PickExtra::Stated(stated) => stated,
+            PickExtra::After(_) => Overlap::NONE,
+        };
+        #[cfg(not(feature = "controller"))]
+        let PickExtra::Stated(stated) = self.record.picked.stated;
         let holds = stated.blocks != 0 && !self.record.untold;
         let reads = holds
             && (matches!(said, Said::Dispatched(..))

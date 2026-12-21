@@ -7,7 +7,7 @@ use std::{
 use super::*;
 
 fn read(row: &RankCredit, through: u64, publication: u64) -> (u32, u32) {
-    let ended = row.release_counting(through, publication);
+    let ended = row.release_counting(through, publication, 0);
     (ended, row.sent_now().requests)
 }
 

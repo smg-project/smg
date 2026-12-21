@@ -208,14 +208,15 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
                 .next()
                 .expect("count");
             let tally = count.credits().tally.load();
-            tally
-                .get(&rank)
-                .expect("row")
-                .release_counting(world.micros(through_at), publication)
+            tally.get(&rank).expect("row").release_counting(
+                world.micros(through_at),
+                publication,
+                0,
+            )
         })
     };
 
-    // GlnCn case 1: partial aggregate report omitting rank 1 (loads.len() == 1 < stated_ranks == 2).
+    // Case 1: partial aggregate report omitting rank 1 (loads.len() == 1 < stated_ranks == 2).
     let partial_omitted = LoadSnapshot::from_loads_for_test(vec![(
         url.clone(),
         WorkerLoadResponse {
@@ -246,19 +247,19 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
             .expect("count");
         count.completed(
             rank,
-            sent_micros,
-            world.micros(t0 + Duration::from_millis(15)),
+            (sent_micros, world.micros(t0 + Duration::from_millis(15))),
             delay,
-            || None,
+            None,
+            || 0,
         );
     });
     assert_eq!(
         ended_count(t0 + Duration::from_millis(10), p1),
         0,
-        "GlnCn: omitted rank in partial aggregate report must disable completion deduction"
+        "omitted rank in partial aggregate report must disable completion deduction"
     );
 
-    // GlnCn case 2: partial aggregate report with rank 1 verdict_excluded.
+    // Case 2: partial aggregate report with rank 1 verdict_excluded.
     let partial_excluded = LoadSnapshot::from_loads_for_test(vec![(
         url.clone(),
         WorkerLoadResponse {
@@ -298,19 +299,19 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
             .expect("count");
         count.completed(
             rank,
-            sent_micros,
-            world.micros(t0 + Duration::from_millis(25)),
+            (sent_micros, world.micros(t0 + Duration::from_millis(25))),
             delay,
-            || None,
+            None,
+            || 0,
         );
     });
     assert_eq!(
         ended_count(t0 + Duration::from_millis(20), p2),
         0,
-        "GlnCn: verdict_excluded rank must disable completion deduction"
+        "verdict_excluded rank must disable completion deduction"
     );
 
-    // Complete 2-rank report with distinct per-rank timestamps uses the oldest rank timestamp (GlkQD).
+    // Complete 2-rank report with distinct per-rank timestamps uses the oldest rank timestamp.
     let older = t0 + Duration::from_millis(30);
     let newer = t0 + Duration::from_millis(35);
     let complete = LoadSnapshot::from_loads_for_test(vec![(
@@ -347,18 +348,21 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
         // Sent after older rank sample (32 ms > 30 ms): must NOT count.
         count.completed(
             rank,
-            world.micros(t0 + Duration::from_millis(32)),
-            world.micros(t0 + Duration::from_millis(40)),
+            (
+                world.micros(t0 + Duration::from_millis(32)),
+                world.micros(t0 + Duration::from_millis(40)),
+            ),
             delay,
-            || None,
+            None,
+            || 0,
         );
         // Sent at/before older rank sample (8 ms <= 30 ms): MUST count.
         count.completed(
             rank,
-            sent_micros,
-            world.micros(t0 + Duration::from_millis(40)),
+            (sent_micros, world.micros(t0 + Duration::from_millis(40))),
             delay,
-            || None,
+            None,
+            || 0,
         );
     });
     assert_eq!(

@@ -285,7 +285,7 @@ pub struct Objects<G> {
     #[cfg(feature = "in-process")]
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
     #[cfg(feature = "controller")]
-    pub(crate) last_loads: ArcSwapOption<(Arc<LoadSnapshot>, Instant)>,
+    pub(crate) last_loads: ArcSwapOption<LoadSnapshot>,
 }
 
 impl<G> fmt::Debug for Objects<G> {

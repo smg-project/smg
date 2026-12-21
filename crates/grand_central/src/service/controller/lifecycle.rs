@@ -115,7 +115,7 @@ pub(crate) fn tells(store: &MemoryStore, objects: &Arc<Objects<Members>>) -> boo
     let objects = Arc::clone(objects);
     store.tell_through(move |store, world, found, said, by| {
         if let Said::Completed(outcome) = &said {
-            lease_words::count_ended(store, world, &objects, found, outcome);
+            super::frame_loads::completed(store, world, &objects, found, outcome);
         }
         told(store, world, found, said, by, |id, rank| {
             objects.lists_rank(id, rank)

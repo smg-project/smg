@@ -131,7 +131,7 @@ fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_dec
     assert_eq!(
         pair_scores,
         [1.0, 0.0],
-        "GlnCl pair: unrelated DecodeKv must not disable ended credit for unmeasured decoders"
+        "pair: unrelated DecodeKv must not disable ended credit for unmeasured decoders"
     );
 
     let mut walk_scores = [0.0f32; 3];
@@ -139,7 +139,7 @@ fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_dec
     assert_eq!(
         walk_scores,
         [1.0, 0.0, 0.0],
-        "GlnCl walk: unrelated DecodeKv must not disable ended credit for unmeasured decoders"
+        "walk: unrelated DecodeKv must not disable ended credit for unmeasured decoders"
     );
 
     // Role::Single pool with a DecodeKv view present must still credit ended requests.
@@ -169,7 +169,7 @@ fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_dec
     assert_eq!(
         walk_scores,
         [1.0, 0.0, 1.0],
-        "GlnCl mixed pool: fallback to count-only must credit ended requests on every candidate"
+        "mixed pool: fallback to count-only must credit ended requests on every candidate"
     );
 
     // Converse: an all-measured decode pool stays in KV mode and does not subtract ended requests.
@@ -201,7 +201,7 @@ fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_dec
 
 #[test]
 fn queued_decode_without_uncached_tokens_subtracts_ended_from_queued() {
-    // GlkU9: decoder A reports R=4, Q=2 with 2 ended (holds 4); decoder B reports R=4, Q=1 (holds 5).
+    // Decoder A reports R=4, Q=2 with 2 ended (holds 4); decoder B reports R=4, Q=1 (holds 5).
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
     let dec_a = row_with(0, Role::Decode, 4, 2, 4);
     let dec_b = row_with(1, Role::Decode, 4, 1, 5);
@@ -218,7 +218,7 @@ fn queued_decode_without_uncached_tokens_subtracts_ended_from_queued() {
     assert_eq!(
         pair_scores,
         [1.0, 0.0],
-        "GlkU9 pair: decode with waiting_uncached_tokens==0 must subtract min(ended, queued)"
+        "pair: decode with waiting_uncached_tokens==0 must subtract min(ended, queued)"
     );
 
     let mut walk_scores = [0.0f32; 3];
@@ -231,7 +231,7 @@ fn queued_decode_without_uncached_tokens_subtracts_ended_from_queued() {
     assert_eq!(
         walk_scores,
         [1.0, 0.0, 0.0],
-        "GlkU9 walk: decode with waiting_uncached_tokens==0 must subtract min(ended, queued)"
+        "walk: decode with waiting_uncached_tokens==0 must subtract min(ended, queued)"
     );
 
     // When ended > queued, remaining ends reduce running too: R=4, Q=2, ended=3 -> total 3 vs 4.
@@ -281,5 +281,118 @@ fn queued_decode_without_uncached_tokens_subtracts_ended_from_queued() {
         pair_scores,
         [0.0, 1.0],
         "Role::Single absorbs ended <= queued into the queue without reducing queued"
+    );
+}
+
+#[test]
+fn raising_report_delay_on_reload_rejects_earlier_zero_delay_deduction_before_next_tell() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec, API_VERSION},
+        engine::{
+            decision::Target,
+            view::{Constraints, PoolFacts},
+            Scratch,
+        },
+        tracking::lease::Side,
+    };
+
+    let doc_with = |generation: u64, delay_ms: Option<u32>| {
+        let mut profile = serde_json::json!({
+            "score": ["least-load"],
+            "pick": "best",
+        });
+        if let Some(delay) = delay_ms {
+            profile["sent_report_delay_ms"] = serde_json::json!(delay);
+        }
+        let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": API_VERSION,
+            "generation": generation,
+            "profiles": { "p": profile },
+            "admissions": {
+                "batch": {
+                    "load_limits": {
+                        "single": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
+                    }
+                }
+            },
+            "bindings": [{ "profile": "p", "admission": "batch" }]
+        }))
+        .expect("valid spec");
+        AppliedSpec::validate(&spec).expect("valid")
+    };
+
+    let gen1 = doc_with(1, None);
+    let a = row_with(0, Role::Single, 2, 0, 0);
+    let b = row_with(1, Role::Single, 1, 0, 0);
+    let (count1, delay1) = gen1.engine().counting_ended().next().expect("gen1 count");
+    assert_eq!(delay1, 0);
+    for _ in 0..2 {
+        count1.dispatched(
+            &Lease {
+                issued_micros: 8_000,
+                tokens: 1_024,
+                ..Lease::default()
+            },
+            &Target {
+                id: a.id,
+                dp_rank: a.dp_rank,
+                ..Target::default()
+            },
+            Side::Single,
+            0,
+            || true,
+        );
+    }
+    count1.reported((a.id, a.dp_rank), a.load_publication, || 10_000, 0, 10_100);
+    count1.completed((a.id, a.dp_rank), (8_000, 10_500), 0, None, || 0);
+    count1.completed((a.id, a.dp_rank), (8_000, 10_500), 0, None, || 0);
+
+    let facts = RequestFacts {
+        now_micros: 10_600,
+        ..RequestFacts::default()
+    };
+    let mut scratch = Scratch::default();
+    let pick1 = gen1
+        .engine()
+        .decide(
+            &facts,
+            &PoolFacts::default(),
+            &[a, b],
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("gen1 pick")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_eq!(pick1, a.id, "under 0 ms delay, 2 ended on A beats B");
+
+    // Reload raising sent_report_delay_ms to 5 ms reuses the tally via go_on without any tell().
+    let mut gen2 = doc_with(2, Some(5));
+    gen2.keep_from(&gen1);
+    let pick2 = gen2
+        .engine()
+        .decide(
+            &facts,
+            &PoolFacts::default(),
+            &[a, b],
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("gen2 pick")
+        .targets
+        .first()
+        .expect("target")
+        .id;
+    assert_eq!(
+        pick2, b.id,
+        "raising report delay on reload must reject earlier zero-delay deductions before next tell"
     );
 }
