@@ -1568,64 +1568,64 @@ fn widest_decode_short_of_reads_no_worker_for_custom_reported_window_source() {
 fn widest_decode_short_of_suppresses_permanent_refusal_on_multi_runtime_window_race() {
     use std::sync::atomic::AtomicBool;
 
-    let registry = Arc::new(WorkerRegistry::new());
-    let reads = Arc::new(AtomicUsize::new(0));
-    registry
-        .register(Arc::new(build_worker(
-            "grpc://127.0.0.1:58001",
-            WorkerType::Prefill,
-            RuntimeType::Vllm,
-            ConnectionMode::Grpc,
-            None,
-            &[],
-        )))
-        .expect("register vllm prefill");
-    let vllm_decode = Arc::new(CustomReportedWorker {
-        inner: build_worker(
-            "grpc://127.0.0.1:58002",
-            WorkerType::Decode,
-            RuntimeType::Vllm,
-            ConnectionMode::Grpc,
-            None,
-            &[],
-        ),
-        window: ReportedWindow::default(),
-        reads: Arc::clone(&reads),
-    });
-    registry
-        .register(Arc::clone(&vllm_decode) as Arc<dyn Worker>)
-        .expect("register vllm decode");
-    registry
-        .register(Arc::new(build_worker(
-            "grpc://127.0.0.1:58003",
-            WorkerType::Prefill,
-            RuntimeType::TokenSpeed,
-            ConnectionMode::Grpc,
-            None,
-            &[],
-        )))
-        .expect("register tokenspeed prefill");
-    let ts_decode = Arc::new(CustomReportedWorker {
-        inner: build_worker(
-            "grpc://127.0.0.1:58004",
-            WorkerType::Decode,
-            RuntimeType::TokenSpeed,
-            ConnectionMode::Grpc,
-            None,
-            &[],
-        ),
-        window: ReportedWindow::default(),
-        reads: Arc::clone(&reads),
-    });
-    registry
-        .register(Arc::clone(&ts_decode) as Arc<dyn Worker>)
-        .expect("register tokenspeed decode");
-
-    let stage = pd_stage(Arc::clone(&registry), PdPairingMode::Lenient);
-    for (first_rt, narrow, wide) in [
-        (RuntimeType::Vllm, &vllm_decode, &ts_decode),
-        (RuntimeType::TokenSpeed, &ts_decode, &vllm_decode),
+    for (first_rt, second_rt) in [
+        (RuntimeType::Vllm, RuntimeType::TokenSpeed),
+        (RuntimeType::TokenSpeed, RuntimeType::Vllm),
     ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let reads = Arc::new(AtomicUsize::new(0));
+        registry
+            .register(Arc::new(build_worker(
+                "grpc://127.0.0.1:58001",
+                WorkerType::Prefill,
+                first_rt,
+                ConnectionMode::Grpc,
+                None,
+                &[],
+            )))
+            .expect("register first prefill");
+        let narrow = Arc::new(CustomReportedWorker {
+            inner: build_worker(
+                "grpc://127.0.0.1:58002",
+                WorkerType::Decode,
+                first_rt,
+                ConnectionMode::Grpc,
+                None,
+                &[],
+            ),
+            window: ReportedWindow::default(),
+            reads: Arc::clone(&reads),
+        });
+        registry
+            .register(Arc::clone(&narrow) as Arc<dyn Worker>)
+            .expect("register narrow decode first");
+        registry
+            .register(Arc::new(build_worker(
+                "grpc://127.0.0.1:58003",
+                WorkerType::Prefill,
+                second_rt,
+                ConnectionMode::Grpc,
+                None,
+                &[],
+            )))
+            .expect("register second prefill");
+        let wide = Arc::new(CustomReportedWorker {
+            inner: build_worker(
+                "grpc://127.0.0.1:58004",
+                WorkerType::Decode,
+                second_rt,
+                ConnectionMode::Grpc,
+                None,
+                &[],
+            ),
+            window: ReportedWindow::default(),
+            reads: Arc::clone(&reads),
+        });
+        registry
+            .register(Arc::clone(&wide) as Arc<dyn Worker>)
+            .expect("register wide decode second");
+
+        let stage = pd_stage(Arc::clone(&registry), PdPairingMode::Lenient);
         narrow.window.set(4);
         wide.window.set(8);
         let moved = AtomicBool::new(false);
@@ -1639,6 +1639,123 @@ fn widest_decode_short_of_suppresses_permanent_refusal_on_multi_runtime_window_r
         assert_eq!(
             result, None,
             "widen-then-shrink across runtimes starting at {first_rt:?} must not return permanent 400"
+        );
+        assert!(
+            moved.load(Ordering::SeqCst),
+            "no race was injected at {first_rt:?}"
+        );
+    }
+}
+
+#[test]
+fn widest_decode_short_of_ignores_inflight_unsupported_runtime_move_when_supported_exists() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    for trtllm_first in [false, true] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let trt_only = Arc::new(WorkerRegistry::new());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let vllm_prefill: Arc<dyn Worker> = Arc::new(build_worker(
+            "grpc://127.0.0.1:58101",
+            WorkerType::Prefill,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        ));
+        let vllm_decode: Arc<dyn Worker> = Arc::new(build_worker(
+            "grpc://127.0.0.1:58102",
+            WorkerType::Decode,
+            RuntimeType::Vllm,
+            ConnectionMode::Grpc,
+            None,
+            &[("max_running_requests", "4")],
+        ));
+        let trt_prefill: Arc<dyn Worker> = Arc::new(build_worker(
+            "grpc://127.0.0.1:58103",
+            WorkerType::Prefill,
+            RuntimeType::Trtllm,
+            ConnectionMode::Grpc,
+            None,
+            &[],
+        ));
+        let trt_decode = Arc::new(CustomReportedWorker {
+            inner: build_worker(
+                "grpc://127.0.0.1:58104",
+                WorkerType::Decode,
+                RuntimeType::Trtllm,
+                ConnectionMode::Grpc,
+                None,
+                &[],
+            ),
+            window: ReportedWindow::default(),
+            reads: Arc::clone(&reads),
+        });
+        trt_decode.window.set(4);
+
+        let rx = trt_decode.window.moves();
+        let held = rx.borrow();
+        let trt_bg = Arc::clone(&trt_decode);
+        let writer = thread::spawn(move || {
+            trt_bg.window.set(8);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while trt_decode.window.get() != Some(8) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let observed = trt_decode.window.get();
+
+        let workers = if trtllm_first {
+            [
+                Arc::clone(&trt_prefill),
+                Arc::clone(&trt_decode) as Arc<dyn Worker>,
+                vllm_prefill,
+                vllm_decode,
+            ]
+        } else {
+            [
+                vllm_prefill,
+                vllm_decode,
+                Arc::clone(&trt_prefill),
+                Arc::clone(&trt_decode) as Arc<dyn Worker>,
+            ]
+        };
+        for worker in workers {
+            registry.register(worker).expect("register mixed worker");
+        }
+        trt_only
+            .register(trt_prefill)
+            .expect("register trtllm prefill");
+        trt_only
+            .register(Arc::clone(&trt_decode) as Arc<dyn Worker>)
+            .expect("register trtllm decode");
+
+        let stage = pd_stage(Arc::clone(&registry), PdPairingMode::Lenient);
+        let trt_only_stage = pd_stage(Arc::clone(&trt_only), PdPairingMode::Lenient);
+        let mixed_result = stage.widest_decode_short_of(MODEL, None, |_| 5);
+        let inflight_only = trt_only_stage.widest_decode_short_of(MODEL, None, |_| 5);
+
+        drop(held);
+        writer.join().expect("trtllm window writer thread");
+
+        assert_eq!(observed, Some(8));
+        assert_eq!(
+            mixed_result,
+            Some((5, 4)),
+            "in-flight unsupported TRT-LLM move must not suppress vLLM 400 (trtllm_first={trtllm_first})"
+        );
+        assert_eq!(
+            inflight_only, None,
+            "unsupported-only fleet must still suppress 400 while its own move is in flight"
+        );
+        trt_decode.window.set(4);
+        assert_eq!(
+            trt_only_stage.widest_decode_short_of(MODEL, None, |_| 5),
+            Some((5, 4)),
+            "unsupported-only fleet must still refuse once settled"
         );
     }
 }

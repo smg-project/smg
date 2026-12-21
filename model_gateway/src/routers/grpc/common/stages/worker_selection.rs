@@ -324,41 +324,20 @@ impl WorkerSelectionStage {
                 (rooms > window).then_some((rooms, window))
             }
             None => {
-                let (mut any_supported, mut unsupported_fits) = (false, false);
-                let (mut supported, mut unsupported) = (None, None);
-                for (runtime, bound) in routing.grpc_decode_windows(mode)? {
-                    let is_supported = PdProtocol::for_runtime(runtime).is_some();
-                    any_supported |= is_supported;
-                    if (any_supported && !is_supported) || (!is_supported && unsupported_fits) {
-                        continue;
+                let mut widest: Option<(usize, usize)> = None;
+                for (runtime, bound) in
+                    routing.grpc_decode_windows(mode, |rt| PdProtocol::for_runtime(rt).is_some())?
+                {
+                    let window = usize::from(bound.bounded()?);
+                    let rooms = rooms_on(runtime);
+                    if rooms <= window {
+                        return None;
                     }
-                    let narrow = bound.bounded().map(usize::from).and_then(|w| {
-                        let r = rooms_on(runtime);
-                        (r > w).then_some((r, w))
-                    });
-                    let Some((rooms, window)) = narrow else {
-                        if is_supported {
-                            return None;
-                        }
-                        unsupported_fits = true;
-                        continue;
-                    };
-                    let widest = if is_supported {
-                        &mut supported
-                    } else {
-                        &mut unsupported
-                    };
                     if widest.is_none_or(|(n, w)| window > w || (window == w && rooms < n)) {
-                        *widest = Some((rooms, window));
+                        widest = Some((rooms, window));
                     }
                 }
-                if any_supported {
-                    supported
-                } else if unsupported_fits {
-                    None
-                } else {
-                    unsupported
-                }
+                widest
             }
         }
     }
