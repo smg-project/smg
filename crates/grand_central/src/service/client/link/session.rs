@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     mem,
     ops::Deref,
+    panic::resume_unwind,
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -33,7 +34,7 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::admission::put_out::Mark,
+        framework::{admission::put_out::Mark, contained},
         in_process::{
             overlap::{ModelBlockSizes, ToldBlockSizes},
             DigestInForce, Waiter,
@@ -465,6 +466,11 @@ impl Shared {
         };
         // The line's buffer is freed outside the lock.
         drop(line);
+        // Notify before spawning readers; close the session if a waker panics.
+        if let Some(panic) = wakes.flush() {
+            contained(|| Self::end(self.state.lock(), session, Error::LinkEnded));
+            resume_unwind(panic);
+        }
         Some([
             self.reader(
                 session,

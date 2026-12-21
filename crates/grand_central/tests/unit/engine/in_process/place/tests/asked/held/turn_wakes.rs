@@ -1,6 +1,6 @@
 use std::{
     future::Future,
-    panic::{catch_unwind, panic_any, AssertUnwindSafe},
+    panic::{catch_unwind, panic_any, resume_unwind, AssertUnwindSafe},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -12,7 +12,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::runtime::Builder;
+use tokio::{runtime::Builder, sync::mpsc::unbounded_channel, task::yield_now};
 
 use super::*;
 
@@ -81,10 +81,15 @@ fn run_bounded(what: &'static str, body: impl FnOnce() + Send + 'static) {
         body();
         let _ = done_tx.send(());
     });
-    done_rx
-        .recv_timeout(Duration::from_secs(15))
-        .unwrap_or_else(|err| panic!("{what} must not deadlock on synchronous waker: {err}"));
-    runner.join().expect("runner thread exits cleanly");
+    match done_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("{what} must not deadlock on synchronous waker");
+        }
+    }
+    if let Err(payload) = runner.join() {
+        resume_unwind(payload);
+    }
 }
 
 fn block_in_thread<F>(what: &'static str, make: impl FnOnce() -> F + Send + 'static)
@@ -209,6 +214,8 @@ fn synchronous_waker_dropping_turn_future_during_credit_grant_does_not_deadlock(
     });
 }
 
+/// Direct `Link` lock-discipline check bypassing `tickets.asked.file`: production `asked.rs`
+/// callers only file fresh waiters without a registered waker.
 #[test]
 fn synchronous_waker_reentering_shared_state_during_file_waiter_paths_does_not_deadlock() {
     block_in_thread("file_waiter and file_waiter_for_credit", || async {
@@ -322,6 +329,7 @@ fn panicking_waker_batch_notifies_every_waiter_outside_lock_and_resumes_first_pa
         }))
         .expect_err("first waker panic must resume");
         assert_eq!(err.downcast_ref::<&str>(), Some(&"first link waker panic"));
+        assert!(!host.link.stands(), "session closed before resuming panic");
         assert!(p1.ran.load(Ordering::SeqCst), "first waker ran");
         assert!(p2.ran.load(Ordering::SeqCst), "second waker ran");
         assert!(check3.woke.load(Ordering::SeqCst), "third waiter notified");
@@ -433,4 +441,90 @@ fn panicking_wakers_dropped_while_unwinding_do_not_abort() {
             }
         }
     });
+}
+
+#[test]
+fn panicking_redial_waker_closes_session_without_spawning_readers() {
+    block_in_thread("panicking redial waker closes session", || async {
+        for count in [1_usize, 2] {
+            let mut peer = Peer::speaking(8, 3);
+            peer.read_hello().await;
+            let host = Host::of(holding(true), 2, &peer);
+            let request = host.request();
+            let t1 = held(&host, &mut peer, &request, queued(TICKET)).await;
+            let t2 = if count == 2 {
+                Some(held(&host, &mut peer, &request, queued(TICKET + 1)).await)
+            } else {
+                None
+            };
+            peer.end_session().await;
+
+            let p1 = Arc::new(PanicWaker {
+                msg: "redial waker 1 panic",
+                ran: AtomicBool::new(false),
+            });
+            let waker1 = Waker::from(Arc::clone(&p1));
+            let mut cx1 = Context::from_waker(&waker1);
+            let mut f1 = pin!(host.engine.turn(t1));
+            assert!(f1.as_mut().poll(&mut cx1).is_pending());
+
+            let p2 = Arc::new(PanicWaker {
+                msg: "redial waker 2 panic",
+                ran: AtomicBool::new(false),
+            });
+            let waker2 = Waker::from(Arc::clone(&p2));
+            let mut cx2 = Context::from_waker(&waker2);
+            let mut f2 = t2.map(|t| Box::pin(host.engine.turn(t)));
+            if let Some(f2) = f2.as_mut() {
+                assert!(f2.as_mut().poll(&mut cx2).is_pending());
+            }
+
+            let (controller, session) = unbounded_channel();
+            let (decide, decisions) = unbounded_channel();
+            let err = catch_unwind(AssertUnwindSafe(|| peer.redial_over(8, session, decisions)))
+                .expect_err("first waker panic must resume");
+            assert_eq!(err.downcast_ref::<&str>(), Some(&"redial waker 1 panic"));
+
+            yield_now().await;
+            assert!(
+                controller.is_closed(),
+                "controller stream reader must not spawn on panicking redial ({count})"
+            );
+            assert!(
+                decide.is_closed(),
+                "decide stream reader must not spawn on panicking redial ({count})"
+            );
+            assert!(
+                !host.link.stands(),
+                "session must be closed before resuming panic ({count})"
+            );
+            assert!(
+                matches!(host.link.ended().as_deref(), Some(Error::LinkEnded)),
+                "ended reason recorded ({count})"
+            );
+            timeout(PATIENCE, host.link.closed())
+                .await
+                .expect("closed signal fires immediately");
+            assert!(p1.ran.load(Ordering::SeqCst), "waker 1 ran ({count})");
+            assert_eq!(f1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+            if let Some(mut f2) = f2 {
+                assert!(p2.ran.load(Ordering::SeqCst), "waker 2 ran ({count})");
+                assert_eq!(f2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+            }
+        }
+    });
+}
+
+#[test]
+fn run_bounded_propagates_assertion_panic_instead_of_deadlock_error() {
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        run_bounded("watchdog", || panic!("ordinary assertion failure"));
+    }))
+    .expect_err("panic propagates");
+    let msg = err
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic>");
+    assert_eq!(msg, "ordinary assertion failure");
 }

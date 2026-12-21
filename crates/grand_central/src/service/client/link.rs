@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     collections::{hash_map::Entry, BTreeSet, VecDeque},
     iter::once,
     mem,
@@ -505,6 +506,8 @@ struct State {
     roomless: BTreeSet<u64>,
 }
 
+/// Waiters marked under `Shared::state`, notified on drop or [`Self::flush`]: made before the
+/// guard, so the lock is released first.
 #[derive(Debug, Default)]
 pub(super) struct Wakes {
     one: Option<Arc<Waiter>>,
@@ -535,16 +538,19 @@ impl Wakes {
         }
     }
 
-    #[cold]
-    fn notify_cold(&mut self) {
-        let Some(one) = self.one.take() else {
-            return;
-        };
-        let many = mem::take(&mut self.many);
-        if many.is_empty() {
-            Self::notify_if(true, &one);
-            return;
+    #[inline(always)]
+    pub(super) fn flush(&mut self) -> Option<Box<dyn Any + Send>> {
+        if self.one.is_some() {
+            self.flush_cold()
+        } else {
+            None
         }
+    }
+
+    #[cold]
+    fn flush_cold(&mut self) -> Option<Box<dyn Any + Send>> {
+        let one = self.one.take()?;
+        let many = mem::take(&mut self.many);
         let mut first = None;
         for waiter in once(one).chain(many) {
             if panicking() || first.is_some() {
@@ -553,7 +559,12 @@ impl Wakes {
                 first = catch_unwind(AssertUnwindSafe(|| waiter.notify())).err();
             }
         }
-        if let Some(panic) = first {
+        first
+    }
+
+    #[cold]
+    fn notify_cold(&mut self) {
+        if let Some(panic) = self.flush_cold() {
             resume_unwind(panic);
         }
     }
@@ -648,8 +659,8 @@ impl State {
             let Some(id) = self.roomless.pop_first() else {
                 return;
             };
-            let notify = |filed: &Filed| wakes.mark(&filed.waiter);
-            room -= u32::from(self.tickets.get(&id).is_some_and(notify));
+            let mark = |filed: &Filed| wakes.mark(&filed.waiter);
+            room -= u32::from(self.tickets.get(&id).is_some_and(mark));
         }
     }
 
