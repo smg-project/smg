@@ -355,6 +355,11 @@ impl AppliedSpec {
         self.engine.share_sessions(table);
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn init_retired(&mut self) {
+        self.engine.init_retired();
+    }
+
     /// Call once when installing the generation, after its own [`Self::keep_from`]; variants not
     /// reusing this generation's stages are discarded, as only these receive lease updates.
     #[cfg(feature = "in-process")]

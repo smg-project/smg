@@ -28,9 +28,9 @@ use crate::{
         },
         Scratch, DRAW_BOUND,
     },
-    policies::consistent_hashing::{tests::InOrder, ConsistentHash},
+    policies::consistent_hashing::{tests::InOrder, ConsistentHash, Ring, WalkStep},
     stages::{filters::Healthy, lifecycle::Lifecycle, pickers::Best},
-    tracking::lease::{Lease, Side},
+    tracking::lease::{Lease, Membership, Side},
     Draw,
 };
 
@@ -336,7 +336,7 @@ fn a_walk_for_a_caller_that_reads_one_target_hands_out_the_first_alone() {
                 listed.read();
                 let four = engine.decide_keyed(&facts, &listed, &cx);
                 let read_by_four = listed.read();
-                let first = engine.decide_keyed_among(&facts, &listed, &cx, true, || true);
+                let first = engine.decide_keyed_among(&facts, &listed, &cx, None, true, || true);
                 let read = listed.read();
                 let whole = engine.decide(&facts, &pool_facts, &rows, &cx, &mut scratch);
                 if let Some(four) = &four {
@@ -443,7 +443,7 @@ fn a_walk_for_one_target_finds_one_place_where_the_rings_first_worker_is_kept() 
         assert_eq!(places_of(&four), [0, 1, 2, 3], "{name}");
         assert_eq!(found.asked(), (4, 4), "{name}: the walk of four");
         let first = engine
-            .decide_keyed_among(&facts, &found, &cx, true, || true)
+            .decide_keyed_among(&facts, &found, &cx, None, true, || true)
             .expect("the first alone");
         assert_eq!(places_of(&first), [0], "{name}");
         assert_eq!(found.asked(), (1, 1), "{name}: the walk for one target");
@@ -464,7 +464,7 @@ fn rows_refused_behind_the_first_row_kept_end_no_walk_for_one_target() {
         (&hand_built_ring(1.0), "by hand"),
     ] {
         let first = engine
-            .decide_keyed_among(&facts, &listed, &cx, true, || true)
+            .decide_keyed_among(&facts, &listed, &cx, None, true, || true)
             .expect("the first alone");
         assert_eq!(places_of(&first), [0], "{name}");
         assert_eq!(listed.read(), 1, "{name}: rows read for one target");
@@ -498,7 +498,7 @@ fn a_walk_for_one_target_decides_on_a_ring_that_runs_out_behind_its_first_row() 
         );
         assert_eq!(listed.read(), 2, "{name}: rows read for four");
         let first = engine
-            .decide_keyed_among(&facts, &listed, &cx, true, || true)
+            .decide_keyed_among(&facts, &listed, &cx, None, true, || true)
             .expect("the walk for one target decides");
         assert_eq!(places_of(&first), [3], "{name}");
         assert_eq!(listed.read(), 1, "{name}: rows read for one target");
@@ -519,7 +519,7 @@ fn a_kept_keys_walk_for_one_target_reads_the_places_beside_its_worker_for_the_ve
     {
         let found = Found::of(&rows);
         let first = engine
-            .decide_keyed_among(&facts, &found, &cx, true, || true)
+            .decide_keyed_among(&facts, &found, &cx, None, true, || true)
             .expect("the first alone");
         assert_eq!(places_of(&first), [1], "the key keeps its worker");
         assert_eq!(found.asked(), (2, 3), "places found, rows read");
@@ -532,7 +532,7 @@ fn a_kept_keys_walk_for_one_target_reads_the_places_beside_its_worker_for_the_ve
         row.health.overloaded = true;
     }
     let found = Found::of(&rows);
-    let first = engine.decide_keyed_among(&facts, &found, &cx, true, || true);
+    let first = engine.decide_keyed_among(&facts, &found, &cx, None, true, || true);
     assert!(first.is_none(), "the whole decision's, for its mark");
     assert_eq!(found.asked(), (2, 2 + 3), "places found, rows read");
 }
@@ -594,7 +594,7 @@ fn the_read_beside_a_kept_keys_worker_reads_each_place_once_round_the_lists_end(
         let reads: Vec<u32> = [owner].iter().chain(beside).copied().collect();
         {
             let traced = Traced::of(&rows);
-            let first = engine.decide_keyed_among(&facts, &traced, &cx, true, || true);
+            let first = engine.decide_keyed_among(&facts, &traced, &cx, None, true, || true);
             assert!(first.is_none(), "{count} rows: the whole decision's");
             assert_eq!(traced.read(), reads, "{count} rows: places read");
         }
@@ -602,7 +602,7 @@ fn the_read_beside_a_kept_keys_worker_reads_each_place_once_round_the_lists_end(
         rows[last as usize].health.overloaded = false;
         let traced = Traced::of(&rows);
         let first = engine
-            .decide_keyed_among(&facts, &traced, &cx, true, || true)
+            .decide_keyed_among(&facts, &traced, &cx, None, true, || true)
             .expect("a place beside the worker stands");
         assert_eq!(places_of(&first), [owner], "{count} rows");
         assert_eq!(answer(&first).map(|said| said.2), Some(0), "{count} rows");
@@ -624,13 +624,13 @@ fn a_place_the_walk_refused_counts_among_the_places_beside_a_kept_keys_worker() 
     let facts = at_first(&ring);
     let cx = Constraints::default();
     let traced = Traced::of(&rows);
-    let first = engine.decide_keyed_among(&facts, &traced, &cx, true, || true);
+    let first = engine.decide_keyed_among(&facts, &traced, &cx, None, true, || true);
     assert!(first.is_none(), "no place beside the worker stands");
     assert_eq!(traced.read(), [3, 2, 3, 4, 5], "the walk, then the three");
     rows[5].health.overloaded = false;
     let traced = Traced::of(&rows);
     let first = engine
-        .decide_keyed_among(&facts, &traced, &cx, true, || true)
+        .decide_keyed_among(&facts, &traced, &cx, None, true, || true)
         .expect("the place read last stands");
     assert_eq!(places_of(&first), [2]);
     assert_eq!(answer(&first).map(|said| said.2), Some(0), "no mark");
@@ -642,7 +642,7 @@ fn a_place_the_walk_refused_counts_among_the_places_beside_a_kept_keys_worker() 
     let facts = at_first(&ring);
     let traced = Traced::of(&rows);
     let first = engine
-        .decide_keyed_among(&facts, &traced, &cx, true, || true)
+        .decide_keyed_among(&facts, &traced, &cx, None, true, || true)
         .expect("the worker at place 3 stands");
     assert_eq!(places_of(&first), [0]);
     assert_eq!(answer(&first).map(|said| said.2), Some(0), "no mark");
@@ -687,7 +687,7 @@ fn three_neighbours_in_trouble_leave_a_kept_key_to_the_whole_decision() {
     );
     assert_eq!(whole.trace().survivors.get(), Some(7), "survivors counted");
     let traced = Traced::of(&rows);
-    let first = engine.decide_keyed_among(&facts, &traced, &cx, true, || true);
+    let first = engine.decide_keyed_among(&facts, &traced, &cx, None, true, || true);
     let walked = first
         .as_ref()
         .map(|walk| (places_of(walk), answer(walk).map(|said| said.2)));
@@ -712,7 +712,7 @@ fn a_neighbour_under_its_thresholds_decides_a_kept_key_by_the_walk() {
     assert_eq!(whole.trace().survivors.get(), Some(8), "survivors counted");
     let traced = Traced::of(&rows);
     let first = engine
-        .decide_keyed_among(&facts, &traced, &cx, true, || true)
+        .decide_keyed_among(&facts, &traced, &cx, None, true, || true)
         .expect("the neighbour says the veto's word");
     assert_eq!(places_of(&first), [2], "the same first target");
     assert_eq!(answer(&first).map(|said| said.2), Some(0), "the same mark");
@@ -804,7 +804,7 @@ fn a_scorer_that_writes_the_walk_with_no_bound_alone_is_walked_as_it_was() {
     let profile = profile_of("first-four", Box::new(stage));
     let engine = Engine::new(vec![profile], vec![single(None)], 1, Needs::default());
     let first = engine
-        .decide_keyed_among(&facts, &listed, &cx, true, || true)
+        .decide_keyed_among(&facts, &listed, &cx, None, true, || true)
         .expect("the first alone");
     assert_eq!(places_of(&first), [0]);
     let counts = (asked.swap(0, Ordering::Relaxed), listed.read());
@@ -1220,7 +1220,7 @@ fn a_walk_that_counts_a_row_it_did_not_keep_is_left_to_the_whole_decision() {
         ..RequestFacts::default()
     };
     for first_alone in [false, true] {
-        let walked = engine.decide_keyed_among(&request, &listed, &cx, true, || first_alone);
+        let walked = engine.decide_keyed_among(&request, &listed, &cx, None, true, || first_alone);
         assert!(walked.is_none(), "first alone: {first_alone}");
         assert_eq!(listed.read(), 1, "first alone: {first_alone}");
     }
@@ -1482,4 +1482,476 @@ fn a_pinned_keys_idle_time_starts_over_where_every_filter_refuses_its_pool() {
     let renewed = engine.sessions().held(keyed.session()).expect("a pin");
     assert_eq!(renewed.0, made.0, "the pins stand");
     assert_ne!(renewed.1, made.1, "the key's idle time starts over");
+}
+
+fn ring_of_rows(rows: &[Candidate]) -> Ring {
+    let mut ring = Ring::new();
+    ring.add_many(rows.iter().map(|row| (row.id, row.key)));
+    ring
+}
+
+fn key_for(ring: &Ring, want: WorkerId) -> u64 {
+    (1u64..10_000)
+        .find(|&key| {
+            ring.walk(key, |member| WalkStep::Take(ring.member_id(member))) == Some(Some(want))
+        })
+        .expect("a key owned by the target worker")
+}
+
+#[test]
+fn snapshot_fences_known_worker_on_cold_ring_and_under_stated_places() {
+    let rows = pool(4, 17, 0, 0);
+    let ring = ring_of_rows(&rows);
+    let gone = rows[0].id;
+    let key = key_for(&ring, gone);
+    let request = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(key),
+        ..RequestFacts::default()
+    };
+    let spec = stock("consistent_hashing");
+    let engine = spec.engine();
+    for row in &rows {
+        engine.on_membership(&Membership::Added(row.id));
+    }
+    let kept: Vec<WorkerId> = rows[1..].iter().map(|row| row.id).collect();
+    engine.on_membership(&Membership::Snapshot(&kept));
+
+    let full = engine.decide(
+        &request,
+        &facts_of(&rows),
+        &rows,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert_ne!(
+        full.pick().expect("a pick").targets.as_slice()[0].id,
+        gone,
+        "snapshot-retired worker must not be picked on cold ring"
+    );
+
+    let stated_places = [0u32, 1, 2, 3];
+    let stated = engine.decide(
+        &request,
+        &facts_of(&rows),
+        &rows,
+        &Constraints {
+            places: Some(&stated_places),
+            ..Constraints::default()
+        },
+        &mut Scratch::new(),
+    );
+    assert_ne!(
+        stated.pick().expect("a pick").targets.as_slice()[0].id,
+        gone,
+        "snapshot-retired worker must not be picked when places are stated"
+    );
+}
+
+#[test]
+fn readmitted_worker_dropped_by_second_snapshot_is_fenced_on_cold_ring() {
+    let rows = pool(4, 29, 0, 0);
+    let ring = ring_of_rows(&rows);
+    let gone = rows[0].id;
+    let key = key_for(&ring, gone);
+    let request = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(key),
+        ..RequestFacts::default()
+    };
+    let spec = stock("consistent_hashing");
+    let engine = spec.engine();
+    for row in &rows {
+        engine.on_membership(&Membership::Added(row.id));
+    }
+    engine.on_membership(&Membership::Removed(gone));
+    engine.on_membership(&Membership::Added(gone));
+    let kept: Vec<WorkerId> = rows[1..].iter().map(|row| row.id).collect();
+    engine.on_membership(&Membership::Snapshot(&kept));
+
+    let decision = engine.decide(
+        &request,
+        &facts_of(&rows),
+        &rows,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert_ne!(
+        decision.pick().expect("a pick").targets.as_slice()[0].id,
+        gone,
+        "readmitted worker dropped by second snapshot must stay fenced"
+    );
+}
+
+#[test]
+fn own_ring_walk_matches_whole_decision_for_session_and_client_keys() {
+    let spec = stock("consistent_hashing");
+    let engine = spec.engine();
+    for (shape, down, over) in [(11, 0, 0), (19, 3, 0), (23, 0, 2), (31, 4, 3)] {
+        let rows = pool(16, shape, down, over);
+        let ring = ring_of_rows(&rows);
+        let cx = Constraints::default();
+        for (client_only, first_alone) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            for key in 1u64..=24 {
+                let request = if client_only {
+                    RequestFacts {
+                        model: "m",
+                        seed: key,
+                        client_key: key,
+                        ..RequestFacts::default()
+                    }
+                } else {
+                    RequestFacts {
+                        model: "m",
+                        seed: key,
+                        session_key: Identity::hashed(key),
+                        ..RequestFacts::default()
+                    }
+                };
+                assert!(engine.may_key(&request), "keyed request must pass may_key");
+                let listed = Listed::of(&rows);
+                let walked =
+                    engine.decide_keyed_among(&request, &listed, &cx, Some(&ring), true, || {
+                        first_alone
+                    });
+                let whole =
+                    engine.decide(&request, &facts_of(&rows), &rows, &cx, &mut Scratch::new());
+                if let Some(walked) = walked {
+                    let want = answer(&whole).expect("whole decision picks");
+                    let got = answer(&walked).expect("walk decision picks");
+                    if first_alone {
+                        assert_eq!(got.0.len(), 1);
+                        assert_eq!(got.0[0], want.0[0]);
+                        assert_eq!(best(&walked)[0], best(&whole)[0]);
+                    } else {
+                        assert_eq!(got, want);
+                        assert_eq!(best(&walked), best(&whole));
+                    }
+                    assert!(
+                        (listed.read() as usize) <= MAX_TARGETS + DRAW_BOUND as usize,
+                        "walk reads O(1) rows"
+                    );
+                }
+            }
+        }
+    }
+
+    // Declines when ring size mismatches pool, key is zero, or profile is bounded/prefixed.
+    let rows = pool(4, 7, 0, 0);
+    let short_ring = ring_of_rows(&rows[..3]);
+    let request = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(5),
+        ..RequestFacts::default()
+    };
+    assert!(engine
+        .decide_keyed_among(
+            &request,
+            &Listed::of(&rows),
+            &Constraints::default(),
+            Some(&short_ring),
+            true,
+            || false,
+        )
+        .is_none());
+
+    let ring = ring_of_rows(&rows);
+    let keyless = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
+    assert!(engine
+        .decide_keyed_among(
+            &keyless,
+            &Listed::of(&rows),
+            &Constraints::default(),
+            Some(&ring),
+            true,
+            || false,
+        )
+        .is_none());
+
+    let prefix = stock("prefix_hash");
+    assert!(prefix
+        .engine()
+        .decide_keyed_among(
+            &request,
+            &Listed::of(&rows),
+            &Constraints::default(),
+            Some(&ring),
+            true,
+            || false,
+        )
+        .is_none());
+}
+
+#[test]
+fn own_ring_walk_beside_probing_rejects_retired_neighbor_and_accepts_live_neighbor() {
+    let mut rows = pool(6, 43, 0, 0);
+    let ring = ring_of_rows(&rows);
+    let owner = rows[0].id;
+    let retired_neighbor = rows[1].id;
+    let live_neighbor = rows[2].id;
+    let key = key_for(&ring, owner);
+    let request = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(key),
+        ..RequestFacts::default()
+    };
+
+    // Owner is overloaded, retired_neighbor is not overloaded, live_neighbor is not overloaded,
+    // and remaining rows are overloaded.
+    for row in &mut rows {
+        row.health.overloaded = row.id != retired_neighbor && row.id != live_neighbor;
+    }
+
+    let spec = stock("consistent_hashing");
+    let engine = spec.engine();
+    for row in &rows {
+        engine.on_membership(&Membership::Added(row.id));
+    }
+    let kept: Vec<WorkerId> = rows
+        .iter()
+        .map(|row| row.id)
+        .filter(|&id| id != retired_neighbor)
+        .collect();
+    engine.on_membership(&Membership::Snapshot(&kept));
+
+    // BESIDE skips retired_neighbor at place 1 and finds live_neighbor at place 2.
+    let listed = Listed::of(&rows);
+    let picked = engine.decide_keyed_among(
+        &request,
+        &listed,
+        &Constraints::default(),
+        Some(&ring),
+        true,
+        || true,
+    );
+    let pick = picked.expect("live neighbor at step 2 satisfies stands");
+    assert_eq!(pick.pick().expect("a pick").targets.as_slice()[0].id, owner);
+    assert_eq!(
+        listed.read(),
+        3,
+        "read owner + retired neighbor + live neighbor"
+    );
+
+    // Once live_neighbor is also overloaded, retired_neighbor alone must NOT satisfy stands.
+    rows[2].health.overloaded = true;
+    let declined = engine.decide_keyed_among(
+        &request,
+        &Listed::of(&rows),
+        &Constraints::default(),
+        Some(&ring),
+        true,
+        || true,
+    );
+    assert!(
+        declined.is_none(),
+        "retired neighbor must not clear overload veto during BESIDE probing"
+    );
+}
+
+#[test]
+fn own_ring_walk_never_selects_retired_worker_across_all_membership_deltas() {
+    let rows = pool(8, 61, 0, 0);
+    let ring = ring_of_rows(&rows);
+    let gone = rows[0].id;
+    let other = rows[1].id;
+    let key_gone = key_for(&ring, gone);
+    let key_other = key_for(&ring, other);
+    let req_gone = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(key_gone),
+        ..RequestFacts::default()
+    };
+    let req_other = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(key_other),
+        ..RequestFacts::default()
+    };
+    let cx = Constraints::default();
+
+    for mode in 0u8..4 {
+        let spec = stock("consistent_hashing");
+        let engine = spec.engine();
+        for row in &rows {
+            engine.on_membership(&Membership::Added(row.id));
+        }
+        let kept: Vec<WorkerId> = rows[1..].iter().map(|row| row.id).collect();
+        match mode {
+            0 => engine.on_membership(&Membership::Removed(gone)),
+            1 => engine.on_membership(&Membership::replaced(gone, WorkerId(999_999))),
+            2 => engine.on_membership(&Membership::Snapshot(&kept)),
+            _ => {
+                engine.on_membership(&Membership::Removed(gone));
+                engine.on_membership(&Membership::Added(gone));
+                engine.on_membership(&Membership::Snapshot(&kept));
+            }
+        }
+
+        // Walk targeting retired worker declines for both FIRST=true and FIRST=false, and full-pass
+        // fallback never picks the retired worker.
+        for first_alone in [true, false] {
+            let walked = engine.decide_keyed_among(
+                &req_gone,
+                &Listed::of(&rows),
+                &cx,
+                Some(&ring),
+                true,
+                || first_alone,
+            );
+            assert!(
+                walked.is_none(),
+                "{mode}, first_alone={first_alone}: walk must decline retired worker"
+            );
+            let fallback =
+                engine.decide(&req_gone, &facts_of(&rows), &rows, &cx, &mut Scratch::new());
+            assert_ne!(
+                fallback.pick().expect("a pick").targets.as_slice()[0].id,
+                gone,
+                "{mode}: fallback must never select retired worker"
+            );
+        }
+
+        // Walk targeting a live owner still succeeds in O(1) for FIRST=true even while `gone` is fenced.
+        let listed = Listed::of(&rows);
+        let fast = engine.decide_keyed_among(&req_other, &listed, &cx, Some(&ring), true, || true);
+        assert_eq!(
+            fast.expect("live owner walks fast")
+                .pick()
+                .expect("a pick")
+                .targets
+                .as_slice()[0]
+                .id,
+            other,
+            "{mode}: live owner stays fast"
+        );
+        assert_eq!(listed.read(), 1, "{mode}: single row read on live owner");
+    }
+}
+
+#[test]
+fn rolling_restarts_across_disjoint_models_stay_one_by_w_with_zero_retired_picks() {
+    use crate::stages::retired_workers::tests::{fenced_len, known_len};
+
+    const MODELS: usize = 8;
+    const PER_MODEL: usize = 4;
+    let mut doc = PolicySpec::preset("consistent_hashing").expect("preset");
+    let profile_spec = doc.profiles["consistent_hashing"].clone();
+    let template_binding = doc.bindings[0].clone();
+    doc.profiles.clear();
+    doc.bindings.clear();
+    for m in 0..MODELS {
+        let pname = format!("ring-{m}");
+        doc.profiles.insert(pname.clone(), profile_spec.clone());
+        let mut binding = template_binding.clone();
+        binding.matcher.model = format!("model-{m}");
+        binding.profile = Some(pname.as_str().into());
+        doc.bindings.push(binding);
+    }
+    let spec = AppliedSpec::validate(&doc).expect("multi-model spec validates");
+    let engine = spec.engine();
+
+    let mut next_id = 100u64;
+    let make_row = |pos: u32, id: u64| Candidate {
+        position: pos,
+        id: WorkerId(id),
+        key: id as u32,
+        health: Health {
+            healthy: true,
+            ..Health::default()
+        },
+        has_capacity: true,
+        has_room: true,
+        ..Candidate::default()
+    };
+
+    let mut fleets: Vec<Vec<Candidate>> = (0..MODELS)
+        .map(|_| {
+            (0..PER_MODEL as u32)
+                .map(|pos| {
+                    let id = next_id;
+                    next_id += 1;
+                    engine.on_membership(&Membership::Added(WorkerId(id)));
+                    make_row(pos, id)
+                })
+                .collect()
+        })
+        .collect();
+
+    let fence = engine.retired.as_ref().expect("fence");
+    assert_eq!(known_len(fence), MODELS * PER_MODEL);
+
+    // 5 rolling-restart rounds across all 8 disjoint models (40 retired workers total).
+    for round in 0..5usize {
+        for m in 0..MODELS {
+            let stale_rows = fleets[m].clone();
+            let stale_ring = ring_of_rows(&stale_rows);
+            let slot = round % PER_MODEL;
+            let old = fleets[m][slot].id;
+            let fresh = WorkerId(next_id);
+            next_id += 1;
+            fleets[m][slot] = make_row(slot as u32, fresh.0);
+
+            match (round + m) % 3 {
+                0 => {
+                    engine.on_membership(&Membership::Removed(old));
+                    engine.on_membership(&Membership::Added(fresh));
+                }
+                1 => engine.on_membership(&Membership::replaced(old, fresh)),
+                _ => {
+                    let all: Vec<WorkerId> =
+                        fleets.iter().flat_map(|f| f.iter().map(|r| r.id)).collect();
+                    engine.on_membership(&Membership::Snapshot(&all));
+                }
+            }
+
+            // Single engine known-member set stays strictly 1 x W (32), never P x W (256).
+            assert_eq!(known_len(fence), MODELS * PER_MODEL);
+            assert!(
+                fenced_len(fence) <= (round + 1) * MODELS,
+                "fence tracks only distinct retired workers"
+            );
+
+            // Stale walk and fallback never select the retired worker `old`.
+            let model_name = format!("model-{m}");
+            let key = key_for(&stale_ring, old);
+            let req = RequestFacts {
+                model: &model_name,
+                session_key: Identity::hashed(key),
+                ..RequestFacts::default()
+            };
+            assert!(engine
+                .decide_keyed_among(
+                    &req,
+                    &Listed::of(&stale_rows),
+                    &Constraints::default(),
+                    Some(&stale_ring),
+                    true,
+                    || true,
+                )
+                .is_none());
+            let fallback = engine.decide(
+                &req,
+                &facts_of(&stale_rows),
+                &stale_rows,
+                &Constraints::default(),
+                &mut Scratch::new(),
+            );
+            assert_ne!(
+                fallback.pick().expect("a pick").targets.as_slice()[0].id,
+                old,
+                "round {round} model {m}: retired worker must never be picked"
+            );
+        }
+    }
+
+    // Engine::succeed copies the retirement fence into the next generation.
+    let next = AppliedSpec::validate(&doc).expect("next spec validates");
+    next.engine().succeed(engine);
+    let next_fence = next.engine().retired.as_ref().expect("fence");
+    assert_eq!(known_len(next_fence), MODELS * PER_MODEL);
+    assert!(next_fence.is_fenced());
 }

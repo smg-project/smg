@@ -23,10 +23,10 @@ use crate::{
         sticky_sessions::{shards_for_this_host, SessionVerdict},
         view::{Constraints, Identity, Phase, RequestFacts, Session, WorkerId},
     },
-    policies::consistent_hashing::{tests::InOrder, LentRing},
+    policies::consistent_hashing::{tests::InOrder, LentRing, Ring, WalkStep},
     store::GatewayId,
     tracking::{
-        lease::{Outcome, ReleaseReason, Side, TransportClass},
+        lease::{Membership, Outcome, ReleaseReason, Side, TransportClass},
         DecisionGuard,
     },
 };
@@ -866,4 +866,64 @@ fn the_size_of_a_block_changes_no_pick_under_a_preset_that_reads_no_block() {
             assert_eq!(named(16), named(0), "{name}, key {key}");
         }
     }
+}
+
+#[test]
+fn spec_reload_keeps_snapshot_retirement_fence_across_apply() {
+    let engine = preset("consistent_hashing");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let ids: Vec<WorkerId> = list
+        .iter()
+        .map(|w| records::worker_id(w.as_ref()))
+        .collect();
+    let mut ring = Ring::new();
+    ring.add_many(ids.iter().map(|&id| (id, id.0 as u32)));
+    let gone = ids[0];
+    let key = (1u64..10_000)
+        .find(|&k| ring.walk(k, |m| WalkStep::Take(ring.member_id(m))) == Some(Some(gone)))
+        .expect("a key owned by gone");
+    for w in list.iter() {
+        engine.joined(w.url());
+    }
+    engine.on_membership(&Membership::Snapshot(&ids[1..]));
+    engine
+        .apply(stock("consistent_hashing", 2))
+        .expect("generation 2 applies");
+
+    let picked = targets(&decided(&engine, &keyed(key, &members)).decision)[0].1;
+    assert_ne!(
+        picked, gone,
+        "retired worker must stay fenced across InProcess::apply"
+    );
+}
+
+#[test]
+fn spec_reload_from_round_robin_to_consistent_hashing_retains_known_members() {
+    let engine = preset("round_robin");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let ids: Vec<WorkerId> = list
+        .iter()
+        .map(|w| records::worker_id(w.as_ref()))
+        .collect();
+    let mut ring = Ring::new();
+    ring.add_many(ids.iter().map(|&id| (id, id.0 as u32)));
+    let gone = ids[0];
+    let key = (1u64..10_000)
+        .find(|&k| ring.walk(k, |m| WalkStep::Take(ring.member_id(m))) == Some(Some(gone)))
+        .expect("a key owned by gone");
+    for w in list.iter() {
+        engine.joined(w.url());
+    }
+    engine
+        .apply(stock("consistent_hashing", 2))
+        .expect("generation 2 applies");
+    engine.on_membership(&Membership::Snapshot(&ids[1..]));
+
+    let picked = targets(&decided(&engine, &keyed(key, &members)).decision)[0].1;
+    assert_ne!(
+        picked, gone,
+        "worker joined under round_robin must be fenced when dropped by Snapshot under consistent_hashing"
+    );
 }

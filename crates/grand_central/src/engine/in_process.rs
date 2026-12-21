@@ -627,6 +627,7 @@ impl InProcess {
         // Sharing sets both session times from the spec.
         let sessions = Arc::new(SessionTable::new(0).with_shards(shards_for_this_host()));
         spec.share_sessions(Arc::clone(&sessions));
+        spec.init_retired();
         let document = InForce::of(spec).behind(None);
         Self::warn_of_start(&document.spec);
         let tickets = Arc::new(tickets::Tickets::under(&document));

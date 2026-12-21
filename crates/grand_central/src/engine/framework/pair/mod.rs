@@ -288,6 +288,7 @@ impl Engine {
     ) {
         // A shed-over word an earlier decision left is cleared here ([`Scratch::shed_over`]).
         scratch.shed_over = None;
+        let _fence = self.arm_fence();
         #[cfg(feature = "in-process")]
         scratch.set_decode_turn(None);
         scratch.single.reset_exclusions();
@@ -1066,6 +1067,7 @@ impl Engine {
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
+        let _fence = self.arm_fence();
         scratch.decode.reset_exclusions();
         let bare = Trace {
             seed: facts.seed,

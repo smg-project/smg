@@ -253,10 +253,11 @@ impl Ring {
     ) -> usize {
         self.fence.expire(now);
         let fence = &self.fence;
-        let fresh: Vec<(WorkerId, u32)> = members
+        let mut fresh: Vec<(WorkerId, u32)> = members
             .into_iter()
             .filter(|&(id, _)| !fence.holds(id))
             .collect();
+        RetiredWorkers::drop_active(&mut fresh, now);
         self.add_many(fresh)
     }
 
@@ -931,6 +932,46 @@ impl Scorer for ConsistentHash {
         keep: &mut dyn FnMut(u32) -> bool,
     ) -> usize {
         self.own_by_place_most(facts, rows, MAX_TARGETS, place_of, keep)
+    }
+
+    fn own_by_place_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        ring: Option<&Ring>,
+        rows: usize,
+        most: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        if Self::lent(facts).is_some() {
+            return self.own_by_place_most(facts, rows, most, place_of, keep);
+        }
+        let key = self.own_key(facts);
+        let ok = self.bounded.is_none() && self.prefix.is_none() && key != 0 && rows != 0;
+        let Some(ring) = ring.filter(|r| ok && r.len() == rows) else {
+            return 0;
+        };
+        let (most, mut asked, mut kept, mut refused) = (most.clamp(1, MAX_TARGETS), 0, 0, 0u32);
+        let mut met = [FREE; MAX_TARGETS + DRAW_BOUND as usize];
+        for m in ring.around(key) {
+            if !met[..asked].contains(&m) {
+                let Some(place) = ring.member_id(m).and_then(place_of) else {
+                    return 0;
+                };
+                met[asked] = m;
+                asked += 1;
+                let ok = keep(place);
+                kept += usize::from(ok);
+                refused += u32::from(!ok);
+                if kept == most || asked == rows {
+                    return kept;
+                }
+                if refused == DRAW_BOUND {
+                    return 0;
+                }
+            }
+        }
+        0
     }
 
     fn own_by_place_most(

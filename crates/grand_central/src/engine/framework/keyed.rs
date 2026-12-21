@@ -1,7 +1,7 @@
 //! Keyed decisions read only rows named by the key, except a lone-first walk may probe up to
 //! [`BESIDE`] neighbours for the veto; a partial view never refuses or sheds.
 
-use std::cell::Cell;
+use std::{cell::Cell, time::Instant};
 
 use super::{
     places, shadow_index, slot, trace_ordered, vetoed, Engine, Entry, Filter, Marks, Plan, Profile,
@@ -14,6 +14,7 @@ use crate::{
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
+    policies::consistent_hashing::Ring,
     stages::{filters::NotOverloaded, pickers::target_of},
 };
 
@@ -42,8 +43,7 @@ pub trait PoolRows {
 impl Engine {
     #[inline]
     pub(crate) fn may_key(&self, facts: &RequestFacts<'_>) -> bool {
-        self.keyed[slot(facts.phase)]
-            && (!facts.session_key.is_none() || !facts.ring_positions.is_empty())
+        self.keyed[slot(facts.phase)] && (facts.ring_key() != 0 || !facts.ring_positions.is_empty())
     }
 
     /// Call the full decision on `None`, or directly if any worker is non-regular: a partial read
@@ -54,7 +54,7 @@ impl Engine {
         rows: &R,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
-        self.decide_keyed_among(facts, rows, cx, true, || false)
+        self.decide_keyed_among(facts, rows, cx, None, true, || false)
     }
 
     pub(crate) fn decide_keyed_among<R: PoolRows>(
@@ -62,6 +62,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
+        own_ring: Option<&Ring>,
         regular: bool,
         first_alone: impl FnOnce() -> bool,
     ) -> Option<Decision> {
@@ -111,15 +112,22 @@ impl Engine {
         let drawn = Marks::DRAWS_FIRST | Marks::JOINED | Marks::EVERY_HOLDER | Marks::ENGINES;
         let draws = marks.first() & drawn != 0;
         let unplaced = facts.ring.is_none() || facts.ring_positions.is_empty();
-        if marks.by_assignment() || !marks.owns() || draws || unplaced {
+        if marks.by_assignment() || !marks.owns() || draws {
             return None;
         }
+        let ring = if unplaced {
+            Some(own_ring.filter(|_| marks.key_place() && facts.ring_key() != 0)?)
+        } else {
+            None
+        };
         let kept =
             marks.keyed() && regular && vetoed::keeps_its_key(binding, *placing, *vetoed, facts);
-        if first_alone() {
-            self.walk_ring::<R, true>((index, profile), facts, rows, cx, kept)
-        } else {
-            self.walk_ring::<R, false>((index, profile), facts, rows, cx, kept)
+        let p = (index, profile);
+        match (ring, first_alone()) {
+            (None, true) => self.walk_ring::<R, true, false>(p, facts, rows, cx, None, kept),
+            (None, false) => self.walk_ring::<R, false, false>(p, facts, rows, cx, None, kept),
+            (Some(r), true) => self.walk_ring::<R, true, true>(p, facts, rows, cx, Some(r), kept),
+            (Some(r), false) => self.walk_ring::<R, false, true>(p, facts, rows, cx, Some(r), kept),
         }
     }
 
@@ -187,12 +195,13 @@ impl Engine {
         }))
     }
 
-    fn walk_ring<R: PoolRows, const FIRST: bool>(
+    fn walk_ring<R: PoolRows, const FIRST: bool, const OWN: bool>(
         &self,
         (index, profile): (u16, &Profile),
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
+        ring: Option<&Ring>,
         kept: bool,
     ) -> Option<Decision> {
         debug_assert!(self.may_key(facts), "a ring is walked from a stated place");
@@ -209,6 +218,8 @@ impl Engine {
         let mut steps = [(WorkerId(0), 0.0); MAX_TARGETS];
         let stands = Cell::new(false);
         let first_place = Cell::new(0);
+        let retired = OWN.then(|| self.fenced()).flatten();
+        let saw_fenced = Cell::new(false);
         let mut keep = |place: u32| {
             let behind = FIRST && !targets.is_empty();
             if behind && (!kept || stands.get()) {
@@ -217,10 +228,12 @@ impl Engine {
             let Some(row) = rows.read(place) else {
                 return false;
             };
-            if !test.keeps(&row) {
+            let fenced = OWN && retired.is_some_and(|f| f.is_retired(row.id, Instant::now()));
+            if (fenced && !behind) || !test.keeps(&row) {
+                saw_fenced.set(saw_fenced.get() || (fenced && !behind));
                 return false;
             }
-            stands.set(stands.get() | NotOverloaded.keep(facts, &row, cx));
+            stands.set(stands.get() | (!fenced && NotOverloaded.keep(facts, &row, cx)));
             if behind {
                 return true;
             }
@@ -236,7 +249,14 @@ impl Engine {
         };
         let place_of = |id| rows.place_of(id);
         let most = if FIRST { 1 } else { MAX_TARGETS };
-        let handed = stage.own_by_place_most(facts, rows.len(), most, &place_of, &mut keep);
+        let handed = if OWN {
+            stage.own_by_place_in(facts, ring, rows.len(), most, &place_of, &mut keep)
+        } else {
+            stage.own_by_place_most(facts, rows.len(), most, &place_of, &mut keep)
+        };
+        if OWN && saw_fenced.get() {
+            return None;
+        }
         if FIRST && kept && handed == 1 && !stands.get() {
             let (len, first) = (rows.len() as u32, first_place.get());
             for step in 1..len.min(BESIDE + 1) {
