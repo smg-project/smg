@@ -1290,17 +1290,228 @@ macro_rules! direct_de {
     };
 }
 
-direct_de!(@sb_fn string_or_kind, list);
 direct_de!(@sb_fn string_or_kind_nested, list_nested);
+
+#[inline(always)]
+fn read_field<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(
+    slot: &mut Option<T>,
+    map: &mut A,
+    name: &'static str,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(block_dup(name));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
+}
+
+#[inline]
+fn read_strict_seed<'de, S: de::DeserializeSeed<'de>, A: de::MapAccess<'de>>(
+    slot: &mut Option<S::Value>,
+    map: &mut A,
+    seed: S,
+    name: &'static str,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(block_dup(name));
+    }
+    *slot = Some(map.next_value_seed(crate::kind_read::Strict(seed))?);
+    Ok(())
+}
+
+type InputBlocks = Vec<InputContentBlock>;
+type BlockKind = <InputContentBlock as crate::kind_read::ByKind>::Kind;
+
+#[inline(never)]
+fn push_cold_block<'de, A: de::MapAccess<'de>>(
+    out: &mut InputBlocks,
+    tag: &str,
+    map: A,
+) -> Result<(), A::Error> {
+    let kind: BlockKind = Deserialize::deserialize(de::value::StrDeserializer::new(tag))?;
+    crate::kind_read::push_fast_rest::<InputContentBlock, _, _>(kind, map, out)
+}
+
+struct TaggedKey<S>(S);
+impl<'de, S: Visitor<'de>> de::DeserializeSeed<'de> for TaggedKey<S> {
+    type Value = S::Value;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<S::Value, D::Error> {
+        d.deserialize_identifier(self)
+    }
+}
+impl<'de, S: Visitor<'de>> Visitor<'de> for TaggedKey<S> {
+    type Value = S::Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<S::Value, E> {
+        if v == "type" {
+            return Err(block_dup("type"));
+        }
+        self.0.visit_str(v)
+    }
+    #[inline(always)]
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<S::Value, E> {
+        if v == b"type" {
+            return Err(block_dup("type"));
+        }
+        self.0.visit_bytes(v)
+    }
+}
+
+struct PushInputBlock<'a, 'de>(
+    &'a mut InputBlocks,
+    &'a mut Option<crate::kind_read::Before<'de>>,
+);
+impl<'de> de::DeserializeSeed<'de> for PushInputBlock<'_, 'de> {
+    type Value = ();
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("internally tagged enum InputContentBlock")
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        crate::kind_read::push_seq_item::<InputContentBlock, _, _>(seq, self.0)
+    }
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+        use crate::kind_read::{Checked, Fitted, KEY};
+        let Some(first) = m.next_key_seed(KEY)? else {
+            return Err(block_missing("type"));
+        };
+        if first != "type" {
+            return crate::kind_read::push_late_tag::<InputContentBlock, _, _>(
+                first, self.1, self.0, m,
+            );
+        }
+        let tag = m.next_value_seed(KEY)?;
+        match tag.as_ref() {
+            "text" => {
+                use TextField as Tf;
+                let (mut t, mut cc, mut cit) = (None, None, None);
+                while let Some(f) = m.next_key_seed(TaggedKey(TextKeySeed))? {
+                    match f {
+                        Tf::Text => read_field(&mut t, &mut m, "text")?,
+                        Tf::CacheControl => {
+                            read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
+                        }
+                        Tf::Citations => {
+                            read_strict_seed(&mut cit, &mut m, Fitted(PhantomData), "citations")?;
+                        }
+                        Tf::Ignore => m.next_value_seed(Checked)?,
+                    }
+                }
+                self.0.push(InputContentBlock::Text(TextBlock {
+                    text: t.ok_or_else(|| block_missing("text"))?,
+                    cache_control: cc.flatten(),
+                    citations: cit.flatten(),
+                }));
+            }
+            "tool_use" => {
+                use ToolUseField as Tu;
+                let (mut id, mut name, mut input, mut cc) = (None, None, None, None);
+                while let Some(f) = m.next_key_seed(TaggedKey(ToolUseKeySeed))? {
+                    match f {
+                        Tu::Id => read_field(&mut id, &mut m, "id")?,
+                        Tu::Name => read_field(&mut name, &mut m, "name")?,
+                        Tu::Input => read_field(&mut input, &mut m, "input")?,
+                        Tu::CacheControl => {
+                            read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
+                        }
+                        Tu::Ignore => m.next_value_seed(Checked)?,
+                    }
+                }
+                self.0.push(InputContentBlock::ToolUse(ToolUseBlock {
+                    id: id.ok_or_else(|| block_missing("id"))?,
+                    name: name.ok_or_else(|| block_missing("name"))?,
+                    input: input.ok_or_else(|| block_missing("input"))?,
+                    cache_control: cc.flatten(),
+                }));
+            }
+            "tool_result" => {
+                use ToolResultField as Tr;
+                let (mut uid, mut c, mut err, mut cc) = (None, None, None, None);
+                while let Some(f) = m.next_key_seed(TaggedKey(ToolResultKeySeed))? {
+                    match f {
+                        Tr::ToolUseId => read_field(&mut uid, &mut m, "tool_use_id")?,
+                        Tr::Content => {
+                            read_strict_seed(&mut c, &mut m, PhantomData, "content")?;
+                        }
+                        Tr::IsError => read_field(&mut err, &mut m, "is_error")?,
+                        Tr::CacheControl => {
+                            read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
+                        }
+                        Tr::Ignore => m.next_value_seed(Checked)?,
+                    }
+                }
+                self.0.push(InputContentBlock::ToolResult(ToolResultBlock {
+                    tool_use_id: uid.ok_or_else(|| block_missing("tool_use_id"))?,
+                    content: c.flatten(),
+                    is_error: err.flatten(),
+                    cache_control: cc.flatten(),
+                }));
+            }
+            other => return push_cold_block(self.0, other, m),
+        }
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn read_direct_input_blocks<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<InputBlocks, A::Error> {
+    let cap = crate::kind_read::cautious_capacity::<InputContentBlock>(seq.size_hint());
+    let mut b = Vec::with_capacity(cap);
+    let mut before: Option<crate::kind_read::Before<'de>> = None;
+    while seq
+        .next_element_seed(PushInputBlock(&mut b, &mut before))?
+        .is_some()
+    {}
+    Ok(b)
+}
 
 impl<'de> Deserialize<'de> for InputContent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(
-            match string_or_kind(deserializer, "a string or an array of content blocks")? {
-                StringOrBlocks::String(text) => Self::String(text),
-                StringOrBlocks::Blocks(blocks) => Self::Blocks(blocks),
-            },
-        )
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = InputContent;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string or an array of content blocks")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(InputContent::String(s.to_owned()))
+            }
+            fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+                Ok(InputContent::String(s))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if crate::kind_read::is_direct() {
+                    return read_direct_input_blocks(seq).map(InputContent::Blocks);
+                }
+                struct PushDerived<'a>(&'a mut InputBlocks);
+                impl<'de> de::DeserializeSeed<'de> for PushDerived<'_> {
+                    type Value = ();
+                    #[inline(always)]
+                    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+                        self.0.push(InputContentBlock::deserialize(d)?);
+                        Ok(())
+                    }
+                }
+                let cap = crate::kind_read::cautious_capacity::<InputContentBlock>(seq.size_hint());
+                let mut b = Vec::with_capacity(cap);
+                while seq.next_element_seed(PushDerived(&mut b))?.is_some() {}
+                Ok(InputContent::Blocks(b))
+            }
+        }
+        deserializer.deserialize_any(V)
     }
 }
 
@@ -1413,10 +1624,11 @@ pub struct TextBlock {
 
 const _: fn(&TextBlock) = |b| {
     let TextBlock {
-        text: _,
+        text,
         cache_control: _,
         citations: _,
     } = b;
+    let _: &String = text;
 };
 
 macro_rules! block_key_seed {
@@ -1688,11 +1900,12 @@ pub struct ToolUseBlock {
 
 const _: fn(&ToolUseBlock) = |b| {
     let ToolUseBlock {
-        id: _,
-        name: _,
-        input: _,
+        id,
+        name,
+        input,
         cache_control: _,
     } = b;
+    let _: (&String, &String, &Value) = (id, name, input);
 };
 
 block_key_seed!(ToolUseKeySeed -> ToolUseField {
@@ -1811,11 +2024,12 @@ pub struct ToolResultBlock {
 
 const _: fn(&ToolResultBlock) = |b| {
     let ToolResultBlock {
-        tool_use_id: _,
+        tool_use_id,
         content: _,
-        is_error: _,
+        is_error,
         cache_control: _,
     } = b;
+    let _: (&String, &Option<bool>) = (tool_use_id, is_error);
 };
 
 block_key_seed!(ToolResultKeySeed -> ToolResultField {
