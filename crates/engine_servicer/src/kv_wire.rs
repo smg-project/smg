@@ -694,6 +694,20 @@ struct TierState {
     copies: HashMap<i64, u8>,
     namespaces: HashMap<i64, Arc<Namespace>>,
     digests: HashMap<i64, Digest32>,
+    kindless_copies: HashMap<(u32, i64), u8>,
+}
+
+impl TierState {
+    fn take_kindless(&mut self, group: u32, hash: i64) -> bool {
+        let Entry::Occupied(mut entry) = self.kindless_copies.entry((group, hash)) else {
+            return false;
+        };
+        *entry.get_mut() -= 1;
+        if *entry.get() == 0 {
+            entry.remove();
+        }
+        true
+    }
 }
 
 const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
@@ -703,6 +717,8 @@ const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 struct RankState {
     tiers: HashMap<i32, TierState>,
     groups: HashMap<u32, bool>,
+    /// Non-main groups whose kind no forwarded store has named yet. The gateway reads their
+    /// kind-less events as main, so `admit` drops them until `advertise_group` runs.
     suppressed_groups: HashSet<u32>,
     /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
     /// reach the record once the rank has a main group.
@@ -720,6 +736,7 @@ enum Lane {
     Main,
     WindowOnly,
     Group,
+    Suppressed,
 }
 
 struct Admitted {
@@ -880,7 +897,9 @@ impl Normalizer {
         let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_deref()) else {
             return;
         };
-        if is_residency_agent(tail.ownership.as_deref()) {
+        if is_residency_agent(tail.ownership.as_deref())
+            || locality_of(tail.locality.as_deref()).is_err()
+        {
             return;
         }
         let main = MAIN_ATTENTION_KINDS.contains(&kind);
@@ -898,12 +917,10 @@ impl Normalizer {
     }
 
     fn advertise_group(&mut self, rank: i32, tail: &EventTail) {
-        if let (Some(group), Some(_), Some(state)) = (
-            tail.group_idx,
-            &tail.kv_cache_spec_kind,
-            self.ranks.get_mut(&rank),
-        ) {
-            state.suppressed_groups.remove(&group);
+        if tail.kv_cache_spec_kind.is_some() {
+            if let (Some(group), Some(state)) = (tail.group_idx, self.ranks.get_mut(&rank)) {
+                state.suppressed_groups.remove(&group);
+            }
         }
     }
 
@@ -1020,13 +1037,13 @@ impl Normalizer {
                 None => state.groups.get(&group).copied().unwrap_or(true),
             };
             if !main {
-                if !learn_group
-                    && (state.suppressed_groups.contains(&group)
-                        || state.groups.get(&group) != Some(&false))
-                {
+                let suppressed = state.suppressed_groups.contains(&group);
+                if learn_group && tail.kv_cache_spec_kind.is_none() && suppressed {
                     return Err(self.drop(DropReason::NonMainAttentionGroup, event_id));
                 }
-                lane = if state.main_seen() {
+                lane = if !learn_group && (suppressed || state.groups.get(&group) != Some(&false)) {
+                    Lane::Suppressed
+                } else if state.main_seen() {
                     Lane::Group
                 } else {
                     Lane::WindowOnly
@@ -1222,6 +1239,9 @@ impl Normalizer {
             }
         }
         let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
+        let kindless_group = (!window_only && stored.tail.kv_cache_spec_kind.is_none())
+            .then_some(stored.tail.group_idx)
+            .flatten();
         let mut all_seen = true;
         for hash in &stored.block_hashes {
             match blocks_state.copies.get_mut(&hash.0) {
@@ -1240,6 +1260,13 @@ impl Normalizer {
                         blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
                     }
                 }
+            }
+            if let Some(group) = kindless_group {
+                let n = blocks_state
+                    .kindless_copies
+                    .entry((group, hash.0))
+                    .or_insert(0);
+                *n = n.saturating_add(1).min(COPIES_CAP_U8);
             }
         }
         if all_seen {
@@ -1319,9 +1346,28 @@ impl Normalizer {
             locality,
             lane,
         } = self.admit(&removed.tail, rank, event_id, false)?;
-        let block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
+        let mut block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
+        let group = removed.tail.group_idx;
+        if lane == Lane::Suppressed {
+            let kindless = group.filter(|_| removed.tail.kv_cache_spec_kind.is_none());
+            let blocks = self
+                .ranks
+                .get_mut(&rank)
+                .and_then(|s| s.tiers.get_mut(&(tier as i32)));
+            if let (Some(g), Some(b)) = (kindless, blocks) {
+                block_hashes.retain(|&h| b.take_kindless(g, h));
+            } else {
+                block_hashes.clear();
+            }
+            if block_hashes.is_empty() {
+                return Err(self.drop(DropReason::NonMainAttentionGroup, event_id));
+            }
+        }
         if let Some(state) = self.ranks.get_mut(&rank) {
+            let take_group = group.filter(|_| matches!(lane, Lane::Main | Lane::WindowOnly));
             let drop_copy = |blocks_state: &mut TierState, hash: i64| {
+                let took = lane == Lane::Suppressed
+                    || take_group.is_some_and(|g| blocks_state.take_kindless(g, hash));
                 if let Some(copies) = blocks_state.copies.get_mut(&hash) {
                     *copies = copies.saturating_sub(1);
                     if *copies == 0 {
@@ -1332,11 +1378,14 @@ impl Normalizer {
                         if !blocks_state.digests.is_empty() {
                             blocks_state.digests.remove(&hash);
                         }
+                        if !took && !blocks_state.kindless_copies.is_empty() {
+                            blocks_state.kindless_copies.retain(|&(_, h), _| h != hash);
+                        }
                     }
                 }
             };
             match lane {
-                Lane::Main => {
+                Lane::Main | Lane::Suppressed => {
                     if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
                         for &hash in &block_hashes {
                             drop_copy(blocks_state, hash);
@@ -1357,7 +1406,9 @@ impl Normalizer {
                     let blocks_state = state.tiers.get_mut(&(tier as i32));
                     if let Some(blocks_state) = blocks_state {
                         for &hash in &block_hashes {
-                            if state.window_forwarded.remove(&hash) {
+                            if state.window_forwarded.remove(&hash)
+                                || group.is_some_and(|g| blocks_state.take_kindless(g, hash))
+                            {
                                 drop_copy(blocks_state, hash);
                             }
                         }

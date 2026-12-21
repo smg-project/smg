@@ -1790,3 +1790,222 @@ fn multimodal_extra_key_offset_clamps_to_i64_max() {
     );
     assert!(normalizer.counts().dropped.is_empty());
 }
+
+#[test]
+fn suppressed_group_drops_kindless_store_until_advertised() {
+    use crate::kv_state::LiveState;
+
+    let window_g2 =
+        |hashes: &[i64], tokens: &[u32]| with(window(hashes, None, tokens), "group_idx", json!(2));
+    let kindless_g2 = |hashes: &[i64], tokens: &[u32]| {
+        with(
+            with(store(hashes, None, tokens), "group_idx", json!(2)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![
+            with(
+                window_g2(&[10], &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            kindless_g2(&[11], &[1, 2, 3, 4]),
+            remove_in(&[11], 2),
+        ]),
+        one(vec![
+            window_g2(&[20], &[1, 2, 3, 4]),
+            kindless_g2(&[21], &[5, 6, 7, 8]),
+            remove_in(&[20, 21], 2),
+        ]),
+    ]);
+    assert!(batches[0].events.is_empty(), "{:?}", batches[0].events);
+    assert_eq!(batches[1].events.len(), 3, "{:?}", batches[1].events);
+    assert_eq!(
+        stored(&batches[1].events[0]).kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert_eq!(stored(&batches[1].events[1]).kv_cache_spec_kind, None);
+    assert_eq!(removed(&batches[1].events[2]).block_hashes, vec![20, 21]);
+    let mut state = LiveState::new();
+    for batch in &batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.entries(), 0);
+    assert_eq!(state.blocks(), 0);
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::Malformed), 1);
+    assert_eq!(counts.dropped(DropReason::NonMainAttentionGroup), 2);
+    assert_eq!(counts.window_only_stores, 2);
+
+    let (hybrid, hybrid_norm) = normalize_all(vec![
+        one(vec![
+            store(&[1], None, &[1, 2, 3, 4]),
+            with(
+                window_g2(&[2], &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            kindless_g2(&[3], &[1, 2, 3, 4]),
+            remove_in(&[3], 2),
+        ]),
+        one(vec![with(
+            remove_in(&[1], 7),
+            "kv_cache_spec_kind",
+            json!("sliding_window"),
+        )]),
+    ]);
+    assert_eq!(hybrid[0].events.len(), 1, "{:?}", hybrid[0].events);
+    assert!(hybrid[1].events.is_empty(), "{:?}", hybrid[1].events);
+    let mut hybrid_state = LiveState::new();
+    for batch in &hybrid {
+        hybrid_state.apply(batch);
+    }
+    assert_eq!(hybrid_state.copies(Some(0), KvCacheTier::Device, 1), 1);
+    assert_eq!(hybrid_state.copies(Some(0), KvCacheTier::Device, 3), 0);
+    assert_eq!(hybrid_state.entries(), 1);
+    assert_eq!(
+        hybrid_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        3
+    );
+}
+
+#[test]
+fn rejected_non_main_store_does_not_suppress_earlier_kindless_main_copy() {
+    use crate::kv_state::LiveState;
+
+    let kindless_g2 = |hashes: &[i64], tokens: &[u32]| {
+        with(
+            with(store(hashes, None, tokens), "group_idx", json!(2)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let bad_window_g2 = |hashes: &[i64]| {
+        with(
+            with(window(hashes, None, &[1, 2, 3, 4]), "group_idx", json!(2)),
+            "parent_block_hash",
+            json!("bad"),
+        )
+    };
+
+    let (simple, simple_norm) = normalize_all(vec![
+        one(vec![kindless_g2(&[1], &[1, 2, 3, 4])]),
+        one(vec![bad_window_g2(&[9])]),
+        one(vec![remove_in(&[1], 2)]),
+    ]);
+    assert_eq!(simple[2].events.len(), 1, "{:?}", simple[2].events);
+    assert_eq!(removed(&simple[2].events[0]).block_hashes, vec![1]);
+    assert_eq!(removed(&simple[2].events[0]).group_idx, Some(2));
+    let mut simple_state = LiveState::new();
+    for batch in &simple {
+        simple_state.apply(batch);
+    }
+    assert_eq!(simple_state.blocks(), 0);
+    assert_eq!(simple_norm.counts().dropped(DropReason::Malformed), 1);
+    assert_eq!(
+        simple_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        0
+    );
+
+    let (mixed, mixed_norm) = normalize_all(vec![
+        one(vec![
+            kindless_g2(&[1], &[1, 2, 3, 4]),
+            kindless_g2(&[1], &[1, 2, 3, 4]),
+            store(&[9], None, &[5, 6, 7, 8]),
+        ]),
+        one(vec![bad_window_g2(&[9])]),
+        one(vec![
+            remove_in(&[1, 9], 2),
+            remove_in(&[1], 2),
+            remove_in(&[1], 2),
+            remove_in(&[9], 2),
+        ]),
+    ]);
+    assert_eq!(mixed[2].events.len(), 2, "{:?}", mixed[2].events);
+    assert_eq!(removed(&mixed[2].events[0]).block_hashes, vec![1]);
+    assert_eq!(removed(&mixed[2].events[1]).block_hashes, vec![1]);
+    let mut mixed_state = LiveState::new();
+    for batch in &mixed {
+        mixed_state.apply(batch);
+    }
+    assert_eq!(mixed_state.copies(Some(0), KvCacheTier::Device, 1), 0);
+    assert_eq!(mixed_state.copies(Some(0), KvCacheTier::Device, 9), 1);
+    assert_eq!(
+        mixed_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        2
+    );
+}
+
+#[test]
+fn remote_non_main_stores_do_not_suppress_local_removals() {
+    use crate::kv_state::LiveState;
+
+    let ungrouped = |hash: i64| {
+        with(
+            with(
+                store(&[hash], None, &[1, 2, 3, 4]),
+                "group_idx",
+                Value::Null,
+            ),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let remote_window = with(
+        with(window(&[9], None, &[1, 2, 3, 4]), "group_idx", json!(2)),
+        "locality",
+        json!("REMOTE"),
+    );
+    let bad_remote_window = with(remote_window.clone(), "parent_block_hash", json!("bad"));
+
+    for (foreign, expected_drop) in [
+        (remote_window, DropReason::NonLocalLocality),
+        (bad_remote_window, DropReason::Malformed),
+    ] {
+        let (batches, normalizer) = normalize_all(vec![
+            one(vec![ungrouped(1), foreign]),
+            one(vec![remove_in(&[1], 2)]),
+        ]);
+        assert_eq!(batches[0].events.len(), 1, "{:?}", batches[0].events);
+        assert_eq!(batches[1].events.len(), 1, "{:?}", batches[1].events);
+        assert_eq!(removed(&batches[1].events[0]).block_hashes, vec![1]);
+        assert_eq!(removed(&batches[1].events[0]).group_idx, Some(2));
+        let mut state = LiveState::new();
+        for batch in &batches {
+            state.apply(batch);
+        }
+        assert_eq!(state.blocks(), 0);
+        assert_eq!(normalizer.counts().dropped(expected_drop), 1);
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(DropReason::NonMainAttentionGroup),
+            0
+        );
+    }
+
+    let (window_only, window_only_norm) = normalize_all(vec![one(vec![
+        with(
+            store(&[1], None, &[1, 2, 3, 4]),
+            "locality",
+            json!("REMOTE"),
+        ),
+        window(&[2], None, &[1, 2, 3, 4]),
+    ])]);
+    assert_eq!(window_only[0].events.len(), 1);
+    assert_eq!(
+        stored(&window_only[0].events[0]).blocks[0].token_ids,
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(window_only_norm.counts().window_only_stores, 1);
+    assert_eq!(window_only_norm.counts().group_stores, 0);
+}
