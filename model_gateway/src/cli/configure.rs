@@ -37,6 +37,7 @@ use crate::{
     mesh::discovery::MeshDiscoveryConfig,
     observability::metrics::PrometheusConfig,
     policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
+    routers::common::placement::NO_PLAN_BOUND_CODE,
     secrets::SecretFiles,
     server::{
         posture::{SecretSource, SecretSources},
@@ -1563,14 +1564,29 @@ impl PolicySpecPrint {
                 "the policy spec that this line means is {size} bytes, and `--policy-spec` reads a file of {MAX_DOCUMENT_BYTES} bytes at the most: it holds {entries} entries under `tenants`"
             ));
         }
-        // A document this gateway's check refuses is still the one the flags
-        // mean: it prints, with the check's word for what it refuses.
-        match config.hosted_policy(&document, &config.stage_table(None)) {
-            Ok(_) => PolicySpecPrint::Document(yaml),
-            Err(refusal) => PolicySpecPrint::DocumentRefused {
+        // A document this gateway's check refuses or that leaves a served family
+        // unbound is still the one the flags mean: print it with the refusal.
+        let stages = config.stage_table(None);
+        if let Err(refusal) = config.hosted_policy(&document, &stages) {
+            return PolicySpecPrint::DocumentRefused {
                 document: yaml,
                 refusal: refusal.to_string(),
-            },
+            };
+        }
+        match config.left_out(&document, &stages) {
+            Ok(left) if left.is_empty() => PolicySpecPrint::Document(yaml),
+            Ok(left) => {
+                let records: Vec<String> = left.iter().map(ToString::to_string).collect();
+                let refusal = format!(
+                    "the policy spec these flags mean binds no plan for the requests that need these plans: {}; a start under `--grand-central on` answers each such request 501 {NO_PLAN_BOUND_CODE}",
+                    records.join("; ")
+                );
+                PolicySpecPrint::DocumentRefused {
+                    document: yaml,
+                    refusal,
+                }
+            }
+            Err(refusal) => PolicySpecPrint::Refused(refusal.to_string()),
         }
     }
 }
