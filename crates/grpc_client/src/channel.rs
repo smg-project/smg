@@ -394,7 +394,9 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 
 #[cfg(feature = "test-util")]
 type CustomDial = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Connection, BoxError>> + Send>> + Send + Sync,
+    dyn Fn(Duration) -> Pin<Box<dyn Future<Output = Result<Connection, BoxError>> + Send>>
+        + Send
+        + Sync,
 >;
 
 pub(crate) struct Shared {
@@ -431,13 +433,16 @@ impl Channel {
         Fut: Future<Output = IoResult<IO>> + Send + 'static,
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let origin = Uri::from_static("http://in-memory.invalid");
+        let peer = peer_of(&origin);
         let connector = Arc::new(connector);
-        let custom_dial: CustomDial = Arc::new(move || {
+        let custom_dial: CustomDial = Arc::new(move |timeout| {
             let connector = Arc::clone(&connector);
-            Box::pin(async move { connection::connect_with(&*connector, "in-memory:0").await })
+            let peer = peer.clone();
+            Box::pin(async move { connection::connect_with(&*connector, &peer, timeout).await })
         });
         let shared = Arc::new(Shared {
-            origin: Uri::from_static("http://in-memory.invalid"),
+            origin,
             authorization: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             tls: None,
@@ -675,7 +680,7 @@ impl Shared {
     async fn dial(&self) -> Result<Connection, BoxError> {
         #[cfg(feature = "test-util")]
         let connection = if let Some(custom_dial) = &self.custom_dial {
-            custom_dial().await?
+            custom_dial(self.connect_timeout).await?
         } else {
             connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref()).await?
         };

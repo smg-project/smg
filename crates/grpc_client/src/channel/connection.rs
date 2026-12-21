@@ -347,13 +347,13 @@ where
 pub(super) async fn connect_with<F, Fut, IO>(
     connector: &F,
     peer: &str,
+    timeout: Duration,
 ) -> Result<Connection, BoxError>
 where
     F: Fn() -> Fut + Sync,
     Fut: Future<Output = io::Result<IO>> + Send,
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let timeout = super::DEFAULT_CONNECT_TIMEOUT;
     tokio::time::timeout(timeout, async {
         let io = connector().await.map_err(|e| DialFailure::at(&peer, &e))?;
         connect_io(io, peer.to_owned(), None).await

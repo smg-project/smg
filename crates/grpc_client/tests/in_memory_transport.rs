@@ -460,6 +460,10 @@ async fn connect_io_fails_with_unavailable_after_single_stream_closes() {
     };
     assert_eq!(redial.code(), Code::Unavailable);
     assert!(
+        redial.message().contains("in-memory.invalid:80"),
+        "redial failure should name in-memory peer: {redial}"
+    );
+    assert!(
         dial_failure_without_peer(&redial)
             .is_some_and(|detail| detail.contains("in-memory transport closed")),
         "unexpected redial failure: {redial}"
@@ -565,6 +569,10 @@ async fn from_connector_recovers_after_refusal_and_bounds_stalled_dials() {
     let refused = client.health_check().await.unwrap_err();
     assert_eq!(refused.code(), Code::Unavailable);
     assert!(
+        refused.message().contains("in-memory.invalid:80"),
+        "refusal should name in-memory peer: {refused}"
+    );
+    assert!(
         dial_failure_without_peer(&refused).is_some_and(|detail| detail.contains("peer down")),
         "unexpected refusal: {refused}"
     );
@@ -574,6 +582,10 @@ async fn from_connector_recovers_after_refusal_and_bounds_stalled_dials() {
     let timed_out = client.health_check().await.unwrap_err();
     assert_eq!(before_timeout.elapsed(), DEFAULT_CONNECT_TIMEOUT);
     assert_eq!(timed_out.code(), Code::Unavailable);
+    assert!(
+        timed_out.message().contains("in-memory.invalid:80"),
+        "timeout should name in-memory peer: {timed_out}"
+    );
     assert!(
         dial_failure_without_peer(&timed_out)
             .is_some_and(|detail| detail.contains("no connection within")),
@@ -629,12 +641,17 @@ async fn engine_port_from_channel_wraps_supported_runtimes() {
     let mut tasks = JoinSet::new();
     let tx = spawn_duplex_server(&mut tasks, TestEngine::default());
 
-    for (runtime, expected_seq) in [(RuntimeType::Vllm, 5), (RuntimeType::Sglang, 6)] {
+    for (runtime, expected_message, expected_seq) in [
+        (RuntimeType::Vllm, "vllm-ok", 5),
+        (RuntimeType::Sglang, "sglang-ok", 6),
+    ] {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         tx.send(Ok(server_io)).unwrap();
         let channel = Channel::connect_io(client_io).await.unwrap();
         let conn = engine_port::from_channel(channel, runtime).unwrap();
-        assert!(conn.health_check().await.unwrap());
+        let answer = conn.health_answer().await.unwrap();
+        assert!(answer.healthy);
+        assert_eq!(answer.message, expected_message);
         let mut stream = conn.subscribe_kv_events(expected_seq - 1).await.unwrap();
         assert_eq!(
             stream.message().await.unwrap().unwrap().sequence_number,
@@ -642,8 +659,20 @@ async fn engine_port_from_channel_wraps_supported_runtimes() {
         );
     }
 
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    tx.send(Ok(server_io)).unwrap();
-    let channel = Channel::connect_io(client_io).await.unwrap();
-    assert!(engine_port::from_channel(channel, RuntimeType::Unspecified).is_err());
+    for unsupported in [
+        RuntimeType::Unspecified,
+        RuntimeType::Generic,
+        RuntimeType::External,
+    ] {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tx.send(Ok(server_io)).unwrap();
+        let channel = Channel::connect_io(client_io).await.unwrap();
+        let err = engine_port::from_channel(channel, unsupported)
+            .err()
+            .expect("unsupported runtime should fail");
+        assert!(
+            err.contains("Unknown runtime type"),
+            "unexpected error for {unsupported}: {err}"
+        );
+    }
 }
