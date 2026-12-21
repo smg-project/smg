@@ -55,6 +55,7 @@ impl Turned {
     #[cfg(feature = "controller")]
     pub(crate) fn tell(&self, id: u64) {
         self.list((Instant::now(), Reverse(0), id));
+        self.wake.notify_one();
     }
 
     pub(crate) fn take(&self) -> Vec<u64> {
@@ -63,7 +64,29 @@ impl Turned {
 
     #[cfg(feature = "controller")]
     pub(crate) fn tell_named(&self, lease: u64) -> bool {
-        self.name(lease)
+        let took = self.name(lease);
+        if took {
+            self.wake.notify_one();
+        }
+        took
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn lock_named(&self) -> MutexGuard<'_, Vec<u64>> {
+        self.named.lock()
+    }
+}
+
+#[cfg(feature = "controller")]
+impl InProcess {
+    pub(crate) fn tickets_file_is_locked(&self) -> bool {
+        self.tickets.file.0.try_lock().is_none()
+    }
+}
+
+impl Tickets {
+    pub(in crate::engine::in_process) fn file_locked(&self) -> bool {
+        self.file.0.is_locked()
     }
 }
 

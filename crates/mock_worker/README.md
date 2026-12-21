@@ -285,7 +285,13 @@ mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
 and gRPC workers, which bind and are dialed, each rank dials the frontend's
 handshake address, registers, takes `EngineCoreRequest`s and pushes
 `EngineCoreOutputs` with the engine's load as `scheduler_stats`; the admin API
-sees it as worker `zmq:<index>`. `--zmq-step-ms <ms>` has the ranks send an
+sees it as worker `zmq:<index>`. In its handshake ready response, each rank
+states its own engine limits (`max_model_len` from `--context-length`,
+`max_num_seqs` from `--max-running`, `block_size` from `--block-size`,
+`max_num_batched_tokens` from `--max-batched-tokens`, `kv_cache_size_tokens`
+from `--kv-tokens`/`--kv-blocks` after `--worker-kv-tokens`, and
+`num_gpu_blocks` from the engine's block pool, or `0` when KV capacity is `0`),
+in both canned and realistic modes. `--zmq-step-ms <ms>` has the ranks send an
 engine's steps: one message per period carrying the next token of every
 running request (a request that produced faster than the period waits its
 turn, one output per step), instead of one message per token;
@@ -355,7 +361,13 @@ experiments against it transfer to engines:
   tokens `T` of the pass, decode `max(1, 5.74 + 54.01·u − 25.74·u²)` ms over
   the KV utilisation `u` of the decoding requests; a pass lasts prefill plus
   decode (plus any restore from the shared KV tier, below), and the first
-  token of a prefill adds no decode time.
+  token of a prefill adds no decode time. Within a busy period each pass ends
+  at an absolute monotonic deadline advanced by its modelled duration, so the
+  time the mock spends stepping, delivering and waking does not add to the
+  model. The deadline restarts from the clock after idle periods, pauses,
+  cold-shape holds, or a lag past 50 ms (or past one pass after stepping)
+  without catching up, and any pass already at or past its deadline yields to
+  the runtime instead of sleeping.
   `--timing linear` is the simpler model: prefill at `--prefill-tps` tokens/s,
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less

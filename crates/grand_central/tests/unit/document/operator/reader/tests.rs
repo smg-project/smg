@@ -532,6 +532,41 @@ fn an_admission_that_writes_a_list_under_its_old_key_is_told_the_new_one() {
 }
 
 #[test]
+fn a_sessions_rule_that_writes_sticky_header_or_headers_is_told_view_routing_key() {
+    for (old, yaml_val, json_val) in [
+        ("sticky_header", "x-session-id", r#""x-session-id""#),
+        ("headers", "[x-session-id]", r#"["x-session-id"]"#),
+    ] {
+        let yaml = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nsessions:\n  sticky:\n    {old}: {yaml_val}\n"
+        );
+        assert_eq!(
+            refusal(Format::Yaml, yaml.as_bytes()),
+            format!(
+                "not a policy spec in yaml: sessions.sticky.{old}: the key `{old}` moved to `view.routing_key.sources`"
+            )
+        );
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"default":{{"pick":"random"}}}},"sessions":{{"sticky":{{"{old}":{json_val}}}}}}}"#
+        );
+        assert_eq!(
+            refusal(Format::Json, json.as_bytes()),
+            format!(
+                "not a policy spec in json: sessions.sticky.{old}: the key `{old}` moved to `view.routing_key.sources`"
+            )
+        );
+    }
+    let elsewhere =
+        "apiVersion: smg.policy/v1\nprofiles:\n  default: {pick: random}\nsticky_header: x-session-id\n";
+    let refused = refusal(Format::Yaml, elsewhere.as_bytes());
+    assert!(
+        refused
+            .starts_with("not a policy spec in yaml: sticky_header: unknown field `sticky_header`"),
+        "{refused}"
+    );
+}
+
+#[test]
 fn an_admission_that_writes_the_old_word_of_its_mode_is_told_the_modes_words() {
     let old = ["log", "only"].join("-");
     let yaml = format!(
@@ -1246,4 +1281,22 @@ fn unreported_refuses_bad_words_colon_slip_and_bad_map_keys() {
             );
         }
     }
+}
+
+#[test]
+fn a_fraction_of_a_queues_limit_percent_is_refused_at_the_words_path() {
+    let refused = "admissions.held.scheduler.queues[0].limit_percent: invalid type: floating \
+                   point `5.1`, expected u8";
+    let yaml = "apiVersion: smg.policy/v1\nprofiles:\n  default: {pick: random}\n\
+                admissions:\n  held:\n    scheduler:\n      queues:\n        \
+                - {size: 8, timeout_ms: 1000, limit_percent: 5.1}\n";
+    let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"admissions":{"held":{"scheduler":{"queues":[{"size":8,"timeout_ms":1000,"limit_percent":5.1}]}}}}"#;
+    assert_eq!(
+        refusal(Format::Yaml, yaml.as_bytes()),
+        format!("not a policy spec in yaml: {refused}")
+    );
+    assert_eq!(
+        refusal(Format::Json, json),
+        format!("not a policy spec in json: {refused}")
+    );
 }

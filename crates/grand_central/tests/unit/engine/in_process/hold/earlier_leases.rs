@@ -48,7 +48,9 @@ fn pairs(generation: u64) -> PolicySpec {
 fn kept_pairs(generation: u64) -> PolicySpec {
     let mut document = pairs(generation);
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }

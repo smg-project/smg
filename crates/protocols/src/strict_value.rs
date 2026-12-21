@@ -35,30 +35,6 @@ pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
     Ok(fields)
 }
 
-/// The entries of an object, each value read by `read`, which is given the
-/// value's key. A repeated key is refused when it is met, before its value is read.
-#[cfg(feature = "axum")]
-#[inline]
-pub(crate) fn entries_with<'de, A, F>(
-    entries: &mut A,
-    mut read: F,
-) -> Result<Map<String, Value>, A::Error>
-where
-    A: MapAccess<'de>,
-    F: FnMut(&str, &mut A) -> Result<Value, A::Error>,
-{
-    let mut fields = Map::new();
-    while let Some(key) = entries.next_key::<String>()? {
-        let slot = match fields.entry(key) {
-            Entry::Occupied(slot) => return Err(duplicate_field_error(slot.key())),
-            Entry::Vacant(slot) => slot,
-        };
-        let value = read(slot.key().as_str(), entries)?;
-        slot.insert(value);
-    }
-    Ok(fields)
-}
-
 #[inline(never)]
 fn strict_fields_hashed<'de, A: MapAccess<'de>>(
     entries: &mut A,

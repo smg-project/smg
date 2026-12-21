@@ -18,6 +18,7 @@ use crate::{
     worker_host::kv_cursor::{RankCursor, GAP_CLEAR_THRESHOLD},
 };
 
+mod concurrent_recovery;
 mod memory_reclaim;
 mod new_life;
 mod reference;
@@ -1860,7 +1861,7 @@ fn pick_shard_follows_band_and_least_loaded_order() {
 
 #[test]
 fn dense_sharded_tracks_nonempty_and_shard_gens() {
-    use kv_index::ContentHash;
+    use std::sync::atomic::Ordering;
 
     let sharded = super::Index::new().chain;
     let w0 = sharded.intern_worker("w0").expect("w0");
@@ -1892,14 +1893,53 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
     sharded
         .apply_stored(w0, &[blk(2)], None, &mut map)
         .expect("second store");
-    assert_eq!(sharded.shard_gen(0), 1);
+    assert_eq!(sharded.shard_gen(0), 2);
 
     sharded.apply_removed(w0, &[SequenceHash(2)], &mut map);
     assert!(!sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 2);
+    assert_eq!(sharded.shard_gen(0), 4);
 
     sharded.apply_cleared(w0, &mut map);
     assert!(sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 3);
+    assert_eq!(sharded.shard_gen(0), 6);
     assert_eq!(sharded.shard_gen(1), 0);
+
+    let refused = sharded.apply_stored(w0, &[blk(3)], Some(SequenceHash(7)), &mut map);
+    assert!(matches!(refused, Err(ApplyError::WorkerNotTracked)));
+    assert!(sharded.is_empty());
+    assert_eq!(sharded.counts.load(Ordering::Acquire), 0);
+
+    sharded.track_blocks(w0, true, |_| assert!(sharded.is_empty()));
+    assert!(sharded.is_empty());
+    assert_eq!(sharded.counts.load(Ordering::Acquire), 0);
+
+    sharded.track_blocks(w0, true, |id| {
+        assert!(sharded.is_empty(), "empty until a block is credited");
+        sharded
+            .index
+            .apply_stored(id, &[blk(6)], None, &mut map)
+            .expect("credit inside op");
+        assert!(!sharded.is_empty(), "nonempty once credited");
+    });
+    assert!(!sharded.is_empty());
+    assert_eq!(sharded.counts.load(Ordering::Acquire), super::NONEMPTY);
+    sharded.apply_cleared(w0, &mut map);
+    assert!(sharded.is_empty());
+
+    let mut w8 = 0;
+    for at in 1..=8 {
+        w8 = sharded.intern_worker(&format!("w{at}")).expect("interned");
+    }
+    assert!((128..256).contains(&w8), "the ninth worker opens shard 1");
+    let mut map8 = ChainBlockMap::new();
+    for hash in [4, 5] {
+        sharded
+            .apply_stored(w8, &[blk(hash)], None, &mut map8)
+            .expect("shard 1 store");
+    }
+    let (g0, g1) = (sharded.shard_gen(0), sharded.shard_gen(1));
+    assert_eq!(g1, 2, "a holder's store bumps its own shard twice");
+    sharded.track_blocks(w8, false, |_| assert_eq!(sharded.shard_gen(1), g1 + 1));
+    assert_eq!(sharded.shard_gen(1), g1 + 2);
+    assert_eq!(sharded.shard_gen(0), g0);
 }

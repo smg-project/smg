@@ -90,6 +90,7 @@ impl InProcess {
             if let Some(key) = lease_events::booked(held.decision, held.lease) {
                 engine.decode_stands_again((held.lease.generation, key));
             }
+            engine.listings.decode_stands_again(held.lease.id.0);
         };
         let first = held.decision().trace().lifted;
         let placed = held.decode_placed_under(now, decide, walk, stands_again);

@@ -667,6 +667,7 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
                     stored_chain(&bed.tables, rows[8], seq8, &[44]),
                     BatchOutcome::Applied
                 );
+                assert!(index.worker_blocks(n8) > 0);
                 turn.store(step * 3 + 1, Ordering::Release);
                 while !done.load(Ordering::Acquire) && turn.load(Ordering::Acquire) != step * 3 + 2
                 {
@@ -710,6 +711,7 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
                 stored_chain(&bed.tables, rows[0], seq0, &[11]),
                 BatchOutcome::Applied
             );
+            assert!(index.worker_blocks(n0) > 0);
         }
         while !done.load(Ordering::Acquire) && turn.load(Ordering::Acquire) != 200 * 3 {
             std::hint::spin_loop();
@@ -744,7 +746,7 @@ fn cross_shard_prefix_handoff_never_false_misses() {
         Barrier,
     };
 
-    use kv_index::SequenceHash;
+    use kv_index::{ContentHash, SequenceHash, StoredBlock};
     use smg_worker::kv_events::port::BatchFacts;
 
     struct Stop<'a>(&'a AtomicBool);
@@ -853,12 +855,91 @@ fn cross_shard_prefix_handoff_never_false_misses() {
         }
     });
     assert!(reads.load(Ordering::Relaxed) > 0);
+
+    let extend_22 = |row: WorkerId, seq: u64, base_seq: u64| {
+        let block = StoredBlock {
+            seq_hash: SequenceHash(1_000 * seq + 22),
+            content_hash: ContentHash(22),
+        };
+        let facts = BatchFacts {
+            sequence: seq,
+            ..BatchFacts::default()
+        };
+        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
+            let mut map = std::mem::take(lane.map());
+            let placed = lane.stored(
+                &[block],
+                Some(SequenceHash(1_000 * base_seq + 11)),
+                &mut map,
+            );
+            *lane.map() = map;
+            placed.expect("extend");
+        });
+        assert_eq!(outcome, BatchOutcome::Applied);
+    };
+    let drop_22 = |row: WorkerId, seq: u64, stored_seq: u64| {
+        let facts = BatchFacts {
+            sequence: seq,
+            ..BatchFacts::default()
+        };
+        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
+            let mut map = std::mem::take(lane.map());
+            lane.removed(&[SequenceHash(1_000 * stored_seq + 22)], &mut map);
+            *lane.map() = map;
+        });
+        assert_eq!(outcome, BatchOutcome::Applied);
+    };
+    let base0 = seq0;
+    seq8 += 1;
+    let base8 = seq8;
+    assert_eq!(
+        stored_chain(&bed.tables, rows[8], base8, &[11]),
+        BatchOutcome::Applied
+    );
+    let mut seq0_22 = base0;
+    let started = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    let suffix_reads = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let _stop = Stop(&done);
+        scope.spawn(|| {
+            started.wait();
+            let mut kept = Vec::new();
+            loop {
+                index.deepest_into(&[11, 22], 4, &both, 1, &mut |_| 0, &mut kept);
+                assert!(
+                    kept.len() == 1 && kept[0].1 == 2,
+                    "partial depth drop during cross-shard suffix handoff: {kept:?}"
+                );
+                suffix_reads.fetch_add(1, Ordering::Relaxed);
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        started.wait();
+        for _ in 0..500 {
+            seq8 += 1;
+            let s8 = seq8;
+            extend_22(rows[8], s8, base8);
+            seq0 += 1;
+            drop_22(rows[0], seq0, seq0_22);
+
+            seq0 += 1;
+            seq0_22 = seq0;
+            extend_22(rows[0], seq0_22, base0);
+            seq8 += 1;
+            drop_22(rows[8], seq8, s8);
+        }
+    });
+    assert!(suffix_reads.load(Ordering::Relaxed) > 0);
 }
 
 #[test]
 fn deepest_sharded_retries_negative_probe_when_generation_changes() {
     use kv_index::{
-        ChainBlockMap, ContentHash, GroupViews, SequenceHash, ShardedChainIndex, StoredBlock,
+        ChainBlockMap, ContentHash, GroupKind, GroupViews, SequenceHash, ShardedChainIndex,
+        StoredBlock,
     };
 
     let index = ShardedChainIndex::new(2, 128);
@@ -887,7 +968,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &groups,
         |_| {
             calls += 1;
-            0
+            7
         },
         &[11, 22],
         4,
@@ -935,7 +1016,11 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &mut kept,
     );
     assert!(kept.is_empty());
-    assert!(tick > 4, "retried and stopped at the attempt bound");
+    assert_eq!(
+        tick,
+        2 + 2 * 16,
+        "both shards read once, then after each of 16 passes"
+    );
 
     let mut handoff_calls = 0usize;
     overlap::deepest_sharded_within_groups(
@@ -944,14 +1029,12 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &groups,
         |shard| {
             handoff_calls += 1;
-            if handoff_calls == 4 && shard == 1 {
+            if handoff_calls == 3 && shard == 0 {
                 index
                     .apply_stored(w0, &[blk(11), blk(22)], None, &mut m0)
                     .expect("handoff store");
-                1
-            } else {
-                0
             }
+            u64::from(handoff_calls >= 3 && shard == 0)
         },
         &[11, 22],
         4,
@@ -961,6 +1044,7 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &mut kept,
     );
     assert_eq!(kept, [(0, 2)]);
+    assert_eq!(handoff_calls, 6);
 
     // Retry from the `holding == 1` per-shard walk (prefix held on shard 1 outside `within`).
     let w1_other = index.intern_worker_in(1, "w1_other").expect("w1_other");
@@ -979,10 +1063,8 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
                 index
                     .apply_stored(w0, &[blk(31), blk(32)], None, &mut m0)
                     .expect("walk handoff");
-                1
-            } else {
-                0
             }
+            u64::from(walk_calls >= 4 && shard == 1)
         },
         &[31, 32],
         4,
@@ -992,6 +1074,37 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &mut kept,
     );
     assert_eq!(kept, [(0, 2)]);
+
+    // Retry a partial multi-shard hit when a deeper suffix moves across shards.
+    index
+        .apply_stored(w0, &[blk(61)], None, &mut m0)
+        .expect("shallow shard 0");
+    index
+        .apply_stored(w1, &[blk(61)], None, &mut m1)
+        .expect("shallow shard 1");
+    let mut partial_calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |shard| {
+            partial_calls += 1;
+            if partial_calls == 3 && shard == 0 {
+                index
+                    .apply_stored(w0, &[blk(62)], Some(SequenceHash(61)), &mut m0)
+                    .expect("deeper handoff");
+            }
+            u64::from(partial_calls >= 3 && shard == 0)
+        },
+        &[61, 62],
+        4,
+        &both,
+        1,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(0, 2)]);
+    assert_eq!(partial_calls, 6);
 
     // Retry from the `active == 0` empty-index path.
     let empty_index = ShardedChainIndex::new(2, 128);
@@ -1008,10 +1121,8 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
                 empty_index
                     .apply_stored(ew0, &[blk(41)], None, &mut em0)
                     .expect("active-0 handoff");
-                1
-            } else {
-                0
             }
+            u64::from(empty_calls >= 4 && shard == 1)
         },
         &[41],
         4,
@@ -1022,7 +1133,8 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
     );
     assert_eq!(kept, [(0, 1)]);
 
-    // Retry from the `score_into` path when `groups` is non-empty.
+    // Retry from the `score_into` path when `groups` is non-empty, including when the only
+    // pre-cap holder observed was capped to depth 0 by its cache-group view.
     let _ = groups.get_or_create(1);
     let mut score_calls = 0usize;
     overlap::deepest_sharded_within_groups(
@@ -1035,10 +1147,8 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
                 index
                     .apply_stored(w0, &[blk(51), blk(52)], None, &mut m0)
                     .expect("score_into handoff");
-                1
-            } else {
-                0
             }
+            u64::from(score_calls >= 4 && shard == 1)
         },
         &[51, 52],
         4,
@@ -1048,4 +1158,35 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &mut kept,
     );
     assert_eq!(kept, [(0, 2)]);
+
+    let capped = groups.get_or_create(0);
+    capped.learn(1, Some(GroupKind::State), 4);
+    capped.main_stored(None, &[(SequenceHash(99), ContentHash(99))]);
+    capped.group_stored(1, &[SequenceHash(99)]);
+    index
+        .apply_stored(w0, &[blk(71), blk(72)], None, &mut m0)
+        .expect("zero-capped holder");
+    let mut capped_calls = 0usize;
+    overlap::deepest_sharded_within_groups(
+        &index,
+        2,
+        &groups,
+        |shard| {
+            capped_calls += 1;
+            if capped_calls == 4 && shard == 1 {
+                index
+                    .apply_stored(w1, &[blk(71), blk(72)], None, &mut m1)
+                    .expect("uncapped handoff");
+            }
+            u64::from(capped_calls >= 4 && shard == 1)
+        },
+        &[71, 72],
+        4,
+        &both,
+        4,
+        &mut |_| 0,
+        &mut kept,
+    );
+    assert_eq!(kept, [(128, 2)]);
+    assert_eq!(capped_calls, 6);
 }

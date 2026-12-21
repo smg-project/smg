@@ -6702,9 +6702,9 @@ fn a_gateway_takes_a_sessions_rule_beside_a_match_and_pins_a_keyed_request() {
     }
 
     let text = "apiVersion: smg.policy/v1\n\
-                    view:\n  headers: [x-talk]\n\
+                    view:\n  headers: [x-talk]\n  routing_key:\n    sources:\n      - header: x-talk\n\
                     profiles:\n  turns:\n    filter: [healthy]\n    pick: round-robin\n\
-                    sessions:\n  sticky: {sticky_header: x-talk}\n\
+                    sessions:\n  sticky: {}\n\
                     bindings:\n\
                     - match: {model: \"*\", prompt_tokens: {min: 8}}\n  profile: turns\n  sessions: sticky\n\
                     - match: {model: \"*\"}\n  profile: turns\n  sessions: sticky\n";
@@ -8126,10 +8126,12 @@ fn a_later_decode_under_a_sessions_rule_beside_a_match_finds_its_requests_bindin
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers = vec!["x-talk".to_owned()];
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
     let mut long = document.bindings[0].clone();
     let sized = serde_json::json!({"min": 8});
     long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
-    let rule = r#"{"sticky_header":"x-talk","inflight_cap":65535}"#;
+    let rule = r#"{"inflight_cap":65535}"#;
     let rule = serde_json::from_str(rule).expect("a sessions rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document.bindings[0].sessions = Some("sticky".to_owned());
@@ -8224,7 +8226,9 @@ fn talking(own: Option<&str>, key: Option<&str>) -> HeaderMap {
 
 fn under_a_rule(mut document: PolicySpec, issues: bool) -> PolicySpec {
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": issues});
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::json!({"issue_session_id": issues});
     let rule = serde_json::from_value(rule).expect("a rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document.bindings[0].sessions = Some("sticky".to_owned());

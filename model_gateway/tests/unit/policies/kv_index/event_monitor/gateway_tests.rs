@@ -19,11 +19,21 @@ use smg_grpc_client::{
         token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
     },
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 use tonic::{transport::Server, Request, Response, Status};
 
 use super::*;
 use crate::routers::grpc::{backend_client::BasicWorkerBuilder, test_engine::serve_on_loopback};
+
+impl KvEventMonitor {
+    pub(crate) async fn slot_ids_for_test(&self, worker_url: &str) -> (Option<u64>, Option<u64>) {
+        self.collector.slot_ids(worker_url).await
+    }
+
+    pub(crate) async fn hold_reservation(&self, worker_url: &str) -> watch::Sender<()> {
+        self.collector.hold_reservation(worker_url).await
+    }
+}
 
 async fn second_request(
     seen: &Mutex<Vec<common::SubscribeKvEventsRequest>>,
@@ -811,3 +821,6 @@ async fn an_exhausted_kv_index_falls_back_to_a_loads_only_stream() {
     monitor.on_worker_removed(&worker_url).await;
     server.abort();
 }
+
+#[path = "mixed_fleet_recovery.rs"]
+mod mixed_fleet_recovery;

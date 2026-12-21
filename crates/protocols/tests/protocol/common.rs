@@ -513,7 +513,7 @@ fn usage_and_token_details_direct_serialize_matches_exact_field_order_and_skip_n
     }
 
     for mask in 0u8..4 {
-        let ptd = (mask & 2 != 0).then_some(PromptTokenUsageInfo {
+        let prompt_details = (mask & 2 != 0).then_some(PromptTokenUsageInfo {
             cached_tokens: 4,
             audio_tokens: Some(0),
             text_tokens: Some(9),
@@ -525,7 +525,7 @@ fn usage_and_token_details_direct_serialize_matches_exact_field_order_and_skip_n
             completion_tokens: 8,
             total_tokens: 24,
             reasoning_tokens: (mask & 1 != 0).then_some(5),
-            prompt_tokens_details: ptd,
+            prompt_tokens_details: prompt_details,
         };
         let mut entries = vec![
             ("prompt_tokens", "16".to_string()),

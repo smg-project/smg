@@ -39,12 +39,9 @@ const INDEX_SHARDS: usize = 8;
 const SHARD_WORKERS: usize = INDEX_WORKERS / INDEX_SHARDS;
 const WORDS_PER_SHARD: usize = SHARD_WORKERS / 64;
 const SHARD_BAND: usize = 8;
-const _: () = assert!(
-    INDEX_WORKERS == INDEX_SHARDS * SHARD_WORKERS
-        && SHARD_WORKERS == WORDS_PER_SHARD * 64
-        && WORDS_PER_SHARD == 2
-        && INDEX_SHARDS <= 64
-);
+const NONEMPTY: u64 = 1;
+const STORING: u64 = 1 << 32;
+const _: () = assert!(WORDS_PER_SHARD == 2 && INDEX_WORKERS == INDEX_SHARDS * 128);
 
 fn to_sharded(dense: u32) -> Option<u32> {
     let shard = dense as usize / SHARD_WORKERS;
@@ -70,7 +67,7 @@ struct ShardGen(AtomicU64);
 struct DenseSharded {
     index: ShardedChainIndex,
     live: Mutex<[u64; INDEX_WORKERS / 64]>,
-    nonempty_workers: AtomicU32,
+    counts: AtomicU64,
     gens: [ShardGen; INDEX_SHARDS],
 }
 
@@ -88,18 +85,24 @@ impl DenseSharded {
     fn track_blocks<R>(&self, worker: u32, stores: bool, op: impl FnOnce(u32) -> R) -> Option<R> {
         let id = to_sharded(worker)?;
         let had = self.index.worker_block_count(id) != 0;
-        // Count a first block before it lands and uncount a last one after it leaves; bump the
-        // shard generation before any op that can drop a block so cross-shard handoffs retry.
+        let shard_gen = &self.gens[ShardedChainIndex::shard_of(id)].0;
+        // Bump a holder's shard gen on both sides so lookups catch drops; hold first stores in
+        // `counts`'s high half so `is_empty` stays true until credit without missing a handoff.
         if had {
-            self.gens[ShardedChainIndex::shard_of(id)]
-                .0
-                .fetch_add(1, Ordering::AcqRel);
+            shard_gen.fetch_add(1, Ordering::AcqRel);
         } else if stores {
-            self.nonempty_workers.fetch_add(1, Ordering::AcqRel);
+            self.counts.fetch_add(STORING, Ordering::AcqRel);
         }
         let out = op(id);
-        if (had || stores) && self.index.worker_block_count(id) == 0 {
-            self.nonempty_workers.fetch_sub(1, Ordering::Release);
+        let has = self.index.worker_block_count(id) != 0;
+        if had {
+            shard_gen.fetch_add(1, Ordering::Release);
+            if !has {
+                self.counts.fetch_sub(NONEMPTY, Ordering::Release);
+            }
+        } else if stores {
+            self.counts
+                .fetch_sub(STORING - u64::from(has), Ordering::Release);
         }
         Some(out)
     }
@@ -150,7 +153,24 @@ impl DenseSharded {
 
     #[cfg(any(feature = "controller", test))]
     fn is_empty(&self) -> bool {
-        self.nonempty_workers.load(Ordering::Acquire) == 0
+        use std::sync::atomic::fence;
+        let mut raw = self.counts.load(Ordering::Acquire);
+        for _ in 0..16 {
+            if raw as u32 != 0 || raw == 0 {
+                return raw == 0;
+            }
+            let before = array::from_fn::<_, INDEX_SHARDS, _>(|s| self.shard_gen(s));
+            raw = self.counts.load(Ordering::Acquire);
+            if raw as u32 != 0 || raw == 0 {
+                return raw == 0;
+            }
+            let size = self.index.current_size();
+            fence(Ordering::Acquire);
+            if size != 0 || (0..INDEX_SHARDS).all(|s| self.shard_gen(s) == before[s]) {
+                return size == 0;
+            }
+        }
+        false
     }
 
     #[cfg(test)]
@@ -400,7 +420,7 @@ impl Index {
             chain: DenseSharded {
                 index: ShardedChainIndex::new(INDEX_SHARDS, SHARD_WORKERS),
                 live: Mutex::new([0u64; INDEX_WORKERS / 64]),
-                nonempty_workers: AtomicU32::new(0),
+                counts: AtomicU64::new(0),
                 gens: array::from_fn(|_| ShardGen(AtomicU64::new(0))),
             },
             groups: GroupViews::new(),

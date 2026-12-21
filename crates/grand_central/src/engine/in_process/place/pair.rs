@@ -20,10 +20,10 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, Target},
         decision_engine::{DecideOutcome, DecisionRefused},
-        framework::{DecodeOrigin, DecodeTurn, Lent, ShedOver, PAIR_CANARIES},
+        framework::{KeptTurn, LeftTurn, Lent, ShedOver, PAIR_CANARIES},
         in_process::{
             lists::LentList,
-            pair::{decode_turn, shed_over},
+            pair::pair_turns,
             request::{RuleCell, Taken},
             InProcess, Loaded,
         },
@@ -183,7 +183,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     }
     let now = dated.unwrap_or_else(Instant::now);
     let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
-    let unsent = Some((&mut call.unsent, RULE.then(decode_turn)));
+    let unsent = Some((&mut call.unsent, RULE.then(pair_turns).flatten()));
     // A pair's pick is leased wherever a count of sends takes a dispatch:
     // its placement owes no send of its own.
     let no_send = |_| Encoders::default();
@@ -662,14 +662,20 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     again(engine, request, lists, lent, call, shed, &next)
 }
 
-fn kept_of(lost: Option<((u32, u32), DecodeOrigin)>, lists: &PairLists<'_>) -> Option<DecodeTurn> {
-    let ((prefill, place), origin) = lost?;
-    let class = *lists.classes.prefills().get(prefill as usize)?;
-    let partners_id = lists.classes.partner_id(class, origin.among_first);
-    (partners_id != 0).then_some(DecodeTurn {
+fn kept_of(lost: Option<LeftTurn>, lists: &PairLists<'_>) -> Option<KeptTurn> {
+    let (prefill, place, profile, key) = match lost? {
+        LeftTurn::Prefill(place, o) => (true, place, o.profile, o.set_key),
+        LeftTurn::Decode((pf, place), o) => {
+            let class = *lists.classes.prefills().get(pf as usize)?;
+            let key = lists.classes.partner_id(class, o.among_first);
+            (false, place, o.profile, key)
+        }
+    };
+    (key != 0).then_some(KeptTurn {
+        prefill,
         place,
-        profile: origin.profile,
-        partners_id,
+        profile,
+        key,
     })
 }
 #[inline(always)]
@@ -760,7 +766,8 @@ pub(super) fn again<'a>(
         let whole = request.demands == demands
             && lists.prefill_places.is_none()
             && lists.decode_places.is_none();
-        let first = FirstShed::read(shed, whole, call.named == super::Named::Prefill)?;
+        let over = call.shed_over.get();
+        let first = FirstShed::read(shed, whole, call.named == super::Named::Prefill, over)?;
         let mut meets = [Vec::new(), Vec::new()];
         let among = if request.admits.is_some() {
             meeting(engine, demands, lists, &mut meets)?
@@ -790,17 +797,17 @@ pub(super) fn again<'a>(
         }
         _ => *lent,
     };
-    let _lent = Lent::of(kept_of(lost, lists), &call.missed);
+    let kept = kept_of(lost, lists).filter(|_| unjudged.is_none());
+    let _lent = Lent::turn(kept, &call.missed);
     // The next ask's answer is returned as it is made: a placement is not moved once more.
     let Some(told) = unjudged else {
         return call.again(|call| next(&lent, call));
     };
     let error = call.again(|call| next(&lent, call)).err();
-    Err(answer_of_decision_more(error, told))
+    Err(answer_of_decision_more(error, told, call.shed_over.get()))
 }
 
-/// A rule may place a request on this thread, and that decision writes its own word of the list a
-/// shed was over ([`shed_over`]), so the first shed is read ahead of the rule.
+/// Captures the first ask's `shed_over` ahead of the rule and retry asks on this call.
 #[derive(Clone, Copy)]
 struct FirstShed {
     over: Option<(Unplaced, ShedOver)>,
@@ -811,10 +818,15 @@ struct FirstShed {
 
 impl FirstShed {
     #[inline(always)]
-    fn read(shed: Option<Unplaced>, whole: bool, names_prefill: bool) -> Result<Self, Unplaced> {
+    fn read(
+        shed: Option<Unplaced>,
+        whole: bool,
+        names_prefill: bool,
+        shed_over: Option<ShedOver>,
+    ) -> Result<Self, Unplaced> {
         let saturated = |shed: &Unplaced| reason_of(shed) == Some(ShedReason::Saturated);
         let over = shed.filter(saturated);
-        let over = over.and_then(|shed| Some((shed, shed_over()?)));
+        let over = over.and_then(|shed| Some((shed, shed_over?)));
         if let Some((shed, ShedOver::Encoders)) = over {
             return Err(shed);
         }
@@ -864,12 +876,16 @@ impl FirstShed {
     }
 }
 
-fn answer_of_decision_more(judged: Option<Unplaced>, told: Unplaced) -> Unplaced {
+fn answer_of_decision_more(
+    judged: Option<Unplaced>,
+    told: Unplaced,
+    shed_over: Option<ShedOver>,
+) -> Unplaced {
     match judged {
         Some(refused @ Unplaced::Refused(_)) => refused,
         Some(judged)
             if reason_of(&judged) == Some(ShedReason::Saturated)
-                && shed_over() != Some(ShedOver::Encoders) =>
+                && shed_over != Some(ShedOver::Encoders) =>
         {
             judged
         }

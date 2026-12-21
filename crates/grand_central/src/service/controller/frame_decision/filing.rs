@@ -133,6 +133,7 @@ pub(crate) fn issue(
     } else {
         filed_side(store, first.id, record.term)
     };
+    let _wake = booked.then(|| WakeOwed(world));
     let filed = listed.and_then(|()| {
         if session.is_none() {
             store.issue_decided(record, told)
@@ -236,6 +237,7 @@ pub(crate) fn issue_pair(
         decode_session,
         tokens,
         prefill_row,
+        held_tokens,
     } = booked;
     let named = decision.pick().and_then(|pick| {
         let first = pick.targets.first()?;
@@ -319,7 +321,11 @@ pub(crate) fn issue_pair(
         stages.on_decision_issued(lease, decision);
     };
     let _wake = stages.ends_sends().then(|| WakeOwed(world));
-    let words = (chosen.decode_placing.under_canary(), prefill_row);
+    let words = (
+        chosen.decode_placing.under_canary(),
+        prefill_row,
+        held_tokens,
+    );
     let filed = both.and_then(|()| store.issue_decided_pair(record, side, words, told));
     if filed.is_err() && keeps() {
         refiled(stages, booked, pick.trace.seed, None);
