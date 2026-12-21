@@ -3920,6 +3920,10 @@ async fn canceled_overlapping_loads_add_after_switch_leave_keeps_wedged_veto() {
         })
         .await;
     }
+    assert!(
+        rt.pushes_load_records(),
+        "dropping overlapping Loads add must not clear pushed_loads while switch is active"
+    );
 
     let _ = release_tx.send(());
     tokio::time::timeout(Duration::from_secs(5), &mut switch)
@@ -4052,6 +4056,109 @@ async fn passive_retry_wait_keeps_fresh_wedged_veto_when_retry_succeeds() {
         ),
         (Some(StallReason::Wedged), true, true),
         "canceled switch deferred cleanup must not queue_forget and erase fresh Wedged veto before passive retry joins"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uncontended_canceled_switch_keeps_fresh_wedged_veto_when_retry_succeeds() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://uncontended-retry-keeps-wedged:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (entered_tx, release_rx), |r| {
+        r.engine_silence_ms.is_some()
+    });
+    let stalled_batch = KvEventBatch {
+        dp_rank: Some(1),
+        load: Some(EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(5_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::StreamOpen(vec![Ok(load_of(1, 1)), Ok(stalled_batch)]),
+        Script::Open,
+    ]));
+    let collector = new_collector();
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank = engine.rank_worker(base, 1, 4);
+    let url = rank.url().to_string();
+    let loads_key = KvEventCollector::<RecordingHost>::slot_key(&rank, SubscriptionKind::Loads);
+    registry.register(Arc::clone(&rank)).expect("register rank");
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("stalled push_load entered")
+        .expect("entered channel");
+    let rt = rank.runtime_state().expect("runtime");
+    assert!(rt.pushes_load_records());
+
+    let mut switch = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Events));
+    poll_fn(|cx| {
+        assert!(
+            switch.as_mut().poll(cx).is_pending(),
+            "Loads->Events switch waits on gated Loads slot R1"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    assert!(collector.worker_handles.lock().await.key_of(&url).is_none());
+    assert!(collector.slot_ids(&loads_key).await.1.is_some());
+
+    drop(switch);
+    assert!(
+        !rt.pushes_load_records(),
+        "uncontended canceled switch clears pushed_loads inline"
+    );
+
+    let mut retry = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            retry.as_mut().poll(cx).is_pending(),
+            "retry cancels queued forget_loads and waits on gated Loads slot R1"
+        );
+        Poll::Ready(())
+    })
+    .await;
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), &mut retry)
+        .await
+        .expect("retry joins Loads after R1 lifts");
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("rejoined Loads stream opens");
+
+    assert!(collector.slot_ids(&loads_key).await.0.is_some());
+    assert_eq!(
+        (
+            rank.stall_reason(),
+            rt.engine_stalled(),
+            rt.pushes_load_records(),
+        ),
+        (Some(StallReason::Wedged), true, true),
+        "uncontended canceled switch must not let R1's reset erase fresh Wedged veto while retry waits"
     );
     collector.stop().await;
 }

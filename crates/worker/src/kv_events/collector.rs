@@ -278,7 +278,14 @@ enum Settled {
 }
 
 const PRUNE_MIN: usize = 64;
-type WorkerGenEntry = (usize, Weak<dyn Worker>, u64, usize);
+
+struct WorkerGenEntry {
+    addr: usize,
+    worker: Weak<dyn Worker>,
+    generation: u64,
+    adds_in_flight: usize,
+    retire_pending: bool,
+}
 
 #[derive(Default)]
 struct WorkerGenerations {
@@ -292,54 +299,83 @@ impl WorkerGenerations {
         ptr.cast::<()>().addr()
     }
 
-    fn state(&self, w: &Arc<dyn Worker>) -> (u64, usize) {
+    fn generation(&self, w: &Arc<dyn Worker>) -> u64 {
         let addr = Self::addr(Arc::as_ptr(w));
+        let live = |e: &&WorkerGenEntry| e.addr == addr && e.worker.strong_count() > 0;
         self.by_url
             .get(w.url())
-            .and_then(|v| v.iter().find(|e| e.0 == addr && e.1.strong_count() > 0))
-            .map_or((0, 0), |e| (e.2, e.3))
+            .and_then(|v| v.iter().find(live))
+            .map_or(0, |e| e.generation)
     }
 
     fn snapshot(&self, workers: &[Arc<dyn Worker>]) -> Vec<u64> {
-        workers.iter().map(|w| self.state(w).0).collect()
+        workers.iter().map(|w| self.generation(w)).collect()
     }
 
-    fn touch(&mut self, w: &Arc<dyn Worker>, bump: bool) -> u64 {
+    fn entry_mut(&mut self, w: &Arc<dyn Worker>) -> &mut WorkerGenEntry {
         let (addr, url) = (Self::addr(Arc::as_ptr(w)), w.url());
         if !self.by_url.contains_key(url) && self.by_url.len() >= self.prune_at.max(PRUNE_MIN) {
             self.prune_dead();
         }
         let v = self.by_url.entry(url.into()).or_default();
-        v.retain(|e| e.1.strong_count() > 0);
-        let pos = v.iter().position(|e| e.0 == addr).unwrap_or_else(|| {
-            v.push((addr, Arc::downgrade(w), 0, 0));
+        v.retain(|e| e.worker.strong_count() > 0);
+        let pos = v.iter().position(|e| e.addr == addr).unwrap_or_else(|| {
+            v.push(WorkerGenEntry {
+                addr,
+                worker: Arc::downgrade(w),
+                generation: 0,
+                adds_in_flight: 0,
+                retire_pending: false,
+            });
             v.len() - 1
         });
-        if bump {
-            self.next = self.next.wrapping_add(1).max(1);
-            v[pos].2 = self.next;
-        } else {
-            v[pos].3 += 1;
-        }
-        v[pos].2
+        &mut v[pos]
     }
 
-    fn exit_add(&mut self, w: &Arc<dyn Worker>) -> usize {
-        let (addr, mut rem) = (Self::addr(Arc::as_ptr(w)), 0);
+    fn enter_add(&mut self, w: &Arc<dyn Worker>) -> u64 {
+        let e = self.entry_mut(w);
+        e.adds_in_flight += 1;
+        e.generation
+    }
+
+    fn advance(&mut self, w: &Arc<dyn Worker>) -> u64 {
+        self.next = self.next.wrapping_add(1).max(1);
+        let next = self.next;
+        let e = self.entry_mut(w);
+        (e.generation, e.retire_pending) = (next, false);
+        next
+    }
+
+    fn exit_add(&mut self, w: &Arc<dyn Worker>) -> (usize, Option<u64>) {
+        let (addr, mut out) = (Self::addr(Arc::as_ptr(w)), (0, None));
         self.retain_url(w.url(), |e| {
-            if e.0 != addr {
-                return true;
+            if e.addr == addr {
+                e.adds_in_flight = e.adds_in_flight.saturating_sub(1);
+                let pending = e.adds_in_flight == 0 && std::mem::take(&mut e.retire_pending);
+                out = (e.adds_in_flight, pending.then_some(e.generation));
             }
-            e.3 = e.3.saturating_sub(1);
-            rem = e.3;
-            rem > 0 || e.2 > 0
+            e.addr != addr || e.adds_in_flight > 0 || e.generation > 0
         });
-        rem
+        out
+    }
+
+    fn plan_retire(&mut self, w: &Arc<dyn Worker>, exp: Option<u64>, clear: bool) -> Option<bool> {
+        let addr = Self::addr(Arc::as_ptr(w));
+        let mut full = exp.is_none_or(|g| g == 0).then_some(true);
+        self.retain_url(w.url(), |e| {
+            if e.addr == addr {
+                let ok = exp.is_none_or(|g| g == e.generation);
+                full = (ok && (e.adds_in_flight == 0 || clear)).then_some(e.adds_in_flight == 0);
+                e.retire_pending |= full == Some(false);
+            }
+            true
+        });
+        full
     }
 
     fn retain_url(&mut self, url: &str, mut keep: impl FnMut(&mut WorkerGenEntry) -> bool) {
         if let Some(v) = self.by_url.get_mut(url) {
-            v.retain_mut(|e| e.1.strong_count() > 0 && keep(e));
+            v.retain_mut(|e| e.worker.strong_count() > 0 && keep(e));
             if v.is_empty() {
                 self.by_url.remove(url);
             }
@@ -347,21 +383,18 @@ impl WorkerGenerations {
     }
 
     fn remove(&mut self, url: &str, worker: &Weak<dyn Worker>) {
-        self.retain_url(url, |e| e.0 != Self::addr(worker.as_ptr()));
+        let addr = Self::addr(worker.as_ptr());
+        self.retain_url(url, |e| e.addr != addr || e.adds_in_flight > 0);
     }
 
     fn remove_url(&mut self, url: &str, held: Option<&Arc<dyn Worker>>) {
-        match held.map(|w| Self::addr(Arc::as_ptr(w))) {
-            Some(addr) => self.retain_url(url, |e| e.0 == addr),
-            None => {
-                self.by_url.remove(url);
-            }
-        }
+        let keep = held.map(|w| Self::addr(Arc::as_ptr(w)));
+        self.retain_url(url, |e| keep == Some(e.addr) || e.adds_in_flight > 0);
     }
 
     fn prune_dead(&mut self) {
         self.by_url.retain(|_, v| {
-            v.retain(|e| e.1.strong_count() > 0);
+            v.retain(|e| e.worker.strong_count() > 0);
             !v.is_empty()
         });
         self.prune_at = self.by_url.len().saturating_mul(2).max(PRUNE_MIN);
@@ -381,12 +414,6 @@ fn retire_if_unjoined(
     workers: &[Arc<dyn Worker>],
 ) {
     for (idx, worker) in workers.iter().enumerate() {
-        let (cur, active) = gens.map_or((0, 0), |(gs, _, _)| gs.lock().state(worker));
-        if gens.is_some_and(|(_, exp, clear)| {
-            exp.is_some_and(|e| e.get(idx).copied() != Some(cur)) || (active > 0 && !clear)
-        }) {
-            continue;
-        }
         let held = registry.get().is_none_or(|reg| {
             reg.upgrade()
                 .and_then(|reg| reg.get_by_url(worker.url()))
@@ -396,14 +423,19 @@ fn retire_if_unjoined(
         let unfiled = filed.is_none();
         let joined = filed.is_some_and(|key| handles.holds(key, worker));
         if held && !joined {
-            if unfiled {
-                let _ = worker.runtime_state().inspect(|s| s.forget_load_records());
-            }
-            if active == 0 {
+            if let Some(full) = gens.map_or(Some(true), |(gs, e, clear)| {
+                gs.lock()
+                    .plan_retire(worker, e.and_then(|s| s.get(idx).copied()), clear)
+            }) {
                 if unfiled {
-                    let _ = queue_forget(handles, worker);
+                    let _ = worker.runtime_state().inspect(|s| s.forget_load_records());
+                    if full {
+                        let _ = queue_forget(handles, worker);
+                    }
                 }
-                liveness::retire_engine_stall(worker, "load stream not started");
+                if full {
+                    liveness::retire_engine_stall(worker, "load stream not started");
+                }
             }
         }
     }
@@ -435,22 +467,24 @@ struct RetireOnDrop<'a, H: KvEventHost> {
 
 impl<'a, H: KvEventHost> RetireOnDrop<'a, H> {
     fn track_add(mut self, worker: &'a Arc<dyn Worker>) -> Self {
-        let gs = &self.collector.worker_generations;
-        self.generation = gs.lock().touch(worker, false);
+        self.generation = self.collector.worker_generations.lock().enter_add(worker);
         self.tracked_add = Some(worker);
         self
     }
 
     fn advance(&mut self, worker: &Arc<dyn Worker>, left_slot: bool) {
-        self.generation = self.collector.worker_generations.lock().touch(worker, true);
+        self.generation = self.collector.worker_generations.lock().advance(worker);
         self.left_slot |= left_slot;
     }
 }
 
 impl<H: KvEventHost> Drop for RetireOnDrop<'_, H> {
     fn drop(&mut self) {
-        let gs = &self.collector.worker_generations;
-        let rem = self.tracked_add.take().map_or(0, |w| gs.lock().exit_add(w));
+        let (tracked, gs) = (self.tracked_add.take(), &self.collector.worker_generations);
+        let (rem, pending) = tracked.map_or((0, None), |w| gs.lock().exit_add(w));
+        if let Some(generation) = pending {
+            (self.generation, self.worker) = (generation, self.worker.or(tracked));
+        }
         if let Some(worker) = self.worker.take() {
             let (rt, w) = (self.runtime.as_ref(), std::slice::from_ref(worker));
             let clear = rem == 0 || self.left_slot;
@@ -491,7 +525,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         if let Some(handle) = &runtime {
             let _ = self.runtime.set(handle.clone());
         }
-        let generation = worker.map_or(0, |w| self.worker_generations.lock().state(w).0);
+        let generation = worker.map_or(0, |w| self.worker_generations.lock().generation(w));
         RetireOnDrop {
             collector: self,
             runtime: runtime.or_else(|| self.runtime.get().cloned()),
@@ -675,6 +709,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 retire_on_drop.worker = None;
                 return;
             }
+            // A running add owns the URL's resets; its drop requeues them if it ends unjoined.
+            Self::cancel_forget(&mut handles, &url);
             if let Some((_, mut done)) = handles.leaving.get(&url).cloned() {
                 if done.has_changed().is_ok() {
                     drop(handles);
@@ -749,7 +785,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
             if !again {
                 handles.join(&key, worker, model_id, kind);
                 retire_on_drop.advance(worker, false);
-                Self::cancel_forget(&mut handles, &url);
                 // Ahead of the first record a running stream brings the worker.
                 if self.load_sink.get().and_then(Weak::upgrade).is_some() {
                     worker.enable_load_timeline();
@@ -1032,8 +1067,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let (freed_places, stopped) = (start.freed_places.clone(), Arc::clone(start.stopped));
         let avail_lock = Arc::clone(start.avail_lock);
         let initial = Self::roster(handles, start, key);
-        let mut served: HashSet<String> =
-            initial.all().iter().map(|w| w.url().to_owned()).collect();
+        let mut served: HashSet<_> = initial.all().iter().map(|w| w.url().to_owned()).collect();
         served.insert(url.clone());
         let roster = Arc::new(ArcSwap::from_pointee(initial));
         let reached = Arc::downgrade(&roster);
@@ -1500,7 +1534,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 return;
             };
             let key = key.to_owned();
-            self.worker_generations.lock().touch(worker, true);
+            self.worker_generations.lock().advance(worker);
             let left = handles.leave(&key, url).map(|m| (url, m));
             let w = Some(Arc::downgrade(worker));
             let settled = Self::settle(&mut handles, &self.start(), &key, left, w);
@@ -1526,11 +1560,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
         };
         let same = |h: Arc<dyn Worker>| std::ptr::addr_eq(Arc::as_ptr(&h), Arc::as_ptr(&w));
         let held = |r: &Weak<dyn WorkerLookup>| r.upgrade().and_then(|r| r.get_by_url(url));
-        if !registry.get().is_none_or(|r| held(r).is_some_and(same)) {
-            return;
+        if registry.get().is_none_or(|r| held(r).is_some_and(same)) {
+            let _ = w.runtime_state().inspect(|s| s.forget_load_records());
+            liveness::retire_engine_stall(&w, "load stream disabled");
         }
-        let _ = w.runtime_state().inspect(|s| s.forget_load_records());
-        liveness::retire_engine_stall(&w, "load stream disabled");
     }
 
     /// Restarts an active `kind` subscription held by `worker`, or starts one if none runs.
@@ -1540,25 +1573,24 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// do not overlap lifecycle calls for the same worker).
     pub async fn restart_worker_stream(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
         let url = worker.url();
-        let restart = {
+        let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
             let start = self.start();
             if self.stopped.load(Ordering::Relaxed) || !Self::still_held(&start, worker) {
                 return;
             }
-            handles
+            let Some(key) = handles
                 .key_of(url)
                 .filter(|k| handles.holds_kind(k, worker, kind))
-                .map(str::to_owned)
-                .map(|key| {
-                    self.worker_generations.lock().touch(worker, true);
-                    let settled = Self::settle(&mut handles, &start, &key, None, None);
-                    (key, settled)
-                })
-        };
-        let Some((key, settled)) = restart else {
-            self.on_worker_added(worker, kind).await;
-            return;
+            else {
+                drop(handles);
+                self.on_worker_added(worker, kind).await;
+                return;
+            };
+            let key = key.to_owned();
+            self.worker_generations.lock().advance(worker);
+            let settled = Self::settle(&mut handles, &start, &key, None, None);
+            (key, settled)
         };
         if let Settled::Stop(sub) = &settled {
             if sub.kind == SubscriptionKind::Events {
@@ -5247,7 +5279,7 @@ mod tests {
             .on_worker_added(&w1, SubscriptionKind::Events)
             .await;
         assert_eq!(collector.worker_generations.lock().by_url.len(), 1);
-        assert!(collector.worker_generations.lock().state(&w1).0 > 0);
+        assert!(collector.worker_generations.lock().generation(&w1) > 0);
 
         let w2 = unconnected_grpc_worker_at(url);
         registry.register_or_replace(Arc::clone(&w2));
@@ -5255,18 +5287,18 @@ mod tests {
             .on_worker_added(&w2, SubscriptionKind::Events)
             .await;
         assert_eq!(collector.worker_generations.lock().by_url.len(), 1);
-        assert_eq!(collector.worker_generations.lock().state(&w1).0, 0);
-        let w2_gen = collector.worker_generations.lock().state(&w2).0;
+        assert_eq!(collector.worker_generations.lock().generation(&w1), 0);
+        let w2_gen = collector.worker_generations.lock().generation(&w2);
         assert!(w2_gen > 0);
 
         collector.on_worker_removed(url).await;
-        assert_eq!(collector.worker_generations.lock().state(&w2).0, w2_gen);
+        assert_eq!(collector.worker_generations.lock().generation(&w2), w2_gen);
 
         let w3 = unconnected_grpc_worker_at(url);
         registry.register_or_replace(Arc::clone(&w3));
         collector.on_worker_added_without_stream(&w3).await;
         assert_eq!(collector.worker_generations.lock().by_url.len(), 0);
-        assert_eq!(collector.worker_generations.lock().state(&w2).0, 0);
+        assert_eq!(collector.worker_generations.lock().generation(&w2), 0);
 
         collector
             .on_worker_added(&w3, SubscriptionKind::Events)
@@ -5297,17 +5329,17 @@ mod tests {
 
         let mut gens = WorkerGenerations::default();
         let keeper = unconnected_grpc_worker_at("grpc://gen-keeper.invalid:9000");
-        let keeper_gen = gens.touch(&keeper, true);
+        let keeper_gen = gens.advance(&keeper);
         for i in 0..(PRUNE_MIN + 16) {
             let tmp = unconnected_grpc_worker_at(&format!("grpc://gen-tmp-{i}.invalid:9000"));
-            gens.touch(&tmp, true);
+            gens.advance(&tmp);
         }
         assert!(
             gens.by_url.len() < PRUNE_MIN,
             "dropped workers must be pruned automatically; len={}",
             gens.by_url.len()
         );
-        assert_eq!(gens.state(&keeper).0, keeper_gen);
+        assert_eq!(gens.generation(&keeper), keeper_gen);
     }
 
     #[tokio::test]
@@ -5424,21 +5456,21 @@ mod tests {
         let w2_held = unconnected_grpc_worker_at(u2);
         let w3 = unconnected_grpc_worker_at(u3);
 
-        let g1 = gens.touch(&w1, true);
-        let _g2_old = gens.touch(&w2_old, true);
-        let g2_held = gens.touch(&w2_held, true);
-        let g3 = gens.touch(&w3, true);
+        let g1 = gens.advance(&w1);
+        let _g2_old = gens.advance(&w2_old);
+        let g2_held = gens.advance(&w2_held);
+        let g3 = gens.advance(&w3);
         let dead_url = "grpc://gen-dead-unrelated.invalid:9000";
         {
             let dead = unconnected_grpc_worker_at(dead_url);
-            gens.touch(&dead, true);
+            gens.advance(&dead);
         }
         assert_eq!(entries(&gens), 5);
         assert_eq!(gens.by_url.len(), 4);
-        assert_eq!(gens.state(&w1).0, g1);
+        assert_eq!(gens.generation(&w1), g1);
 
         gens.remove_url(u1, None);
-        assert_eq!(gens.state(&w1).0, 0);
+        assert_eq!(gens.generation(&w1), 0);
         assert!(!gens.by_url.contains_key(u1));
         assert!(
             gens.by_url.contains_key(dead_url),
@@ -5447,28 +5479,276 @@ mod tests {
         assert_eq!(entries(&gens), 4);
 
         gens.remove_url(u2, Some(&w2_held));
-        assert_eq!(gens.state(&w2_old).0, 0);
-        assert_eq!(gens.state(&w2_held).0, g2_held);
+        assert_eq!(gens.generation(&w2_old), 0);
+        assert_eq!(gens.generation(&w2_held), g2_held);
         assert_eq!(gens.by_url.get(u2).map(Vec::len), Some(1));
-        assert_eq!(gens.state(&w3).0, g3);
+        assert_eq!(gens.generation(&w3), g3);
         assert_eq!(entries(&gens), 3);
 
+        let w2_inflight = unconnected_grpc_worker_at(u2);
+        gens.enter_add(&w2_inflight);
+        gens.remove_url(u2, Some(&w2_held));
+        assert_eq!(gens.by_url.get(u2).map(Vec::len), Some(2));
         gens.remove_url(u2, None);
-        assert_eq!(gens.state(&w2_held).0, 0);
+        assert_eq!(gens.generation(&w2_held), 0);
+        assert_eq!(gens.by_url.get(u2).map(Vec::len), Some(1));
+        assert_eq!(gens.exit_add(&w2_inflight), (0, None));
         assert!(!gens.by_url.contains_key(u2));
         assert_eq!(entries(&gens), 2);
 
         gens.remove_url("grpc://gen-missing.invalid:9000", None);
         assert_eq!(entries(&gens), 2);
         assert_eq!(gens.by_url.len(), 2);
-        assert_eq!(gens.state(&w3).0, g3);
+        assert_eq!(gens.generation(&w3), g3);
 
         for i in 0..(PRUNE_MIN + 16) {
             let tmp = unconnected_grpc_worker_at(&format!("grpc://gen-batch-{i}.invalid:9000"));
-            gens.touch(&tmp, true);
+            gens.advance(&tmp);
         }
         assert!(gens.by_url.len() < PRUNE_MIN);
         assert!(!gens.by_url.contains_key(dead_url));
-        assert_eq!(gens.state(&w3).0, g3);
+        assert_eq!(gens.generation(&w3), g3);
+    }
+
+    #[tokio::test]
+    async fn canceling_two_overlapping_loads_adds_retires_wedged_unranked_events_worker() {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((entered_tx, release_rx));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+        let url = "grpc://127.0.0.1:91";
+        let worker = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        wait_until("initial events stream opens", || {
+            host.opens.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let rt = worker.runtime_state().expect("runtime");
+        rt.note_load_record();
+        liveness::on_load_report(
+            &worker,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+        assert!(rt.pushes_load_records());
+
+        let slot_guard = collector.worker_handles.lock().await;
+        let mut add1 = Box::pin(collector.on_worker_added(&worker, SubscriptionKind::Loads));
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(add1.as_mut(), cx).is_pending(),
+                "add1 suspends behind slot lock"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let mut add2 = Box::pin(collector.on_worker_added(&worker, SubscriptionKind::Loads));
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(add2.as_mut(), cx).is_pending(),
+                "add2 suspends behind slot lock with same captured generation"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(slot_guard);
+
+        tokio::select! {
+            biased;
+            () = &mut add1 => panic!("add1 must wait on gated Events teardown"),
+            () = &mut add2 => panic!("add2 must wait on gated Events teardown"),
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("teardown entered GatedRestartSink")
+                    .expect("entered channel");
+            }
+        }
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(add2.as_mut(), cx).is_pending(),
+                "add2 waits passively on gated teardown"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(collector.worker_handles.lock().await.key_of(url).is_none());
+        assert!(collector.slot_ids(url).await.1.is_some());
+
+        drop(add1);
+        assert!(!rt.pushes_load_records());
+        assert_eq!(
+            worker.stall_reason(),
+            Some(StallReason::Wedged),
+            "dropping first overlapping add keeps Wedged while second add is still waiting"
+        );
+        assert!(rt.engine_stalled());
+
+        drop(add2);
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "dropping last overlapping add must retire Wedged veto on drained worker"
+        );
+        assert!(
+            !rt.engine_stalled(),
+            "dropping last overlapping add must clear engine_stalled"
+        );
+        assert!(!rt.pushes_load_records());
+
+        let _ = release_tx.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while collector.slot_ids(url).await != (None, None) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for gated teardown to lift"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(worker.stall_reason(), None);
+        assert!(!rt.engine_stalled());
+        assert!(!rt.pushes_load_records());
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_worker_removal_preserves_replacement_in_flight_add_count() {
+        type BoxFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+        struct HookedLookup {
+            registry: Arc<WorkerRegistry>,
+            on_lookup: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+
+        impl WorkerLookup for HookedLookup {
+            fn get_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
+                let held = self.registry.get_by_url(url);
+                if let Some(hook) = self.on_lookup.lock().take() {
+                    hook();
+                }
+                held
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((entered_tx, release_rx));
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        let registry = Arc::new(WorkerRegistry::new());
+        let lookup = Arc::new(HookedLookup {
+            registry: Arc::clone(&registry),
+            on_lookup: parking_lot::Mutex::new(None),
+        });
+        let lookup_weak = Arc::downgrade(&lookup) as Weak<dyn WorkerLookup>;
+        assert!(collector.worker_registry.set(lookup_weak).is_ok());
+
+        let url = "grpc://127.0.0.1:92";
+        let first = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&first)).expect("register");
+        collector
+            .on_worker_added(&first, SubscriptionKind::Events)
+            .await;
+        wait_until("initial events stream opens", || {
+            host.opens.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let rt = first.runtime_state().expect("runtime");
+        rt.note_load_record();
+        liveness::on_load_report(
+            &first,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(first.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        let replacement = unconnected_grpc_worker_at(url);
+        let pending_add: Arc<parking_lot::Mutex<Option<BoxFuture>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        {
+            let registry = Arc::clone(&registry);
+            let collector = Arc::clone(&collector);
+            let replacement = Arc::clone(&replacement);
+            let pending_add = Arc::clone(&pending_add);
+            *lookup.on_lookup.lock() = Some(Box::new(move || {
+                registry.register_or_replace(Arc::clone(&replacement));
+                let mut add_b1: BoxFuture = Box::pin(async move {
+                    collector
+                        .on_worker_added(&replacement, SubscriptionKind::Loads)
+                        .await;
+                });
+                let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+                assert!(
+                    std::future::Future::poll(add_b1.as_mut(), &mut cx).is_pending(),
+                    "replacement add_b1 tracks in-flight add and suspends on slot lock"
+                );
+                *pending_add.lock() = Some(add_b1);
+            }));
+        }
+
+        collector.on_worker_removed(url).await;
+        assert_eq!(replacement.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        let mut add_b1 = pending_add
+            .lock()
+            .take()
+            .expect("lookup hook captured in-flight add_b1");
+        tokio::select! {
+            biased;
+            () = &mut add_b1 => panic!("add_b1 must wait on gated Events teardown"),
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("teardown entered GatedRestartSink")
+                    .expect("entered channel");
+            }
+        }
+        assert!(collector.worker_handles.lock().await.key_of(url).is_none());
+        assert!(collector.slot_ids(url).await.1.is_some());
+
+        let mut add_b2 = Box::pin(collector.on_worker_added(&replacement, SubscriptionKind::Loads));
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(add_b2.as_mut(), cx).is_pending(),
+                "add_b2 waits on gated teardown"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        drop(add_b1);
+        assert_eq!(
+            replacement.stall_reason(),
+            Some(StallReason::Wedged),
+            "canceling add_b1 while add_b2 is waiting must preserve inherited Wedged veto"
+        );
+        assert!(
+            rt.engine_stalled(),
+            "canceling add_b1 while add_b2 is waiting must preserve engine_stalled"
+        );
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), &mut add_b2)
+            .await
+            .expect("add_b2 joins Loads after teardown lifts");
+        assert!(collector.slot_ids(url).await.0.is_some());
+        assert_eq!(
+            replacement.stall_reason(),
+            Some(StallReason::Wedged),
+            "replacement keeps inherited Wedged veto once add_b2 joins"
+        );
+        assert!(rt.engine_stalled());
+        collector.stop().await;
     }
 }
