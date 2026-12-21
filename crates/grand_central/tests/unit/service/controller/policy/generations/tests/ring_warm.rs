@@ -33,7 +33,7 @@ use crate::{
         },
         proto,
     },
-    store::{memory::seam, MemoryStore, WorkerFacts},
+    store::{memory::seam, MemoryStore, Overload, WorkerFacts},
     worker_host::{Members, Objects},
 };
 
@@ -965,9 +965,7 @@ fn overload_switch_flip_drops_superseded_refreshed_rings_and_hashes_linearly() {
     }
 
     let _ = Objects::<Members>::take_ring_counts();
-    let observed: parking_lot::Mutex<
-        Vec<(usize, std::sync::Weak<dyn std::any::Any + Send + Sync>)>,
-    > = parking_lot::Mutex::new(Vec::new());
+    let observed = parking_lot::Mutex::new(Vec::<(usize, std::sync::Weak<_>)>::new());
     let retained_mid_flip = parking_lot::Mutex::new(Vec::new());
     let laid = holder.state_overload_switch(&store, false, &|| {
         if let Some(added) = registry.model_generation("added") {
@@ -1080,6 +1078,44 @@ fn overload_switch_flip_in_mixed_untagged_and_tagged_fleet_skips_unknown_ring() 
         "unread unknown model-index generation stays cold during mixed-fleet overload flip"
     );
 
+    let position = holder
+        .ring(&fleet_after, UNKNOWN_MODEL_ID)
+        .position("unknown-mixed-key");
+    let expected = walk_ids(holder.ring(&fleet_after, UNKNOWN_MODEL_ID), position)
+        .first()
+        .copied();
+    let now = Instant::now();
+    let mut buffers = FrameBuffers::default();
+    let loads = Arc::new(LoadSnapshot::default());
+    let own = Part::default();
+    let mut frame = frame_for(UNKNOWN_MODEL_ID, 2, 1);
+    let facts = frame.facts.as_mut().expect("frame has facts");
+    facts.session_key = Some(proto::Identity {
+        form: Some(proto::identity::Form::Plain("unknown-mixed-key".to_owned())),
+    });
+    facts.ring_positions = vec![position];
+    let request = Checked::new(frame).expect("valid frame");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let _ = Objects::<Members>::take_ring_counts();
+    let decided = store
+        .deciding(|world| decide(&store, world, &holder, &taken, &mut buffers, &loads, &own))
+        .expect("engine decides")
+        .0;
+    let [wild_carried, wild_hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!((wild_carried, wild_hashed), (0, 0));
+    assert_eq!(
+        decided.pick().and_then(|p| p.targets.first().map(|t| t.id)),
+        expected,
+        "unknown decision reads the warm fleet ring, not the cold unknown index entry"
+    );
+    assert!(
+        !registry
+            .model_generation(UNKNOWN_MODEL_ID)
+            .expect("unknown model-index entry exists")
+            .has_ring(),
+        "unknown model-index entry remains cold after an unknown keyed decision"
+    );
+
     let (all_untagged_store, all_untagged_holder, all_untagged_door) = stating();
     for i in 0..2 {
         write_untagged(&all_untagged_store, &all_untagged_holder, &format!("u{i}"));
@@ -1114,5 +1150,169 @@ fn overload_switch_flip_in_mixed_untagged_and_tagged_fleet_skips_unknown_ring() 
     assert!(
         model_gen(&holder, "added_after_unknown").has_ring(),
         "named model card behind an unknown primary card must still be warmed during flip"
+    );
+}
+
+#[test]
+fn overload_switch_flip_warms_named_ring_when_unrebuilt_member_refreshed_to_unknown() {
+    let explicit = Overload {
+        kv_usage_permille: Some(900),
+        waiting_requests: Some(16),
+    };
+    let write_worker =
+        |store: &MemoryStore, holder: &Objects<Members>, name: &str, overload: Overload| {
+            let key = format!("http://{name}:8000");
+            written_ready(
+                store,
+                holder,
+                WorkerFacts {
+                    key: key.clone(),
+                    engine: key,
+                    incarnation: 1,
+                    role: Role::Single,
+                    wire_modes: WireModes::GRPC,
+                    models: vec![UNKNOWN_MODEL_ID.to_owned(), MODEL.to_owned()],
+                    dp_size: 1,
+                    max_running: Some(4),
+                    overload,
+                    ..WorkerFacts::default()
+                },
+            )
+        };
+
+    let (store, holder, door) = stating();
+    let id_a = write_worker(&store, &holder, "a", explicit);
+    let _id_b = write_worker(&store, &holder, "b", Overload::default());
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+
+    let registry = holder.registry();
+    let card = openai_protocol::model_card::ModelCard::new;
+    for name in ["a", "b"] {
+        let object = registry
+            .get_id_by_url(&format!("http://{name}:8000"))
+            .expect("registered object");
+        let worker = registry.get(&object).expect("registered worker");
+        assert!(registry.refresh_models(&worker, vec![card(UNKNOWN_MODEL_ID)]));
+    }
+
+    let laid = holder.state_overload_switch(&store, false, &|| true);
+    assert_eq!(laid, 1, "only b inherits overload defaults");
+
+    let named = model_gen(&holder, MODEL);
+    assert_eq!(named.members().len(), 1);
+    assert!(
+        named.has_ring(),
+        "named model generation remaining after b drops m must be warmed before publication"
+    );
+    let _ = Objects::<Members>::take_ring_counts();
+    let walked = walk_ids(holder.ring(&named, MODEL), 0);
+    let [carried, hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!((carried, hashed), (0, 0));
+    assert_eq!(walked, vec![id_a]);
+}
+
+#[test]
+fn overload_switch_flip_deduplicates_alternating_dropped_card_pools() {
+    let explicit = Overload {
+        kv_usage_permille: Some(900),
+        waiting_requests: Some(16),
+    };
+    let write_pool = |store: &MemoryStore,
+                      holder: &Objects<Members>,
+                      name: &str,
+                      models: Vec<String>,
+                      overload: Overload| {
+        let key = format!("http://{name}:8000");
+        written_ready(
+            store,
+            holder,
+            WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                models,
+                dp_size: 1,
+                max_running: Some(4),
+                overload,
+                ..WorkerFacts::default()
+            },
+        )
+    };
+
+    let a_models: Vec<String> = (0..16).map(|i| format!("pool_a_{i}")).collect();
+    let b_models: Vec<String> = (0..16).map(|i| format!("pool_b_{i}")).collect();
+    let mut shared_models = vec!["keep".to_owned()];
+    shared_models.extend(a_models.iter().cloned());
+    shared_models.extend(b_models.iter().cloned());
+
+    let (store, holder, door) = stating();
+    for i in 0..3 {
+        write_pool(
+            &store,
+            &holder,
+            &format!("pa{i}"),
+            a_models.clone(),
+            explicit,
+        );
+        write_pool(
+            &store,
+            &holder,
+            &format!("pb{i}"),
+            b_models.clone(),
+            explicit,
+        );
+    }
+    write_pool(
+        &store,
+        &holder,
+        "shared",
+        shared_models,
+        Overload::default(),
+    );
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+
+    let registry = holder.registry();
+    let shared_obj = registry
+        .get_id_by_url("http://shared:8000")
+        .expect("shared object");
+    let shared_worker = registry.get(&shared_obj).expect("shared worker");
+    let card = openai_protocol::model_card::ModelCard::new;
+    assert!(registry.refresh_models(&shared_worker, vec![card("keep")]));
+    holder.warm_rings();
+
+    let _ = Objects::<Members>::take_ring_counts();
+    let laid = holder.state_overload_switch(&store, false, &|| true);
+    assert_eq!(laid, 1, "only shared inherits overload defaults");
+    let [_, hashed, _] = Objects::<Members>::take_ring_counts();
+
+    let a0 = model_gen(&holder, &a_models[0]);
+    let b0 = model_gen(&holder, &b_models[0]);
+    assert!(a0.has_ring() && b0.has_ring());
+    assert_eq!(a0.members().len(), 3);
+    assert_eq!(b0.members().len(), 3);
+    let a0_ring = holder.ring(&a0, &a_models[0]);
+    let b0_ring = holder.ring(&b0, &b_models[0]);
+    assert!(!ptr::eq(a0_ring, b0_ring));
+    for m in &a_models[1..] {
+        let g = model_gen(&holder, m);
+        assert!(g.has_ring());
+        assert!(
+            ptr::eq(holder.ring(&g, m), a0_ring),
+            "all remaining pool_a cards must share one staged ring, not rebuild on alternation"
+        );
+    }
+    for m in &b_models[1..] {
+        let g = model_gen(&holder, m);
+        assert!(g.has_ring());
+        assert!(
+            ptr::eq(holder.ring(&g, m), b0_ring),
+            "all remaining pool_b cards must share one staged ring, not rebuild on alternation"
+        );
+    }
+    assert_eq!(
+        hashed, 6,
+        "two distinct 3-worker remaining pools must hash each worker once across all 32 dropped cards"
     );
 }

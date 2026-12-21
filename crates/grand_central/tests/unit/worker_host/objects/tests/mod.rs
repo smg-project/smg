@@ -773,8 +773,8 @@ fn warm_all_collect_deduplicates_distinct_rings_sharing_a_non_fleet_subset() {
     );
 
     let carried = replica.objects.warm_all(true);
-    let max_bucket = carried.values().map(Vec::len).max().unwrap_or(0);
-    let total_entries: usize = carried.values().map(Vec::len).sum();
+    let max_bucket = carried.strong.values().map(Vec::len).max().unwrap_or(0);
+    let total_entries: usize = carried.strong.values().map(Vec::len).sum();
     assert_eq!(
         max_bucket, 1,
         "distinct rings with identical worker membership must not pile up in one carry bucket"

@@ -37,9 +37,7 @@ use tracing::warn;
 #[cfg(feature = "in-process")]
 use super::found::{left_to_object, lends_images};
 #[cfg(feature = "controller")]
-use super::members::{
-    carry_rings, find_carried, insert_carried, CarriedRings, CarryRingsGuard, CARRY_MAX_RATIO,
-};
+use super::members::CarriedRings;
 #[cfg(feature = "in-process")]
 use super::members::{
     enter_staged, EncodeColumns, Members, MembersRing, Staged, StagedGuard, Stated,
@@ -504,10 +502,12 @@ impl<G: Generation> Objects<G> {
                 .collect()
         };
         #[cfg(feature = "controller")]
-        let _carry = (!changed.is_empty())
+        let _carry = (!changed.is_empty() && store.with_snapshot(|w| w.spec().needs().ring))
             .then(|| (self as &dyn Any).downcast_ref::<Objects<Members>>())
             .flatten()
-            .and_then(|this| this.carry_rings(store));
+            .map(|this| this.warm_all(true))
+            .filter(|r| !r.strong.is_empty())
+            .map(CarriedRings::stage);
         let mut laid = 0;
         for object in changed.into_iter().filter_map(|id| self.object(id)) {
             let (Some(row), Some(stood)) = (self.row_of(&object), self.remainder(&object)) else {
@@ -1195,11 +1195,10 @@ impl Objects<Members> {
         let mut seen = CarriedRings::default();
         let g = self.registry.global_generation();
         let fleet = self.warm_one(&g, UNKNOWN_MODEL_ID, None, &mut seen, collect);
-        for model in self.registry.get_models() {
-            if model != UNKNOWN_MODEL_ID {
-                if let Some(m) = self.registry.model_generation(&model) {
-                    let _ = self.warm_one(&m, &model, fleet.as_ref(), &mut seen, collect);
-                }
+        let models = self.registry.get_models();
+        for model in models.iter().filter(|m| m.as_str() != UNKNOWN_MODEL_ID) {
+            if let Some(m) = self.registry.model_generation(model) {
+                self.warm_one(&m, model, fleet.as_ref(), &mut seen, collect);
             }
         }
         seen
@@ -1227,7 +1226,7 @@ impl Objects<Members> {
                     return Arc::clone(f);
                 }
                 let key = MembersRing::lists_key(&lists);
-                if let Some(hit) = find_carried(seen, key, &lists) {
+                if let Some(hit) = seen.find(key, &lists) {
                     reused = true;
                     return hit;
                 }
@@ -1237,15 +1236,14 @@ impl Objects<Members> {
                     hit.or_else(|| is_fleet.then(|| r.first()).flatten())
                         .map(|(_, ring)| Arc::clone(ring))
                 };
-                let max = key.0.saturating_mul(CARRY_MAX_RATIO);
                 let before = prev
                     .as_ref()
-                    .or_else(|| fleet.filter(|f| f.worker_count() <= max));
+                    .or_else(|| fleet.filter(|f| f.carry_within(key.0)));
                 MembersRing::carry_or_over(lists, before)
             },
         );
         if !reused && (built || collect) {
-            insert_carried(seen, Arc::clone(ring));
+            seen.insert(Arc::clone(ring));
         }
         if is_fleet || built {
             let mut rings = self.rings.lock();
@@ -1260,13 +1258,6 @@ impl Objects<Members> {
             }
         }
         Some(Arc::clone(ring))
-    }
-
-    fn carry_rings(&self, store: &MemoryStore) -> Option<CarryRingsGuard> {
-        let need = store.with_snapshot(|world| world.spec().needs().ring);
-        need.then(|| self.warm_all(true))
-            .filter(|r| !r.is_empty())
-            .map(carry_rings)
     }
 }
 

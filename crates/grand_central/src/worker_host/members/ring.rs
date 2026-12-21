@@ -208,8 +208,11 @@ impl LentRing for MembersRing {
 
 #[cfg(feature = "controller")]
 impl MembersRing {
-    pub(crate) fn worker_count(&self) -> usize {
-        self.workers.len()
+    /// Carry from a larger ring off-thread only when the target spans at least 1/4 of it.
+    const CARRY_MAX_RATIO: usize = 4;
+
+    pub(crate) fn carry_within(&self, count: usize) -> bool {
+        self.workers.len() <= count.saturating_mul(Self::CARRY_MAX_RATIO)
     }
 
     pub(crate) fn key(&self) -> (usize, u64) {
@@ -268,10 +271,8 @@ impl MembersRing {
         lists.iter().flat_map(|l| {
             l.workers.iter().enumerate().map(|(i, w)| {
                 let id = l.facts.and_then(|f| f.get(i)?.id);
-                (
-                    w.url(),
-                    id.unwrap_or_else(|| WorkerId::from_address(w.url())),
-                )
+                let id = id.unwrap_or_else(|| WorkerId::from_address(w.url()));
+                (w.url(), id)
             })
         })
     }
