@@ -773,8 +773,12 @@ fn a_nested_round_robin_pair_in_header_read_keeps_its_turn_and_outer_turnless_pr
             document.view.headers.push("x".into());
             if delegated {
                 document.view.headers.push("x-session-id".into());
+                document.view.routing_key = Some(
+                    serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                        .expect("a routing key"),
+                );
                 let rule: SessionsSpec = serde_json::from_str(
-                    r#"{"sticky_header":"x-session-id","assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
+                    r#"{"assignment":"delegate","sides":["decode"],"inflight_cap":65535}"#,
                 )
                 .expect("valid session spec");
                 document.sessions.insert("sticky".into(), rule);
