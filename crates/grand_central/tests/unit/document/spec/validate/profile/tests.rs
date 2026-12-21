@@ -4,7 +4,6 @@ use super::*;
 use crate::{
     document::spec::tests::spec_with_score,
     engine::view::{Candidate, Constraints, Health, LoadRow, RequestFacts, WorkerId},
-    load::load_report_reader::LoadReportReader,
     stages::registry::StageRegistry,
 };
 
@@ -17,7 +16,6 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
     let entry = &spec.profiles["p"].score[0];
     let from = StageInputs {
         catalog: &catalog,
-        reports: LoadReportReader::new(None),
         signals: &[],
         plugins: &BTreeMap::new(),
     };
@@ -85,8 +83,6 @@ fn built_in_stages_read_reports_at_any_age() {
     });
     let from = StageInputs {
         catalog: &catalog,
-        // The reader's limit reaches registered stages only: a built-in stage reads `row.load`.
-        reports: LoadReportReader::new(Some(1_000)),
         signals: &[],
         plugins: &BTreeMap::new(),
     };
@@ -135,7 +131,6 @@ fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
     let catalog = StageRegistry::builtin();
     let from = StageInputs {
         catalog: &catalog,
-        reports: LoadReportReader::new(None),
         signals: &[],
         plugins: &BTreeMap::new(),
     };
