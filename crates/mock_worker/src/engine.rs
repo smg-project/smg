@@ -606,6 +606,42 @@ impl EngineShared {
             _ => history.push_back((now, published)),
         }
     }
+
+    fn match_prefix(&self, keys: &[u64]) -> usize {
+        let mirror = self.cache_mirror.read().unwrap_or_else(|p| p.into_inner());
+        let main = keys.iter().take_while(|k| mirror.contains_key(k)).count();
+        let unrecorded = unrecorded_mask(&self.kv_cache_groups);
+        hit_over_groups(
+            main,
+            keys,
+            &self.kv_cache_groups,
+            self.block_size.max(1) as usize,
+            |key| mirror.get(&key).copied().unwrap_or(unrecorded),
+        )
+    }
+
+    fn oracle_tokens_for(
+        &self,
+        ids: &[u32],
+        keys: &[u64],
+        keys_block_size: u32,
+        prompt_len: u32,
+    ) -> u32 {
+        if !self.prefix_cache {
+            return 0;
+        }
+        let owned;
+        let keys = if self.block_size == keys_block_size {
+            keys
+        } else {
+            owned = prompt_blocks(ids, self.block_size as usize).0;
+            &owned
+        };
+        let local = self.match_prefix(keys);
+        let best = local + l3_match_prefix(keys, local, self.global_l3);
+        let best = align_hit_blocks(best, self.block_size, self.prefix_hit_step);
+        (best as u32 * self.block_size).min(prompt_len)
+    }
 }
 
 #[derive(Clone)]
@@ -1312,7 +1348,7 @@ impl Engine {
     pub(crate) fn cached_tokens_for(&self, token_ids: &[u32]) -> CacheTruth {
         let bs = self.shared.block_size.max(1);
         let keys = prompt_blocks(token_ids, bs as usize).0;
-        let local = self.match_prefix(&keys);
+        let local = self.shared.match_prefix(&keys);
         let restorable = l3_match_prefix(&keys, local, self.shared.global_l3);
         let (matched, restored) = reuse_blocks(
             local,
@@ -1345,23 +1381,6 @@ impl Engine {
 
     pub(crate) fn name(&self) -> &str {
         &self.shared.name
-    }
-
-    fn match_prefix(&self, keys: &[u64]) -> usize {
-        let mirror = self
-            .shared
-            .cache_mirror
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let main = keys.iter().take_while(|k| mirror.contains_key(k)).count();
-        let unrecorded = unrecorded_mask(&self.shared.kv_cache_groups);
-        hit_over_groups(
-            main,
-            keys,
-            &self.shared.kv_cache_groups,
-            self.shared.block_size.max(1) as usize,
-            |key| mirror.get(&key).copied().unwrap_or(unrecorded),
-        )
     }
 
     pub fn cache_keys(&self) -> Vec<u64> {
@@ -1737,30 +1756,17 @@ fn handle_msg(
             let ids = key_ids.as_deref().unwrap_or(&req.prompt_token_ids);
             let (keys, rolling_hash) = prompt_blocks(ids, params.block_size as usize);
             let oracle_tokens = if params.prefix_cache {
+                let prompt_len = req.prompt_token_ids.len() as u32;
                 let fleet_best = fleet_shared()
                     .iter()
-                    .map(|e| e.match_prefix(&keys))
+                    .map(|e| {
+                        e.shared
+                            .oracle_tokens_for(ids, &keys, params.block_size, prompt_len)
+                    })
                     .max()
                     .unwrap_or(0);
-                let own_best = {
-                    let own = shared
-                        .cache_mirror
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner());
-                    let main = keys.iter().take_while(|k| own.contains_key(k)).count();
-                    let unrecorded = unrecorded_mask(&params.kv_cache_groups);
-                    hit_over_groups(
-                        main,
-                        &keys,
-                        &params.kv_cache_groups,
-                        params.block_size.max(1) as usize,
-                        |key| own.get(&key).copied().unwrap_or(unrecorded),
-                    )
-                };
-                let best_hit = fleet_best.max(own_best);
-                let best = best_hit + l3_match_prefix(&keys, best_hit, params.global_l3_blocks > 0);
-                let best = align_hit_blocks(best, params.block_size, params.prefix_hit_step);
-                (best as u32 * params.block_size).min(req.prompt_token_ids.len() as u32)
+                let own_best = shared.oracle_tokens_for(ids, &keys, params.block_size, prompt_len);
+                fleet_best.max(own_best)
             } else {
                 0
             };
@@ -4890,6 +4896,63 @@ mod tests {
                 .find(|r| r.request_id == id)
                 .unwrap();
             assert_eq!((rec.cached_tokens, rec.oracle_tokens), (want, want), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prefix_hit_step_oracle_uses_each_engines_own_step() {
+        async fn run_one(engine: &Engine, id: &str, prompt: Vec<u32>) {
+            let mut rx = submit(engine, id, prompt);
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+            {
+                if matches!(ev, GenEvent::Done { .. }) {
+                    break;
+                }
+            }
+        }
+        let warm16 = Engine::spawn_named(step_params(Some(16)), "step-peer-16".into(), true);
+        let cold32 = Engine::spawn_named(step_params(Some(32)), "step-recv-32".into(), true);
+        let base_mix: Vec<u32> = (98_500..98_524).collect();
+        run_one(&warm16, "step-mix-warm", base_mix.clone()).await;
+        assert_eq!(warm16.cache_len(), 6);
+        let ext_mix: Vec<u32> = base_mix.into_iter().chain(98_580..98_584).collect();
+        run_one(&cold32, "step-mix-probe", ext_mix).await;
+        let rec = records_since(0, usize::MAX)
+            .into_iter()
+            .find(|r| r.request_id == "step-mix-probe")
+            .unwrap();
+        assert_eq!(
+            (rec.cached_tokens, rec.oracle_tokens),
+            (0, 16),
+            "warm 16-step peer contributes 16 oracle tokens at a cold 32-step receiver"
+        );
+
+        let peer = Engine::spawn_named(step_params(Some(16)), "step-uni-peer".into(), true);
+        let recv = Engine::spawn_named(step_params(Some(16)), "step-uni-recv".into(), true);
+        let base_uni: Vec<u32> = (98_600..98_624).collect();
+        run_one(&peer, "step-uni-warm", base_uni.clone()).await;
+        let six_uni: Vec<u32> = base_uni.iter().copied().chain(98_680..98_684).collect();
+        let three_uni: Vec<u32> = base_uni[..12]
+            .iter()
+            .copied()
+            .chain(98_690..98_694)
+            .collect();
+        for (id, prompt, want_oracle) in [
+            ("step-uni-six", six_uni, 16),
+            ("step-uni-three", three_uni, 0),
+        ] {
+            run_one(&recv, id, prompt).await;
+            let rec = records_since(0, usize::MAX)
+                .into_iter()
+                .find(|r| r.request_id == id)
+                .unwrap();
+            assert_eq!(
+                (rec.cached_tokens, rec.oracle_tokens),
+                (0, want_oracle),
+                "{id}"
+            );
         }
     }
 
