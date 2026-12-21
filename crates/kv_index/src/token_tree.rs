@@ -1409,8 +1409,7 @@ impl TokenTree {
         // Ownership removal and length read share one `tokens` read guard, so a concurrent split
         // cannot leave the tenant's prefix counted with no node behind it.
         let tokens = node.tokens.read();
-        // No eviction path reaches `self.root` (collectors skip it, promotion stops below it);
-        // the branch keeps the bit cleared under the shard lock if a caller ever passes it.
+        // Eviction skips `self.root`, but keep its bit cleared under the shard lock if passed.
         let removed = if Arc::ptr_eq(node, &self.root) {
             node.tenant_last_access_time
                 .remove_if(tenant_id, |key, _| {
@@ -1783,6 +1782,8 @@ impl TokenTree {
                     }
                     witnesses.remove(&key);
                 }
+                // `walk_edges` blocks while a split holds the entry that publishes `parent`, so an
+                // unpublished prefix is judged with its new branch linked; detached parents fail.
                 if walk_edges(&self.root, &parent, true, |_| ()).is_none()
                     || Self::has_child_with_tenant(&parent, &tenant)
                 {

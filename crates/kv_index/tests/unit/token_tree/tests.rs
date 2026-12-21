@@ -4230,7 +4230,7 @@ fn evict_by_size_does_not_promote_unpublished_split_prefix() {
     tree.insert_tokens(&px, "t1");
     tree.insert_tokens(&px, "t2");
 
-    let (_, sentinel_node) = root_child_for(&tree, &sentinel);
+    let (sentinel_key, _) = root_child_for(&tree, &sentinel);
     let (p_key, px_node) = root_child_for(&tree, &px);
     let t1 = intern_tenant("t1");
     let budget = 2 * PAGE_SIZE;
@@ -4238,22 +4238,21 @@ fn evict_by_size_does_not_promote_unpublished_split_prefix() {
     let mut newly_attached = true;
 
     thread::scope(|scope| {
-        let sentinel_guard = sentinel_node.tokens.write();
+        let sentinel_guard = tree.tenant_token_count.get_mut("t0").expect("t0 size row");
         let evictor = scope.spawn(|| {
             tree.evict_tenant_by_size(budget);
             done.store(true, Ordering::Release);
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while !done.load(Ordering::Acquire) && Instant::now() < deadline {
-            if Arc::strong_count(&px_node) == 4 {
+            if !tree.root.children.contains_key(&sentinel_key) {
                 break;
             }
             thread::yield_now();
         }
-        assert_eq!(
-            Arc::strong_count(&px_node),
-            4,
-            "collector never queued both tenants of PX before blocking on sentinel"
+        assert!(
+            !tree.root.children.contains_key(&sentinel_key),
+            "evictor never detached sentinel before pausing on t0 size row"
         );
 
         let mut root_entry = match tree.root.children.entry(p_key) {
@@ -4279,6 +4278,11 @@ fn evict_by_size_does_not_promote_unpublished_split_prefix() {
             }
             thread::yield_now();
         }
+        assert!(
+            !px_node.tenant_last_access_time.contains_key("t1")
+                && tree.tenant_token_size(&tenant("t1")) <= PAGE_SIZE,
+            "evictor never evicted PX:t1 before publication"
+        );
         let waited = Instant::now() + Duration::from_millis(50);
         while p_node.tenant_last_access_time.contains_key("t1") && Instant::now() < waited {
             thread::yield_now();
@@ -4381,13 +4385,19 @@ fn evict_by_size_pins_witness_parents_against_address_reuse() {
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while !done.load(Ordering::Acquire) && Instant::now() < deadline {
-            if Arc::strong_count(&a_node) == 2 && Arc::strong_count(&x_node) == 3 {
+            if Arc::strong_count(&x_node) == 3 {
+                break;
+            }
+            thread::yield_now();
+        }
+        while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+            if Arc::strong_count(&a_node) == 2 {
                 break;
             }
             thread::yield_now();
         }
         assert!(
-            Arc::strong_count(&a_node) == 2 && Arc::strong_count(&x_node) == 3,
+            Arc::strong_count(&x_node) == 3 && Arc::strong_count(&a_node) == 2,
             "collector never paused after recording A's witness and popping X"
         );
 
@@ -4424,7 +4434,6 @@ fn evict_by_size_pins_witness_parents_against_address_reuse() {
         let y_key = page_key_of(&bcy[2 * PAGE_SIZE..], PAGE_SIZE);
         let y_node = Arc::clone(c_node.children.get(&y_key).expect("child Y").value());
         y_node.tenant_last_access_time.remove("u");
-        tree.detach_empty_ancestors(&y_node);
         c_node.tenant_last_access_time.remove("u");
         b_node.tenant_last_access_time.remove("u");
         m1_node.tenant_last_access_time.remove("u");
