@@ -283,6 +283,11 @@ fn apply_stored<I: BlockIndex>(
     if parent_seq_hash.is_some_and(|parent| !worker_blocks.blocks.contains_key(parent)) {
         worker_blocks.counters.parentless_stores += 1;
         worker_blocks.counters.parentless_blocks += stored.blocks.len() as u64;
+        let hashes = stored
+            .blocks
+            .iter()
+            .map(|b| SequenceHash::from(b.block_hash));
+        worker_blocks.note_held_copies(hashes, tier);
         return;
     }
 
@@ -295,14 +300,14 @@ fn apply_stored<I: BlockIndex>(
             .iter()
             .map(|block| convert_kv_block(block, seed)),
     );
+    let had_blocks = worker_blocks.blocks.len() > 0;
     let mut indexed = std::mem::take(&mut worker_blocks.scratch_indexed);
     indexed.clear();
-    let mut any_indexed = false;
-    for block in &blocks {
-        let held = worker_blocks.blocks.contains_key(block.seq_hash);
-        any_indexed |= held;
-        indexed.push(held);
-    }
+    indexed.extend(
+        blocks
+            .iter()
+            .map(|b| worker_blocks.blocks.contains_key(b.seq_hash)),
+    );
 
     let placed_after = match indexer.apply_stored(
         worker_id,
@@ -311,18 +316,34 @@ fn apply_stored<I: BlockIndex>(
         &mut worker_blocks.blocks,
     ) {
         Ok(()) => {
-            worker_blocks.note_stored(&blocks, &indexed, any_indexed, blocks.len(), tier);
+            worker_blocks.note_stored(
+                blocks.iter().map(|b| b.seq_hash),
+                &indexed,
+                blocks.len(),
+                tier,
+            );
             Some((parent_seq_hash, blocks.len()))
         }
         Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
             worker_blocks.counters.parentless_stores += 1;
             worker_blocks.counters.parentless_blocks += blocks.len() as u64;
+            worker_blocks.note_held_copies(blocks.iter().map(|b| b.seq_hash), tier);
             None
         }
         Err(ApplyError::ArenaCapReached { placed }) => {
             note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
-            worker_blocks.note_stored(&blocks, &indexed, any_indexed, placed, tier);
-            Some((parent_seq_hash, placed))
+            if had_blocks && worker_blocks.blocks.len() == 0 {
+                worker_blocks.index_emptied();
+                None
+            } else {
+                worker_blocks.note_stored(
+                    blocks.iter().map(|b| b.seq_hash),
+                    &indexed,
+                    placed,
+                    tier,
+                );
+                (placed > 0).then_some((parent_seq_hash, placed))
+            }
         }
     };
     if let (Some((parent, placed)), Some(view)) = (placed_after, &worker_blocks.groups) {
@@ -1008,22 +1029,32 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         false
     }
 
+    fn note_held_copies(&mut self, hashes: impl Iterator<Item = SequenceHash>, tier: IndexedTier) {
+        if self.blocks.len() == 0 {
+            return;
+        }
+        for seq_hash in hashes {
+            if self.blocks.contains_key(seq_hash) {
+                self.note_stored(std::iter::once(seq_hash), &[true], 0, tier);
+            }
+        }
+    }
+
     fn note_stored(
         &mut self,
-        blocks: &[StoredBlock],
+        hashes: impl Iterator<Item = SequenceHash>,
         was_indexed: &[bool],
-        any_indexed: bool,
         placed: usize,
         tier: IndexedTier,
     ) {
-        if tier == IndexedTier::Device && !any_indexed && self.copies.is_empty() {
+        if tier == IndexedTier::Device && self.copies.is_empty() && !was_indexed.contains(&true) {
             return;
         }
-        for (idx, (block, &indexed)) in blocks.iter().zip(was_indexed).enumerate() {
+        for (idx, (seq_hash, &indexed)) in hashes.zip(was_indexed).enumerate() {
             if idx >= placed && !indexed {
                 continue;
             }
-            let entry = match self.copies.entry(block.seq_hash) {
+            let entry = match self.copies.entry(seq_hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(vacant) => match tier {
                     IndexedTier::Device if !indexed => continue,

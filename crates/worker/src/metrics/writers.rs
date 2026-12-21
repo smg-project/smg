@@ -583,8 +583,8 @@ pub fn describe_series() {
     );
     describe_counter!(
         "smg_kv_event_parentless_stores_total",
-        "Stores whose parent block the index did not hold for the worker, left out of \
-         the index rather than re-rooted (a parent evicted, dropped, or cleared), by worker"
+        "Stores whose parent block the index did not hold for the worker (a parent evicted, \
+         dropped, or cleared), left out of the index, by worker"
     );
     describe_counter!(
         "smg_kv_event_parentless_blocks_total",

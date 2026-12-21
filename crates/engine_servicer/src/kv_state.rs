@@ -900,8 +900,8 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
         let mut cursor = entries[index].block.parent();
         while let Some(hash) = cursor {
             let Some(&first) = head.get(&hash) else {
-                // Not live: the gateway starts a chain there, as it did
-                // when the parent left the engine before its child.
+                // Not live: the gateway counts this store as parentless and leaves it,
+                // and its descendants, out of its index.
                 break;
             };
             if done[first as usize] {
