@@ -4042,7 +4042,7 @@ fn controller_burst_is_checked_for_gateway_lifetimes_with_zero_local_admissions(
     seen.stopped_gateways.push(script::StoppedGateway {
         name: "g1".to_string(),
         step: 1,
-        stopped_at: Duration::from_secs(1),
+        scraped_at: Duration::from_secs(1),
         page: rl_rows("ten", "0", 1.0).to_vec(),
         ..script::StoppedGateway::default()
     });
@@ -4093,7 +4093,7 @@ fn restarted_gateway_and_stopped_policy_lifetimes_use_own_windows() {
     seen_bb.stopped_gateways.push(script::StoppedGateway {
         name: "g1".to_string(),
         step: 1,
-        stopped_at: Duration::from_secs(1),
+        scraped_at: Duration::from_secs(1),
         page: vec![sample(
             "smg_http_rate_limit_total",
             &[("result", "allowed")],
@@ -4104,7 +4104,7 @@ fn restarted_gateway_and_stopped_policy_lifetimes_use_own_windows() {
     seen_bb.stopped_gateways.push(script::StoppedGateway {
         name: "g1".to_string(),
         step: 2,
-        stopped_at: Duration::from_millis(9500),
+        scraped_at: Duration::from_millis(9500),
         page: vec![sample(
             "smg_http_rate_limit_total",
             &[("result", "allowed")],
@@ -4191,7 +4191,7 @@ fn restarted_gateway_and_stopped_policy_lifetimes_use_own_windows() {
     seen_pol.stopped_gateways.push(script::StoppedGateway {
         name: "g1".to_string(),
         step: 3,
-        stopped_at: Duration::from_millis(100),
+        scraped_at: Duration::from_millis(100),
         page: rl_rows("ten", "0", 2.0).to_vec(),
         ..script::StoppedGateway::default()
     });
@@ -4279,7 +4279,7 @@ fn implicit_host_tenant_splits_across_replace_and_keeps_same_across_restart() {
     seen.stopped_gateways.push(script::StoppedGateway {
         name: "g1".to_string(),
         step: 2,
-        stopped_at: Duration::from_millis(35),
+        scraped_at: Duration::from_millis(35),
         page: rl_rows("ten", "0", 0.0).to_vec(),
         ..script::StoppedGateway::default()
     });
@@ -4358,7 +4358,7 @@ fn restarted_controller_tenant_count_excludes_pre_restart_host_generations() {
     seen.stopped_gateways.push(script::StoppedGateway {
         name: "g1".to_string(),
         step: 1,
-        stopped_at: Duration::from_millis(100),
+        scraped_at: Duration::from_millis(100),
         page: rl_rows("ten", "0", 0.0).to_vec(),
         ..script::StoppedGateway::default()
     });
@@ -5325,5 +5325,71 @@ fn direct_open_send_to_other_worker_does_not_block_stopped_credit() {
     assert!(
         placed_since_registration(&seen_same, bed.worker("a").unwrap(), 3),
         "direct send to worker a itself must remain a candidate to avoid double-crediting own"
+    );
+}
+
+#[test]
+fn stopped_gateway_rate_limit_uses_scrape_timestamp_without_post_scrape_refill() {
+    let cell = cell::parse(
+        "shows: Stopped gateway refill window stops at metrics scrape time.\n\
+         controller: { replicas: [lead] }\n\
+         gateways: [g1]\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"10\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - send: { as: open-empty, via: g1, count: 2, open: true, headers: { x-request-id: \"\" } }\n\
+           - kill: g1\n\
+           - restart: g1\n\
+         expect:\n\
+           - received: { a: 2 }\n",
+    )
+    .unwrap();
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    });
+    let fill = |text: &str, _: u32| text.to_string();
+    let mut seen = Seen::default();
+    seen.open_admitted.insert("open-empty".to_string(), 2);
+    seen.stopped_gateways.push(script::StoppedGateway {
+        name: "g1".to_string(),
+        step: 1,
+        scraped_at: Duration::from_millis(90),
+        page: vec![sample(
+            "smg_http_rate_limit_total",
+            &[("result", "allowed")],
+            2.0,
+        )],
+        ..script::StoppedGateway::default()
+    });
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &[])],
+        Duration::from_millis(120),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("allowed 2") && f.contains("above the gateway limit's 1")),
+        "expected allowed=2 at scraped_at=90 ms to exceed capacity 1 + 10/s refill, got: {findings:?}"
+    );
+
+    seen.stopped_gateways[0].scraped_at = Duration::from_millis(120);
+    let post_refill = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("g1", &[])],
+        Duration::from_millis(120),
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        post_refill.is_empty(),
+        "expected 120 ms window at capacity 1 + 10/s refill to allow 2, got: {post_refill:?}"
     );
 }

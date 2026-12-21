@@ -1615,7 +1615,7 @@ async fn final_process_metric_expectation_does_not_hide_pre_restart_local_decisi
         name: "gateway".to_string(),
         step: 0,
         sent_end: 0,
-        stopped_at: Duration::ZERO,
+        scraped_at: Duration::ZERO,
         page: vec![sample_late(2.0)],
         explained: Explained {
             locally: std::collections::BTreeSet::from(["req-before".to_string()]),

@@ -79,7 +79,7 @@ pub struct StoppedGateway {
     pub name: String,
     pub step: usize,
     pub sent_end: usize,
-    pub stopped_at: Duration,
+    pub scraped_at: Duration,
     pub page: Vec<Sample>,
     pub explained: crate::trace::Explained,
     pub local_hits: Vec<(String, String)>,
@@ -514,6 +514,7 @@ async fn gateway_step(
 ) -> Result<()> {
     if start.is_none() || bed.gateway_alive(name) == Some(true) {
         let page = page_beside(open, client, bed, Some(name)).await?;
+        let scraped_at = started.elapsed();
         ensure!(
             page.iter().any(|s| s.name == SPEC_GENERATION),
             "the gateway `{name}` metrics page before kill lacks `{SPEC_GENERATION}`"
@@ -532,7 +533,6 @@ async fn gateway_step(
         }
         let state = gw_open.remove(name);
         let flag = state.as_ref().map(|s| s.killing.as_ref());
-        let stopped_at = started.elapsed();
         let killed = beside_open(open, bed.kill_gateway_flag(name, flag)).await;
         let at = started.elapsed();
         if let Some(state) = state {
@@ -553,7 +553,7 @@ async fn gateway_step(
             name: name.to_string(),
             step,
             sent_end: seen.receipts.sent.len(),
-            stopped_at,
+            scraped_at,
             page,
             explained,
             local_hits,

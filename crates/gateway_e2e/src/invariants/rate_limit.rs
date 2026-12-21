@@ -376,7 +376,7 @@ fn lifetime_snapshot<'a>(
         .iter()
         .find(|sg| sg.name == gw_name && sg.step == range.end)
     {
-        Some(sg) => (Some(sg.page.as_slice()), sg.stopped_at.saturating_sub(born)),
+        Some(sg) => (Some(sg.page.as_slice()), sg.scraped_at.saturating_sub(born)),
         None => (None, full_window.saturating_sub(born)),
     }
 }

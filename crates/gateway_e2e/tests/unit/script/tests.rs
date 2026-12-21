@@ -2063,3 +2063,231 @@ expect:
         vec![(sent_id, "slow".to_string())]
     );
 }
+
+#[tokio::test]
+async fn gateway_kill_timestamps_metrics_before_pre_kill_explain_lookups() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Condvar,
+        },
+        thread,
+    };
+
+    use crate::{bed::tests::with_standing_gateway, invariants::rate_limit};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = serving(|read| {
+        let count = if read > 0 { 2 } else { 0 };
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": count }],
+            "records": [],
+            "next": 0
+        })
+    });
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| {
+            http_page(
+                "smg_policy_spec_generation 1\nsmg_http_rate_limit_total{result=\"allowed\"} 2\n",
+            )
+        })
+    );
+    bed.explain_sample = true;
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let next_id = Arc::new(AtomicUsize::new(0));
+    let kill_started_slot = Arc::new(Mutex::new(None::<Instant>));
+    let first_explain_at = Arc::new(Mutex::new(None::<Duration>));
+    let explained_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", listener.local_addr().unwrap());
+    let gate_srv = Arc::clone(&gate);
+    let next_id_srv = Arc::clone(&next_id);
+    let kill_started_srv = Arc::clone(&kill_started_slot);
+    let first_explain_srv = Arc::clone(&first_explain_at);
+    let explained_paths_srv = Arc::clone(&explained_paths);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let gate = Arc::clone(&gate_srv);
+            let next_id = Arc::clone(&next_id_srv);
+            let kill_started = Arc::clone(&kill_started_srv);
+            let first_explain = Arc::clone(&first_explain_srv);
+            let paths = Arc::clone(&explained_paths_srv);
+            thread::spawn(move || {
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                if first.starts_with("POST /v1/chat/completions ") {
+                    let (lock, cvar) = &*gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cvar.wait(released).unwrap();
+                    }
+                    let id = next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         x-request-id: gw-open-{id}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else if let Some(path) = first
+                    .split_whitespace()
+                    .nth(1)
+                    .filter(|p| p.starts_with("/policy/explain/"))
+                {
+                    if let Some(started) = *kill_started.lock().unwrap() {
+                        let mut slot = first_explain.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(started.elapsed());
+                        }
+                    }
+                    paths.lock().unwrap().push(path.to_string());
+                    thread::sleep(Duration::from_millis(300));
+                    let body = r#"{"error":"not kept","code":"DECISION_NOT_KEPT"}"#;
+                    let reply = format!(
+                        "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+        }
+    });
+    *gateway_of(&mut bed) = gw_addr;
+
+    let cell = crate::cell::parse(
+        "
+shows: Pre-kill metrics timestamp excludes post-scrape explain lookups.
+controller: { replicas: [lead] }
+gateway:
+  args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"2\"]
+workers: [{ name: a }]
+script:
+  - send: { as: open-empty, count: 2, open: true, headers: { x-request-id: \"\" } }
+  - kill: gateway
+  - restart: gateway
+expect:
+  - received: { a: 2 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (mut open, mut gw_open) = (JoinSet::new(), GatewayOpen::new());
+    let (mut own, mut seen) = (BTreeMap::new(), Seen::default());
+    let open_ended: OpenEnded = Arc::default();
+    let open_echoed: OpenEchoed = Arc::default();
+    let open_listed: OpenListed = Arc::default();
+    let started = Instant::now();
+
+    let send_only = Cell {
+        script: cell.script[0..1].to_vec(),
+        ..cell.clone()
+    };
+    run_steps(
+        &send_only,
+        &mut bed,
+        &client,
+        started,
+        &mut open,
+        &mut gw_open,
+        &open_ended,
+        &open_echoed,
+        &open_listed,
+        &mut own,
+        &mut seen,
+    )
+    .await
+    .unwrap();
+    assert_eq!(seen.receipts.sent.len(), 2);
+    assert!(seen
+        .receipts
+        .sent
+        .iter()
+        .all(|s| s.id.is_empty() && s.echoed_id.is_none()));
+
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    for _ in 0..2 {
+        open.join_next().await.unwrap().unwrap().unwrap();
+    }
+    assert_eq!(open_echoed.lock().unwrap().len(), 2);
+
+    let kill_started = Instant::now();
+    *kill_started_slot.lock().unwrap() = Some(kill_started);
+    let ctx = (&mut gw_open, &open_ended, &open_echoed, &mut seen);
+    gateway_step(
+        ("gateway", 1, None),
+        &mut bed,
+        &client,
+        kill_started,
+        &mut open,
+        ctx,
+    )
+    .await
+    .unwrap();
+    let after_kill = kill_started.elapsed();
+    bed.stop().await;
+
+    let mut paths = explained_paths.lock().unwrap().clone();
+    paths.sort();
+    assert_eq!(
+        paths,
+        ["/policy/explain/gw-open-1", "/policy/explain/gw-open-2"],
+        "both rebound empty-ID open requests must trigger pre-kill explain lookups"
+    );
+    let explain_started = first_explain_at.lock().unwrap().unwrap();
+    assert_eq!(seen.stopped_gateways.len(), 1);
+
+    let spec = json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    });
+    let fill = |text: &str, _: u32| text.to_string();
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &[])],
+        after_kill,
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("allowed 2") && f.contains("above the gateway limit's 1")),
+        "delay during pre-kill explain GETs must not grant refill credit past the scrape, got: {findings:?}"
+    );
+    assert!(
+        seen.stopped_gateways[0].scraped_at <= explain_started,
+        "metrics snapshot timestamp ({:?}) must precede explain lookups ({explain_started:?})",
+        seen.stopped_gateways[0].scraped_at
+    );
+
+    seen.stopped_gateways[0].scraped_at = after_kill;
+    let stale = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &[])],
+        after_kill,
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        stale.is_empty(),
+        "post-explain timestamp ({after_kill:?}) should cross the 500 ms refill threshold, got: {stale:?}"
+    );
+}
