@@ -667,25 +667,34 @@ impl VisionPreProcessor for Llama4VisionProcessor {
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        enum Road {
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            F16(StepsF16Formula),
+            Steps(StepsWriter),
+        }
+
         let steps = self.steps();
         #[cfg(all(
             target_arch = "x86_64",
             not(all(target_feature = "avx2", target_feature = "f16c"))
         ))]
-        let f16_formula = (dtype == EncoderDtype::Float16)
-            .then(|| self.f16_road.get_or_init(&steps))
-            .flatten();
+        let road = if dtype == EncoderDtype::Float16 {
+            match self.f16_road.get_or_init(&steps) {
+                Some(formula) => Road::F16(formula),
+                None => Road::Steps(StepsWriter::new(&steps, dtype)?),
+            }
+        } else {
+            Road::Steps(StepsWriter::new(&steps, dtype)?)
+        };
         #[cfg(not(all(
             target_arch = "x86_64",
             not(all(target_feature = "avx2", target_feature = "f16c"))
         )))]
-        let f16_formula: Option<std::convert::Infallible> = None;
+        let road = Road::Steps(StepsWriter::new(&steps, dtype)?);
 
-        let writer = if f16_formula.is_some() {
-            None
-        } else {
-            Some(StepsWriter::new(&steps, dtype)?)
-        };
         if images.is_empty() {
             return Some(Err(TransformError::EmptyBatch));
         }
@@ -693,7 +702,14 @@ impl VisionPreProcessor for Llama4VisionProcessor {
         let plans = self.plans(images);
         let tile = self.tile_size as usize;
         let tiles: usize = plans.iter().map(Plan::tiles).sum();
-        let element_size = writer.as_ref().map_or(2, StepsWriter::element_size);
+        let element_size = match &road {
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            Road::F16(_) => 2,
+            Road::Steps(writer) => writer.element_size(),
+        };
         // A pooled buffer: its bytes are a previous request's until the tiles
         // are written, and the tiles cover it.
         let reserved = output_len(&[tile, tile, element_size]).and_then(|block_bytes| {
@@ -704,58 +720,56 @@ impl VisionPreProcessor for Llama4VisionProcessor {
             Ok(reserved) => reserved,
             Err(error) => return Some(Err(error)),
         };
-        let written = if let Some(formula) = f16_formula {
+        let written = match &road {
             #[cfg(all(
                 target_arch = "x86_64",
                 not(all(target_feature = "avx2", target_feature = "f16c"))
             ))]
-            {
-                self.write_batch_patches(
-                    images,
-                    &plans,
-                    block_bytes,
-                    &mut wire,
-                    |dst, rgb, layout| {
-                        formula.write_patches(dst, rgb, layout);
-                    },
-                )
-            }
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                not(all(target_feature = "avx2", target_feature = "f16c"))
-            )))]
-            match formula {}
-        } else if let Some(patch_writer) = writer.as_ref().and_then(StepsWriter::patch_writer) {
-            self.write_batch_patches(
+            Road::F16(formula) => self.write_batch_patches(
                 images,
                 &plans,
                 block_bytes,
                 &mut wire,
                 |dst, rgb, layout| {
-                    patch_writer.write_patches(dst, rgb, layout);
+                    formula.write_patches(dst, rgb, layout);
                 },
-            )
-        } else if let Some(patch_writer) = writer.as_ref().and_then(StepsWriter::f32_patch_writer) {
-            self.write_batch_patches(
-                images,
-                &plans,
-                block_bytes,
-                &mut wire,
-                |dst, rgb, layout| {
-                    patch_writer.write_patches(dst, rgb, layout);
-                },
-            )
-        } else if let Some(writer) = writer.as_ref() {
-            let mut written = 0;
-            for (image, plan) in images.iter().zip(&plans) {
-                self.write_image(image, plan, |channel, bytes| {
-                    writer.write_run(&mut wire[written..written + block_bytes], bytes, channel);
-                    written += block_bytes;
-                });
+            ),
+            Road::Steps(writer) => {
+                if let Some(patch_writer) = writer.patch_writer() {
+                    self.write_batch_patches(
+                        images,
+                        &plans,
+                        block_bytes,
+                        &mut wire,
+                        |dst, rgb, layout| {
+                            patch_writer.write_patches(dst, rgb, layout);
+                        },
+                    )
+                } else if let Some(patch_writer) = writer.f32_patch_writer() {
+                    self.write_batch_patches(
+                        images,
+                        &plans,
+                        block_bytes,
+                        &mut wire,
+                        |dst, rgb, layout| {
+                            patch_writer.write_patches(dst, rgb, layout);
+                        },
+                    )
+                } else {
+                    let mut written = 0;
+                    for (image, plan) in images.iter().zip(&plans) {
+                        self.write_image(image, plan, |channel, bytes| {
+                            writer.write_run(
+                                &mut wire[written..written + block_bytes],
+                                bytes,
+                                channel,
+                            );
+                            written += block_bytes;
+                        });
+                    }
+                    written
+                }
             }
-            written
-        } else {
-            0
         };
         debug_assert_eq!(written, wire.len(), "the tiles cover the wire");
 
