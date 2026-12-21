@@ -168,9 +168,9 @@ the lanes assigned to it.
 - **Block hashes:** `16 B` per distinct block on a chain (content hash + engine hash, rounded to an
   arena size class with an 8-word minimum), shared by every worker holding it.
 - **Run slab:** `48 B` slab slot (`32 B` reader-hot `Run` header + `16 B` writer-side `RunWriter`
-  in parallel arrays), coverage words (`1` word while `<= 64` workers are interned, expanding new
-  and touched slab chunks to `max_workers.div_ceil(64)` words from worker 65), plus a child table
-  per branching run.
+  in parallel arrays) plus coverage words (`1` word while `<= 64` workers are interned, expanding
+  new and touched slab chunks to `max_workers.div_ceil(64)` words from worker 65).
+- **Child tables:** one open-addressing table per branching run, allocated in the word arena.
 - **Removal map:** `12 B` compact (`16 B` wide) `ChainBlockMap` slot kept by each lane per held
   block.
 - **Retention:** the index holds exactly what engines report—nothing ages or is pruned. Removals
@@ -185,9 +185,9 @@ the lanes assigned to it.
   stores after their parent, forgets on removal or clear, and scores longest prefixes position by
   position.
 - **Replay equivalence:** every indexer in this crate is a function of the event stream and must
-  equal `ReferenceIndexer` on content and every score after any replay. Tests and benches in
-  `tests/` and `benches/` verify this on seeded hole corpora, concurrent lanes with worker
-  replacement, churn, and recorded engine streams through the gateway's own apply path.
+  equal `ReferenceIndexer` on content and every score after any replay. `tests/` and `benches/`
+  check this on seeded hole corpora, concurrent lanes with worker replacement, and churn; the
+  gateway's tests (`model_gateway`) replay generated engine streams through its own apply path.
 - **Guardrail tests:** confirm that a burst of lookups leaves counters and content unchanged, and
   that a clear and removal return every arena word except the root's child table to a free list.
 
@@ -494,8 +494,9 @@ A dead or restarted worker fails every stream on its connection immediately. A s
 at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pings draw a
 `too_many_pings` GOAWAY from engines' grpc-core servers) or at the next poll deadline.
 
-- **`unreachable` veto:** turns a connection failure on the KV stream or load poll into an
-  `unreachable` veto after `--worker-stall-secs`.
+- **`unreachable` veto:** sets an `unreachable` veto after a connection failure on the KV stream or
+  load poll once the worker has gone `--worker-stall-secs` without any contact, or after
+  `--worker-stale-secs` without any contact from a worker whose KV stream pushes load records.
 - **`wedged` veto:** vetoes a worker holding requests and a growing queue without producing a token
   for `--worker-wedge-secs` (the clock starts at first dispatch; the bound stretches to the
   in-flight prefill).
@@ -510,8 +511,9 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 ### Warm-up, overload protection, and selection layer
 
 - **Warm-up slice:** a worker that just became routable, or whose index is thin against the fleet's
-  (`--worker-warmup-thin-ratio`), receives a share of cache-miss traffic until its index grows,
-  keeping an empty index from starving while other workers hold prompts.
+  (`--worker-warmup-thin-ratio`), receives a share of cache-miss traffic (plus one cache hit in
+  `--worker-warmup-divert-every` while thin) until its index grows, keeping an empty index from
+  starving while other workers hold prompts.
 - **Protection by default:** worker overload protection is on as steering. A worker at or above
   `--worker-overload-waiting-requests` or `--worker-overload-token-usage` is skipped while another
   worker is under them; a fleet uniformly over them routes to its least-loaded worker. Shedding
@@ -534,17 +536,19 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--worker-stall-secs` | `2` | Connection failure duration on the KV stream or load poll before an `unreachable` veto |
+| `--worker-stall-secs` | `2` | Seconds without any contact (load poll, probe, KV event, response) after which a connection failure on the KV stream or load poll sets an `unreachable` veto |
 | `--worker-wedge-secs` | `3` | Duration holding requests with a growing queue and no tokens produced before a `wedged` veto |
+| `--worker-stale-secs` | `15` | Seconds without any contact from a worker whose KV stream pushes load records before an `unreachable` veto (`0` disables) |
 | `--worker-warmup-secs` | `60` | Warm-up window after a worker becomes routable |
 | `--worker-warmup-share` | `0.25` | Share of cache-miss traffic directed to warming or thin workers |
 | `--worker-warmup-blocks` | `1024` | Block growth threshold to exit warm-up |
 | `--worker-warmup-thin-ratio` | `0.5` | Index size ratio vs. fleet below which a worker receives the warm-up slice |
+| `--worker-warmup-divert-every` | `8` | One cache hit in this many is diverted to a thin worker (`0` disables) |
 | `--worker-overload-protection` | `on` | Enable overload steering by default |
 | `--disable-worker-overload-protection` | `off` | Disable worker overload protection |
 | `--worker-overload-waiting-requests` | `8` | Waiting-request threshold for overload steering |
 | `--worker-overload-token-usage` | `0.8` | Token-usage threshold for overload steering |
-| `--worker-overload-shed` | `off` | Opt-in shedding on overload (also subjects PD prefill pools and `consistent_hashing` to overload thresholds) |
+| `--worker-overload-shed` | `off` | Opt-in shedding on overload (also subjects a cache-aware PD prefill pool and keyed `consistent_hashing` requests to overload thresholds) |
 | `--selection-policy` | `cache-aware-default` | Cost-function selection policy (`model_gateway/src/policies/cost/`) |
 | `--selection-accounting-ttl-ms` | `0` | Dispatch-booking TTL; `> 0` enables completion reporting and per-poll in-flight reconciliation |
 | `--load-monitor-interval` | `10` | Fallback `GetLoads` poll interval (seconds); polls only workers whose KV stream pushed no load within the interval |
