@@ -1,0 +1,233 @@
+//! Dedicated allocation & peak-live-byte pin executable for Muse Spark image-batch run scratch.
+//! Run: `cargo test -p llm-multimodal --test muse_spark_alloc_pins -- --nocapture`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
+
+mod common;
+
+use common::counting_alloc::{Counting, HELD_BYTES, OWN};
+use image::{DynamicImage, GrayImage, Luma, RgbImage, Rgba, RgbaImage};
+use llm_multimodal::{
+    buffer_pool, configure_parallelism,
+    encoder_inputs::EncoderDtype,
+    vision::{processors::MuseSparkVisionProcessor, VisionPreProcessor},
+    Parallelism,
+};
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+#[derive(Debug, Clone, Copy)]
+struct AllocDelta {
+    bytes: usize,
+    large: usize,
+}
+
+fn counted<T>(work: impl FnOnce() -> T) -> (T, AllocDelta) {
+    let [_, bytes, large] = OWN.get();
+    let value = work();
+    let [_, bytes_after, large_after] = OWN.get();
+    (
+        value,
+        AllocDelta {
+            bytes: bytes_after - bytes,
+            large: large_after - large,
+        },
+    )
+}
+
+#[test]
+fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+    let make = |w: u32, h: u32, seed: u8| {
+        let raw: Vec<u8> = (0..w as usize * h as usize * 3)
+            .map(|i| ((i * 17 + seed as usize * 31) % 251) as u8)
+            .collect();
+        DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, raw).expect("rgb"))
+    };
+    let a = make(2000, 1500, 1);
+    let a2 = make(2000, 1500, 4);
+    let b = make(1990, 1490, 2);
+    let b2 = make(1990, 1490, 5);
+    let c = make(1980, 1480, 3);
+    let d = make(1970, 1470, 7);
+    let one_px = make(1999, 1500, 6);
+    let proc = MuseSparkVisionProcessor::new();
+
+    let measure = |batch: &[&DynamicImage]| {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let [held, _] = HELD_BYTES.get();
+                    HELD_BYTES.set([held, held]);
+                    let (out, count) =
+                        counted(|| proc.preprocess(batch).expect("muse_spark batch"));
+                    let [_, peak] = HELD_BYTES.get();
+                    let bytes = out
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::BFloat16)
+                        .expect("bf16");
+                    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                    let [after_with_bytes, _] = HELD_BYTES.get();
+                    let kept = after_with_bytes.saturating_sub(held + bytes.capacity());
+                    (bytes, peak.saturating_sub(held), kept, count)
+                })
+                .join()
+                .expect("peak thread")
+        })
+    };
+
+    let (a_bytes, _, _, _) = measure(&[&a]);
+    let (a2_bytes, _, _, _) = measure(&[&a2]);
+    let (b_bytes, _, _, _) = measure(&[&b]);
+    let (b2_bytes, _, _, _) = measure(&[&b2]);
+    let (one_px_bytes, _, _, _) = measure(&[&one_px]);
+
+    let (_, one_off_peak, _, one_off_count) = measure(&[&a, &b, &c]);
+    let (_, four_one_off_peak, _, four_one_off_count) = measure(&[&a, &b, &c, &d]);
+    let (aaa_bytes, aaa_peak, aaa_kept, aaa_count) = measure(&[&a, &a2, &a]);
+    let (aab_bytes, aab_peak, aab_kept, aab_count) = measure(&[&a, &a2, &b]);
+    let (baa_bytes, baa_peak, baa_kept, baa_count) = measure(&[&b, &a, &a2]);
+    let (aba_bytes, aba_peak, aba_kept, aba_count) = measure(&[&a, &b, &a2]);
+    let (aabb_bytes, aabb_peak, aabb_kept, aabb_count) = measure(&[&a, &a2, &b, &b2]);
+    let (one_px_pair_bytes, _, _, _) = measure(&[&a, &a2, &one_px]);
+
+    assert_eq!(
+        aaa_bytes,
+        [a_bytes.as_slice(), a2_bytes.as_slice(), a_bytes.as_slice()].concat(),
+        "[A, A2, A] bytes must match single-image calls"
+    );
+    assert_eq!(
+        aab_bytes,
+        [a_bytes.as_slice(), a2_bytes.as_slice(), b_bytes.as_slice()].concat(),
+        "[A, A2, B] bytes must match single-image calls"
+    );
+    assert_eq!(
+        baa_bytes,
+        [b_bytes.as_slice(), a_bytes.as_slice(), a2_bytes.as_slice()].concat(),
+        "[B, A, A2] bytes must match single-image calls"
+    );
+    assert_eq!(
+        aba_bytes,
+        [a_bytes.as_slice(), b_bytes.as_slice(), a2_bytes.as_slice()].concat(),
+        "[A, B, A2] bytes must match single-image calls"
+    );
+    assert_eq!(
+        aabb_bytes,
+        [
+            a_bytes.as_slice(),
+            a2_bytes.as_slice(),
+            b_bytes.as_slice(),
+            b2_bytes.as_slice(),
+        ]
+        .concat(),
+        "[A, A2, B, B2] bytes must match single-image calls"
+    );
+    assert_eq!(
+        one_px_pair_bytes,
+        [
+            a_bytes.as_slice(),
+            a2_bytes.as_slice(),
+            one_px_bytes.as_slice()
+        ]
+        .concat(),
+        "1-pixel size change must break the run and match single-image calls"
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(
+            aaa_count.large < one_off_count.large && aaa_count.bytes < one_off_count.bytes,
+            "[A, A2, A] must reuse shared kernel and scratch: aaa={aaa_count:?} one_off={one_off_count:?}"
+        );
+        assert!(
+            aab_count.large < one_off_count.large && aab_count.bytes < one_off_count.bytes,
+            "[A, A2, B] must reuse shared kernel and scratch: aab={aab_count:?} one_off={one_off_count:?}"
+        );
+        assert!(
+            baa_count.large < one_off_count.large && baa_count.bytes < one_off_count.bytes,
+            "[B, A, A2] must start a run on the second image: baa={baa_count:?} one_off={one_off_count:?}"
+        );
+        assert_eq!(
+            aba_count.large, one_off_count.large,
+            "[A, B, A2] must not share across non-adjacent equal sizes: aba={aba_count:?} one_off={one_off_count:?}"
+        );
+        assert!(
+            aabb_count.large < four_one_off_count.large
+                && aabb_count.bytes < four_one_off_count.bytes,
+            "[A, A2, B, B2] must reuse within both adjacent runs: aabb={aabb_count:?} four={four_one_off_count:?}"
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for (label, count, base) in [
+            ("[A, A2, A]", aaa_count, one_off_count),
+            ("[A, A2, B]", aab_count, one_off_count),
+            ("[B, A, A2]", baa_count, one_off_count),
+            ("[A, B, A2]", aba_count, one_off_count),
+            ("[A, A2, B, B2]", aabb_count, four_one_off_count),
+        ] {
+            assert_eq!(
+                count.large, base.large,
+                "non-x86 {label} must use per-image resize: got={count:?} base={base:?}"
+            );
+            assert!(
+                count.bytes > 0 && base.bytes > 0,
+                "non-x86 {label} must allocate image buffers: got={count:?} base={base:?}"
+            );
+        }
+    }
+
+    assert!(
+        aaa_peak <= one_off_peak + 512 * 1024,
+        "[A, A2, A] peak {aaa_peak} exceeded one-off {one_off_peak} by > 512 KiB"
+    );
+    assert!(
+        aab_peak <= one_off_peak + 512 * 1024,
+        "[A, A2, B] peak {aab_peak} exceeded one-off {one_off_peak} by > 512 KiB"
+    );
+    assert!(
+        baa_peak <= one_off_peak + 512 * 1024,
+        "[B, A, A2] peak {baa_peak} exceeded one-off {one_off_peak} by > 512 KiB"
+    );
+    assert!(
+        aba_peak <= one_off_peak + 512 * 1024,
+        "[A, B, A2] peak {aba_peak} exceeded one-off {one_off_peak} by > 512 KiB"
+    );
+    assert!(
+        aabb_peak <= four_one_off_peak + 512 * 1024,
+        "[A, A2, B, B2] peak {aabb_peak} exceeded 4-image one-off {four_one_off_peak} by > 512 KiB"
+    );
+    assert_eq!(
+        (aaa_kept, aab_kept, baa_kept, aba_kept, aabb_kept),
+        (0, 0, 0, 0, 0),
+        "no scratch or reuse buffer may remain held after any batch"
+    );
+
+    // 1-channel and RGBA images in adjacent runs match single-image calls.
+    let gray = DynamicImage::ImageLuma8(GrayImage::from_fn(96, 72, |x, y| {
+        Luma([((x * 7 + y * 13) & 0xff) as u8])
+    }));
+    let rgba = DynamicImage::ImageRgba8(RgbaImage::from_fn(96, 72, |x, y| {
+        Rgba([
+            (x * 3) as u8,
+            (y * 5) as u8,
+            ((x + y) * 7) as u8,
+            ((x * y) & 0xff) as u8,
+        ])
+    }));
+    let (g1, _, _, _) = measure(&[&gray]);
+    let (r1, _, _, _) = measure(&[&rgba]);
+    let (gr_run, _, _, _) = measure(&[&gray, &rgba, &gray]);
+    assert_eq!(
+        gr_run,
+        [g1.as_slice(), r1.as_slice(), g1.as_slice()].concat(),
+        "Luma8 + Rgba8 adjacent equal-size run must match single-image calls"
+    );
+}
