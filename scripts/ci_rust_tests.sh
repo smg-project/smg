@@ -33,18 +33,18 @@ set -euo pipefail
 # call) fails the caller's assignment instead of shrinking a shard silently.
 shopt -s inherit_errexit
 
-# shard | path filter | extra setup (comma-separated: golden, ffmpeg, turbojpeg, postgres, wasm-fixtures, policy-guest, policy-import) | test step timeout (minutes)
+# shard | path filter | extra setup (comma-separated: golden, ffmpeg, turbojpeg, postgres, wasm-fixtures, policy-guest, policy-import, nextest) | test step timeout (minutes)
 SHARDS='
 gateway-unit rust-gateway    ffmpeg                 20
-gateway-integration rust-gateway-integration -      20
+gateway-integration rust-gateway-integration nextest 20
 bindings     rust-bindings   -                      20
-tokenizer    rust-tokenizer  -                      20
-multimodal   rust-multimodal golden,ffmpeg,turbojpeg 20
-symphony     rust-symphony   -                      20
+tokenizer    rust-tokenizer  nextest                20
+multimodal   rust-multimodal golden,ffmpeg,turbojpeg,nextest 20
+symphony     rust-symphony   nextest                20
 agentic      rust-agentic    postgres,wasm-fixtures 20
 protocols    rust-protocols  -                      20
-engine       rust-engine     -                      20
-kv           rust-kv         policy-guest,policy-import 20
+engine       rust-engine     nextest                20
+kv           rust-kv         policy-guest,policy-import,nextest 20
 '
 
 shard_table() {
@@ -168,8 +168,19 @@ commands_of() {
     esac
 }
 
+# nextest can overlap binaries. The gateway selects its library and all
+# integration tests together. KV's explicit selectors each run one binary.
+multiple_targets() {
+    case " $2 " in
+        *" --doc "*) return 1 ;;
+        *" --lib "*|*" --test "*) [ "$1" = gateway-integration ] ;;
+        *) return 0 ;;
+    esac
+}
+
 run_commands() {
-    local shard=$1 mode=$2 line cargo_args test_args commands status=0
+    local shard=$1 mode=$2 line cargo_args test_args commands needs status=0
+    needs=$(shard_row "$shard" | awk '{print $3}')
     # Assigned first: a process substitution would hide a failure of commands_of.
     commands=$(commands_of "$shard")
     while IFS= read -r line; do
@@ -196,13 +207,13 @@ run_commands() {
         elif [ -n "$test_args" ]; then
             # shellcheck disable=SC2086
             (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) || status=$?
-        elif [[ ${SMG_CI_NEXTEST:-} == 1 && " $cargo_args " != *" --doc "* &&
-                ( $shard == gateway-integration || $shard == symphony ) ]]; then
+        elif [[ ${SMG_CI_NEXTEST:-} == 1 && ,$needs, == *,nextest,* ]] &&
+                multiple_targets "$shard" "$cargo_args"; then
             # nextest schedules across binaries and needs the runner's thread cap explicitly.
             # shellcheck disable=SC2086
             (set -x; cargo nextest run --no-fail-fast --test-threads="${RUST_TEST_THREADS:-num-cpus}" $cargo_args) || status=$?
-            # Cargo normally includes Symphony's doctests. The gateway has its own --doc invocation.
-            if [ "$shard" = symphony ]; then
+            # Restore Cargo's implicit doctests. The gateway has its own --doc invocation.
+            if [ "$shard" != gateway-integration ]; then
                 # shellcheck disable=SC2086
                 (set -x; cargo test --no-fail-fast --doc $cargo_args) || status=$?
             fi
@@ -347,8 +358,7 @@ case "$mode" in
     matrix)   matrix "${2:-[]}" "${3:-false}" ;;
     packages) shard_row "$2" >/dev/null; packages_of "$2" ;;
     commands) shard_row "$2" >/dev/null; [ "$2" != gateway-integration ] || load_metadata; commands_of "$2" ;;
-    build)    shard_row "$2" >/dev/null; [ "$2" != gateway-integration ] || load_metadata; run_commands "$2" build ;;
-    run)      shard_row "$2" >/dev/null; [ "$2" != gateway-integration ] || load_metadata; run_commands "$2" run ;;
+    build|run) [ "$2" != gateway-integration ] || load_metadata; run_commands "$2" "$mode" ;;
     lint)     lint "${2:-}" ;;
     check)    load_metadata; check ;;
     *)

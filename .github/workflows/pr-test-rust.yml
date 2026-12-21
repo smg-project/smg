@@ -562,7 +562,7 @@ jobs:
       # together under one thread limit. A runner without the download
       # still runs the same tests with Cargo.
       - name: Install cargo-nextest
-        if: matrix.shard == 'gateway-integration' || matrix.shard == 'symphony'
+        if: contains(matrix.needs, 'nextest')
         run: |
           version=0.9.154
           arch=$(uname -m)
@@ -1074,6 +1074,7 @@ jobs:
               - 'bindings/python/src/**'
             rust-tokenizer:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/tokenizer/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
@@ -1081,6 +1082,7 @@ jobs:
               - 'crates/workflow/**'
             rust-multimodal:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/multimodal/**'
             rust-symphony:
               - *rust-infra
@@ -1117,6 +1119,7 @@ jobs:
               - 'crates/mcp/**'
             rust-engine:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/grpc_client/**'
               - 'crates/engine_zmq_client/**'
               - 'crates/engine_zmq_adapter/**'
@@ -1141,6 +1144,7 @@ jobs:
               - 'crates/kv_index/**'
             rust-kv:
               - *rust-infra
+              - '.config/nextest.toml'
               - 'crates/kv_index/**'
               - 'crates/mesh/**'
               - 'crates/mm_rdma/**'

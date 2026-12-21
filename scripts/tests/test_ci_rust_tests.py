@@ -232,9 +232,11 @@ class ShardTableTests(unittest.TestCase):
         self.assertEqual(missing, [], f"rust-ci misses rust-infra patterns: {missing}")
 
     def test_nextest_config_selects_the_shards_that_use_it(self):
+        selected = [row["shard"] for row in shard_table() if "nextest" in row["needs"].split(",")]
         self.assertEqual(
-            shards_for_path(".config/nextest.toml"), ["gateway-integration", "symphony"]
+            selected, ["gateway-integration", "tokenizer", "multimodal", "symphony", "engine", "kv"]
         )
+        self.assertEqual(shards_for_path(".config/nextest.toml"), selected)
 
     def test_shard_filters_exclude_unrelated_crates(self):
         filters = path_filters()
@@ -288,14 +290,13 @@ class ShardTableTests(unittest.TestCase):
         # The metrics catalogue test walks these roots for recorder and family
         # names, and the dashboard test reads the chart: a change there can
         # change their result, so it runs the gateway shards.
-        filters = path_filters()
         for path in (
             "bindings/python/src/lib.rs",
             "clients/rust/src/lib.rs",
             "examples/wasm/wasm-guest-storage-hook-passthrough/src/lib.rs",
             "deploy/helm/smg/templates/grafana-dashboard.yaml",
         ):
-            self.assertTrue(filter_matches(filters["rust-gateway"], path), path)
+            self.assertIn("gateway-integration", shards_for_path(path), path)
         # Only the Rust sources under those roots: a Python client, a Java
         # client or a README there changes no Rust test's result.
         for path in (
@@ -305,14 +306,14 @@ class ShardTableTests(unittest.TestCase):
             "examples/rl/refit_from_disk.py",
             "examples/wasm/README.md",
         ):
-            self.assertFalse(filter_matches(filters["rust-gateway"], path), path)
+            self.assertNotIn("gateway-integration", shards_for_path(path), path)
 
     def test_the_kv_shard_builds_the_example_policy_plugin_and_requires_it(self):
         # The Grand Central crate's tests load the example plugin as its own build
         # line wrote it: the shard that runs them builds it first, requires
         # it, and runs on a change to the example or to the tool's installer.
         row = next(r for r in shard_table() if r["shard"] == "kv")
-        self.assertEqual(row["needs"], "policy-guest,policy-import")
+        self.assertEqual(row["needs"], "policy-guest,policy-import,nextest")
         workflow = WORKFLOW.read_text()
         # The step: the pinned tool, the line a user runs, then, inside the
         # guest's directory, the repository's formatter (nightly) and the
@@ -610,10 +611,9 @@ class ShardTableTests(unittest.TestCase):
             script("packages", "gateway-integration").split(),
             ["smg", "smg-gateway-tests", "smg-test-harness"],
         )
-        # The plain run sets SMG_REQUIRE_* according to the tools the shard
-        # installs. A tool-free shard keeps both runs on the same setup,
-        # with SMG_TEST_GRAND_CENTRAL as the sole difference.
-        self.assertEqual(gateway[1]["needs"], "-")
+        # Both runs inherit the same runner. No extra tools should enable
+        # SMG_REQUIRE_* checks on the plain run alone.
+        self.assertEqual(gateway[1]["needs"], "nextest")
 
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()
@@ -634,7 +634,7 @@ class ShardTableTests(unittest.TestCase):
                 {
                     "shard": "multimodal",
                     "filter": "rust-multimodal",
-                    "needs": "golden,ffmpeg,turbojpeg",
+                    "needs": "golden,ffmpeg,turbojpeg,nextest",
                     "test_timeout": 20,
                 }
             ],
@@ -691,7 +691,7 @@ class RunModeTests(unittest.TestCase):
             return done, calls.read_text().splitlines()
 
     def test_a_red_invocation_does_not_stop_the_ones_after_it_and_the_shard_still_fails(self):
-        done, calls = self.run_shard(failing_calls={1}, SMG_CI_NEXTEST="1")
+        done, calls = self.run_shard(failing_calls={1})
         self.assertEqual(
             calls,
             [
@@ -701,28 +701,42 @@ class RunModeTests(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 101, done.stderr)
 
-    def test_symphony_runs_doctests_even_if_nextest_fails(self):
-        args = script("commands", "symphony").strip()
-        done, calls = self.run_shard(set(), "symphony")
+    def test_unselected_shards_keep_cargo_even_when_nextest_is_available(self):
+        done, calls = self.run_shard(set(), "protocols", SMG_CI_NEXTEST="1")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(calls, [f"test --no-fail-fast {args}"])
-        for failing in ({1}, {2}):
-            done, calls = self.run_shard(
-                failing, "symphony", SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
-            )
-            self.assertEqual(
-                calls,
-                [
-                    f"nextest run --no-fail-fast --test-threads=4 {args}",
-                    f"test --no-fail-fast --doc {args}",
-                ],
-            )
-            self.assertEqual(done.returncode, 101, done.stderr)
+        args = script("commands", "protocols").splitlines()
+        self.assertEqual(calls, [f"test --no-fail-fast {line}" for line in args])
 
-    def test_a_shard_whose_invocations_all_pass_exits_0(self):
-        done, calls = self.run_shard(failing_calls=set())
-        self.assertEqual(len(calls), 2, done.stderr)
-        self.assertEqual(done.returncode, 0, done.stderr)
+    def test_kv_keeps_its_single_binary_runs_on_cargo(self):
+        first, *single = script("commands", "kv").splitlines()
+        done, calls = self.run_shard({1}, "kv", SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4")
+        self.assertEqual(done.returncode, 101, done.stderr)
+        self.assertEqual(
+            calls,
+            [
+                f"nextest run --no-fail-fast --test-threads=4 {first}",
+                f"test --no-fail-fast --doc {first}",
+                *(f"test --no-fail-fast {line}" for line in single),
+            ],
+        )
+
+    def test_implicit_doctests_run_even_if_nextest_fails(self):
+        for shard in ("tokenizer", "multimodal", "symphony", "engine"):
+            with self.subTest(shard=shard):
+                args = script("commands", shard).splitlines()
+                done, calls = self.run_shard(set(), shard)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(calls, [f"test --no-fail-fast {line}" for line in args])
+                expected = []
+                for line in args:
+                    expected.append(f"nextest run --no-fail-fast --test-threads=4 {line}")
+                    expected.append(f"test --no-fail-fast --doc {line}")
+                for failing in ({1}, {2}):
+                    done, calls = self.run_shard(
+                        failing, shard, SMG_CI_NEXTEST="1", RUST_TEST_THREADS="4"
+                    )
+                    self.assertEqual(calls, expected)
+                    self.assertEqual(done.returncode, 101, done.stderr)
 
     @unittest.skipUnless(shutil.which("cargo"), "needs cargo for the workspace metadata")
     def test_grand_central_rerun_skips_doctests(self):
