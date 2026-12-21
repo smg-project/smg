@@ -181,7 +181,7 @@ impl AssistantReasoning {
 }
 
 // Direct `ByKind` readers for `ChatMessage`: one shared `User`/`System` reader
-// with outlined rare fields and non-inlined cold variants keeps `of_kind`
+// with outlined rare fields and non-inlined cold variants keeps `push_of_kind`
 // compact while preserving exact derived `Deserialize` parity.
 pub(crate) enum ChatMessageKind {
     System,
@@ -247,21 +247,25 @@ impl crate::kind_read::ByKind for ChatMessage {
     type Kind = ChatMessageKind;
 
     #[inline]
-    fn of_kind<'de, D: Deserializer<'de>>(
+    fn push_of_kind<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<Self>>(
         kind: ChatMessageKind,
         rest: D,
-    ) -> Result<Self, D::Error> {
+        out: &mut S,
+        fit: bool,
+    ) -> Result<(), D::Error> {
         use crate::kind_read::MapOnly;
 
-        match kind {
-            ChatMessageKind::User => read_user_message(MapOnly(rest)),
-            ChatMessageKind::System => read_system_message(MapOnly(rest)),
-            ChatMessageKind::Assistant => read_assistant_message(MapOnly(rest)),
-            ChatMessageKind::Tool => read_tool_message(rest),
-            ChatMessageKind::Function => read_function_message(rest),
-            ChatMessageKind::Developer => read_developer_message(MapOnly(rest)),
-            ChatMessageKind::Root => read_root_message(rest),
-        }
+        let msg = match kind {
+            ChatMessageKind::User => read_user_message(MapOnly(rest))?,
+            ChatMessageKind::System => read_system_message(MapOnly(rest))?,
+            ChatMessageKind::Assistant => read_assistant_message(MapOnly(rest))?,
+            ChatMessageKind::Tool => read_tool_message(rest)?,
+            ChatMessageKind::Function => read_function_message(rest)?,
+            ChatMessageKind::Developer => read_developer_message(MapOnly(rest))?,
+            ChatMessageKind::Root => read_root_message(rest)?,
+        };
+        out.push(msg, fit);
+        Ok(())
     }
 }
 
