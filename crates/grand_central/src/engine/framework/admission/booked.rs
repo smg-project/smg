@@ -201,6 +201,27 @@ impl LoadLimits {
     }
 
     #[inline(never)]
+    pub(crate) fn turn_stands(&self, pools: u8, level: usize) -> bool {
+        if self.needs_unobservable_recheck() {
+            return true;
+        }
+        let enforced = self.enforced_queue_pools();
+        let on = pools & enforced & (FIRST | DECODES);
+        self.pools.iter().enumerate().all(|(pool, room)| {
+            let bit = 1 << pool;
+            if enforced & bit == 0 {
+                return true;
+            }
+            let others = room
+                .turns_out
+                .load(SeqCst)
+                .saturating_sub(u32::from(on & bit != 0));
+            !self.unbooking_closed()
+                && i64::from(room.open.get(level).map_or(0, |o| o.load(SeqCst))) > i64::from(others)
+        })
+    }
+
+    #[inline(never)]
     pub(crate) fn candidate(&self, part: impl Booked) -> bool {
         if self.waiting_for_count() {
             return false;

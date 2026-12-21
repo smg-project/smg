@@ -7,8 +7,10 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::{smallest_first::BySize, tenant_fair::Rings, Asked, Room, Stands, Ticket};
-use crate::engine::framework::admission::Part;
+use super::{
+    put_back, smallest_first::BySize, tenant_fair::Rings, Asked, Room, SpareHeld, Stands, Ticket,
+};
+use crate::{document::spec::QueueOrder, engine::framework::admission::Part};
 
 pub(super) type Key = (Reverse<i32>, u64);
 
@@ -262,9 +264,66 @@ impl Order {
         )
     }
 
-    pub(super) fn any_behind(&self, key: &Key) -> bool {
+    pub(super) fn behind_of(&self, key: &Key) -> Option<&Key> {
         let behind = (Bound::Excluded(*key), Bound::Included((key.0, u64::MAX)));
-        self.arrivals.range(behind).next().is_some()
+        self.arrivals.range(behind).next()
+    }
+
+    pub(super) fn any_behind(&self, key: &Key) -> bool {
+        self.behind_of(key).is_some()
+    }
+
+    pub(super) fn rejoin(
+        &mut self,
+        key: Key,
+        ticket: &Ticket,
+        (tenant, by): (u64, QueueOrder),
+        tickets: &FxHashMap<u64, Ticket>,
+        spare: &mut SpareHeld,
+    ) {
+        if self.keeps_aside() {
+            for &(band, id) in self.arrivals.range((key.0, u64::MIN)..key).rev() {
+                let Some(ahead) = tickets.get(&id).filter(|t| t.issued > ticket.issued) else {
+                    break;
+                };
+                if let Some(r) = self.tenants.as_deref_mut() {
+                    r.leave(band.0, id);
+                }
+                if let Some(s) = self.by_size.as_deref_mut() {
+                    s.taken_out(band, id, Some(ahead));
+                }
+            }
+            self.tenants.take_if(|r| r.is_empty());
+            self.by_size.take_if(|s| s.is_empty());
+        }
+        if put_back(key.1) {
+            return;
+        }
+        let next = self.behind_of(&key).copied();
+        let older = |id| tickets.get(&id).filter(|t| t.issued >= ticket.issued);
+        match by {
+            QueueOrder::TenantFair
+                if next.is_none_or(|b| {
+                    older(b.1).is_some() && self.tenants.as_deref().is_some_and(|r| r.holds(b.1))
+                }) =>
+            {
+                let rings = self
+                    .tenants
+                    .get_or_insert_with(|| spare.rings.take().unwrap_or_default());
+                rings.file(key.0 .0, key.1, tenant);
+                debug_assert!(rings.len() <= self.arrivals.len());
+            }
+            QueueOrder::SmallestFirst
+                if next.is_none_or(|b| {
+                    older(b.1)
+                        .zip(self.by_size.as_deref())
+                        .is_some_and(|(t, s)| s.holds(b.0, t.part, b.1))
+                }) =>
+            {
+                self.sized(key, ticket.part, &mut spare.by_size);
+            }
+            _ => {}
+        }
     }
 
     /// The ticket of its band that stands just ahead of the ticket of

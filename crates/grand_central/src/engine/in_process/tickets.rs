@@ -78,12 +78,17 @@ pub(crate) trait Room {
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
+    /// Whether a returning booked turn still sees an open worker beyond the other turns out.
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool;
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Ends a turn taken by [`Self::book`].
     fn unbook(&self, part: Part, pools: u8);
+    fn unbook_quiet(&self, part: Part, pools: u8) {
+        self.unbook(part, pools);
+    }
     /// Keeps the latch and room capacity closed across an unobservable
     /// `sent.in_flight` turn release until the post-unbook refresh completes.
     /// Returns `true` when paired [`Self::end_unbook_hold`] must run.
@@ -136,6 +141,10 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).candidate(part, pools, band)
     }
 
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        (**self).turn_stands(pools, band)
+    }
+
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         (**self).arrives(part, pools, band)
     }
@@ -146,6 +155,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn unbook(&self, part: Part, pools: u8) {
         (**self).unbook(part, pools);
+    }
+
+    fn unbook_quiet(&self, part: Part, pools: u8) {
+        (**self).unbook_quiet(part, pools);
     }
 
     fn begin_unbook_hold(&self) -> bool {
@@ -235,6 +248,10 @@ impl Room for Handed<'_> {
         self.left.get() && Room::candidate(self.room, part, pools, band)
     }
 
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        Room::turn_stands(self.room, pools, band)
+    }
+
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         self.left.get() && Room::arrives(self.room, part, pools, band)
     }
@@ -245,6 +262,10 @@ impl Room for Handed<'_> {
 
     fn unbook(&self, part: Part, pools: u8) {
         Room::unbook(self.room, part, pools);
+    }
+
+    fn unbook_quiet(&self, part: Part, pools: u8) {
+        Room::unbook_quiet(self.room, part, pools);
     }
 
     fn begin_unbook_hold(&self) -> bool {
@@ -2065,6 +2086,80 @@ impl File {
         deferred
     }
 
+    #[cold]
+    #[inline(never)]
+    fn waits_again<'a, R: Rooms>(
+        locked: &mut FileLock<'_>,
+        (id, mut ticket): (u64, Ticket),
+        asked: &Asked<'_>,
+        room: &dyn Room,
+        rooms: &'a R,
+        now: Instant,
+    ) -> Option<DeferredSeek<R::Room<'a>>> {
+        let (admission, model) = (Arc::clone(&ticket.admission), Arc::clone(&ticket.model));
+        let (part, pools, band) = (ticket.part, ticket.pools, ticket.band);
+        (ticket.stands, ticket.seek) = (Stands::Waiting, Seek::Idle);
+        if ticket.counts == Counts::Aged {
+            (ticket.counts, ticket.starved) = (Counts::End, false);
+        }
+        let file = &mut **locked;
+        let fresh = Waiter {
+            end: AtomicU32::new(0),
+            wake: Notify::new(),
+            deadline: ticket.waiter.deadline,
+            seed: ticket.waiter.seed,
+            terms: ticket.waiter.terms,
+            taken: AtomicBool::new(true),
+        };
+        if let Some(slot) = Arc::get_mut(&mut ticket.waiter) {
+            *slot = fresh;
+        } else {
+            ticket.waiter = file.spare_waiters.take(fresh);
+        }
+        let held = file
+            .held
+            .entry(Arc::clone(&admission))
+            .or_insert_with(|| Held {
+                waiting: 0,
+                oversized: false,
+                orders: file.spare_held.orders.take().unwrap_or_default(),
+            });
+        held.waiting += 1;
+        let mut new_order = false;
+        let order = held.orders.entry(Arc::clone(&model)).or_insert_with(|| {
+            new_order = true;
+            Order::from_arrivals(file.spare_held.arrivals.take().unwrap_or_default())
+        });
+        let key = (Reverse(band), id);
+        order.join(
+            key,
+            &Asked {
+                band: ticket.stated,
+                ..*asked
+            },
+        );
+        let by = room.entries().order_of(band).0;
+        order.rejoin(
+            key,
+            &ticket,
+            (asked.tenant, by),
+            &file.tickets,
+            &mut file.spare_held,
+        );
+        held.oversized |= new_order && held.orders.capacity() > SPARE_ORDERS_CAP;
+        file.tickets.insert(id, ticket);
+        room.waits(true);
+        room.unbook_quiet(part, pools);
+        let under = rooms.number();
+        locked.wake(&admission, &model, room, room.entries().ages(), under, now);
+        let seek_id = locked.deferred_for(&admission, &model, room, under, now)?;
+        Some(DeferredSeek(
+            seek_id,
+            under,
+            rooms.room(&admission, &model, pools)?,
+        ))
+    }
+
     fn hand_owed_of(room: &impl Room, mut wake: impl FnMut(&Handed<'_>, bool)) {
         while let Some(owing) = room.owing() {
             let handed = Handed {
@@ -2297,7 +2392,7 @@ impl Tickets {
                 );
             }
             // Its own at its turn, or a ticket that is not its own.
-            Some((id, plan, ..)) => {
+            Some((id, plan, named, ..)) => {
                 if let Some((ticket, emptied)) = file.leave(id) {
                     // A granted ticket is the request's if model and pools match. The
                     // request had its turn: no admission holds it again, whichever one the
@@ -2315,6 +2410,37 @@ impl Tickets {
                         _ => None,
                     };
                     if let (Some(at), Some(aged)) = (turned_at, booked) {
+                        let check_band = (!aged).then_some(ticket.band);
+                        if named
+                            && !file.closed
+                            && asked.holds
+                            && !room.unstaffed()
+                            && !room.turn_stands(ticket.pools, check_band)
+                        {
+                            let left = ticket.waiter.deadline.saturating_duration_since(now);
+                            let max_wait_micros =
+                                u32::try_from(left.as_micros()).unwrap_or(u32::MAX);
+                            if max_wait_micros != 0 {
+                                let deferred = File::waits_again(
+                                    &mut locked,
+                                    (id, ticket),
+                                    asked,
+                                    room,
+                                    rooms,
+                                    now,
+                                );
+                                drop(locked);
+                                self.seek_deferred(deferred, now);
+                                return (
+                                    Admitted::Held {
+                                        id,
+                                        max_wait_micros,
+                                        filed: false,
+                                    },
+                                    None,
+                                );
+                            }
+                        }
                         ticket.taken_up(room, now, asked.seed);
                         let booked = Some((ticket.part, ticket.pools));
                         let model = Arc::clone(&ticket.model);
@@ -2885,8 +3011,9 @@ impl Tickets {
                 }
                 fence(Ordering::Acquire);
                 match ticket.stands {
-                    Stands::Waiting => true,
-                    Stands::Turned(..) => !ticket.waiter.taken.load(Ordering::Acquire),
+                    Stands::Waiting | Stands::Turned(..) => {
+                        !ticket.waiter.taken.load(Ordering::Acquire)
+                    }
                     Stands::Closed => false,
                 }
             };

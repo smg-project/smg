@@ -112,6 +112,10 @@ impl Rings {
         self.tenants.is_empty()
     }
 
+    pub(super) fn holds(&self, id: u64) -> bool {
+        self.tenants.contains_key(&id)
+    }
+
     pub(super) fn prepare_reuse(&mut self) -> bool {
         let ok = !self.oversized
             && self.tenants.is_empty()

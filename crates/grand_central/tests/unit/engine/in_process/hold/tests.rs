@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Instant};
 use serde_json::{json, Value};
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
+    load::state::LoadSnapshot,
     test_support::{no_health_check, ready_worker},
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
@@ -1893,4 +1894,273 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         }
         drop(list_standing);
     }
+}
+
+fn churn_spec(limit: u32) -> PolicySpec {
+    let mut doc = stock("least_load");
+    doc.bindings[0].overload = Some(
+        serde_json::from_value(json!({ "enabled": true, "shed_when_all_vetoed": false }))
+            .expect("overload"),
+    );
+    let load_limits = json!({
+        "single": [{
+            "limit": limit,
+            "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+        }],
+    });
+    holding(doc, 1, load_limits, 16)
+}
+
+fn running_snapshot(rows: &[(&Arc<dyn Worker>, i32)], at: Instant) -> Arc<LoadSnapshot> {
+    use smg_worker::load::state::one_rank_load;
+
+    let entries = rows
+        .iter()
+        .map(|(w, running)| {
+            let mut load = one_rank_load(0, 0.0, 0.0);
+            load.loads[0].num_running_reqs = *running;
+            load.sampled_at = Some(at);
+            (w.url().to_owned(), load)
+        })
+        .collect();
+    LoadSnapshot::from_loads_for_test(entries)
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_turned_ticket_does_not_overadmit_when_a_worker_leaves_before_its_return() {
+    use std::time::Duration;
+
+    let engine = hosted(&churn_spec(4));
+    let w0 = ready_worker("http://churn-w0:8000", MODEL);
+    let w1 = ready_worker("http://churn-w1:8000", MODEL);
+    let start = Instant::now();
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4), (&w1, 4)], start), start);
+
+    let list_both = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let req_both = request(-100, 0, None, WorkerLists::Single(list_both.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req_both) else {
+        panic!("must hold when both workers are at limit 4");
+    };
+    assert_eq!(counted(engine, AdmissionResult::Held), 1);
+
+    let t1 = start + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 4), (&w1, 3)], t1), t1);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    // Worker w1 departs before the turned request returns.
+    drop(list_both);
+    let list_one = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let retry = request(-100, 0, Some(ticket), WorkerLists::Single(list_one.lent()));
+    let Err(Unplaced::Held(again)) = engine.place(&retry) else {
+        panic!("over-admitted 5th pick onto full surviving worker");
+    };
+    assert_eq!(again.id, ticket.id, "must keep original ticket id");
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        1,
+        "no double hold count"
+    );
+
+    let t2 = t1 + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 3)], t2), t2);
+    assert_eq!(engine.turn(again).await, Turn::Now);
+    let retry_ok = request(-100, 0, Some(again), WorkerLists::Single(list_one.lent()));
+    let placed = engine
+        .place(&retry_ok)
+        .expect("now fits once w0 frees a slot");
+    assert_eq!(placed.worker.url(), w0.url());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_turned_ticket_stands_on_unreported_worker_and_two_returns_do_not_stall() {
+    use std::time::Duration;
+
+    let engine = hosted(&churn_spec(1));
+    let w0 = ready_worker("http://unrep-w0:8000", MODEL);
+    let w1 = ready_worker("http://unrep-w1:8000", MODEL);
+    let w2 = ready_worker("http://unrep-w2:8000", MODEL);
+    let start = Instant::now();
+    engine.admitted_loads(
+        &running_snapshot(&[(&w0, 1), (&w1, 1), (&w2, 1)], start),
+        start,
+    );
+
+    let list_all = PublishedList::new(Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+        Arc::clone(&w2),
+    ]));
+    let req = request(-100, 0, None, WorkerLists::Single(list_all.lent()));
+    let Err(Unplaced::Held(t1)) = engine.place(&req) else {
+        panic!("first request must hold");
+    };
+    let Err(Unplaced::Held(t2)) = engine.place(&req) else {
+        panic!("second request must hold");
+    };
+
+    // Open two workers so both tickets get booked turns.
+    let at = start + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 0), (&w1, 0), (&w2, 1)], at), at);
+    assert_eq!(engine.turn(t1).await, Turn::Now);
+    assert_eq!(engine.turn(t2).await, Turn::Now);
+
+    // Replace fleet with two full reporting workers and one unreported worker (free=0, open=1).
+    let w_unrep = ready_worker("http://unrep-new:8000", MODEL);
+    let at2 = at + Duration::from_millis(50);
+    engine.admitted_loads(&running_snapshot(&[(&w0, 1), (&w1, 1)], at2), at2);
+    drop(list_all);
+    let list_mixed = PublishedList::new(Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+        Arc::clone(&w_unrep),
+    ]));
+
+    let r1 = request(-100, 0, Some(t1), WorkerLists::Single(list_mixed.lent()));
+    let Err(Unplaced::Held(t1_again)) = engine.place(&r1) else {
+        panic!("first of two turns against one open worker must wait again");
+    };
+    assert_eq!(t1_again.id, t1.id);
+
+    let r2 = request(-100, 0, Some(t2), WorkerLists::Single(list_mixed.lent()));
+    let placed = engine
+        .place(&r2)
+        .expect("second turn must proceed onto the open unreported worker without stalling");
+    assert_eq!(placed.worker.url(), w_unrep.url());
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_turned_ticket_waits_again_on_fresh_zero_capacity_signal() {
+    use std::time::Duration;
+
+    use smg_worker::{
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+        worker::{NamedValue, WorkerLoadResponse},
+    };
+
+    let mut doc = stock("round_robin");
+    doc.bindings[0].overload = Some(
+        serde_json::from_value(json!({ "enabled": true, "shed_when_all_vetoed": false }))
+            .expect("overload"),
+    );
+    let sig = json!({ "unit": "requests", "max_age_ms": 60_000 });
+    doc.signals.insert(
+        "slots".to_owned(),
+        serde_json::from_value(sig).expect("signal"),
+    );
+    let load_limits = json!({
+        "single": [{
+            "limit": "signal.slots",
+            "metrics": [{ "name": "sent.requests" }],
+        }],
+    });
+    let engine = hosted(&holding(doc, 1, load_limits, 8));
+    let w0 = ready_worker("http://zero-cap-w0:8000", MODEL);
+    let snap = |slots: f64, at: Instant| {
+        let mut load = WorkerLoadResponse {
+            sampled_at: Some(at),
+            ..one_rank_load_reqs_only(0, 0.0, 0.0)
+        };
+        load.loads[0].values = vec![NamedValue {
+            name: "slots".into(),
+            unit: "requests".into(),
+            value: slots,
+            age_ms: None,
+        }];
+        LoadSnapshot::from_loads_for_test(vec![(w0.url().to_owned(), load)])
+    };
+
+    let start = Instant::now();
+    engine.admitted_loads(&snap(1.0, start), start);
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+    let _first = engine.place(&req).expect("first fills capacity 1");
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("second must hold");
+    };
+
+    let t1 = start + Duration::from_millis(50);
+    engine.admitted_loads(&snap(2.0, t1), t1);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    // Worker reports fresh zero capacity before the turn returns.
+    let t2 = t1 + Duration::from_millis(50);
+    engine.admitted_loads(&snap(0.0, t2), t2);
+    let retry = request(-100, 0, Some(ticket), WorkerLists::Single(list.lent()));
+    let Err(Unplaced::Held(again)) = engine.place(&retry) else {
+        panic!("returning turn must not place onto fresh zero-capacity worker");
+    };
+    assert_eq!(again.id, ticket.id);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_busy_draining_worker_finishing_requests_does_not_reopen_load_limits() {
+    let engine = hosted(&churn_spec(4));
+    let w0 = ready_worker("http://drain-w0:8000", MODEL);
+    let w1 = ready_worker("http://drain-w1:8000", MODEL);
+    let start = Instant::now();
+    engine.admitted_loads(&running_snapshot(&[(&w0, 0), (&w1, 0)], start), start);
+
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+    let mut on_w0 = Vec::new();
+    let mut on_w1 = Vec::new();
+    for _ in 0..8 {
+        let mut p = engine.place(&req).expect("within limit 4 per worker");
+        p.sent(Side::Single);
+        if p.worker.url() == w0.url() {
+            on_w0.push(p);
+        } else {
+            on_w1.push(p);
+        }
+    }
+    assert_eq!((on_w0.len(), on_w1.len()), (4, 4));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req) else {
+        panic!("9th request must wait");
+    };
+
+    // Drain w1 in place and finish 3 of its 4 requests without waiting for the 1s sweep.
+    w1.set_status(WorkerStatus::Draining);
+    for p in on_w1.drain(..3) {
+        drop(p);
+    }
+
+    tokio::select! {
+        biased;
+        turn = engine.turn(ticket) => panic!("draining worker reopened queue with {turn:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    let Err(Unplaced::Held(_)) = engine.place(&req) else {
+        panic!("new arrival must remain held while w0 is full and w1 is draining");
+    };
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_delayed_poll_stamped_before_dispatch_does_not_clear_in_flight_send_credit() {
+    use std::time::Duration;
+
+    let engine = hosted(&churn_spec(4));
+    let w0 = ready_worker("http://poll-lag-w0:8000", MODEL);
+    let t0 = Instant::now();
+    engine.admitted_loads(&running_snapshot(&[(&w0, 3)], t0), t0);
+
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0)]));
+    let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+
+    // Poll begins before the 4th dispatch lands, while w0 reports 3 running.
+    let t_poll_start = Instant::now();
+    std::thread::sleep(Duration::from_millis(5));
+    let mut fourth = engine.place(&req).expect("4th slot fits");
+    fourth.sent(Side::Single);
+
+    // Delayed poll delivers later carrying its pre-send sampled_at (< dispatch instant).
+    std::thread::sleep(Duration::from_millis(5));
+    let t_deliver = Instant::now();
+    engine.admitted_loads(&running_snapshot(&[(&w0, 3)], t_poll_start), t_deliver);
+    let Err(Unplaced::Held(fifth)) = engine.place(&req) else {
+        panic!("delayed poll stamped before dispatch must not clear 4th send credit");
+    };
+
+    // By contrast, a post-await timestamp after dispatch clears the credit and wakes `fifth`.
+    engine.admitted_loads(&running_snapshot(&[(&w0, 3)], t_deliver), t_deliver);
+    assert_eq!(engine.turn(fifth).await, Turn::Now);
 }

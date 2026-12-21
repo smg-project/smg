@@ -458,6 +458,9 @@ struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
     /// clear, briefly giving -1 instead of wrapping to a large positive count.
     free: [AtomicI32; BandEntries::LEVELS],
+    /// Workers open to a returning booked turn per level: ready, not retired, and either below
+    /// enforced queue limits or unreported without local overload.
+    open: [AtomicI32; BandEntries::LEVELS],
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
@@ -1000,6 +1003,7 @@ pub(super) struct Since {
     /// Updated before publishing the senders table. Zero retires this member permanently.
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
+    object: Weak<dyn Worker>,
     unobservable: bool,
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
@@ -1797,14 +1801,20 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let mut cleared = since.restated(was, is);
+            let mut pending = worker::PendingFree::new(load_limits, pool);
+            let mut cleared = since.restated(was, is, Some(&mut pending));
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
-                cleared |= since.rejudged();
+                cleared |= since.stabilize(true, Some(&mut pending));
+            }
+            if pending.flush() {
+                load_limits.latched();
+                load_limits.owe();
+                cleared = true;
             }
             if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
@@ -1888,6 +1898,7 @@ impl Held {
                 worker: (id, first, self.ranks),
                 memberships: AtomicUsize::new(1),
                 load,
+                object: Arc::downgrade(&self.worker),
                 unobservable,
                 last_unobservable_in_flight: AtomicI64::new(0),
             });

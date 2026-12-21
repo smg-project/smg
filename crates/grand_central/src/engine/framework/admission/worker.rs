@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
@@ -301,15 +302,39 @@ impl LoadLimits {
         fits(load, mark, beside) && (under(at, bound, beside) || covered)
     }
 
+    #[inline(always)]
+    fn open_delta(&self, was: u64, is: u64, level: usize, delta: i32, unreported: bool) -> i32 {
+        if !unreported {
+            return delta;
+        }
+        let of = |w| {
+            let strip = if w & UNREPORTED != 0 {
+                self.report_rules
+            } else {
+                0
+            };
+            has_room(w & self.queue_rules & !strip, level)
+        };
+        i32::from(of(is)) - i32::from(of(was))
+    }
+
     /// Apply the transition that actually won the exchange, even if another writer followed.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) {
-        if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
+        if self.enforced_queue_pools() & (1 << pool) != 0
+            && (was ^ is) & (self.queue_rules | UNREPORTED) != 0
+        {
+            let unreported = (was | is) & UNREPORTED != 0;
             let free = self.pools[pool].free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
+                let delta = i32::from(has) - i32::from(had);
                 if had != has {
-                    free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    free.fetch_add(delta, SeqCst);
+                }
+                let open = self.open_delta(was, is, level, delta, unreported);
+                if open != 0 {
+                    self.add_open(pool, level, open);
                 }
             }
         }
@@ -328,6 +353,10 @@ impl LoadLimits {
 
     fn add_free(&self, pool: usize, level: usize, by: i32) {
         self.pools[pool].free[level].fetch_add(by, SeqCst);
+    }
+
+    fn add_open(&self, pool: usize, level: usize, by: i32) {
+        self.pools[pool].open[level].fetch_add(by, SeqCst);
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -353,39 +382,23 @@ impl LoadLimits {
 /// exceeds its true count and a self-canceling re-cross does not spuriously dip
 /// `free` or close the latch, while guaranteeing every remaining delta is flushed on
 /// drop.
-struct PendingFree<'a> {
+pub(super) struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
     deltas: [i32; BandEntries::LEVELS],
+    open_deltas: [i32; BandEntries::LEVELS],
     any: bool,
 }
 
 impl<'a> PendingFree<'a> {
     #[inline]
-    fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
+    pub(super) fn new(load_limits: &'a LoadLimits, pool: usize) -> Self {
         Self {
             load_limits,
             pool,
             deltas: [0; BandEntries::LEVELS],
+            open_deltas: [0; BandEntries::LEVELS],
             any: false,
-        }
-    }
-
-    fn defer(&mut self, mid: u64, next: u64) {
-        let queue_rules = self.load_limits.queue_rules;
-        if self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0
-            || (mid ^ next) & queue_rules == 0
-        {
-            return;
-        }
-        for level in 0..self.load_limits.hold.entries.levels() {
-            let had = has_room(mid & queue_rules, level);
-            let has = has_room(next & queue_rules, level);
-            let delta = i32::from(has) - i32::from(had);
-            if delta != 0 {
-                self.deltas[level] += delta;
-                self.any = true;
-            }
         }
     }
 
@@ -397,8 +410,9 @@ impl<'a> PendingFree<'a> {
         let mut decreased = false;
         let queue_rules = self.load_limits.queue_rules;
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
-            && (was ^ is) & queue_rules != 0
+            && (was ^ is) & (queue_rules | UNREPORTED) != 0
         {
+            let unreported = (was | is) & UNREPORTED != 0;
             let levels = self.load_limits.hold.entries.levels();
             for (level, deferred) in self.deltas.iter_mut().enumerate().take(levels) {
                 let had = has_room(was & queue_rules, level);
@@ -416,13 +430,27 @@ impl<'a> PendingFree<'a> {
                     *deferred += delta;
                     self.any = true;
                 }
+                let open_d = self
+                    .load_limits
+                    .open_delta(was, is, level, delta, unreported);
+                let open = &mut self.open_deltas[level];
+                if open_d < 0 {
+                    let cancel = (*open).min(-open_d);
+                    *open -= cancel;
+                    if open_d + cancel != 0 {
+                        self.load_limits.add_open(self.pool, level, open_d + cancel);
+                    }
+                } else if open_d > 0 {
+                    *open += open_d;
+                    self.any = true;
+                }
             }
         }
         self.load_limits.moved_counted(self.pool, was, is);
         decreased
     }
 
-    fn flush(mut self) -> bool {
+    pub(super) fn flush(mut self) -> bool {
         self.apply()
     }
 
@@ -444,6 +472,10 @@ impl<'a> PendingFree<'a> {
                 if amount > 0 {
                     restored = true;
                 }
+            }
+            let open = std::mem::replace(&mut self.open_deltas[level], 0);
+            if open != 0 {
+                self.load_limits.add_open(self.pool, level, open);
             }
         }
         restored
@@ -590,10 +622,27 @@ impl Since {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false);
+                return self.stabilize(false, None);
             }
         }
         false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn routable(&self) -> bool {
+        let Some(worker) = self.object.upgrade() else {
+            return false;
+        };
+        let check = || {
+            super::object_stated(&*worker)
+                .0
+                .routable_ignoring_overload()
+        };
+        catch_unwind(AssertUnwindSafe(check)).unwrap_or_else(|p| {
+            release(p);
+            false
+        })
     }
 
     pub(super) fn has_sends(&self) -> bool {
@@ -661,7 +710,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilize(true)
+        self.stabilize(true, None)
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
@@ -672,11 +721,11 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false);
+        let cleared = self.stabilize(false, None);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false);
+            return self.stabilize(false, None);
         }
         if cleared {
             return true;
@@ -692,13 +741,19 @@ impl Since {
     /// marks (revalidated on live `sent.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
-        let mut pending = PendingFree::new(&self.load_limits, self.pool);
+    pub(super) fn stabilize<'a>(
+        &'a self,
+        notify_resized: bool,
+        outer: Option<&mut PendingFree<'a>>,
+    ) -> bool {
+        let mut local = PendingFree::new(&self.load_limits, self.pool);
+        let own = outer.is_none();
+        let pending = outer.unwrap_or(&mut local);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, &mut pending);
+            let step = self.rejudged_step(notify, pending);
             notify = false;
             if step.deferred {
                 break;
@@ -708,14 +763,17 @@ impl Since {
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
             {
-                recrossed = self.crossed_with_pending(Some(&mut pending));
+                recrossed = self.crossed_with_pending(Some(pending));
                 net_cleared &= !recrossed;
             }
-            if !live || (recrossed == 0 && step.added == 0) {
+            if !live || (recrossed == 0 && step.added & OVER_MASK == 0) {
                 break;
             }
         }
-        let flushed = pending.flush();
+        if !own {
+            return net_cleared != 0;
+        }
+        let flushed = local.flush();
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
             self.load_limits.owe();
@@ -766,6 +824,9 @@ impl Since {
                     }
                 }
             }
+            if was & NOT_READY == 0 && (was & !next & OVER_MASK != 0) && !self.routable() {
+                next |= NOT_READY;
+            }
             if self.load.restating.load(SeqCst) != turn {
                 // A restate began inside the reads: judge again.
                 was = self.load.over.load(SeqCst);
@@ -795,13 +856,13 @@ impl Since {
                 Ok(_) => {
                     load_limits.moved_over(was, next);
                     let added = next & !was;
-                    let cleared = was & !next;
-                    let mid = was | next;
-                    if added != 0 && pending.apply_closing(was, mid) {
+                    let cleared = if next & NOT_READY != 0 {
+                        0
+                    } else {
+                        was & !next
+                    };
+                    if pending.apply_closing(was, next) {
                         load_limits.close(self.pool);
-                    }
-                    if cleared != 0 {
-                        pending.defer(mid, next);
                     }
                     // Full Dekker fence behind both set and clear CAS transitions so
                     // the follow-up `worker.load()` (`Acquire`) read is totally
@@ -821,9 +882,17 @@ impl Since {
     /// Keep marks set or cleared since this restate began, then check any mark
     /// we cleared. Answers whether this restate cleared an overload or
     /// not-ready mark.
-    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
+    pub(super) fn restated<'a>(
+        &'a self,
+        read: u64,
+        is: u64,
+        outer: Option<&mut PendingFree<'a>>,
+    ) -> bool {
+        let mut local = PendingFree::new(&self.load_limits, self.pool);
+        let own = outer.is_none();
+        let pending = outer.unwrap_or(&mut local);
         let mut was = read;
-        loop {
+        let mut cleared = loop {
             let moved = was ^ read;
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
@@ -831,21 +900,41 @@ impl Since {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
-                        if cleared {
+                        if pending.apply_closing(was, next) {
+                            self.load_limits.close(self.pool);
+                        }
+                        if cleared
+                            && (self.load.on.past(&self.load.near)
+                                || self.load.in_flight_past_near())
+                        {
                             // A send may have seen a mark that the restate just cleared.
-                            self.judged();
+                            let newly_set = self.crossed_with_pending(Some(pending));
+                            if newly_set != 0
+                                && (self.load.live_worker.is_some() || self.has_sends())
+                            {
+                                let _ = self.stabilize(false, Some(pending));
+                            }
                         }
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
-                        cleared |= self.rejudged();
+                        if self.load.restating.load(SeqCst) & 1 != 0 {
+                            self.load.rejudge.store(true, SeqCst);
+                        } else {
+                            cleared |= self.stabilize(true, Some(pending));
+                        }
                     }
-                    return cleared;
+                    break cleared;
                 }
                 Err(now) => was = now,
             }
+        };
+        if own && local.flush() {
+            self.load_limits.latched();
+            self.load_limits.owe();
+            cleared = true;
         }
+        cleared
     }
 
     /// A booking can outlive the worker. A retired member never counts again.

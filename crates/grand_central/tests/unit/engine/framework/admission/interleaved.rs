@@ -134,7 +134,7 @@ fn a_restate_that_lost_its_exchange_to_a_clear_judges_the_worker_again() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark and kept it, and a clear ran before its exchange.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark);
+    member.restated(mark, mark, None);
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
@@ -155,7 +155,7 @@ fn a_restate_keeps_no_mark_that_a_clear_dropped_since_its_read() {
     let member = member.expect("a load limit counts the worker");
     // The restate read the mark at 10; a release cleared it at 4 and picks raised it to 6.
     let mark = over_bit(0, 0);
-    member.restated(mark, mark);
+    member.restated(mark, mark, None);
     assert_eq!(
         member.load.over.load(SeqCst) & mark,
         0,
@@ -258,4 +258,33 @@ fn a_release_inside_a_restate_leaves_the_worker_to_the_restates_judgment() {
             "{sent} sent against the reopen mark of 5"
         );
     }
+}
+
+#[test]
+fn clearing_restate_racing_pick_does_not_expose_transient_free_or_open() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let (room, _) = leaked(vec![rule]);
+    assert!(room.pick(1, 0, Part::default()));
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("member");
+    let seen = Rc::new(RefCell::new(None));
+    let probe = Rc::clone(&seen);
+    at_the_crossing(move || {
+        let free = room.load_limits.pools[0].free[0].load(SeqCst);
+        let open = room.load_limits.pools[0].open[0].load(SeqCst);
+        *probe.borrow_mut() = Some((free, open));
+    });
+    let mark = over_bit(0, 0);
+    member.restated(mark, 0, None);
+    assert_eq!(
+        *seen.borrow(),
+        Some((0, 0)),
+        "clearing restate must defer +free and +open until follow-up crossing settles"
+    );
+    assert_eq!(room.load_limits.pools[0].free[0].load(SeqCst), 0);
+    assert_eq!(room.load_limits.pools[0].open[0].load(SeqCst), 0);
+    assert_ne!(member.load.over.load(SeqCst) & mark, 0);
 }
