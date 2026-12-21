@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use smg_worker::{load::state::LoadSnapshot, runtime::published_word};
+use smg_worker::load::state::LoadSnapshot;
 
 pub(super) use self::decision::decided;
 use self::decision::{
@@ -20,8 +20,8 @@ use super::{
     made::Made,
     overlap,
     pair::{
-        listed, revalidate_pair_health, said_apart, sides_under, stamp, tried_engines, unanswered,
-        undecided, Buffers, NoStep, PairLists, PairStep, Room, StepBy, BUFFERS,
+        listed, said_apart, sides_under, stamp, tried_engines, unanswered, undecided, Buffers,
+        NoStep, PairLists, PairStep, Room, StepBy, BUFFERS,
     },
     signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
@@ -380,18 +380,25 @@ impl EncodeLists<'_> {
         let decide = |buffers: &mut Buffers, into: &mut Decision| {
             buffers.scratch.unread(false);
             let [prefills, decodes] = &mut buffers.rows;
-            let (prefill_rows, prefill_state) = prefills.split_mut();
-            let (decode_rows, decode_state) = decodes.split_mut();
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
             let stands = spec.engine().rows_stand_under(facts, laid);
-            let mut asked_under = 0;
+            let view = live.decode_kv(spec.engine(), decode_workers.len());
+            let measured = view.as_ref().map(|kv| RequestFacts {
+                decode_kv: Some(kv),
+                ..*facts
+            });
+            let facts = measured.as_ref().unwrap_or(facts);
+            let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
+            let p_st = prefill_records.prepare_kept((workers, &live), (prefills, pk, true));
+            let d_st = decode_records.prepare_kept((decode_workers, &live), (decodes, dk, true));
+            let (p, d) = (prefills.stamp_rows(), decodes.stamp_rows());
+            stamp(p, d, pair.classes, pair.admission);
             // Rows skip the worker objects only without a spread (several items, a prepared-input
             // encoder): the spread reads each encoder's count, which such rows lack.
             let live = live.rested_where(stands, |word| {
-                asked_under = word;
                 (items.keys.len() < 2 || !self.prepared_input)
                     && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
@@ -400,13 +407,6 @@ impl EncodeLists<'_> {
                     && decode_records.stands(decode_workers, word)
                     && records.stands(encode_workers, word)
             });
-            let before = if live.rests() {
-                asked_under
-            } else {
-                published_word()
-            };
-            let (prefills, pool) =
-                prefill_records.write_kept(workers, &live, prefill_rows, prefill_state);
             let named;
             let [decode_live, encode_live] =
                 if verdicts.is_some() || prefill_key.is_some() || decode_key.is_some() {
@@ -418,42 +418,10 @@ impl EncodeLists<'_> {
                 } else {
                     [&live; 2]
                 };
-            let (decodes, _) =
-                decode_records.write_kept(decode_workers, decode_live, decode_rows, decode_state);
-            let view = decode_live.decode_kv(spec.engine(), decode_workers.len());
-            let measured = view.as_ref().map(|kv| RequestFacts {
-                decode_kv: Some(kv),
-                ..*facts
-            });
-            let facts = measured.as_ref().unwrap_or(facts);
-            stamp(prefills, decodes, pair.classes, pair.admission);
-            // The host's admission was asked between the word's read and this write: where a
-            // published state moved meanwhile, revalidate pair health and read encoders whole.
-            let after = published_word();
-            let moved;
-            let encode_live = if after == before {
-                encode_live
-            } else {
-                std::hint::cold_path();
-                revalidate_pair_health(
-                    (&live, prefill_records, workers, prefills, prefill_state),
-                    (
-                        decode_live,
-                        decode_records,
-                        decode_workers,
-                        decodes,
-                        decode_state,
-                    ),
-                    after,
-                    false,
-                );
-                if encode_live.rests() {
-                    moved = encode_live.read_whole();
-                    &moved
-                } else {
-                    encode_live
-                }
-            };
+            let prefills = prefill_records.finish_kept((workers, &live), (prefills, p_st.1));
+            let pool = prefill_records.facts(&live, p_st.0);
+            let decodes =
+                decode_records.finish_kept((decode_workers, decode_live), (decodes, d_st.1));
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
             let limit = |at: usize| {
                 let stated = encode_workers

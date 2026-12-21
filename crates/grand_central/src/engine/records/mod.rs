@@ -272,16 +272,14 @@ impl<'a> Live<'a> {
         }
     }
 
-    pub(crate) const fn rests(&self) -> bool {
-        self.rest
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn rest_where(&mut self, stands: bool, stand: impl FnOnce(u64) -> bool) {
+        self.rest = stands && self.can_rest(|| stand(published_word()));
     }
 
-    #[must_use]
-    pub(crate) fn read_whole(self) -> Self {
-        Self {
-            rest: false,
-            ..self
-        }
+    pub(crate) const fn rests(&self) -> bool {
+        self.rest
     }
 
     #[must_use]
@@ -1105,7 +1103,7 @@ impl PoolRecords {
         self.converting.lock()
     }
 
-    fn facts<'a>(&'a self, live: &Live<'a>, reported: bool) -> PoolFacts<'a> {
+    pub(crate) fn facts<'a>(&'a self, live: &Live<'a>, reported: bool) -> PoolFacts<'a> {
         PoolFacts {
             pool_size: self.fixed.len() as u32,
             membership_epoch: live.clock.membership_epoch(),
@@ -1152,66 +1150,117 @@ impl PoolRecords {
         }
     }
 
-    /// Rows that stand keep the last decision's pair class and admission bits, so the caller
-    /// stamps every row after this call.
+    /// Prepares `kept` with fixed or reported rows before admission stamps pair fields.
     #[cfg(feature = "in-process")]
-    #[inline]
-    pub(crate) fn write_kept<'a, 'f>(
-        &'f self,
-        workers: &[Arc<dyn Worker>],
-        live: &Live<'f>,
-        rows: &'a mut Vec<Candidate>,
-        state: &mut KeptState,
-    ) -> (&'a mut [Candidate], PoolFacts<'f>) {
-        if state.rested != live.rest {
-            state.stands = Standing::default();
-            state.rested = live.rest;
+    #[inline(always)]
+    pub(crate) fn prepare_kept(
+        &self,
+        (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
+        (kept, keyed, keep): (&mut KeptRows, bool, bool),
+    ) -> (bool, bool) {
+        if live.loads.is_none() && keep && kept.rows.len() == workers.len() {
+            let s = kept.stands;
+            if (s.source, s.keyed, s.sessions) == (Some(self.serial), keyed, live.row.sessions()) {
+                return (self.fixed.is_empty(), false);
+            }
         }
-        if live.rest {
-            self.write_over::<true, true>(workers, live, rows, &mut state.stands)
-        } else {
-            self.write_over::<true, false>(workers, live, rows, &mut state.stands)
-        }
+        self.prepare_kept_slow((workers, live), (kept, keyed, keep))
     }
 
-    /// Refreshes written rows' health in place without altering classes, admission bits, or counts.
     #[cfg(feature = "in-process")]
-    #[cold]
     #[inline(never)]
-    pub(crate) fn recheck_health(
+    fn prepare_kept_slow(
         &self,
-        workers: &[Arc<dyn Worker>],
-        live: &Live<'_>,
-        rows: &mut [Candidate],
-        state: &mut KeptState,
-        word: u64,
-        single_row: bool,
-    ) {
-        if live.rest
-            && if single_row {
-                self.stood(word)
-            } else {
-                self.stands(workers, word)
+        (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
+        (kept, keyed, keep): (&mut KeptRows, bool, bool),
+    ) -> (bool, bool) {
+        debug_assert_eq!(workers.len(), self.fixed.len());
+        let (held, converted);
+        let (source, serial, reported) = match live.loads {
+            Some(loads) => {
+                held = self.reported.load();
+                let r = if let Some(r) = held.as_deref().filter(|r| r.is_of(loads)) {
+                    r
+                } else {
+                    converted = self.convert(workers, loads, live, &held, self.fixed.len() as u32);
+                    let Some(r) = converted.as_deref() else {
+                        let (rows, mut all) = (kept.taken(), true);
+                        rows.clear();
+                        for (fixed, w) in self.fixed.iter().zip(workers) {
+                            let mut row = *fixed;
+                            all &= report_into(w, loads, live.clock, &mut row);
+                            live.stamp(&mut row);
+                            rows.push(row);
+                        }
+                        return (all, true);
+                    };
+                    r
+                };
+                (&*r.rows, r.serial, r.all)
             }
-        {
-            return;
+            None => (&*self.fixed, self.serial, self.fixed.is_empty()),
+        };
+        let of = Standing {
+            source: Some(serial),
+            keyed,
+            sessions: live.row.sessions(),
+        };
+        if keep && kept.stands == of && kept.rows.len() == workers.len() {
+            return (reported, false);
         }
+        let rows = kept.taken();
+        rows.clear();
+        rows.extend_from_slice(source);
+        kept.stands = if keep { of } else { Standing::default() };
+        (reported, true)
+    }
+
+    /// Writes live health, counts, and age over [`Self::prepare_kept`] rows, keeping stamped fields.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn finish_kept<'a>(
+        &self,
+        (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
+        (kept, copied): (&'a mut KeptRows, bool),
+    ) -> &'a mut [Candidate] {
+        if live.rest && kept.rested && !copied && (live.loads.is_none() || !live.stamps()) {
+            return kept.rows.as_mut_slice();
+        }
+        self.finish_kept_slow((workers, live), (kept, copied))
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn finish_kept_slow<'a>(
+        &self,
+        (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
+        (kept, copied): (&'a mut KeptRows, bool),
+    ) -> &'a mut [Candidate] {
+        let (aged, rows) = (live.loads.is_some() && live.stamps(), &mut kept.rows);
         if live.rest {
-            state.clear();
-        }
-        for row in rows {
-            let Some(worker) = workers.get(row.position as usize) else {
-                continue;
-            };
-            let (mut health, _) = object_stated(worker.as_ref());
-            if let Some(overloaded) = live
-                .verdicts
-                .and_then(|v| v.overloaded(live.role, (row.id, row.dp_rank)))
-            {
-                health.overloaded = overloaded;
+            if !kept.rested || copied {
+                kept.rested = false;
+                for (r, w) in rows.iter_mut().zip(workers) {
+                    live.object_as::<true>(None, w.as_ref(), r);
+                    (r.in_flight, r.session_in_flight, r.active_sessions) = (0, 0, 0);
+                }
+                kept.rested = kept.stands.source.is_some();
             }
-            row.health = health;
+            if aged {
+                rows.iter_mut().for_each(|r| live.stamp(r));
+            }
+        } else {
+            kept.rested = false;
+            match (self.counted(workers), aged) {
+                (Some(s), true) => live.states_over::<true>(rows, workers, s),
+                (Some(s), false) => live.states_over::<false>(rows, workers, s),
+                (None, _) => rows.iter_mut().zip(workers).for_each(|(r, w)| {
+                    live.object_as::<false>(None, w.as_ref(), r);
+                    aged.then(|| live.stamp(r));
+                }),
+            }
         }
+        rows.as_mut_slice()
     }
 
     /// [`Self::write`] into `rows`, where `stands` says which rows they
@@ -1232,7 +1281,7 @@ impl PoolRecords {
     ///
     /// `REST`: whether the decision's records are written at rest
     /// ([`Live::rested_where`]), asked once a list and of no row. Rows
-    /// stand at rest only after a write at rest ([`Self::write_kept`]): only
+    /// stand at rest only after a write at rest ([`Self::finish_kept`]): only
     /// the report's age is written over them, and nothing where the decision
     /// stamps none.
     fn write_over<'a, 'f, const KEEPS: bool, const REST: bool>(
@@ -1828,37 +1877,24 @@ struct Standing {
 
 #[cfg(feature = "in-process")]
 #[derive(Debug, Default)]
-pub(crate) struct KeptState {
+pub(crate) struct KeptRows {
+    rows: Vec<Candidate>,
     stands: Standing,
     rested: bool,
 }
 
 #[cfg(feature = "in-process")]
-impl KeptState {
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.stands = Standing::default();
-    }
-}
-
-#[cfg(feature = "in-process")]
-#[derive(Debug, Default)]
-pub(crate) struct KeptRows {
-    rows: Vec<Candidate>,
-    state: KeptState,
-}
-
-#[cfg(feature = "in-process")]
 impl KeptRows {
-    #[inline]
-    pub(crate) fn split_mut(&mut self) -> (&mut Vec<Candidate>, &mut KeptState) {
-        (&mut self.rows, &mut self.state)
+    /// Stamping only (`pair_class`, `has_capacity`, `has_room`); other writes use [`Self::taken`].
+    #[inline(always)]
+    pub(crate) fn stamp_rows(&mut self) -> &mut [Candidate] {
+        &mut self.rows
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) fn taken(&mut self) -> &mut Vec<Candidate> {
-        self.state.clear();
+        self.stands = Standing::default();
+        self.rested = false;
         &mut self.rows
     }
 }

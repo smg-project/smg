@@ -271,23 +271,23 @@ fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
     let turns = [
-        (true, true, false, false),
-        (true, true, false, true),
-        (true, true, true, true),
-        (false, true, false, false),
-        (false, true, false, true),
-        (false, true, true, false),
-        (false, true, true, true),
-        (true, true, false, false),
-        (true, false, false, false),
-        (true, false, false, true),
-        (false, false, false, false),
-        (false, false, false, true),
-        (true, true, false, false),
+        (true, true, false, false, true),
+        (true, true, false, true, false),
+        (false, true, false, true, true),
+        (false, true, false, true, true),
+        (false, true, true, false, true),
+        (false, true, true, true, true),
+        (true, true, false, false, true),
+        (true, false, false, false, true),
+        (true, false, false, true, false),
+        (false, false, false, true, true),
+        (false, false, false, true, true),
+        (true, false, false, true, true),
+        (true, true, false, false, true),
     ];
     let mut at = Instant::now();
     let mut kept = KeptRows::default();
-    for (turn, (rest, reported, keyed, stands)) in turns.into_iter().enumerate() {
+    for (turn, (rest, reported, keyed, stands, writes)) in turns.into_iter().enumerate() {
         // A whole millisecond, so each turn's report age moves.
         at += Duration::from_millis(1);
         let live = Live {
@@ -295,18 +295,19 @@ fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
             counted_key: keyed.then_some("key-a"),
             ..Live::at(spec.engine(), &clock, at, reported.then_some(&loads), None)
         };
+        let class = turn as u32 + 1;
         RECORDS_WRITTEN.with(|written| written.set(0));
-        let (rows, state) = kept.split_mut();
-        let (written, _) = pool.write_kept(&workers, &live, rows, state);
+        let (_, copied) = pool.prepare_kept((&workers, &live), (&mut kept, keyed, true));
+        let _ = stamped(kept.stamp_rows(), class);
+        let written = pool.finish_kept((&workers, &live), (&mut kept, copied));
         let read = RECORDS_WRITTEN.with(Cell::get);
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         assert_eq!(stood, stands, "turn {turn}");
-        assert_eq!(read, if rest && stands { 0 } else { 3 }, "turn {turn}");
-        let class = turn as u32 + 1;
+        assert_eq!(read, if writes { 3 } else { 0 }, "turn {turn}");
         let mut fresh = Vec::new();
         let (fresh, _) = pool.write(&workers, &live, &mut fresh);
         assert_eq!(
-            stamped(written, class),
+            written.iter().map(text).collect::<Vec<_>>(),
             stamped(fresh, class),
             "turn {turn}"
         );
@@ -331,8 +332,8 @@ fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
         ..Live::at(spec.engine(), &clock, Instant::now(), None, None)
     };
     let stood = |list: usize, kept: &mut KeptRows| {
-        let (rows, state) = kept.split_mut();
-        let (written, _) = pools[list].write_kept(&lists[list], &live, rows, state);
+        let (_, copied) = pools[list].prepare_kept((&lists[list], &live), (kept, false, true));
+        let written = pools[list].finish_kept((&lists[list], &live), (kept, copied));
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         let texts: Vec<_> = written.iter().map(text).collect();
         assert_eq!(texts, fresh(&pools[list], &lists[list], &live));

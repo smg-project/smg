@@ -104,6 +104,37 @@ fn a_prefill_or_decode_that_turns_not_ready_inside_the_admission_takes_no_encode
 }
 
 #[test]
+fn an_overloaded_decode_that_stalls_during_encode_admission_is_excluded() {
+    use smg_worker::runtime::StallReason;
+
+    let mut host = rested("least_load", [2, 2, 2]);
+    host.worker(1, 0).set_overloaded(true);
+    host.worker(1, 1).set_overloaded(true);
+    host.worker(1, 1).increment_load();
+    host.worker(1, 1).increment_load();
+    TURNED.set(vec![Arc::clone(host.worker(1, 0))]);
+    let stall_decode = |_| {
+        TURNED.with_borrow(|turned| {
+            for worker in turned {
+                worker.set_stall(Some(StallReason::Unreachable));
+            }
+        });
+        true
+    };
+    host.gates = Gates(|_| true, stall_decode);
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    let mut placed = EncodePlaced::new();
+    let (decision, _, encoders) = host.decide(said, &keys, None, &mut placed);
+    TURNED.take();
+    assert_eq!(
+        (decode_of(&decision), encoders.len()),
+        (Some(1), 1),
+        "overloaded decode that stalled during has_room must be excluded when overload lifts"
+    );
+}
+
+#[test]
 fn an_encode_request_at_rest_leaves_a_worker_that_is_not_ready_on_each_list() {
     for preset in PRESETS {
         let mut host = rested(preset, [2, 2, 2]);
