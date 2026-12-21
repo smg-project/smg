@@ -253,7 +253,7 @@ impl EngineConnection for SglangSchedulerClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_asking(start_seq, true, true).await
+        self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -308,7 +308,7 @@ impl EngineConnection for VllmEngineClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_asking(start_seq, true, true).await
+        self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -361,7 +361,7 @@ impl EngineConnection for TrtllmServiceClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_asking(start_seq, true, true).await
+        self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
@@ -470,7 +470,7 @@ impl EngineConnection for TokenSpeedSchedulerClient {
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        self.subscribe_kv_events_asking(start_seq, true, true).await
+        self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {

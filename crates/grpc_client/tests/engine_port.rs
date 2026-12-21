@@ -381,7 +381,7 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
                     start_sequence_number: 7,
                     load_records_before_first_batch: true,
                     loads_only: false,
-                    content_hashes_only: true,
+                    content_hashes_only: false,
                 },
                 common::SubscribeKvEventsRequest {
                     start_sequence_number: 0,

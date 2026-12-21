@@ -180,7 +180,7 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, false, false)
+            self.subscribe_kv_events_asking(start_sequence_number, false)
                 .await
         }
 
@@ -190,7 +190,7 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, true, false)
+            self.subscribe_kv_events_asking(start_sequence_number, true)
                 .await
         }
 
@@ -207,19 +207,16 @@ macro_rules! impl_subscribe_kv_events {
             .await
         }
 
-        /// Setting `content_hashes_only` lets the servicer send flat stores (`block_hashes`,
-        /// `content_hashes`, `block_size`) with empty `blocks`, pre-hashed with `kv_index::salt`.
-        pub(crate) async fn subscribe_kv_events_asking(
+        async fn subscribe_kv_events_asking(
             &self,
             start_sequence_number: u64,
             load_records_before_first_batch: bool,
-            content_hashes_only: bool,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
             self.subscribe($crate::common_proto::SubscribeKvEventsRequest {
                 start_sequence_number,
                 load_records_before_first_batch,
                 loads_only: false,
-                content_hashes_only,
+                content_hashes_only: false,
             })
             .await
         }

@@ -542,3 +542,98 @@ fn a_bucket_of_the_group_maps_does_not_follow_from_the_key_alone() {
         }
     }
 }
+
+#[test]
+fn pending_duplicate_stores_survive_partial_removal_and_transfer_to_extra_copies() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+
+    view.group_stored(1, &[engine(0)]);
+    view.group_stored(1, &[engine(0)]);
+    view.group_removed(1, &[engine(0)]);
+    assert_eq!(view.pending_blocks(), 1);
+    assert_eq!(view.main_stored(None, &[(engine(0), ContentHash(100))]), 1);
+    assert_eq!(view.pending_blocks(), 0);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(0)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.group_stored(1, &[engine(1)]);
+    view.group_stored(1, &[engine(1)]);
+    assert_eq!(view.main_stored(None, &[(engine(1), ContentHash(101))]), 1);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    for _ in 0..(usize::from(COPIES_CAP) + 4) {
+        view.group_stored(1, &[engine(2)]);
+    }
+    for _ in 0..(COPIES_CAP - 1) {
+        view.group_removed(1, &[engine(2)]);
+        assert_eq!(view.pending_blocks(), 1);
+    }
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.pending_blocks(), 0);
+
+    for _ in 0..(usize::from(COPIES_CAP) + 4) {
+        view.group_stored(1, &[engine(3)]);
+    }
+    assert_eq!(view.main_stored(None, &[(engine(3), ContentHash(103))]), 1);
+    for _ in 0..(COPIES_CAP - 1) {
+        view.group_removed(1, &[engine(3)]);
+        assert_eq!(view.retained_blocks(), 1);
+    }
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.retained_blocks(), 0);
+}
+
+#[test]
+fn clear_and_restarted_handle_pending_extra_copies_consistently() {
+    let view = WorkerGroups::new();
+    view.learn(1, Some(WINDOW), 0);
+
+    view.group_stored(1, &[engine(0)]);
+    view.group_stored(1, &[engine(0)]);
+    view.clear();
+    assert_eq!(view.pending_blocks(), 0);
+    view.group_stored(1, &[engine(0)]);
+    view.group_removed(1, &[engine(0)]);
+    assert_eq!(view.pending_blocks(), 0);
+
+    view.main_stored(None, &[(engine(1), ContentHash(101))]);
+    view.group_stored(1, &[engine(1)]);
+    view.group_stored(1, &[engine(1)]);
+    view.restarted();
+    assert_eq!(view.pending_blocks(), 1);
+    assert_eq!(view.retained_blocks(), 0);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.pending_blocks(), 1);
+    assert_eq!(view.main_stored(None, &[(engine(1), ContentHash(101))]), 1);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(1)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(None, &[(engine(2), ContentHash(102))]);
+    view.group_stored(1, &[engine(2)]);
+    view.group_stored(1, &[engine(2)]);
+    view.restarted();
+    assert_eq!(view.main_stored(None, &[(engine(2), ContentHash(102))]), 1);
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(2)]);
+    assert_eq!(view.retained_blocks(), 0);
+
+    view.main_stored(None, &[(engine(3), ContentHash(103))]);
+    view.group_stored(1, &[engine(3)]);
+    view.group_stored(1, &[engine(4)]);
+    view.group_stored(1, &[engine(4)]);
+    assert_eq!(view.main_stored(None, &[(engine(4), ContentHash(103))]), 1);
+    view.group_removed(1, &[engine(3)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.retained_blocks(), 1);
+    view.group_removed(1, &[engine(4)]);
+    assert_eq!(view.retained_blocks(), 0);
+}

@@ -105,6 +105,7 @@ struct Memberships {
     incomplete: bool,
     /// Engines keep up to two copies and remove them separately.
     extra_copies: KeyedMap<(SequenceHash, u8), u8>,
+    pending_extra: KeyedMap<(SequenceHash, u8), u8>,
 }
 
 impl Memberships {
@@ -198,8 +199,17 @@ impl WorkerGroups {
             }
             inner.by_engine.insert(hash, prefix);
             if let Some(mask) = inner.pending.remove(&hash) {
-                *inner.retained.entry(prefix).or_insert(0) |= mask;
+                let held = inner.retained.entry(prefix).or_insert(0);
+                let overlap = *held & mask;
+                *held |= mask;
                 for group in bits(mask) {
+                    let key = (hash, group as u8);
+                    let extra = inner.pending_extra.remove(&key).unwrap_or(0);
+                    let add = extra.saturating_add(u8::from(overlap & (1 << group) != 0));
+                    if add > 0 {
+                        let dst = inner.extra_copies.entry((prefix, group as u8)).or_insert(0);
+                        *dst = dst.saturating_add(add).min(COPIES_CAP - 1);
+                    }
                     let at = inner.group_at(group);
                     inner.groups[at].placed += 1;
                 }
@@ -244,7 +254,13 @@ impl WorkerGroups {
             let Some(prefix) = inner.prefix_of(hash) else {
                 unplaced += 1;
                 if inner.pending.len() < PENDING_CAP || inner.pending.contains_key(&hash) {
-                    *inner.pending.entry(hash).or_insert(0) |= mask;
+                    let waiting = inner.pending.entry(hash).or_insert(0);
+                    let again = *waiting & mask;
+                    *waiting |= mask;
+                    for group in bits(again) {
+                        let extra = inner.pending_extra.entry((hash, group as u8)).or_insert(0);
+                        *extra = extra.saturating_add(1).min(COPIES_CAP - 1);
+                    }
                 } else {
                     inner.dropped += 1;
                 }
@@ -275,8 +291,19 @@ impl WorkerGroups {
         let inner = &mut *self.inner.write();
         for &hash in hashes {
             let Some(prefix) = inner.prefix_of(hash) else {
+                let mut gone = 0u16;
+                for group in bits(mask) {
+                    if let Some(extra) = inner.pending_extra.get_mut(&(hash, group as u8)) {
+                        *extra -= 1;
+                        if *extra == 0 {
+                            inner.pending_extra.remove(&(hash, group as u8));
+                        }
+                    } else {
+                        gone |= 1 << group;
+                    }
+                }
                 if let Some(waiting) = inner.pending.get_mut(&hash) {
-                    *waiting &= !mask;
+                    *waiting &= !gone;
                     if *waiting == 0 {
                         inner.pending.remove(&hash);
                     }
@@ -312,10 +339,11 @@ impl WorkerGroups {
         inner.retained.clear();
         inner.pending.clear();
         inner.extra_copies.clear();
+        inner.pending_extra.clear();
         inner.incomplete = false;
     }
 
-    /// Pending bits cannot represent extra copies, so those counts are discarded.
+    /// Moves retained memberships and extra-copy counts back to pending until main stores rename them.
     pub fn restarted(&self) {
         let inner = &mut *self.inner.write();
         let named: Vec<(SequenceHash, SequenceHash)> = inner
@@ -325,7 +353,18 @@ impl WorkerGroups {
             .collect();
         for (hash, prefix) in named {
             if let Some(mask) = inner.retained.remove(&prefix) {
-                *inner.pending.entry(hash).or_insert(0) |= mask;
+                let waiting = inner.pending.entry(hash).or_insert(0);
+                let overlap = *waiting & mask;
+                *waiting |= mask;
+                for group in bits(mask) {
+                    let key = (prefix, group as u8);
+                    let extra = inner.extra_copies.remove(&key).unwrap_or(0);
+                    let add = extra.saturating_add(u8::from(overlap & (1 << group) != 0));
+                    if add > 0 {
+                        let dst = inner.pending_extra.entry((hash, group as u8)).or_insert(0);
+                        *dst = dst.saturating_add(add).min(COPIES_CAP - 1);
+                    }
+                }
             }
         }
         inner.retained.clear();

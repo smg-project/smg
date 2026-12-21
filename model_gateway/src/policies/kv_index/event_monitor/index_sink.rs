@@ -10,11 +10,11 @@ use dashmap::DashMap;
 use kv_index::WorkerIdExhausted;
 use parking_lot::Mutex;
 use rustc_hash::FxBuildHasher;
-use smg_grpc_client::common_proto::{self, kv_cache_event, KvCacheEvent, KvEventBatch};
+use smg_grpc_client::common_proto::{kv_cache_event, KvEventBatch};
 use smg_worker::{
     identity::endpoint::Endpoint,
     kv_events::{
-        apply::{self, Admission, GroupsShown, WorkerIndexCounters, WorkerIndexState},
+        apply::{store_width, WorkerIndexCounters, WorkerIndexState},
         MemberEnroll,
     },
     metrics::writers::Metrics,
@@ -24,7 +24,6 @@ use tracing::{debug, error, info, warn};
 use super::{
     admission::{self, RankTarget, WorkerStreamState},
     port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
-    recovery::GAP_CLEAR_THRESHOLD,
     KvBlockSize, KvEventMonitor,
 };
 use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
@@ -44,22 +43,7 @@ struct Row {
     engine_key: Option<String>,
     model_id: String,
     state: Mutex<WorkerStreamState>,
-    shown: Mutex<(HashMap<i32, GroupsShown>, std::collections::HashSet<i32>)>,
     refused_members: Mutex<Vec<String>>,
-}
-
-const CLEAR: [KvCacheEvent; 1] = [KvCacheEvent {
-    event_id: 0,
-    data: Some(kv_cache_event::Data::Cleared(
-        common_proto::KvCacheCleared { ownership: None },
-    )),
-}];
-
-fn accepted_clear(e: &KvCacheEvent) -> bool {
-    let Some(kv_cache_event::Data::Cleared(c)) = &e.data else {
-        return false;
-    };
-    GroupsShown::default().admit(None, None, false, None, c.ownership.as_deref()) == Admission::Main
 }
 
 pub(crate) struct IndexSink {
@@ -152,51 +136,24 @@ impl Drop for OpenRow {
 }
 
 impl KvEventMonitor {
-    #[cfg(test)]
     pub(super) fn learn_block_size(
         block_sizes: &DashMap<String, KvBlockSize>,
         model_id: &str,
         batch: &KvEventBatch,
     ) {
-        let mut s = GroupsShown::default();
-        Self::learn_with(block_sizes, model_id, &mut s, &batch.events, false);
-    }
-
-    fn learn_with(
-        block_sizes: &DashMap<String, KvBlockSize>,
-        model_id: &str,
-        shown: &mut GroupsShown,
-        events: &[KvCacheEvent],
-        indexed: bool,
-    ) {
-        let mut max_w = None;
-        for (i, seg) in events.split(|e| indexed && accepted_clear(e)).enumerate() {
-            if indexed {
-                let _ = (i > 0).then(|| shown.show_batch(&CLEAR));
-                shown.show_batch(seg);
-            }
-            for e in seg {
-                let Some(kv_cache_event::Data::Stored(s)) = &e.data else {
-                    continue;
-                };
-                let kind = s.kv_cache_spec_kind.as_deref();
-                if !apply::tokenful(s) || (!indexed && kind.is_none() && s.group_idx.is_some()) {
-                    continue;
-                }
-                let adm = shown.admit(kind, s.group_idx, true, s.locality, s.ownership.as_deref());
-                let main = adm == Admission::Main
-                    || indexed && matches!(adm, Admission::MainSignal | Admission::MainAndGroup(_));
-                if main && apply::stored_tier(s).is_some() {
-                    max_w = max_w.max(apply::store_width(s).and_then(|w| usize::try_from(w).ok()));
-                }
-            }
-        }
-        if let Some(tokens) = max_w {
+        for event in &batch.events {
+            let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
+                continue;
+            };
+            let Some(tokens) = store_width(stored).and_then(|width| usize::try_from(width).ok())
+            else {
+                continue;
+            };
             if block_sizes
                 .get(model_id)
                 .is_some_and(|size| size.from_events && tokens <= size.tokens)
             {
-                return;
+                continue;
             }
             let mut entry = block_sizes
                 .entry(model_id.to_string())
@@ -205,7 +162,7 @@ impl KvEventMonitor {
                     from_events: false,
                 });
             if entry.from_events && tokens <= entry.tokens {
-                return;
+                continue;
             }
             let previous = (entry.tokens > 0).then_some(entry.tokens);
             *entry = KvBlockSize {
@@ -337,7 +294,6 @@ impl IndexSink {
             engine_key,
             model_id: model_id.to_string(),
             state: Mutex::new(state),
-            shown: Mutex::default(),
             refused_members: Mutex::new(Vec::new()),
         });
         let mut replaced = Vec::new();
@@ -405,9 +361,6 @@ impl IndexSink {
                 index: WorkerIndexState::default(),
             },
         );
-        let (shown, live) = &mut *row.shown.lock();
-        shown.remove(&dp_rank);
-        live.remove(&dp_rank);
         let outcome = if seen {
             MemberEnroll::Resync
         } else {
@@ -500,9 +453,6 @@ impl IndexSink {
                 if let Some(cursor) = ranks.get_mut(&rank) {
                     cursor.clear_pending_replay();
                 }
-                let (shown, live) = &mut *row.shown.lock();
-                shown.remove(&rank);
-                live.remove(&rank);
                 targets.remove(&rank)
             })
         };
@@ -531,11 +481,6 @@ impl IndexSink {
     fn row(&self, id: RowId) -> Option<Arc<Row>> {
         self.rows.get(&id).map(|row| Arc::clone(row.value()))
     }
-
-    #[cfg(test)]
-    pub(super) fn shown_for(&self, id: RowId, key: i32) -> Option<GroupsShown> {
-        self.row(id)?.shown.lock().0.get(&key).cloned()
-    }
 }
 
 impl KvEventSink for IndexSink {
@@ -553,21 +498,10 @@ impl KvEventSink for IndexSink {
             return BatchOutcome::Skipped;
         };
         let mut state = row.state.lock();
-        let (map, live) = &mut *row.shown.lock();
         let mut taken = false;
-        let rank = batch.dp_rank.unwrap_or(0);
-        let pre_clear = match &batch.snapshot {
-            Some(c) => c.index == 0 || state.snapshot.is_none(),
-            None if live.contains(&rank) => state.ranks.get(&rank).is_some_and(|c| {
-                let l = c.resume_from();
-                let g = c.pending_gap() > 0
-                    && facts.sequence > l.saturating_add(GAP_CLEAR_THRESHOLD + 1);
-                facts.sequence < l || (facts.sequence == l && facts.clears) || g
-            }),
-            None => false,
-        };
-        let mut on_taken = |_batch: &KvEventBatch| {
+        let mut on_taken = |batch: &KvEventBatch| {
             taken = true;
+            KvEventMonitor::learn_block_size(&self.block_sizes, &row.model_id, batch);
         };
         let outcome = KvEventMonitor::admit_batch(
             batch,
@@ -578,24 +512,6 @@ impl KvEventSink for IndexSink {
             &mut state,
             &mut on_taken,
         );
-        if taken {
-            if pre_clear && batch.snapshot.is_some() {
-                map.values_mut().for_each(|s| _ = s.show_batch(&CLEAR));
-                live.clear();
-            }
-            let ok = state.rank.zip(batch.dp_rank).is_none_or(|(a, b)| a == b);
-            let (fb, t) = (ok.then_some(-1), state.targets.as_ref());
-            let key = t.map_or(fb, |t| t.contains_key(&rank).then_some(rank));
-            let mut tmp = GroupsShown::default();
-            let shown = key.map_or(&mut tmp, |k| map.entry(k).or_default());
-            if key.is_some() && pre_clear && batch.snapshot.is_none() {
-                shown.show_batch(&CLEAR);
-                let _ = state.targets.is_none().then(|| live.clear());
-            }
-            live.insert(rank);
-            let bs = &self.block_sizes;
-            KvEventMonitor::learn_with(bs, &row.model_id, shown, &batch.events, key.is_some());
-        }
         match outcome {
             admission::BatchOutcome::Gap { expected, received } => {
                 BatchOutcome::Gap { expected, received }
@@ -635,7 +551,6 @@ impl KvEventSink for IndexSink {
             // The cursors start over so the next subscription asks from zero; the blocks stay until
             // the next snapshot's first chunk clears them, and no resync is counted.
             state.abandon_snapshot();
-            row.shown.lock().1.clear();
             return;
         }
         KvEventMonitor::reset_worker(
@@ -645,9 +560,6 @@ impl KvEventSink for IndexSink {
             &row.worker_url,
             reason,
         );
-        let (map, live) = &mut *row.shown.lock();
-        map.values_mut().for_each(|s| _ = s.show_batch(&CLEAR));
-        live.clear();
     }
 
     fn cursor(&self, id: RowId, rank: u16) -> Option<KvCursor> {
