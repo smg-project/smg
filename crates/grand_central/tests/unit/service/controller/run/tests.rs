@@ -1207,8 +1207,8 @@ fn the_listener_help_distinguishes_plaintext_replication_from_mutual_tls() {
     );
     assert!(listen.contains("--replication-client-ca"), "{listen}");
     let identity = help("identity_as_told");
-    assert!(identity.contains("Replicate"), "{identity}");
     assert!(identity.contains("client certificate"), "{identity}");
+    assert!(identity.contains("client CA"), "{identity}");
     let ca = help("replication_client_ca");
     assert!(
         ca.contains("--tls-cert") && ca.contains("--tls-key"),
