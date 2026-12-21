@@ -919,8 +919,9 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(Cow::Borrowed(messages), None, None, thinking_mode, *params)
-        .map(|marked| marks::strip(&marked).into_owned())
+    let m = Cow::Borrowed(messages);
+    render_messages(m, None, None, thinking_mode, *params, false)
+        .map(|(marked, _)| marks::strip(&marked).into_owned())
 }
 
 /// Shared V4.1 renderer for both marked-string and direct-span sinks.
@@ -1071,25 +1072,25 @@ fn render_into<S: PromptSink>(
 fn base_span_capacity(
     messages: &[Value],
     thinking_mode: ThinkingMode,
-    add_bos: bool,
+    params: EncodeParams,
     prefix_reserve: usize,
 ) -> (usize, usize) {
+    const WRAP: usize = marks::START.len_utf8() + marks::END.len_utf8();
     const TURN_CONTROLS: usize = 3;
-    let turn_bytes =
-        marks::unmark(USER).len() + marks::unmark(ASSISTANT).len() + THINKING_END_TOKEN.len();
+    const TURN_BYTES: usize = USER.len() + ASSISTANT.len() - 2 * WRAP + THINKING_END_TOKEN.len();
+    const SYSTEM_BYTES: usize = SYSTEM.len() - WRAP;
     let effort_prefix =
         usize::from(!messages.is_empty() && thinking_mode == ThinkingMode::Thinking);
     let content_bytes = messages.iter().fold(0usize, |acc, m| {
         acc.saturating_add(text(m, "content").len())
-            .saturating_add(turn_bytes)
+            .saturating_add(TURN_BYTES)
     });
+    let add_bos = usize::from(params.add_default_bos_token);
     let bytes = prefix_reserve
-        .saturating_add(usize::from(add_bos) * BOS_TOKEN.len())
-        .saturating_add(
-            effort_prefix * (marks::unmark(SYSTEM).len() + REASONING_EFFORT_TEMPLATE.len()),
-        )
+        .saturating_add(add_bos * BOS_TOKEN.len())
+        .saturating_add(effort_prefix * (SYSTEM_BYTES + REASONING_EFFORT_TEMPLATE.len()))
         .saturating_add(content_bytes);
-    let controls = usize::from(add_bos)
+    let controls = add_bos
         .saturating_add(effort_prefix)
         .saturating_add(messages.len().saturating_mul(TURN_CONTROLS));
     (bytes, controls)
@@ -1103,18 +1104,19 @@ pub(crate) fn render_messages(
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
-) -> Result<PromptScratchHold, DsEncodingError> {
+    continue_final_message: bool,
+) -> Result<(PromptScratchHold, bool), DsEncodingError> {
     let mut scratch = PromptScratchHold::take();
-    render_into(
+    let (_, continued) = render_into(
         messages,
         request_tools,
         request_response_format,
         thinking_mode,
         params,
-        false,
+        continue_final_message,
         |_| scratch.buf(),
     )?;
-    Ok(scratch)
+    Ok((scratch, continued))
 }
 
 /// Outcome of [`render_spans`]: direct spans with `continued_final_message`,
@@ -1153,13 +1155,8 @@ pub(crate) fn render_spans<'a>(
         params,
         continue_final_message,
         |full| {
-            let (b, c) = base_span_capacity(
-                full,
-                thinking_mode,
-                params.add_default_bos_token,
-                prefix_reserve,
-            );
-            SpanPrompt::with_capacity(b, c)
+            let (bytes, controls) = base_span_capacity(full, thinking_mode, params, prefix_reserve);
+            SpanPrompt::with_capacity(bytes, controls)
         },
     )?;
     debug_assert!(!marks::has_marks(spans.text()));
@@ -1234,17 +1231,16 @@ pub(crate) mod tests {
             "{label}: render_spans must not call flatten"
         );
 
-        let ref_msgs = if want_continued {
-            let mut stripped = marks::without_marks(msgs).into_owned();
-            if let Some(obj) = stripped.last_mut().and_then(Value::as_object_mut) {
-                obj.insert("wo_eos".into(), json!(true));
-            }
-            Cow::Owned(stripped)
-        } else {
-            Cow::Borrowed(msgs)
-        };
-        let marked = render_messages(ref_msgs, tools, response_format, mode, p)
-            .unwrap_or_else(|e| panic!("{label}: render_messages failed: {e}"));
+        let (marked, marked_continued) = render_messages(
+            Cow::Borrowed(msgs),
+            tools,
+            response_format,
+            mode,
+            p,
+            continue_final_message,
+        )
+        .unwrap_or_else(|e| panic!("{label}: render_messages failed: {e}"));
+        assert_eq!(continued, marked_continued, "{label}: continued mismatch");
         let (flat_text, flat_controls) = marks::flatten(&marked).expect(label);
         assert_eq!(spans.text(), flat_text, "{label}: text mismatch");
         assert_eq!(
@@ -1528,10 +1524,10 @@ pub(crate) mod tests {
             "prefix push grew capacity"
         );
         assert_eq!(
-            base_span_capacity(&msgs, ThinkingMode::Chat, true, usize::MAX - 1).0,
+            base_span_capacity(&msgs, ThinkingMode::Chat, p_def, usize::MAX - 1).0,
             usize::MAX
         );
-        let (think_b, think_c) = base_span_capacity(&msgs, ThinkingMode::Thinking, true, 0);
+        let (think_b, think_c) = base_span_capacity(&msgs, ThinkingMode::Thinking, p_def, 0);
         let expected_think_b = BOS_TOKEN.len()
             + marks::unmark(SYSTEM).len()
             + REASONING_EFFORT_TEMPLATE.len()
@@ -1540,6 +1536,8 @@ pub(crate) mod tests {
             + marks::unmark(ASSISTANT).len()
             + THINKING_END_TOKEN.len();
         assert_eq!((think_b, think_c), (expected_think_b, 5));
+        assert!(SpanPrompt::with_capacity(0, 0).marked_buf().is_none());
+        assert!(String::new().marked_buf().is_some());
 
         let p_max = EncodeParams {
             reasoning_effort: Some(ReasoningEffort::Max),
@@ -1714,6 +1712,44 @@ pub(crate) mod tests {
                 && c_part.iter().all(|&n| n > 0),
             "shape counts must all be non-zero"
         );
+    }
+
+    #[test]
+    fn text_part_type_lists_stay_in_sync_across_guard_and_flatten() {
+        let src = include_str!("deepseek_v41.rs");
+        let prod = src.split("#[cfg(test)]").next().expect("product section");
+        let extract_literals = |fn_name: &str| -> Vec<String> {
+            let body = prod
+                .split(&format!("fn {fn_name}"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing fn {fn_name}"));
+            let region = body.split("\nfn ").next().unwrap_or(body);
+            let needle = "\"text\"";
+            let pos = region
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing text list in {fn_name}"));
+            let tail = &region[pos..];
+            let end = tail
+                .find([')', '='])
+                .unwrap_or_else(|| panic!("unterminated list in {fn_name}"));
+            let mut lits: Vec<String> = tail[..end]
+                .split('|')
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            lits.sort();
+            lits
+        };
+        let guard_lits = extract_literals("may_carry_image");
+        let owned_lits = extract_literals("flatten_content_parts_owned");
+        let flat_lits = extract_literals("flatten_content_parts(");
+        assert_eq!(guard_lits, owned_lits, "may_carry_image vs flatten_owned");
+        assert_eq!(guard_lits, flat_lits, "may_carry_image vs flatten");
+        assert_eq!(guard_lits, vec!["input_text", "output_text", "text"]);
+        for ty in &guard_lits {
+            let msg = [json!({"role": "user", "content": [{"type": ty, "text": "ok"}]})];
+            assert!(!may_carry_image(&msg), "{ty} must take direct spans");
+        }
     }
 
     fn user(q: &str) -> Value {
@@ -2803,8 +2839,10 @@ pub(crate) mod tests {
             None,
             ThinkingMode::Chat,
             params(None),
+            false,
         )
         .unwrap()
+        .0
         .to_owned()
     }
 
