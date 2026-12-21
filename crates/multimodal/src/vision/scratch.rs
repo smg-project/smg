@@ -181,6 +181,8 @@ pub(crate) fn give_f32_to_shelf(v: Vec<f32>) {
 
 /// Owned handle to a buffer taken from the `f32` shelf (or reserved fresh on a miss). Dropping
 /// before [`Self::into_vec`] returns shelf-sourced buffers to the shelf and drops fresh ones.
+/// Callers mutate the buffer in place through [`Self::as_mut`] and transfer ownership only
+/// through [`Self::into_vec`], never moving out or replacing the `Vec` behind `as_mut`.
 pub(crate) struct F32ShelfLease {
     buf: Vec<f32>,
     shelf: Option<&'static Shelf<f32>>,
@@ -679,5 +681,58 @@ mod tests {
         drop(held);
         jh.join().unwrap();
         assert!(finished, "take below SHELF_FLOOR must not lock Shelf");
+    }
+
+    #[test]
+    fn f32_shelf_lease_returns_to_origin_shelf_on_drop_and_drops_misses() {
+        static ORIGIN_SHELF: Shelf<f32> = Shelf::new();
+        static OTHER_SHELF: Shelf<f32> = Shelf::new();
+
+        let _ = ORIGIN_SHELF.trim_if_quiet() + ORIGIN_SHELF.trim_if_quiet();
+        let _ = OTHER_SHELF.trim_if_quiet() + OTHER_SHELF.trim_if_quiet();
+
+        ORIGIN_SHELF.give(buffer(1));
+        assert_eq!(ORIGIN_SHELF.held(), MIB);
+        let lease = with_f32_shelf(&ORIGIN_SHELF, || {
+            try_take_f32_from_shelf_lease(floats(1)).unwrap()
+        });
+        assert_eq!(ORIGIN_SHELF.held(), 0);
+        with_f32_shelf(&OTHER_SHELF, || drop(lease));
+        assert_eq!(
+            ORIGIN_SHELF.held(),
+            MIB,
+            "dropping a lease after override ends must return to origin shelf"
+        );
+        assert_eq!(
+            OTHER_SHELF.held(),
+            0,
+            "dropping a lease must not park into a different active shelf"
+        );
+
+        let _ = ORIGIN_SHELF.trim_if_quiet() + ORIGIN_SHELF.trim_if_quiet();
+        assert_eq!(ORIGIN_SHELF.held(), 0);
+        let miss = with_f32_shelf(&ORIGIN_SHELF, || {
+            try_take_f32_from_shelf_lease(floats(1)).unwrap()
+        });
+        drop(miss);
+        assert_eq!(
+            ORIGIN_SHELF.held(),
+            0,
+            "dropping a cold-miss lease must not park on the shelf"
+        );
+
+        let planted = buffer(1);
+        let planted_ptr = planted.as_ptr() as usize;
+        let planted_cap = planted.capacity();
+        ORIGIN_SHELF.give(planted);
+        let hit = with_f32_shelf(&ORIGIN_SHELF, || {
+            try_take_f32_from_shelf_lease(floats(1)).unwrap()
+        });
+        let moved = hit.into_vec();
+        assert_eq!(ORIGIN_SHELF.held(), 0, "into_vec must not return to shelf");
+        assert_eq!(moved.capacity(), planted_cap);
+        assert_eq!(moved.as_ptr() as usize, planted_ptr);
+        drop(moved);
+        assert_eq!(ORIGIN_SHELF.held(), 0);
     }
 }

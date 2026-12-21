@@ -7,13 +7,14 @@ mod common;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
-use common::counting_alloc::{counted, Counting};
+use common::counting_alloc::{counted, refuse, Counting};
 use llm_multimodal::{
     audio::{
         AudioPreProcessor, DecodedAudio, NemotronTranscribeAudioProcessor, ParakeetAudioProcessor,
     },
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput},
+    error::TransformError,
     types::{AudioClip, AudioSource},
 };
 use ndarray::{ArrayD, IxDyn};
@@ -342,6 +343,118 @@ fn run_nemotron_non_native_shelf_reuse(requests: usize) {
 #[test]
 fn nemotron_transcribe_non_native_single_clip_reuses_shelf() {
     run_nemotron_non_native_shelf_reuse(4);
+}
+
+#[test]
+fn nemotron_transcribe_non_native_shelf_reuse_catches_periodic_leak_over_16_cycles() {
+    let _guard = SHELF_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+    clear_shelf();
+    // 8 kHz -> 16 kHz at 131,072 samples yields exact 262,144 floats (1 MiB = SHELF_FLOOR).
+    let clip = Arc::new(AudioClip::new(
+        Bytes::new(),
+        DecodedAudio {
+            samples: (0..131_072)
+                .map(|i| (i as f32 * 0.013).sin() * 0.4)
+                .collect(),
+            sample_rate: 8_000,
+        },
+        AudioSource::InlineBytes,
+        String::new(),
+    ));
+    let expected_len = 262_144;
+    let shelf_cap = expected_len;
+    let dirty_ptr = plant_poisoned_on_shelf(shelf_cap);
+    let proc = nemotron_processor();
+    for req in 0..16 {
+        let out = proc.preprocess(std::slice::from_ref(&clip)).unwrap();
+        let ptr = out.encoder_input.as_f32().as_slice().unwrap().as_ptr() as usize;
+        assert_eq!(
+            ptr, dirty_ptr,
+            "8 kHz 1 MiB cycle {req} must reuse single shelf buffer"
+        );
+        let wire = out
+            .encoder_input
+            .into_wire_bytes_as(EncoderDtype::Float32)
+            .unwrap();
+        drop(wire);
+    }
+    let _ = buffer_pool::trim_if_quiet();
+    assert_eq!(
+        buffer_pool::trim_if_quiet(),
+        shelf_cap * size_of::<f32>(),
+        "exactly one 1 MiB shelf buffer must remain after 16 cycles"
+    );
+    clear_shelf();
+}
+
+#[test]
+fn nemotron_transcribe_refused_shelf_slot_preserves_error_and_held_accounting() {
+    let _guard = SHELF_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
+    clear_shelf();
+    let processor = nemotron_processor();
+    // Coprime 257 Hz x 4,369 samples fails kernel construction after taking a 272,000-f32 buffer.
+    let bad_rate_clip = DecodedAudio {
+        samples: (0..257 * 17)
+            .map(|i| (i as f32 * 0.013).sin() * 0.4)
+            .collect(),
+        sample_rate: 257,
+    };
+    let expected_len = (bad_rate_clip.samples.len() * 16_000).div_ceil(257);
+    let expected_bytes = expected_len * size_of::<f32>();
+
+    let slot_size = counted(|| {
+        let mut v: Vec<Vec<f32>> = std::hint::black_box(Vec::new());
+        v.try_reserve(1).expect("probe slot reserve");
+        v
+    })
+    .1
+    .bytes;
+    assert!(slot_size > 0, "slot reserve probe must allocate");
+
+    // Control without refusal: after one trim empties `came_back`, failing request returns buffer.
+    let _ = plant_poisoned_on_shelf(expected_len);
+    assert_eq!(buffer_pool::trim_if_quiet(), 0);
+    let ctrl_err = processor
+        .preprocess_decoded(std::slice::from_ref(&bad_rate_clip))
+        .unwrap_err();
+    assert!(
+        matches!(&ctrl_err, TransformError::ShapeError(m) if m.contains("no resampling kernel")),
+        "control error expected kernel size error, got {ctrl_err:?}"
+    );
+    assert_eq!(
+        buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+        expected_bytes,
+        "unrefused post-trim error must return buffer to shelf"
+    );
+
+    // Refused slot: `came_back.try_reserve(1)` fails; original error returns and buffer drops.
+    let _ = plant_poisoned_on_shelf(expected_len);
+    assert_eq!(buffer_pool::trim_if_quiet(), 0);
+    let err = {
+        let _refusal = refuse(slot_size);
+        processor
+            .preprocess_decoded(std::slice::from_ref(&bad_rate_clip))
+            .unwrap_err()
+    };
+    assert!(
+        matches!(&err, TransformError::ShapeError(m) if m.contains("no resampling kernel")),
+        "refused shelf slot must preserve original kernel error, got {err:?}"
+    );
+    assert_eq!(
+        buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+        0,
+        "refused shelf slot must drop buffer instead of parking (proves refusal branch reached)"
+    );
+
+    // Full-bound check: if `held` leaked on the refused slot, a 256 MiB buffer would be turned away.
+    let bound_elems = (256 << 20) / size_of::<f32>();
+    let _ = plant_poisoned_on_shelf(bound_elems);
+    assert_eq!(
+        buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+        256 << 20,
+        "full 256 MiB shelf bound must still park after refused slot (no held leak)"
+    );
+    clear_shelf();
 }
 
 #[test]
