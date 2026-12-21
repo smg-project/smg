@@ -144,8 +144,9 @@ macro_rules! realtime_session_optional_fields {
             }
         }
 
-        // Compile-time exhaustiveness guard for RealtimeSessionCreateRequest fields.
-        // Mirror any field rename, alias, or non-`None` default in `wire_default_realtime_session`.
+        // Compile-time exhaustiveness guard for RealtimeSessionCreateRequest fields;
+        // wire names live in RealtimeSessionField/RealtimeKeySeed, and heap-owning defaults
+        // (such as output_modalities via audio()) are written after parsing when absent.
         const _: fn(&RealtimeSessionCreateRequest) = |req| {
             let RealtimeSessionCreateRequest {
                 r#type: _,
@@ -154,7 +155,7 @@ macro_rules! realtime_session_optional_fields {
             } = req;
         };
 
-        /// Every slot stays heap-free so `write_fresh_field` only forgets `None`.
+        /// Every slot stays heap-free (`None` or `Copy`) so `write_fresh_field` never leaks.
         #[inline(always)]
         fn wire_default_realtime_session() -> RealtimeSessionCreateRequest {
             RealtimeSessionCreateRequest {
