@@ -4182,10 +4182,10 @@ impl HuggingFaceTokenizer {
     ) -> Result<ChatTemplateOutput> {
         // V3.2 writes the header inside user/developer/tool renders before any
         // trailing system text, so the final message's role decides.
-        let last_is_assistant = messages
-            .last()
-            .and_then(|m| m.get("role")?.as_str())
-            .is_some_and(|r| marks::strip(r) == "assistant");
+        let last_role = messages.last().and_then(|m| m.get("role")?.as_str());
+        let last_is_assistant = last_role == Some("assistant")
+            || last_role
+                .is_some_and(|r| r.len() > "assistant".len() && marks::strip(r) == "assistant");
         let mut spans =
             apply_deepseek_v32_spans(messages, params, assistant_prefix.map_or(0, str::len))?;
         if let Some(prefix) = assistant_prefix {

@@ -317,11 +317,11 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
     assert!(rendered.generation_prompt);
     let marked_asst = [
         json!({"role": "user", "content": "q"}),
-        json!({"role": "\u{FDD0}assistant\u{FDD1}", "content": "a"}),
+        json!({"role": "\u{FDD0}assistant\u{FDD1}", "reasoning_content": "r", "content": "a"}),
     ];
     let plain_asst = [
         json!({"role": "user", "content": "q"}),
-        json!({"role": "assistant", "content": "a"}),
+        json!({"role": "assistant", "reasoning_content": "r", "content": "a"}),
     ];
     let v32 = v32_like(&ADDED);
     let rendered_marked = v32
