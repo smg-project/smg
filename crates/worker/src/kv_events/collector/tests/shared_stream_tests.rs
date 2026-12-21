@@ -1046,11 +1046,12 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
     let (exit_tx, exit_rx) = oneshot::channel::<()>();
     let (done_tx, done) = watch::channel(());
     let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
-    let (slots, host, sinks, registry, freed_places, stopped, avail_lock) = (
+    let (slots, host, sinks, registry, gens, freed_places, stopped, avail_lock) = (
         Arc::clone(&collector.worker_handles),
         Arc::clone(&collector.host),
         Arc::clone(&collector.load_sink),
         Arc::clone(&collector.worker_registry),
+        Arc::clone(&collector.worker_generations),
         collector.freed_places.clone(),
         Arc::clone(&collector.stopped),
         Arc::clone(&collector.avail_lock),
@@ -1067,6 +1068,7 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
             host: &host,
             load_sink: &sinks,
             registry: &registry,
+            gens: &gens,
             freed_places: &freed_places,
             stopped: &stopped,
             avail_lock: &avail_lock,
@@ -4303,5 +4305,321 @@ async fn waiting_on_other_draining_slot_preserves_events_pushed_loads_reset() {
     tokio::time::timeout(Duration::from_secs(5), &mut stop1)
         .await
         .expect("rank1 Loads stop finishes");
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_waiting_on_events_keeps_fresh_wedged_veto_when_loads_lifts_first() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    for cancel_retry in [false, true] {
+        let base = if cancel_retry {
+            "grpc://retry-events-loads-lifts-cancel:9000"
+        } else {
+            "grpc://retry-events-loads-lifts-rejoin:9000"
+        };
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let (events_entered_tx, events_entered_rx) = oneshot::channel();
+        let (events_release_tx, events_release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((events_entered_tx, events_release_rx));
+        let (loads_entered_tx, loads_entered_rx) = oneshot::channel();
+        let (loads_release_tx, loads_release_rx) = sync_mpsc::channel();
+        let sink = GatedLoadSink::when(monitor, (loads_entered_tx, loads_release_rx), |r| {
+            r.engine_silence_ms.is_some()
+        });
+        let stalled_batch = KvEventBatch {
+            dp_rank: Some(1),
+            load: Some(EngineLoad {
+                running_requests: 1,
+                load_only: true,
+                engine_silence_ms: Some(5_000),
+                engine_reports_steps: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let engine = ScriptedEngine::new(Script::Split {
+            events: Box::new(Script::Open),
+            loads: Box::new(Script::StreamOpen(vec![
+                Ok(load_of(1, 1)),
+                Ok(stalled_batch),
+            ])),
+        });
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&sink);
+
+        let rank = engine.rank_worker(base, 1, 4);
+        let url = rank.url().to_string();
+        let loads_key =
+            KvEventCollector::<GatedRestartHost>::slot_key(&rank, SubscriptionKind::Loads);
+        registry.register(Arc::clone(&rank)).expect("register rank");
+
+        collector
+            .on_worker_added(&rank, SubscriptionKind::Events)
+            .await;
+        wait_until("initial Events stream opens", || {
+            host.opens.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let mut stop = Box::pin(collector.stop_worker_stream(&rank));
+        poll_fn(|cx| {
+            assert!(
+                stop.as_mut().poll(cx).is_pending(),
+                "Events stop suspends on GatedRestartSink"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), events_entered_rx)
+            .await
+            .expect("Events teardown entered GatedRestartSink")
+            .expect("entered channel");
+        drop(stop);
+        assert!(collector.slot_ids(&url).await.1.is_some());
+
+        collector
+            .on_worker_added(&rank, SubscriptionKind::Loads)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), loads_entered_rx)
+            .await
+            .expect("stalled Loads push_load entered")
+            .expect("entered channel");
+        let rt = rank.runtime_state().expect("runtime");
+        assert!(rt.pushes_load_records());
+        assert_eq!(rank.stall_reason(), None);
+
+        let mut switch = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Events));
+        poll_fn(|cx| {
+            assert!(
+                switch.as_mut().poll(cx).is_pending(),
+                "Loads->Events switch waits on gated Loads slot"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        assert!(collector.worker_handles.lock().await.key_of(&url).is_none());
+        assert!(collector.slot_ids(&loads_key).await.1.is_some());
+        drop(switch);
+
+        let mut retry = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Events));
+        poll_fn(|cx| {
+            assert!(
+                retry.as_mut().poll(cx).is_pending(),
+                "retry claims only Events reset and waits on gated Events slot"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        {
+            let handles = collector.worker_handles.lock().await;
+            assert!(matches!(
+                handles.get(&url),
+                Some(Slot::Removing(res)) if res.forget_loads.is_empty()
+            ));
+            assert!(matches!(
+                handles.get(&loads_key),
+                Some(Slot::Removing(res)) if !res.forget_loads.is_empty()
+            ));
+        }
+
+        let _ = loads_release_tx.send(());
+        wait_until(
+            "Loads reservation lifts after applying stalled report",
+            || {
+                collector
+                    .worker_handles
+                    .try_lock()
+                    .is_ok_and(|h| h.get(&loads_key).is_none())
+            },
+        )
+        .await;
+        assert_eq!(
+            (
+                rank.stall_reason(),
+                rt.engine_stalled(),
+                rt.pushes_load_records(),
+            ),
+            (Some(StallReason::Wedged), true, false),
+            "lifting Loads while retry waits on Events must clear pushed_loads but defer stall retirement"
+        );
+
+        let stale = Duration::from_millis(1);
+        wait_until("rank contact ages past stale threshold", || {
+            rt.contact_age() >= stale
+        })
+        .await;
+        liveness::sweep_with(
+            &rank,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            stale,
+        );
+        assert_eq!(
+            rank.stall_reason(),
+            Some(StallReason::Wedged),
+            "cleared pushed_loads avoids false Unreachable while deferred stall preserves Wedged"
+        );
+
+        if cancel_retry {
+            drop(retry);
+            assert_eq!(
+                (
+                    rank.stall_reason(),
+                    rt.engine_stalled(),
+                    rt.pushes_load_records(),
+                ),
+                (None, false, false),
+                "terminal cancellation of retry must retire deferred Wedged veto"
+            );
+            let _ = events_release_tx.send(());
+            wait_until("Events reservation lifts after release", || {
+                collector
+                    .worker_handles
+                    .try_lock()
+                    .is_ok_and(|h| h.get(&url).is_none())
+            })
+            .await;
+        } else {
+            let _ = events_release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), &mut retry)
+                .await
+                .expect("retry joins Events after Events teardown lifts");
+            wait_until("rejoined Events stream opens", || {
+                host.opens.load(Ordering::Relaxed) == 2
+            })
+            .await;
+            assert!(collector.slot_ids(&url).await.0.is_some());
+            assert_eq!(
+                (rank.stall_reason(), rt.engine_stalled()),
+                (Some(StallReason::Wedged), true),
+                "fresh Wedged veto must survive rejoin onto Events"
+            );
+        }
+        collector.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generation_sync_resets_left_slot_so_canceled_old_switch_preserves_pushed_loads() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://sync-resets-left-slot:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (events_entered_tx, events_entered_rx) = oneshot::channel();
+    let (events_release_tx, events_release_rx) = sync_mpsc::channel();
+    let host = GatedRestartHost::new((events_entered_tx, events_release_rx));
+    let (loads_entered_tx, loads_entered_rx) = oneshot::channel();
+    let (loads_release_tx, loads_release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (loads_entered_tx, loads_release_rx), |r| {
+        r.running_requests == 7
+    });
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 1))])),
+        loads: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 7))])),
+    });
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank = engine.rank_worker(base, 1, 4);
+    let url = rank.url().to_string();
+    let loads_key = KvEventCollector::<GatedRestartHost>::slot_key(&rank, SubscriptionKind::Loads);
+    registry.register(Arc::clone(&rank)).expect("register rank");
+
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), loads_entered_rx)
+        .await
+        .expect("Loads push_load entered")
+        .expect("entered channel");
+    let rt = rank.runtime_state().expect("runtime");
+
+    let mut add_a = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Events));
+    poll_fn(|cx| {
+        assert!(
+            add_a.as_mut().poll(cx).is_pending(),
+            "A's Loads->Events switch waits on gated Loads slot"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    assert!(collector.worker_handles.lock().await.key_of(&url).is_none());
+    assert!(collector.slot_ids(&loads_key).await.1.is_some());
+
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Events)
+        .await;
+    wait_until("B joins Events and receives a load record", || {
+        host.opens.load(Ordering::Relaxed) == 1 && rt.pushes_load_records()
+    })
+    .await;
+
+    let mut switch_c = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            switch_c.as_mut().poll(cx).is_pending(),
+            "newer Events->Loads switch waits on gated Events teardown"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), events_entered_rx)
+        .await
+        .expect("Events teardown entered GatedRestartSink")
+        .expect("entered channel");
+    assert!(collector.worker_handles.lock().await.key_of(&url).is_none());
+    assert!(collector.slot_ids(&url).await.1.is_some());
+    assert!(rt.pushes_load_records());
+
+    {
+        let mut handles = collector.worker_handles.lock().await;
+        record_forget(&mut handles, &url, &url, Arc::downgrade(&rank));
+    }
+    let _ = loads_release_tx.send(());
+    tokio::select! {
+        biased;
+        () = &mut add_a => panic!("A must wait on gated Events reservation after Loads lifts"),
+        () = wait_until("A enters Events wait and runs take_forget + sync", || {
+            collector.worker_handles.try_lock().is_ok_and(|h| {
+                h.get(&loads_key).is_none()
+                    && matches!(h.get(&url), Some(Slot::Removing(res)) if res.forget_loads.is_empty())
+            })
+        }) => {}
+    }
+
+    drop(add_a);
+    assert!(
+        rt.pushes_load_records(),
+        "canceling A after sync adopts a newer switch's generation must keep pushed_loads while the newer switch is active"
+    );
+
+    let _ = events_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), &mut switch_c)
+        .await
+        .expect("newer switch finishes after Events teardown lifts");
+    assert!(collector.slot_ids(&loads_key).await.0.is_some());
+    assert!(rt.pushes_load_records());
     collector.stop().await;
 }

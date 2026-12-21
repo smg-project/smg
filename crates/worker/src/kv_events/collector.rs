@@ -184,6 +184,8 @@ pub struct KvEventCollector<H: KvEventHost> {
     #[cfg(test)]
     before_roster_count: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    after_add_unlock: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     deferred_retires: Arc<watch::Sender<usize>>,
 }
 
@@ -264,6 +266,7 @@ struct Start<'a, H: KvEventHost> {
     host: &'a Arc<H>,
     load_sink: &'a Arc<OnceLock<Weak<dyn PushedLoadSink>>>,
     registry: &'a Arc<OnceLock<Weak<dyn WorkerLookup>>>,
+    gens: &'a Arc<parking_lot::Mutex<WorkerGenerations>>,
     freed_places: &'a broadcast::Sender<(Arc<str>, Arc<AtomicBool>)>,
     stopped: &'a Arc<AtomicBool>,
     avail_lock: &'a Arc<parking_lot::Mutex<()>>,
@@ -371,6 +374,18 @@ impl WorkerGenerations {
             true
         });
         full
+    }
+
+    fn defer_stall_retire(&mut self, w: &Arc<dyn Worker>) -> bool {
+        let (addr, mut deferred) = (Self::addr(Arc::as_ptr(w)), false);
+        self.retain_url(w.url(), |e| {
+            if e.addr == addr && e.adds_in_flight > 0 {
+                e.retire_pending = true;
+                deferred = true;
+            }
+            true
+        });
+        deferred
     }
 
     fn retain_url(&mut self, url: &str, mut keep: impl FnMut(&mut WorkerGenEntry) -> bool) {
@@ -491,12 +506,23 @@ impl<'a, H: KvEventHost> RetireOnDrop<'a, H> {
     }
 
     fn sync(&mut self, worker: &Arc<dyn Worker>) {
-        self.generation = self.collector.worker_generations.lock().generation(worker);
+        let generation = self.collector.worker_generations.lock().generation(worker);
+        if self.generation != generation {
+            self.generation = generation;
+            self.left_slot = false;
+        }
     }
 
     fn advance(&mut self, worker: &Arc<dyn Worker>, left_slot: bool) {
         self.generation = self.collector.worker_generations.lock().advance(worker);
-        self.left_slot |= left_slot;
+        self.left_slot = left_slot;
+    }
+
+    fn finish(&mut self) {
+        self.worker = None;
+        if let Some(worker) = self.tracked_add.take() {
+            let _ = self.collector.worker_generations.lock().exit_add(worker);
+        }
     }
 }
 
@@ -537,6 +563,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             after_done_open: parking_lot::Mutex::new(None),
             #[cfg(test)]
             before_roster_count: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            after_add_unlock: parking_lot::Mutex::new(None),
             #[cfg(test)]
             deferred_retires: Arc::new(watch::channel(0usize).0),
         }
@@ -604,6 +632,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             host: &self.host,
             load_sink: &self.load_sink,
             registry: &self.worker_registry,
+            gens: &self.worker_generations,
             freed_places: &self.freed_places,
             stopped: &self.stopped,
             avail_lock: &self.avail_lock,
@@ -717,7 +746,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             // ended it.
             if self.stopped.load(Ordering::Relaxed) {
                 debug!(worker_url = %Endpoint::redacted_str(&url), "no KV event stream from a stopped collector");
-                retire_on_drop.worker = None;
+                retire_on_drop.finish();
                 retire_if_unjoined(
                     &mut handles,
                     &self.worker_registry,
@@ -728,7 +757,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             if !Self::still_held(&self.start(), worker) {
                 debug!(worker_url = %Endpoint::redacted_str(&url), "no KV event stream for a worker the registry no longer holds");
-                retire_on_drop.worker = None;
+                retire_on_drop.finish();
                 return;
             }
             if let Some((_, mut done)) = handles.leaving.get(&url).cloned() {
@@ -766,7 +795,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let (roster, join_result) = match handles.get_mut(&key) {
                 Some(Slot::Active(_)) if again => {
                     debug!(worker_url = %Endpoint::redacted_str(&url), "KV event subscription already active, skipping");
-                    retire_on_drop.worker = None;
+                    retire_on_drop.finish();
                     return;
                 }
                 Some(Slot::Active(sub)) => match sub.roster.upgrade() {
@@ -818,7 +847,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     worker.enable_load_timeline();
                 }
             }
-            retire_on_drop.worker = None;
+            retire_on_drop.finish();
             if let Some((roster, active_kind, carrier_rt)) = roster {
                 let updated = Self::roster(&handles, &self.start(), &key);
                 if let Some(Slot::Active(sub)) = handles.get_mut(&key) {
@@ -848,6 +877,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             let settled = Self::settle(&mut handles, &self.start(), &key, None, None);
             drop(handles);
+            #[cfg(test)]
+            if let Some(hook) = self.after_add_unlock.lock().take() {
+                hook();
+            }
             if let (Settled::Stop(sub), Some(Err(e))) = (settled, join_result) {
                 let url = Endpoint::redacted_str(&sub.worker_url);
                 error!(worker_url = %url, error = %e, "KV event subscription task failed");
@@ -874,7 +907,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 if matches!(handles.get(key), Some(Slot::Removing(_))) {
                     record_forget(handles, key, url, w);
                 } else {
-                    Self::forget_loads_if_unfiled(handles, start.registry, url, &w);
+                    Self::forget_loads_if_unfiled(handles, start.registry, start.gens, url, &w);
                 }
             }
         }
@@ -984,6 +1017,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let (slots, host) = (Arc::downgrade(start.slots), Arc::clone(start.host));
         let (freed, avail) = (start.freed_places.clone(), Arc::clone(start.avail_lock));
         let registry = Arc::clone(start.registry);
+        let gens = Arc::clone(start.gens);
         #[expect(clippy::disallowed_methods, reason = "off-path member cleanup")]
         tokio::spawn(async move {
             let _done = done_tx;
@@ -1000,7 +1034,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
                 Self::clear_flags(&guard, &avail, &target, gauge.as_ref(), runtime.as_ref());
                 if let Some(w) = forget.as_ref() {
-                    Self::forget_loads_if_unfiled(&guard, &registry, &target, w);
+                    Self::forget_loads_if_unfiled(&guard, &registry, &gens, &target, w);
                 }
             }
         });
@@ -1092,6 +1126,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let slots = Arc::downgrade(start.slots);
         let (sinks, load_sink) = (Arc::clone(start.load_sink), start.load_sink.get().cloned());
         let (slot_key, registry) = (key.to_string(), Arc::clone(start.registry));
+        let gens = Arc::clone(start.gens);
         let (freed_places, stopped) = (start.freed_places.clone(), Arc::clone(start.stopped));
         let avail_lock = Arc::clone(start.avail_lock);
         let initial = Self::roster(handles, start, key);
@@ -1239,6 +1274,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     host: &host,
                     load_sink: &sinks,
                     registry: &registry,
+                    gens: &gens,
                     freed_places: &freed_places,
                     stopped: &stopped,
                     avail_lock: &avail_lock,
@@ -1354,6 +1390,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         );
         let (freed_places, stopped) = (self.freed_places.clone(), Arc::clone(&self.stopped));
         let avail_lock = Arc::clone(&self.avail_lock);
+        let gens = Arc::clone(&self.worker_generations);
         #[expect(
             clippy::disallowed_methods,
             reason = "reaps a mid-join retired task so JoinError and fallback lift run without suspending the add"
@@ -1371,6 +1408,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     host: &host,
                     load_sink: &sinks,
                     registry: &registry,
+                    gens: &gens,
                     freed_places: &freed_places,
                     stopped: &stopped,
                     avail_lock: &avail_lock,
@@ -1413,7 +1451,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
         for (url, w) in held.forget_loads {
             unindex_forget(handles, &url, key);
-            Self::forget_loads_if_unfiled(handles, start.registry, &url, &w);
+            Self::forget_loads_if_unfiled(handles, start.registry, start.gens, &url, &w);
         }
     }
 
@@ -1588,6 +1626,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
     fn forget_loads_if_unfiled(
         handles: &Slots<Slot>,
         registry: &OnceLock<Weak<dyn WorkerLookup>>,
+        gens: &parking_lot::Mutex<WorkerGenerations>,
         url: &str,
         worker: &Weak<dyn Worker>,
     ) {
@@ -1598,7 +1637,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let held = |r: &Weak<dyn WorkerLookup>| r.upgrade().and_then(|r| r.get_by_url(url));
         if registry.get().is_none_or(|r| held(r).is_some_and(same)) {
             let _ = w.runtime_state().inspect(|s| s.forget_load_records());
-            liveness::retire_engine_stall(&w, "load stream disabled");
+            if !gens.lock().defer_stall_retire(&w) {
+                liveness::retire_engine_stall(&w, "load stream disabled");
+            }
         }
     }
 
@@ -6124,6 +6165,80 @@ mod tests {
             );
         }
         drop((done_tx_a, done_tx_b));
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn successful_add_finishes_tracking_under_slot_lock_so_later_canceled_switch_retires_stall(
+    ) {
+        let collector = Arc::new(new_collector());
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+        let url = "grpc://127.0.0.1:97";
+        let worker = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&worker)).expect("register");
+        let rt = worker.runtime_state().expect("runtime");
+
+        for retrying in [false, true] {
+            rt.note_load_record();
+            liveness::on_load_report(
+                &worker,
+                Some(rt.as_ref()),
+                0,
+                Some(Duration::from_secs(5)),
+                true,
+                None,
+            );
+            assert_eq!(
+                (worker.stall_reason(), rt.engine_stalled()),
+                (Some(StallReason::Wedged), true)
+            );
+
+            let collector_hook = Arc::clone(&collector);
+            let worker_hook = Arc::clone(&worker);
+            *collector.after_add_unlock.lock() = Some(Box::new(move || {
+                let mut switch =
+                    Box::pin(collector_hook.on_worker_added(&worker_hook, SubscriptionKind::Loads));
+                let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+                assert!(
+                    std::future::Future::poll(switch.as_mut(), &mut cx).is_pending(),
+                    "concurrent switch leaves Events and suspends on teardown"
+                );
+                drop(switch);
+            }));
+
+            if retrying {
+                collector
+                    .on_worker_added_retrying(&worker, SubscriptionKind::Events)
+                    .await;
+            } else {
+                collector
+                    .on_worker_added(&worker, SubscriptionKind::Events)
+                    .await;
+            }
+            assert!(
+                collector.after_add_unlock.lock().is_none(),
+                "after_add_unlock hook must run between slot unlock and RetireOnDrop::drop"
+            );
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while collector.slot_ids(url).await != (None, None) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for canceled switch teardown to lift"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                (
+                    worker.stall_reason(),
+                    rt.engine_stalled(),
+                    rt.pushes_load_records(),
+                ),
+                (None, false, false),
+                "successful add (retrying={retrying}) must finish tracking under the slot lock so a concurrent canceled switch retires Wedged"
+            );
+        }
         collector.stop().await;
     }
 }
