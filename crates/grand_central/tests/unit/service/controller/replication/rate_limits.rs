@@ -1985,3 +1985,173 @@ fn a_restore_whose_sample_finds_the_lead_released_cuts_nothing() {
         .expect_err("no cut past the lead");
     assert_eq!(lost.code(), Code::Aborted, "{lost:?}");
 }
+
+const NAMED_POLICY: &str = r#"apiVersion: smg.policy/v1
+tenants:
+  fast: {}
+  slow: {}
+profiles:
+  turns:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  batch:
+    rate_limits:
+      - requests_per_minute: 60
+        burst_s: 5
+        mode: enforce
+        tenants:
+          fast: { requests_per_minute: 600 }
+          slow: { requests_per_minute: 12 }
+bindings:
+  - { match: { model: "*" }, profile: turns, admission: batch }
+"#;
+
+fn receive_single_baseline(
+    source: &Replication,
+    leader: &Leader,
+    follower: &Follower,
+    snapshot: bool,
+    received: Instant,
+) -> Result<bool, Halt> {
+    let place = if snapshot {
+        past_the_head(leader)
+    } else {
+        follower.place()
+    };
+    let mut feed = follows_from(source, leader, place, true);
+    let first = batch(feed.look(leader.at));
+    if !snapshot {
+        assert_eq!(copies(&first).len(), 1);
+        return follower.apply(&first, received).map(|()| true);
+    }
+    assert!(first.resync_required);
+    let mut staged = follower.staging();
+    let (cut, told, spending) = (0..4)
+        .find_map(|_| {
+            staged
+                .take(&batch(feed.look(leader.at)), received)
+                .expect("a part")
+        })
+        .expect("the whole snapshot");
+    follower
+        .restore(cut, told.as_ref(), spending)
+        .map_err(Halt::Unread)
+}
+
+#[test]
+fn a_promoted_standby_keeps_a_named_tenants_own_spending_and_refill() {
+    use crate::engine::view::fingerprint;
+
+    let (fast, slow, other) = (
+        fingerprint(b"fast"),
+        fingerprint(b"slow"),
+        fingerprint(b"other"),
+    );
+    for snapshot in [false, true] {
+        let leader = Leader::leading();
+        let source = source_with(&leader, NAMED_POLICY);
+        let (store, follower) = standby();
+        for _ in 0..45 {
+            assert!(passes(&leader.store, fast, 0, leader.at));
+        }
+        assert!(passes(&leader.store, slow, 0, leader.at));
+        for _ in 0..5 {
+            assert!(passes(&leader.store, other, 0, leader.at));
+        }
+        let mut feed = follows_from(&source, &leader, START, true);
+        if snapshot {
+            assert_eq!(
+                receive_single_baseline(&source, &leader, &follower, true, leader.at),
+                Ok(true)
+            );
+            feed = redial(&source, &leader, &follower);
+        } else {
+            let initial = batch(feed.look(leader.at));
+            assert_eq!(copies(&initial).len(), 1);
+            follower.apply(&initial, leader.at).expect("the baseline");
+        }
+        let before = leader.log.head();
+        let idle = leader.at + BEAT;
+        let heartbeat = batch(feed.look(idle));
+        assert!(
+            heartbeat.events.is_empty(),
+            "refilling by each tenant's own rate writes no copy, snapshot {snapshot}"
+        );
+        assert_eq!(leader.log.head(), before);
+
+        let later = leader.at + 2 * BEAT;
+        // Over two seconds `fast` refills 20 (45 -> 25); 18 new charges land at 43,
+        // matching what the parent's 1/s rate would predict with no new charges.
+        for _ in 0..18 {
+            assert!(passes(&leader.store, fast, 0, later));
+        }
+        let live = batch(feed.look(later));
+        assert_eq!(copies(&live).len(), 1, "snapshot {snapshot}");
+        follower.apply(&live, later).expect("the updated copy");
+        assert!(election::taken(&store, leader.term + 1, true));
+        for _ in 0..7 {
+            assert!(passes(&store, fast, 0, later), "snapshot {snapshot}");
+        }
+        assert!(!passes(&store, fast, 0, later), "fast spent 43 of 50");
+        assert!(!passes(&store, slow, 0, later), "slow refilled 0.4 of 1");
+        for _ in 0..2 {
+            assert!(passes(&store, other, 0, later), "snapshot {snapshot}");
+        }
+        assert!(!passes(&store, other, 0, later), "other spent 3 of 5");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn copies_require_matching_named_tenant_budgets() {
+    use crate::engine::view::fingerprint;
+
+    let fast = fingerprint(b"fast");
+    let leader = Leader::leading();
+    policies(&leader.store)
+        .apply(NAMED_POLICY.into(), Format::Yaml)
+        .expect("leader policy");
+    let source = leader.replication().telling(policies(&leader.store));
+    for _ in 0..50 {
+        assert!(passes(&leader.store, fast, 0, leader.at));
+    }
+    assert!(!passes(&leader.store, fast, 0, leader.at));
+
+    let same_budget = NAMED_POLICY.replace("pick: round-robin", "pick: random");
+    let different_override =
+        NAMED_POLICY.replace("requests_per_minute: 600", "requests_per_minute: 300");
+    let no_override = NAMED_POLICY.replace(
+        "        tenants:\n          fast: { requests_per_minute: 600 }\n          slow: { requests_per_minute: 12 }\n",
+        "",
+    );
+    for (standby_yaml, accepted) in [
+        (&same_budget, true),
+        (&different_override, false),
+        (&no_override, false),
+    ] {
+        for snapshot in [false, true] {
+            let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+            let own = policies(&store);
+            own.apply(standby_yaml.clone().into_bytes(), Format::Yaml)
+                .expect("standby policy");
+            let follower = Follower::new(Arc::clone(&store), log, holder(&store)).through(own);
+            follower.expect_copies(true);
+            let result =
+                receive_single_baseline(&source, &leader, &follower, snapshot, stream_now());
+            if accepted {
+                assert_eq!(result, Ok(true), "snapshot {snapshot}");
+                assert!(!passes(&store, fast, 0, stream_now()));
+            } else {
+                let Err(Halt::Unread(refused)) = result else {
+                    panic!("expected digest mismatch, snapshot {snapshot}");
+                };
+                let expected = if snapshot {
+                    "batch.snapshot.rate_limits"
+                } else {
+                    "batch.events.rate_limits"
+                };
+                assert_eq!(refused.path, expected);
+            }
+        }
+    }
+}

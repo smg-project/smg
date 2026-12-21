@@ -624,3 +624,44 @@ fn controller_for_ticket_keeps_aged_reserved_headroom_after_close_admission() {
         "already-granted aged turn must pick reserved headroom after close_admission: {turned:?}"
     );
 }
+
+#[test]
+fn a_controller_single_dispatch_converts_its_booking_in_place_without_closing_the_worker() {
+    let mut document = PolicySpec::preset("round_robin").expect("preset of this build");
+    document.generation = 1;
+    let load_limits = serde_json::json!({
+        "single": [{
+            "limit": 3,
+            "reopen_at_percent": 50,
+            "metrics": [{ "name": "sent.requests" }],
+        }]
+    });
+    let spec = holding_with(document, load_limits, StageRegistry::builtin());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(spec).expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed = (store, objects);
+    let hand = open(&bed.0, GATEWAY);
+
+    let first = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("1/3 fits");
+    let second = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("2/3 fits");
+    assert_eq!(booked_on(&bed.0), (vec![2.0], 2));
+
+    let now = Instant::now();
+    lifecycle::dispatched(&bed.0, &hand, &a_dispatched(first.id.0), now).expect("the frame reads");
+    assert_eq!(booked_on(&bed.0), (vec![2.0], 1));
+
+    let third = asked(&bed, (3, GATEWAY), None, false);
+    assert!(
+        third.pick().is_some(),
+        "dispatch converted in place without closing the worker: {third:?}"
+    );
+    lifecycle::released(&bed.0, &hand, &a_released(first.id.0)).expect("the frame reads");
+    lifecycle::released(&bed.0, &hand, &a_released(second.id.0)).expect("the frame reads");
+}
