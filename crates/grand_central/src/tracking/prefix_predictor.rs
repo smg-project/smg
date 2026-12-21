@@ -450,23 +450,112 @@ impl PrefixPredictor {
             .is_some_and(|(&place, block)| self.passes(self.block(block), Ask::Holds(place)))
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "in-process")),
-        expect(dead_code, reason = "the engine over worker lists reads it")
-    )]
-    pub(crate) fn room_on(&self, keys: &[u64], worker: WorkerId) -> (usize, usize) {
-        let (have, mut cur) = self.depth(keys, keys.len(), Ask::Any);
-        let held = self
-            .places
-            .get(&worker)
-            .map_or(0, |&p| self.depth(keys, have, Ask::Holds(p)).0);
-        let mut protected = 0;
-        while cur != NONE {
-            let block = self.block(cur);
-            protected += usize::from(!block.unheld()) * self.holders(block).len();
-            cur = block.before;
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn replay_window<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a [u64]>,
+        budget: usize,
+    ) -> Self {
+        let (mut seen, mut order) = (FxHashMap::<u32, u32>::default(), Vec::<u32>::new());
+        let add =
+            |seen: &mut FxHashMap<u32, u32>, order: &mut Vec<u32>, mut at: u32, mut left: usize| {
+                while at != NONE && left != 0 && !seen.contains_key(&at) {
+                    seen.insert(at, order.len() as u32);
+                    order.push(at);
+                    at = self.block(at).before;
+                    left -= 1;
+                }
+            };
+        for ks in keys {
+            for &k in ks {
+                if let Some(at) = self.find(k) {
+                    add(&mut seen, &mut order, at, usize::MAX);
+                }
+            }
         }
-        (held, self.bound.saturating_sub(protected))
+        let (limit, depth) = (
+            budget.saturating_add(budget / 2 + 1),
+            budget.saturating_add(1),
+        );
+        let (mut waiting, mut lru) = (Vec::new(), Vec::new());
+        for (mut cur, out) in [(self.waiting, &mut waiting), (self.oldest, &mut lru)] {
+            while cur != NONE && out.len() < limit {
+                add(&mut seen, &mut order, cur, depth);
+                out.push(cur);
+                cur = self.block(cur).newer;
+            }
+        }
+        let mut listed = vec![false; order.len()];
+        for &at in waiting.iter().chain(&lru) {
+            listed[seen[&at] as usize] = true;
+        }
+        for (id, &at) in order.iter().enumerate() {
+            let b = self.block(at);
+            if b.older != UNLISTED && !listed[id] {
+                if b.waits() { &mut waiting } else { &mut lru }.push(at);
+            }
+        }
+        let mut sim = Self::new(self.bound);
+        (sim.placements, sim.blocks, sim.span) = (self.placements, order.len(), order.len() as u32);
+        if order.is_empty() {
+            return sim;
+        }
+        let mut place_map = FxHashMap::<u16, u16>::default();
+        let mut map_place = |sim: &mut Self, p: u16| -> u16 {
+            *place_map.entry(p).or_insert_with(|| {
+                let (id, w) = (sim.workers.len() as u16, self.workers[p as usize]);
+                sim.workers.push(w);
+                if id as usize / 64 == sim.live.len() {
+                    sim.live.push(0);
+                }
+                if self.is_live(p) {
+                    sim.live[id as usize / 64] |= 1 << (id % 64);
+                    sim.places.insert(w, id);
+                }
+                id
+            })
+        };
+        let mut blocks = Vec::with_capacity(order.len());
+        for (new_id, &old_id) in order.iter().enumerate() {
+            let b = *self.block(old_id);
+            let (lone, group) = if b.unheld() {
+                (NOBODY, NONE)
+            } else if b.group == NONE {
+                (map_place(&mut sim, b.lone), NONE)
+            } else {
+                let g = self.groups[b.group as usize]
+                    .iter()
+                    .map(|&p| map_place(&mut sim, p))
+                    .collect();
+                sim.groups.push(g);
+                (NOBODY, (sim.groups.len() - 1) as u32)
+            };
+            sim.maps[map_of(b.key)].insert(Halves::of(b.key), new_id as u32);
+            let before = seen.get(&b.before).copied().unwrap_or(NONE);
+            blocks.push(Block {
+                before,
+                older: UNLISTED,
+                newer: UNLISTED,
+                group,
+                lone,
+                ..b
+            });
+        }
+        let cap = if blocks.len() < CHUNK {
+            blocks.len().next_power_of_two().max(FIRST)
+        } else {
+            blocks.len().div_ceil(CHUNK) * CHUNK
+        };
+        blocks.resize(cap, Block::BLANK);
+        sim.chunks
+            .extend(blocks.chunks(CHUNK).map(|c| c.to_vec().into_boxed_slice()));
+        for &old_id in &lru {
+            sim.link_newest(seen[&old_id]);
+        }
+        for &old_id in waiting.iter().rev() {
+            sim.link_waiting(seen[&old_id]);
+        }
+        sim
     }
 
     /// The workers the record holds a place for.

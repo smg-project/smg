@@ -429,7 +429,7 @@ fn membership_change_reclaims_obsolete_flush_epochs_and_does_not_revive_flushed_
         whole: false,
         fresh: false,
         epochs: record.epochs(),
-        waits: false,
+        committed: 0,
         reader: Reader::ALONE,
     };
     waiting.keep(&record, &mut keys, 0, bed.ids[0], read, (None, Vec::new()));

@@ -1293,14 +1293,25 @@ fn an_intermediate_slice_stamps_held_end_when_next_key_is_unheld() {
 }
 
 #[test]
-fn room_on_accounts_for_protected_shared_prefix_placements() {
-    let mut predictor = PrefixPredictor::new(4);
+fn replay_window_accounts_for_protected_prefixes_and_earlier_evictions() {
+    let mut predictor = PrefixPredictor::new(6);
     let four = keys(SEED, &[1, 2, 3, 4]);
+    let other = keys(SEED + 1, &[10, 11]);
+    predictor.record(&four, worker(2), 1);
     predictor.record(&four[..2], worker(1), 1);
-    predictor.record(&four[..2], worker(2), 1);
-    assert_eq!(predictor.room_on(&four, worker(1)), (2, 0));
-    predictor.set_bound(5);
-    assert_eq!(predictor.room_on(&four, worker(1)), (2, 1));
-    assert_eq!(predictor.room_on(&four, worker(3)), (0, 1));
+
+    let mut without_evict = predictor.replay_window([four.as_slice()].into_iter(), 64);
+    without_evict.check();
+    without_evict.record_behind(&four, 0, worker(1), 2);
+    without_evict.check();
+    assert!(!without_evict.holds_key(four[2], worker(1)));
+
+    let mut with_evict =
+        predictor.replay_window([other.as_slice(), four.as_slice()].into_iter(), 128);
+    with_evict.check();
+    with_evict.record_behind(&other, 0, worker(3), 2);
+    with_evict.record_behind(&four, 0, worker(1), 2);
+    with_evict.check();
+    assert!(with_evict.holds_key(four[2], worker(1)));
     predictor.check();
 }

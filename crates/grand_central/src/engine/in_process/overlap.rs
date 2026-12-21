@@ -732,7 +732,7 @@ struct RecordRead {
     whole: bool,
     fresh: bool,
     epochs: RecordEpochs,
-    waits: bool,
+    committed: u32,
     reader: Reader,
 }
 
@@ -744,11 +744,19 @@ const fn stamp_of(now_micros: u64) -> u64 {
 #[derive(Clone, Copy, Debug)]
 struct PrefixRead {
     read: RecordRead,
+    queued: [WorkerId; Waiting::MOST],
+    queued_len: u8,
 }
 
 impl PrefixRead {
     fn found(self, entry: &AffinityFacts) -> bool {
         self.read.depth != 0 && entry.predicted_blocks == self.read.depth
+    }
+
+    fn committed(self, entry: &AffinityFacts, id: WorkerId) -> bool {
+        self.read.committed > 0
+            && self.found(entry)
+            && !self.queued[..usize::from(self.queued_len)].contains(&id)
     }
 }
 
@@ -930,7 +938,7 @@ impl PrefixRecord {
                 }
             }
             if !ends.is_empty() {
-                let past = ends.partition_point(|&(depth, _)| depth <= end);
+                let past = ends.partition_point(|&(depth, _)| depth <= placed);
                 ends.drain(..past);
             }
             if end == keys.len() {
@@ -1864,7 +1872,7 @@ impl Table {
                 whole: true,
                 fresh: false,
                 epochs: record.epochs(),
-                waits: false,
+                committed: 0,
                 reader,
             };
             return (0, read);
@@ -1897,7 +1905,7 @@ impl Table {
         } else {
             (0, true)
         };
-        let (mut waits, epochs) = (false, record.epochs());
+        let (mut committed, epochs) = (deepest.len(), record.epochs());
         if let Some(waiting) = waiting.filter(|w| !w.writes.is_empty()) {
             for (i, w) in waiting.standing(record, epochs.left) {
                 if self.spoken_row(w.target, facts.hash_kind, reader).is_none() {
@@ -1908,28 +1916,36 @@ impl Table {
                     continue;
                 }
                 if got > blocks {
-                    (blocks, live, fresh, waits) = (got, !timed, false, true);
+                    (blocks, live, fresh, committed) = (got, !timed, false, 0);
                     deepest.clear();
                 }
                 if timed && !live {
                     let d = got as usize;
-                    let past = w.keys.get(d).is_some_and(|&next| {
-                        predictor.holds_key(next, w.target)
-                            || waiting.held_before(i, w, d, &predictor)
-                    });
+                    let past = w
+                        .keys
+                        .get(d)
+                        .is_some_and(|&next| waiting.held_before(i, w, d, next, &predictor));
                     if w.stamped_at(d, past, at, reader.0) {
-                        (live, fresh, waits) = (true, false, true);
+                        live = true;
                     }
                 }
                 if !deepest.contains(&w.target) {
                     deepest.push(w.target);
-                    (fresh, waits) = (false, true);
                 }
             }
         }
         if timed && !live {
             let events = Reader::EVENTS;
-            deepest.retain(|&id| self.spoken_row(id, facts.hash_kind, events).is_some());
+            let (mut idx, mut kept) = (0usize, 0usize);
+            deepest.retain(|&id| {
+                let keep = self.spoken_row(id, facts.hash_kind, events).is_some();
+                if keep && idx < committed {
+                    kept += 1;
+                }
+                idx += 1;
+                keep
+            });
+            committed = kept;
             if deepest.is_empty() {
                 blocks = 0;
             }
@@ -1938,6 +1954,7 @@ impl Table {
             deepest.clear();
             blocks = 0;
             fresh = false;
+            committed = 0;
         }
         let read = RecordRead {
             tick,
@@ -1948,7 +1965,7 @@ impl Table {
             // Acquire against the leaves' Release: a raise read here was
             // made behind the holder's own, which a hand-on's compare reads.
             epochs,
-            waits,
+            committed: committed as u32,
             reader,
         };
         (blocks, read)
@@ -2194,6 +2211,14 @@ impl Table {
         let (blocks, read) = with_hashes(facts, pred, |f| {
             self.read_written(record, f, reader, (keys, deepest), waiting)
         });
+        let (mut queued, mut queued_len) = ([WorkerId(0); Waiting::MOST], 0u8);
+        let committed = read.committed as usize;
+        if committed > 0 && committed < deepest.len() {
+            let extra = &deepest[committed..];
+            let n = extra.len().min(Waiting::MOST);
+            queued[..n].copy_from_slice(&extra[..n]);
+            queued_len = n as u8;
+        }
         for &id in deepest.iter() {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
                 continue;
@@ -2202,7 +2227,11 @@ impl Table {
                 entry.predicted_blocks = blocks;
             }
         }
-        Some(PrefixRead { read })
+        Some(PrefixRead {
+            read,
+            queued,
+            queued_len,
+        })
     }
 }
 
@@ -2432,16 +2461,6 @@ fn can_merge_ends(ends: &[(usize, Option<u64>)], write: &WaitingWrite, limit: us
     ends.len() + extra <= Waiting::MOST
 }
 
-fn slice_end(p: &WaitingWrite, at: usize) -> usize {
-    let (done, len) = (p.done.min(p.keys.len()), p.keys.len());
-    let step = at.saturating_sub(done) / PrefixRecord::SLICE + 1;
-    let end = (done + step * PrefixRecord::SLICE).min(len);
-    p.ends
-        .iter()
-        .find(|&&(e, _)| e > at && e < end)
-        .map_or(end, |&(e, _)| e)
-}
-
 /// The calling thread's writes of a record that met a held lock, so no decision waits for that
 /// lock; until written only the thread's own reads see them.
 #[derive(Default)]
@@ -2471,43 +2490,77 @@ impl Waiting {
         })
     }
 
-    fn held_before(&self, i: usize, w: &WaitingWrite, d: usize, pred: &PrefixPredictor) -> bool {
+    fn held_before(
+        &self,
+        i: usize,
+        w: &WaitingWrite,
+        d: usize,
+        next: u64,
+        pred: &PrefixPredictor,
+    ) -> bool {
         let same = |p: &WaitingWrite| {
             std::ptr::eq(&*p.record, &*w.record) && p.epochs.left == w.epochs.left && p.stands()
         };
-        for (j, p) in self.writes[..i].iter().enumerate() {
-            if !(p.target == w.target && p.keys.get(d) == Some(&w.keys[d]) && same(p)) {
+        let (mut needed, mut any, mut queued) = (0usize, false, false);
+        for p in &self.writes[..i] {
+            if !same(p) {
                 continue;
             }
-            let prefix = &p.keys[..slice_end(p, d)];
-            let (held, room) = pred.room_on(prefix, p.target);
-            let (mut seen, mut n) = ([(WorkerId(0), 0usize); Self::MOST], 0);
-            for q in self.writes[..j]
-                .iter()
-                .filter(|q| q.target != p.target && same(q))
-            {
-                let s = shared(&q.keys, prefix);
-                if s == 0 {
-                    continue;
-                }
-                let (qh, qr) = pred.room_on(&q.keys[..slice_end(q, s - 1)], q.target);
-                let mut add = s.min(qh + qr).saturating_sub(qh);
-                for &(e, _) in q.ends.iter().take_while(|&&(e, _)| e < s) {
-                    let (eh, er) = pred.room_on(&q.keys[..e], q.target);
-                    add = add.max(e.min(eh + er).saturating_sub(eh));
-                }
-                if let Some(slot) = seen[..n].iter_mut().find(|(id, _)| *id == q.target) {
-                    slot.1 = slot.1.max(add);
-                } else if let Some(slot) = seen.get_mut(n) {
-                    (*slot, n) = ((q.target, add), n + 1);
-                }
-            }
-            let extra: usize = seen[..n].iter().map(|&(_, a)| a).sum();
-            if extra + (d + 1).saturating_sub(held) <= room {
-                return true;
+            any = true;
+            needed = needed.saturating_add(p.keys.len());
+            queued |= p.target == w.target && p.keys.get(d) == Some(&next);
+        }
+        if !any {
+            return pred.holds_key(next, w.target);
+        }
+        if pred.len().saturating_add(needed) <= pred.bound() {
+            return pred.holds_key(next, w.target) || queued;
+        }
+        let mut budget = 0usize;
+        for p in &self.writes[..i] {
+            if same(p) {
+                let slices = p.keys.len().div_ceil(PrefixRecord::SLICE);
+                let per_slice =
+                    2 * p.keys.len() + 8 + p.ends.iter().map(|&(ed, _)| 2 * ed + 8).sum::<usize>();
+                budget = budget
+                    .saturating_add(slices.saturating_mul(per_slice))
+                    .saturating_add(PrefixRecord::SWEEP);
             }
         }
-        false
+        let keys = self.writes[..i]
+            .iter()
+            .filter(|p| same(p))
+            .map(|p| p.keys.as_slice())
+            .chain(Some(&w.keys[..=d]));
+        let mut sim = pred.replay_window(keys, budget);
+        let mut sweeping = w.record.sweeping.load(Ordering::Relaxed);
+        for p in &self.writes[..i] {
+            if !same(p) || p.keys.is_empty() {
+                continue;
+            }
+            let (mut done, mut ends_at) = (p.done.min(p.keys.len()), 0usize);
+            loop {
+                let end = (done + PrefixRecord::SLICE).min(p.keys.len());
+                let mut placed = sim.record_behind(&p.keys[..end], done, p.target, 0);
+                if placed < end {
+                    for &(ed, _) in p.ends[ends_at..].iter().take_while(|&&(ed, _)| ed < end) {
+                        if ed > placed {
+                            let got = sim.record_behind(&p.keys[..ed], done.min(ed), p.target, 0);
+                            placed = placed.max(got);
+                        }
+                    }
+                }
+                ends_at += p.ends[ends_at..].partition_point(|&(ed, _)| ed <= placed);
+                if end == p.keys.len() {
+                    if sweeping && sim.sweep(PrefixRecord::SWEEP) < PrefixRecord::SWEEP {
+                        sweeping = false;
+                    }
+                    break;
+                }
+                done = end;
+            }
+        }
+        sim.holds_key(next, w.target)
     }
 
     #[cold]
@@ -2656,11 +2709,7 @@ fn write_behind<S: Stamp>(
         stamp = merged.map_or(stamp, |m| stamp.merge(m));
         done
     };
-    let named = if held && !read.waits {
-        read.blocks as usize
-    } else {
-        0
-    };
+    let named = if held { read.blocks as usize } else { 0 };
     let known = named.max(waited);
     let done = record.write(keys, known, target, read.tick, read.epochs, (stamp, ends));
     if let Some(done) = done.filter(|&done| done < keys.len() || timed) {
@@ -3667,7 +3716,7 @@ impl Table {
         let held = || {
             column
                 .get(row as usize)
-                .is_some_and(|sent| read.found(sent))
+                .is_some_and(|sent| read.committed(sent, id))
         };
         match self.speaks(facts.hash_kind, read.read.reader, Some(row)) {
             Speaks::No => {}
@@ -3837,11 +3886,11 @@ impl Table {
         match self.speaks(kind, reader, Some(target.position)) {
             Speaks::No => {}
             Speaks::Plain => {
-                let held = buffers.deepest.contains(&target.id);
+                let held = buffers.deepest[..read.committed as usize].contains(&target.id);
                 write_picked(record, buffers, &read, held, target.id, ());
             }
             Speaks::Timed => {
-                let held = buffers.deepest.contains(&target.id);
+                let held = buffers.deepest[..read.committed as usize].contains(&target.id);
                 let stamp = stamp_of(facts.now_micros);
                 write_picked(record, buffers, &read, held, target.id, stamp);
             }
@@ -4127,8 +4176,7 @@ impl Table {
             return decision;
         };
         let held = |buffers: &Buffers| {
-            let sent = buffers.column.rows().get(target.position as usize);
-            sent.is_some_and(|sent| read.found(sent))
+            buffers.deepest[..read.read.committed as usize].contains(&target.id)
         };
         match self.speaks(kind, reader, Some(target.position)) {
             Speaks::No => {}
