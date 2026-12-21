@@ -6234,15 +6234,15 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
     }
 
     struct Rec(Vec<String>);
-    struct RecSeq<'a>(&'a mut Vec<String>);
-    struct RecMap<'a>(&'a mut Vec<String>);
-    struct RecStruct<'a>(&'a mut Vec<String>);
+    struct RecSeq<'a>(&'a mut Vec<String>, bool);
+    struct RecMap<'a>(&'a mut Vec<String>, bool);
+    struct RecStruct<'a>(&'a mut Vec<String>, bool);
 
     impl ser::SerializeSeq for RecSeq<'_> {
         type Ok = ();
         type Error = RecErr;
         fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
-            v.serialize(&mut RecRef(self.0))
+            v.serialize(&mut RecRef(self.0, self.1))
         }
         fn end(self) -> Result<(), RecErr> {
             self.0.push("end_seq".into());
@@ -6253,7 +6253,7 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
         type Ok = ();
         type Error = RecErr;
         fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
-            v.serialize(&mut RecRef(self.0))
+            v.serialize(&mut RecRef(self.0, self.1))
         }
         fn end(self) -> Result<(), RecErr> {
             self.0.push("end_tuple".into());
@@ -6264,7 +6264,7 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
         type Ok = ();
         type Error = RecErr;
         fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
-            v.serialize(&mut RecRef(self.0))
+            v.serialize(&mut RecRef(self.0, self.1))
         }
         fn end(self) -> Result<(), RecErr> {
             self.0.push("end_tuple_struct".into());
@@ -6275,7 +6275,7 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
         type Ok = ();
         type Error = RecErr;
         fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
-            v.serialize(&mut RecRef(self.0))
+            v.serialize(&mut RecRef(self.0, self.1))
         }
         fn end(self) -> Result<(), RecErr> {
             self.0.push("end_tuple_var".into());
@@ -6287,11 +6287,11 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
         type Error = RecErr;
         fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), RecErr> {
             self.0.push("mk:".into());
-            k.serialize(&mut RecRef(self.0))
+            k.serialize(&mut RecRef(self.0, self.1))
         }
         fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), RecErr> {
             self.0.push("mv:".into());
-            v.serialize(&mut RecRef(self.0))
+            v.serialize(&mut RecRef(self.0, self.1))
         }
         fn end(self) -> Result<(), RecErr> {
             self.0.push("end_map".into());
@@ -6307,7 +6307,7 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
             v: &T,
         ) -> Result<(), RecErr> {
             self.0.push(format!("f({key})="));
-            v.serialize(&mut RecRef(self.0))
+            v.serialize(&mut RecRef(self.0, self.1))
         }
         fn skip_field(&mut self, key: &'static str) -> Result<(), RecErr> {
             self.0.push(format!("skip({key})"));
@@ -6327,7 +6327,7 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
             v: &T,
         ) -> Result<(), RecErr> {
             self.0.push(format!("f({key})="));
-            v.serialize(&mut RecRef(self.0))
+            v.serialize(&mut RecRef(self.0, self.1))
         }
         fn skip_field(&mut self, key: &'static str) -> Result<(), RecErr> {
             self.0.push(format!("skip({key})"));
@@ -6339,7 +6339,7 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
         }
     }
 
-    struct RecRef<'a>(&'a mut Vec<String>);
+    struct RecRef<'a>(&'a mut Vec<String>, bool);
     impl<'a> Serializer for &'a mut RecRef<'_> {
         type Ok = ();
         type Error = RecErr;
@@ -6413,7 +6413,7 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
         }
         fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), RecErr> {
             self.0.push("Some(".into());
-            v.serialize(&mut RecRef(self.0))?;
+            v.serialize(&mut RecRef(self.0, self.1))?;
             self.0.push(")".into());
             Ok(())
         }
@@ -6440,7 +6440,7 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
             v: &T,
         ) -> Result<(), RecErr> {
             self.0.push(format!("nt({n})"));
-            v.serialize(&mut RecRef(self.0))
+            v.serialize(&mut RecRef(self.0, self.1))
         }
         fn serialize_newtype_variant<T: ?Sized + Serialize>(
             self,
@@ -6450,19 +6450,19 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
             v: &T,
         ) -> Result<(), RecErr> {
             self.0.push(format!("nt_var({n}::{var}#{i})"));
-            v.serialize(&mut RecRef(self.0))
+            v.serialize(&mut RecRef(self.0, self.1))
         }
         fn serialize_seq(self, len: Option<usize>) -> Result<RecSeq<'a>, RecErr> {
             self.0.push(format!("seq({len:?})"));
-            Ok(RecSeq(self.0))
+            Ok(RecSeq(self.0, self.1))
         }
         fn serialize_tuple(self, len: usize) -> Result<RecSeq<'a>, RecErr> {
             self.0.push(format!("tuple({len})"));
-            Ok(RecSeq(self.0))
+            Ok(RecSeq(self.0, self.1))
         }
         fn serialize_tuple_struct(self, n: &'static str, len: usize) -> Result<RecSeq<'a>, RecErr> {
             self.0.push(format!("tuple_struct({n},{len})"));
-            Ok(RecSeq(self.0))
+            Ok(RecSeq(self.0, self.1))
         }
         fn serialize_tuple_variant(
             self,
@@ -6472,15 +6472,15 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
             len: usize,
         ) -> Result<RecSeq<'a>, RecErr> {
             self.0.push(format!("tuple_var({n}::{v}#{i},{len})"));
-            Ok(RecSeq(self.0))
+            Ok(RecSeq(self.0, self.1))
         }
         fn serialize_map(self, len: Option<usize>) -> Result<RecMap<'a>, RecErr> {
             self.0.push(format!("map({len:?})"));
-            Ok(RecMap(self.0))
+            Ok(RecMap(self.0, self.1))
         }
         fn serialize_struct(self, n: &'static str, len: usize) -> Result<RecStruct<'a>, RecErr> {
             self.0.push(format!("struct({n},{len})"));
-            Ok(RecStruct(self.0))
+            Ok(RecStruct(self.0, self.1))
         }
         fn serialize_struct_variant(
             self,
@@ -6490,14 +6490,21 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
             len: usize,
         ) -> Result<RecStruct<'a>, RecErr> {
             self.0.push(format!("struct_var({n}::{v}#{i},{len})"));
-            Ok(RecStruct(self.0))
+            Ok(RecStruct(self.0, self.1))
+        }
+        fn is_human_readable(&self) -> bool {
+            self.1
         }
     }
 
     fn events<T: Serialize>(v: &T) -> String {
-        let mut rec = Rec(Vec::new());
-        v.serialize(&mut RecRef(&mut rec.0)).unwrap();
-        rec.0.join(" | ")
+        let mut hr = Rec(Vec::new());
+        v.serialize(&mut RecRef(&mut hr.0, true)).unwrap();
+        let mut bin = Rec(Vec::new());
+        v.serialize(&mut RecRef(&mut bin.0, false)).unwrap();
+        let hr_str = hr.0.join(" | ");
+        assert_eq!(hr_str, bin.0.join(" | "), "hr vs bin Serde events diverged");
+        hr_str
     }
 
     assert_eq!(
@@ -6621,6 +6628,90 @@ fn responses_direct_serialize_preserves_serde_data_model_events() {
     assert!(events(&resp_conv).contains(
         r#"f(background)= | None | f(conversation)= | struct(ResponseConversation,1) | f(id)= | str("conv_1") | end_struct | f(status)="#
     ));
+
+    let msg_single: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_single),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("message") | f(id)= | str("m1") | f(role)= | str("assistant") | f(content)= | seq(Some(1)) | struct(ResponseContentPart,3) | f(type)= | str("output_text") | f(text)= | str("hi") | f(annotations)= | seq(Some(0)) | end_seq | skip(logprobs) | end_struct | end_seq | f(status)= | str("completed") | skip(phase) | end_struct"#
+    );
+    let msg_multi: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m2","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"a","annotations":[]},{"type":"output_text","text":"b","annotations":[]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_multi),
+        r#"struct(ResponseOutputItem,6) | f(type)= | str("message") | f(id)= | str("m2") | f(role)= | str("assistant") | f(content)= | seq(Some(2)) | struct(ResponseContentPart,3) | f(type)= | str("output_text") | f(text)= | str("a") | f(annotations)= | seq(Some(0)) | end_seq | skip(logprobs) | end_struct | struct(ResponseContentPart,3) | f(type)= | str("output_text") | f(text)= | str("b") | f(annotations)= | seq(Some(0)) | end_seq | skip(logprobs) | end_struct | end_seq | f(status)= | str("completed") | f(phase)= | Some( | unit_var(MessagePhase::final_answer#1) | ) | end_struct"#
+    );
+    let msg_slow: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m3","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"no"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_slow),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("message") | f(id)= | str("m3") | f(role)= | str("assistant") | f(content)= | seq(Some(1)) | struct(ResponseContentPart,2) | f(type)= | str("refusal") | f(refusal)= | str("no") | end_struct | end_seq | f(status)= | str("completed") | skip(phase) | end_struct"#
+    );
+    let reason_single: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"reasoning","id":"r1","summary":[{"type":"summary_text","text":"think"}],"status":"completed"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&reason_single),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("reasoning") | f(id)= | str("r1") | f(summary)= | seq(Some(1)) | struct(SummaryTextContent,2) | f(type)= | str("summary_text") | f(text)= | str("think") | end_struct | end_seq | f(content)= | seq(Some(0)) | end_seq | skip(encrypted_content) | f(status)= | Some( | str("completed") | ) | end_struct"#
+    );
+    let reason_multi: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"reasoning","id":"r2","summary":[{"type":"summary_text","text":"s1"},{"type":"summary_text","text":"s2"}],"encrypted_content":"enc"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&reason_multi),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("reasoning") | f(id)= | str("r2") | f(summary)= | seq(Some(2)) | struct(SummaryTextContent,2) | f(type)= | str("summary_text") | f(text)= | str("s1") | end_struct | struct(SummaryTextContent,2) | f(type)= | str("summary_text") | f(text)= | str("s2") | end_struct | end_seq | f(content)= | seq(Some(0)) | end_seq | f(encrypted_content)= | Some( | str("enc") | ) | skip(status) | end_struct"#
+    );
+    let reason_slow: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"reasoning","id":"r3","summary":[],"content":[{"type":"reasoning_text","text":"raw"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&reason_slow),
+        r#"struct(ResponseOutputItem,4) | f(type)= | str("reasoning") | f(id)= | str("r3") | f(summary)= | seq(Some(0)) | end_seq | f(content)= | seq(Some(1)) | struct(ResponseReasoningContent,2) | f(type)= | str("reasoning_text") | f(text)= | str("raw") | end_struct | end_seq | skip(encrypted_content) | skip(status) | end_struct"#
+    );
+    assert_eq!(
+        events(&TextFormat::JsonObject),
+        r#"struct(TextFormat,1) | f(type)= | str("json_object") | end_struct"#
+    );
+    let incomplete = IncompleteDetails {
+        reason: IncompleteReason::MaxOutputTokens,
+    };
+    assert_eq!(
+        events(&incomplete),
+        "struct(IncompleteDetails,1) | f(reason)= | unit_var(IncompleteReason::max_output_tokens#0) | end_struct"
+    );
+    let fn_tool_extra: ResponseTool = serde_json::from_str(
+        r#"{"type":"function","name":"lookup","parameters":null,"defer_loading":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&fn_tool_extra),
+        r#"map(Some(4)) | mk: | str("type") | mv: | str("function") | mk: | str("name") | mv: | str("lookup") | mk: | str("parameters") | mv: | None | mk: | str("defer_loading") | mv: | bool(true) | end_map"#
+    );
+    let msg_empty: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m0","role":"assistant","status":"completed","content":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_empty),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("message") | f(id)= | str("m0") | f(role)= | str("assistant") | f(content)= | seq(Some(0)) | end_seq | f(status)= | str("completed") | skip(phase) | end_struct"#
+    );
+    let msg_mixed: ResponseOutputItem = serde_json::from_str(
+        r#"{"type":"message","id":"m4","role":"assistant","status":"completed","content":[{"type":"output_text","text":"a","annotations":[]},{"type":"refusal","refusal":"no"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        events(&msg_mixed),
+        r#"struct(ResponseOutputItem,5) | f(type)= | str("message") | f(id)= | str("m4") | f(role)= | str("assistant") | f(content)= | seq(Some(2)) | struct(ResponseContentPart,3) | f(type)= | str("output_text") | f(text)= | str("a") | f(annotations)= | seq(Some(0)) | end_seq | skip(logprobs) | end_struct | struct(ResponseContentPart,2) | f(type)= | str("refusal") | f(refusal)= | str("no") | end_struct | end_seq | f(status)= | str("completed") | skip(phase) | end_struct"#
+    );
 }
 
 #[test]
@@ -6908,4 +6999,92 @@ fn responses_input_item_validation_preserves_role_content_and_additional_tools_e
         errs.field_errors()["input"][0].message.as_deref(),
         Some("Invalid type for 'input[2].tools[0].parameters': expected an object, but got a number instead.")
     );
+}
+
+#[test]
+fn responses_request_in_place_visitor_preserves_defaults_cross_loop_duplicates_and_seq_form() {
+    // Minimal wire defaults (matching temperature: Some(1.0) vs Default::default() None).
+    let minimal: ResponsesRequest = serde_json::from_str(r#"{"model":"m","input":"hi"}"#).unwrap();
+    assert_eq!(minimal.model, "m");
+    assert!(matches!(minimal.input, ResponseInput::Text(ref t) if t == "hi"));
+    assert_eq!(minimal.temperature, Some(1.0));
+    assert_eq!(minimal.top_k, -1);
+    assert_eq!(minimal.min_p, 0.0);
+    assert_eq!(minimal.repetition_penalty, 1.0);
+    assert_eq!(minimal.priority, 0);
+    assert_eq!(ResponsesRequest::default().temperature, None);
+
+    // Explicit null overrides wire default temperature, and escaped hot keys parse via visit_str.
+    let explicit_null: ResponsesRequest =
+        serde_json::from_str(r#"{"\u006dodel":"m","\u0069nput":"hi","temperature":null}"#).unwrap();
+    assert_eq!(explicit_null.temperature, None);
+    let from_val: ResponsesRequest =
+        serde_json::from_value(json!({"input": "hi", "model": "m", "temperature": 0.25})).unwrap();
+    assert_eq!(from_val.temperature, Some(0.25));
+
+    // Cross-loop duplicate refusals across fast visit_map -> finish_responses_request_with_optional_fields handoff.
+    for (body, expected_field) in [
+        (
+            r#"{"model":"m","temperature":0.5,"model":"m2","input":"hi"}"#,
+            "model",
+        ),
+        (
+            r#"{"input":"a","temperature":0.5,"input":"b","model":"m"}"#,
+            "input",
+        ),
+        (
+            r#"{"temperature":0.5,"model":"m","temperature":0.6,"input":"hi"}"#,
+            "temperature",
+        ),
+        (r#"{"model":"m","model":"m2","input":"hi"}"#, "model"),
+        (r#"{"input":"a","input":"b","model":"m"}"#, "input"),
+    ] {
+        let err = serde_json::from_str::<ResponsesRequest>(body)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("duplicate field `{expected_field}`")),
+            "{body}: got {err}"
+        );
+    }
+
+    // Missing required fields both before and after optional fields, and unknown field denial.
+    for (body, needle) in [
+        (r#"{"model":"m"}"#, "missing field `input`"),
+        (r#"{"input":"hi"}"#, "missing field `model`"),
+        (
+            r#"{"model":"m","temperature":0.5}"#,
+            "missing field `input`",
+        ),
+        (
+            r#"{"input":"hi","temperature":0.5}"#,
+            "missing field `model`",
+        ),
+        (
+            r#"{"model":"m","input":"hi","bogus":1}"#,
+            "unknown field `bogus`",
+        ),
+        (
+            r#"{"bogus":1,"model":"m","input":"hi"}"#,
+            "unknown field `bogus`",
+        ),
+    ] {
+        let err = serde_json::from_str::<ResponsesRequest>(body)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(needle), "{body}: expected {needle}, got {err}");
+    }
+
+    // Sequence form writes directly in place with default tail fields omitted.
+    let seq_arr = json!([
+        null, null, "hello", null, null, null, null, "m", null, null, null, null, null, null, null,
+        0.5, null, null, null, null, null, null, null, null, 0, null, null, null, null, null, null,
+        null, null, null
+    ]);
+    let from_seq: ResponsesRequest = serde_json::from_value(seq_arr).unwrap();
+    assert_eq!(from_seq.model, "m");
+    assert!(matches!(from_seq.input, ResponseInput::Text(ref t) if t == "hello"));
+    assert_eq!(from_seq.temperature, Some(0.5));
+    assert_eq!(from_seq.top_k, -1);
+    assert_eq!(from_seq.repetition_penalty, 1.0);
 }

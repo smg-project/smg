@@ -142,13 +142,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::MutexGuard;
 use tracing::{info, warn};
 
 use crate::{
     identity::basic::{BasicWorker, StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
     metrics::writers::Metrics,
-    runtime::WorkerRuntime,
+    runtime::{LivenessGuard, WorkerRuntime},
     worker::WorkerStatus,
 };
 
@@ -569,18 +568,18 @@ fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
 /// KV batches and answers `GetLoads`, so only an outage demotion is signalled for promotion.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
     let state = worker.runtime_state();
-    let state = state.as_deref();
-    if let Some(state) = state {
+    let state_ref = state.as_deref();
+    if let Some(state) = state_ref {
         state.note_contact();
     }
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
+    if stall_reason_of(worker, state_ref) != Some(StallReason::Unreachable) {
         return;
     }
-    let liveness = state.map(WorkerRuntime::liveness_lock);
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
+    let liveness = state_ref.map(WorkerRuntime::liveness_lock);
+    if stall_reason_of(worker, state_ref) != Some(StallReason::Unreachable) {
         return;
     }
-    clear_unreachable(worker, state, "contact", true);
+    clear_unreachable(worker, state.as_ref(), "contact", true);
     drop(liveness);
     if matches!(
         worker.status(),
@@ -598,16 +597,16 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
 /// flapping engine's run a return to service.
 pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
     let state = worker.runtime_state();
-    let state = state.as_deref();
-    if let Some(state) = state {
+    let state_ref = state.as_deref();
+    if let Some(state) = state_ref {
         state.note_contact();
     }
     if worker.stall_reason() == Some(StallReason::Unreachable) {
-        let _liveness = state.map(WorkerRuntime::liveness_lock);
-        if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
+        let _liveness = state_ref.map(WorkerRuntime::liveness_lock);
+        if stall_reason_of(worker, state_ref) != Some(StallReason::Unreachable) {
             return;
         }
-        clear_unreachable(worker, state, "probe", true);
+        clear_unreachable(worker, state.as_ref(), "probe", true);
     }
 }
 
@@ -619,19 +618,19 @@ pub fn on_contact_failed(worker: &Arc<dyn Worker>, what: &'static str) {
 
 fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: Duration) {
     let state = worker.runtime_state();
-    let state = state.as_deref();
-    if let Some(state) = state {
+    let state_ref = state.as_deref();
+    if let Some(state) = state_ref {
         state.note_transport_failure();
     }
     if worker.stall_reason() == Some(StallReason::Unreachable) {
         return;
     }
-    let _liveness = state.map(WorkerRuntime::liveness_lock);
+    let _liveness = state_ref.map(WorkerRuntime::liveness_lock);
     if stalled(
-        state.map_or(Duration::ZERO, WorkerRuntime::contact_age),
+        state_ref.map_or(Duration::ZERO, WorkerRuntime::contact_age),
         stall,
     ) {
-        promote_unreachable(worker, state, what);
+        promote_unreachable(worker, state.as_ref(), what);
     }
 }
 
@@ -649,7 +648,7 @@ fn on_transport_failure_with(
 ) {
     let u = Some(StallReason::Unreachable);
     let state = worker.runtime_state();
-    let Some(s) = state.as_deref() else {
+    let Some(s) = state.as_ref() else {
         return set(worker, None, u, what);
     };
     let (_queued, contact_epoch) = s.begin_request_failure();
@@ -665,29 +664,29 @@ fn on_transport_failure_with(
     }
     publish_liveness(worker, s);
     if let Some(prev) = prev {
-        apply_stall(worker, Some(s), (prev, u), what, false);
+        apply_stall(worker, Some(s.as_ref()), (prev, u), what, false);
     }
 }
 
 /// Clears an `Unreachable` veto on an HTTP response head without resetting a breaker streak.
 pub fn on_response_head(worker: &Arc<dyn Worker>) {
     let state = worker.runtime_state();
-    let state = state.as_deref();
-    if let Some(s) = state {
+    let state_ref = state.as_deref();
+    if let Some(s) = state_ref {
         s.note_contact();
     }
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
+    if stall_reason_of(worker, state_ref) != Some(StallReason::Unreachable) {
         return;
     }
-    let _liveness = state.map(WorkerRuntime::liveness_lock);
-    clear_unreachable(worker, state, "response head", false);
+    let _liveness = state_ref.map(WorkerRuntime::liveness_lock);
+    clear_unreachable(worker, state.as_ref(), "response head", false);
 }
 
 pub(crate) fn expire_unreachable(
     w: &BasicWorker,
-    rt: &WorkerRuntime,
+    rt: &Arc<WorkerRuntime>,
     bounds: Option<(Duration, Duration)>,
-    held: Option<&MutexGuard<'_, ()>>,
+    held: Option<&LivenessGuard<'_>>,
 ) -> bool {
     use crate::identity::basic::ConnectionMode;
     let (stall, stale) = bounds.unwrap_or_else(|| {
@@ -713,31 +712,35 @@ pub(crate) fn expire_unreachable(
     if expired {
         info!(worker_url = %w.redacted_url(), cause = "re-entry", "Worker re-admitted by liveness");
         rt.note_admitted();
-        clear_stall_gauge(w.url(), Some(rt), StallReason::Unreachable);
+        clear_stall_gauge(w.url(), Some(rt.as_ref()), StallReason::Unreachable);
         w.publish_liveness_state(rt);
     }
     expired
 }
 
-fn promote_unreachable(w: &Arc<dyn Worker>, state: Option<&WorkerRuntime>, cause: &'static str) {
+fn promote_unreachable(
+    w: &Arc<dyn Worker>,
+    state: Option<&Arc<WorkerRuntime>>,
+    cause: &'static str,
+) {
     let u = Some(StallReason::Unreachable);
     let Some(s) = state else {
         return set(w, None, u, cause);
     };
     if let Some(prev) = s.promote_monitor_failure() {
         publish_liveness(w, s);
-        apply_stall(w, Some(s), (prev, u), cause, false);
+        apply_stall(w, Some(s.as_ref()), (prev, u), cause, false);
     }
 }
 
 fn clear_stall_gauge(url: &str, state: Option<&WorkerRuntime>, prev: StallReason) {
-    let _guard = state.map(WorkerRuntime::publish_lock);
+    let _guard = state.map(WorkerRuntime::stall_gauge_lock);
     if state.is_none_or(|s| s.stall_reason() != Some(prev)) {
         Metrics::set_worker_stalled(url, prev.as_str(), false);
     }
 }
 
-fn publish_liveness(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
+fn publish_liveness(worker: &Arc<dyn Worker>, state: &Arc<WorkerRuntime>) {
     if let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() {
         return basic.publish_liveness_state(state);
     }
@@ -745,7 +748,12 @@ fn publish_liveness(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
     state.mark_published_stale();
 }
 
-fn clear_unreachable(w: &Arc<dyn Worker>, s: Option<&WorkerRuntime>, cause: &str, reset: bool) {
+fn clear_unreachable(
+    w: &Arc<dyn Worker>,
+    s: Option<&Arc<WorkerRuntime>>,
+    cause: &str,
+    reset: bool,
+) {
     clear_veto(w, s, true, cause, reset);
 }
 
@@ -753,14 +761,20 @@ fn clear_unreachable(w: &Arc<dyn Worker>, s: Option<&WorkerRuntime>, cause: &str
 /// never erases a fresher failure timestamp.
 fn clear_veto(
     w: &Arc<dyn Worker>,
-    s: Option<&WorkerRuntime>,
+    s: Option<&Arc<WorkerRuntime>>,
     unreachable_only: bool,
     cause: &str,
     reset_breaker: bool,
 ) {
     if let Some(s) = s {
         if let Some((prev, req)) = s.clear_stall_for_contact(unreachable_only) {
-            apply_stall(w, Some(s), (Some(prev), None), cause, reset_breaker && !req);
+            apply_stall(
+                w,
+                Some(s.as_ref()),
+                (Some(prev), None),
+                cause,
+                reset_breaker && !req,
+            );
             publish_liveness(w, s);
         }
         return;
@@ -783,8 +797,8 @@ pub(crate) fn sweep_with(
     wedge: Duration,
     stale: Duration,
 ) {
-    let state = worker.runtime_state();
-    let state = state.as_deref();
+    let state_arc = worker.runtime_state();
+    let state = state_arc.as_deref();
     let liveness = state.map(WorkerRuntime::liveness_lock);
     let load = state.map_or(0, WorkerRuntime::tracked_load);
     let previous_load = state.map_or(0, |state| state.swap_load_sample(load));
@@ -798,7 +812,11 @@ pub(crate) fn sweep_with(
     );
     match worker.stall_reason() {
         Some(StallReason::Unreachable) => {
-            if let Some((b, s)) = worker.as_any().downcast_ref::<BasicWorker>().zip(state) {
+            if let Some((b, s)) = worker
+                .as_any()
+                .downcast_ref::<BasicWorker>()
+                .zip(state_arc.as_ref())
+            {
                 expire_unreachable(b, s, Some((stall, stale)), liveness.as_ref());
             } else if let Some((s, g)) = state.filter(|_| records_stopped).zip(liveness.as_ref()) {
                 s.try_expire_request_veto(None, stale, now_ms(), g);
@@ -807,7 +825,11 @@ pub(crate) fn sweep_with(
         }
         Some(StallReason::Wedged) => {
             if silent_after_failure {
-                promote_unreachable(worker, state, "silent since a transport failure");
+                promote_unreachable(
+                    worker,
+                    state_arc.as_ref(),
+                    "silent since a transport failure",
+                );
             } else if records_stopped {
                 set(
                     worker,
@@ -823,7 +845,11 @@ pub(crate) fn sweep_with(
         None => {}
     }
     if silent_after_failure {
-        promote_unreachable(worker, state, "silent since a transport failure");
+        promote_unreachable(
+            worker,
+            state_arc.as_ref(),
+            "silent since a transport failure",
+        );
         return;
     }
     if records_stopped {
@@ -856,13 +882,13 @@ pub(crate) fn sweep_with(
 /// the others of the same message.
 pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
     let state = worker.runtime_state();
-    let state = state.as_deref();
-    if let Some(state) = state {
+    let state_ref = state.as_deref();
+    if let Some(state) = state_ref {
         state.note_token_progress_at(now_ms);
     }
     if worker.stall_reason().is_some() {
-        let _liveness = state.map(WorkerRuntime::liveness_lock);
-        clear_veto(worker, state, false, "progress", true);
+        let _liveness = state_ref.map(WorkerRuntime::liveness_lock);
+        clear_veto(worker, state.as_ref(), false, "progress", true);
     }
 }
 
@@ -871,8 +897,10 @@ pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
 pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
     runtime.note_token_progress_at(now_ms);
     if runtime.stall_reason().is_some() {
+        let state = worker.runtime_state();
         let _liveness = runtime.liveness_lock();
-        clear_veto(worker, Some(runtime), false, "progress", true);
+        let matched = state.as_ref().filter(|s| std::ptr::eq(s.as_ref(), runtime));
+        clear_veto(worker, matched, false, "progress", true);
     }
 }
 
@@ -1142,7 +1170,7 @@ fn apply_stall(
                 contact_age_ms = u64::try_from(state.map_or(Duration::ZERO, WorkerRuntime::contact_age).as_millis()).unwrap_or(u64::MAX),
                 "Worker vetoed by liveness"
             );
-            let _guard = state.map(WorkerRuntime::publish_lock);
+            let _guard = state.map(WorkerRuntime::stall_gauge_lock);
             let cur = state.map_or(Some(reason), WorkerRuntime::stall_reason);
             if let Some(previous) = previous.filter(|previous| Some(*previous) != cur) {
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);

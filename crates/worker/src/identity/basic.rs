@@ -1196,14 +1196,15 @@ impl BasicWorker {
     }
 
     #[inline]
-    fn breaker_state(&self, rt: &WorkerRuntime) -> CircuitState {
+    fn breaker_state(&self, rt: &Arc<WorkerRuntime>) -> CircuitState {
         let breaker = self.circuit_breaker.load();
         let state = breaker.peek_state();
         if state == CircuitState::Open {
             return self.breaker_state_when_open(rt, breaker);
         }
         drop(breaker);
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
+        {
             self.publish_state_under(rt, false);
         }
         state
@@ -1215,7 +1216,7 @@ impl BasicWorker {
     #[inline(never)]
     fn breaker_state_when_open(
         &self,
-        rt: &WorkerRuntime,
+        rt: &Arc<WorkerRuntime>,
         breaker: Guard<Arc<CircuitBreaker>>,
     ) -> CircuitState {
         if breaker.open_window_left().is_some() {
@@ -1225,7 +1226,9 @@ impl BasicWorker {
         let (state, transitioned) = breaker.state_with_transition();
         drop((breaker, guard));
         if transitioned
-            || (state != CircuitState::Open && rt.published_state() & BREAKER_OPEN_BIT != 0)
+            || (state != CircuitState::Open
+                && rt.published_state() & BREAKER_OPEN_BIT != 0
+                && !self.superseded.load(Ordering::Acquire))
         {
             self.publish_state_under(rt, false);
         }
@@ -1235,29 +1238,41 @@ impl BasicWorker {
     // Kept out of line so `routing_state` and `is_available` do not spill registers on the
     // `AVAILABLE_CODE` fast path.
     #[inline(never)]
-    fn breaker_allows(&self, rt: &WorkerRuntime) -> bool {
+    fn breaker_allows(&self, rt: &Arc<WorkerRuntime>) -> bool {
         self.breaker_state(rt) != CircuitState::Open
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
     /// every fact that moved.
-    fn publish_state_under(&self, rt: &WorkerRuntime, forget_previous: bool) {
-        let _publish = rt.publish_lock();
+    fn publish_state_under(&self, rt: &Arc<WorkerRuntime>, forget_previous: bool) {
+        let notify = {
+            let _publish = rt.publish_lock();
+            self.publish_state_locked(rt, forget_previous)
+        };
+        rt.notify_or_defer_readiness(usize::from(notify));
+    }
+
+    fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
         if self.superseded.load(Ordering::Acquire) {
-            rt.mark_published_stale();
-            return;
+            return rt
+                .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
+                .1;
         }
         if forget_previous {
-            rt.swap_published_state(0);
+            let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
         }
+        let status = rt.status();
         let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
         let (overloaded, stall) = rt.veto_snapshot();
-        let index = routing_state_series(rt.status(), overloaded, stall, circuit_open);
+        let index = routing_state_series(status, overloaded, stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
-        let previous = rt.swap_published_state(code) & SERIES_MASK;
+        let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
+        let (prev, notify) =
+            rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
+        let previous = prev & SERIES_MASK;
         if previous == series {
-            return;
+            return notify;
         }
         let (state, reason) = ROUTING_STATE_SERIES[index];
         Metrics::set_worker_state(self.url(), state, reason, true);
@@ -1265,6 +1280,7 @@ impl BasicWorker {
             let (state, reason) = ROUTING_STATE_SERIES[left];
             Metrics::set_worker_state(self.url(), state, reason, false);
         }
+        notify
     }
 
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
@@ -1359,19 +1375,28 @@ impl BasicWorker {
         self.publish_state_under(&self.runtime.load(), false);
     }
 
-    pub(crate) fn publish_liveness_state(&self, rt: &WorkerRuntime) {
+    pub(crate) fn publish_liveness_state(&self, rt: &Arc<WorkerRuntime>) {
         self.publish_state_under(rt, false);
         self.signal_liveness();
     }
 
-    fn veto_state(&self, rt: &WorkerRuntime) -> (bool, bool) {
-        let mut v = rt.veto_snapshot();
-        if v.1 == Some(StallReason::Unreachable)
-            && liveness::expire_unreachable(self, rt, None, None)
-        {
-            v = rt.veto_snapshot();
+    #[inline(always)]
+    fn veto_state(&self, rt: &Arc<WorkerRuntime>) -> (bool, bool) {
+        let v = rt.veto_snapshot();
+        if v.1 == Some(StallReason::Unreachable) {
+            return self.veto_state_unreachable(rt, v.0);
         }
         (v.0, v.1.is_some())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn veto_state_unreachable(&self, rt: &Arc<WorkerRuntime>, overloaded: bool) -> (bool, bool) {
+        if liveness::expire_unreachable(self, rt, None, None) {
+            let v = rt.veto_snapshot();
+            return (v.0, v.1.is_some());
+        }
+        (overloaded, true)
     }
 
     fn write_breaker<R>(&self, guard: bool, f: impl FnOnce() -> R) -> R {
@@ -1380,35 +1405,61 @@ impl BasicWorker {
         f()
     }
 
-    /// Routing-fact writers guard mutations with `routing_seq`. Re-reading status, breaker, and
-    /// veto plus that sequence rules out handoffs; bounded retries fall back to `can_execute = false`.
-    #[cold]
-    fn routing_state_slow(&self, rt: &WorkerRuntime) -> RoutingState {
-        self.routing_state_slow_with(rt, || {})
+    /// Routing-fact writers guard mutations with `routing_seq`; validating that sequence once rules
+    /// out torn handoffs without re-loading the breaker, and cold retries fall back conservatively.
+    #[inline(never)]
+    fn routing_state_slow(&self, rt: &Arc<WorkerRuntime>) -> RoutingState {
+        let seq = rt.routing_seq();
+        let healthy = rt.status() == WorkerStatus::Ready;
+        let can_execute = self.breaker_state(rt) != CircuitState::Open;
+        let (overloaded, stalled) = self.veto_state(rt);
+        if healthy && can_execute && !rt.routing_seq_stable(seq) {
+            return self.routing_state_slow_retry(rt);
+        }
+        RoutingState {
+            healthy,
+            can_execute,
+            load: rt.load(),
+            processed: rt.processed_requests(),
+            overloaded,
+            stalled,
+        }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn routing_state_slow_retry(&self, rt: &Arc<WorkerRuntime>) -> RoutingState {
+        self.routing_state_slow_with_attempts(rt, 3, || {})
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     fn routing_state_slow_with(
         &self,
-        rt: &WorkerRuntime,
+        rt: &Arc<WorkerRuntime>,
+        on_check: impl FnMut(),
+    ) -> RoutingState {
+        self.routing_state_slow_with_attempts(rt, 4, on_check)
+    }
+
+    #[inline(always)]
+    fn routing_state_slow_with_attempts(
+        &self,
+        rt: &Arc<WorkerRuntime>,
+        attempts: usize,
         mut on_check: impl FnMut(),
     ) -> RoutingState {
         let (mut healthy, mut can_execute, mut overloaded, mut stalled) = Default::default();
-        for _ in 0..4 {
+        for _ in 0..attempts {
             let seq = rt.routing_seq();
             healthy = rt.status() == WorkerStatus::Ready;
-            can_execute = self.breaker_allows(rt);
+            can_execute = self.breaker_state(rt) != CircuitState::Open;
             (overloaded, stalled) = self.veto_state(rt);
             if !(healthy && can_execute) {
                 break;
             }
             on_check();
-            let (o2, s2) = rt.veto_snapshot();
-            if rt.status() == WorkerStatus::Ready
-                && self.circuit_breaker.load().peek_state() != CircuitState::Open
-                && (o2, s2.is_some()) == (overloaded, stalled)
-                && rt.routing_seq_stable(seq)
-            {
+            if rt.routing_seq_stable(seq) {
                 break;
             }
             can_execute = false;
@@ -1872,7 +1923,8 @@ impl Worker for BasicWorker {
         }
         breaker.clear_failure_streak();
         let rt = self.runtime.load();
-        if rt.published_state() & BREAKER_OPEN_BIT != 0 {
+        if rt.published_state() & BREAKER_OPEN_BIT != 0 && !self.superseded.load(Ordering::Acquire)
+        {
             self.publish_state_under(&rt, false);
         }
         false
