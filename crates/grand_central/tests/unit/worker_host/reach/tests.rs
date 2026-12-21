@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering;
 use std::{
     ptr,
     sync::{Arc, Barrier},
@@ -288,4 +290,27 @@ fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
     assert!(!local(9, both).stands_in_for(any(WireModes::NONE), me));
     assert!(any(HTTP).stands_in_for(local(7, HTTP), me));
     assert!(any(HTTP).stands_in_for(local(9, HTTP), me));
+}
+
+#[cfg(feature = "controller")]
+impl ListReach {
+    pub(crate) fn walks(&self) -> u64 {
+        self.walks.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn local_cache_stats(&self) -> (usize, usize) {
+        self.local.as_ref().map_or((0, 0), |local| {
+            let table = local.owned.read();
+            (table.entries.len(), table.places)
+        })
+    }
+
+    pub(crate) fn with_local_bounds(self, max_entries: usize, max_places: usize) -> Self {
+        if let Some(local) = &self.local {
+            let mut table = local.owned.write();
+            table.max_entries = max_entries;
+            table.max_places = max_places;
+        }
+        self
+    }
 }

@@ -1,5 +1,6 @@
 use std::{
-    sync::Arc,
+    ptr,
+    sync::{Arc, Barrier},
     time::{Duration, Instant},
 };
 
@@ -354,18 +355,21 @@ fn measure_one_ask() {
         "past" => return measure_round(workers, asks, 2, (JOINS + 1, Turn::None)),
         _ => {}
     }
-    let reach = ListReach::new((0..workers).map(|at| {
-        if form == "wires" && at % 3 == 2 {
-            any(GRPC)
-        } else {
-            any(HTTP)
-        }
+    let reach = ListReach::new((0..workers).map(|at| match form {
+        "wires" if at % 3 == 2 => any(GRPC),
+        "local-owner" | "local-foreign" if at % 3 == 2 => local(OTHER, HTTP),
+        "local-owner" | "local-foreign" if at % 3 == 1 => local(ASKER, HTTP),
+        _ => any(HTTP),
     }));
     let vetoed = if form == "vetoed" { 4 } else { 0 };
     let vetoes: Vec<StandingVeto> = (0..vetoed)
         .map(|place| StandingVeto { place, held: false })
         .collect();
-    let asking = stating(ASKER, HTTP);
+    let asking = match form {
+        "local-owner" => plain(ASKER),
+        "local-foreign" => plain(GatewayId(3)),
+        _ => stating(ASKER, HTTP),
+    };
     let mut buffers = GatewayPlaces::default();
     let mut read = 0;
     for _ in 0..asks {
@@ -375,6 +379,341 @@ fn measure_one_ask() {
         }
     }
     assert_eq!(std::hint::black_box(read) % asks.max(1), 0);
+}
+
+#[test]
+fn repeated_wire_filter_reuses_the_lists_cached_places() {
+    let reach = ListReach::new([any(HTTP), any(GRPC), any(HTTP), any(HTTP.union(GRPC))]);
+    let (mut first, mut second) = (GatewayPlaces::default(), GatewayPlaces::default());
+    let Taken::Held(a) = first.taken(&reach, stating(ASKER, HTTP), std::iter::empty()) else {
+        panic!("expected narrowed places");
+    };
+    let Taken::Held(b) = second.taken(&reach, stating(OTHER, HTTP), std::iter::empty()) else {
+        panic!("expected narrowed places");
+    };
+    let (a, b) = (a.places.expect("narrowed"), b.places.expect("narrowed"));
+    assert_eq!(a, &[0, 2, 3]);
+    assert_eq!(b, &[0, 2, 3]);
+    assert!(
+        ptr::eq(a.as_ptr(), b.as_ptr()),
+        "repeated wire-filtered asks must borrow the cached list projection"
+    );
+    assert_eq!(first.undialed(), 1);
+    assert_eq!(second.undialed(), 1);
+    assert_eq!(reach.walks(), 1);
+
+    for id in 10..510 {
+        let taken = first.taken(&reach, stating(GatewayId(id), HTTP), std::iter::empty());
+        assert_eq!(Answer::from(taken), held(Some(&[0, 2, 3]), &[], &[]));
+        assert_eq!(first.undialed(), 1);
+    }
+    assert_eq!(reach.walks(), 1, "gateway churn adds no wire-cache walk");
+    assert_eq!(
+        Answer::from(first.taken(&reach, none_of(stating(ASKER, HTTP)), std::iter::empty())),
+        Answer::Emptied(SUBSET_HINT)
+    );
+    assert_eq!(first.undialed(), 0);
+    assert_eq!(reach.walks(), 1, "subset_hint=0 stays O(1) without walking");
+}
+
+#[test]
+fn repeated_host_local_filter_reuses_cached_places_for_owner_and_foreign() {
+    let reach = ListReach::new([
+        any(HTTP),
+        local(OTHER, HTTP),
+        local(ASKER, HTTP),
+        any(GRPC),
+        any(HTTP),
+    ]);
+    let (mut first, mut second) = (GatewayPlaces::default(), GatewayPlaces::default());
+    let Taken::Held(owner_a) = first.taken(&reach, plain(ASKER), std::iter::empty()) else {
+        panic!("expected owner places");
+    };
+    let Taken::Held(owner_b) = second.taken(&reach, plain(ASKER), std::iter::empty()) else {
+        panic!("expected owner places");
+    };
+    let (owner_a, owner_b) = (
+        owner_a.places.expect("narrowed owner"),
+        owner_b.places.expect("narrowed owner"),
+    );
+    assert_eq!(owner_a, &[0, 2, 3, 4]);
+    assert!(
+        ptr::eq(owner_a.as_ptr(), owner_b.as_ptr()),
+        "repeated owner asks must reuse the cached list projection"
+    );
+    assert_eq!(reach.walks(), 1);
+
+    for _ in 0..100 {
+        let taken = first.taken(&reach, plain(ASKER), std::iter::empty());
+        assert_eq!(Answer::from(taken), held(Some(&[0, 2, 3, 4]), &[], &[]));
+    }
+    assert_eq!(reach.walks(), 1);
+
+    let Taken::Held(foreign_a) = first.taken(&reach, plain(GatewayId(3)), std::iter::empty())
+    else {
+        panic!("expected foreign places");
+    };
+    let Taken::Held(foreign_b) = second.taken(&reach, plain(GatewayId(99)), std::iter::empty())
+    else {
+        panic!("expected foreign places");
+    };
+    let (foreign_a, foreign_b) = (
+        foreign_a.places.expect("narrowed foreign"),
+        foreign_b.places.expect("narrowed foreign"),
+    );
+    assert_eq!(foreign_a, &[0, 3, 4]);
+    assert!(
+        ptr::eq(foreign_a.as_ptr(), foreign_b.as_ptr()),
+        "foreign gateways must share one cached projection"
+    );
+    assert_eq!(reach.walks(), 2);
+
+    for id in 100..1_100 {
+        let taken = first.taken(&reach, plain(GatewayId(id)), std::iter::empty());
+        assert_eq!(Answer::from(taken), held(Some(&[0, 3, 4]), &[], &[]));
+    }
+    assert_eq!(reach.walks(), 2, "foreign gateway churn adds no walks");
+    assert_eq!(reach.local_cache_stats(), (1, 4));
+
+    let emptied = first.taken(&reach, stating(ASKER, WireModes::ZMQ), std::iter::empty());
+    assert_eq!(Answer::from(emptied), Answer::Emptied(WIRES));
+    assert_eq!(first.undialed(), 4);
+    let emptied_again = second.taken(&reach, stating(ASKER, WireModes::ZMQ), std::iter::empty());
+    assert_eq!(Answer::from(emptied_again), Answer::Emptied(WIRES));
+    assert_eq!(second.undialed(), 4);
+    assert_eq!(reach.walks(), 3);
+
+    let vetoes = [
+        StandingVeto {
+            place: 1,
+            held: true,
+        },
+        StandingVeto {
+            place: 2,
+            held: false,
+        },
+        StandingVeto {
+            place: 3,
+            held: true,
+        },
+    ];
+    let narrowed = first.taken(&reach, stating(ASKER, HTTP), vetoes.into_iter());
+    assert_eq!(Answer::from(narrowed), held(Some(&[0, 2, 4]), &[2], &[]));
+    assert_eq!(first.undialed(), 1);
+}
+
+#[test]
+fn generation_change_rebuilds_cache_and_drops_old_generation() {
+    let store = MemoryStore::new();
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let upsert = |n: u32, reach: Reach| {
+        let key = format!("http://worker-{n}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            wire_modes: reach.wires,
+            reachable_from: reach.from,
+            ..WorkerFacts::default()
+        };
+        objects
+            .upsert(&store, facts, Registrant::Control)
+            .expect("the store takes the write");
+    };
+    upsert(0, any(HTTP));
+    upsert(1, any(GRPC));
+    upsert(2, local(ASKER, HTTP));
+
+    let gen1 = objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("generation 1");
+    let weak_gen1 = Arc::downgrade(&gen1);
+    let mut buffers = GatewayPlaces::default();
+    let reach1 = objects.reach(&gen1, Role::Single);
+    let expected_gen1: Vec<u32> = (0_u32..)
+        .zip(objects.lent(&gen1, Role::Single).workers.iter())
+        .filter(|(_, worker)| !worker.url().ends_with("worker-1:8000"))
+        .map(|(place, _)| place)
+        .collect();
+    let ptr1 = {
+        let Taken::Held(h) = buffers.taken(reach1, stating(ASKER, HTTP), std::iter::empty()) else {
+            panic!("expected narrowed gen1");
+        };
+        let slice = h.places.expect("narrowed");
+        assert_eq!(slice, expected_gen1.as_slice());
+        slice.as_ptr()
+    };
+    for _ in 0..20 {
+        let Taken::Held(h) = buffers.taken(reach1, stating(ASKER, HTTP), std::iter::empty()) else {
+            panic!("expected cached gen1");
+        };
+        assert_eq!(h.places.expect("narrowed").as_ptr(), ptr1);
+    }
+    assert_eq!(reach1.walks(), 1);
+
+    // Worker 1 switches from gRPC to HTTP, publishing generation 2.
+    upsert(1, any(HTTP));
+    let gen2 = objects
+        .registry()
+        .model_generation(MODEL)
+        .expect("generation 2");
+    assert!(!Arc::ptr_eq(&gen1, &gen2));
+    let reach2 = objects.reach(&gen2, Role::Single);
+    let Taken::Held(h2) = buffers.taken(reach2, stating(ASKER, HTTP), std::iter::empty()) else {
+        panic!("expected whole gen2 for owner");
+    };
+    assert_eq!(h2.places, None, "owner now takes every worker in gen2");
+    assert_eq!(buffers.undialed(), 0);
+    assert_eq!(reach2.walks(), 1);
+
+    let expected_foreign: Vec<u32> = (0_u32..)
+        .zip(objects.lent(&gen2, Role::Single).workers.iter())
+        .filter(|(_, worker)| !worker.url().ends_with("worker-2:8000"))
+        .map(|(place, _)| place)
+        .collect();
+    assert_eq!(expected_foreign.len(), 2);
+    let Taken::Held(f2) = buffers.taken(reach2, stating(OTHER, HTTP), std::iter::empty()) else {
+        panic!("expected foreign gen2");
+    };
+    assert_eq!(f2.places, Some(expected_foreign.as_slice()));
+    assert_eq!(reach2.walks(), 2);
+    for _ in 0..20 {
+        let _ = buffers.taken(reach2, stating(ASKER, HTTP), std::iter::empty());
+        let _ = buffers.taken(reach2, stating(OTHER, HTTP), std::iter::empty());
+    }
+    assert_eq!(reach2.walks(), 2);
+
+    drop(gen1);
+    assert!(
+        weak_gen1.upgrade().is_none(),
+        "old generation and its reach cache drop automatically"
+    );
+}
+
+#[test]
+fn local_cache_bounds_entries_and_places_under_owner_churn() {
+    let mut workers = vec![any(HTTP), any(GRPC)];
+    for gw in 1..=16_u64 {
+        workers.push(local(GatewayId(gw), HTTP));
+    }
+    let reach = ListReach::new(workers).with_local_bounds(4, 10);
+    let mut buffers = GatewayPlaces::default();
+
+    for round in 0..3 {
+        for gw in 1..=16_u64 {
+            let taken = buffers.taken(&reach, stating(GatewayId(gw), HTTP), std::iter::empty());
+            let expected = [0, u32::try_from(gw + 1).expect("fits u32")];
+            assert_eq!(
+                Answer::from(taken),
+                held(Some(&expected), &[], &[]),
+                "round {round} gw {gw}"
+            );
+            assert_eq!(buffers.undialed(), 1);
+            let (entries, places) = reach.local_cache_stats();
+            assert!(entries <= 4, "entries {entries} exceeded cap 4");
+            assert!(places <= 10, "places {places} exceeded cap 10");
+        }
+    }
+
+    let walks_before = reach.walks();
+    for _ in 0..50 {
+        let taken = buffers.taken(&reach, stating(GatewayId(16), HTTP), std::iter::empty());
+        assert_eq!(Answer::from(taken), held(Some(&[0, 17]), &[], &[]));
+    }
+    assert_eq!(
+        reach.walks(),
+        walks_before,
+        "cached owner stays hot with zero extra walks"
+    );
+
+    // An entry wider than max_places is answered uncached without disturbing existing entries.
+    let tight = ListReach::new([
+        any(HTTP),
+        any(HTTP),
+        any(HTTP),
+        local(ASKER, HTTP),
+        local(OTHER, HTTP),
+    ])
+    .with_local_bounds(4, 2);
+    let taken = buffers.taken(&tight, plain(ASKER), std::iter::empty());
+    assert_eq!(Answer::from(taken), held(Some(&[0, 1, 2, 3]), &[], &[]));
+    assert_eq!(tight.local_cache_stats(), (0, 0));
+}
+
+#[test]
+fn concurrent_callers_share_and_evict_cached_projections_safely() {
+    let mixed = Arc::new(ListReach::new((0..64).map(|at| {
+        if at % 3 == 0 {
+            any(GRPC)
+        } else {
+            any(HTTP)
+        }
+    })));
+    let expected_http: Vec<u32> = (0_u32..64).filter(|at| at % 3 != 0).collect();
+    let expected_grpc: Vec<u32> = (0_u32..64).filter(|at| at % 3 == 0).collect();
+    let start = Arc::new(Barrier::new(8));
+    std::thread::scope(|scope| {
+        for tid in 0..8_u64 {
+            let reach = Arc::clone(&mixed);
+            let start = Arc::clone(&start);
+            let expected_http = &expected_http;
+            let expected_grpc = &expected_grpc;
+            scope.spawn(move || {
+                let mut buffers = GatewayPlaces::default();
+                start.wait();
+                for iter_idx in 0..200_u64 {
+                    let gw = GatewayId(1 + ((tid + iter_idx) % 64));
+                    let (wires, want, undialed) = if (tid + iter_idx) % 2 == 0 {
+                        (HTTP, expected_http.as_slice(), expected_grpc.len() as u64)
+                    } else {
+                        (GRPC, expected_grpc.as_slice(), expected_http.len() as u64)
+                    };
+                    let taken = buffers.taken(&reach, stating(gw, wires), std::iter::empty());
+                    assert_eq!(Answer::from(taken), held(Some(want), &[], &[]));
+                    assert_eq!(buffers.undialed(), undialed);
+                }
+            });
+        }
+    });
+    assert_eq!(
+        mixed.walks(),
+        2,
+        "concurrent mixed-wire callers compute each mask once"
+    );
+
+    let mut local_workers = vec![any(HTTP), any(GRPC)];
+    for gw in 1..=12_u64 {
+        local_workers.push(local(GatewayId(gw), HTTP));
+    }
+    let local_reach = Arc::new(ListReach::new(local_workers).with_local_bounds(6, 24));
+    let start = Arc::new(Barrier::new(8));
+    std::thread::scope(|scope| {
+        for tid in 0..8_u64 {
+            let reach = Arc::clone(&local_reach);
+            let start = Arc::clone(&start);
+            scope.spawn(move || {
+                let mut buffers = GatewayPlaces::default();
+                start.wait();
+                for step in 0..200_u64 {
+                    let gw = GatewayId(1 + ((tid * 7 + step) % 20));
+                    let taken = buffers.taken(&reach, stating(gw, HTTP), std::iter::empty());
+                    if gw.0 <= 12 {
+                        let expected = [0, u32::try_from(gw.0 + 1).expect("fits u32")];
+                        assert_eq!(Answer::from(taken), held(Some(&expected), &[], &[]));
+                    } else {
+                        assert_eq!(Answer::from(taken), held(Some(&[0]), &[], &[]));
+                    }
+                    assert_eq!(buffers.undialed(), 1);
+                }
+            });
+        }
+    });
+    let (entries, places) = local_reach.local_cache_stats();
+    assert!(entries <= 6 && places <= 24);
 }
 
 #[derive(Clone, Copy)]
@@ -395,7 +734,7 @@ impl Road {
     fn taken<'a>(
         self,
         (buffers, joins): (&'a mut GatewayPlaces, &mut Joins),
-        (list, reach): (Listed<'_>, &ListReach),
+        (list, reach): (Listed<'_>, &'a ListReach),
         asking: Asking,
         vetoes: GatewayVetoes<'_>,
         now: Instant,

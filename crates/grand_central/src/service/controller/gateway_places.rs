@@ -21,7 +21,10 @@ use crate::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
         GatewayId,
     },
-    worker_host::{reach::ListReach, Members},
+    worker_host::{
+        reach::{ListReach, Projection},
+        Members,
+    },
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -59,7 +62,7 @@ pub(crate) struct Held<'a> {
 
 #[derive(Debug, Default)]
 pub(crate) struct GatewayPlaces {
-    places: Vec<u32>,
+    cached: Option<Projection>,
     stalled: Vec<u32>,
     held: Vec<u32>,
     undialed: u64,
@@ -68,35 +71,41 @@ pub(crate) struct GatewayPlaces {
 impl GatewayPlaces {
     pub(crate) fn taken<'a>(
         &'a mut self,
-        reach: &ListReach,
+        reach: &'a ListReach,
         asking: Asking,
         vetoes: impl Iterator<Item = StandingVeto>,
     ) -> Taken<'a> {
-        self.places.clear();
+        self.cached = None;
         self.stalled.clear();
         self.held.clear();
         self.undialed = 0;
-        let mut narrowed = false;
-        if asking.subset == Some(0) || !reach.whole(asking.wires) {
-            let dialed = reach.append_places(asking.gateway, asking.wires, &mut self.places);
-            if dialed == 0 {
-                return Taken::Unreached;
-            }
-            // A hint of 0 takes every worker ahead of the wires: they have none to take.
-            if asking.subset == Some(0) {
-                return Taken::Emptied(SUBSET_HINT);
-            }
-            self.undialed = (dialed - self.places.len()) as u64;
-            if self.places.is_empty() {
-                return Taken::Emptied(WIRES);
-            }
-            // The list's host-local workers can all be the asking
-            // gateway's own: it then takes every place, and states none.
-            narrowed = self.places.len() != reach.worker_count();
+        if asking.subset == Some(0) {
+            return if reach.dials_any(asking.gateway) {
+                Taken::Emptied(SUBSET_HINT)
+            } else {
+                Taken::Unreached
+            };
         }
+        let places = if reach.whole(asking.wires) {
+            None
+        } else {
+            match reach.project(asking.gateway, asking.wires, &mut self.cached) {
+                Projection::Unreached => return Taken::Unreached,
+                &Projection::Emptied(undialed) => {
+                    self.undialed = undialed;
+                    return Taken::Emptied(WIRES);
+                }
+                Projection::Whole => None,
+                Projection::Narrowed(places, undialed) => {
+                    self.undialed = *undialed;
+                    Some(&**places)
+                }
+            }
+        };
+        let narrowed = places.is_some();
         vetoes.for_each(|StandingVeto { place, held }| {
             debug_assert!((place as usize) < reach.worker_count(), "of the list");
-            if narrowed && self.places.binary_search(&place).is_err() {
+            if narrowed && !reach.takes(place, asking.gateway, asking.wires) {
                 return;
             }
             self.stalled.push(place);
@@ -108,7 +117,7 @@ impl GatewayPlaces {
         self.stalled.sort_unstable();
         self.held.sort_unstable();
         Taken::Held(Held {
-            places: narrowed.then_some(self.places.as_slice()),
+            places,
             stalled: &self.stalled,
             held: &self.held,
         })
@@ -118,7 +127,7 @@ impl GatewayPlaces {
     pub(crate) fn taken_under<'a>(
         &'a mut self,
         joins: &mut Joins,
-        reach: &ListReach,
+        reach: &'a ListReach,
         asking: Asking,
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
@@ -137,7 +146,7 @@ impl GatewayPlaces {
     /// ask would make its join again.
     #[cold]
     #[inline(never)]
-    fn taken_with_no_ids<'a>(&'a mut self, reach: &ListReach, asking: Asking) -> Taken<'a> {
+    fn taken_with_no_ids<'a>(&'a mut self, reach: &'a ListReach, asking: Asking) -> Taken<'a> {
         self.taken(reach, asking, std::iter::empty())
     }
 
@@ -145,7 +154,7 @@ impl GatewayPlaces {
     fn remembered<'a>(
         &'a mut self,
         joins: &mut Joins,
-        reach: &ListReach,
+        reach: &'a ListReach,
         asking: Asking,
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,

@@ -559,7 +559,7 @@ fn taken_of<'a>(
     places: &'a mut GatewayPlaces,
     joins: &mut Joins,
     leaving: Option<Leaving<'_>>,
-    (reach, records): (&ListReach, &PoolRecords),
+    (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
 ) -> Taken<'a> {
@@ -581,7 +581,7 @@ fn taken_of<'a>(
 fn taken_of_members<'a>(
     places: &'a mut GatewayPlaces,
     (store, world): Leaving<'_>,
-    (reach, records): (&ListReach, &PoolRecords),
+    (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
