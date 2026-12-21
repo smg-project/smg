@@ -22,7 +22,7 @@ use super::{
 use crate::snapshot::{SnapshotNode, TreeSnapshot};
 
 type NodeRef = Arc<Node>;
-type NodeHead = (NodeText, TenantMap<u64>, bool);
+type NodeHead = (NodeText, TenantMap<u64>);
 
 const ROOT_SHARD_COUNT: usize = 32;
 const NODE_SHARD_COUNT: usize = 2;
@@ -225,7 +225,6 @@ impl NodeText {
         self.as_str().chars().next()
     }
 
-    #[inline(always)]
     fn try_snapshot(&self, parent: Option<&AtomicUsize>) -> Option<Span<'_>> {
         let ver = self.version.load(Ordering::Acquire);
         let base = self.base.load(Ordering::Relaxed);
@@ -242,7 +241,6 @@ impl NodeText {
     }
 
     #[cold]
-    #[inline(never)]
     fn retry(&self, parent: Option<&AtomicUsize>) -> Span<'_> {
         #[cfg(test)]
         note_snapshot_retry();
@@ -764,11 +762,10 @@ impl Tree {
                     let remaining_char_count = remaining.chars().count();
                     let epoch = get_epoch();
 
-                    let buf = Arc::from(remaining);
-                    let text = NodeText::from_buf(buf, 0, remaining.len(), remaining_char_count);
+                    let b = Arc::from(remaining);
                     let new_node = Arc::new(Node {
                         children: new_children_map(),
-                        text,
+                        text: NodeText::from_buf(b, 0, remaining.len(), remaining_char_count),
                         tenant_last_access_time: new_tenant_map(),
                         parent: RwLock::new(Some(Arc::downgrade(&prev))),
                         parent_ptr: AtomicUsize::new(Arc::as_ptr(&prev) as usize),
@@ -1541,7 +1538,7 @@ impl Tree {
     /// Ownership is removed and the length read under `text.write_lock`, so a concurrent split
     /// cannot leave the count off by the prefix.
     fn remove_tenant_from_node(&self, node: &NodeRef, tenant_id: &TenantId) -> usize {
-        let _wguard = node.text.write_guard();
+        let (_wguard, text) = (node.text.write_guard(), &node.text);
         let removed = if Arc::ptr_eq(node, &self.root) {
             node.tenant_last_access_time
                 .remove_if(tenant_id.as_ref(), |key, _| {
@@ -1555,7 +1552,7 @@ impl Tree {
         if !removed {
             return 0;
         }
-        node.text.char_count() + self.weight_of(node)
+        text.char_count() + self.weight_of(node)
     }
 
     /// A tenant's share of [`Self::total_char_size`].
@@ -1796,11 +1793,11 @@ fn path_from_root_status(
         let merge_epoch_before = merge_epoch.load(Ordering::Acquire);
         let merge_idle_before = active_merges.load(Ordering::Acquire) == 0;
         let (first_char, parent) = {
-            let _g = current.text.write_guard();
+            let (_g, text) = (current.text.write_guard(), &current.text);
             let Some(parent) = current.parent.read().as_ref().and_then(Weak::upgrade) else {
                 return PathLookup::Detached;
             };
-            let Some(first_char) = current.text.first_char() else {
+            let Some(first_char) = text.first_char() else {
                 return PathLookup::Detached;
             };
             (first_char, parent)
@@ -2256,7 +2253,7 @@ impl Tree {
             return;
         }
         let remote_tree = Tree::from_snapshot(snapshot);
-        self.merge_detached(&remote_tree.root);
+        self.merge_tree(&remote_tree);
     }
 
     /// Merge another tree into this tree.
@@ -2265,12 +2262,10 @@ impl Tree {
     /// (remote wins on newer epoch) and reconciles children using the
     /// three-case edge comparison.
     pub fn merge_tree(&self, remote: &Tree) {
-        if !std::ptr::eq(self, remote) {
-            self.merge_detached(&Self::clone_subtree(&remote.root, None));
+        if std::ptr::eq(self, remote) {
+            return;
         }
-    }
-
-    fn merge_detached(&self, remote: &NodeRef) {
+        let remote = Self::clone_subtree(&remote.root, None);
         self.active_merges.fetch_add(1, Ordering::AcqRel);
         self.merge_epoch.fetch_add(1, Ordering::Release);
         let _guard = MergeEpochGuard {
@@ -2279,7 +2274,7 @@ impl Tree {
         };
         let rt = &remote.tenant_last_access_time;
         self.merge_remote_tenants(&self.root, rt, || self.root.text.char_count());
-        self.merge_nodes(&self.root, remote);
+        self.merge_nodes(&self.root, &remote);
     }
 
     fn merge_nodes(&self, local: &NodeRef, remote: &NodeRef) {
@@ -2481,6 +2476,8 @@ impl Tree {
         }
     }
 
+    const CLONE_RECAPTURES: u8 = 4;
+
     /// Deep clone a subtree, setting parent pointers correctly.
     fn clone_subtree(node: &NodeRef, parent: Option<&NodeRef>) -> NodeRef {
         let text = NodeText::new(node.text.as_str());
@@ -2490,11 +2487,10 @@ impl Tree {
     /// Deep clone a subtree whose root carries `text`, refreshing descendant tenants present on
     /// `node` and recapturing any child edge replaced or evicted since capture.
     fn clone_subtree_as(node: &NodeRef, text: NodeText, parent: Option<&NodeRef>) -> NodeRef {
-        let h = (text, node.tenant_last_access_time.clone(), false);
-        Self::clone_head(node, h, parent)
+        Self::clone_head(node, (text, node.tenant_last_access_time.clone()), parent).0
     }
 
-    fn clone_head(node: &NodeRef, head: NodeHead, parent: Option<&NodeRef>) -> NodeRef {
+    fn clone_head(node: &NodeRef, head: NodeHead, parent: Option<&NodeRef>) -> (NodeRef, bool) {
         let new_node = Arc::new(Node {
             children: new_children_map(),
             text: head.0,
@@ -2510,37 +2506,48 @@ impl Tree {
         let ok = |t: &TenantKey| {
             m.contains_key(t) || n.get(t).is_some_and(|v| m.insert(t.clone(), *v).is_none())
         };
-        let ch = &node.children;
+        let (ch, mut pruned) = (&node.children, false);
         for (k, mut edge) in Vec::from_iter(ch.iter().map(|e| (*e.key(), Some(Self::snap(&e))))) {
-            let (mut tries, mut prune) = (0..4u8, head.2);
+            let (mut tries, mut prune) = (0..Self::CLONE_RECAPTURES, false);
             while let Some((child, h)) = edge.take() {
-                let c = Self::clone_head(&child, (h.0, h.1, prune), Some(&new_node));
+                let (c, cut) = Self::clone_head(&child, h, Some(&new_node));
                 let retry = c.tenant_last_access_time.iter().fold(false, |r, t| {
                     let live = |e: &NodeRef| {
                         Arc::ptr_eq(e, &child) && e.tenant_last_access_time.contains_key(t.key())
                     };
                     (!ok(t.key()) && !ch.get(&k).is_some_and(|e| live(&e))) || r
                 });
+                let keep = |t: &TenantKey| !retry || m.contains_key(t);
                 if retry && tries.next().is_some() {
+                    // `node`, its shard, then the child, as a split orders the last two: `node`
+                    // keeps each tenant it held at the capture until the refresh copies it.
                     let _pg = node.text.write_guard();
                     edge = ch.get(&k).map(|e| (e.text.write_guard(), Self::snap(&e)).1);
                     edge.iter()
                         .for_each(|(_, h)| h.1.iter().for_each(|t| _ = ok(t.key())));
-                    prune = true;
-                } else if !prune || !c.is_empty() {
+                    (pruned, prune) = (pruned || edge.is_none(), true);
+                } else if (!prune && (!cut || !c.is_empty())) || (prune && Self::prune(&c, &keep)) {
                     new_node.children.insert(k, c);
+                } else {
+                    pruned = true;
                 }
             }
         }
 
-        new_node
+        (new_node, pruned)
+    }
+
+    fn prune(node: &NodeRef, keep: &impl Fn(&TenantKey) -> bool) -> bool {
+        node.tenant_last_access_time.retain(|t, _| keep(t));
+        node.children.retain(|_, ch| Self::prune(ch, keep));
+        !node.is_empty()
     }
 
     /// Call only under the parent's `children` shard guard: both split paths take that shard
     /// for writing, so no split lands between the edge copy and the tenant copy.
     fn snap(e: &NodeRef) -> (NodeRef, NodeHead) {
         let t = NodeText::new(e.text.as_str());
-        (Arc::clone(e), (t, e.tenant_last_access_time.clone(), false))
+        (Arc::clone(e), (t, e.tenant_last_access_time.clone()))
     }
 }
 
