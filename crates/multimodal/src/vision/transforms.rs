@@ -11505,6 +11505,11 @@ mod tests {
                         ptr,
                         "{label}: band must reuse poisoned buffer without growing"
                     );
+                    assert_eq!(
+                        reused.len(),
+                        expected_cap,
+                        "{label}: warm band must keep its seeded high-water length without clearing"
+                    );
                     drop(reused);
                     let _ = pool.trim_if_quiet();
                     let _ = pool.trim_if_quiet();

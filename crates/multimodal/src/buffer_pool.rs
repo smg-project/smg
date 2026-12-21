@@ -156,9 +156,9 @@ impl BufferPool {
         self.infallible(len, class, Vec::with_capacity)
     }
 
-    /// A pooled buffer holding at least `min_len` initialized bytes (non-zero `min_len` rounded up
-    /// to [`SMALLEST`], `min_len == 0` returning capacity `0`, never shrinking a warm buffer's
-    /// length); its bytes are a previous request's (the debug sentinel over the whole returned
+    /// A pooled buffer of at least `min_len` initialized bytes, its capacity the class of
+    /// `min_len.max(SMALLEST)` (`0` for `min_len == 0`) and its length kept when a warm buffer is
+    /// longer; its bytes are a previous request's (the debug sentinel over the whole returned
     /// length), so only a producer that writes every byte it reads may call it.
     pub(crate) fn try_take_kept_at_least(
         &self,
@@ -1015,6 +1015,15 @@ mod tests {
         pool.recycle(reused_big);
         pool.recycle(peer);
         assert_eq!(pool.held(), 0);
+    }
+
+    #[test]
+    fn kept_at_least_cold_sub_floor_take_returns_exact_min_len_and_smallest_capacity() {
+        let pool = BufferPool::new();
+        let cold = pool.try_take_kept_at_least(1).unwrap();
+        assert_eq!((cold.len(), cold.capacity()), (1, SMALLEST));
+        pool.recycle(cold);
+        assert_eq!(pool.held(), SMALLEST);
     }
 
     #[cfg(debug_assertions)]
