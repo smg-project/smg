@@ -603,6 +603,13 @@ impl Config {
                     .to_string(),
             );
         }
+        if cfg.advertised_tokenizer_path.is_some() && cfg.grpc_wire == SchedulerWire::Trtllm {
+            return Err(
+                "--advertised-tokenizer-path is not served on --grpc-wire trtllm: that wire's \
+                 GetModelInfo states no tokenizer path"
+                    .to_string(),
+            );
+        }
         if cfg.role.is_some() && cfg.http_count > 0 && (cfg.grpc_count > 0 || cfg.zmq_count > 0) {
             return Err(
                 "--worker-type gives the role to the HTTP workers alone or to the gRPC workers \
@@ -2445,5 +2452,38 @@ mod tests {
         assert_eq!(remote.tokenizer_path, "/local/tok");
         assert_eq!(remote.advertised_tokenizer_path(), "/absent/tok");
         assert_eq!(remote.tokenizer_bundle, Some(PathBuf::from("/local/tok")));
+    }
+
+    #[test]
+    fn advertised_tokenizer_path_on_the_trtllm_wire_is_refused() {
+        let refused = parse(&[
+            "--grpc-base-port",
+            "50051",
+            "--grpc-count",
+            "1",
+            "--grpc-wire",
+            "trtllm",
+            "--advertised-tokenizer-path",
+            "/absent/tok",
+        ])
+        .expect_err("advertised tokenizer path on trtllm wire");
+        assert!(
+            refused.contains("--advertised-tokenizer-path is not served on --grpc-wire trtllm"),
+            "{refused}"
+        );
+        for wire in ["tokenspeed", "vllm", "sglang"] {
+            let ok = parse(&[
+                "--grpc-base-port",
+                "50051",
+                "--grpc-count",
+                "1",
+                "--grpc-wire",
+                wire,
+                "--advertised-tokenizer-path",
+                "/absent/tok",
+            ])
+            .expect(wire);
+            assert_eq!(ok.advertised_tokenizer_path(), "/absent/tok");
+        }
     }
 }
