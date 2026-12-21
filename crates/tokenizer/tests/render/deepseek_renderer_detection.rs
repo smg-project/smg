@@ -1151,8 +1151,7 @@ DEFAULT_REASONING_EFFORT = "high""#;
         // D5: `openai_protocol::common::Function` skips its absent optional
         // fields (`description`, `strict`) when serialised, so a typed tool
         // reaches the schema block with the same bytes as the raw JSON a
-        // client sends without those keys: the line DeepSeek's API writes,
-        // with an empty description.
+        // client sends without those keys; both get an empty description.
         let (_tmp, tokenizer) = v41_tokenizer();
         let parameters = json!({
             "type": "object",

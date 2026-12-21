@@ -1,20 +1,13 @@
-//! A recorded DeepSeek V4.1 prompt with its tool lines as DeepSeek's API
-//! writes them: the one place where the V4.1 renderer's text departs from
-//! the checkpoint's recordings (a recorded integer budget it refuses
-//! instead). One copy, shared by the render integration test (`common`)
-//! and the crate's own replays (`encoders`, through `#[path]`), so a change
-//! to the tool line lands once.
+//! The V4.1 renderer writes tool lines as DeepSeek's API does, unlike its
+//! recordings; `render_ids_api_tool_lines.json` holds a rewritten one's ids.
+//! One copy, for the render integration test and, by `#[path]`, the crate.
 
 use std::{collections::HashMap, fmt::Write as _};
 
 use serde_json::value::RawValue;
 
-/// `text`, a prompt a checkpoint's `encoding.py` recorded, with each line of
-/// its tools sections written as DeepSeek's API writes it: `name`,
-/// `description` (`""` when absent or null) and `parameters` (`{}` when
-/// absent or null), in that order and nothing else. Each value keeps its
-/// recorded spelling; a line that is not a JSON object stays as recorded,
-/// and the render it is compared with does not match it.
+/// `text` with each tools-section line as the API writes it (`push_tool_line`),
+/// values spelled as recorded; a line that is not a JSON object stays as is.
 pub fn with_the_apis_tool_lines(text: &str) -> String {
     const SECTION: &str = "### Available Tool Schemas\n\n";
     let mut out = String::with_capacity(text.len());

@@ -15,9 +15,8 @@ use serde::Serialize;
 use crate::chat_template::{serialize_with_python_json, JsonSeparators};
 
 /// Serialize `value` like `json.dumps(value, ensure_ascii=False)`. A `Value`,
-/// or a struct of them, serializes into memory without an error; the
-/// fallback keeps the signature infallible for the prompt encoders' string
-/// builders.
+/// or a struct of them, serializes into memory without an error; the fallback
+/// keeps the signature infallible for the prompt encoders' string builders.
 pub(crate) fn to_string<T: Serialize>(value: &T) -> String {
     serialize_with_python_json(value, None, JsonSeparators::python_default(false), false)
         .unwrap_or_else(|_| "null".to_string())

@@ -71,8 +71,6 @@ impl From<String> for SegmentText {
     }
 }
 
-// The V4.1 fixture replays' rewrite of a recording's tool lines, from the
-// file the render integration test reads too, so the rule is written once.
 #[cfg(test)]
 #[path = "../../tests/common/deepseek_tool_lines.rs"]
 mod deepseek_tool_lines;

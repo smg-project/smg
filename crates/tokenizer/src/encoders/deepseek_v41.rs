@@ -1702,8 +1702,7 @@ mod tests {
     /// Acceptance oracle: every prompt recorded from the reference encoder,
     /// under the effort table of the revision that recorded it (the file's
     /// `revision` for the cases without an `encoder_revision` of their own,
-    /// its `current_revision` for the others), with its tool lines as
-    /// DeepSeek's API writes them (`with_the_apis_tool_lines`).
+    /// its `current_revision` for the others), with the API's tool lines.
     #[test]
     fn render_fixtures_match_recorded_text() {
         const FIXTURES: &str =
@@ -1837,10 +1836,6 @@ mod tests {
         );
     }
 
-    /// Each tool is written as DeepSeek's API writes it, not as the
-    /// checkpoint's script does: `name`, `description` (`""` when absent or
-    /// null) and `parameters` (`{}` when absent or null), in that order, with
-    /// no `strict` and no other key.
     #[test]
     fn a_tool_is_written_as_deepseeks_api_writes_it() {
         use super::super::deepseek_common::{

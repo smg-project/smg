@@ -1282,13 +1282,9 @@ struct IdCase {
 
 /// With the checkpoint's own vocabulary (the cache the integration tests
 /// fill): every recorded prompt is encoded as text (the flat encode cuts
-/// out exactly the renderer's control tokens), and its flat and segment
-/// encodes are the recorded ids; the probe spellings typed in a message
-/// stay text. A prompt whose tool lines DeepSeek's API writes otherwise
-/// than the recording renders with the API's lines
-/// (`with_the_apis_tool_lines`): its recorded ids stay pinned on the
-/// recorded text, and its render's flat and segment encodes are the ids
-/// `render_ids_api_tool_lines.json` records for it.
+/// out exactly the renderer's control tokens), its flat and segment encodes
+/// are the recorded ids (`render_ids_api_tool_lines.json`'s where the API's
+/// tool lines rewrite it); the probe spellings typed in a message stay text.
 #[test]
 #[expect(
     clippy::print_stderr,

@@ -1268,9 +1268,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// V3.2, which DeepSeek's API does not serve, writes each tool as its
-    /// `encoding.py` does: the function object whole, keys in their order,
-    /// `strict` and every other key included and nothing filled in.
     #[test]
     fn a_tool_is_written_as_its_function_object() {
         use super::super::deepseek_common::tool_lines_through;

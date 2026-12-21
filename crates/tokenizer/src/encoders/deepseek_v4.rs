@@ -635,10 +635,6 @@ mod tests {
         );
     }
 
-    /// Each tool is written as DeepSeek's API writes it, not as the
-    /// checkpoint's script does: `name`, `description` (`""` when absent or
-    /// null) and `parameters` (`{}` when absent or null), in that order, with
-    /// no `strict` and no other key.
     #[test]
     fn a_tool_is_written_as_deepseeks_api_writes_it() {
         use super::super::deepseek_common::{

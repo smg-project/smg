@@ -14,16 +14,6 @@
 //! V3.2's tool-message handling, drop-thinking role set, DSML argument
 //! rendering and tools template are different algorithms and texts under
 //! some of the same names; they stay in `deepseek_v32.rs`.
-//!
-//! The V4 family's tool lines follow DeepSeek's API, not the checkpoints'
-//! `encoding.py`: each tool is written as the API writes it
-//! (`push_tool_line`), where the script writes the function object whole.
-//! V3.2, which the API does not serve, keeps the script's line
-//! (`tool_schemas`). Only the line follows the API: the tools a V4 or V4.1
-//! system message carries itself (from a direct caller; the gateway's
-//! DeepSeek profile clears them) still sit in the script's full tools
-//! template. The API writes them after the message under
-//! `### Updated Tool Schemas` on V4.1 and refuses the request on V4.
 
 use std::{borrow::Cow, sync::OnceLock};
 
@@ -839,8 +829,8 @@ pub(super) fn text<'m>(msg: &'m Value, key: &str) -> &'m str {
     field(msg, key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// The tool schemas as V3.2's tools template takes them: each tool's JSON,
-/// one per line, as its `encoding.py` writes them.
+/// The tool schemas as V3.2's tools template takes them: each tool's JSON, one
+/// per line, as its `encoding.py` writes them (DeepSeek's API serves no V3.2).
 pub(super) fn tool_schemas(tools: &[&Value]) -> String {
     let schemas: Vec<String> = tools.iter().copied().map(to_json).collect();
     schemas.join("\n")
@@ -855,8 +845,9 @@ pub(super) fn has_tools(msg: &Value) -> bool {
 
 /// The V4 family's `TOOLS_TEMPLATE`, one text for both dialects: `block` is
 /// the tool-calls block name (`tool_calls` for V4, ` calls` for V4.1) and
-/// `tags` the invoke and parameter tags, around one line per tool of `tools`
-/// (`push_tool_line`).
+/// `tags` the invoke and parameter tags, around one `push_tool_line` per tool.
+/// A system message's own tools get it too, as in `encoding.py`; the API writes
+/// them under `### Updated Tool Schemas` on V4.1 and refuses the request on V4.
 pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tools: &[&Value]) -> String {
     let mut tool_schemas = String::new();
     for (index, function) in tools.iter().enumerate() {
@@ -900,34 +891,13 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     )
 }
 
-/// One tool's line in a V4 or V4.1 tools section, as DeepSeek's API writes
-/// it: the function's `name`, its `description` (`""` when absent or null)
-/// and its `parameters` (`{}` when absent or null), in that order, and no
-/// other key. The checkpoints' `encoding.py` writes the function object
-/// whole instead, as V3.2's line still does (`tool_schemas`). The API's own
-/// request conversion writes this line
-/// (<https://github.com/sgl-project/deepseek-recipe/blob/c925f6e495dde0e76cf098c4db5b76626da01e55/deepseek-recipe-encoding/src/v4/mod.rs#L45-L52>),
-/// and the live API agrees on both versions (`/chat/completions`):
-/// - a tool with `"strict": false` counts 244 prompt tokens on V4.1 and 253
-///   on V4, where the line with the flag counts 249 and 258 (2026-12-15);
-/// - a tool without a description counts 242 and 251, where the line
-///   without the empty description counts 238 and 247 (2026-12-15);
-/// - a function's `response` key leaves the count at 272 and 281, the count
-///   without it (2026-12-16).
-///
-/// Asked to copy back a tool declared without parameters, both models write
-/// `"parameters": {}` (2026-12-15); `{}` and `null` count the same.
-///
-/// A strict tool's `parameters` are written as declared, not as
-/// deepseek-recipe's conversion stores them (its `normalize_strict_schema`
-/// fills `required` with every property, adds `"additionalProperties": false`
-/// and drops the keywords it does not model): a strict tool whose `required`
-/// lists one of its two properties counts 266 on V4.1 and 275 on V4, and one
-/// whose schema carries `minLength` and `title` 282 and 291, the counts of
-/// the schemas as declared (2026-12-15).
+/// One tool's line in a V4 or V4.1 tools section, as DeepSeek's API writes it
+/// (<https://github.com/sgl-project/deepseek-recipe/blob/c925f6e495dde0e76cf098c4db5b76626da01e55/deepseek-recipe-encoding/src/v4/mod.rs#L45-L52>):
+/// `name`, `description` (`""` when absent or null), `parameters` (`{}` when
+/// absent or null; a strict tool's as declared, not normalized), nothing else.
+/// `encoding.py` and V3.2 (`tool_schemas`) write the whole function object.
 fn push_tool_line(out: &mut String, function: &Value) {
-    /// The line's fields in the API's order, borrowed from the function:
-    /// serialized in one pass, as the whole object was.
+    /// The line's fields in the API's order, borrowed from the function.
     #[derive(serde::Serialize)]
     struct ToolLine<'a> {
         name: &'a Value,
@@ -1091,10 +1061,7 @@ pub(super) fn kept_prompt_scratch_capacity() -> usize {
     })
 }
 
-/// The tool lines `encode` writes for one system turn's tools, the lines of
-/// the prompt that open a JSON object. The tools list their keys in another
-/// order than the API's line: `strict` set both ways, a `response` key beside
-/// the schema, and a description and parameters that are absent or null.
+/// The tool lines `encode` writes for tools that differ from the API's line.
 #[cfg(test)]
 pub(super) fn tool_lines_through<F, E>(encode: F) -> Vec<String>
 where
@@ -1122,8 +1089,6 @@ where
         .collect()
 }
 
-/// The lines DeepSeek's API writes for `tool_lines_through`'s tools: the V4
-/// and V4.1 renderers' (`push_tool_line`).
 #[cfg(test)]
 pub(super) const TOOL_LINES_AS_THE_API_WRITES_THEM: [&str; 3] = [
     r#"{"name": "get_weather", "description": "Get the weather.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}"#,
