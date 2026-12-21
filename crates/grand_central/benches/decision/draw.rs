@@ -1,15 +1,3 @@
-//! The cost of one decision under the presets whose pickers draw first
-//! (`passthrough`, `random`, `round_robin`, `power_of_two`), at 4, 8, 16, 32,
-//! 64 and 512 candidates over three fleets: every row ready (`ready`), one row
-//! in seventeen not ready (`seventeenth`) and every second row not ready
-//! (`half`). Ids: `engine/draw/<preset>/<fleet>/<n>`. A pool of
-//! sixteen rows or more is decided by the rows its picker draws, and a
-//! smaller one by the whole pass: the cells at 4 and 8 hold the pass, the
-//! `ready` and `seventeenth` cells from 16 hold the draw as a fleet in
-//! service meets it, and the `half` cells hold what the draw pays where
-//! every second row it asks about is refused. The loads are the `decision`
-//! bench's fleet; the decision runs with a fresh seed per iteration so the
-//! drawing pickers draw.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -28,10 +16,8 @@ const SIZES: [usize; 6] = [4, 8, 16, 32, 64, 512];
 
 const DRAWING: [&str; 4] = ["passthrough", "random", "round_robin", "power_of_two"];
 
-/// Whether the row at a position is not ready.
 type Refused = fn(usize) -> bool;
 
-/// A fleet's name and the rows of it that are not ready.
 const FLEETS: [(&str, Refused); 3] = [
     ("ready", |_| false),
     ("seventeenth", |row| row % 17 == 5),

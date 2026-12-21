@@ -1,6 +1,3 @@
-//! Every cell of a run: each on a bed of its own, several at once, with one
-//! outcome a cell.
-
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -29,61 +26,39 @@ use crate::{
     trace,
 };
 
-/// How long one run of a cell (its own spec, or one `not_under` spec) may
-/// take, from the start of its bed to its last check.
-const CELL_TIMEOUT: Duration = Duration::from_secs(120);
-/// The file of a cell's run folder that holds what the run saw.
-const SEEN_FILE: &str = "seen.json";
-/// The file of a `not_under` run folder that holds the expectations that failed.
+pub(crate) const CELL_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const SEEN_FILE: &str = "seen.json";
 const FINDINGS_FILE: &str = "findings.json";
-/// Subfolder of a cell's run folder holding runs of its `not_under` specs.
 const NOT_UNDER_DIR: &str = "not-under";
 /// How many links the way to a cell's file may hold: a system the harness
 /// runs on follows no more on one path.
 const LINKS: usize = 40;
-/// How many names a new run folder is tried at before the run gives up.
 const NEW_FOLDER_TRIES: u32 = 16;
-/// The exit code of a run in which every cell passed.
 pub const ALL_PASSED: u8 = 0;
-/// The exit code of a run in which a cell failed.
 pub const A_CELL_FAILED: u8 = 1;
-/// The exit code of a completed run in which bed cleanup failed.
 pub const CLEANUP_FAILED: u8 = 3;
 
-/// What a run needs beside its cells.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// The programs every cell runs.
     pub programs: Programs,
-    /// The run folder: each cell writes its programs' logs and what it saw
-    /// into a folder of its own name there.
     pub out: PathBuf,
-    /// How many cells run at once.
     pub jobs: usize,
 }
 
-/// How one cell ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
-    /// The cell's name.
     pub name: String,
-    /// What did not hold. A cell with no finding passed.
     pub findings: Vec<String>,
-    /// How long the cell took.
     pub took: Duration,
-    /// The cell's run folder.
     pub dir: PathBuf,
 }
 
 impl Outcome {
-    /// Whether the cell passed.
     pub fn passed(&self) -> bool {
         self.findings.is_empty()
     }
 }
 
-/// The exit code of a run with these outcomes: a cell that failed fails the
-/// run.
 pub fn exit_code(outcomes: &[Outcome]) -> u8 {
     if outcomes.iter().all(Outcome::passed) {
         ALL_PASSED
@@ -92,11 +67,8 @@ pub fn exit_code(outcomes: &[Outcome]) -> u8 {
     }
 }
 
-/// Refuses a run folder that is the cells folder, lies inside it or holds
-/// it. A cell's run folder stands under the run folder by the cell's name,
-/// as the cell's own folder stands under the cells folder. Where the two
-/// meet, a run writes its logs among the cells, and copies a spec onto
-/// itself, which empties it.
+/// Where the run folder and the cells folder meet, a run writes its logs among the cells and copies
+/// a spec onto itself, which empties it.
 pub fn apart(out: &Path, cells: &Path) -> Result<()> {
     let (whole_out, whole_cells) = (whole(out)?, whole(cells)?);
     let meet = same(&whole_out, &whole_cells)?
@@ -112,10 +84,6 @@ pub fn apart(out: &Path, cells: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether `path` lies in the folder `folder`: one of the folders above
-/// `path` is `folder`. The two are held together by what they are on the
-/// file system, not by their spelling: a file system that folds case knows
-/// one folder by several.
 fn within(path: &Path, folder: &Path) -> Result<bool> {
     for above in path.ancestors().skip(1) {
         if same(above, folder)? {
@@ -125,15 +93,11 @@ fn within(path: &Path, folder: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether two paths name one file or folder that stands.
 pub(crate) fn same(one: &Path, other: &Path) -> Result<bool> {
     let (one, other) = (identity(one)?, identity(other)?);
     Ok(one.is_some() && one == other)
 }
 
-/// What stands at `path`, by what it is on the file system and under
-/// whatever name, or none where nothing stands there: its device and its
-/// file number.
 pub(crate) fn identity(path: &Path) -> Result<Option<impl Clone + Eq + Hash>> {
     let read = {
         use std::os::unix::fs::MetadataExt;
@@ -142,14 +106,12 @@ pub(crate) fn identity(path: &Path) -> Result<Option<impl Clone + Eq + Hash>> {
     standing(path, read)
 }
 
-/// Whether a link stands at `path`, wherever it leads.
 fn link(path: &Path) -> Result<bool> {
     Ok(standing(path, path.symlink_metadata())?.is_some_and(|is| is.is_symlink()))
 }
 
-/// What a read of `path` gave, or none where nothing stands there. A read
-/// that fails for another reason is an error: it says nothing of what
-/// stands, and a guard that took it for nothing would let a run through.
+/// A read that fails for another reason is an error: a guard that took it for nothing would let a
+/// run through.
 fn standing<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>> {
     match read {
         Ok(read) => Ok(Some(read)),
@@ -158,14 +120,7 @@ fn standing<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>> {
     }
 }
 
-/// Refuses a cell's run folder that is not the folder of the cell's name
-/// in the run folder itself: a name that is no path of plain names, or a
-/// link on the cell's path there, whether it leads to a folder or to none
-/// yet. Such a link would lead the run to remove and write its files
-/// somewhere else: among the cells, the cell's own spec; in the run folder,
-/// another cell's files, once that cell has made its folder. `out` is the
-/// run folder made whole, so that each part beneath it can be read.
-fn inside(name: &str, out: &Path) -> Result<()> {
+pub(crate) fn inside(name: &str, out: &Path) -> Result<()> {
     ensure!(
         cell::plain(Path::new(name)),
         "the cell's name `{name}` is not a path of plain names"
@@ -184,11 +139,7 @@ fn inside(name: &str, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuses two cells that have one run folder. Each of `made` is a cell's
-/// name and its run folder, made already: only a folder that stands says
-/// what it is on the file system. Each is read once, and a read that fails
-/// ends the run: a folder that was not read is not taken for the cell's own.
-fn unshared<S: AsRef<str>>(made: &[(S, PathBuf)]) -> Result<()> {
+pub(crate) fn unshared<S: AsRef<str>>(made: &[(S, PathBuf)]) -> Result<()> {
     let mut read = HashMap::new();
     for (name, dir) in made {
         let name = name.as_ref();
@@ -209,15 +160,7 @@ fn not_under_dir(cell_dir: &Path, file: &str) -> PathBuf {
     cell_dir.join(NOT_UNDER_DIR).join(file)
 }
 
-/// Refuses a run in which a cell's file, or a link on the way to it, stands
-/// in the run folder: by a link on the cell's folder, on the file, or on
-/// what either leads to. A run removes the files an earlier run left in the
-/// run folder ahead of its own, so it would remove such a file, or the link
-/// that leads to it. Every cell is read here before any cell runs: one
-/// cell's run would remove what another cell's file leads to as well.
-/// `out` is the run folder made whole: a path through a folder that does
-/// not stand yet names nothing to hold a file against.
-fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
+pub(crate) fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
     for cell in cells {
         for file in cell.files() {
             let reading = || format!("reading {}", file.display());
@@ -236,10 +179,6 @@ fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Walks the way `way` on from the folder `at`, a part at a time, and
-/// leaves `at` where the way ends. A link on the way is read and walked in
-/// its place, so `at` holds no link. Whether one of those links stands in
-/// the folder `out`: the walk ends at the first that does.
 fn walked(at: &mut PathBuf, way: &Path, out: &Path, links: &mut usize) -> Result<bool> {
     for part in way.components() {
         match part {
@@ -267,12 +206,6 @@ fn walked(at: &mut PathBuf, way: &Path, out: &Path, links: &mut usize) -> Result
     Ok(false)
 }
 
-/// `path` made absolute, part by part: the links of every part that stands
-/// are followed, and a part that does not stand yet is taken as written,
-/// with a `..` behind it leading back out of it. So the folder a run would
-/// write to is the folder this names, whether it stands yet or not. A link
-/// that leads to nothing is refused: what its path will name is not known
-/// until something stands behind the link.
 pub fn whole(path: &Path) -> Result<PathBuf> {
     let absolute = path::absolute(path).with_context(|| format!("reading {}", path.display()))?;
     let mut whole = PathBuf::new();
@@ -301,7 +234,6 @@ pub fn whole(path: &Path) -> Result<PathBuf> {
     Ok(whole)
 }
 
-/// A new private temporary folder and the handle to keep for [`close_run_folder`].
 pub fn new_run_folder() -> Result<(PathBuf, RunFolder)> {
     use std::{
         env, process,
@@ -318,7 +250,6 @@ pub fn new_run_folder() -> Result<(PathBuf, RunFolder)> {
     new_folder(&env::temp_dir(), names)
 }
 
-/// Reports a failed run's path. A pass removes `out` only if it still names the [`RunFolder`].
 pub fn close_run_folder(
     out: &Path,
     made: Option<RunFolder>,
@@ -335,13 +266,10 @@ pub fn close_run_folder(
     Ok(None)
 }
 
-/// Whether `names` name the cell: where they name none, every cell is named.
 pub fn named(cell: &Loaded, names: &[String]) -> bool {
     names.is_empty() || names.contains(&cell.name)
 }
 
-/// Refuses a name that none of the cells carries: a run by such a name
-/// alone would run no cell and pass.
 pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
     for name in names {
         let carried = cells.iter().any(|cell| &cell.name == name);
@@ -350,29 +278,18 @@ pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// How a cancellable suite run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Run<S> {
-    /// Every named cell ran to its end, alongside any bed teardown errors.
+pub enum Run<S, T = Vec<Outcome>> {
     Completed {
-        outcomes: Vec<Outcome>,
+        outcomes: T,
         cleanup_errors: Vec<String>,
     },
-    /// The run stopped before finishing, alongside any bed teardown errors.
     Stopped {
         signal: S,
         cleanup_errors: Vec<String>,
     },
 }
 
-/// Runs the cells that `names` name, `settings.jobs` at once. The outcomes
-/// stand in the cells' order. `cells` are all the cells of their folder:
-/// every one is read for a link into the run folder, not the named ones
-/// alone, since a named cell's run would remove what a cell beside it
-/// leads to there. The run fails, and no cell runs, where one leads there,
-/// where a name names no cell, where no cell is left to run, or where the
-/// run folder of a named cell is not its own: its name is no path of plain
-/// names, a link stands on its path, or another named cell has that folder.
 pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Result<Vec<Outcome>> {
     match run_until(cells, names, settings, pending::<Infallible>()).await? {
         Run::Completed {
@@ -390,9 +307,6 @@ pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Re
     }
 }
 
-/// Like [`run`], stopping early when `stop` resolves. Every running cell task
-/// is cancelled and joined so its bed kills and reaps its programs before this
-/// returns [`Run::Stopped`], carrying any teardown errors alongside the result.
 pub async fn run_until<F, S>(
     mut cells: Vec<Loaded>,
     names: &[String],
@@ -402,8 +316,6 @@ pub async fn run_until<F, S>(
 where
     F: Future<Output = S>,
 {
-    // The run folder is made whole once: the guards and the cells read one
-    // path of it, whatever part of the path given stands yet.
     settings.out = whole(&settings.out)?;
     known(&cells, names)?;
     outside(&cells, &settings.out)?;
@@ -417,11 +329,9 @@ where
             inside(&not_under_rel(&cell.name, file), &settings.out).with_context(of)?;
         }
     }
-    // Each named cell's run folder is made, or taken as the harness's own,
-    // here, ahead of every cell: two names are one where the file system of
-    // the run folder knows them as one folder, and only the folders that
-    // stand say so. None is made where a link refuses a cell: such a run
-    // writes nothing. Shallower first: a folder holding another's is empty then.
+    // Run folders are made ahead of every cell: two names are one where the file system knows them
+    // as one folder, and only folders that stand say so. Shallower first, so a folder holding
+    // another's is empty when it is made.
     let mut made = Vec::with_capacity(cells.len());
     let mut by_depth: Vec<&Loaded> = cells.iter().collect();
     by_depth.sort_by_key(|cell| Path::new(&cell.name).components().count());
@@ -437,6 +347,32 @@ where
         }
     }
     unshared(&made)?;
+    let settings = Arc::new(settings);
+    run_parallel_until(
+        cells,
+        settings.jobs,
+        stop,
+        "a cell's task ended on its own",
+        |cell, client, cleanup_errors| {
+            let settings = Arc::clone(&settings);
+            async move { one(&cell, &settings, &client, cleanup_errors).await }
+        },
+    )
+    .await
+}
+
+pub(crate) async fn run_parallel_until<I, T, F, S, Fut>(
+    items: Vec<I>,
+    jobs: usize,
+    stop: F,
+    task_context: &str,
+    run_one: impl Fn(I, Client, Arc<Mutex<Vec<String>>>) -> Fut,
+) -> Result<Run<S, Vec<T>>>
+where
+    T: Send + 'static,
+    F: Future<Output = S>,
+    Fut: Future<Output = T> + Send + 'static,
+{
     let client = http::client()?;
     let mut stop = pin!(stop);
     tokio::select! {
@@ -447,34 +383,45 @@ where
         }),
         () = ready(()) => {}
     }
-    let settings = Arc::new(settings);
-    let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, cells.len())));
+    let slots = Arc::new(Semaphore::new(jobs.clamp(1, items.len())));
     let cleanup_errors = Arc::new(Mutex::new(Vec::new()));
     let mut running = JoinSet::new();
-    for (index, cell) in cells.into_iter().enumerate() {
-        let (client, settings, slots, cleanup_errors) = (
+    for (index, item) in items.into_iter().enumerate() {
+        let (client, slots, cleanup_errors) = (
             client.clone(),
-            settings.clone(),
-            slots.clone(),
-            cleanup_errors.clone(),
+            Arc::clone(&slots),
+            Arc::clone(&cleanup_errors),
         );
+        let fut = run_one(item, client, cleanup_errors);
         running.spawn(async move {
-            // The semaphore is never closed, so a slot always comes.
             let _slot = slots.acquire().await;
-            (index, one(&cell, &settings, &client, cleanup_errors).await)
+            (index, fut.await)
         });
     }
-    join_until(running, stop, cleanup_errors).await
+    join_until_items(running, stop, cleanup_errors, task_context).await
 }
 
-async fn join_until<F, S>(
-    mut running: JoinSet<(usize, Outcome)>,
+#[cfg(test)]
+async fn join_until<F: Future<Output = S>, S>(
+    running: JoinSet<(usize, Outcome)>,
+    stop: Pin<&mut F>,
+    cleanup_errors: Arc<Mutex<Vec<String>>>,
+) -> Result<Run<S>> {
+    join_until_items(
+        running,
+        stop,
+        cleanup_errors,
+        "a cell's task ended on its own",
+    )
+    .await
+}
+
+async fn join_until_items<T: 'static, F: Future<Output = S>, S>(
+    mut running: JoinSet<(usize, T)>,
     mut stop: Pin<&mut F>,
     cleanup_errors: Arc<Mutex<Vec<String>>>,
-) -> Result<Run<S>>
-where
-    F: Future<Output = S>,
-{
+    task_context: &str,
+) -> Result<Run<S, Vec<T>>> {
     let mut outcomes = Vec::new();
     let mut stopped = None;
     let mut join_error = None;
@@ -504,10 +451,10 @@ where
         .clone();
     if let Some(error) = join_error {
         if cleanup_errors.is_empty() {
-            return Err(error).context("a cell's task ended on its own");
+            return Err(error).context(task_context.to_string());
         }
         return Err(error).context(format!(
-            "a cell's task ended on its own; cleanup errors:\n{}",
+            "{task_context}; cleanup errors:\n{}",
             cleanup_errors.join("\n")
         ));
     }
@@ -524,11 +471,6 @@ where
     })
 }
 
-/// Runs one cell: its bed, its script, its checks, then each `not_under`
-/// neighbouring spec when the cell's own run passes. A run that could not
-/// finish (a program that did not come up, a step that failed, the run's time
-/// ran out) records that as a finding. Only a run starts it, behind the run's
-/// own read of every cell's files.
 async fn one(
     cell: &Loaded,
     settings: &Settings,
@@ -550,7 +492,6 @@ async fn one(
     {
         Ok(Ok(findings)) => findings,
         Ok(Err(error)) => vec![format!("the cell did not run to its end: {error:#}")],
-        // The cell's programs end with the bed, which the timeout dropped.
         Err(_) => vec![format!(
             "the cell did not end within {} s",
             CELL_TIMEOUT.as_secs()
@@ -592,7 +533,6 @@ async fn one(
     }
 }
 
-/// Builds a copy of `cell` running one `not_under` neighbouring spec.
 fn neighbor_cell(cell: &Loaded, file: &str) -> Result<Loaded> {
     let spec_text = cell
         .specs
@@ -601,13 +541,12 @@ fn neighbor_cell(cell: &Loaded, file: &str) -> Result<Loaded> {
         .clone();
     let mut neighbor = cell.clone();
     neighbor.cell.not_under = None;
+    neighbor.cell.mutants = None;
     neighbor.spec_text = spec_text;
     neighbor.specs.clear();
     Ok(neighbor)
 }
 
-/// Runs `cell` under one `not_under` neighbouring spec and requires its
-/// expectations to fail while its invariants still hold.
 async fn not_under_findings(
     cell: &Loaded,
     file: &str,
@@ -627,9 +566,6 @@ async fn not_under_findings(
     result
 }
 
-/// Runs the script, expectations, and invariants on an already-started
-/// neighbouring bed. Fails when any request gets no answer, when every
-/// expectation passes, or when any invariant breaks.
 async fn eval_not_under_on_bed(
     neighbor: &Loaded,
     file: &str,
@@ -645,7 +581,7 @@ async fn eval_not_under_on_bed(
         }
     }
     let fill = |text: &str| script::fill(text, None, bed);
-    let expect_findings = expect::check(&neighbor.cell.expect, &seen, &fill);
+    let expect_findings = expect::check(&neighbor.cell, &seen, &fill);
     write_findings(dir, &expect_findings)?;
     let mut findings = Vec::new();
     let dir_path = dir.display();
@@ -660,9 +596,6 @@ async fn eval_not_under_on_bed(
     Ok(findings)
 }
 
-/// The findings of one cell's run. The run writes over the files an earlier
-/// run of the cell left in `dir`, a folder the harness owns, and removes
-/// nothing else there.
 async fn findings(
     cell: &Loaded,
     settings: &Settings,
@@ -681,8 +614,6 @@ async fn findings(
     findings
 }
 
-/// Runs `cell`'s script and checks on an already started `bed`, writing `seen.json`
-/// even when the script fails.
 async fn run_on_bed(
     cell: &Loaded,
     bed: &mut Bed,
@@ -694,33 +625,8 @@ async fn run_on_bed(
         Ok(()) => {
             write_seen(dir, &seen)?;
             let fill = |text: &str| script::fill(text, None, bed);
-            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
-            let (invariant_findings, at_rest) =
-                invariants::check_with_page(cell, &seen, bed, client).await;
-            findings.extend(invariant_findings);
-            let gateway_names = cell.cell.gateway_names();
-            let first_gateway = gateway_names.first().map_or("gateway", String::as_str);
-            let pages: Vec<(&str, &[crate::metrics::Sample])> = match at_rest.as_deref() {
-                Some(pages) => pages
-                    .iter()
-                    .map(|(name, page)| (name.as_str(), page.as_slice()))
-                    .collect(),
-                None if seen.gateways.is_empty() => {
-                    vec![(first_gateway, seen.metrics.as_slice())]
-                }
-                None => seen
-                    .gateways
-                    .iter()
-                    .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
-                    .collect(),
-            };
-            let (trace, trace_findings) =
-                trace::check(cell, &seen.receipts, bed, client, &pages).await;
-            findings.extend(trace_findings);
-            if trace.is_some() {
-                seen.trace = trace;
-                write_seen(dir, &seen)?;
-            }
+            let mut findings = expect::check(&cell.cell, &seen, &fill);
+            findings.extend(check_invariants_and_trace(cell, &mut seen, bed, dir, client).await?);
             Ok(findings)
         }
         Err(error) => match write_seen(dir, &seen) {
@@ -732,15 +638,44 @@ async fn run_on_bed(
     }
 }
 
-/// Writes what the run saw into the cell's run folder, for a reader of a
-/// failed cell.
-fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
+pub(crate) async fn check_invariants_and_trace(
+    cell: &Loaded,
+    seen: &mut Seen,
+    bed: &Bed,
+    dir: &Path,
+    client: &Client,
+) -> Result<Vec<String>> {
+    let (mut findings, at_rest) = invariants::check_with_page(cell, seen, bed, client).await;
+    let gateway_names = cell.cell.gateway_names();
+    let first_gateway = gateway_names.first().map_or("gateway", String::as_str);
+    let pages: Vec<(&str, &[crate::metrics::Sample])> = match at_rest.as_deref() {
+        Some(pages) => pages
+            .iter()
+            .map(|(name, page)| (name.as_str(), page.as_slice()))
+            .collect(),
+        None if seen.gateways.is_empty() => vec![(first_gateway, seen.metrics.as_slice())],
+        None => seen
+            .gateways
+            .iter()
+            .filter_map(|name| seen.page(name).map(|page| (name.as_str(), page)))
+            .collect(),
+    };
+    let m = &seen.mark_metrics;
+    let (trace, trace_findings) = trace::check(cell, &seen.receipts, bed, client, &pages, m).await;
+    findings.extend(trace_findings);
+    if trace.is_some() {
+        seen.trace = trace;
+        write_seen(dir, seen)?;
+    }
+    Ok(findings)
+}
+
+pub(crate) fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
     let file = dir.join(SEEN_FILE);
     let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
     files::publish(&file, text.as_bytes())
 }
 
-/// Writes the expectation findings of a `not_under` run into its run folder.
 fn write_findings(dir: &Path, findings: &[String]) -> Result<()> {
     let file = dir.join(FINDINGS_FILE);
     let text = serde_json::to_string_pretty(findings).map_err(|error| anyhow!(error))?;

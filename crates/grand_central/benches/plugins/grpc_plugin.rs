@@ -1,8 +1,3 @@
-//! Decision cost with an in-process gRPC plugin that answers immediately over a Unix socket.
-//! The round trip includes building and sending the frame, waiting and reading the reply.
-//! The same profile with built-in stages gives the baseline.
-//! With all three stages bound, the host asks at open. With only the picker bound, it asks
-//! at pick time with the combined scores.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a plugin that fails to load is a bug the tests catch"
@@ -42,14 +37,11 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// A prompt's block hashes: the view's default cap and the contract's most.
-const HASHES: [usize; 2] = [256, 8_190];
+const HASHES: [usize; 2] = [4_096, 8_190];
 
-/// Give both the decision and the plugin frame a second so normal round trips finish.
 /// Without an explicit plugin budget, the frame defaults to 100 ms.
 const BUDGET_MICROS: u32 = 1_000_000;
 
-/// A served plugin that keeps none of the frames and events it is sent.
 fn serve() -> TestPlugin {
     let served = TestPlugin::serve();
     served.script(|s| s.forget = true);
@@ -162,8 +154,6 @@ fn decide(c: &mut Criterion) {
     group.finish();
 }
 
-/// Every timed frame must get an answer without fallback. A filter or listing may
-/// skip all cells for this plugin, in which case no answer is required.
 fn assert_answered(row: &str, plugin: &Plugin, ran: bool) {
     let stats = plugin.stats();
     assert_eq!(
@@ -181,8 +171,6 @@ fn assert_answered(row: &str, plugin: &Plugin, ran: bool) {
     assert!(!ran || stats.answered > 0, "{row}: {stats:?}");
 }
 
-/// The declared row receives the prompt's block hashes. The undeclared row receives
-/// none, regardless of how many the request carries.
 fn prompt(c: &mut Criterion) {
     let runtime = Runtime::new(&OpenDecisions::new()).expect("a runtime");
     let n = 64;
@@ -219,7 +207,6 @@ fn prompt(c: &mut Criterion) {
     group.finish();
 }
 
-/// An open breaker runs the fallbacks without sending a frame.
 fn bypassed(c: &mut Criterion) {
     let runtime = Runtime::new(&OpenDecisions::new()).expect("a runtime");
     let served = serve();
@@ -274,8 +261,6 @@ fn bypassed(c: &mut Criterion) {
     group.finish();
 }
 
-/// The host tries to queue a listed event. With no event kinds listed, the plugin
-/// has no `Observe` stream and the host queues no event.
 fn observe(c: &mut Criterion) {
     let runtime = Runtime::new(&OpenDecisions::new()).expect("a runtime");
     let served = serve();

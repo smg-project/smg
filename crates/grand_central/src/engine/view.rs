@@ -9,6 +9,8 @@
 
 use std::sync::atomic::AtomicU64;
 
+use rustc_hash::FxHashMap;
+
 use super::demands::DemandFacts;
 use crate::{load::signals, policies::consistent_hashing::LentRing};
 
@@ -131,6 +133,11 @@ impl Phase {
             Self::Decode => Role::Decode,
             Self::Encode => Role::Encode,
         }
+    }
+
+    /// Whether this phase reads the KV-event index for `match.uncached_tokens`.
+    pub(crate) const fn takes_estimate(self) -> bool {
+        matches!(self, Self::Single | Self::Prefill)
     }
 }
 
@@ -860,7 +867,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 107 bytes, and the row is
+/// what every decision reads. Its fields take 119 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -934,6 +941,10 @@ pub struct Candidate {
     /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
+    /// Position in the worker snapshot borrowed by this decision.
+    pub(crate) decode_slot: Option<std::num::NonZeroU32>,
+    /// Publication number of `load` in the worker snapshot; zero for none.
+    pub(crate) load_publication: u64,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
@@ -1008,6 +1019,11 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// A reporting decode worker needs a verified KV measurement.
+    pub(crate) fn decode_comparable(&self) -> bool {
+        self.role != Role::Decode || self.decode_slot.is_some()
+    }
+
     /// A record of a worker that can be sent to, for a caller that makes
     /// records by hand: its status is ready and no other health bit is set,
     /// both admission bits are open, and it is an engine of its own
@@ -1094,26 +1110,6 @@ pub(crate) const LOAD_REPORT_CLOCK_HISTORY_MS: u32 = 3_600_000;
 /// A sample clipped to the clock's origin must already be past the limit.
 pub(crate) const MAX_LOAD_REPORT_AGE_MS: u32 = LOAD_REPORT_CLOCK_HISTORY_MS - 1;
 
-/// The oldest sample a decision can use under a report age limit.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LoadReportCutoff(u64);
-
-impl LoadReportCutoff {
-    /// The cutoff of a view that sets no limit: no sample is older than
-    /// the clock's origin, so every report is read.
-    pub(crate) const ANY_AGE: Self = Self(0);
-
-    pub(crate) fn new(now_micros: u64, max_age_ms: u64) -> Self {
-        Self(now_micros.saturating_sub(max_age_ms * 1_000))
-    }
-
-    pub(crate) fn load(self, row: &Candidate) -> Option<&LoadRow> {
-        row.load
-            .as_ref()
-            .filter(|_| row.load_sampled_at_micros >= self.0)
-    }
-}
-
 /// Media on the request: counts and bytes, for workers that take media.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1155,8 +1151,6 @@ pub struct Header<'a> {
 
 /// The mean of the in-flight counts of `rows` of `candidates`; zero over no
 /// row.
-// Forced into its callers: out of line the walk cost an affinity pass a call
-// and one instruction a row more than the loop that stood inside the pass.
 #[inline(always)]
 pub(crate) fn mean_in_flight(
     facts: &RequestFacts<'_>,
@@ -1242,6 +1236,17 @@ impl SessionCountedUnder {
             self.name(&side(Phase::Decode), decode),
         ]
     }
+}
+
+/// The worker page type fixes the stride at the borrow site.
+pub(crate) const DECODE_PAGE: usize = 256;
+
+/// Worker-owned pages borrowed once for the decision. The slot on each
+/// candidate is already joined to its report, including after narrowing.
+#[derive(Debug)]
+pub(crate) struct DecodeKv<'a> {
+    pub pages: &'a [std::sync::Arc<[u32; DECODE_PAGE]>],
+    pub covered: bool,
 }
 
 /// One request as a decision sees it. Borrowed from the host for the
@@ -1490,10 +1495,10 @@ pub struct RequestFacts<'a> {
     /// [`Self::ring_positions`] and `None` here. In-process only: no
     /// frame carries it.
     pub decode_ring_positions: Option<&'a [u64]>,
-    /// The leading blocks of the prompt that a worker of the request's
+    /// The tokens of the prompt that a worker of the request's
     /// list holds by the model's index of cache events, the deepest such
-    /// prefix and as deep as the request's block hashes read, each block
-    /// [`Self::block_size`] tokens. What the request's estimated uncached
+    /// prefix and as deep as the request's block hashes read, in whole
+    /// blocks of the call that counted it. What the request's estimated uncached
     /// tokens take off its size ([`Self::uncached_tokens`]). The engine's
     /// own placing call states it, once a call, under a document a binding
     /// of which matches by that estimate (`match.uncached_tokens`). A
@@ -1504,9 +1509,11 @@ pub struct RequestFacts<'a> {
     /// the count where it decides the frame. `0` under every other
     /// document, for a request that neither made, for a request over no
     /// list, and where the index names no worker of the list for the
-    /// prompt. A count of blocks, since it fills the two bytes the facts
-    /// had spare: a count of tokens would grow them. No frame carries it.
-    pub(crate) held_blocks: u16,
+    /// prompt. A count of tokens, so that a later call of the request
+    /// states it whatever block size that call hashes by. No frame carries it.
+    pub(crate) held_tokens: u32,
+    /// Worker-owned measurements for the decode side of a PD placement.
+    pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.
@@ -1581,16 +1588,15 @@ impl<'a> RequestFacts<'a> {
     /// The request's estimated uncached tokens: its size
     /// ([`Self::prompt_size`]) less the deepest prefix of it that a
     /// worker of the request's list holds by the model's index of cache
-    /// events ([`Self::held_blocks`], each block [`Self::block_size`]
-    /// tokens, as the placing call that states them counted). An
+    /// events ([`Self::held_tokens`], as the call that first stated
+    /// them counted). An
     /// estimate, taken ahead of the answer and once a call. The whole
     /// prompt where no estimate was taken and where the index names no
     /// worker of the list for the prompt. A binding's match is its one
     /// reader (`match.uncached_tokens`).
     #[inline]
     pub(crate) fn uncached_tokens(&self) -> u32 {
-        let held = u32::from(self.held_blocks).saturating_mul(self.block_size);
-        self.prompt_size().saturating_sub(held)
+        self.prompt_size().saturating_sub(self.held_tokens)
     }
 
     /// The rows the host named, where they answer: beside an empty column.
@@ -2024,6 +2030,10 @@ pub struct PoolFacts<'a> {
     /// such a picker finds its rotation by the pool's name, with
     /// [`Self::reach`] in it. In-process only.
     pub word: Option<&'a AtomicU64>,
+    /// Id-to-row index borrowed from the list's prebuilt map. When present with
+    /// length equal to the candidates slice handed beside it, `map[&id] == i`
+    /// iff `candidates[i].id == id`; `None` when duplicate ids exist.
+    pub(crate) places: Option<&'a FxHashMap<WorkerId, u32>>,
 }
 
 #[cfg(test)]

@@ -1,5 +1,3 @@
-//! Factory for creating router instances
-
 use std::sync::Arc;
 
 use smg_external_router::{builtin_routers, spec_for_backend};
@@ -33,7 +31,7 @@ impl RouterId {
     }
 }
 
-/// Static router ID constants to avoid heap allocations in hot paths
+/// The ids of the gateway's routers, as constants.
 pub mod router_ids {
     use smg_external_router::ids as external_ids;
 
@@ -49,20 +47,16 @@ pub mod router_ids {
     pub const GRPC_EPD: RouterId = RouterId::new("grpc-epd");
 }
 
-/// One IGW registration: the router id, its label, and the constructed
-/// router or the reason it could not be built.
 type IgwRouterEntry = (RouterId, &'static str, Result<Box<dyn RouterTrait>, String>);
 
-/// Factory for creating router instances based on configuration
 pub struct RouterFactory;
 
 impl RouterFactory {
-    /// Create a router instance from application context
+    /// Builds the router that `ctx`'s connection mode and routing mode call for, or gives the
+    /// build's error.
     pub async fn create_router(ctx: &Arc<AppContext>) -> Result<Box<dyn RouterTrait>, String> {
         match ctx.router_config.connection_mode {
             ConnectionMode::Grpc | ConnectionMode::Zmq => {
-                // Register the per-role policies each disaggregation mode needs,
-                // then build the mode-parameterized gRPC router.
                 match &ctx.router_config.mode {
                     RoutingMode::Regular { .. } => {}
                     RoutingMode::PrefillDecode {
@@ -129,7 +123,6 @@ impl RouterFactory {
         }
     }
 
-    /// Create a regular router
     pub async fn create_regular_router(
         ctx: &Arc<AppContext>,
     ) -> Result<Box<dyn RouterTrait>, String> {
@@ -138,7 +131,8 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
-    /// Create a PD router with injected policy
+    /// Builds the HTTP PD router after setting the prefill and decode policies on `ctx`, each
+    /// side's own or else the main one.
     pub async fn create_pd_router(
         prefill_policy_config: Option<&PolicyConfig>,
         decode_policy_config: Option<&PolicyConfig>,
@@ -169,10 +163,8 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
-    /// Create a gRPC router for the given disaggregation `mode`.
-    ///
-    /// For PD/EPD modes the caller must register the prefill/decode (and encode)
-    /// policies first via [`Self::set_pd_policies`] / [`Self::set_epd_policies`].
+    /// For PD/EPD modes the caller must register the prefill/decode (and encode) policies first via
+    /// [`Self::set_pd_policies`] / [`Self::set_epd_policies`].
     fn create_grpc_router(
         ctx: &Arc<AppContext>,
         mode: Mode,
@@ -182,8 +174,6 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
-    /// Register the prefill/decode policies (HTTP PD, gRPC PD and gRPC EPD),
-    /// each from its own config or, when unset, the main policy.
     fn set_pd_policies(
         prefill_policy_config: Option<&PolicyConfig>,
         decode_policy_config: Option<&PolicyConfig>,
@@ -201,9 +191,6 @@ impl RouterFactory {
         );
     }
 
-    /// Register the encode/prefill/decode policies for a gRPC EPD deployment.
-    /// Encode defaults to consistent hashing over each item's content hash;
-    /// prefill/decode default to the main policy when unset.
     fn set_epd_policies(
         encode_policy_config: Option<&PolicyConfig>,
         prefill_policy_config: Option<&PolicyConfig>,
@@ -224,8 +211,8 @@ impl RouterFactory {
         );
     }
 
-    /// Mount the external router that `backend` names, or say which Cargo
-    /// feature would compile it in.
+    /// Mounts the external router that `backend` names; the error names the Cargo feature it needs
+    /// when it is not compiled in, or says the backend is unknown.
     pub async fn create_external_router(
         backend: &str,
         ctx: &Arc<AppContext>,
@@ -239,10 +226,7 @@ impl RouterFactory {
         }
     }
 
-    /// Create all routers for IGW (multi-router) mode.
-    ///
-    /// Returns a list of (router_id, label, creation_result) tuples.
-    /// Adding a new router to IGW mode only requires adding a line here.
+    /// Builds every router of IGW (multi-router) mode, each with its id, name and build result.
     pub async fn create_igw_routers(
         policy: &PolicyConfig,
         ctx: &Arc<AppContext>,
@@ -292,9 +276,8 @@ impl RouterFactory {
             }),
         ];
 
-        // Every provider router this build carries. They proxy to third-party
-        // APIs and forward the caller's credentials upstream, so a build that
-        // should never do that simply leaves the features out.
+        // Provider routers forward the caller's credentials upstream, so a build that should never
+        // do that leaves the features out.
         for spec in builtin_routers() {
             routers.push((
                 RouterId::new(spec.router_id),

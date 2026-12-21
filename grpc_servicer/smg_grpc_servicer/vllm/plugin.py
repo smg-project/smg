@@ -21,36 +21,67 @@ and the stock ``python -m vllm.entrypoints.grpc_server`` launcher's, which
 defines none of its own (its process's ``__main__`` is the launcher module).
 Their parsed values are carried into the environment as well, for a launcher
 that builds the servicer without its namespace. Parsers of other commands
-are untouched. A ``VLLM_PLUGINS`` setting that leaves this plugin out only
-removes the flags; the environment variables work regardless.
+are untouched. A ``VLLM_PLUGINS`` setting that leaves this plugin out removes
+the flags (the environment variables work regardless) and skips the
+``EngineCore.reset_prefix_cache`` KV-flush hook.
 
 The parse step is also where a launch that builds an engine for gRPC gets
 its CUDA-graph capture cap derived from the admission step when the operator
 set none (:mod:`smg_grpc_servicer.vllm.capture_cap`): the value joins the
 parsed namespace the launcher builds the engine from, for both servicer
 implementations and for the engine-only ranks of a multi-node engine.
+
+In ``EngineCore`` processes, :func:`register` also wraps
+``EngineCore.reset_prefix_cache`` (:func:`install_kv_flush_hook`) so that when
+a cache reset succeeds, pending KV events (including ``AllBlocksCleared``) are
+drained and published immediately instead of waiting for the next scheduler
+step.
+
+In the frontend process, :func:`register` (and ``smg_grpc_servicer.vllm.servicer``
+at import time) wraps ``MPClient._apply_ready_response``
+(:func:`smg_grpc_servicer.vllm.ready_capacity.install_ready_capacity_hook`) so
+each data-parallel rank retains its own profiled ``kv_cache_size_tokens``.
 """
 
 from __future__ import annotations
 
 import argparse
 import functools
+import importlib
+import inspect
+import logging
 import os
 import sys
+import time
+import types
 from typing import Any
 
 # Loaded in every vLLM process: nothing heavier than the package init here.
 from smg_grpc_servicer import metrics_flag, servicer_impl_flag
-from smg_grpc_servicer.vllm import METRICS_HOST_ENV, METRICS_PORT_ENV, SERVICER_IMPL_ENV
+from smg_grpc_servicer.vllm import (
+    METRICS_HOST_ENV,
+    METRICS_PORT_ENV,
+    SERVICER_IMPL_ENV,
+    attach_vllm_logging,
+    settle_logging,
+)
+from smg_grpc_servicer.vllm.import_hook import install_post_exec_finder
 from smg_grpc_servicer.vllm.launcher_switch import (
     LAUNCHER_MODULES,
     SUPPORTED_VLLM_RELEASES,
     install_launcher_switch,
 )
+from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
+
+logger = logging.getLogger(__name__)
 
 SERVICER_IMPL_FLAG = servicer_impl_flag.SERVICER_IMPL_FLAG
 SERVICER_IMPL_CHOICES = servicer_impl_flag.IMPLS
 _FLAG_MARK = "_smg_servicer_impl_flag"
+_ENGINE_CORE_MODULE = "vllm.v1.engine.core"
+_KV_EVENTS_MODULE = "vllm.distributed.kv_events"
+_FLUSH_MARK = "_smg_kv_flush_hook"
+_flush_fallback_logged: set[str] = set()
 
 
 def add_servicer_impl_argument(parser: argparse.ArgumentParser) -> bool:
@@ -189,12 +220,212 @@ def check_servicer_impl(parser: argparse.ArgumentParser, parsed: Any) -> str | N
     return impl
 
 
+def _log_flush_fallback_once(reason: str, *, runtime: bool = False) -> None:
+    if reason in _flush_fallback_logged:
+        return
+    _flush_fallback_logged.add(reason)
+    if runtime:
+        settle_logging()
+    else:
+        attach_vllm_logging()
+    logger.info(
+        "vLLM KV flush event publishing disabled (%s); leaving reset_prefix_cache unchanged",
+        reason,
+    )
+
+
+def _accepts_call(fn: Any, *args: Any, **kwargs: Any) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    try:
+        sig.bind(*args, **kwargs)
+    except TypeError:
+        return False
+    return True
+
+
+def _resolve_kv_event_batch() -> Any | None:
+    try:
+        module = importlib.import_module(_KV_EVENTS_MODULE)
+    except ImportError as error:
+        _log_flush_fallback_once(f"{_KV_EVENTS_MODULE} unavailable: {error}")
+        return None
+    batch_cls = getattr(module, "KVEventBatch", None)
+    if not callable(batch_cls):
+        _log_flush_fallback_once(f"{_KV_EVENTS_MODULE}.KVEventBatch is missing")
+        return None
+    if not _accepts_call(batch_cls, ts=0.0, events=[]):
+        _log_flush_fallback_once(f"{_KV_EVENTS_MODULE}.KVEventBatch signature changed")
+        return None
+    return batch_cls
+
+
+def _restore_kv_events(kv_cache_manager: Any, events: list[Any], *, prepend: bool = True) -> bool:
+    if not events:
+        return True
+    block_pool = getattr(kv_cache_manager, "block_pool", None)
+    if block_pool is None or not getattr(block_pool, "enable_kv_cache_events", True):
+        return False
+    queue = getattr(block_pool, "kv_event_queue", None)
+    if not isinstance(queue, list):
+        return False
+    if prepend:
+        queue[:0] = events
+    else:
+        queue.extend(events)
+    return True
+
+
+def _publish_pending_kv_events(engine_core: Any, batch_cls: Any) -> None:
+    # Validate every internal (including rollback queue) before draining so an
+    # incompatible vLLM leaves both queues untouched for the next scheduler step.
+    scheduler = getattr(engine_core, "scheduler", None)
+    if scheduler is None:
+        _log_flush_fallback_once("EngineCore.scheduler is missing", runtime=True)
+        return
+    kv_cache_manager = getattr(scheduler, "kv_cache_manager", None)
+    take_events = getattr(kv_cache_manager, "take_events", None)
+    if not callable(take_events) or not _accepts_call(take_events):
+        _log_flush_fallback_once(
+            "scheduler.kv_cache_manager.take_events() is unavailable", runtime=True
+        )
+        return
+    block_pool = getattr(kv_cache_manager, "block_pool", None)
+    if block_pool is not None and not getattr(block_pool, "enable_kv_cache_events", True):
+        return
+    if block_pool is None or not isinstance(getattr(block_pool, "kv_event_queue", None), list):
+        _log_flush_fallback_once(
+            "scheduler.kv_cache_manager.block_pool.kv_event_queue is unavailable",
+            runtime=True,
+        )
+        return
+    publisher = getattr(scheduler, "kv_event_publisher", None)
+    publish = getattr(publisher, "publish", None)
+    if not callable(publish) or not _accepts_call(publish, None):
+        _log_flush_fallback_once(
+            "scheduler.kv_event_publisher.publish(batch) is unavailable", runtime=True
+        )
+        return
+    connector = getattr(scheduler, "connector", None)
+    take_connector_events = None
+    if connector is not None:
+        take_connector_events = getattr(connector, "take_events", None)
+        if not callable(take_connector_events) or not _accepts_call(take_connector_events):
+            _log_flush_fallback_once(
+                "scheduler.connector.take_events() is unavailable", runtime=True
+            )
+            return
+
+    connector_events: list[Any] = []
+    manager_events: list[Any] = []
+    manager_drained = False
+    try:
+        # Drain connector first so block_pool stays undrained; partial yields append on error.
+        if take_connector_events is not None:
+            raw_connector_events: Any = take_connector_events()
+            if raw_connector_events:
+                for event in raw_connector_events:
+                    connector_events.append(event)
+        raw_events: Any = take_events()
+        manager_drained = True
+        if raw_events:
+            for event in raw_events:
+                manager_events.append(event)
+        events = [*manager_events, *connector_events]
+        if not events:
+            return
+        publish(batch_cls(ts=time.time(), events=events))
+    except Exception:
+        unsent = [*manager_events, *connector_events]
+        # Connectors have no rollback queue; restored connector events share
+        # block_pool.kv_event_queue and are re-annotated by KVCacheManager.take_events.
+        restored = _restore_kv_events(kv_cache_manager, unsent, prepend=manager_drained)
+        settle_logging()
+        if not unsent:
+            detail = "before draining"
+        elif restored:
+            detail = f"restored {len(unsent)} pending event(s)"
+        else:
+            detail = f"could not restore {len(unsent)} pending event(s)"
+        logger.warning(
+            "vLLM KV flush event publishing failed (%s); keeping reset_prefix_cache result",
+            detail,
+            exc_info=True,
+        )
+
+
+def _wrap_engine_core_module(module: types.ModuleType) -> bool:
+    if type(module) is _PendingEngineCoreModule:
+        object.__setattr__(module, "__class__", types.ModuleType)
+    engine_core = getattr(module, "EngineCore", None)
+    if not isinstance(engine_core, type):
+        _log_flush_fallback_once(f"{_ENGINE_CORE_MODULE}.EngineCore is missing")
+        return False
+    original = getattr(engine_core, "reset_prefix_cache", None)
+    if getattr(original, _FLUSH_MARK, False):
+        return True
+    if not callable(original):
+        _log_flush_fallback_once(f"{_ENGINE_CORE_MODULE}.EngineCore.reset_prefix_cache is missing")
+        return False
+    batch_cls = _resolve_kv_event_batch()
+    if batch_cls is None:
+        return False
+
+    # functools.wraps preserves the signature EngineCoreProc._convert_msgspec_args reads.
+    @functools.wraps(original)
+    def reset_prefix_cache(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original(self, *args, **kwargs)
+        if result is True:
+            _publish_pending_kv_events(self, batch_cls)
+        return result
+
+    setattr(reset_prefix_cache, _FLUSH_MARK, True)
+    engine_core.reset_prefix_cache = reset_prefix_cache  # type: ignore[method-assign]
+    return True
+
+
+class _PendingEngineCoreModule(types.ModuleType):
+    """One-shot wrapper for ``vllm.v1.engine.core`` when registered mid-import."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name not in ("__dict__", "__class__", "__spec__"):
+            spec = object.__getattribute__(self, "__dict__").get("__spec__")
+            if not getattr(spec, "_initializing", False):
+                _wrap_engine_core_module(self)
+        return types.ModuleType.__getattribute__(self, name)
+
+
+def install_kv_flush_hook() -> bool:
+    """Wrap ``EngineCore.reset_prefix_cache`` to publish pending KV events on
+    ``True``: wraps now if ``vllm.v1.engine.core`` is loaded, arranges a
+    one-shot post-import wrap if it is mid-import, and installs a meta-path
+    hook for deferred imports so forked children inherit it without eagerly
+    importing engine core on CLI invocations."""
+    install_post_exec_finder(_ENGINE_CORE_MODULE, _wrap_engine_core_module)
+    module = sys.modules.get(_ENGINE_CORE_MODULE)
+    if module is None:
+        return False
+    if getattr(getattr(module, "__spec__", None), "_initializing", False):
+        if type(module) is types.ModuleType:
+            module.__class__ = _PendingEngineCoreModule
+        return False
+    return _wrap_engine_core_module(module)
+
+
 def register() -> None:
     """The ``vllm.general_plugins`` entry point. Idempotent, and loaded in
-    every vLLM process: it wraps the parser class's parse step and installs
-    the launcher switch's import hook, nothing else."""
+    every vLLM process: it wraps the parser class's parse step, installs the
+    launcher switch's import hook, hooks ``EngineCore.reset_prefix_cache`` to
+    publish pending KV events, and hooks ``MPClient._apply_ready_response`` to
+    retain per-rank KV capacities."""
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+    install_kv_flush_hook()
+    install_ready_capacity_hook()
     if getattr(FlexibleArgumentParser, _FLAG_MARK, False):
         return
     original = FlexibleArgumentParser.parse_known_args

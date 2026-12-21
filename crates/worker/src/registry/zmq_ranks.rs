@@ -1,5 +1,3 @@
-//! Publish the ranks a ZMQ endpoint declared after its registration.
-
 use std::{collections::HashMap, sync::Arc};
 
 use super::{Generation, WorkerId, WorkerOrigin, WorkerRegistry};
@@ -15,10 +13,8 @@ use crate::{
 type RegisteredRank = (WorkerId, Arc<dyn Worker>);
 
 impl<G: Generation> WorkerRegistry<G> {
-    /// Turn a pending endpoint into rank workers on the same connected
-    /// socket set. The label refresh runs behind the registration job, so a
-    /// cancelled registration never expands. The base ID stays as the
-    /// group's reservation, just as for a group registered with a count.
+    /// The label refresh runs behind the registration job, so a cancelled registration never
+    /// expands.
     pub fn expand_connected_zmq_ranks(
         &self,
         id: &WorkerId,
@@ -58,9 +54,8 @@ impl<G: Generation> WorkerRegistry<G> {
             ranks.push(Arc::new(worker) as Arc<dyn Worker>);
         }
 
-        // Hold the original worker's mutation lock from the last identity
-        // check through publication and retirement. Every rank is Pending.
-        // A conflicting registration at a rank URL keeps its own identity.
+        // Hold the original worker's mutation lock from the last identity check through publication
+        // and retirement.
         let mut published = Vec::with_capacity(size);
         let mut conflict = None;
         let mut retire = |held: &Arc<dyn Worker>| {
@@ -97,8 +92,7 @@ impl<G: Generation> WorkerRegistry<G> {
         Ok(published)
     }
 
-    /// The last rank gives up the group's base reservation. Test the ID as
-    /// well as the URL: a removal must leave a newer registration alone.
+    /// Test the ID as well as the URL: a removal must leave a newer registration alone.
     pub(super) fn release_empty_zmq_group(&self, rank: &Arc<dyn Worker>) {
         let Some(basic) = rank.as_any().downcast_ref::<BasicWorker>() else {
             return;

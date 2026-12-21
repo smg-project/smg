@@ -1,6 +1,3 @@
-//! Collecting a request's `Complete` frames from its worker stream(s), for
-//! the answers that are not streamed to the client.
-
 use std::sync::Arc;
 
 use axum::response::Response;
@@ -35,22 +32,13 @@ use crate::{
     },
 };
 
-/// Which reader drains a pair's prefill stream: what the circuit breaker
-/// samples where the stream fails under it, and so what Grand Central is
-/// told there. A collected answer does not charge the engine's own report
-/// of a failed request. A streamed answer charges every sample. A reader
-/// is a type of no size: the drain holds nothing for it.
 pub(crate) trait PrefillReader: Copy + Send {
-    /// Whether the circuit breaker samples the failure `e` under this
-    /// reader.
     fn samples(self, e: &tonic::Status) -> bool;
 }
 
-/// The reader of a collected answer.
 #[derive(Clone, Copy)]
 pub(crate) struct CollectedAnswer;
 
-/// The reader of a streamed answer.
 #[derive(Clone, Copy)]
 pub(crate) struct StreamedAnswer;
 
@@ -68,20 +56,8 @@ impl PrefillReader for StreamedAnswer {
     }
 }
 
-/// Drain each Prefill sample through its terminal response, releasing only that
-/// sample's guard. A fan-out's first `Complete` does not finish its siblings.
-/// Keep the streams' abort-on-drop armed until Decode succeeds, as before.
-/// Collectors continue to EOF to preserve their metadata collection behavior;
-/// streaming handlers can stop once all dispatched Prefill samples complete.
-/// Returns the prefix-cache hit each completed sample reported: the client's
-/// prompt-side usage, which the decode side's responses are restamped with
-/// (`ProtoStream::decode_side`); empty for a stream the execution stage
-/// drained itself.
-///
-/// Grand Central hears a failure here and nothing else: each load still
-/// held is told the failure as `reader` samples it. A sample's `Complete`
-/// tells nothing: the dispatch told the prefill's good answer at its first
-/// response.
+/// The streams' abort-on-drop stays armed until Decode succeeds; a fan-out's first `Complete` does
+/// not finish its siblings.
 pub(crate) async fn drain_prefill<S: FanoutChild>(
     stream: &mut S,
     mut guards: Vec<Option<PrefillLoadGuard>>,
@@ -104,9 +80,9 @@ pub(crate) async fn drain_prefill<S: FanoutChild>(
             }
         })?;
         if let ProtoResponseVariant::Complete(complete) = response.into_response() {
-            // Fan-out responses are restamped with their dispatch positions.
-            // For a single dispatch, preserve the collector's existing guard
-            // lifetime: EOF-based collectors release it when the stream ends.
+            // Fan-out responses are restamped with their dispatch positions. A single dispatch
+            // keeps its guard unless `finish_at_complete`: EOF-based collectors release it when
+            // the stream ends.
             if !single_dispatch || finish_at_complete {
                 let index = if single_dispatch {
                     0
@@ -130,13 +106,6 @@ pub(crate) async fn drain_prefill<S: FanoutChild>(
     Ok(cached_tokens)
 }
 
-/// The `Complete` frames of an execution result, one per choice (`n`), as
-/// the non-streamed answer is built from. A single worker's stream is
-/// collected to EOF; a disaggregated pair's prefill side is drained first and
-/// its `input_logprobs` copied onto the decode responses when
-/// `merge_logprobs` asks for them (chat with `logprobs: true`). The streams
-/// are marked completed only once every side succeeded, so a failure still
-/// aborts them on drop.
 pub(crate) async fn collect_responses(
     execution_result: ExecutionResult,
     merge_logprobs: bool,
@@ -153,15 +122,12 @@ pub(crate) async fn collect_responses(
             prefill_guards,
             ..
         } => collect_prefill_decode(prefill, *decode, prefill_guards, merge_logprobs).await?,
-        // Embeddings have no `Complete` frame to collect.
         ExecutionResult::Embedding { .. } => {
             return Err(error::internal_error(
                 "invalid_execution_mode",
                 "Embedding result encountered in response collection",
             ));
         }
-        // Batches are split into per-prompt results by the completion processor
-        // before collection.
         ExecutionResult::Batch { .. } => {
             return Err(error::internal_error(
                 "invalid_execution_mode",
@@ -180,21 +146,12 @@ pub(crate) async fn collect_responses(
     Ok(all_responses)
 }
 
-/// [`collect_responses`] for a disaggregated pair: the prefill side drained
-/// through its `Complete`, then the decode side collected with the prefill's
-/// prompt-side usage.
 async fn collect_prefill_decode(
     mut prefill: ProtoStream,
     decode: ProtoStream,
     prefill_guards: Vec<Option<PrefillLoadGuard>>,
     merge_logprobs: bool,
 ) -> Result<Vec<ProtoGenerateComplete>, Response> {
-    // The side's worker, when its stream is tracked (the parallel dispatch
-    // books the side on it and leaves the side's breaker sample to its reader):
-    // a failure met here is the worker's, counted once; its breaker sample is
-    // the dispatch loop's to take through the request's ledger, so a replayed
-    // request charges the worker once. The engine's own report is not
-    // charged, as on the decode side.
     let prefill_worker = prefill.worker().cloned();
     let mut prefill_responses = Vec::new();
     let prefill_cached_tokens = drain_prefill(
@@ -221,7 +178,6 @@ async fn collect_prefill_decode(
         failure
     })?;
 
-    // The client's prompt-side usage is the prefill side's.
     let mut decode_stream = decode.decode_side(prefill_cached_tokens);
     let mut decode_responses = collect_stream_responses(
         &mut decode_stream,
@@ -231,7 +187,6 @@ async fn collect_prefill_decode(
     )
     .await?;
 
-    // Both sides succeeded: neither stream aborts on drop any more.
     prefill.mark_completed();
     decode_stream.mark_completed();
 
@@ -241,11 +196,6 @@ async fn collect_prefill_decode(
     Ok(decode_responses)
 }
 
-/// Give the prompt logprobs of the first prefill response to every decode
-/// response: the last one takes them as they are, each other one a copy, so
-/// the only answer of a request costs no copy. Only the `Complete` variant
-/// that carries `input_logprobs` (the one a disaggregated engine family
-/// sends) has them to give.
 fn merge_prefill_logprobs(
     prefill_responses: Vec<ProtoGenerateComplete>,
     decode_responses: &mut [ProtoGenerateComplete],
@@ -273,25 +223,12 @@ fn merge_prefill_logprobs(
     last.input_logprobs = Some(prefill_input_logprobs);
 }
 
-/// The client's answer when `worker_name`'s stream ended with `status`
-/// before its `Complete`: the status's own HTTP class, under the code and
-/// with the words that name the dead rendezvous port when the gateway found
-/// one behind the failure; else, for a disaggregated `side`, the side's
-/// stream-phase code of the shared vocabulary (`pd_failure`), the one the
-/// HTTP prefill-decode router answers for the same failure; for a single
-/// worker the code clients know. A worker's report that the engine could not
-/// continue the request under its constraint is answered for the constraint.
-/// The gateway's own request timeout, on any stream, is the timeout's one
-/// answer (`to_http_error`), final for the retry layer.
 fn stream_failed(
     side: Option<PdSide>,
     worker_name: &str,
     status: &tonic::Status,
     rendezvous: Option<&DeadRendezvous>,
 ) -> Response {
-    // The engine could not continue the request under its constraint: the
-    // request's answer, under its own code, final for the retry layer (see
-    // `TonicStatusExt::constraint_failure_response`).
     if let Some(response) = status.constraint_failure_response() {
         return response;
     }
@@ -312,16 +249,13 @@ fn stream_failed(
                 status.http_status(),
                 status.client_message(),
             );
-            // An answer above the receive bound is as large from any
-            // worker: final, as `to_http_error` makes it for a single one.
+            // An answer above the receive bound is as large from any worker: final.
             if is_receive_bound_refusal(status) {
                 mark_non_retryable(&mut response);
             }
             mark_error_reason(&mut response, status.error_reason());
             response
         }
-        // A single worker's stream, or a side's the gateway's own request
-        // timeout cut: `to_http_error` gives that timeout its one answer.
         (None, _) => status.to_http_error(
             "worker_stream_failed",
             format!("{worker_name} stream failed: {}", status.client_message()),
@@ -329,14 +263,7 @@ fn stream_failed(
     }
 }
 
-/// Collect all `Complete` frames of a gRPC stream; chunks carry nothing a
-/// collected answer needs. `side` names the disaggregated side the stream
-/// belongs to, whose rendezvous failures are counted before they become the
-/// client's answer: the engine's words by phase, and, for a decode side the
-/// engine failed without a reason before anything was read from its stream,
-/// the `prefill` side's bootstrap port probed now (see [`dead_rendezvous_of`]);
-/// a single worker's stream has none. A
-/// failed stream is not marked completed, so its drop sends the abort.
+/// A failed stream is not marked completed, so its drop aborts it.
 async fn collect_stream_responses<S: FanoutChild>(
     stream: &mut S,
     worker_name: &str,
@@ -344,8 +271,6 @@ async fn collect_stream_responses<S: FanoutChild>(
     prefill: Option<&Arc<dyn Worker>>,
 ) -> Result<Vec<ProtoGenerateComplete>, Response> {
     let mut all_responses = Vec::new();
-    // Whether the stream handed anything, a chunk included: `all_responses`
-    // keeps the `Complete` frames alone.
     let mut read_any = false;
 
     while let Some(response) = stream.next_item().await {
@@ -358,9 +283,8 @@ async fn collect_stream_responses<S: FanoutChild>(
                 let rendezvous = match side {
                     Some(side) => {
                         account_pd_side_failure(side.name(), &status);
-                        // Before anything was read from the decode stream, as the
-                        // streamed path reads it before its first token: once a
-                        // response came, a chunk included, the sides met.
+                        // Only before anything was read from the decode stream: once a response
+                        // came, a chunk included, the sides met.
                         if side == PdSide::Decode && !read_any {
                             dead_rendezvous_of(prefill, &status).await
                         } else {
@@ -392,12 +316,9 @@ async fn collect_stream_responses<S: FanoutChild>(
                     ),
                 }
                 let mut failure = stream_failed(side, worker_name, &status, rendezvous.as_ref());
-                // The worker's failure counts against it as a streamed
-                // answer's does; the client's status and the router-error
-                // family are the pipeline's. The breaker's sample is taken by
-                // the dispatch loop through the request's ledger, so a replayed
-                // request charges the worker once. The engine's own report is
-                // replayed on the worker and not charged.
+                // The breaker's sample is taken by the dispatch loop through the request's ledger,
+                // so a replayed request charges the worker once; the engine's own report is not
+                // charged.
                 if let Some(worker) = stream.worker() {
                     UpstreamClass::account_collected_failure(worker.as_ref(), &status);
                     if let Some(sample) = status

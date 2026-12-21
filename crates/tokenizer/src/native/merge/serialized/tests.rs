@@ -2,8 +2,6 @@ use serde::{ser::SerializeStruct, Serialize, Serializer};
 
 use super::merges_of;
 
-/// A field value that refuses to be serialized: the reader must never reach
-/// it.
 struct Untouched;
 
 impl Serialize for Untouched {
@@ -14,8 +12,6 @@ impl Serialize for Untouched {
     }
 }
 
-/// A model-shaped struct: a vocabulary and other fields around the merges,
-/// in the model's own field order.
 struct ModelLike;
 
 impl Serialize for ModelLike {
@@ -31,8 +27,6 @@ impl Serialize for ModelLike {
 
 #[test]
 fn a_field_that_is_not_merges_is_never_serialized() {
-    // Every other field refuses to serialize, so this passes only when the
-    // reader takes the merges field without touching the others' values.
     assert_eq!(
         merges_of(&ModelLike).expect("the merges alone"),
         r#"[["a","b"],["ab","c"]]"#

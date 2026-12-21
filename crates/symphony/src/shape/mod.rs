@@ -1,28 +1,5 @@
 //! Call shapes as data: the patterns a template writes around a call's parts, and a matcher that
 //! runs them while the output streams.
-//!
-//! A table under [`formats`] spells a family's markers as terminals and leaves what lies between
-//! them to the assembler its call syntax names. A model whose template publishes its own reader (a
-//! Hugging Face response template) says more as regular expressions, such as
-//! `<function=(?P<name>[^>\n]+)>` or `<parameter=(?P<key>\w+)>\s*(?P<value>.*?)\s*</parameter>`.
-//! This module holds them as data and runs them over streaming text.
-//!
-//! - [`Pattern`]: [`Atom`]s matched in turn: a literal, a run of one [`Class`] of characters
-//!   (greedy or lazy, bounded or not, captured per its [`Slot`]), `\b`, or an optional literal. A
-//!   compiler lowers the patterns public response templates write inside a call to one and refuses
-//!   the rest by name; [`Pattern::check`] refuses one decidable only at the output's end.
-//! - [`End`]: one way a value ends: text the match takes, then text it only looks ahead at.
-//! - [`Matcher`]: runs a pattern with its ends over text as it arrives. Its answer is Python's
-//!   `regex` one for the whole text (`match` under `DOTALL`), given once nothing can change it.
-//! - [`Suffix`]: where the earliest match that ends at the text's end starts (`</function>\s*`).
-//!
-//! A [`CallShape`] joins patterns into a call (header, [`Arguments`], trailer); a table holds one
-//! as [`CallSyntax::Shaped`], [`intern()`]ed. A [`Layout`] says how the chat template writes a
-//! turn where patterns leave text open: what `\s*` stands for, which attributes a skip passes, the
-//! text outside every field.
-//!
-//! [`formats`]: crate::formats
-//! [`CallSyntax::Shaped`]: crate::CallSyntax::Shaped
 
 mod call;
 mod class;
@@ -55,10 +32,7 @@ pub struct Pattern(pub Box<[Atom]>);
 /// One step of a [`Pattern`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Atom {
-    /// These characters, in order.
     Lit(Box<str>),
-    /// A run of `class`, `min` to `max` characters (no bound when `None`): as many as the rest of
-    /// the pattern allows when `greedy`, else as few. `capture` says which slot it fills, if any.
     Run {
         class: Class,
         min: u16,
@@ -69,59 +43,44 @@ pub enum Atom {
     /// `\b`: a word character on one side only, by the word class the pattern runs with; none lies
     /// before the text's start or after its end.
     Boundary,
-    /// `(?:LIT)?`: these characters, or nothing when the rest of the pattern fails after them.
     Maybe(Box<str>),
 }
 
 /// What a captured run is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
-    /// The tool's name: `(?P<name>…)`.
     Name,
-    /// A parameter's key: `(?P<key>…)`.
     Key,
-    /// A parameter's value: `(?P<value>…)`.
     Value,
 }
 
-/// One way a value ends, as a parameter's tag spells it: `consume` is part of the match
-/// (`\s*</parameter>`), and `ahead` must follow it but is not (a value that also ends where the
-/// next parameter's tag begins, `(?=<parameter=)`). Either may be empty.
+/// `consume` is part of the match; `ahead` must follow it but is not. Either may be empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct End {
     pub consume: Pattern,
     pub ahead: Pattern,
 }
 
-/// Why a stream cannot run a pattern. An atom is named by its place in its pattern.
+/// Why a stream cannot run a pattern.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PatternError {
-    /// A literal with no characters; the lowering should have left it out.
     #[error("atom {atom}: a literal with no characters")]
     EmptyLiteral { atom: usize },
-    /// A run whose least number of characters is above its most.
     #[error("atom {atom}: a run of at least {min} and at most {max} characters")]
     Bounds { atom: usize, min: u16, max: u16 },
     /// A greedy run of every character with no bound. No text after it ends the run, so the
     /// stream would hold everything that follows until the output ends.
     #[error("atom {atom}: a greedy run of any character with no bound")]
     Undecidable { atom: usize },
-    /// A second run captured as a slot one run already captures.
     #[error("atom {atom}: a second run captured as {slot:?}")]
     CapturedTwice { atom: usize, slot: Slot },
-    /// An end with nothing to match and nothing to look ahead at: every value would end where it
-    /// starts.
     #[error("an end with nothing to match or to look ahead at")]
     EmptyEnd,
 }
 
 impl Pattern {
     /// Whether a stream can run the pattern: every literal has characters, every run's bounds are
-    /// in order, no slot is captured twice, and every run decides before the output ends. One that
-    /// cannot is a greedy run of every character with no bound (`.*`, `[\s\S]*`): it takes all the
-    /// text and gives it back only when nothing comes after it. A greedy run of a narrower class
-    /// ends at the first character outside it, and a lazy run at the first place the rest of the
-    /// pattern matches, so neither needs the output's end.
+    /// in order, no slot is captured twice, and every run decides before the output ends.
     pub fn check(&self) -> Result<(), PatternError> {
         let mut captured: Vec<Slot> = Vec::new();
         for (atom, step) in self.0.iter().enumerate() {
@@ -175,65 +134,40 @@ impl End {
     }
 }
 
-/// A call given as data: the header after the region's terminal, how the arguments are written,
-/// and the trailer before the region's closing terminal. A table holds one as
-/// [`CallSyntax::Shaped`], [`intern()`]ed so the syntax stays `Copy`; [`CallShape::check`] says
-/// whether a stream can run it. A terminal whose header does not match opens no call and is the
-/// text of the state it came in; an empty header opens the call at the terminal. A closing
-/// terminal the trailer does not end at closes nothing and is the call's text; an empty trailer
-/// ends wherever the terminal comes.
-///
-/// [`CallSyntax::Shaped`]: crate::CallSyntax::Shaped
+/// A terminal whose header does not match opens no call and is the text of the state it came in; a
+/// closing terminal the trailer does not end at closes nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CallShape {
-    /// What follows the region's terminal, matched from its end: `\s*<function=(?P<name>\w+)>`.
-    /// It may capture the tool's name.
     pub header: Pattern,
-    /// Where the tool's name comes from.
     pub name: NameSource,
-    /// How the arguments are written.
     pub arguments: Arguments,
-    /// Right before the closing terminal: `</function>\s*`, or the `}` of an object the header
-    /// opened. Where the table lets the stream's stop close the call, it closes tagged parameters
-    /// wherever the trailer stands.
+    /// Where the table lets the stream's stop close the call, it closes tagged parameters wherever
+    /// the trailer stands.
     pub trailer: Pattern,
     /// The characters `\b` reads as a word's: the template dialect's `\w`, as resolved by whoever
     /// lowered the shape.
     pub word: Class,
-    /// The most bytes a header or a trailer holds undecided; a longer one is no match. [`HOLD_CAP`]
-    /// unless a shape says otherwise.
+    /// The most bytes a header or a trailer holds undecided; a longer one is no match.
     pub hold_cap: u32,
 }
 
 /// Where a shaped call's name comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NameSource {
-    /// The header's run captured as [`Slot::Name`]: `<function=(?P<name>\w+)>`.
     Header,
-    /// The arguments' own object, which names the call: [`Arguments::Envelope`].
     Body,
-    /// The template's text: a transform that writes the name itself.
     Literal(Box<str>),
 }
 
-/// How a shaped call's arguments are written. For [`Arguments::Params`]: a parameter counts once
-/// its end matched, as a regular expression's `finditer` finds it; text between parameters is
-/// skipped; each value is written as JSON when its parameter ends, read by `values` and typed by
-/// the table's [`ValueRead`]er.
+/// How a shaped call's arguments are written.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Arguments {
-    /// One JSON value, the arguments themselves (`content: json`). They stream as the model's
-    /// bytes, but a string member of the top level is held for the table's reader to type.
     Json(Dialect),
-    /// A JSON object with the name at `name` and the arguments at `arguments` (`"function":
-    /// "{content}"`), streamed as the model's bytes; the table's reader is not asked about members.
     Envelope {
         dialect: Dialect,
         name: Path,
         arguments: Path,
     },
-    /// Tagged parameters (`content: xml-inline`): each a `tag` beginning with a literal and
-    /// capturing [`Slot::Key`] and [`Slot::Value`], ended by the first of `ends` that matches.
     Params {
         tag: Pattern,
         ends: Box<[End]>,
@@ -241,12 +175,10 @@ pub enum Arguments {
     },
 }
 
-/// The JSON a template writes: plain JSON, or a dialect of it, keys left bare and strings between
-/// the template's own delimiters, as transformers' `json` parser reads with `unquoted_keys` and
-/// `string_delims`. The default is plain JSON.
+/// Plain JSON or a dialect, as transformers' `json` parser reads with `unquoted_keys` and
+/// `string_delims`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Dialect {
-    /// Keys written without quotes.
     pub bare_keys: bool,
     /// The delimiters around a string, each an opening and a closing one, written in place of
     /// JSON's quotes; the text between them is the string as it is.
@@ -254,7 +186,6 @@ pub struct Dialect {
 }
 
 impl Dialect {
-    /// Whether this is plain JSON.
     pub fn is_plain(&self) -> bool {
         !self.bare_keys && self.string_delims.is_empty()
     }
@@ -272,10 +203,7 @@ impl Path {
     }
 }
 
-/// The keys an envelope may name a call's name at; the envelope reader takes the name at the
-/// one the shape names alone.
 const NAME_KEYS: [&str; 2] = ["name", "tool_name"];
-/// The keys it may hold the arguments at, read the same way.
 const ARGUMENTS_KEYS: [&str; 3] = ["arguments", "parameters", "args"];
 
 /// The part of a call shape a pattern stands in.
@@ -283,9 +211,7 @@ const ARGUMENTS_KEYS: [&str; 3] = ["arguments", "parameters", "args"];
 pub enum Part {
     Header,
     Trailer,
-    /// A parameter's tag.
     Tag,
-    /// A value's end, by its place in the list.
     End(usize),
 }
 
@@ -303,58 +229,35 @@ impl fmt::Display for Part {
 /// Why a stream cannot run a call shape.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ShapeError {
-    /// A pattern a stream cannot run.
     #[error("the {part}: {error}")]
     Pattern { part: Part, error: PatternError },
-    /// A run captured as something the part has no place for: a key or a value in the header,
-    /// anything in the trailer.
     #[error("the {part} captures a {slot:?}, which it has no place for")]
     Capture { part: Part, slot: Slot },
-    /// The name comes from the header, which captures none.
     #[error("the name comes from the header, which captures none")]
     NoName,
-    /// The name comes from the arguments, which are no object that names the call.
     #[error("the name comes from the arguments, which are no envelope")]
     NoEnvelope,
-    /// The arguments are an object that names the call, and the name comes from elsewhere too.
     #[error("the envelope names the call, and the name comes from elsewhere too")]
     NamedTwice,
-    /// JSON in a dialect other than plain JSON, which no reader here takes.
     #[error("JSON in a dialect other than plain JSON")]
     Dialect,
-    /// An envelope path the envelope reader does not take: it reads the name from `name` or
-    /// `tool_name` and the arguments from `arguments`, `parameters` or `args`, each at the top.
     #[error("an envelope path the envelope reader does not take: {0:?}")]
     EnvelopePath(Path),
-    /// A parameter's tag that does not begin with a literal: the reader finds parameters by the
-    /// text they begin with.
     #[error("a parameter's tag that does not begin with a literal")]
     NoTrigger,
-    /// A parameter's tag that does not capture `slot` once.
     #[error("a parameter's tag that does not capture its {0:?}")]
     Uncaptured(Slot),
-    /// Parameters with no way for a value to end.
     #[error("parameters with no end for a value")]
     NoEnds,
-    /// In a call with a trailer, a value's end that reads past its match (a lookahead, or a last
-    /// atom other than a literal): the trailer may begin there, so the end could not be decided as
-    /// the bytes arrive.
     #[error("value's end {0} reads past itself, where the trailer may begin")]
     ReadsPastTheText(usize),
-    /// In a call with a trailer, a value's end whose last literal the trailer could read, inside
-    /// or before it: that text could be the trailer's, and the parameter none.
     #[error("the trailer could read value's end {0}, where the call's text ends")]
     TrailerReadsTheEnd(usize),
 }
 
 impl CallShape {
-    /// Whether a stream can run the shape: the header and the trailer pass [`Pattern::check`]; the
-    /// header captures only the name and the trailer nothing; the name comes from where the shape
-    /// says, the header capturing it, or an envelope naming the call and nothing else doing so;
-    /// the JSON is plain; an envelope's paths are ones its reader takes; and parameters are found
-    /// by the literal their tag begins with, the tag captures the key and the value once each,
-    /// there is an end for a value, each end passes [`End::check`] and captures nothing, and with a
-    /// trailer every end is decided by a last literal the trailer cannot read.
+    /// Whether a stream can run the shape; the error names the rule of its header, trailer, name
+    /// source or parameter tags that it breaks.
     pub fn check(&self) -> Result<(), ShapeError> {
         for (part, pattern) in [(Part::Header, &self.header), (Part::Trailer, &self.trailer)] {
             pattern
@@ -436,11 +339,8 @@ impl CallShape {
         Ok(())
     }
 
-    /// With a trailer, the call's text ends where the trailer begins, which only the closing
-    /// terminal shows, and a parameter is written once its end matched: so an end must be decided
-    /// by its own last character, the end of a literal, with nothing looked ahead at, and the
-    /// trailer must not be able to read that literal, from inside it or from before it, or a
-    /// parameter written could be text the trailer takes.
+    /// With a trailer, an end must be decided by its own last literal with nothing looked ahead at,
+    /// and the trailer must not read that literal, or a written parameter could be trailer text.
     fn check_end_before_trailer(&self, index: usize, end: &End) -> Result<(), ShapeError> {
         let last = match end.consume.0.last() {
             Some(Atom::Lit(last)) if end.ahead.0.is_empty() => last,
@@ -463,12 +363,8 @@ impl CallShape {
         Ok(())
     }
 
-    /// The literals a call of this shape writes as its own tags inside its region, which free text
-    /// before a call may not write and a client that shows a call as text strips: the one a
-    /// parameter's tag begins with, and each literal of a value's ends longer than one character
-    /// and not whitespace alone. A header's and a trailer's literals are the template's text
-    /// around a name or after the arguments (`name="`, `}`), too common to keep out of free text,
-    /// and arguments written as JSON have no tags of their own.
+    /// Free text may not write these, so a header's and a trailer's literals (`name="`, `}`), too
+    /// common in free text, are left out.
     pub fn tag_texts<'s>(&'s self) -> Vec<&'s str> {
         let Arguments::Params { tag, ends, .. } = &self.arguments else {
             return Vec::new();
@@ -494,14 +390,12 @@ impl CallShape {
         texts
     }
 
-    /// The cap on what a header or a trailer holds undecided, in bytes.
     pub(crate) fn cap(&self) -> usize {
         usize::try_from(self.hold_cap).unwrap_or(usize::MAX)
     }
 }
 
 impl Pattern {
-    /// The slots the pattern's runs capture, in order.
     fn captures(&self) -> impl Iterator<Item = Slot> + '_ {
         self.0.iter().filter_map(|atom| match atom {
             Atom::Run {
@@ -513,10 +407,8 @@ impl Pattern {
     }
 }
 
-/// The process's one copy of `shape`, kept for the life of the process (see [`Interner`]), so a
-/// shape compiled at run time can be the `'static` data [`CallSyntax::Shaped`] holds.
-///
-/// [`CallSyntax::Shaped`]: crate::CallSyntax::Shaped
+/// Kept for the life of the process, so a shape compiled at run time can be the `'static` data
+/// `CallSyntax::Shaped` holds.
 pub fn intern(shape: CallShape) -> &'static CallShape {
     static SHAPES: Interner<CallShape> = Interner::new();
     SHAPES.intern(shape)
@@ -655,7 +547,6 @@ mod tests {
         );
     }
 
-    /// A shape on abstract tags: `<n=NAME>` after the terminal, the arguments as one JSON value.
     fn named() -> CallShape {
         let word = Class::new([('a', 'z')], false);
         CallShape {

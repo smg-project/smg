@@ -1,32 +1,17 @@
-//! A band's pass under an order of the cases' own: the pass asks the
-//! order for the band's next ticket, books the part of each one it is
-//! given, and tells the order what became of it. An order that gives its
-//! band's every turn goes ahead of the band's earliest ticket.
-//!
-//! Each filing of the cases takes one look at its own part
-//! ([`File::fits_behind`]). A case that counts the looks of a turn sets the
-//! count to nothing behind its filings.
-
 use super::*;
 use crate::engine::{
     framework::admission::BandTerms,
     in_process::tickets::{order::Key, Ticket},
 };
 
-/// The age the cases' entry states: half a second.
 const AGE: Duration = Duration::from_millis(500);
 
-/// The band of the cases' tickets.
 const BAND: i32 = -100;
 
 thread_local! {
-    /// What the cases' order heard: each ticket it gave, and whether its
-    /// part booked.
     static HEARD: RefCell<Vec<(u64, bool)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// An order of the cases' own, which gives its band's every turn: the
-/// band's tickets from the latest back, each one that would fit.
 struct Latest(Vec<Key>);
 
 impl Chooses for Latest {
@@ -60,11 +45,6 @@ impl Chooses for Latest {
     }
 }
 
-/// A document whose one room has no free place and holds 64 tickets. Its
-/// one entry names the cases' band, ages at half a second, and says
-/// `best-fit`: a word whose order gives every turn. Where that order
-/// would choose, the cases blind the room's looks, so that it finds no
-/// ticket to give and their own order chooses alone.
 fn every_turn() -> Spec {
     let entry = BandTerms {
         bands: (BAND, BAND),
@@ -72,7 +52,7 @@ fn every_turn() -> Spec {
         starvation_threshold_ms: 500,
         queue_size: 64,
         queue_order: QueueOrder::BestFit,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let pool = Pool {
         entries: BandEntries::of([entry]),
@@ -85,18 +65,10 @@ fn every_turn() -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// Three tickets of the cases' band under `spec`, filed at `now`: their
-/// numbers, the earliest first.
 fn three(tickets: &Tickets, spec: &Spec, now: Instant) -> [u64; 3] {
     [1, 2, 3].map(|seed| held(tickets.admit(&asked(BAND, seed), spec.pool(), spec, now)))
 }
 
-/// The starved tickets' pass, as an arrival asks it ([`File::starved`]),
-/// then one pass of the cases' own order over their band
-/// ([`File::pass`]): the first two steps of a band's turn, as the file
-/// takes them under an order with a build ([`File::turns_ahead`]). The
-/// turns by arrival behind the pass are that road's own: a case that asks
-/// for them wakes the order.
 fn turn(tickets: &Tickets, room: &dyn Room, now: Instant) {
     let mut file = tickets.file.lock();
     let file = &mut *file;
@@ -108,10 +80,6 @@ fn turn(tickets: &Tickets, room: &dyn Room, now: Instant) {
     File::pass::<Latest>(filed, turned, (order, &mut waits.waiting), room, asks);
 }
 
-/// Room opens that the band's earliest ticket fits. Under an order that
-/// gives its band's every turn the band's pass goes first: the order
-/// chooses, here the latest ticket, and hears that its part booked. The
-/// earliest ticket waits on.
 #[test]
 fn the_pass_chooses_where_the_bands_earliest_ticket_fits() {
     let spec = every_turn();
@@ -129,9 +97,6 @@ fn the_pass_chooses_where_the_bands_earliest_ticket_fits() {
     assert_eq!(HEARD.take(), [(last, true)]);
 }
 
-/// The booking judges again: a look whose room went to another request
-/// books nothing. The order hears it, the ticket waits on, and the pass
-/// asks for the next one.
 #[test]
 fn the_order_hears_a_booking_that_lost_its_room() {
     let spec = every_turn();
@@ -148,10 +113,6 @@ fn the_order_hears_a_booking_that_lost_its_room() {
     assert_eq!(stands(&tickets, first), None);
 }
 
-/// Nobody passes a starved ticket. The band's earliest ticket waited its
-/// entry's threshold and does not fit the room: the pass of an order that
-/// gives every turn asks that ticket its age first, and asks the order
-/// nothing.
 #[test]
 fn a_starved_earliest_ticket_ends_the_pass_ahead_of_the_order() {
     let spec = every_turn();
@@ -177,13 +138,6 @@ fn a_starved_earliest_ticket_ends_the_pass_ahead_of_the_order() {
     assert!(HEARD.take().is_empty());
 }
 
-/// The order goes first, and then the band's earliest ticket, by arrival,
-/// where it fits: the file tries that ticket once, behind the band's pass
-/// ([`File::turns_ahead`]). Here the next booking is lost, and nothing
-/// goes: the turn's own loop does not follow, which would have tried the
-/// ticket again and found the room. The room's looks are blind, so the
-/// pass of the entry's order gives no turn: at the next turn the earliest
-/// ticket goes by arrival, and no look was counted at any.
 #[test]
 fn behind_the_pass_a_turn_tries_the_earliest_ticket_by_arrival() {
     let spec = every_turn();

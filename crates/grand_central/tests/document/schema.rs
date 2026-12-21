@@ -1,7 +1,5 @@
-//! The committed `policyspec.schema.json` is generated from the spec types.
-//! The tests hold the artifact to the generated schema and check its
-//! document shapes. `SMG_POLICY_SCHEMA_WRITE=1` writes the generated
-//! schema to the file.
+//! The committed `policyspec.schema.json` is generated from the spec types;
+//! `SMG_POLICY_SCHEMA_WRITE=1` writes the generated schema to the file.
 
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -14,8 +12,6 @@ use smg_grand_central::{
     stages::StageRegistry,
 };
 
-/// A signal's name as a sum writes it: `signal.` before a name of the
-/// signal names' own pattern.
 const SIGNAL_TERM: &str = r"^signal\.[a-z][a-z0-9_]{0,62}$";
 
 fn schema_path() -> std::path::PathBuf {
@@ -27,9 +23,8 @@ fn the_committed_schema_matches_the_spec_types() {
     let generated = PolicySpec::schema_json().expect("the schema serializes");
     let path = schema_path();
     if std::env::var_os("SMG_POLICY_SCHEMA_WRITE").is_some() {
-        // Written whole beside the file, then moved over it: the cases of
-        // this program that read the committed file take the old file or
-        // the new one, never one half written.
+        // Written beside the file, then renamed over it, so a concurrent reader never sees a
+        // half-written file.
         let whole = path.with_extension("json.tmp");
         fs::write(&whole, &generated).expect("the schema's folder is writable");
         fs::rename(&whole, &path).expect("the schema file is replaced whole");
@@ -45,8 +40,6 @@ fn the_committed_schema_matches_the_spec_types() {
     );
 }
 
-/// A load limit's `limit` takes `load.max_running` and a number from 1e-12 to 1e12; the capacity of
-/// `has-room` takes no `load.max_running`.
 #[test]
 fn the_committed_schema_admits_the_running_window_as_a_load_limits_limit() {
     let committed = fs::read_to_string(schema_path()).expect("the committed schema");
@@ -88,8 +81,6 @@ fn the_committed_schema_admits_least_cost_with_terms_and_a_margin() {
     let params = &defs["LeastCostParams"];
     assert_eq!(params["required"], serde_json::json!(["terms"]));
     let terms = &params["properties"]["terms"];
-    // A name is one of the closed list, or a declared signal's behind the
-    // family's name.
     assert_eq!(
         terms["propertyNames"]["anyOf"],
         serde_json::json!([
@@ -127,26 +118,18 @@ fn the_committed_schema_admits_least_cost_with_terms_and_a_margin() {
     let over_least = &unreported[0]["properties"]["over-least"];
     assert_eq!(over_least["required"], serde_json::json!(["request_cost"]));
     assert_eq!(over_least["properties"]["request_cost"]["type"], "number");
-    // Its parameters have no default: the stock scorers a document names
-    // bare, the open string's examples, leave it out.
     let bare = defs["ScoreSpec"]["anyOf"][0]["examples"]
         .as_array()
         .expect("the stock names");
     assert!(!bare.iter().any(|name| name == "least-cost"), "{bare:?}");
 }
 
-/// A stage's name is open in both forms for a scorer and a picker, as for
-/// a filter: the schema cannot know a host's catalog, and the validator
-/// refuses an unknown name by its path. A map is a stock stage with its
-/// typed parameters, or one key that is no stock typed name's.
 #[test]
 fn the_committed_schema_admits_a_scorer_and_a_picker_by_any_name() {
     let committed = fs::read_to_string(schema_path()).expect("the committed schema");
     let schema: Value = serde_json::from_str(&committed).expect("a JSON schema");
     let defs = &schema["$defs"];
     let scorers: Vec<&str> = StageRegistry::builtin().scorers().collect();
-    // The open string lists the stock names a document writes bare, and
-    // enforces none.
     let bare: Vec<&str> = scorers
         .iter()
         .copied()
@@ -195,10 +178,6 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
         defs["ProfileSpec"]["properties"]["filter"]["items"]["$ref"],
         "#/$defs/FilterSpec"
     );
-    // A bare name is any string: a host adds names, and the stock ones
-    // are listed as examples. A built-in with parameters has a schema of
-    // its own. A host's name with parameters is one key, no built-in's
-    // with parameters, mapped to a map.
     let filters: Vec<&str> = StageRegistry::builtin().filters().collect();
     assert_eq!(
         filters,
@@ -224,9 +203,6 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
             }
         ])
     );
-    // The rule of `has-room`: its two required parts, no other key, and
-    // the names it may sum. The word that left the rule names no value: its
-    // schema is null alone.
     let rule = &defs["HasRoomParams"];
     assert_eq!(
         rule["required"],
@@ -250,13 +226,16 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
     ] {
         assert!(listed.iter().any(|listed| listed == name), "{name}");
     }
-    // A signal's name is summed too, and a signal may hold the capacity.
     assert_eq!(names[1]["pattern"], SIGNAL_TERM);
     assert_eq!(defs["Capacity"]["anyOf"][1]["pattern"], SIGNAL_TERM);
+    let capacity = &defs["HasCapacityParams"];
+    assert_eq!(capacity["additionalProperties"], false);
+    assert_eq!(
+        capacity["properties"]["refusal"]["$ref"],
+        "#/$defs/RefusalSpec"
+    );
 }
 
-/// Every object schema under `root` either lists its properties and refuses
-/// the rest, or is a map (`additionalProperties` a schema), never open.
 fn objects_are_closed(value: &Value, at: &str, open: &mut Vec<String>) {
     if let Some(map) = value.as_object() {
         let closed = map.get("type").and_then(Value::as_str) != Some("object")
@@ -340,21 +319,19 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "AdmissionQueue",
         "AdmissionRateLimit",
         "RateLimitBy",
+        "TenantRateLimit",
         "TenantSpec",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
     }
     assert_eq!(
         defs["ViewSpec"]["properties"]["max_block_hashes"]["default"],
-        256
+        4_096
     );
     assert_eq!(
         defs["SessionsSpec"]["properties"]["ttl_s"]["default"],
         14_400
     );
-    // The stock names a document writes bare are the open string's
-    // examples, listed and not enforced: the catalog minus the stages
-    // whose parameters have no default.
     let bare = |def: &str| -> Vec<String> {
         let names = defs[def]["anyOf"][0]["examples"].as_array();
         let names = names.expect("the stock names").iter();
@@ -362,10 +339,6 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
             .map(|name| name.as_str().expect("a name").to_string())
             .collect()
     };
-    // Read from the stock catalog, the one the validator resolves a name in.
-    // The catalog's pickers are a table of its own, so a picker in one and
-    // not in the other fails here. Its scorers are the list the schema
-    // reads, so the literals are what pins a published spelling.
     let stock = StageRegistry::builtin();
     let scorers: Vec<&str> = stock
         .scorers()
@@ -404,14 +377,10 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
             "manual",
         ]
     );
-    // The ranges the validator enforces are the schema's too, so an editor
-    // refuses on shape what apply would refuse.
     let field = |def: &str, name: &str| defs[def]["properties"][name].clone();
     assert_eq!(field("CanarySpec", "percent")["maximum"], 100);
     assert_eq!(field("CanarySpec", "percent")["minimum"], 1);
     assert_eq!(field("SessionsSpec", "inflight_cap")["minimum"], 1);
-    // A binding's overload block names no number: either field is left out
-    // or null.
     assert_eq!(field("OverloadSpec", "waiting_requests")["type"], "null");
     assert_eq!(field("OverloadSpec", "token_usage")["type"], "null");
     assert_eq!(field("Weight", "weight")["exclusiveMinimum"], 0);
@@ -432,49 +401,37 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     );
     assert_eq!(field("SignalSpec", "max_age_ms")["minimum"], 1);
     assert_eq!(field("SignalSpec", "max_age_ms")["maximum"], 3_599_999);
-    // A unit's length and its alphabet, as the validator takes them.
     assert_eq!(field("SignalSpec", "unit")["minLength"], 1);
     assert_eq!(field("SignalSpec", "unit")["maxLength"], 31);
     assert_eq!(field("SignalSpec", "unit")["pattern"], "^[!-~]*$");
-    // A signal's name and the count of signals, as the validator takes them.
     let signals = &root["properties"]["signals"];
     assert_eq!(signals["maxProperties"], MAX_SIGNALS);
     assert_eq!(
         signals["propertyNames"]["pattern"],
         "^[a-z][a-z0-9_]{0,62}$"
     );
-    // The count of profiles, as the validator takes it.
     let profiles = &root["properties"]["profiles"];
     assert_eq!(profiles["minProperties"], 1);
     assert_eq!(profiles["maxProperties"], u16::MAX);
-    // A map of profiles by side names one side at least, and no key but
-    // a side's name, as the validator takes it.
     let by_side = &defs["ProfileNames"]["anyOf"][1];
     assert_eq!(by_side["minProperties"], 1);
     assert_eq!(
         by_side["propertyNames"]["enum"],
         serde_json::json!(["prefill", "decode", "encode"])
     );
-    // An admission's name and the count of admissions: a name is written
-    // as a signal's.
     let admissions = &root["properties"]["admissions"];
     assert_eq!(admissions["maxProperties"], MAX_ADMISSIONS);
     assert_eq!(
         admissions["propertyNames"]["pattern"],
         "^[a-z][a-z0-9_]{0,62}$"
     );
-    // The ids of `tenants`: 65,536 at the most beside the key `"*"`, each
-    // of one character or more. Both bands of an entry are optional.
+    // 65,536 ids plus the key `"*"` make 65,537.
     let tenants = &root["properties"]["tenants"];
     assert_eq!(tenants["maxProperties"], 65_537);
     assert_eq!(tenants["propertyNames"]["minLength"], 1);
     assert_eq!(defs["TenantSpec"].get("required"), None);
     assert_eq!(field("TenantSpec", "max_priority")["format"], "int32");
     assert_eq!(field("TenantSpec", "priority")["format"], "int32");
-    // The ranges of an admission's fields, of a load limit's, of a
-    // scheduler's, of a queue's and of a rate limit's. Keys the validator
-    // refuses whenever left out stand in `required`; conditional rules stay
-    // with the validator.
     assert_eq!(defs["Admission"].get("required"), None);
     assert_eq!(
         defs["AdmissionScheduler"]["required"],
@@ -516,18 +473,43 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         let word = format!("{kind}_tokens_per_minute");
         assert_eq!(fields[&word]["$ref"], count, "{word}");
     }
+    // A limit's named tenants: 65,536 ids at the most and none of them `"*"`, each with one
+    // of the limit's six amounts at least and no other word.
+    let named = &fields["tenants"];
+    assert_eq!(named["maxProperties"], 65_536);
+    let ids = serde_json::json!({ "minLength": 1, "not": { "const": "*" } });
+    assert_eq!(named["propertyNames"], ids);
+    assert_eq!(
+        named["additionalProperties"]["$ref"],
+        "#/$defs/TenantRateLimit"
+    );
+    let entry = &defs["TenantRateLimit"];
+    assert_eq!(entry["minProperties"], 1);
+    let amounts: BTreeSet<&str> = entry["properties"]
+        .as_object()
+        .expect("an entry's amounts")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let stated = fields.as_object().expect("a limit's fields").keys();
+    let stated: BTreeSet<&str> = stated
+        .map(String::as_str)
+        .filter(|word| word.ends_with("_per_minute"))
+        .collect();
+    assert_eq!(amounts, stated, "an entry takes each amount of a limit");
+    for word in amounts {
+        assert_eq!(entry["properties"][word]["$ref"], count, "{word}");
+    }
     assert_eq!(field("AdmissionQueue", "timeout_ms")["minimum"], 1);
     assert_eq!(field("AdmissionQueue", "timeout_ms")["maximum"], 3_599_999);
     assert_eq!(field("AdmissionQueue", "size")["minimum"], 1);
     assert_eq!(field("AdmissionScheduler", "size")["minimum"], 1);
     assert_eq!(field("AdmissionScheduler", "queues")["minItems"], 1);
     assert_eq!(field("AdmissionScheduler", "queues")["maxItems"], 8);
-    // A queue's priority is one whole number, or left out: no map.
     assert_eq!(
         field("AdmissionQueue", "priority")["type"],
         serde_json::json!(["integer", "null"])
     );
-    // A word that left the layout names no value: its schema is null alone.
     let left = [
         "mode",
         "priority",
@@ -539,7 +521,6 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     for word in left {
         assert_eq!(field("Admission", word)["type"], "null", "{word}");
     }
-    // A share is a number above 0, at most 1, or the word `auto`.
     let share = field("Admission", "share");
     let share = share["anyOf"].as_array().expect("a share's two forms");
     assert_eq!(share[0]["type"], "number");
@@ -550,7 +531,6 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     let multiplier = field("LoadLimitMetric", "multiplier");
     assert_eq!(multiplier["exclusiveMinimum"], 0);
     assert_eq!(multiplier["maximum"], 1e15);
-    // A percent is a whole number: its bounds, and a multiple of 1.
     let headroom = field("AdmissionLoadLimit", "headroom_percent");
     assert_eq!(headroom["minimum"], 0);
     assert_eq!(headroom["maximum"], 99);
@@ -565,23 +545,15 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     );
 }
 
-/// A property of one of the schema's definitions.
 fn property<'a>(schema: &'a Value, def: &str, name: &str) -> &'a Value {
     &schema["$defs"][def]["properties"][name]
 }
 
-/// A header name's characters, as the validator takes them.
 const HEADER_NAME: &str = "^[a-z0-9!#$%&'*+.^_`|~-]+$";
 
-/// A model glob's forms, as the validator takes them.
 const MODEL_GLOB: &str = r"^(\*[^*]*|[^*]+\*?)$";
 
-/// A label selector's forms, as the validator takes them: a key without
-/// `=`, or that key, an `=` and one or more characters of any kind.
 const LABEL_SELECTOR: &str = r"^[^=]+(=[\s\S]+)?$";
-
-// The rules the validator holds on one key are the schema's too, so an
-// editor refuses on shape what apply would refuse.
 
 #[test]
 fn the_schema_states_the_api_version() {
@@ -592,13 +564,11 @@ fn the_schema_states_the_api_version() {
 #[test]
 fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
     let schema = serde_json::to_value(PolicySpec::schema()).expect("a JSON value");
-    for (def, list) in [("ViewSpec", "headers"), ("SessionsSpec", "headers")] {
-        assert_eq!(
-            property(&schema, def, list)["items"]["pattern"],
-            HEADER_NAME,
-            "{def}.{list}"
-        );
-    }
+    assert_eq!(
+        property(&schema, "ViewSpec", "headers")["items"]["pattern"],
+        HEADER_NAME,
+        "ViewSpec.headers"
+    );
     for (def, name) in [
         ("HeaderMatch", "name"),
         ("KeySourceSpec", "header"),
@@ -610,12 +580,9 @@ fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
             "{def}.{name}"
         );
     }
-    // A spec that names `view.routing_key` leaves the sticky header out, so
-    // the same characters are taken there with none at all.
-    assert_eq!(
-        property(&schema, "SessionsSpec", "sticky_header")["pattern"],
-        "^[a-z0-9!#$%&'*+.^_`|~-]*$"
-    );
+    let sessions = &schema["$defs"]["SessionsSpec"]["properties"];
+    assert!(sessions.get("sticky_header").is_none());
+    assert!(sessions.get("headers").is_none());
 }
 
 #[test]
@@ -628,7 +595,6 @@ fn the_schema_refuses_an_empty_name() {
             "{list}"
         );
     }
-    // A label selector is `key` or `key=value` with no empty side.
     assert_eq!(
         property(&schema, "ViewSpec", "labels")["items"]["pattern"],
         LABEL_SELECTOR
@@ -645,7 +611,6 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("ViewSpec", "zones"),
         ("ViewSpec", "runtimes"),
         ("ViewSpec", "engines"),
-        ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
         ("BindingSpec", "labels"),
         ("HeaderMatch", "values"),
@@ -659,9 +624,6 @@ fn the_schema_refuses_a_name_listed_twice() {
     }
 }
 
-/// The view's runtime list has two keys in the schema: `runtimes`, and the
-/// key's first name `engines`, the same list marked as deprecated. A view
-/// that writes both is no document: the schema says so, as the reader does.
 #[test]
 fn the_schema_lists_the_runtime_lists_first_key_as_deprecated() {
     let schema = serde_json::to_value(PolicySpec::schema()).expect("a JSON value");
@@ -689,13 +651,6 @@ fn the_schema_states_the_forms_of_a_model_glob() {
     );
 }
 
-// A pattern of the schema and the check validation runs on the same field
-// say one rule. Each test below reads its pattern from the schema and
-// holds it against `PolicySpec::validate` over a small closed set of
-// names, so a change of one side alone that moves an answer on that set
-// fails here.
-
-/// A document of one profile with the sections of `rest` beside it.
 fn document_with(rest: Value) -> serde_json::Result<PolicySpec> {
     let mut document = serde_json::json!({
         "apiVersion": API_VERSION,
@@ -707,8 +662,6 @@ fn document_with(rest: Value) -> serde_json::Result<PolicySpec> {
     serde_json::from_value(document)
 }
 
-/// Whether validation takes `document`; a refusal must be the one
-/// `refusal` knows.
 fn validates(document: &PolicySpec, refusal: impl Fn(&SpecError) -> bool) -> bool {
     match document.validate() {
         Ok(_) => true,
@@ -719,8 +672,6 @@ fn validates(document: &PolicySpec, refusal: impl Fn(&SpecError) -> bool) -> boo
     }
 }
 
-/// Every string of at most five characters over `letters`, the empty one
-/// first.
 fn strings_over(letters: [char; 2]) -> Vec<String> {
     let mut all = vec![String::new()];
     let mut last = all.clone();
@@ -737,8 +688,6 @@ fn strings_over(letters: [char; 2]) -> Vec<String> {
     all
 }
 
-/// The bytes a character class holds: `x-y` is a range, any other
-/// character is itself. The class of a header name escapes nothing.
 fn class_bytes(class: &str) -> BTreeSet<u8> {
     let mut held = BTreeSet::new();
     let mut rest = class.as_bytes();
@@ -769,8 +718,6 @@ fn the_header_pattern_and_validation_take_the_same_names() {
         .and_then(|rest| rest.strip_suffix("]+$"))
         .expect("one or more characters of one class");
     let held = class_bytes(class);
-    // The empty name and one past ASCII beside the 128 one-byte names: the
-    // `+` refuses the first, the class the second.
     let names = (0..=127_u8)
         .map(|byte| char::from(byte).to_string())
         .chain([String::new(), "\u{e9}".to_owned()]);
@@ -786,9 +733,6 @@ fn the_header_pattern_and_validation_take_the_same_names() {
     }
 }
 
-/// The two forms `MODEL_GLOB` states: a star before a run without a star,
-/// or a run of one or more characters without a star and at most one star
-/// behind it.
 fn in_a_glob_form(model: &str) -> bool {
     let plain = |part: &str| !part.contains('*');
     match model.strip_prefix('*') {
@@ -816,7 +760,6 @@ fn the_model_glob_pattern_and_validation_take_the_same_names() {
     }
 }
 
-/// The forms `LABEL_SELECTOR` states.
 fn in_a_selector_form(label: &str) -> bool {
     match label.split_once('=') {
         Some((key, value)) => !key.is_empty() && !value.is_empty(),
@@ -842,8 +785,6 @@ fn the_label_pattern_and_validation_take_the_same_selectors() {
     }
 }
 
-/// Whether `property`'s JSON schema admits a `null` value, following local
-/// `#/$defs/` references and returning an error on unresolved references.
 fn admits_null(property: &Value, defs: &Value) -> Result<bool, String> {
     fn check<'a>(
         property: &'a Value,
@@ -888,8 +829,6 @@ fn admits_null(property: &Value, defs: &Value) -> Result<bool, String> {
     check(property, defs, &mut BTreeSet::new())
 }
 
-/// Whether `object` supplies every key listed in `definition["required"]`,
-/// with a non-null value unless the property's schema admits `null`.
 fn satisfies_required(defs: &Value, definition: &Value, object: &Value) -> Result<bool, String> {
     let Some(map) = object.as_object() else {
         return Ok(false);

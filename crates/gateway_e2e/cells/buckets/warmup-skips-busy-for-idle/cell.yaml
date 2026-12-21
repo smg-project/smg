@@ -1,0 +1,121 @@
+shows: Under cache_aware scorers a thin gRPC worker takes a miss when idle, and takes none while busy with an open request and idle peers exist.
+
+workers:
+  - name: a
+    wire: grpc
+    args:
+      - --grpc-wire
+      - sglang
+      - --engine
+      - realistic
+      - --prefill-first
+      - "true"
+      - --prefix-cache
+      - "true"
+      - --grpc-kv-events
+      - "true"
+      - --block-size
+      - "16"
+      - --kv-tokens
+      - "16384"
+      - --context-length
+      - "65536"
+  - name: b
+    wire: grpc
+    args:
+      - --grpc-wire
+      - sglang
+      - --engine
+      - realistic
+      - --prefill-first
+      - "true"
+      - --prefix-cache
+      - "true"
+      - --grpc-kv-events
+      - "true"
+      - --block-size
+      - "16"
+      - --kv-tokens
+      - "16384"
+      - --context-length
+      - "49152"
+  - name: thin
+    wire: grpc
+    args:
+      - --grpc-wire
+      - sglang
+      - --engine
+      - realistic
+      - --prefill-first
+      - "true"
+      - --prefix-cache
+      - "true"
+      - --grpc-kv-events
+      - "true"
+      - --block-size
+      - "16"
+      - --kv-tokens
+      - "16384"
+      - --context-length
+      - "32768"
+      - --timing
+      - linear
+      - --decode-base-ms
+      - "1500"
+      - --decode-per-req-ms
+      - "0"
+
+script:
+  # Seed ten blocks into `a` and `b` so the fleet median exceeds `blocks: 4` while `thin` holds zero.
+  - send:
+      as: seed-a
+      count: 1
+      headers: { x-pin: a }
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages:
+          - role: user
+            content: "w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110 w110"
+  - send:
+      as: seed-b
+      count: 1
+      headers: { x-pin: b }
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages:
+          - role: user
+            content: "w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111 w111"
+  # Wait for both seeds' ten blocks to be indexed, then for the one-second warming-table refresh.
+  - until:
+      metric: { name: smg_kv_index_blocks, labels: { worker: "${a}" }, min: 10 }
+  - until:
+      metric: { name: smg_kv_index_blocks, labels: { worker: "${b}" }, min: 10 }
+  - wait: { ms: 1300 }
+  # Idle `thin` takes the first miss (one block, keeping it thin) and holds it open.
+  - send:
+      as: fill-thin
+      count: 1
+      open: true
+      prompt_tokens: 16
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${thin}" }, is: 1 }
+  # While `thin` has one open request and `a`/`b` are idle, misses skip `thin`.
+  - send:
+      as: misses
+      count: 8
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages:
+          - role: user
+            content: "w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n} w10${n}"
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${thin}" }, is: 1 }
+
+expect:
+  - answers: { of: seed-a, status: 200, worker: { a: 1 } }
+  - answers: { of: seed-b, status: 200, worker: { b: 1 } }
+  - answers: { of: misses, status: 200, worker: { thin: 0 } }
+  - received: { thin: 1 }

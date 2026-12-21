@@ -1,6 +1,3 @@
-//! Readiness through a drain and a shutdown, and a controller that cannot
-//! read its lease.
-
 use std::time::{Duration, Instant};
 
 use smg_grand_central::service::{
@@ -21,10 +18,6 @@ use tonic_health::pb::health_check_response::ServingStatus;
 
 use crate::{config, health, net::http_get, stating};
 
-/// A drain under a gateway's open decide streams, one that asked and one
-/// that never did. Each ends `UNAVAILABLE` when the listeners stop
-/// accepting, and the serve returns then: a gateway that closes none of its
-/// sides does not hold the drain to the end of its grace period.
 #[tokio::test]
 async fn a_drain_ends_the_open_decide_streams_and_returns_inside_its_grace_period() {
     const GATEWAY: &str = "gateway-a";
@@ -81,7 +74,6 @@ async fn a_drain_ends_the_open_decide_streams_and_returns_inside_its_grace_perio
             "a Welcome answers a Hello: {welcome:?}"
         );
 
-        // The stream that asked: a request with no budget, answered here.
         let (requests, sent) = mpsc::channel(1);
         let mut asked = client
             .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
@@ -174,7 +166,6 @@ async fn readiness_fails_at_the_signal_and_the_listeners_settle_before_they_clos
             Some(State::Draining)
         );
 
-        // Inside the settle window: not ready, still accepting, still alive.
         let (status, body) = http_get(addresses.admin, "/readiness").await.expect("GET");
         assert_eq!(
             (status, body.as_str()),
@@ -213,19 +204,15 @@ async fn readiness_fails_at_the_signal_and_the_listeners_settle_before_they_clos
     );
 }
 
-/// A controller that cannot read its lease is not ready: its probes answer
-/// starting and `Leader` names nobody, however long it runs. Once the lease
-/// reads, the next step takes it and the probes turn ready. A rollout stops
-/// at a replica that cannot reach its lease.
 #[tokio::test]
 async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = crate::replicas::lease_dir();
     // A directory where the lease file belongs: every look fails.
     let lease = dir.path().join("lease");
     std::fs::create_dir(&lease).expect("a directory in the lease's place");
     let mut config = config();
-    // No settle window: the stop's release is all the serve waits for.
     config.shutdown_settle = Duration::ZERO;
+    config.shutdown_grace = Duration::from_secs(30);
     config.election = ElectionConfig::default();
     config.election.lease = LeasePlace::File(lease.clone());
     config.election.settings.duration = Duration::from_millis(600);
@@ -243,8 +230,6 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
         let _ = stopped.await;
     });
     let probe = async {
-        // Ten renew periods of failed looks: the listeners answer, and the
-        // controller is not ready.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(readiness.state(), State::Starting);
         let (status, body) = http_get(addresses.admin, "/readiness").await.expect("GET");
@@ -268,7 +253,6 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
             ("", "")
         );
 
-        // The lease reads again: the next step takes it.
         std::fs::remove_dir(&lease).expect("the directory goes");
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let term = fence
@@ -291,11 +275,14 @@ async fn a_controller_that_cannot_read_its_lease_is_not_ready_until_it_can() {
     let (served, term) = tokio::join!(serve, probe);
     served.expect("a clean stop");
 
-    // The stop released the lease: the file names nobody, under the term.
     let record = FileLease::new(&lease)
         .read()
         .expect("the lease file reads")
         .expect("the lease file holds a record");
     assert!(record.is_released(), "{record:?}");
     assert_eq!(record.term, term);
+    assert_eq!(
+        record.released_by,
+        Some((format!("test-controller@{gateway}"), term))
+    );
 }

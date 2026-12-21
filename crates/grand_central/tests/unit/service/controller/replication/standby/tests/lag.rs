@@ -1,5 +1,3 @@
-//! Use the stored frame time for lapse checks. Lag keeps whole microseconds from its origin.
-
 use super::{takes::take_of, *};
 use crate::service::elector::MemoryLease;
 
@@ -24,7 +22,6 @@ pub(super) fn take(holder: &str, stamp: u64) -> Take {
     }
 }
 
-/// Within one term, a frame needs a matching holder, a matching stamp if stated, and a recent head.
 #[test]
 fn a_kept_frame_counts_only_for_its_own_take_and_inside_the_bound() {
     let within = Duration::from_secs(10);
@@ -62,7 +59,6 @@ pub(super) fn standby_reading(lease: &MemoryLease, lag: &Arc<Lag>) -> Elector {
     standby
 }
 
-/// Run lease reads an hour ahead of the host, translating their instants back to the live stream.
 pub(super) fn standby_reading_stream(lease: &MemoryLease, lag: &Arc<Lag>) -> (Elector, Instant) {
     let ahead = Duration::from_secs(3_600);
     let mut standby = standby_reading(lease, lag);
@@ -78,7 +74,6 @@ fn a_standby_at_its_leaders_head_takes_a_release_at_its_next_look_and_a_named_on
     let t0 = Instant::now() + Duration::from_secs(3_600);
     let word = t0 + Duration::from_millis(500);
     let look = word + Duration::from_millis(1);
-    // Here a matching nomination lets the successor skip even the wait for sync.
     for (synced, named) in [(true, false), (true, true), (false, true)] {
         let lease = MemoryLease::new();
         let mut a =
@@ -143,7 +138,6 @@ fn the_sync_holds_under_the_bound_and_turns_by_the_clock_of_the_write() {
     assert_eq!(turned(), 2);
     assert!(lag.synced(last + bound));
 
-    // Building the standby marks it as following independently of frame delivery.
     assert!(!lag.follows());
     writer.follow();
     assert!(lag.follows());
@@ -168,7 +162,6 @@ fn a_bound_the_clock_cannot_add_to_a_frame_never_lapses() {
 
 #[test]
 fn a_bound_the_clock_adds_to_the_lags_origin_and_not_to_its_frame_never_lapses() {
-    // The largest whole-second bound that fits at the origin overflows one second later.
     let (_, made) = Lag::new(Duration::ZERO);
     let origin = made.origin;
     let adds = |secs| origin.checked_add(Duration::from_secs(secs)).is_some();
@@ -198,7 +191,6 @@ fn a_bound_the_clock_adds_to_the_lags_origin_and_not_to_its_frame_never_lapses()
 #[test]
 fn a_frame_at_or_past_the_most_microseconds_the_lag_counts_is_kept_at_them() {
     let bound = Duration::from_secs(1);
-    // One microsecond past the storage limit reaches u64::MAX. A millisecond exceeds it.
     for past in [0, 1, 1_000].map(Duration::from_micros) {
         let (writer, lag) = Lag::new(bound);
         writer.of_one_take();
@@ -240,7 +232,6 @@ fn a_forgotten_frame_reads_as_none_and_tells_a_turn() {
     assert_eq!(*turns.borrow(), 0);
     writer.applied(now);
     assert!(lag.synced(now));
-    // Readers that saw the frame need a turn to check again.
     writer.forget();
     assert_eq!((lag.read(now), *turns.borrow()), (None, 2));
     writer.forget();
@@ -249,7 +240,6 @@ fn a_forgotten_frame_reads_as_none_and_tells_a_turn() {
     assert_eq!(*turns.borrow(), 3);
 }
 
-/// At a take, only probe seeding needs the last frame time even if `forget` ran first.
 #[test]
 fn a_forgotten_frame_still_says_when_a_leader_was_last_heard() {
     let (writer, lag) = Lag::new(Duration::from_secs(1));

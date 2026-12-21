@@ -1,7 +1,3 @@
-//! A request's end through the bound controller: the outcome a gateway's
-//! session reports is recorded on the served worker's circuit breaker,
-//! and the decisions behind it read that breaker.
-
 use std::{io::Write, time::Duration};
 
 use smg_grand_central::{
@@ -30,9 +26,6 @@ use crate::{config, ready, stating};
 const GATEWAY: &str = "sender";
 const MODEL: &str = "work";
 
-/// One decision of the stream for a request of [`MODEL`], numbered `n`:
-/// the worker it picks first and the lease it issues, past the stream's
-/// credits.
 async fn decided(
     requests: &mpsc::Sender<DecideRequest>,
     answers: &mut Streaming<DecideAnswer>,
@@ -74,9 +67,7 @@ async fn decided(
     }
 }
 
-/// The gateway's report of one request it sent to `served` under `lease`:
-/// its dispatch, then its end under `status` and `class`. It returns once
-/// the end is applied: the lease has left the file.
+/// It returns once the end is applied: the lease has left the file.
 async fn reported(
     frames: &mpsc::Sender<GatewayFrame>,
     store: &MemoryStore,
@@ -115,12 +106,6 @@ async fn reported(
     Ok(())
 }
 
-/// A worker whose requests keep failing is held back for every gateway.
-/// Two workers serve one model under a document that takes turns between
-/// the healthy ones. A gateway's session reports each request it sent: a
-/// server's error for the worker of the first decision, a good end for
-/// the other. Behind that worker's tenth failure in a row its breaker is
-/// open, and no decision sends it a request.
 #[tokio::test]
 async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
     const PATIENCE: Duration = Duration::from_secs(20);
@@ -194,9 +179,6 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
             .expect("a decide stream")
             .into_inner();
 
-        // The worker of the first decision fails each request it is sent,
-        // up to the default failure threshold in a row. The other worker's
-        // requests end well.
         let (mut failing, mut failures, mut n) = (None, 0, 0_u32);
         while failures < CircuitBreakerConfig::DEFAULT.failure_threshold {
             let placed = decided(&requests, &mut answers, n).await;
@@ -209,8 +191,6 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
             told.expect("the session takes the reports");
         }
 
-        // Its breaker is open: no decision behind the tenth failure sends
-        // it a request.
         for n in n..n + 8 {
             let placed = decided(&requests, &mut answers, n).await;
             let placed = placed.expect("a decision");

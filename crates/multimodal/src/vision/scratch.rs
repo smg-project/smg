@@ -1,25 +1,5 @@
-//! Recycling pools for the large per-image vision buffers.
-//!
-//! The preprocess pipeline allocates tens of MB per image (the [C, H, W] f32 tensor and the
-//! batched patch buffer are each large). Freshly allocated buffers of this size bypass the
-//! allocator's reuse paths (glibc caps non-main-arena chunks at 64 MB and mmaps anything larger or
-//! colder), so every image pays tens of thousands of minor page faults; the fault path serializes
-//! process-wide and caps the data plane's effective parallelism. Recycling keeps the pages mapped
-//! and hot.
-//!
-//! - Thread pool: lock-free and thread-local, serves same-thread take/give (preprocess internals
-//!   run on blocking-pool threads). Capped in buffers and in the bytes of each: buffers beyond the
-//!   cap are dropped, and one above [`THREAD_BUFFER_BOUND`] goes to the shelf below.
-//! - A thread keeps buffers only once it has taken from the pool: a tensor's consuming write may
-//!   run on a thread that never preprocesses (a runtime worker), and a pool there would hold the
-//!   storage for the life of the thread without ever handing it out.
-//! - Shelf: a give on such a thread lays a buffer of [`SHELF_FLOOR`] bytes or more on one shelf
-//!   the process shares, and a take that its own thread's pool does not serve reads the shelf
-//!   before it allocates, so a tensor preprocessed on one thread and sent from another goes
-//!   round. The shelf keeps at most [`SHELF_BOUND`] bytes, beside what the buffer pool keeps, and
-//!   is emptied by the same call ([`trim_if_quiet`](crate::buffer_pool::trim_if_quiet)): a buffer
-//!   no take needed for a whole period is freed. A shorter buffer never reaches the shelf's lock:
-//!   its give on such a thread is a plain drop.
+//! Recycling pools for the large per-image vision buffers, which keep pages mapped instead of
+//! paying minor page faults on fresh allocations.
 
 use std::{
     cell::RefCell,
@@ -30,42 +10,25 @@ use std::{
 
 use crate::buffer_pool;
 
-/// Max recycled buffers kept per thread per class; excess is dropped. The vision path holds at
-/// most a couple of live tensors per request, so a small cap captures same-thread reuse.
 const MAX_THREAD_POOLED: usize = 2;
 
-/// The largest buffer a thread keeps for itself, in bytes of capacity; a larger one goes to the
-/// shelf. With [`MAX_THREAD_POOLED`] it bounds what a thread keeps for its life.
 const THREAD_BUFFER_BOUND: usize = 64 << 20;
 
-/// The shortest buffer the shelf keeps or hands out, in bytes: below it a
-/// take and a give stay on their thread and take no lock.
 const SHELF_FLOOR: usize = 1 << 20;
 
-/// The bytes of capacity the shelf keeps at most: the bound of the buffer
-/// pool beside it.
 pub(crate) const SHELF_BOUND: usize = buffer_pool::BOUND;
 
-/// Buffers given on a thread that keeps none, for the takes of the threads
-/// that do: one for the process, behind one lock held for a search over the
-/// kept buffers' handles (at most [`SHELF_BOUND`] over [`SHELF_FLOOR`] of
-/// them) and a push or a removal.
 pub(crate) struct Shelf<T> {
     kept: Mutex<Shelved<T>>,
 }
 
 struct Shelved<T> {
-    /// The buffers given since the last call of [`Shelf::trim_if_quiet`].
     came_back: Vec<Vec<T>>,
-    /// The buffers that call set aside: a take reads them when none that
-    /// came back since fits, and the next call frees what is left.
     aside: Vec<Vec<T>>,
-    /// The bytes of capacity both lists hold together.
     held: usize,
 }
 
-/// Where the smallest of `buffers` that holds `cap` stands, one of at most
-/// twice `cap`: a short take leaves a long buffer for a take that needs it.
+/// One of at most twice `cap`: a short take leaves a long buffer for a take that needs it.
 fn fit<T>(buffers: &[Vec<T>], cap: usize) -> Option<usize> {
     buffers
         .iter()
@@ -94,10 +57,6 @@ impl<T> Shelf<T> {
         cap.saturating_mul(size_of::<T>())
     }
 
-    /// The smallest kept buffer that holds `cap` elements and at most twice
-    /// as many, at the length and with the values it was given back with:
-    /// one that came back since the last trim or, where none of those fits,
-    /// one that trim set aside.
     fn take(&self, cap: usize) -> Option<Vec<T>> {
         if Self::bytes(cap) < SHELF_FLOOR {
             return None;
@@ -116,11 +75,12 @@ impl<T> Shelf<T> {
             *held -= Self::bytes(buffer.capacity());
             buffer
         };
+        #[cfg(test)]
+        SHELF_TAKES.with(|c| c.set(c.get() + 1));
         Some(buffer)
     }
 
-    /// `buffer` for a later take of any thread: kept where it holds [`SHELF_FLOOR`] bytes or more
-    /// and the bound has room, dropped otherwise, after the lock is released.
+    /// A buffer the shelf turns away is dropped after the lock is released.
     fn give(&self, buffer: Vec<T>) {
         let bytes = Self::bytes(buffer.capacity());
         if bytes < SHELF_FLOOR {
@@ -128,7 +88,7 @@ impl<T> Shelf<T> {
         }
         let turned_away = {
             let mut kept = self.kept();
-            if kept.held + bytes > SHELF_BOUND {
+            if kept.held + bytes > SHELF_BOUND || kept.came_back.try_reserve(1).is_err() {
                 Some(buffer)
             } else {
                 kept.held += bytes;
@@ -136,13 +96,13 @@ impl<T> Shelf<T> {
                 None
             }
         };
+        #[cfg(test)]
+        if turned_away.is_none() {
+            SHELF_RETURNS.with(|c| c.set(c.get() + 1));
+        }
         drop(turned_away);
     }
 
-    /// Frees the buffers the call before this one set aside that no take
-    /// needed since, sets the buffers kept now aside in their place and
-    /// returns the bytes of capacity freed. The buffers are freed after the
-    /// lock is released.
     fn trim_if_quiet(&self) -> usize {
         let stale = {
             let mut kept = self.kept();
@@ -152,8 +112,6 @@ impl<T> Shelf<T> {
                 held,
             } = &mut *kept;
             let stale = mem::take(aside);
-            // The list that came back is set aside with its room; the next
-            // gives fill the empty one.
             mem::swap(came_back, aside);
             *held -= stale
                 .iter()
@@ -167,20 +125,91 @@ impl<T> Shelf<T> {
             .sum()
     }
 
-    /// The bytes of capacity the shelf keeps.
     #[cfg(test)]
-    fn held(&self) -> usize {
+    pub(crate) fn held(&self) -> usize {
         self.kept().held
     }
 }
 
-/// The process's shelf of float buffers.
 static F32_SHELF: Shelf<f32> = Shelf::new();
 
-/// The shelf's part of [`buffer_pool::trim_if_quiet`]: the bytes of capacity
-/// it freed.
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_F32_SHELF: std::cell::Cell<Option<&'static Shelf<f32>>> =
+        const { std::cell::Cell::new(None) };
+    static SHELF_TAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHELF_RETURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn active_f32_shelf() -> &'static Shelf<f32> {
+    #[cfg(test)]
+    if let Some(shelf) = ACTIVE_F32_SHELF.with(std::cell::Cell::get) {
+        return shelf;
+    }
+    &F32_SHELF
+}
+
+#[cfg(test)]
+pub(crate) fn with_f32_shelf<R>(shelf: &'static Shelf<f32>, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<&'static Shelf<f32>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_F32_SHELF.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = ACTIVE_F32_SHELF.with(|slot| slot.replace(Some(shelf)));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn take_f32_shelf_counts() -> (usize, usize) {
+    (
+        SHELF_TAKES.with(|c| c.replace(0)),
+        SHELF_RETURNS.with(|c| c.replace(0)),
+    )
+}
+
 pub(crate) fn trim_shelf_if_quiet() -> usize {
-    F32_SHELF.trim_if_quiet()
+    active_f32_shelf().trim_if_quiet()
+}
+
+#[cfg(test)]
+pub(crate) fn give_f32_to_shelf(v: Vec<f32>) {
+    active_f32_shelf().give(v);
+}
+
+/// Owned handle to a buffer taken from the `f32` shelf (or reserved fresh on a miss). Dropping
+/// before [`Self::into_vec`] returns shelf-sourced buffers to the shelf and drops fresh ones.
+/// Callers mutate the buffer in place through [`Self::as_mut`] and transfer ownership only
+/// through [`Self::into_vec`], never moving out or replacing the `Vec` behind `as_mut`.
+pub(crate) struct F32ShelfLease {
+    buf: Vec<f32>,
+    shelf: Option<&'static Shelf<f32>>,
+}
+
+impl F32ShelfLease {
+    #[inline]
+    pub(crate) fn as_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.buf
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(mut self) -> Vec<f32> {
+        self.shelf = None;
+        mem::take(&mut self.buf)
+    }
+}
+
+impl Drop for F32ShelfLease {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(shelf) = self.shelf.take() {
+            if self.buf.capacity() > 0 {
+                shelf.give(mem::take(&mut self.buf));
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -191,19 +220,14 @@ thread_local! {
 
 macro_rules! pool_impl {
     ($take_kept:ident, $take_as_given:ident, $take_cap:ident, $give:ident, $held:ident, $ty:ty, $local:ident, $shelf:ident) => {
-        /// The smallest buffer this thread keeps that holds `cap`, emptied,
-        /// else one of the process's shelf, else a `Vec` without storage:
-        /// the one selection every take shares, so the kept buffers stay for
-        /// the takes they hold.
         pub(crate) fn $take_kept(cap: usize) -> Vec<$ty> {
             let mut v = $take_as_given(cap);
             v.clear();
             v
         }
 
-        /// The buffer the take above selects, at the length and with the
-        /// values it was given back with: for a taker that writes every value
-        /// it hands on.
+        /// The buffer comes back at the length and with the values it was given back with: only for
+        /// a taker that writes every value it hands on.
         fn $take_as_given(cap: usize) -> Vec<$ty> {
             let kept = $local.with(|p| {
                 let mut p = p.borrow_mut();
@@ -216,25 +240,17 @@ macro_rules! pool_impl {
                     .map(|(at, _)| at);
                 fit.map(|at| kept.swap_remove(at))
             });
-            kept.unwrap_or_else(|| $shelf.take(cap).unwrap_or_default())
+            kept.unwrap_or_else(|| $shelf().take(cap).unwrap_or_default())
         }
 
-        /// Take an empty `Vec` with at least `cap` capacity: the smallest kept
-        /// buffer that holds it, or new storage when none does.
+        /// Take an empty `Vec` with at least `cap` capacity, reusing pooled storage.
         pub fn $take_cap(cap: usize) -> Vec<$ty> {
             let mut v = $take_kept(cap);
             v.reserve_exact(cap);
             v
         }
 
-        /// Return a buffer for reuse by a later take. This thread keeps it only where it has taken
-        /// from the pool (one of its producers); on any other thread nothing would ever take it
-        /// there, so it goes to the process's shelf for the takes of the threads that do, or is
-        /// dropped where the shelf keeps no buffer of its size or has no room. A buffer of more
-        /// than [`THREAD_BUFFER_BOUND`] bytes takes the same road on a producer. A full pool gives
-        /// up its smallest buffer for a larger one. A give that runs while the thread's locals are
-        /// being destroyed, behind the pool's own slot (a buffer dropped by another local's
-        /// destructor), drops the buffer.
+        /// Return a buffer for reuse by a later take.
         pub fn $give(v: Vec<$ty>) {
             if v.capacity() == 0 {
                 return;
@@ -245,7 +261,7 @@ macro_rules! pool_impl {
                 let mut p = p.borrow_mut();
                 let fits = Shelf::<$ty>::bytes(v.capacity()) <= THREAD_BUFFER_BOUND;
                 let Some(kept) = p.as_mut().filter(|_| fits) else {
-                    $shelf.give(v);
+                    $shelf().give(v);
                     return;
                 };
                 if kept.len() < MAX_THREAD_POOLED {
@@ -260,7 +276,6 @@ macro_rules! pool_impl {
             });
         }
 
-        /// How many buffers this thread keeps.
         #[cfg(test)]
         fn $held() -> usize {
             $local.with(|p| p.borrow().as_ref().map_or(0, Vec::len))
@@ -276,7 +291,7 @@ pool_impl!(
     held_f32,
     f32,
     F32_LOCAL,
-    F32_SHELF
+    active_f32_shelf
 );
 
 /// Take a zero-filled `Vec<f32>` of exactly `len`, reusing pooled storage.
@@ -286,12 +301,8 @@ pub fn take_f32(len: usize) -> Vec<f32> {
     v
 }
 
-/// Take a `Vec<f32>` of exactly `len` for a taker that writes every one of
-/// its values before it hands the buffer on: pooled storage as it was given
-/// back, cut to `len` or zero-filled from its own length up to `len`, so a
-/// kept buffer of the size pays no fill. A value the taker left unwritten
-/// would be a float of an earlier use: a taker that cannot show it writes
-/// every value takes [`take_f32`].
+/// A value the taker leaves unwritten is a float of an earlier use: a taker that cannot show it
+/// writes every value takes [`take_f32`].
 pub(crate) fn take_f32_for_whole_write(len: usize) -> Vec<f32> {
     let mut v = take_as_given_f32(len);
     if v.len() >= len {
@@ -303,12 +314,50 @@ pub(crate) fn take_f32_for_whole_write(len: usize) -> Vec<f32> {
     v
 }
 
-/// [`take_f32_cap`] for a producer that reports a refused allocation.
 pub(crate) fn try_take_f32_cap(cap: usize) -> Result<Vec<f32>, TryReserveError> {
-    // The kept buffer `take_f32_cap` would hand out, else a `Vec` without
-    // storage: reserving on it is one new allocation, never a regrowth.
     let mut v = take_kept_f32(cap);
     v.try_reserve(cap)?;
+    Ok(v)
+}
+
+/// Returned elements up to `len` may hold stale values: whole-write callers truncate/resize and
+/// append callers clear.
+pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserveError> {
+    try_take_f32_from(active_f32_shelf(), cap)
+}
+
+/// Like [`try_take_f32_from_shelf`], returning an [`F32ShelfLease`] that returns shelf-sourced
+/// buffers on early drop and drops fresh miss reservations.
+#[inline]
+pub(crate) fn try_take_f32_from_shelf_lease(cap: usize) -> Result<F32ShelfLease, TryReserveError> {
+    let shelf = active_f32_shelf();
+    if let Some(buf) = shelf.take(cap) {
+        return Ok(F32ShelfLease {
+            buf,
+            shelf: Some(shelf),
+        });
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(cap)?;
+    Ok(F32ShelfLease { buf, shelf: None })
+}
+
+fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryReserveError> {
+    let mut v = shelf.take(cap).unwrap_or_default();
+    if v.capacity() < cap {
+        v.try_reserve_exact(cap - v.len())?;
+    }
+    Ok(v)
+}
+
+/// Take a pooled `Vec<f32>` as given and reserve `len` elements without zero-filling yet.
+///
+/// Truncate or zero-fill to `len` after input validation so refused batches pay no cold fill.
+pub(crate) fn try_reserve_f32_for_whole_write(len: usize) -> Result<Vec<f32>, TryReserveError> {
+    let mut v = take_as_given_f32(len);
+    if v.len() < len {
+        v.try_reserve_exact(len - v.len())?;
+    }
     Ok(v)
 }
 
@@ -430,6 +479,30 @@ mod tests {
         .unwrap();
     }
 
+    /// Cold takes reserve without zero-filling; reused buffers keep elements; overflow errors.
+    #[test]
+    fn try_reserve_f32_for_whole_write_skips_cold_fill_and_refuses_overflow() {
+        std::thread::spawn(|| {
+            let mut buf = try_reserve_f32_for_whole_write(16).unwrap();
+            assert_eq!(buf.len(), 0);
+            assert!(buf.capacity() >= 16);
+            buf.resize(16, 7.5);
+            give_f32(buf);
+            assert!(try_reserve_f32_for_whole_write(usize::MAX).is_err());
+            assert_eq!(held_f32(), 1, "refusal leaves the kept buffer");
+            let mut reused = try_reserve_f32_for_whole_write(8).unwrap();
+            assert_eq!(reused.len(), 16);
+            assert!(reused[..8].iter().all(|&v| v == 7.5));
+            reused.truncate(4);
+            give_f32(reused);
+            let partial = try_reserve_f32_for_whole_write(8).unwrap();
+            assert_eq!(partial.len(), 4);
+            assert!(partial.capacity() >= 8);
+        })
+        .join()
+        .unwrap();
+    }
+
     /// A buffer another local's destructor gives behind the pool's destruction is dropped:
     /// `LocalKey::with` panics there, and a panic in a local's destructor ends the process.
     #[test]
@@ -456,12 +529,10 @@ mod tests {
 
     const MIB: usize = 1 << 20;
 
-    /// The floats `mib` MiB hold.
     const fn floats(mib: usize) -> usize {
         mib * MIB / size_of::<f32>()
     }
 
-    /// A float buffer of `mib` MiB of capacity, no page of it written.
     fn buffer(mib: usize) -> Vec<f32> {
         Vec::with_capacity(floats(mib))
     }
@@ -532,12 +603,136 @@ mod tests {
         shelf.give(two);
         assert_eq!(shelf.trim_if_quiet(), 4 * MIB, "the buffer no take needed");
         assert_eq!(shelf.held(), 2 * MIB);
-        // A take reads what came back before what is set aside, so the
-        // buffer set aside stays unneeded and the next trim frees it.
         shelf.give(buffer(2));
         drop(shelf.take(floats(2)).expect("the buffer that came back"));
         assert_eq!(shelf.trim_if_quiet(), 2 * MIB, "the one set aside is freed");
         assert_eq!(shelf.held(), 0, "the shelf at rest is empty");
         assert_eq!(shelf.trim_if_quiet(), 0);
+    }
+    #[test]
+    fn shelf_take_reuses_dirty_buffer_without_zero_fill() {
+        let shelf = Shelf::<f32>::new();
+        let len = (SHELF_FLOOR / size_of::<f32>()) + 32_771;
+        let fresh = try_take_f32_from(&shelf, len).unwrap();
+        assert!(fresh.is_empty() && fresh.capacity() >= len);
+
+        let dirty = vec![f32::NAN; len];
+        let dirty_ptr = dirty.as_ptr() as usize;
+        shelf.give(dirty);
+
+        let reused = try_take_f32_from(&shelf, len).unwrap();
+        assert_eq!(
+            reused.as_ptr() as usize,
+            dirty_ptr,
+            "must reuse shelf buffer"
+        );
+        assert_eq!(reused.len(), len);
+        assert!(
+            reused[0].is_nan(),
+            "shelf take must not zero-fill dirty storage"
+        );
+
+        shelf.give(reused);
+        let short_len = len - 16_000;
+        let shorter = try_take_f32_from(&shelf, short_len).unwrap();
+        assert_eq!(shorter.as_ptr() as usize, dirty_ptr);
+        assert!(shorter.len() >= short_len && shorter[0].is_nan());
+    }
+
+    #[test]
+    fn shelf_take_leaves_thread_pool_uninitialized() {
+        std::thread::spawn(|| {
+            let small = try_take_f32_from_shelf(16).unwrap();
+            assert!(small.capacity() >= 16);
+            assert!(
+                F32_LOCAL.with(|p| p.borrow().is_none()),
+                "below-floor shelf take must not initialize F32_LOCAL"
+            );
+            let large = try_take_f32_from_shelf(floats(1)).unwrap();
+            assert!(large.capacity() >= floats(1));
+            assert!(
+                F32_LOCAL.with(|p| p.borrow().is_none()),
+                "above-floor shelf take must not initialize F32_LOCAL"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn shelf_take_below_floor_never_locks_shelf() {
+        use std::{
+            sync::{mpsc, Arc},
+            time::Duration,
+        };
+
+        let shelf = Arc::new(Shelf::<f32>::new());
+        let held = shelf.kept();
+        let (tx, rx) = mpsc::channel();
+        let shelf_t = Arc::clone(&shelf);
+        let jh = std::thread::spawn(move || {
+            let v = try_take_f32_from(&shelf_t, 16).unwrap();
+            assert!(v.capacity() >= 16);
+            assert!(F32_LOCAL.with(|p| p.borrow().is_none()));
+            let _ = tx.send(());
+        });
+        // Long bound avoids scheduling flakes while the guard still catches locking.
+        let finished = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        drop(held);
+        jh.join().unwrap();
+        assert!(finished, "take below SHELF_FLOOR must not lock Shelf");
+    }
+
+    #[test]
+    fn f32_shelf_lease_returns_to_origin_shelf_on_drop_and_drops_misses() {
+        static ORIGIN_SHELF: Shelf<f32> = Shelf::new();
+        static OTHER_SHELF: Shelf<f32> = Shelf::new();
+
+        let _ = ORIGIN_SHELF.trim_if_quiet() + ORIGIN_SHELF.trim_if_quiet();
+        let _ = OTHER_SHELF.trim_if_quiet() + OTHER_SHELF.trim_if_quiet();
+
+        ORIGIN_SHELF.give(buffer(1));
+        assert_eq!(ORIGIN_SHELF.held(), MIB);
+        let lease = with_f32_shelf(&ORIGIN_SHELF, || {
+            try_take_f32_from_shelf_lease(floats(1)).unwrap()
+        });
+        assert_eq!(ORIGIN_SHELF.held(), 0);
+        with_f32_shelf(&OTHER_SHELF, || drop(lease));
+        assert_eq!(
+            ORIGIN_SHELF.held(),
+            MIB,
+            "dropping a lease after override ends must return to origin shelf"
+        );
+        assert_eq!(
+            OTHER_SHELF.held(),
+            0,
+            "dropping a lease must not park into a different active shelf"
+        );
+
+        let _ = ORIGIN_SHELF.trim_if_quiet() + ORIGIN_SHELF.trim_if_quiet();
+        assert_eq!(ORIGIN_SHELF.held(), 0);
+        let miss = with_f32_shelf(&ORIGIN_SHELF, || {
+            try_take_f32_from_shelf_lease(floats(1)).unwrap()
+        });
+        drop(miss);
+        assert_eq!(
+            ORIGIN_SHELF.held(),
+            0,
+            "dropping a cold-miss lease must not park on the shelf"
+        );
+
+        let planted = buffer(1);
+        let planted_ptr = planted.as_ptr() as usize;
+        let planted_cap = planted.capacity();
+        ORIGIN_SHELF.give(planted);
+        let hit = with_f32_shelf(&ORIGIN_SHELF, || {
+            try_take_f32_from_shelf_lease(floats(1)).unwrap()
+        });
+        let moved = hit.into_vec();
+        assert_eq!(ORIGIN_SHELF.held(), 0, "into_vec must not return to shelf");
+        assert_eq!(moved.capacity(), planted_cap);
+        assert_eq!(moved.as_ptr() as usize, planted_ptr);
+        drop(moved);
+        assert_eq!(ORIGIN_SHELF.held(), 0);
     }
 }

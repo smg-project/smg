@@ -1,6 +1,3 @@
-//! The stock controller's cases of the cache-event follow
-//! ([`crate::worker_host::KvFeed`]).
-
 #[cfg(test)]
 mod tests {
     use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
@@ -77,9 +74,6 @@ mod tests {
             Self::over(store, objects)
         }
 
-        /// [`Self::new`] over a holder whose objects state no overload
-        /// threshold, where the stock controller's state the program's
-        /// default.
         fn unjudged() -> Self {
             let registry = Arc::new(WorkerRegistry::new());
             let objects = Objects::new(registry)
@@ -123,7 +117,6 @@ mod tests {
             .await
         }
 
-        /// Wait within `check` for a new active slot, past any removal.
         async fn new_slot(&self, url: &str, before: Option<u64>) -> u64 {
             loop {
                 if let (Some(id), None) = self.feed.collector().slot_ids(url).await {
@@ -135,11 +128,6 @@ mod tests {
             }
         }
 
-        /// Wait within `check` for `url`'s stream: its slot, then its task's
-        /// open of the feed. The task opens the feed in its first turn, so
-        /// one turn of the runtime's other tasks carries it there. A worker
-        /// removed ahead of that turn gets no feed: its ticket opens
-        /// nothing, its task ends by itself, and no removal waits for it.
         async fn streaming(&self, url: &str) -> u64 {
             let id = self.new_slot(url, None).await;
             // On the case's current-thread runtime, the stream's task is
@@ -148,9 +136,6 @@ mod tests {
             id
         }
 
-        /// Wait within `check` for `url`'s slot to stand empty. A removal
-        /// runs on a task of its own, so its end is not ordered with the
-        /// events behind it.
         async fn freed(&self, url: &str) {
             while self.feed.collector().slot_ids(url).await != (None, None) {
                 sleep(POLL).await;
@@ -180,7 +165,6 @@ mod tests {
             .await;
         f.lay(facts(FIRST, WireModes::GRPC, true));
         f.check(async {
-            // The first read has its workers and waits for the old task to end.
             assert!(f.feed.collector().slot_ids(FIRST).await.1.is_some());
             f.lay(facts(SECOND, WireModes::GRPC, true));
             f.new_slot(SECOND, None).await;
@@ -224,7 +208,6 @@ mod tests {
         .expect("the feed starts and processes the next worker");
     }
 
-    /// The door states the signal the follow reads: the facts state none.
     #[tokio::test]
     async fn a_worker_found_at_a_door_gets_its_stream_after_one_registration() {
         let f = Fixture::new();
@@ -258,17 +241,8 @@ mod tests {
         .expect("the feed processes the worker whose row asks for events");
     }
 
-    /// A gRPC row that is not indexed streams its load records alone once
-    /// the host hands a monitor that wants its loads, and has no stream
-    /// under a monitor that wants none. A monitor that polls by need wants
-    /// the loads of a worker whose object states overload thresholds: it
-    /// judges the worker by them. Every object of the stock controller
-    /// states them, so there the row streams under such a monitor too.
     #[tokio::test]
     async fn a_row_that_is_not_indexed_streams_its_loads_where_the_monitor_wants_them() {
-        // Whether the objects state thresholds, whether the monitor polls by
-        // need alone, and whether the row streams: a monitor with no reader
-        // of loads wants none of a worker that states no threshold.
         let arms = [
             (false, false, true),
             (false, true, false),
@@ -301,10 +275,6 @@ mod tests {
         }
     }
 
-    /// The kind of stream each rank of an indexed data-parallel worker
-    /// gets. Rank 0 streams its cache events. A rank above it opens no
-    /// events feed, so it streams its load records alone where a monitor
-    /// wants them, and has no stream without one.
     #[tokio::test]
     async fn an_upper_rank_of_an_indexed_worker_streams_its_loads_alone() {
         const UPPER: &str = "grpc://127.0.0.1:1#1";
@@ -341,6 +311,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconcile_tells_rank_zero_before_upper_ranks() {
+        let f = Fixture::new();
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(f.objects.registry()),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        f.feed.set_loads_wanted(&monitor);
+        let engine = FIRST;
+        for rank in (0_u16..8).rev() {
+            let key = format!("{engine}@{rank}");
+            f.lay(WorkerFacts {
+                key,
+                engine: engine.to_owned(),
+                dp_rank: rank,
+                dp_size: 8,
+                ..facts(engine, WireModes::GRPC, true)
+            });
+        }
+        f.check(async {
+            let mut ids = Vec::with_capacity(8);
+            for rank in 0_u16..8 {
+                let url = format!("{engine}@{rank}");
+                ids.push(f.new_slot(&url, None).await);
+            }
+            // Rank zero's events stream opens first, and all upper ranks share
+            // that single engine stream without restarting it.
+            assert!(
+                ids.iter().all(|id| *id == ids[0]),
+                "expected all 8 ranks to share rank zero's subscription, got {ids:?}"
+            );
+            let r0 = f
+                .objects
+                .registry()
+                .get_by_url(&format!("{engine}@0"))
+                .expect("rank zero registered");
+            assert!(
+                r0.runtime_state()
+                    .and_then(|s| s.kv_event_totals())
+                    .is_some_and(|t| t.events_subscribed),
+                "rank zero opened the shared stream for events"
+            );
+        })
+        .await
+        .expect("reconcile opens one shared events stream from rank zero");
+    }
+
+    #[tokio::test]
     async fn a_worker_replaced_in_place_is_told_again_for_its_new_object() {
         let f = Fixture::new();
         let row = f.lay(facts(FIRST, WireModes::GRPC, true));
@@ -351,7 +371,6 @@ mod tests {
             assert_eq!(f.lay(facts(FIRST, WireModes::GRPC, true)), row);
             assert_eq!(f.objects.object(row).as_ref(), Some(&id));
             let second = f.new_slot(FIRST, Some(first)).await;
-            // Hearing of the old object again leaves the new object's stream.
             f.feed.tell(&id, &old).await;
             assert_eq!(
                 f.feed.collector().slot_ids(FIRST).await,
@@ -382,7 +401,6 @@ mod tests {
                 assert!(matches!(events.try_recv(), Err(TryRecvError::Lagged(_))));
                 f.lay(facts(LAST, WireModes::GRPC, true));
                 let slot = f.new_slot(LAST, last).await;
-                // A later replacement takes its slot after the whole read ends.
                 f.lay(facts(LAST, WireModes::GRPC, true));
                 last = Some(f.new_slot(LAST, Some(slot)).await);
                 f.freed(gone).await;
@@ -390,7 +408,6 @@ mod tests {
                 assert_eq!(f.feed.collector().slot_ids(FLOOD).await, (None, None));
             }
 
-            // A queued removal can name a URL that a whole read saw again.
             let mut told = HashSet::from([FIRST.to_owned()]);
             let mut removals = JoinSet::new();
             f.feed.removed(FIRST, &mut told, &mut removals);
@@ -432,8 +449,6 @@ mod tests {
             .expect("the removal semaphore is open")
     }
 
-    /// A removal that does not end holds no add behind it: the next
-    /// worker's add is told and its slot opens while the removal waits.
     #[tokio::test]
     async fn a_slow_removal_holds_no_add_behind_it() {
         let f = Fixture::new();
@@ -444,8 +459,6 @@ mod tests {
             assert!(f.remove(row));
             f.lay(facts(SECOND, WireModes::GRPC, true));
             f.new_slot(SECOND, None).await;
-            // The removal is under way and does not end: its reservation
-            // stands beside the second worker's stream.
             while f.feed.collector().slot_ids(FIRST).await != (None, Some(leaving)) {
                 sleep(POLL).await;
             }
@@ -457,9 +470,6 @@ mod tests {
         assert_eq!(f.feed.collector().slot_ids(FIRST).await, (None, None));
     }
 
-    /// A removal and a later add of one address keep their order while the
-    /// removal is slow: the new worker's stream starts behind the old
-    /// task's end, and the removal leaves it standing.
     #[tokio::test]
     async fn a_removal_and_a_later_add_of_one_address_keep_their_order() {
         let f = Fixture::new();
@@ -469,8 +479,6 @@ mod tests {
             let permits = removals_held().await;
             assert!(f.remove(row));
             f.lay(facts(FIRST, WireModes::GRPC, true));
-            // The old task does not end: the address holds its reservation,
-            // and the new worker has no stream.
             while f.feed.collector().slot_ids(FIRST).await != (None, Some(old)) {
                 sleep(POLL).await;
             }
@@ -480,7 +488,6 @@ mod tests {
             }
             drop(permits);
             let new = f.new_slot(FIRST, Some(old)).await;
-            // The removal's task ends and leaves the new stream standing.
             for _ in 0..5 {
                 sleep(POLL).await;
                 assert_eq!(f.feed.collector().slot_ids(FIRST).await, (Some(new), None));
@@ -511,15 +518,12 @@ mod tests {
             },
             ..MockConfig::default()
         };
-        // The row states no block size: the stream is the tables' one word of it.
         let row = WorkerFacts {
             engine_kind: mock.grpc_wire.as_str().to_owned(),
             ..facts(&url, WireModes::GRPC, true)
         };
         let (stop_mock, mock_stopped) = oneshot::channel();
         let mut tasks = JoinSet::new();
-        // A second engine of the model, which is sent no prompt: it stores
-        // no block.
         let idle_listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("the second mock worker's listener binds");
@@ -553,8 +557,6 @@ mod tests {
             .expect("the controller binds");
         let store = controller.store();
         let objects = controller.workers.holder();
-        // The tables the controller hands a caller: the ones its holder
-        // makes lanes in and its feed writes.
         let tables = controller.kv_tables();
         let mut spec = PolicySpec::preset("cache_aware").expect("the cache-aware preset");
         spec.generation = 1;
@@ -587,8 +589,6 @@ mod tests {
             .expect("the feed dials through each worker object's connector");
 
             let hashes = [compute_content_hash(&tokens).0];
-            // The workers the model's index holds a leading block of the
-            // request for, each with its count of them.
             let holders = || tables.overlaps(MODEL, &hashes);
             assert!(holders().is_empty());
             let client = SchedulerClient::connect(&url)
@@ -621,18 +621,9 @@ mod tests {
                 }
                 sleep(POLL).await;
             }
-            // The tables learned the model's size from the engine's stored block.
             assert_eq!(tables.block_size(MODEL), Some(block_size));
-            // A read through the controller's handle sees the lane its
-            // holder made and the block its feed wrote there.
             assert_eq!(tables.indexed_blocks(id, 0), 1);
             assert!(tables.cursor(id, 0).is_some());
-            // The controller's engine reads the index. The engine that
-            // stored the block has a request in flight and the other none,
-            // so load alone names the other: a prompt nobody stored goes
-            // there. The request whose block was stored is named the engine
-            // that stored it, whatever its seed. No prompt went through the
-            // controller, so its record of sent prefixes names neither.
             assert_eq!(tables.indexed_blocks(idle, 0), 0);
             let stored_by = objects.registry().get_by_url(&url);
             stored_by.expect("the worker's object").increment_load();
@@ -669,10 +660,6 @@ mod tests {
         }
     }
 
-    /// The serve hands its feed the sink of the load records its streams
-    /// carry: a record on a worker's event stream reaches the load monitor
-    /// of the replica that leads, which marks the worker as one whose
-    /// stream pushes its load.
     #[tokio::test]
     async fn a_load_record_on_an_event_stream_reaches_the_leaders_monitor() {
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -682,8 +669,6 @@ mod tests {
         // A port handed out again keeps a finished engine's overrides.
         mock_worker::overrides::fresh_for_port(addr.port());
         let url = format!("grpc://{addr}");
-        // An engine that keeps a prefix cache serves the event stream, and
-        // its load records ride that stream from the subscription on.
         let mock = MockConfig {
             model_id: MODEL.to_owned(),
             realistic: true,
@@ -717,9 +702,8 @@ mod tests {
             let _ = stopped.await;
         }));
         let case = async {
-            // The worker is laid behind the take: a quiet stream's first
-            // records come inside its first seconds, and a standby drops
-            // them.
+            // The worker is laid after the take: a quiet stream's first records come within its
+            // first seconds, and a standby drops them.
             timeout(WAIT, async {
                 while readiness.state() != State::Leader {
                     sleep(POLL).await;
@@ -732,8 +716,6 @@ mod tests {
             let revision = objects.read_row(id).expect("the row").revision;
             objects.connect_row(&store, id, revision);
 
-            // The monitor marks a worker at the first record it takes, and
-            // a poll marks none.
             let pushes = || {
                 let worker = objects.registry().get_by_url(&url);
                 let state = worker.and_then(|worker| worker.runtime_state());

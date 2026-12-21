@@ -1,14 +1,5 @@
-//! In a gateway with multiple routers, all three pools share one registry and sticky map.
-//! For each model the override keeps separate single, prefill and decode pins for a key.
-//! The cap reads the worker's in-flight count for the raw key across roles, just as
-//! the host's guard records it.
-//!
-//! The replay lends whole lists. The gateway filters by named model, so every worker
-//! in each list used by a request must serve that model. The replay rejects
-//! `UNKNOWN_MODEL_ID` because it omits the gateway's lookup rules for unnamed models.
-//!
-//! A decision claims a missing pin and dispatch writes it. Report each placement as
-//! sent before ending it. For a pair, report both sends before ending either side.
+//! A decision claims a missing pin and dispatch writes it. Report each placement as sent before
+//! ending it; for a pair, report both sends before ending either side.
 
 use std::sync::Arc;
 
@@ -35,7 +26,6 @@ use crate::{same_shares, shares};
 
 pub const POLICY: &str = "sticky-families";
 
-/// Every worker serves both recorded models. Requests select their own model.
 const MODEL: &str = "m";
 
 const OTHER: &str = "n";
@@ -46,15 +36,12 @@ const UNSERVED: &str = "a request of a model that a worker of its list does not 
 
 const REPLAY_DRAWS: u32 = 6_000;
 
-/// The gateway's stateless choice by fewest in-flight requests, without a draw.
 const FEWEST: &str = "power_of_two:least_requests";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
-    /// Ready and under its overload thresholds.
     Free,
-    /// Not ready.
     Down,
 }
 
@@ -76,7 +63,6 @@ enum Pool {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// `key` comes from the header and `id` from the request ID, as for a pair.
     Single {
         key: Option<String>,
         #[serde(default)]
@@ -98,7 +84,6 @@ enum Step {
     Up(Pool, usize),
     /// In-flight requests per worker until the next `Loads` for this pool.
     Loads(Pool, Vec<u32>),
-    /// In-flight counts per worker until the next `Held` for this key and pool.
     Held {
         key: String,
         pool: Pool,
@@ -106,7 +91,6 @@ enum Step {
     },
 }
 
-/// Indices within each pool. Pairs give the prefill index first.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Went {
@@ -114,7 +98,6 @@ enum Went {
     Pair(usize, usize),
 }
 
-/// A drawn row counts how often each single worker took the last request.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
@@ -134,7 +117,6 @@ struct Row {
     policy: String,
     prefill_policy: String,
     decode_policy: String,
-    /// The gateway and the policy spec use the same assignment names.
     assignment: Assignment,
     singles: Vec<Member>,
     prefills: Vec<Member>,
@@ -148,7 +130,6 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// This spec binds pairs first, then other requests. Both use the override and no load limits.
 fn spec(row: &Row) -> Result<PolicySpec, String> {
     let named = |policy: &str| match policy {
         FEWEST => Ok(PolicySettings::PowerOfTwo {
@@ -195,7 +176,6 @@ struct Bed<'r> {
     prefills: Arc<[Arc<dyn Worker>]>,
     decodes: Arc<[Arc<dyn Worker>]>,
     classes: PartnerClasses,
-    /// Keep one cell per list in single, prefill, decode order.
     cells: [ListCell; 3],
     run: &'r str,
 }
@@ -229,7 +209,6 @@ impl<'r> Bed<'r> {
                 .map(|(at, member)| object(pool, at, role, member))
                 .collect()
         };
-        // Each prefill's partners as places of the decode list, ascending.
         let pairs =
             |prefill: &Member, decode: &Member| match (&prefill.transport, &decode.transport) {
                 (Some(ours), Some(theirs)) => ours == theirs,
@@ -400,11 +379,8 @@ fn run(row: &Row, engine: &'static InProcess, run: &str) -> Result<Vec<Went>, &'
     Ok(answers)
 }
 
-/// The gateway records each draw with a fresh map. Replay draws use fresh lists but
-/// share the row's engine, whose session table lasts for the life of the process.
-/// Append the draw number to isolate pins. Sequence rows keep their original keys.
-/// Require at least 100 recorded draws per replay draw. At that ratio the recording's
-/// standard deviation in each share is a tenth of the replay's.
+/// Replay draws share the row's engine, whose session table lasts for the life of the process, so
+/// the draw number is appended to keys to isolate pins.
 fn replayed(row: &Row, spec: &PolicySpec) -> Result<Replayed, String> {
     let applied = AppliedSpec::validate(spec).map_err(|err| err.to_string())?;
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
@@ -428,7 +404,6 @@ fn replayed(row: &Row, spec: &PolicySpec) -> Result<Replayed, String> {
     Ok(Replayed::Counts(counts))
 }
 
-/// Compare sequences exactly. For shares, divide each side's counts by its own draw total.
 fn differences(recorded: &Outcome, here: &Replayed) -> Vec<String> {
     match (recorded, here) {
         (Outcome::Sequence(recorded), Replayed::Sequence(here)) if recorded.len() == here.len() => {
@@ -494,7 +469,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// The inline rows cover each request form and assignment even without a sheet.
 #[test]
 fn the_sticky_families_rows_replay_answer_for_answer() {
     let (rows, found) = replay_rows(INLINE, "inline");
@@ -547,7 +521,6 @@ fn a_drawn_families_row_is_replayed_over_a_hundredth_of_its_recorded_draws() {
     }
 }
 
-/// Change one sequence row per case to check the refusal without sampling draws.
 #[test]
 fn a_families_row_that_asks_for_a_model_its_workers_do_not_serve_is_a_defect() {
     for asked in ["z", UNKNOWN_MODEL_ID] {

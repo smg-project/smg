@@ -1,17 +1,5 @@
-//! The structural tag a table yields: the constraint an engine takes for a forced or required
-//! tool call, built from the same terminals and call syntax the parser reads, so the constrained
-//! output is exactly what the format parses.
-//!
-//! [`Grammar`] is Symphony's own tree, in the shape the engines' structural-tag format takes
-//! (xgrammar's, which the serving engines accept): a `triggered_tags` of per-tool `tag`s, each a
-//! `begin`, a content grammar and an `end` (one text, or any of several texts); `sequence`, `or`,
-//! `star`, `plus` and `optional` to compose; `const_string`, `any_text`, `regex`, `json_schema`
-//! (whose strings may leave words out), an EBNF `grammar` and `token` as leaves.
-//! [`Grammar::to_json`] writes it as the engine reads it, [`Grammar::payload`] wraps it as the
-//! request carries it, and [`Grammar::payload_text`] writes that as text.
-//!
-//! [`Format::grammar`] derives the tree from the table's rows and the request's tools, one spelling
-//! per call syntax. Notes on how, and on what it leaves open: `docs/grammar.md`.
+//! The structural tag a table yields: the constraint an engine takes for a forced or required tool
+//! call, built from the terminals and call syntax the parser reads.
 
 use std::{collections::VecDeque, sync::Arc};
 
@@ -54,13 +42,8 @@ pub enum Grammar {
     AnyText { excludes: Vec<String> },
     /// Text the regular expression accepts.
     Regex(String),
-    /// A JSON value the schema accepts, written in the engine's `style` when one is named
-    /// (`glm_xml` writes it as `<arg_key>`/`<arg_value>` pairs). Its strings and keys hold none of
-    /// `excludes`, a list xgrammar enforces from 0.2.8 on and an older xgrammar ignores; an empty
-    /// list is not written. Its `whitespace` between tokens is free, as JSON has it, or bounded to
-    /// runs of so many characters ([`Whitespace`]); only a bound is written. The schema is shared,
-    /// not copied: an answer's tag keeps one for every worker start and retry, and each node it
-    /// builds reads the tag's.
+    /// `excludes` is enforced by xgrammar from 0.2.8 on and ignored by an older xgrammar; an empty
+    /// list is not written.
     JsonSchema {
         schema: Arc<Value>,
         style: Option<String>,
@@ -84,16 +67,12 @@ pub enum Grammar {
     /// One token of the model's vocabulary, by its text: a marker written as that token, never
     /// spelled in others ([`Format::marker_tokens`]).
     Token(String),
-    /// Free text until one of `triggers` opens a tag; with `at_least_one`, at least one tag, the
-    /// first at once; with `stop_after_first`, nothing after the first tag.
     TriggeredTags {
         triggers: Vec<String>,
         tags: Vec<Tag>,
         at_least_one: bool,
         stop_after_first: bool,
     },
-    /// Tags one after another with `separator` between them; with `at_least_one`, at least one;
-    /// with `stop_after_first`, at most one.
     TagsWithSeparator {
         tags: Vec<Tag>,
         separator: String,
@@ -118,7 +97,6 @@ pub enum Bound {
 }
 
 impl Bound {
-    /// The bound with `f` applied to each of its texts.
     fn map(self, f: impl Fn(String) -> String) -> Self {
         match self {
             Self::Text(text) => Self::Text(f(text)),
@@ -149,7 +127,6 @@ impl Tag {
         }
     }
 
-    /// The tag's keys, written into `map`.
     fn entries<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
         map.serialize_entry("type", "tag")?;
         map.serialize_entry("begin", &self.begin)?;
@@ -177,8 +154,8 @@ impl Grammar {
         json!({"format": self.to_json()})
     }
 
-    /// [`Grammar::payload`] as the text a request carries, written straight from the tree: the
-    /// same bytes as `payload().to_string()`, without building the JSON tree first.
+    /// The text a request carries for the grammar, the bytes of `payload().to_string()`, written
+    /// without building the JSON tree first.
     pub fn payload_text(&self) -> String {
         serde_json::to_string(&Payload { format: self }).unwrap_or_default()
     }
@@ -188,9 +165,8 @@ impl Grammar {
         json_len(&Payload { format: self })
     }
 
-    /// The nodes in the tree, this one included: its size, for a derivation that bounds it. A
-    /// JSON schema leaf counts by the size of its schema (a node per four of the schema's own, a
-    /// long string weighing its length), since the definitions attached to it are copied with it.
+    /// A JSON schema leaf counts a node per four of its schema's, since the definitions attached to
+    /// it are copied with it.
     pub(crate) fn nodes(&self) -> usize {
         1 + match self {
             Self::ConstString(_)
@@ -208,14 +184,8 @@ impl Grammar {
         }
     }
 
-    /// The rule the engines' structural-tag parsers hold a tag to before they compile it: a tag
-    /// whose content may grow without bound (`Self::unbounded`) ends with a text, since nothing
-    /// else tells the parser where the tag stops and the free text or the next tag begins
-    /// (xgrammar's analyzer: "When the content is unlimited, at least one end string must be
-    /// non-empty"). The tests hold every registry table's forced, `auto` and answer grammar to it
-    /// (`tests/parser/forced_tag.rs`) and the tags of the layouts learned from the recorded templates (the
-    /// template tests), so a tag the engines would refuse fails there and not at a request; the
-    /// request path sends the grammar as derived. `Err` names the tag's begin.
+    /// Engines refuse a tag whose content may grow without bound unless its end has a non-empty
+    /// text (xgrammar's analyzer). `Err` names the tag's begin.
     pub fn check(&self) -> Result<(), String> {
         match self {
             Self::ConstString(_)
@@ -235,11 +205,8 @@ impl Grammar {
         }
     }
 
-    /// Whether the grammar may match text of any length, as the engines' parsers count it: free
-    /// text without excluded strings (with them, the parsers take it as held by them), a
-    /// repetition, tags with free text between or around them; a sequence or a choice with such
-    /// an element; not a JSON value, a regular expression or an EBNF grammar, which the parsers
-    /// take as bounded whatever they accept.
+    /// Counted as the engines' parsers count it: JSON, regex and EBNF are taken as bounded whatever
+    /// they accept, and free text with excludes as held by them.
     fn unbounded(&self) -> bool {
         match self {
             Self::AnyText { excludes } => excludes.is_empty(),
@@ -260,8 +227,6 @@ impl Grammar {
 }
 
 impl Tag {
-    /// [`Grammar::check`] for one tag: its content checked, and an end with a text when the
-    /// content is unbounded.
     fn check(&self) -> Result<(), String> {
         self.content.check()?;
         let ended = match &self.end {
@@ -278,17 +243,12 @@ impl Tag {
     }
 }
 
-/// A grammar under `format`, as a request carries it.
 #[derive(Serialize)]
 struct Payload<'a> {
     format: &'a Grammar,
 }
 
-/// The engine's keys of each node, in the order it writes them; `excludes` of a JSON schema only
-/// when there are words to leave out, `style` only when one is named, `max_whitespace_cnt` only
-/// when the whitespace is bounded, and `stop_after_first` only when the tags stop after the first
-/// (the engines' default otherwise, so a tag that asks for any number of calls is written as it
-/// was before the key existed).
+/// `stop_after_first` is written only when true, the engines' default otherwise.
 impl Serialize for Grammar {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
@@ -385,7 +345,6 @@ impl Serialize for Grammar {
     }
 }
 
-/// The length of `value` as JSON text, counted as it is written out.
 pub(super) fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
@@ -404,9 +363,7 @@ pub(super) fn json_len<T: Serialize + ?Sized>(value: &T) -> usize {
     }
 }
 
-/// `grammar` with each of `tokens`, marker texts the longest first, written as a token element
-/// where it stands in a constant string; a tag keeps its begin and end, and a tag list its
-/// separator.
+/// `tokens` are the marker texts, the longest first.
 fn bound(grammar: Grammar, tokens: &[String]) -> Grammar {
     let in_tag = |tag: Tag| Tag {
         content: Box::new(bound(*tag.content, tokens)),
@@ -456,8 +413,6 @@ fn bound(grammar: Grammar, tokens: &[String]) -> Grammar {
     }
 }
 
-/// `text` as constant strings and tokens: each of `tokens` where it stands, leftmost first and of
-/// two at one place the longer; `text` as it is when it holds none.
 fn split_tokens(text: String, tokens: &[String]) -> Grammar {
     if !tokens.iter().any(|token| text.contains(token.as_str())) {
         return Grammar::ConstString(text);
@@ -488,8 +443,6 @@ fn split_tokens(text: String, tokens: &[String]) -> Grammar {
     Grammar::Sequence(pieces)
 }
 
-/// The nodes of a JSON value: one per scalar, one per object or array and one per member, and
-/// one more per sixty-four bytes of a string, so a long `description` weighs what it costs.
 fn json_nodes(value: &Value) -> usize {
     match value {
         Value::Object(map) => {
@@ -504,47 +457,31 @@ fn json_nodes(value: &Value) -> usize {
     }
 }
 
-/// The markers a table's rows give a call: the terminals into and out of the arguments state, and
-/// the block's own when the calls sit in a block.
 struct CallMarkers<'a> {
     block: Option<Block<'a>>,
     call_open: &'a str,
     call_close: &'a str,
-    /// The terminals the table has a row for out of the arguments state, in the order of the
-    /// rows, each once: what the engine takes wherever it stands inside a call, a value included.
     call_exits: Vec<&'a str>,
 }
 
-/// A block of calls: its wrapper state, and the terminals into and out of it.
 struct Block<'a> {
     state: usize,
     open: &'a str,
     close: &'a str,
 }
 
-/// One way into a block of calls, from a state with a path into it: from a region with a close of
-/// its own (a thought, an answer) whose close leaves the engine where a path into the block
-/// starts, that close first, then the path, so the model closes what the prompt left open and
-/// goes on from where that leaves it; from any other state (the turn's own, one with no close,
-/// one whose close leads nowhere into the block), its own path. A path is the rows from one state
-/// to the block through framing states alone, the shortest there is: one row where a state has a
-/// row into the block, and more where the template frames its messages (the close of a thought,
-/// the row that starts the next message, the row into the block). Every way in is a path the
-/// table has.
 struct WayIn<'a> {
     close: Option<&'a str>,
     rows: Vec<&'a str>,
 }
 
 impl WayIn<'_> {
-    /// What the model writes to enter the block this way.
     fn begin(&self) -> String {
         let mut begin = self.close.unwrap_or("").to_string();
         begin.extend(self.rows.iter().copied());
         begin
     }
 
-    /// The text that triggers this way in: the close when there is one, else the first row's.
     fn trigger(&self) -> &str {
         self.close
             .or_else(|| self.rows.first().copied())
@@ -552,12 +489,9 @@ impl WayIn<'_> {
     }
 }
 
-/// A block of calls as the engine takes it: one tag per way in, each `content` between the way's
-/// text and the block's close, triggered by each way's first text, the same trigger once. Where
-/// the tag is blocks back to back (several calls the request owes, in a table whose layout says
-/// the text between two calls), a close opens the first block alone: the close of a block leaves
-/// the model in no thought or answer, so a close written behind it closes nothing and is read
-/// as text beside the calls.
+/// Where the tag is blocks back to back (several calls the request owes, in a table whose layout
+/// says the text between two calls), a close opens the first block alone: the close of a block
+/// leaves the model in no thought or answer, so a close written behind it is read as text.
 fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'_>) -> Grammar {
     let tag = |way: &WayIn<'_>| Tag::new(way.begin(), content.clone(), close);
     let mut triggers: Vec<String> = Vec::new();
@@ -572,8 +506,6 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
         ..count
     };
     let back_to_back = count.at_least_one && !count.one && count.between.is_some();
-    // The ways in are parted for blocks back to back alone: every other tag takes them as they
-    // stand.
     let (closing, plain): (Vec<&WayIn<'_>>, Vec<&WayIn<'_>>) = if back_to_back {
         ways_in.iter().partition(|way| way.close.is_some())
     } else {
@@ -602,71 +534,33 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
 /// its prompt left the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    /// At least one call: `tool_choice` `required`, a named function, or an allowed-tools list in
-    /// `required` mode.
     pub at_least_one: bool,
-    /// The prompt left the model inside its thought.
     pub reasoning_open: bool,
-    /// The prompt closed the thought itself and wrote what the template writes after the close (a
-    /// request with thinking switched off): the tag owes nothing before its first text, and a
-    /// thought the model writes anyway carries its own ([`Format::thought_closed`]). Where the
-    /// template leaves the thought to the model (MiniMax M3) the prompt ends with the close, and
-    /// calls the request owes ([`Self::at_least_one`]) are then written at once: the tag holds
-    /// no thought and no second close.
     pub thought_closed: bool,
-    /// At most one call: a named function, or `parallel_tool_calls: false`. The tag stops after
-    /// the first call, and the call's end carries what the template writes after the last call to
-    /// end the turn, so nothing else can follow.
     pub one_call: bool,
-    /// Where the engine starts the grammar when the prompt left the model inside its thought.
     pub start: GrammarStart,
 }
 
-/// Where an engine starts a request's grammar on a prompt that leaves the model inside its
-/// thought: at the first generated token, so the grammar must admit the thought and its close
-/// before what it asks for; or once the engine's own reasoning parser has seen the thought's
-/// close, so the grammar starts where the answer or the calls do and nothing may precede them.
-/// An engine that does not say gets a prefix of free text with nothing owed at its end where a
-/// trigger opens what follows (a block of calls), which fits either kind; where none does (an
-/// answer's schema) it gets the schema alone, the engine's own constraint applied where that
-/// engine starts, since free text before a schema constrains nothing
-/// ([`Format::answer_grammar_for`]). Engines of either kind, one starting at the first token
-/// beside one that does not among those a request may run on, keep the prefix for the answer too,
-/// loosely, since no other tag fits both. Where the
-/// prompt opens no thought, the start is read by the answer tag of a table whose thought is a
-/// message of its own alone, and only where it names the first token
-/// ([`Format::answer_grammar`]): an engine that starts after its parser may gate on it whatever
-/// the prompt or only when the request asks for reasoning, which the start does not say, so the
-/// tag fits both and the table reads what the model writes at the gate.
+/// Where an engine starts a request's grammar on a prompt that leaves the model inside its thought:
+/// at the first generated token, after its reasoning parser sees the thought's close, or unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GrammarStart {
-    /// The engine does not say where it starts.
     #[default]
     Unknown,
-    /// The request may run on an engine of either kind: one of the engines that may take it
-    /// starts at the first token and another does not, so the tag takes what fits either.
     Either,
-    /// The engine starts the grammar once its reasoning parser has seen the thought's close.
     AfterReasoning,
-    /// The engine starts the grammar at the first generated token.
     FirstToken,
 }
 
-/// How many calls a syntax's tag holds, and what follows the last: the request's two bounds and
-/// the table's end of the turn, which the tag writes after its one call.
 #[derive(Clone, Copy)]
 struct Count<'a> {
     at_least_one: bool,
     one: bool,
-    /// What the table's layout says its template writes between two calls, where it says.
     between: Option<&'a str>,
-    /// The terminal that ends the turn wherever the model stands (Kimi K3's message close), or
-    /// nothing for a table whose turn a stop token ends.
     last: &'a str,
 }
 
 impl Count<'_> {
-    /// `end`, followed by the end of the turn when the tag holds one call: nothing may follow it.
     fn end(&self, end: impl Into<String>) -> String {
         let mut end = end.into();
         if self.one {
@@ -675,7 +569,6 @@ impl Count<'_> {
         end
     }
 
-    /// The calls a region holds: `call` once when the tag holds one, else one or more of it.
     fn calls(&self, call: Grammar) -> Grammar {
         if self.one {
             call
@@ -684,8 +577,6 @@ impl Count<'_> {
         }
     }
 
-    /// The calls a block holds, `between` before every call after the first: [`Count::calls`]
-    /// when the tag holds one call or nothing stands between them, else [`repeated`].
     fn calls_between(&self, call: Grammar, between: &str) -> Grammar {
         if self.one || between.is_empty() {
             self.calls(call)
@@ -694,8 +585,6 @@ impl Count<'_> {
         }
     }
 
-    /// Tags `triggers` open in free text, as many as the count lets the model write; with one
-    /// call, each tag's end carries the end of the turn.
     fn triggered(&self, triggers: Vec<String>, tags: Vec<Tag>) -> Grammar {
         // Free text after a required call is read as content beside it, so several required
         // calls take none; only a table that says what its template writes between calls.
@@ -703,9 +592,8 @@ impl Count<'_> {
             let calls = if between.is_empty() {
                 self.separated(tags)
             } else {
-                // That text may follow each call, once or twice (a group's own template may
-                // write it twice where the table's writes it once): between two calls and before
-                // the turn ends.
+                // That text may follow each call once or twice, since a group's own template may
+                // write it twice where the table's writes it once.
                 let spacing =
                     Grammar::Optional(Box::new(Grammar::ConstString(between.to_string())));
                 Grammar::Plus(Box::new(Grammar::Sequence(vec![
@@ -735,8 +623,6 @@ impl Count<'_> {
         }
     }
 
-    /// Tags one after another with nothing between them, as many as the count lets the model
-    /// write; the end of the turn is the caller's to write, after what closes them.
     fn separated(&self, tags: Vec<Tag>) -> Grammar {
         Grammar::TagsWithSeparator {
             tags,
@@ -747,7 +633,6 @@ impl Count<'_> {
     }
 }
 
-/// One of the words.
 fn words(words: &[&str]) -> Grammar {
     Grammar::Or(
         words
@@ -757,8 +642,6 @@ fn words(words: &[&str]) -> Grammar {
     )
 }
 
-/// `item` once or more, `separator` before every repeat: the one shape of a separated list, for
-/// the calls of a block and the members of a value alike.
 fn repeated(item: Grammar, separator: &str) -> Grammar {
     Grammar::Sequence(vec![
         item.clone(),
@@ -769,16 +652,12 @@ fn repeated(item: Grammar, separator: &str) -> Grammar {
     ])
 }
 
-/// A region's two markers, the terminal of the row into its state and of the row back out, and
-/// the state the row back out returns to.
 struct Region<'a> {
     open: &'a str,
     close: &'a str,
     home: usize,
 }
 
-/// `body` after `after`, what the template writes after the thought's close ([`Format::led`]):
-/// `body` as it is when there is none.
 fn after_the_close(after: &str, body: Grammar) -> Grammar {
     if after.is_empty() {
         body
@@ -787,7 +666,6 @@ fn after_the_close(after: &str, body: Grammar) -> Grammar {
     }
 }
 
-/// The elements of [`after_the_close`], for a sequence that has more before them.
 fn after_the_close_then(after: &str, body: Grammar) -> Vec<Grammar> {
     if after.is_empty() {
         vec![body]
@@ -796,7 +674,6 @@ fn after_the_close_then(after: &str, body: Grammar) -> Vec<Grammar> {
     }
 }
 
-/// `first` and then `after`, where there is one.
 fn after_then(first: Grammar, after: &str) -> Vec<Grammar> {
     if after.is_empty() {
         vec![first]
@@ -806,23 +683,8 @@ fn after_then(first: Grammar, after: &str) -> Vec<Grammar> {
 }
 
 impl Format {
-    /// The structural tag for a forced or required call to one of `tools`, or `None` when the
-    /// table has no calls or no tool has a name. `at_least_one` asks for at least one call
-    /// (`tool_choice` `required`, a named function, or an allowed-tools list in `required` mode).
-    /// With `reasoning_open`, the prompt left the model inside its thought, and the tag follows a
-    /// prefix of free text without the call markers, nothing owed at its end (the thought and its
-    /// close, or nothing, by where the engine starts the grammar); a table without a thought has
-    /// no prefix, and the tag comes back as it is; a table whose thought closes only into the
-    /// block has no prefix, its close being its own way in, and gives `None`; one whose thought
-    /// closes into the text after it (MiniMax M3's) takes the prefix. Kimi K3's tag has a way in per state
-    /// its block is entered from, the state's close first when it has one, so it is the same
-    /// either way; so is xLAM's list, whose table has no thought. With the thought left to the
-    /// model (the turn's own state opens it and closes an empty one: MiniMax M3), the tag admits
-    /// the thought, or the bare close, or nothing, before the calls, since a forced call is
-    /// written at once (`Self::led`). Where the template opens no turn (Inkling 2's), the opener
-    /// the model writes itself leads a call owed at once: owed where the engine starts the
-    /// grammar at the first token, optional otherwise. The tag for any number of calls:
-    /// [`Self::grammar_for`] with these two and [`Options::one_call`] unset.
+    /// The structural tag for calls to `tools`, at least one when `at_least_one`; `None` when the
+    /// table has no calls or no tool has a name.
     pub fn grammar(
         &self,
         tools: &[Tool],
@@ -841,29 +703,15 @@ impl Format {
         )
     }
 
-    /// The structural tag for a call to one of `tools` as `options` ask: [`Self::grammar`]'s tag,
-    /// and with [`Options::one_call`] the same tag holding one call. A tag of one call stops after
-    /// it (`stop_after_first`): a region that holds calls (a block, a list, Python's calls)
-    /// holds that one, and the call's end carries the terminal that ends the turn wherever the
-    /// model stands, when the table has one (Kimi K3's message close), since nothing may follow;
-    /// a table whose turn ends at a stop token writes nothing after the call. `None` as for
-    /// [`Self::grammar`].
+    /// With [`Options::one_call`] the tag stops after one call (`stop_after_first`), and the
+    /// call's end carries the terminal that ends the turn wherever the model stands, when the
+    /// table has one (Kimi K3's message close), since nothing may follow.
     pub fn grammar_for(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
         self.calls_from(tools, options, None)
     }
 
     /// The structural tag of a call the request owes on a prompt that opened the answer itself
-    /// ([`Self::answer_opened`]), the mirror of [`Self::opened_answer_grammar`]: the model stands
-    /// inside the answer and is past its thought, so the tag leads with the way from the answer
-    /// to the calls and holds no thought and no free text, from the first token whatever the
-    /// engine. A table of the XTML syntax, whose calls sit in a block, takes the block's way in
-    /// from the answer: for one call that way in alone; for several calls the answer's close
-    /// once and then the ways in that close nothing, so a later block is held as the first.
-    /// A table whose calls start in the turn's own state takes the answer's close, then the rows
-    /// back to that state or, where the close lands there and no row is left to write, the
-    /// turn's text, which a template writes between two messages. `None` for a table whose
-    /// answer is no region of its own, which no prompt opens, for every other table whose calls
-    /// sit in a block, and wherever [`Self::grammar_for`] derives no tag.
+    /// ([`Self::answer_opened`]): the way from the answer to the calls, with no thought.
     pub fn opened_call_grammar(&self, tools: &[Tool], one_call: bool) -> Option<Grammar> {
         let answer = self.answer_state().filter(|&state| state != 0)?;
         self.calls_from(
@@ -900,20 +748,9 @@ impl Format {
                 .and_then(|layout| layout.between_calls.as_deref()),
             last: self.turn_end(),
         };
-        // The markers are the syntaxes' with a region of calls; xLAM's list has none.
         let markers = self.call_markers();
         let markers = markers.as_ref();
-        // Whether the tag takes the prefix when the prompt left the thought open: the syntaxes
-        // whose tag enters the calls from the thought on its own way in (Kimi K3's, Inkling's)
-        // and xLAM's list, whose table has no thought, take none. MiniMax M3's takes it: its
-        // block opens from the text its thought closes into, and a forced block, written at
-        // once, leaves no free text for the thought's close before the trigger.
         let (calls, prefixed) = match self.call_syntax()? {
-            // xLAM's list stands alone in the turn, no marker before or after it, and its table
-            // has no thought: the list is the same either way; a call alone (`json`) is forced as
-            // the list, as the gateway's older `json` parser forces it. Between markers (Llama
-            // Nemotron) the list is one tag's content, and the thought takes the prefix; behind
-            // one marker the turn ends (the Mistral list) it is one tag its own `]` ends.
             CallSyntax::JsonList | CallSyntax::JsonAlone(_) => match markers {
                 None => match self.opened_list_markers() {
                     Some(opened) => (json::list_tag(&opened, &named, count), true),
@@ -925,16 +762,13 @@ impl Format {
             CallSyntax::Keyed(tags) if *tags == KeyedTags::PLAIN => {
                 (keyed::compact_calls(markers?, &named, count), true)
             }
-            // XTML's grammar is its own: the block's ways in come from the table.
             CallSyntax::Attributed(tags) if tags.typing == Typing::TypeAttribute => {
                 let markers = markers?;
                 let block = markers.block.as_ref()?.state;
                 let ways_in = match opened {
-                    // One call ends the turn behind its block: the answer's way in is the tag.
                     Some(answer) if count.one => vec![self.way_in(answer, block)?],
                     // Several calls: a block's close leaves the model in no answer, so a later
-                    // block opens by a way in that closes nothing. Those ways stay, and the
-                    // answer's close stands once ahead of them (below).
+                    // block opens by a way in that closes nothing.
                     Some(answer) => {
                         let from_answer = self.way_in(answer, block)?;
                         let mut ways_in = self.ways_into(block);
@@ -964,19 +798,13 @@ impl Format {
                     true,
                 )
             }
-            // Llama 4's list stands alone in the turn, as xLAM's does, and its table has no
-            // thought; Olmo 3's and LFM2.5's are one tag between their markers.
             CallSyntax::Pythonic(dialect) => match markers {
                 None => (pythonic::list_alone(*dialect, &named, count), false),
                 Some(markers) => (pythonic::calls(markers, *dialect, &named, count), true),
             },
-            // Sarashina's list of dicts stands alone in the turn, as Llama 4's list does. Its
-            // prose holds no call marker: the reader would take the calls behind one.
             CallSyntax::PythonDicts(marker) => {
                 (pythonic::dicts_alone(&named, count, *marker), false)
             }
-            // The named-arguments calls sit in a block (DeepSeek V3.1's, V3's) or stand each from
-            // its own opener (Mistral's): in a block, between the block's ways in and its close.
             CallSyntax::NamedArguments {
                 marker,
                 between_calls,
@@ -1002,14 +830,8 @@ impl Format {
             CallSyntax::NamedJson(marker) => {
                 (json::named_calls(self, marker, &named, count)?, false)
             }
-            // A template's patterns do not say which text a run of whitespace or a skipped
-            // attribute stands for, and a tag writes only what the template renders: a shaped
-            // call's tag is written from the layout its chat template renders, and a table
-            // without one has none; where the calls sit in a block (Kimi K2's), between the
-            // block's ways in and its close. With no call owed, the tag takes no prefix: its own
-            // free text writes the thought, where a prefix before it would let an engine end the
-            // prefix inside the call's terminal and write the rest as free text, a call no tag
-            // constrains.
+            // With no call owed the tag takes no prefix: an engine could end the prefix inside the
+            // call's terminal and write the rest as free text, a call no tag constrains.
             CallSyntax::Shaped(shape) => {
                 let ways_in = markers.map(|markers| self.ways_into_block(markers, options));
                 (
@@ -1025,16 +847,10 @@ impl Format {
                     options.at_least_one,
                 )
             }
-            // The forced call's constraint is the request's own schema, which the gateway writes
-            // for the function `tool_choice` names or for a required call's list; the format
-            // derives nothing of its own.
+            // The forced call's constraint is the request's own schema, which the gateway writes;
+            // the format derives nothing of its own.
             CallSyntax::ForcedArguments | CallSyntax::ForcedList => return None,
         };
-        // Inside the answer the prompt opened, the model is past its thought. XTML's block closes
-        // the answer on its way in for one call; for several calls the answer's close stands once
-        // ahead of the ways in that close nothing. A tag that starts in the turn's own state
-        // follows the answer's close: the rows back to that state, or, where the close lands
-        // there, the turn's text, which a template writes between two messages.
         if let Some(answer) = opened {
             let block = markers.is_some_and(|markers| markers.block.is_some());
             let tag = match self.call_syntax()? {
@@ -1042,8 +858,6 @@ impl Format {
                     if options.one_call {
                         calls
                     } else {
-                        // The answer's close once: every block then opens by a way in that
-                        // closes nothing, the first as each later one.
                         let state = markers?.block.as_ref()?.state;
                         let close = self.way_in(answer, state)?.close?;
                         Grammar::Sequence(vec![Grammar::ConstString(close.to_string()), calls])
@@ -1063,9 +877,6 @@ impl Format {
             };
             return Some(self.bounded(tag));
         }
-        // The calls' tag takes what the template writes after the thought's close where it starts
-        // there; an answer's keeps the schema alone, the engine's own constraint
-        // ([`Self::answer_grammar_for`]).
         let after = self.around(|layout| layout.thought.as_ref()).1;
         let tag = self.led(
             calls,
@@ -1090,43 +901,14 @@ impl Format {
         Some(self.bounded(tag))
     }
 
-    /// The structural tag for an answer that is JSON `schema` accepts (`response_format`
-    /// `json_schema`, or `json_object` with an object's schema): the rows into the state the
-    /// answer is written in, the JSON, and the answer's close with what ends the turn after it.
-    /// Where the output starts in that state (the content of ChatML's tables, of Gemma 4's,
-    /// MiniMax's, DeepSeek's), the tag is the schema alone, with the prompt's open thought left
-    /// to the engine where it does not say where it starts the grammar
-    /// ([`Self::answer_grammar_for`]); a table whose turn ends at a
-    /// stop token writes nothing after it. Otherwise the model starts in the turn's own state, or
-    /// in its thought when the prompt opened it, and the tag is one `tag`: the way into the answer
-    /// from there, the thought's close first as a call's way in has it, the schema, then the
-    /// answer's close and the end of the turn (Kimi K3's response region, Inkling's text message);
-    /// an answer a stop token may close ends at the model's stop, with nothing after the schema.
-    /// The answer's state is the first content state whose text the template keeps: a framing
-    /// state, whose text a response template drops, holds no answer. `None` for a table with no
-    /// such state (xLAM, whose answer is anything but a list), with no way into it from where the
-    /// model starts, or, with the thought open, a thought that closes only into the block, as for
-    /// [`Self::grammar`]; a thought the model may write first leads the answer as it leads a call.
-    /// Where the thought is a message of its own before an answer that is another (Inkling's) and
-    /// the prompt opens no thought, the tag admits the thought first, closed and the next message
-    /// opened, with the way into the answer owed after it, and leaves the way in optional without
-    /// the thought unless the engine starts the grammar at the first token
-    /// (`Self::thought_message`). A table whose template opens no turn for the model (Inkling 2's)
-    /// writes the rows from where the unopened turn starts to the turn's own state before the
-    /// thought and the marker ([`Format::unopened_turn_starts_in`]): owed outright where the
-    /// engine starts at the first token, inside the optional way in otherwise.
+    /// The structural tag for an answer that is JSON `schema` accepts: the way into the answer, the
+    /// JSON, and the answer's close with what ends the turn after it.
     pub fn answer_grammar(&self, schema: &Arc<Value>, reasoning_open: bool) -> Option<Grammar> {
         self.answer_grammar_for(schema, reasoning_open, GrammarStart::Unknown)
     }
 
-    /// [`Self::answer_grammar`] for an engine whose grammar starts at `start`: an engine that
-    /// starts after its reasoning parser has seen the thought's close gets the schema alone, as
-    /// the answer begins where its grammar does; one that starts at the first token gets the
-    /// thought, closed, before the schema (`Self::led`); one that does not say gets the schema
-    /// alone as well, its own constraint applied where it starts, and engines of either kind
-    /// ([`GrammarStart::Either`]) keep the prefix a forced call takes, loosely, since no one tag
-    /// fits both. The node shares `schema` with its keeper instead of copying it: a tag that keeps
-    /// the schema builds its grammar at every worker start and retry at no copy.
+    /// The structural tag for an answer that is JSON `schema` accepts, for an engine whose grammar
+    /// starts at `start`, which decides what of the thought the tag holds before the schema.
     pub fn answer_grammar_for(
         &self,
         schema: &Arc<Value>,
@@ -1154,19 +936,9 @@ impl Format {
                 1 => parts.remove(0),
                 _ => Grammar::Sequence(parts),
             };
-            // A prefix of free text cannot lead an answer. It leads a forced call because the
-            // call's marker is excluded from it, so the marker the model writes can only open
-            // the tag; an answer has no marker, nothing in the prefix says where the schema
-            // begins, and the model writes what it likes before and after its JSON (a fence, a
-            // note), with the end of the turn masked, once its text has left the schema, until
-            // a whole JSON follows: the answer runs to the token budget unconstrained. So where
-            // the engine does not say where it starts, the answer's tag is the one an engine
-            // that gates the grammar behind its reasoning parser gets, the schema alone: that
-            // engine applies it where the answer begins, and one that starts at the first
-            // token applies it there, as its own server does with the request's schema; the
-            // closed thought leads the schema only where the engine says it starts there. Where
-            // the engines that may take the request are of either kind, no one tag fits both,
-            // and the prefix stays, loosely, as before.
+            // A free-text prefix cannot lead an answer: with no marker, the model writes anything
+            // around its JSON and runs to the token budget unconstrained, so an engine that does
+            // not say gets the schema alone.
             let start = match start {
                 GrammarStart::Unknown if reasoning_open => GrammarStart::AfterReasoning,
                 start => start,
@@ -1175,19 +947,13 @@ impl Format {
                 .led(answer, reasoning_open, false, false, true, start, "")
                 .map(|grammar| self.bounded(grammar));
         }
-        // The model starts in its thought when the prompt opened it, and otherwise in the turn's
-        // own state, which a thought written first also closes back to.
         let from = match self.state_emitting(Emits::Reasoning) {
             Some(reasoning) if reasoning_open => reasoning,
             _ => 0,
         };
         let way = self.way_in(from, content)?;
-        // The thought's close and what the layout writes after a thought, then the rows into the
-        // answer, what the layout writes before an answer standing right before the last of them,
-        // the terminal that opens it. An engine that starts the grammar after its reasoning
-        // parser has seen the close has consumed it, and so has the closed thought that leads the
-        // tag for an engine starting at the first token ([`Self::led`]): the tag starts with what
-        // follows, else the model would be made to write the close again, spelled into its answer.
+        // An engine starting after its reasoning parser, or after the closed thought that leads the
+        // tag, has consumed the close; else the model would write the close again into its answer.
         let consumed = reasoning_open
             && matches!(
                 start,
@@ -1209,24 +975,6 @@ impl Format {
             None => begin.push_str(before),
         }
         let end = self.answer_end(content, after);
-        // A thought that is a message of its own before an answer that is another, the prompt
-        // opening no thought: an engine that starts the grammar after its reasoning parser hands
-        // over at the answer's opener, since the thought's close ends every message alike, and so
-        // has consumed the way in when the grammar starts; one that starts at the first token
-        // writes it. On a prompt that opens no thought the start says which only when it names
-        // the first token: an engine that says it starts after its parser may gate on that parser
-        // whatever the prompt or only when the request asks for reasoning, and the tag fits
-        // both, the way in optional without the thought. After the thought, closed and the next
-        // message opened, the way in is owed whatever the engine: the message needs its kind,
-        // and nothing has consumed it, at the gate included, where the tag's thought is open to
-        // the model once more past its own marker (the table reads the kind said again there as
-        // the kind). The thought comes first either way, so an engine that starts before it does
-        // not force the answer into the model's first message. Where the table's template opens
-        // no turn for the model (Inkling 2's), the turn starts between the messages, and the rows
-        // from there to the turn's own state lead the tag: owed before the thought where the
-        // engine starts at the first token, and inside the optional way in otherwise, since an
-        // engine that gates on its reasoning parser has consumed them with the kind's marker
-        // (`Self::unopened_lead`).
         if !reasoning_open {
             if let Some(thought) = self.thought_message() {
                 let opener = (!begin.is_empty()).then(|| Grammar::ConstString(begin));
@@ -1284,10 +1032,6 @@ impl Format {
         .map(|grammar| self.bounded(grammar))
     }
 
-    /// What ends an answer written in the region `content` is, `after` being what the layout
-    /// writes after an answer: the region's close, `after` and the end of the turn. An answer the
-    /// stop ends, as the layout writes it or where a stop token may close it, ends at the model's
-    /// stop, which writes nothing: no close then.
     fn answer_end(&self, content: usize, after: &str) -> String {
         let stops = self
             .layout()
@@ -1302,23 +1046,15 @@ impl Format {
         end
     }
 
-    /// Whether `prompt` opened the answer itself and leaves the model inside it: the table writes
-    /// the answer in a region of its own (not the turn's own state), and the prompt's replay ends
-    /// there, as where a template writes the region's opener for a request with thinking off
-    /// (Kimi K3's response). The model then writes neither a thought nor the way in, so a JSON
-    /// answer takes [`Self::opened_answer_grammar`] in the place of [`Self::answer_grammar`], from
-    /// the first token whatever the engine. `false` for every prompt of a table whose answer is
-    /// written in the turn's own state or that has no answer state.
+    /// Whether `prompt` opened the answer itself and leaves the model inside it, in an answer
+    /// region other than the turn's own state.
     pub fn answer_opened(&self, prompt: &str) -> bool {
         self.answer_state()
             .is_some_and(|answer| answer != 0 && self.prompt_state(prompt) == answer)
     }
 
-    /// What `prompt` leaves the model inside, by one replay of it: `Some(Emits::Reasoning)` its
-    /// thought ([`Self::reasoning_open`]), `Some(Emits::Content)` an answer the prompt opened
-    /// itself ([`Self::answer_opened`]), `None` neither. The prompt ends in one state, so the
-    /// two questions rest on one walk: a caller that asks both asks this and replays the prompt
-    /// once.
+    /// What `prompt` leaves the model inside: `Some(Emits::Reasoning)` its thought,
+    /// `Some(Emits::Content)` an answer the prompt opened itself, `None` neither.
     pub fn left_inside(&self, prompt: &str) -> Option<Emits> {
         let state = self.prompt_state(prompt);
         if self.emits(state) == Emits::Reasoning {
@@ -1331,11 +1067,7 @@ impl Format {
     }
 
     /// The grammar of a JSON answer following `schema` on a prompt that opened the answer itself
-    /// ([`Self::answer_opened`]): the schema, then the answer's close and the end of the turn as
-    /// [`Self::answer_grammar`] ends it, with no way in, which the prompt wrote, and no thought,
-    /// which the model is past; the schema alone where the answer ends at the model's stop and
-    /// the layout writes nothing after it. `None` for a table whose answer is no region of its
-    /// own, which no prompt opens.
+    /// ([`Self::answer_opened`]): the schema, then the answer's close and the turn's end.
     pub fn opened_answer_grammar(&self, schema: &Arc<Value>) -> Option<Grammar> {
         let content = self.answer_state().filter(|&state| state != 0)?;
         let answer = Grammar::JsonSchema {
@@ -1353,34 +1085,10 @@ impl Format {
         }))
     }
 
-    /// `body` after what the model writes before it. With the prompt's thought open, the prefix
-    /// for a tag that takes one (`prefixed`, [`Self::after_the_thought`]), and nothing for a tag
-    /// whose ways in close the thought themselves, when the engine does not say where it starts
-    /// the grammar (the prefix of a call the request owes, `owed`, takes the thought's close
-    /// behind its text, once or not at all, and no text after it); nothing either way for one
-    /// that starts after its reasoning parser, and the
-    /// thought closed by its own marker either way for one that starts at the first token
-    /// ([`Self::after_the_closed_thought`]). With the thought not open, the thought itself
-    /// where the table writes one before every call and answer ([`Format::thinks_first`]): the
-    /// thought's opener, its text, which writes none of the table's terminals nor the call
-    /// syntax's inner tags, and its close; `None` when the thought does not open from the turn's
-    /// own state, where the output starts, and close back there. A table that leaves the thought
-    /// to the model, the turn's own state opening it and closing an empty one, admits it first,
-    /// but for a call the request forces (`owed`) on a prompt that closed the thought itself,
-    /// which starts at once ([`Self::thought_the_model_may_write_first`]); one that does neither
-    /// has nothing before `body` but, where the grammar starts after the thought's close, `after`.
-    ///
-    /// `after` is what the template writes after the thought's close, before what comes next
-    /// ([`Message::after`]), where the tag writes the close or starts right after it: after the
-    /// gate of an engine's reasoning parser, after the prompt's closed thought, and after the
-    /// thought a free-text prefix or a tag of the thought wrote. The tag then begins as the
-    /// template does there (Seed-OSS's newline before a call), and its first text is not the
-    /// call's marker: an engine that holds the grammar back until the thought ends, and takes a
-    /// call marker the model writes inside its thought as that end, cannot start the forced call
-    /// there when the tag cannot start with the marker. Empty where the table has no layout, or
-    /// the caller writes `after` itself (an answer's tag). Where the prompt closed the thought
-    /// itself and wrote `after` (`thought_closed`: a request with thinking switched off), the tag
-    /// owes it on no start ([`Self::thought_the_model_may_write_first`]).
+    /// `after` is what the template writes after the thought's close ([`Message::after`]), which
+    /// the tag writes wherever it writes the close or starts right after it, so it begins as the
+    /// template does there. Empty where the table has no layout or the caller writes it itself (an
+    /// answer's tag); owed on no start where the prompt closed the thought and wrote it.
     #[expect(
         clippy::too_many_arguments,
         reason = "the body, whether the request owes it, and where the prompt and the engine \
@@ -1398,12 +1106,8 @@ impl Format {
     ) -> Option<Grammar> {
         if reasoning_open {
             return match start {
-                // The engine starts the grammar where the thought's close left it: nothing of
-                // the thought precedes `body` but what the template writes after the close, as
-                // at the engine's own server.
                 GrammarStart::AfterReasoning => Some(after_the_close(after, body)),
-                // The engine runs the grammar from the first token, the model inside its thought:
-                // the thought, closed by its own marker, comes first whether or not the tag takes
+                // The thought, closed by its own marker, comes first whether or not the tag takes
                 // a prefix, else the engine would force the tag's first text (a way in restating
                 // the close, or the body itself) before the model has thought.
                 GrammarStart::FirstToken => self.after_the_closed_thought(body, after),
@@ -1445,36 +1149,16 @@ impl Format {
         ]))
     }
 
-    /// What the table's layout writes before a region's opener and after its close, for the
-    /// region `which` picks (a thought or an answer); nothing for a table without one.
     fn around(&self, which: impl Fn(&Layout) -> Option<&Message>) -> (&str, &str) {
         self.layout()
             .and_then(which)
             .map_or(("", ""), |message| (&*message.before, &*message.after))
     }
 
-    /// `body` after the prefix a prompt's open thought takes: free text that can write none of the
-    /// table's terminals but the thought's own, nor the call syntax's inner tags, with nothing
-    /// owed at its end, then `after` ([`Self::led`]). Before a call the request owes (`owed`),
-    /// the text cannot write the thought's close: the close follows the text once or not at
-    /// all, and `after` and `body` follow at once, a block's way in that would restate the
-    /// close starting behind it ([`Self::ways_into_block`]). So an engine that starts at the
-    /// first token gets no prose between the close the model writes and the call, and one that
-    /// starts after its reasoning parser, which has consumed the close, reads the text it read
-    /// before. A table without a thought has no prefix,
-    /// and gives `body` as it is; a thought that closes only into the block has no prefix, its
-    /// close being its own way in, and gives `None`; one that closes into the text after it takes
-    /// the prefix with that close as its own ([`Self::thought_markers`]).
     fn after_the_thought(&self, body: Grammar, after: &str, owed: bool) -> Option<Grammar> {
         let Some(reasoning) = self.state_emitting(Emits::Reasoning) else {
             return Some(body);
         };
-        // The thought's own markers stay writable, its closes only where no call is owed (before
-        // an owed call they leave the text, below): the model closes its thought inside the
-        // prefix where the engine applies the grammar from the first token, and an engine that
-        // runs a reasoning parser has consumed them before the grammar starts. They are its
-        // opener and every close the model writes for it, since the model writes the one its
-        // chat template renders, whichever the tags would write.
         let (open, closes) = self.thought_markers(reasoning)?;
         let own: Vec<&str> = std::iter::once(open)
             .chain(closes.iter().copied())
@@ -1482,7 +1166,8 @@ impl Format {
         let mut excludes = self.excluded_but(&own);
         let mut elements = Vec::with_capacity(4);
         if owed {
-            // The close leaves the text and stands behind it, written or not.
+            // Before an owed call the text cannot write the close: it follows once or not at all,
+            // so no prose stands between the close the model writes and the call.
             excludes.extend(closes.iter().map(|close| (*close).to_string()));
             let close = match closes.as_slice() {
                 [close] => Grammar::ConstString((*close).to_string()),
@@ -1502,13 +1187,9 @@ impl Format {
         Some(Grammar::Sequence(elements))
     }
 
-    /// `body` after the prompt's open thought, for an engine that starts the grammar at the
-    /// first token: the thought's text, which writes none of the table's terminals, ends at one
-    /// of the thought's closes, and `after` and `body` follow at once ([`Self::led`]), so the
-    /// engine neither forces `body` into the thought nor lets free text run on after the close.
-    /// A table without a thought has no prefix, and gives `body` as it is; a thought that closes
-    /// only into the block has no prefix, its close being its own way in, and gives `None`
-    /// ([`Self::thought_markers`]).
+    /// For an engine that starts the grammar at the first token: the thought ends at one of its
+    /// closes and `after` and `body` follow at once, so the engine neither forces `body` into the
+    /// thought nor lets free text run on after the close.
     fn after_the_closed_thought(&self, body: Grammar, after: &str) -> Option<Grammar> {
         let Some(reasoning) = self.state_emitting(Emits::Reasoning) else {
             return Some(body);
@@ -1527,15 +1208,6 @@ impl Format {
         Some(Grammar::Sequence(elements))
     }
 
-    /// The thought's opener and the closes the model writes for it. Where the thought closes
-    /// back to where it opened, the region's opener and every row back there (other than the
-    /// turn's end and a stop); where it closes into a state outside the calls instead, as
-    /// MiniMax M3's closes into the text after it, the opener of the row into it from the turn's
-    /// own state and those closes, the one the table's layout names first. `None` for a thought
-    /// that closes only into the block: its close is its own way in, not a marker the text before
-    /// the calls could write. A row that says another body's kind inside the thought
-    /// ([`Self::is_kind_switch`]: Inkling's answer marker inside its thought) is no close: the
-    /// thought's message closes where it did, and the tags keep that close.
     fn thought_markers(&self, reasoning: usize) -> Option<(&str, Vec<&str>)> {
         let turn_close = self.turn_close();
         let closes_to = |within: &dyn Fn(usize) -> bool| -> Vec<&str> {
@@ -1575,43 +1247,6 @@ impl Format {
         Some((self.terminal_text(open), closes))
     }
 
-    /// `body` after what the model writes first when the template leaves the thought to it, which
-    /// the table says with two rows from the turn's own state, where the output starts: one on the
-    /// thought's opener and one on its close, the model writing the thought or closing an empty
-    /// one (MiniMax M3). The tag then admits the thought (its opener, its text free of the table's
-    /// terminals and the call syntax's inner tags, and its close), or the bare close, or nothing
-    /// at all, before `body`, `after` following the thought or the close ([`Self::led`]), and
-    /// once before `body` after the gate of the engine's reasoning parser, which has read one of
-    /// the two: a forced call is written at once, and without this the tag would take the thought
-    /// away. A table
-    /// whose prompt opens the thought has only the opener's row there, if that, and adds nothing.
-    /// A prompt with no marker is the template's adaptive default: the tag admits the thought
-    /// there, before a forced call and an answer too. A prompt that ends with the thought's
-    /// close is a request with thinking switched off, the template closing the thought in the
-    /// model's place (`thought_closed`, [`Format::thought_closed`]): a call the request forces
-    /// (`owed`) then starts at once, the tag holding no thought and no second close, since a
-    /// model offered the thought again may never leave it, and then spends its tokens there and
-    /// never writes the call. The `auto` tag admits the thought, or a second close, there too,
-    /// and an answer that writes one with thinking off reads back as content, as the legacy
-    /// parser's tag has it. A JSON answer's grammar takes no closed reading
-    /// (`Format::answer_grammar_for`): asked as on a prompt with no marker its tag admits them
-    /// too, and a caller that read the prompt closed asks it as after the thought
-    /// (`reasoning_open` with `GrammarStart::AfterReasoning`) and gets the schema alone.
-    ///
-    /// A table with the opener's row alone (Seed-OSS, whose template writes no empty thought)
-    /// leaves the thought to the model too, and where its grammar starts is the engine's: after
-    /// the gate of the engine's reasoning parser, which has read the thought the model wrote, or
-    /// after the thought the prompt closed, `after` and then `body`, as the template writes them
-    /// after the close; at the first token, and where the engine does not say (the grammar may
-    /// then start at the turn's own start, where nothing stands after a close), `body` at once,
-    /// as before.
-    ///
-    /// Where the prompt closed the thought itself and wrote `after` (`thought_closed`: a request
-    /// with thinking switched off, whose generation prompt ends with the close and the template's
-    /// text after it), nothing is owed before `body` on any start, or the tag would write that
-    /// text a second time; a thought or a close the model writes anyway carries its own `after`,
-    /// as where the engine does not say. A prompt that ends with the bare close (GLM 4.6's
-    /// `<think></think>`) has not written it, and the tag still does.
     fn thought_the_model_may_write_first(
         &self,
         body: Grammar,
@@ -1640,11 +1275,6 @@ impl Format {
         };
         let thought = Grammar::Tag(Tag::new(open, text, close));
         let bare = Grammar::ConstString(close.to_string());
-        // After the gate of the engine's reasoning parser, which has read the thought or the bare
-        // close, `after` is owed once before `body`, whichever of the two the engine read; the
-        // thought or the close the tag still admits there would be a second one. Elsewhere, and
-        // where the prompt wrote `after` after the thought it closed, each of the two carries
-        // `after`, and nothing is owed where the model writes neither.
         let gated = start == GrammarStart::AfterReasoning && !thought_closed;
         let first = if after.is_empty() || gated {
             Grammar::Or(vec![thought, bare])
@@ -1663,13 +1293,6 @@ impl Format {
         Grammar::Sequence(elements)
     }
 
-    /// The thought's close where the template leaves the thought to the model, which the table
-    /// says with two rows from the turn's own state, where the output starts: one on the
-    /// thought's opener and one on its close, the model writing the thought or closing an empty
-    /// one (MiniMax M3). A prompt that ends with it closed the thought in the model's place
-    /// ([`Format::thought_closed`]). `None` for a table that writes the thought before every
-    /// call and answer ([`Format::thinks_first`]), one whose turn start has the opener's row
-    /// alone, and one without a thought.
     pub(crate) fn close_left_to_the_model(&self) -> Option<&str> {
         if self.writes_thought_first() {
             return None;
@@ -1678,18 +1301,11 @@ impl Format {
         self.closes_from_the_turn_start(close).then_some(close)
     }
 
-    /// Whether a row from the turn's own state, where the output starts, stands on `close`, the
-    /// thought's close: the model may close an empty thought itself.
     fn closes_from_the_turn_start(&self, close: &str) -> bool {
         self.transitions()
             .any(|(source, on, _)| source == 0 && self.terminal_text(on) == close)
     }
 
-    /// Whether `prompt` ends with the close of a thought the template leaves to the model
-    /// ([`Self::close_left_to_the_model`]). The prompt's end is held against the rows of the
-    /// turn's own state first, which allocates nothing and finds no row for nearly every prompt:
-    /// only a prompt that ends with a terminal of such a row pays the walk of the thought's rows
-    /// that says whether that terminal is the thought's close.
     pub(crate) fn ends_with_the_close_left_to_the_model(&self, prompt: &str) -> bool {
         self.transitions()
             .any(|(source, on, _)| source == 0 && prompt.ends_with(self.terminal_text(on)))
@@ -1698,14 +1314,6 @@ impl Format {
                 .is_some_and(|close| prompt.ends_with(close))
     }
 
-    /// The thought where it is a message of its own, as Inkling's: it opens from the turn's own
-    /// state, and its close leaves the engine between the template's messages instead of back
-    /// where it opened ([`Self::close_of`]'s second case), from where rows lead back to the turn's
-    /// own state, where the next message says what it is. The grammar of that thought written
-    /// first and closed, the next message opened: the thought's opener, text that writes none of
-    /// the table's terminals nor the call syntax's tags, its close with what the layout writes
-    /// after a thought, and the rows back. `None` for every other table: a thought that closes
-    /// back where it opened (ChatML's), into the text after it (MiniMax M3's), or no thought.
     fn thought_message(&self) -> Option<Grammar> {
         let reasoning = self.state_emitting(Emits::Reasoning)?;
         let written = self.written_close(reasoning);
@@ -1736,12 +1344,9 @@ impl Format {
         )))
     }
 
-    /// What free text before a tag may not write: the table's terminals, but `kept` and those
-    /// written inside one of them (a kept close `<e></t>` holds the terminal `<e>`, and free text
-    /// that excluded `<e>` could never write the close), and the call syntax's inner tags. The
-    /// named-arguments marker is not among them: it stands only after the call's opener, a
-    /// terminal the text cannot write, and in one table it is ordinary text (DeepSeek V3's fence),
-    /// which a thought may well hold.
+    /// A terminal inside a kept text stays writable: free text excluding the terminal `<e>` could
+    /// never write a kept `<e></t>`. The named-arguments marker is not excluded: it stands only
+    /// after the call's opener, and in DeepSeek V3 it is ordinary text a thought may hold.
     fn excluded_but(&self, kept: &[&str]) -> Vec<String> {
         let mut excludes: Vec<String> = self
             .terminal_texts()
@@ -1756,10 +1361,6 @@ impl Format {
         excludes
     }
 
-    /// `grammar` with every marker that is one token ([`Format::marker_tokens`]) written as that
-    /// token where it stands in a constant string: inside a tag's content and between tags. A
-    /// tag's begin and end, its triggers, a separator and the texts free text excludes stay
-    /// strings, as the engines take them. Without such markers, `grammar` as it is.
     fn bounded(&self, grammar: Grammar) -> Grammar {
         let tokens = self.marker_token_texts();
         if tokens.is_empty() {
@@ -1768,16 +1369,12 @@ impl Format {
         bound(grammar, tokens)
     }
 
-    /// The text the table drops wherever it stands, which the template writes before every tag
-    /// (MiniMax M3's separator), or nothing for a table without one.
     fn separator(&self) -> &str {
         (0..self.terminal_texts().count())
             .find(|&index| self.ignored(index))
             .map_or("", |index| self.terminal_text(index))
     }
 
-    /// The call markers the rows give: the region of the arguments state, and of the wrapper state
-    /// with a row into it when the calls sit in a block.
     fn call_markers(&self) -> Option<CallMarkers<'_>> {
         let arguments = self.state_emitting(Emits::Arguments)?;
         let is_arguments = |state: usize| self.emits(state) == Emits::Arguments;
@@ -1803,11 +1400,6 @@ impl Format {
         })
     }
 
-    /// The markers of a list a marker opens and the turn ends, the Mistral list behind
-    /// `[TOOL_CALLS]`: no row closes the arguments state, so [`Self::region`] names no region, the
-    /// close is empty, and the list's own `]` ends the tag ([`json::list_tag`]). `None` for a list
-    /// that stands alone in the turn (xLAM's, `json`'s), which no row enters: a tag for it would
-    /// write a marker the table never reads.
     fn opened_list_markers(&self) -> Option<CallMarkers<'_>> {
         let arguments = self.state_emitting(Emits::Arguments)?;
         let (_, open, _) = self
@@ -1821,9 +1413,6 @@ impl Format {
         })
     }
 
-    /// The terminals the table has a row for out of the arguments state `arguments`, in the order
-    /// of the rows, each once: what the engine takes wherever it stands inside a call, a value
-    /// included.
     fn call_exits(&self, arguments: usize) -> Vec<&str> {
         let mut exits: Vec<&str> = Vec::new();
         for (_, on, _) in self
@@ -1838,10 +1427,6 @@ impl Format {
         exits
     }
 
-    /// The ways into the block the calls sit in, or none when they sit in no block. Where the
-    /// tag's lead writes the thought's close itself ([`Self::closes_the_lead_writes`]), a way in
-    /// that restates that close is its path alone, the same way in once: the close stands in
-    /// the lead, and the block opens from where it leaves the engine.
     fn ways_into_block(&self, markers: &CallMarkers<'_>, options: Options) -> Vec<WayIn<'_>> {
         let ways = markers
             .block
@@ -1864,12 +1449,10 @@ impl Format {
         behind
     }
 
-    /// The closes of the thought the lead of the calls' tag writes itself, behind its text:
-    /// those of a call the request owes on a prompt that left the thought open, where the
-    /// engine runs the grammar from the first token ([`Self::after_the_closed_thought`]) or does
-    /// not say where it starts it ([`Self::after_the_thought`]). None on any other request (a
-    /// turn that owes no call keeps the close among the triggers of its tags), nor for a table
-    /// without a thought or one whose thought closes only into the block.
+    /// The closes of the thought the lead of the calls' tag writes itself, behind its text: those
+    /// of a call the request owes on a prompt that left the thought open, unless the engine starts
+    /// after its reasoning parser. None on any other request: a turn that owes no call keeps the
+    /// close among the triggers of its tags.
     fn closes_the_lead_writes(&self, options: Options) -> Vec<&str> {
         let led = options.at_least_one
             && options.reasoning_open
@@ -1886,29 +1469,20 @@ impl Format {
             .unwrap_or_default()
     }
 
-    /// The first state emitting `emits`.
     fn state_emitting(&self, emits: Emits) -> Option<usize> {
         (0..self.states()).find(|&state| self.emits(state) == emits)
     }
 
-    /// The state an answer is written in: the first content state whose text the template keeps,
-    /// a framing row's state (the text outside a response template's fields) being none.
     fn answer_state(&self) -> Option<usize> {
         (0..self.states())
             .find(|&state| self.emits(state) == Emits::Content && !self.is_framing(state))
     }
 
-    /// Whether a stop token closes the region `state` is: a row out of it on one, which the
-    /// model's stop takes.
     fn stopped(&self, state: usize) -> bool {
         self.transitions()
             .any(|(source, on, target)| source == state && target != state && self.stops(on))
     }
 
-    /// The states with a row into `state`, other than itself and the states `within` it, in the
-    /// order of the states: the states the region is entered from. A body's kind said again
-    /// inside another body ([`Self::is_kind_switch`]) enters no region: the engine moves between
-    /// the bodies of one message, which closes where it did.
     fn entered_from(&self, state: usize, within: impl Fn(usize) -> bool) -> Vec<usize> {
         let mut from: Vec<usize> = self
             .transitions()
@@ -1925,17 +1499,6 @@ impl Format {
         from
     }
 
-    /// The markers of the region `state` is: its close is the terminal of the row from `state`
-    /// back to a state it is entered from, other than the end of the turn and a stop token (the
-    /// model's stop ends the region there, with no text a tag could write), and its opener the
-    /// terminal of that state's row into `state`; that state is its home. The states name the
-    /// markers, not the order of the rows. Where the template closes the region more than one way,
-    /// the close is the one the table's layout names for a thought or an answer, the one its chat
-    /// template renders, and otherwise the first such row. The turn's own state, where the opener
-    /// leaves the engine, is no region: the rows back into it close the regions it holds. A kind
-    /// said again inside a body ([`Self::is_kind_switch`]) neither enters nor closes one.
-    /// `written` is the close the layout names ([`Self::written_close`]); a region of the calls
-    /// hands none, as a layout names the close of a thought or an answer alone.
     fn region(
         &self,
         state: usize,
@@ -1969,11 +1532,8 @@ impl Format {
         })
     }
 
-    /// The close the table's layout names for the region `state` is, the thought or the answer:
-    /// the terminal its chat template renders there.
     fn written_close(&self, state: usize) -> Option<&str> {
         let layout = self.layout()?;
-        // A layout that says the text between two calls alone names no close: no state is sought.
         if layout.thought.is_none() && layout.answer.is_none() {
             return None;
         }
@@ -1987,10 +1547,6 @@ impl Format {
         message?.close.as_deref()
     }
 
-    /// The ways into the block `state` is, one per state with a path into it (a row into it, or
-    /// rows through framing states), in the order of the states, the same way in once: from a
-    /// region with a close that leaves the engine where a path into the block starts, the close
-    /// and then that path; from any other state, its own path.
     fn ways_into(&self, state: usize) -> Vec<WayIn<'_>> {
         let mut ways: Vec<WayIn<'_>> = Vec::new();
         let reaching = (0..self.states()).filter(|&from| {
@@ -2007,9 +1563,6 @@ impl Format {
         ways
     }
 
-    /// The way into `state` from `from`: the close of the region `from` is, when it has one and a
-    /// path into `state` starts where the close leaves the engine, then that path; else the path
-    /// from `from` itself.
     fn way_in(&self, from: usize, state: usize) -> Option<WayIn<'_>> {
         let through_close = self.close_of(from).and_then(|(close, landing)| {
             Some(WayIn {
@@ -2025,13 +1578,6 @@ impl Format {
         })
     }
 
-    /// The close of the region `state` is, and the state it leaves the engine in: the row back to
-    /// the state the region opened from, its home ([`Self::region`]); for a region with no such
-    /// row, its row into a framing state, as a thought closes into the wrapping between the
-    /// template's messages (Inkling's message close). Neither is the end of the turn, a stop token
-    /// or a row into the calls' block, nor a kind said again inside a body
-    /// ([`Self::is_kind_switch`]), which leads into a body, not between the messages; the turn's
-    /// own state is no region and has no close.
     fn close_of(&self, state: usize) -> Option<(&str, usize)> {
         let written = self.written_close(state);
         if let Some(Region { close, home, .. }) =
@@ -2059,14 +1605,8 @@ impl Format {
             .map(|(_, on, target)| (self.terminal_text(on), target))
     }
 
-    /// The shortest path of rows from `from` to `to` through framing states alone, the terminals
-    /// in the order the model writes them; `None` when there is none. One row where `from` has a
-    /// row into `to`. The end of the turn is no step of a path, nor is a stop token: a way in that
-    /// wrote either would end the turn before the calls. Nor is a kind said again inside a body
-    /// ([`Self::is_kind_switch`]): the tags write what the template renders between the
-    /// messages, and a body reaches the next message through its close. Rows are tried in the
-    /// table's order, so of two paths of one length the one whose rows come first is taken: the
-    /// first row into `to` when there are two.
+    /// Rows are tried in the table's order, so of two paths of one length the one whose rows come
+    /// first is taken.
     fn path(&self, from: usize, to: usize) -> Option<Vec<&str>> {
         if from == to {
             return Some(Vec::new());
@@ -2106,14 +1646,6 @@ impl Format {
         None
     }
 
-    /// The rows from the state an unopened turn starts in to the turn's own state, for a table
-    /// whose unopened row names a state between the template's messages (Inkling 2's: the
-    /// template opens no turn for the model, so every generation prompt leaves the turn
-    /// unopened and the model writes the message's opener itself). The answer's tag leads with
-    /// them, and so does the tag of a call the request owes at once. `None` for a table without
-    /// the row, with no rows from its state to the turn's own,
-    /// or whose unopened turn starts in a body (DeepSeek V4's thought, which `reasoning_open`
-    /// carries).
     fn unopened_lead(&self) -> Option<String> {
         let state = self.unopened_start()?;
         if !self.between_messages(state) {
@@ -2123,24 +1655,10 @@ impl Format {
         (!rows.is_empty()).then(|| rows.concat())
     }
 
-    /// Whether `state` lies between the template's messages: its wrapping (a wrapper state), or
-    /// text the template discards (a framing row: the text outside a response template's
-    /// fields). The model writes only the markers around its messages and calls there, so a way
-    /// in may pass through it.
     fn between_messages(&self, state: usize) -> bool {
         self.emits(state) == Emits::Wrapper || self.is_framing(state)
     }
 
-    /// Whether the row `(source, on, target)` says a body's kind again inside another body rather
-    /// than close the body it stands in. In a table whose turn starts in the frame between its
-    /// messages (a message header or wrapper: Inkling's, Kimi K3's), the rows from the turn's own
-    /// state into the bodies carry the kinds' markers, and the family reads the kinds as
-    /// self-describing wherever they stand: the same marker on a row from a body into the body it
-    /// names moves the engine there, the message still closes where it did, and no tag writes
-    /// the marker inside a body ([`Self::region`], [`Self::thought_markers`]). Never in a table
-    /// whose turn starts in a body: there a row from the thought into the text is its close
-    /// (ChatML's, back where it opened; MiniMax M3's, into the text after it, which the turn's
-    /// own state closes an empty thought into as well).
     fn is_kind_switch(&self, source: usize, on: usize, target: usize) -> bool {
         let body = |state: usize| matches!(self.emits(state), Emits::Content | Emits::Reasoning);
         source != 0
@@ -2152,21 +1670,15 @@ impl Format {
                 .any(|(from, marker, to)| from == 0 && marker == on && to == target)
     }
 
-    /// Whether terminal `on` is a token the model stops on ([`Format::is_stop_token`]): the stop
-    /// decoder hides it, so a tag cannot write it, and the region it closes ends at the model's
-    /// stop.
+    /// The stop decoder hides a stop token, so a tag cannot write it.
     fn stops(&self, on: usize) -> bool {
         self.is_stop_token(self.terminal_text(on))
     }
 
-    /// Whether `state` emits a call's arguments.
     fn is_arguments(&self, state: usize) -> bool {
         self.emits(state) == Emits::Arguments
     }
 
-    /// Whether `state` is one of the calls': a call's arguments, or the block the calls sit in,
-    /// the wrapper state with a row into an arguments state. A thought or an answer is a region
-    /// outside them, so a row into the calls is no close of its own.
     fn is_call_state(&self, state: usize) -> bool {
         self.is_arguments(state)
             || self.emits(state) == Emits::Wrapper
@@ -2175,8 +1687,6 @@ impl Format {
                     .any(|(source, _, target)| source == state && self.is_arguments(target))
     }
 
-    /// The terminal that every state has a row for, each back to the turn's own state: the end of
-    /// the turn, which ends whatever is open and closes no region of its own.
     fn turn_close(&self) -> Option<usize> {
         let terminals = self.terminal_texts().count();
         (0..terminals).find(|&on| {
@@ -2187,8 +1697,6 @@ impl Format {
         })
     }
 
-    /// What the model writes to end its turn wherever it stands: the end of the turn's terminal,
-    /// or nothing for a table without one, whose turn a stop token ends.
     fn turn_end(&self) -> &str {
         self.turn_close()
             .map_or("", |close| self.terminal_text(close))
@@ -2228,10 +1736,6 @@ mod tests {
 
     #[test]
     fn glm_derives_the_gateways_tag_with_the_call_markers_out_of_its_values() {
-        // The old crate's `Glm4MoeParser::build_structural_tag`, which mirrors xgrammar's built-in
-        // `glm_4_7` tag: one trigger, a `glm_xml`-styled schema per named tool as written (a
-        // no-argument tool's `{}` included), `at_least_one` as asked. Its values exclude the two
-        // markers the table ends a call on inside a value too, which the old tag left writable.
         let schema = value!({"type": "object", "properties": {"city": {"type": "string"}}});
         let grammar = formats::glm()
             .grammar(&weather_tools(), true, false)
@@ -2249,8 +1753,6 @@ mod tests {
                 "end": "</tool_call>",
             })
         };
-        // The table says its template writes nothing between two calls: required calls stand back
-        // to back.
         assert_eq!(
             grammar.payload(),
             value!({"format": {
@@ -2272,13 +1774,6 @@ mod tests {
 
     #[test]
     fn the_reasoning_prefix_of_an_owed_call_departs_from_the_gateways_wrap_at_the_close() {
-        // Before a call the request owes, the prefix departs from the gateway's
-        // `wrap_in_reasoning_prefix(tag, Glm4MoeParser::reasoning_prefix(..))` at the close. That
-        // wrap is a sequence of free text that writes none of the call markers, with nothing owed
-        // at its end (an engine that runs a reasoning parser applies the grammar only after the
-        // model's own `</think>`, so a prefix closed by `</think>` would be owed a second time),
-        // then the tag. Here the text cannot write `</think>` either: the close follows it, once
-        // or not at all, so the tag follows a close the model writes at once.
         let grammar = formats::glm()
             .grammar(&weather_tools(), true, true)
             .expect("a grammar");
@@ -2312,8 +1807,6 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        // Nothing stands between two calls of the template, the table says: required calls stand
-        // back to back.
         assert_eq!(payload["format"]["type"], "tags_with_separator");
         assert_eq!(payload["format"]["separator"], "");
         assert_eq!(
@@ -2322,25 +1815,14 @@ mod tests {
         );
         assert_eq!(payload["format"]["tags"][0]["content"]["style"], "glm_xml");
         assert_eq!(payload["format"]["tags"][0]["end"], "</iquest_tool_call>");
-        // Ling writes the template's newlines between the tags, which the compact style does not,
-        // so its table says so and its tag is written from its own tags (the `keyed` module).
         assert_eq!(KeyedTags::LING.newlines.after_name, "\n");
     }
 
     #[test]
     fn the_prefix_excludes_each_tables_own_terminals_and_inner_tags() {
-        // No old builder wraps these two, so the derived shape is pinned here: the prefix is free
-        // text whose excludes are the table's terminals in order, the thought's own two left out,
-        // and the syntax's inner tags; nothing is owed at its end. The call is owed, so the
-        // thought's close is excluded behind them and follows the text, once or not at all: the
-        // model may close its thought where the engine runs the grammar from the first token,
-        // and the calls follow that close at once. The last element is the tag as derived
-        // without the prefix.
         let tools = weather_tools();
         for (format, excludes) in [
             (
-                // The opener spelled with the template's blank line is a terminal of the table,
-                // so it is listed with the rest; it excludes nothing the bare opener does not.
                 formats::deepseek_v4_1(),
                 value!([
                     "<｜DSML｜ calls>",
@@ -2395,8 +1877,6 @@ mod tests {
                 "{}",
                 format.name()
             );
-            // The calls come last: a table whose layout writes text after the thought's close
-            // (Qwen3's two newlines) puts it between the close and them.
             let last = wrapped["elements"]
                 .as_array()
                 .and_then(|elements| elements.last())
@@ -2407,8 +1887,6 @@ mod tests {
 
     #[test]
     fn a_table_without_a_thought_has_no_prefix_to_wrap() {
-        // Qwen 2.5 has no reasoning state: a prompt cannot leave the model inside a thought, and
-        // the tag comes back as it is, as the old registry's does when a parser has no prefix.
         let tools = weather_tools();
         let bare = formats::qwen2_5().grammar(&tools, true, false);
         assert!(bare.is_some());
@@ -2417,10 +1895,6 @@ mod tests {
 
     #[test]
     fn a_thought_that_closes_into_the_block_has_no_prefix_but_its_own_door() {
-        // A thought that closes into the calls block and nowhere else has no close of its own, so
-        // with the reasoning open the prefix path gives `None` rather than a tag the model could
-        // write inside its thought; without it the tag derives, and under XTML the thought's way
-        // in is its own row into the block, `</think>`, since that is a path the table has.
         let into_the_block = |syntax: CallSyntax| {
             Format::new("into_the_block")
                 .terminal("think_open", "<think>")
@@ -2461,10 +1935,6 @@ mod tests {
 
     #[test]
     fn a_thought_whose_home_has_no_row_into_the_block_enters_by_its_own_row() {
-        // The block is reachable from inside the thought alone and closes back into it, the shape
-        // of a model that calls tools mid-thought. The thought has a close, but content, where the
-        // close returns, has no row into the block, so `</think><calls>` would be no path the
-        // table has: the way in is the thought's own row, `<calls>`, with the thought left open.
         let mid_thought = Format::new("mid_thought")
             .terminal("think_open", "<think>")
             .terminal("think_close", "</think>")
@@ -2494,11 +1964,6 @@ mod tests {
 
     #[test]
     fn a_state_the_calls_return_to_enters_the_block_by_its_own_row() {
-        // MiniMax M3's table under XTML: the block is entered from the turn's start, from the
-        // thought and from the text after it, which the block's close returns to. None of the
-        // three is a region with a close of its own (the text's row into the block is no close,
-        // the block being one of the calls' states), so each enters by its own row, and the one
-        // row they share makes one way in.
         let tools = weather_tools();
         let as_xtml = formats::minimax_m3()
             .calls(CallSyntax::Attributed(AttributedTags::XTML))
@@ -2512,11 +1977,6 @@ mod tests {
 
     #[test]
     fn a_way_in_follows_the_framing_between_messages() {
-        // A turn of messages: `<|start|>` opens one from the wrapping between them, its kind
-        // follows, and `<|end|>` closes a thought back into the wrapping. The block is entered
-        // from a message's header alone, so the turn's start goes in by starting a message, and
-        // the thought by closing, starting the next message and entering the block: a close, a
-        // row between messages and the block's opener. The header, with its own row, keeps it.
         let messages = Format::new("messages")
             .terminal("start", "<|start|>")
             .terminal("think", "<|think|>")
@@ -2556,15 +2016,10 @@ mod tests {
             value!(["<|start|>", "<|calls|>", "<|end|>"])
         );
         assert_eq!(payload["format"]["tags"][0]["end"], "<|/calls|>");
-        // The open thought changes nothing: the tag closes it on its own way in.
         assert_eq!(
             messages.grammar(&tools, true, true),
             messages.grammar(&tools, true, false)
         );
-        // The end of the turn is no step of a way in. Here the answer closes into an aside, and
-        // the aside's rows back to the turn's state are the end of the turn, the first of them,
-        // and `<|next|>`: the answer's way in closes it and goes on by `<|next|>`, as the aside's
-        // own does, never by ending the turn.
         let aside = Format::new("aside")
             .terminal("response_open", "<|response|>")
             .terminal("response_close", "<|/response|>")
@@ -2608,9 +2063,6 @@ mod tests {
 
     #[test]
     fn a_thought_that_closes_into_its_answer_has_no_way_of_its_own() {
-        // Hy4's shape: the block is entered from content alone, and the thought closes into
-        // content, which is text, not framing; the thought has no path of its own, and the open
-        // thought takes the prefix instead, as before.
         let payload = formats::hy4()
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
@@ -2618,7 +2070,6 @@ mod tests {
         assert_eq!(begins(&payload), ["<tool_calls:opensource>"]);
     }
 
-    /// The `begin` of each way into a block, from a `triggered_tags` payload.
     fn begins(payload: &Value) -> Vec<String> {
         payload["format"]["tags"]
             .as_array()
@@ -2630,11 +2081,6 @@ mod tests {
 
     #[test]
     fn a_blocks_opener_is_the_row_from_the_state_its_close_returns_to() {
-        // The block is entered by two terminals, `<calls-from-thought>` from the thought (the
-        // first row in) and `<calls>` from content; its close returns to content, so `<calls>` is
-        // its opener, whichever row comes first, and DSML writes it as the block's opening. The
-        // way in from the thought closes it, which leaves the engine in content, so it goes on
-        // through content's door, `<calls>`, not the thought's own row.
         let two_doors = |syntax: CallSyntax| {
             Format::new("two_doors")
                 .terminal("think_open", "<think>")
@@ -2676,9 +2122,6 @@ mod tests {
 
     #[test]
     fn kimi_k3_derives_the_same_tag_whatever_the_order_of_its_rows() {
-        // Kimi K3's rows in reverse: the end of the turn is still the terminal every state's row
-        // sends back to the turn's state, the block's close is still the tools tag and not that
-        // end, and the three ways in keep the order of the states.
         let rows = [
             ("message", "think_open", "reasoning"),
             ("reasoning", "think_close", "message"),
@@ -2727,9 +2170,6 @@ mod tests {
 
     #[test]
     fn the_markers_come_from_the_states_not_from_the_order_of_the_rows() {
-        // DeepSeek V4.1's rows with the reasoning state's two exits swapped and the invoke's two
-        // exits swapped: the thought still closes back to content, and the call still closes back
-        // to the block.
         let swapped = Format::new("swapped")
             .terminal("think_open", "<think>")
             .terminal("think_close", "</think>")
@@ -2763,9 +2203,6 @@ mod tests {
 
     #[test]
     fn dsml_derives_the_v41_tag_the_gateway_hand_writes_today() {
-        // The old crate's `DeepSeekDsmlParser::build_v41_structural_tag`: the template's two
-        // newlines, the calls block, one invoke tag per named tool holding any number of parameter
-        // tags, each typed by its `string` attribute, every tag closed with the template's newline.
         let tools = vec![tool(
             "get_weather",
             None,
@@ -2825,9 +2262,6 @@ mod tests {
 
     #[test]
     fn dsml_derives_the_v4_tag_with_the_unspaced_tags() {
-        // The spelling before V4.1's, for the fixture the gateway's older `deepseek_v4` parser
-        // reads: the same shape as the V4.1 tag, every tag without the space after the sentinel
-        // and the block named `tool_calls`.
         let tools = vec![tool(
             "get_weather",
             None,
@@ -2883,8 +2317,6 @@ mod tests {
                 ],
             }})
         );
-        // With the thought open, the lead is free text, then the thought's close once or not at
-        // all (the call is owed, so the text cannot write the close), then the same block.
         let open = formats::deepseek_v4()
             .grammar(&tools, true, true)
             .expect("a grammar")
@@ -2918,8 +2350,6 @@ mod tests {
         for format in [formats::qwen3(CallSyntax::Json), formats::qwen2_5()] {
             let grammar = format.grammar(&tools, true, false).expect("a grammar");
             let payload = grammar.payload();
-            // Both tables say the newline between calls: their calls repeat, the newline allowed
-            // after each.
             assert_eq!(payload["format"]["type"], "plus");
             let tags = &payload["format"]["content"]["elements"][0]["elements"];
             let tags = tags.as_array().expect("tags");
@@ -2945,11 +2375,8 @@ mod tests {
                 .payload()
                 .to_string()
         };
-        // A required call is the list itself; with none required, prose that opens with
-        // neither bracket stands beside it.
         let (list, free) = (payload(true), payload(false));
         for tool in tools.iter().filter(|tool| !tool.function.name.is_empty()) {
-            // A tool without properties takes a JSON object there, which opens its own brace.
             let opening = format!("{{'name': '{}', 'arguments': ", tool.function.name);
             assert!(list.contains(&opening), "{list}");
             assert!(free.contains(&opening), "{free}");
@@ -2961,9 +2388,6 @@ mod tests {
 
     #[test]
     fn xlam_writes_the_list_alone_each_call_named_and_its_arguments_by_the_schema() {
-        // The recorded outputs: `[` first, `{"name": "NAME", "arguments": {...}}` with a space
-        // after each colon and comma, `, ` between calls, `]` last and nothing after it. The table
-        // has no thought, so the thought's state changes nothing.
         let tools = weather_tools();
         let payload = formats::xlam()
             .grammar(&tools, true, false)
@@ -3030,12 +2454,6 @@ mod tests {
 
     #[test]
     fn inkling_derives_the_tag_the_gateway_hand_writes_today() {
-        // The old crate's `InklingParser::build_structural_tag`: one trigger, the call marker; per
-        // named tool a tag from the marker and `{"name":"NAME","args":` to `}<|end_message|>`
-        // around the tool's schema; `at_least_one` as asked. The messages before the call (a
-        // thought, the template's empty answer, the tool's name before the marker) are free text,
-        // so the recorded thinking turn stays writable, and a call in the first message is
-        // constrained too. The same tag with the thought open.
         let tools = weather_tools();
         let payload = formats::inkling()
             .grammar(&tools, true, false)
@@ -3078,13 +2496,6 @@ mod tests {
 
     #[test]
     fn a_kind_said_again_inside_a_body_is_no_close_of_the_thought() {
-        // A table whose turn starts in the frame between its messages: the thought and the
-        // answer open from the frame on their kinds' markers and close into the space between
-        // the messages, from where the next message opens. The family reads a kind said again
-        // inside a body as the kind, so the table has the rows between the bodies too; to the
-        // derivation they are no close and no way in: the thought's markers, its close and its
-        // message are the same with the rows and without them. A thought that closes into the
-        // text after it, in a table whose turn starts in that text, keeps that close.
         let frame = |name: &str| {
             Format::new(name)
                 .terminal("thinking", "<t>")
@@ -3157,10 +2568,6 @@ mod tests {
 
     #[test]
     fn llama_nemotron_derives_one_tag_around_the_list_of_calls() {
-        // No hand-written tag to pin to: the gateway's older parsers have none for this syntax.
-        // One tag: `<TOOLCALL>` begins it, xLAM's list of the tools' calls is its content and
-        // `</TOOLCALL>` ends it. With the thought open, the tag follows a prefix of free text
-        // without the call's markers, the thought's own still writable.
         let tools = weather_tools();
         let payload = formats::llama_nemotron()
             .grammar(&tools, true, false)
@@ -3187,8 +2594,6 @@ mod tests {
         let open = formats::llama_nemotron()
             .grammar(&tools, true, true)
             .expect("a grammar");
-        // The call is owed: the thought's close leaves the text and follows it, once or not at
-        // all.
         let close = Grammar::Optional(Box::new(Grammar::ConstString("</think>".to_string())));
         assert!(matches!(
             &open,
@@ -3205,11 +2610,6 @@ mod tests {
 
     #[test]
     fn mistral_list_derives_one_tag_behind_the_marker_that_its_own_bracket_ends() {
-        // The Mistral list: `[TOOL_CALLS]` opens the region and the turn ends it, so the tag is
-        // the marker, xLAM's list of the tools' calls, and the list's own `]` as the end: the
-        // further calls make the content unbounded, and the engines refuse an unbounded content
-        // behind an empty end (`Grammar::check`). A bare list would be content to this table,
-        // which starts in content.
         let tools = weather_tools();
         let grammar = formats::mistral()
             .grammar(&tools, true, false)
@@ -3239,7 +2639,6 @@ mod tests {
                 "at_least_one": true,
             }})
         );
-        // One call: no further calls, so the content is bounded, and the `]` still ends the tag.
         let one = formats::mistral()
             .grammar_for(
                 &tools,
@@ -3257,8 +2656,6 @@ mod tests {
 
     #[test]
     fn a_tag_whose_content_may_grow_without_bound_needs_an_end() {
-        // The engines' rule: an unbounded content (a repetition, free text, tags) behind an empty
-        // end is refused; a bounded one (a JSON value, the v13 table's tags) may end with nothing.
         let object = Grammar::JsonSchema {
             schema: Arc::new(value!({"type": "object"})),
             style: None,
@@ -3294,7 +2691,6 @@ mod tests {
             Ok(())
         );
         assert_eq!(tagged(object, Bound::Text(String::new())).check(), Ok(()));
-        // The rule reaches a tag inside another's content.
         let inner = Grammar::Tag(Tag::new(
             "<i>",
             Grammar::AnyText {
@@ -3309,12 +2705,6 @@ mod tests {
 
     #[test]
     fn mistral_derives_a_tag_per_tool_from_the_opener_to_the_arguments_object() {
-        // No hand-written tag to pin to: the gateway's older `mistral` parser reads Mistral 7B
-        // v0.3's `[TOOL_CALLS][{…}]` list, another syntax. Per named tool, `[TOOL_CALLS]`, the
-        // name and `[ARGS]` begin the tag, the tool's schema is its content, and nothing ends it:
-        // the template writes no closing marker, so the object ends the tag and the next opener
-        // or the end of the turn follows. Mistral's prompt never leaves the thought open, and the
-        // tag with it open is the same tag after a prefix of free text.
         let tools = weather_tools();
         let payload = formats::mistral_v13()
             .grammar(&tools, true, false)
@@ -3329,8 +2719,6 @@ mod tests {
                 "end": "",
             })
         };
-        // The table says its template writes nothing between two calls: required calls stand back
-        // to back.
         assert_eq!(
             payload,
             value!({"format": {
@@ -3344,9 +2732,6 @@ mod tests {
                 "at_least_one": true,
             }})
         );
-        // The free text keeps the thought's opener, and the arguments marker too: `[ARGS]`
-        // opens no call without `[TOOL_CALLS]` before it, which the text cannot write. The call
-        // is owed: the thought's close leaves the text and follows it, once or not at all.
         let open = formats::mistral_v13()
             .grammar(&tools, true, true)
             .expect("a grammar");
@@ -3376,10 +2761,6 @@ mod tests {
 
     #[test]
     fn kimi_k3_derives_the_tag_the_gateway_hand_writes_today() {
-        // The old crate's `KimiK3Parser::build_structural_tag`: one tag per way into the block
-        // of calls (from the turn itself, after the thought's close, after the answer's close),
-        // each the same `plus` of an `or` of the tools' calls, closed by the block's close, with
-        // the opener and the two closes as triggers.
         let tools = weather_tools();
         let payload = formats::kimi_k3()
             .grammar(&tools, true, false)
@@ -3432,7 +2813,6 @@ mod tests {
         );
     }
 
-    /// The tag for one call to one of `tools`.
     fn one_call(
         format: &Format,
         tools: &[Tool],
@@ -3454,13 +2834,11 @@ mod tests {
             .payload()
     }
 
-    /// `payload` with `stop_after_first` set on the node at `pointer`.
     fn stopping_at(mut payload: Value, pointer: &str) -> Value {
         payload.pointer_mut(pointer).expect("the node")["stop_after_first"] = Value::Bool(true);
         payload
     }
 
-    /// `payload` with the call owed, or not, on the node at `pointer`.
     fn owed_at(mut payload: Value, pointer: &str, owed: bool) -> Value {
         payload.pointer_mut(pointer).expect("the node")["at_least_one"] = Value::Bool(owed);
         payload
@@ -3468,9 +2846,6 @@ mod tests {
 
     #[test]
     fn one_call_is_the_qwen3_tag_stopping_after_the_first() {
-        // A named function, or `parallel_tool_calls: false`: one tag per named tool, as for any
-        // number of calls, and the tags stop after the first. A stop token ends the turn, so
-        // nothing follows the call's close.
         let schema = value!({"type": "object", "properties": {"city": {"type": "string"}}});
         let per_tool = |name: &str, schema: &Value| {
             value!({
@@ -3503,11 +2878,6 @@ mod tests {
 
     #[test]
     fn one_call_stops_glm_and_gemma4_after_the_first_and_changes_nothing_else() {
-        // Each call is a tag of its own and a stop token ends the turn: the tags of a free choice,
-        // stopping after the first, with the call optional or owed and with the thought open or
-        // not (the prefix is the same). Several required calls, pinned above and in `gemma`, are
-        // not those tags: these tables say what their templates write between two calls, so
-        // those stand back to back.
         let tools = weather_tools();
         for format in [formats::glm(), formats::gemma4(), formats::iquest()] {
             for at_least_one in [true, false] {
@@ -3527,9 +2897,6 @@ mod tests {
                     .payload();
                 let calls = "/format/elements/1";
                 let stopping = stopping_at(owed_at(open, calls, at_least_one), calls);
-                // Before a call the request owes, the thought's close stands between the prefix
-                // and the tags, once or not at all: the prefix and the close of several owed
-                // calls, then those tags.
                 let expected = if at_least_one {
                     let mut owed = format
                         .grammar(&tools, true, true)
@@ -3552,9 +2919,6 @@ mod tests {
 
     #[test]
     fn one_call_in_a_block_of_invokes_is_one_invoke_then_the_blocks_close() {
-        // MiniMax M2's one block around the turn's calls and DeepSeek V4.1's: the block opens as
-        // before, holds one invoke, and closes; the invokes are tags with nothing between them,
-        // which stop after the first.
         let tools = weather_tools();
         for (format, block) in [(formats::minimax_m2(), 1), (formats::deepseek_v4_1(), 1)] {
             let many = format
@@ -3581,9 +2945,6 @@ mod tests {
             one["format"]["elements"][2]["value"],
             "</minimax:tool_call>"
         );
-        // dots3's block around each call: a tag per tool, stopping after the first. Several
-        // required calls repeat with the template's newline after each, so the tags to stop are a
-        // free choice's, the call owed.
         let dots3 = formats::dots3()
             .grammar(&tools, false, false)
             .expect("a grammar")
@@ -3596,9 +2957,6 @@ mod tests {
 
     #[test]
     fn one_call_in_kimi_k3s_block_holds_one_call_and_ends_the_turn() {
-        // Kimi K3 writes its turn's close after the block, and a tag of one call has nothing after
-        // it: each way in holds one call, not one or more, and the block's close is followed by
-        // the end of the turn.
         let tools = weather_tools();
         let many = formats::kimi_k3()
             .grammar(&tools, true, false)
@@ -3624,8 +2982,6 @@ mod tests {
 
     #[test]
     fn one_call_is_one_item_of_a_list_and_one_python_call() {
-        // xLAM's list holds one call between its brackets, and so do LFM2.5's list and Olmo 3's
-        // lines; Hy4's block and MiniMax M3's hold one call each.
         let tools = weather_tools();
         let xlam = one_call(&formats::xlam(), &tools, true, false);
         let elements = xlam["format"]["elements"].as_array().expect("the list");
@@ -3698,7 +3054,6 @@ mod tests {
         }
     }
 
-    /// The message `output` reads as under `format` after `prompt`, typed by `tools`.
     fn read(format: &Format, tools: &[Tool], prompt: &str, output: &str) -> Value {
         use crate::{
             adapt,
@@ -3760,8 +3115,6 @@ mod tests {
 
     #[test]
     fn a_one_call_tags_sample_reads_back_as_that_call() {
-        // Each table's one-call tag written out for a call to `get_weather` (the samples an engine
-        // checks against the tags): the table reads it back as that call and nothing else.
         let tools = weather_tools();
         let call = value!({
             "content": null,
@@ -3793,25 +3146,20 @@ mod tests {
         }
     }
 
-    /// A JSON answer's schema.
     fn answer_schema() -> Value {
         value!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]})
     }
 
-    /// [`answer_schema`] as a tag keeps it.
     fn shared_schema() -> Arc<Value> {
         Arc::new(answer_schema())
     }
 
-    /// The JSON answer's tag for `format`, as a payload.
     fn answer(format: &Format, reasoning_open: bool) -> Option<Value> {
         format
             .answer_grammar(&shared_schema(), reasoning_open)
             .map(|grammar| grammar.payload())
     }
 
-    /// The answer's node holds the schema its keeper gave it, not a copy: a tag builds its grammar
-    /// at every worker start and retry.
     #[test]
     fn an_answer_grammar_shares_the_schema_it_is_given() {
         fn holds(grammar: &Grammar, schema: &Arc<Value>) -> bool {
@@ -3841,9 +3189,6 @@ mod tests {
 
     #[test]
     fn a_json_answer_where_the_output_starts_in_content_is_the_schema_alone() {
-        // Qwen3, GLM, Gemma 4 and MiniMax M2 start their output in content and end their turn at
-        // a stop token: the answer is the schema and nothing else, the constraint the gateway
-        // gives a `json_schema` response today.
         let alone = value!({"format": {"type": "json_schema", "json_schema": answer_schema()}});
         for format in [
             formats::qwen3(CallSyntax::Json),
@@ -3864,12 +3209,6 @@ mod tests {
 
     #[test]
     fn with_the_thought_open_and_the_engine_silent_the_answer_is_the_schema_alone() {
-        // A forced call takes a prefix of free text with its markers excluded, so the marker the
-        // model writes can only open the tag; an answer has no marker, and free text before the
-        // schema would let the model write a fence, a note, anything, with the end of the turn
-        // masked until a whole JSON follows. So where the engine does not say where it starts
-        // the grammar, the answer is the schema alone, as after the reasoning parser's gate,
-        // while the forced call keeps its prefix.
         let alone = value!({"format": {"type": "json_schema", "json_schema": answer_schema()}});
         let tools = weather_tools();
         for format in [
@@ -3904,7 +3243,6 @@ mod tests {
                 format.name()
             );
         }
-        // A table without a thought has no prefix.
         assert_eq!(
             answer(&formats::plain(), true),
             answer(&formats::plain(), false)
@@ -3913,11 +3251,6 @@ mod tests {
 
     #[test]
     fn with_the_thought_open_and_engines_of_either_kind_the_answer_keeps_the_prefix() {
-        // The engines a request may run on name different starts: one would force the schema
-        // from the first token, inside the open thought, the other applies it after its gate,
-        // and no one tag fits both. The answer keeps the prefix a call the request does not owe
-        // takes, the thought's own markers writable so the model closes it, loosely, as before
-        // (the prefix of an owed call cannot write the close, which follows it).
         let schema = value!({"type": "json_schema", "json_schema": answer_schema()});
         let tools = weather_tools();
         for format in [
@@ -3962,10 +3295,6 @@ mod tests {
 
     #[test]
     fn no_answer_tag_begins_with_free_text() {
-        // Free text before a schema constrains nothing (the test above): whatever the table,
-        // whether the prompt left the thought open, and wherever the engine starts the grammar,
-        // an answer's tag never begins with it. Engines of either kind are the one exception,
-        // pinned above: the prefix that fits both, loosely, where no other tag does.
         use crate::formats::registry::Table;
         let first = |payload: &Value| -> Value {
             let format = &payload["format"];
@@ -4000,9 +3329,6 @@ mod tests {
 
     #[test]
     fn kimi_k3s_answer_is_its_response_region_then_the_end_of_the_turn() {
-        // The turn is regions: the answer opens the response region from the turn's own state,
-        // and closes it and the turn. The prompt opens the thought, so the answer's way in closes
-        // it first, as the block of calls' does.
         let closed = value!({"format": {
             "type": "tag",
             "begin": "<|open|>response<|sep|>",
@@ -4017,15 +3343,6 @@ mod tests {
 
     #[test]
     fn inklings_answer_is_a_text_message() {
-        // The output starts after the message's opener, where the text marker makes the message
-        // the answer, and the message's close ends it. The thought is a message of its own, so
-        // the tag admits it first, closed and the next message opened, with the text marker owed
-        // after it (the message needs its kind), and leaves the marker to the engine without the
-        // thought: one that starts the grammar after its reasoning parser has consumed the
-        // model's own marker (the parser hands over there, not at the thought's close, which ends
-        // every message), one that starts before the thought writes it. The generation prompt
-        // opens no thought; a thought a prompt left open reaches a text message only through the
-        // next message's header, which reads calls and is no framing, so it has no answer tag.
         let thought = value!({
             "type": "tag",
             "begin": "<|content_thinking|>",
@@ -4053,11 +3370,6 @@ mod tests {
 
     #[test]
     fn inklings_answer_writes_the_text_marker_outright_only_from_the_first_token() {
-        // Where the engine says it starts the grammar at the first token, the model writes the
-        // marker under the grammar, so the tag owes it with or without the thought; after a
-        // reasoning parser's gate, or where the engine does not say, the model's own marker may
-        // have been consumed before the grammar started, and the tag fits both: the marker owed
-        // after the thought, optional on its own.
         let answer_for = |start| {
             formats::inkling()
                 .answer_grammar_for(&shared_schema(), false, start)
@@ -4098,11 +3410,6 @@ mod tests {
     #[test]
     fn a_table_without_content_has_no_answer_tag_and_a_thought_closing_into_its_own_content_leads_it(
     ) {
-        // xLAM's one state reads calls, and its answer is whatever is not a list. MiniMax M3's
-        // thought closes into a content state of its own, not where it opened: as for a forced
-        // call, the answer admits the thought the model may write first; with the thought open
-        // and the engine silent on where it starts, the answer is the schema alone, as for every
-        // answer written in the turn's own state.
         assert_eq!(answer(&formats::xlam(), false), None);
         let closed = answer(&formats::minimax_m3(), false).expect("an answer tag");
         assert_eq!(closed["format"]["type"], "sequence");
@@ -4152,41 +3459,30 @@ mod tests {
         }
     }
 
-    /// A ChatML turn up to the assistant's opener, the user asking for the weather.
     const CHATML_TURN: &str =
         "<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n";
 
     #[test]
     fn the_prompts_replay_says_whether_the_thought_is_open_wherever_the_prompt_ends() {
-        // Read where the prompt ends, not by whether it ends at the opener: Qwen 3.5's generation
-        // prompt opens the thought after the opener, and with thinking off opens and closes it
-        // there, as Nemotron 3's does without the newlines; Qwen3 writes its own `<think>`.
         let qwen3_5 = formats::Table::Qwen3Tagged.format();
         assert!(qwen3_5.reasoning_open(&format!("{CHATML_TURN}<think>\n")));
         assert!(!qwen3_5.reasoning_open(&format!("{CHATML_TURN}<think>\n\n</think>\n\n")));
         assert!(!qwen3_5.reasoning_open(&format!("{CHATML_TURN}<think></think>")));
         assert!(!formats::qwen3(CallSyntax::Json).reasoning_open(CHATML_TURN));
-        // A thought quoted in an earlier turn moves nothing: the replay starts at the last opener.
         assert!(!qwen3_5.reasoning_open(
             "<|im_start|>user\nWhat is <think>?<|im_end|>\n<|im_start|>assistant\n"
         ));
-        // DeepSeek's templates open the thought after `<｜Assistant｜>`, R1's distills with a
-        // newline after it; Kimi K3's after its message tag.
         let deepseek = formats::deepseek_v4_1();
         assert!(deepseek.reasoning_open("<｜User｜>Weather in Paris?<｜Assistant｜><think>"));
         assert!(deepseek.reasoning_open("<｜User｜>Weather in Paris?<｜Assistant｜><think>\n"));
         assert!(!deepseek.reasoning_open("<｜User｜>Hi<｜Assistant｜><think>\n\n</think>\n\n"));
         assert!(formats::kimi_k3()
             .reasoning_open("<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"));
-        // A table without a thought never has one open.
         assert!(!formats::qwen2_5().reasoning_open(&format!("{CHATML_TURN}<think>\n")));
     }
 
     #[test]
     fn a_prompt_left_inside_the_thought_gets_the_prefixed_tag_not_a_refusal() {
-        // Where the replay leaves the model in its thought, the forced call follows the prefix,
-        // so the model finishes its thought first, and the JSON answer is the schema alone, the
-        // engine's own constraint; neither is refused.
         let tools = weather_tools();
         let prompt = format!("{CHATML_TURN}<think>\n");
         for table in [formats::Table::Qwen3Tagged, formats::Table::Qwen3] {
@@ -4224,12 +3520,6 @@ mod tests {
 
     #[test]
     fn where_the_engine_starts_the_grammar_decides_what_precedes_the_answer_and_the_calls() {
-        // DeepSeek V4's template leaves the model inside its thought. An engine that does not say
-        // where it starts gets the prefix of free text, the thought's own markers writable and
-        // nothing owed at its end; one that starts after its reasoning parser has seen the close
-        // gets the schema alone and the bare block of calls, as its own server forces them; one
-        // that starts at the first token gets the thought as a tag closed by `</think>` and then
-        // the schema or the calls, so free text cannot run on after the close.
         let format = formats::deepseek_v4();
         let reasoning_open =
             format.reasoning_open("<｜User｜>Weather in Paris?<｜Assistant｜><think>");
@@ -4257,9 +3547,6 @@ mod tests {
                 .expect("a tag")
                 .payload()
         };
-        // Where the engine does not say where it starts, the answer is the schema alone, as
-        // after the gate: a free-text prefix would let the answer run on unconstrained, where a
-        // forced call's prefix still takes it, its markers excluded from the free text.
         assert_eq!(
             answer_for(GrammarStart::Unknown),
             value!({"format": schema}),
@@ -4274,7 +3561,6 @@ mod tests {
             value!({"format": schema}),
             "after the reasoning parser's gate the schema stands alone"
         );
-        // The bare block at the gate: its opener first, no free text before it.
         let bare = calls_for(GrammarStart::AfterReasoning);
         assert_eq!(
             bare["format"]["elements"][0]["type"], "const_string",
@@ -4308,10 +3594,6 @@ mod tests {
             first_calls["format"]["elements"][1], bare["format"],
             "the calls after the closed thought are the bare block"
         );
-        // A table whose answer is a region of its own (Kimi K3's response) enters it from the
-        // thought with the thought's close first; after the gate the engine has consumed that
-        // close, and the tag starts with the way into the answer, so the model is not made to
-        // spell the close into its answer.
         let kimi = formats::kimi_k3();
         let prompt = "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>";
         assert!(kimi.reasoning_open(prompt));
@@ -4330,10 +3612,6 @@ mod tests {
         assert_eq!(gated_begin, &begin[close.len()..]);
         assert_eq!(gated["format"]["content"], unknown["format"]["content"]);
         assert_eq!(gated["format"]["end"], unknown["format"]["end"]);
-        // From the first token the engine runs the grammar with the model inside its thought:
-        // the thought, closed by its own marker, comes first, and the answer's tag follows as it
-        // does after the gate, the close consumed, so the model thinks before it answers and is
-        // not made to spell the close.
         let first = kimi
             .answer_grammar_for(&shared_schema(), true, GrammarStart::FirstToken)
             .expect("an answer")
@@ -4343,9 +3621,6 @@ mod tests {
         assert_eq!(first["format"]["elements"][0]["begin"], "");
         assert_eq!(first["format"]["elements"][0]["end"], close);
         assert_eq!(first["format"]["elements"][1], gated["format"]);
-        // The forced calls the same way: Kimi K3's block has its own ways in, so the tag takes no
-        // prefix when the engine does not say or starts after the gate, and the closed thought
-        // still leads it from the first token.
         let calls_for = |start| {
             kimi.grammar_for(
                 &tools,
@@ -4372,7 +3647,6 @@ mod tests {
             first_calls["format"]["elements"][1],
             unknown_calls["format"]
         );
-        // A table whose turn closes the thought itself takes no prefix, whatever the start.
         let closed = formats::minimax_m3();
         assert!(!closed.reasoning_open("]~b]ai\n"));
         for start in [
@@ -4390,8 +3664,6 @@ mod tests {
 
     #[test]
     fn the_replay_agrees_with_where_the_engine_starts_the_output() {
-        // The engine replays the same walk: the output is reasoning exactly where the replay says
-        // the thought is open.
         for (format, prompt) in [
             (
                 formats::Table::Qwen3Tagged.format(),
@@ -4422,14 +3694,10 @@ mod tests {
         }
     }
 
-    /// A table whose template writes a thought before every call and answer: `<think>` blocks
-    /// and `<tool_call>` blocks of JSON calls, everything else content, the turn's thought first.
     fn thinking_first() -> Format {
         qwen3_rows().thinks_first()
     }
 
-    /// Qwen3's rows alone: neither the property nor the registry table's layout (whose newlines
-    /// after the thought's close would stand before the calls), as a control.
     fn qwen3_rows() -> Format {
         Format::new("qwen3_rows")
             .terminal("think_open", "<think>")
@@ -4446,7 +3714,6 @@ mod tests {
             .calls(CallSyntax::Json)
     }
 
-    /// The thought a table that thinks first writes before a tag, as a payload node.
     fn thought_node(excludes: Value) -> Value {
         value!({
             "type": "tag",
@@ -4458,11 +3725,6 @@ mod tests {
 
     #[test]
     fn a_table_that_thinks_first_writes_the_thought_before_the_call() {
-        // The template writes a thought before every call, so the forced call's tag does too
-        // when the prompt has not opened it: the thought's opener, text that writes no marker, its
-        // close, then the call the table's syntax writes. With the thought open, the prefix as for
-        // any table; nothing is owed there, as an engine that runs a reasoning parser has read the
-        // thought's close before the grammar starts.
         let tools = weather_tools();
         let format = thinking_first();
         let excludes = value!(["<think>", "</think>", "<tool_call>", "</tool_call>"]);
@@ -4494,7 +3756,6 @@ mod tests {
             format.grammar(&tools, true, true),
             plain.grammar(&tools, true, true)
         );
-        // The same rows without the property give the tag alone.
         assert_eq!(
             plain
                 .grammar(&tools, true, false)
@@ -4506,8 +3767,6 @@ mod tests {
 
     #[test]
     fn a_table_that_thinks_first_writes_the_thought_before_the_answer() {
-        // The answer where the output starts in content: the thought, then the schema. With the
-        // thought open, the prefix and the schema, as for any table.
         let format = thinking_first();
         let schema = value!({"type": "json_schema", "json_schema": answer_schema()});
         assert_eq!(
@@ -4525,9 +3784,6 @@ mod tests {
 
     #[test]
     fn a_turn_of_regions_that_thinks_first_closes_the_thought_then_goes_in() {
-        // Kimi K3's regions, thinking first: the thought is written whole, and the block of
-        // calls and the answer are entered from where its close leaves the engine, the turn's
-        // own state, as Kimi K3's prompt does not open the thought here.
         let tools = weather_tools();
         let format = formats::kimi_k3().thinks_first();
         let calls = format
@@ -4555,7 +3811,6 @@ mod tests {
             answer["format"]["elements"][1]["begin"],
             "<|open|>response<|sep|>"
         );
-        // With the prompt's thought open, Kimi K3's tags as they are.
         assert_eq!(
             format.grammar(&tools, true, true),
             formats::kimi_k3().grammar(&tools, true, true)
@@ -4564,9 +3819,6 @@ mod tests {
 
     #[test]
     fn a_thought_written_first_opens_where_the_output_starts() {
-        // The thought opens from a message's header, not from the turn's own state where the
-        // output starts: no lead the table has writes it first there, so the tags give `None`
-        // rather than a thought the model could not open.
         let tools = weather_tools();
         let headed = Format::new("headed")
             .terminal("start", "<|start|>")
@@ -4603,16 +3855,6 @@ mod tests {
 
     #[test]
     fn a_forced_call_after_the_thoughts_close_begins_with_what_the_template_writes_there() {
-        // Seed-OSS's template writes a newline after the thought's close before every call, and
-        // its table carries that part of its layout. Where the grammar starts after the close
-        // (after the gate of the engine's reasoning parser, with the prompt's thought closed or
-        // open; after the thought a free-text prefix or a tag of the thought wrote), the calls'
-        // tag begins with it, so the call's marker is not the grammar's first text: an engine
-        // that takes a marker the model rehearses inside its thought for the thought's end cannot
-        // start the forced call there once the marker cannot start the grammar (smg-lab #845).
-        // With the thought closed, at the first token or where the engine does not say (the
-        // grammar may then start at the turn's own start), the calls at once, as before; an
-        // answer's tag keeps the schema alone; a table without a layout is as it was.
         let tools = weather_tools();
         let format = formats::seed_oss();
         let calls_for = |reasoning_open, start| {
@@ -4666,8 +3908,6 @@ mod tests {
         );
         assert_eq!(unknown["format"]["elements"][2], newline);
         assert_eq!(unknown["format"]["elements"][3], *calls);
-        // The tag for any number of calls the same way, and the `auto` tag (no call owed). Several
-        // required calls repeat with the newline the table says between two, and no other text.
         for (at_least_one, one_call, calls) in [
             (true, false, "plus"),
             (false, false, "triggered_tags"),
@@ -4689,7 +3929,6 @@ mod tests {
             assert_eq!(tag["format"]["elements"][0], newline, "{tag}");
             assert_eq!(tag["format"]["elements"][1]["type"], calls);
         }
-        // The answer: the schema alone after the gate, the engine's own constraint.
         for start in [
             GrammarStart::Unknown,
             GrammarStart::AfterReasoning,
@@ -4704,10 +3943,6 @@ mod tests {
                 "{start:?}: {answer}"
             );
         }
-        // A table that leaves the thought to the model with a bare-close row (MiniMax M3's rows)
-        // and a layout: the thought or the bare close carry the after-text where the model writes
-        // them, and after the gate, which has read one of the two, the after-text stands once
-        // before the calls.
         let left = formats::minimax_m3().with_layout(Layout {
             thought: Some(Message {
                 before: "".into(),
@@ -4757,7 +3992,6 @@ mod tests {
             gated["format"]["elements"][2],
             unknown["format"]["elements"][1]
         );
-        // Without a layout the shape is the one it was, whatever the start.
         for start in [
             GrammarStart::Unknown,
             GrammarStart::AfterReasoning,
@@ -4778,7 +4012,6 @@ mod tests {
                 "{start:?}"
             );
         }
-        // A table without a layout: the calls at once at every start, as before.
         let plain = qwen3_rows();
         for start in [
             GrammarStart::Unknown,
@@ -4804,11 +4037,6 @@ mod tests {
 
     #[test]
     fn a_thought_the_model_may_write_first_is_admitted_before_a_forced_call() {
-        // MiniMax M3 leaves the thought to the model: a row from the turn's start opens it and
-        // another closes an empty one. A forced call, written at once, would take the thought
-        // away, so the tag admits the thought, or the bare close, or nothing, before the block.
-        // A table whose prompt opens the thought (GLM) adds nothing; neither does the open thought,
-        // whose prefix the tag takes instead.
         let tools = weather_tools();
         let closed = formats::minimax_m3()
             .grammar(&tools, true, false)
@@ -4854,7 +4082,6 @@ mod tests {
         assert_eq!(glm["format"]["type"], "tags_with_separator");
     }
 
-    /// The four places an engine may start a grammar at.
     const STARTS: [GrammarStart; 4] = [
         GrammarStart::Unknown,
         GrammarStart::Either,
@@ -4862,8 +4089,6 @@ mod tests {
         GrammarStart::FirstToken,
     ];
 
-    /// What MiniMax M3's tags admit first where the thought is the model's: the thought, or the
-    /// bare close of an empty one, or nothing.
     fn the_thought_the_model_may_write() -> Value {
         value!({
             "type": "optional",
@@ -4884,9 +4109,6 @@ mod tests {
 
     #[test]
     fn a_prompt_that_ends_with_the_close_reads_closed_where_the_thought_is_the_models() {
-        // MiniMax M3's template leaves the thought to the model and writes nothing after the
-        // close: a generation prompt that ends with the close (thinking switched off) closed the
-        // thought in the model's place. One with no marker did not, nor did one that opened it.
         let format = formats::minimax_m3();
         let turn = "]~b]user\nhi[e~[\n]~b]ai\n";
         let closed = format!("{turn}</mm:think>");
@@ -4901,9 +4123,6 @@ mod tests {
 
     #[test]
     fn a_forced_call_starts_at_once_on_a_prompt_that_closed_the_thought() {
-        // The prompt closed the thought in the model's place: a forced call, named or required,
-        // is the block alone on every start, with no thought and no second close before it. A
-        // tag that offered the thought again could hold the model there until its tokens ran out.
         let tools = weather_tools();
         let format = formats::minimax_m3();
         for start in STARTS {
@@ -4939,10 +4158,6 @@ mod tests {
 
     #[test]
     fn a_forced_call_starts_at_once_where_the_closed_prompt_wrote_the_text_after_the_close() {
-        // The two rows of MiniMax M3 under a layout that writes a newline after the close, a
-        // table outside the registry: the rule reads the rows. The prompt that closed the
-        // thought wrote the newline too, and a forced call is the block alone on every start:
-        // the tag writes no thought, no second close and no second newline.
         let tools = weather_tools();
         let format = formats::minimax_m3().with_layout(Layout {
             thought: Some(Message {
@@ -4971,8 +4186,6 @@ mod tests {
                 .expect("a grammar")
                 .payload()
         };
-        // With no marker the thought or the bare close come first, each with its newline, and
-        // the block follows.
         let unmarked = tag(false, GrammarStart::Unknown);
         assert_eq!(unmarked["format"]["elements"][0]["type"], "optional");
         assert_eq!(
@@ -4990,11 +4203,6 @@ mod tests {
 
     #[test]
     fn a_prompt_with_no_marker_and_the_auto_tag_keep_the_thought_the_model_may_write() {
-        // The bound of the rule above. A prompt with no marker (the template's adaptive default)
-        // admits the thought before a forced call, a required one and a JSON answer, on every
-        // start. Under `auto` no call is forced, so the tag is the same whether or not the prompt
-        // closed the thought. A JSON answer's tag takes no closed reading at all: it admits the
-        // thought on a prompt that closed it as on one with no marker.
         let tools = weather_tools();
         let format = formats::minimax_m3();
         let schema = Arc::new(value!({"type": "object"}));
@@ -5040,11 +4248,6 @@ mod tests {
         }
     }
 
-    /// The reach of the rule over the whole registry: which tables leave the thought to the
-    /// model, which prompts read closed that the layout's text after the close did not say so
-    /// of, and which tags the closed reading changes. The rule is by rows; the table is named
-    /// here as a gate on purpose: a table registered with the two rows changes its forced call
-    /// with them, and whoever adds it names it here.
     #[test]
     fn only_a_forced_call_of_a_table_that_leaves_the_thought_to_the_model_starts_at_once() {
         use crate::formats::registry::Table;
@@ -5054,12 +4257,9 @@ mod tests {
         for table in Table::ALL {
             let (name, format) = (table.name(), table.format());
             let thought = format.layout().and_then(|layout| layout.thought.as_ref());
-            // What the template writes after the thought's close, and the reading that text
-            // alone gives: closed where the prompt ends with the close and the text.
             let after = format.around(|layout| layout.thought.as_ref()).1;
-            // The close of gpt-oss and of Beam ends every message of the conversation, so the
-            // close and the text after it at a prompt's end say nothing of the thought: the table
-            // reads no prompt closed (`docs/tables.md`).
+            // The close of gpt-oss and of Beam ends every message, so a prompt ending with it says
+            // nothing of the thought.
             let ends_every_message = matches!(name, "gpt_oss" | "beam");
             let by_the_layout = |prompt: &str| {
                 let close = thought.and_then(|thought| thought.close.as_deref());
@@ -5075,8 +4275,6 @@ mod tests {
             if left.is_some() {
                 leaves.push(name);
             }
-            // A prompt with no marker, one that opened the thought, and one that ends with each
-            // of the thought's closes, bare and with the layout's text after it.
             let mut prompts = vec![turn.to_string()];
             let markers = format
                 .state_emitting(Emits::Reasoning)
@@ -5092,8 +4290,6 @@ mod tests {
                 if format.thought_closed(prompt) == by_the_layout(prompt) {
                     continue;
                 }
-                // The one reading the rows of a table add: the bare close of a table that
-                // leaves the thought to the model and writes nothing after it.
                 assert!(format.thought_closed(prompt), "{name}: {prompt:?}");
                 assert!(after.is_empty(), "{name}: {prompt:?}");
                 assert!(
@@ -5125,8 +4321,6 @@ mod tests {
                     let (closed, unmarked) = (tag(true), tag(false));
                     let cell = format!("{name}, {start:?}, forced {at_least_one}, {one_call}");
                     if left.is_some() && at_least_one {
-                        // The forced call of a prompt read closed is what follows the thought
-                        // the tag of a prompt with no marker admits first: the block alone.
                         let (closed, unmarked) = (closed.expect(&cell), unmarked.expect(&cell));
                         assert_eq!(
                             unmarked["format"]["elements"][0]["type"], "optional",
@@ -5137,9 +4331,6 @@ mod tests {
                             "{cell}"
                         );
                     } else if after.is_empty() {
-                        // Nothing else reads the closed prompt where the template writes
-                        // nothing after the close: the `auto` tag of a table that leaves the
-                        // thought to the model, and every tag of a table that does not.
                         assert_eq!(closed, unmarked, "{cell}");
                     }
                 }
@@ -5151,13 +4342,10 @@ mod tests {
 
     #[test]
     fn minimax_m3_forced_call_samples_read_back_with_the_thought() {
-        // What the tag admits is what the table reads: the thought, the bare close of an empty
-        // one, or nothing, then the block with the separator before every tag.
         let tools = weather_tools();
         let block = "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">\
                      ]<]minimax[>[<city>Paris]<]minimax[>[</city>]<]minimax[>[</invoke>\n\
                      ]<]minimax[>[</tool_call>";
-        // The block without the separator before its opener, as the grammar forced it until now.
         let bare = &block["]<]minimax[>[".len()..];
         for (before, block, reasoning) in [
             (
@@ -5204,10 +4392,6 @@ mod tests {
         );
     }
 
-    /// A table spelled as a response template's fields read, on abstract tags: the text outside
-    /// every field is framing; a thought between `<t>` and `</t>`; an answer after `<a>` that
-    /// `</a>` closes, or the stop token `<s>`, whose row comes first; and calls of JSON between
-    /// `<c>` and `</c>`.
     fn framed() -> Format {
         Format::new("framed")
             .terminal("think_open", "<t>")
@@ -5235,8 +4419,6 @@ mod tests {
 
     #[test]
     fn a_framing_state_holds_no_answer_and_a_stop_token_ends_one() {
-        // The answer is the first content state the template keeps, not the framing the turn
-        // starts in; a stop token closes it, so the tag ends at the model's stop.
         let schema = answer_schema();
         let json_schema = value!({"type": "json_schema", "json_schema": schema});
         let format = framed();
@@ -5249,12 +4431,10 @@ mod tests {
                 "end": "",
             }}))
         );
-        // With the thought open, the way in is its close, then the row into the answer.
         assert_eq!(
             answer(&format, true).map(|payload| payload["format"]["begin"].clone()),
             Some(value!("</t><a>"))
         );
-        // Without the stop token, the answer's own close ends it.
         let format = Format::new("framed")
             .terminal("answer_open", "<a>")
             .terminal("answer_close", "</a>")
@@ -5275,8 +4455,6 @@ mod tests {
 
     #[test]
     fn a_regions_close_and_a_ways_step_are_never_a_stop_token() {
-        // The stop row out of the answer comes first in the table, but a tag cannot write the
-        // stop token: the region's close is the answer's own, and no path steps on the token.
         let format = framed();
         let content = format.answer_state().expect("an answer state");
         let written = format.written_close(content);
@@ -5294,12 +4472,6 @@ mod tests {
         assert!(!format.stopped(1));
     }
 
-    /// Several calls owed on a prompt that opened the answer, in a table whose calls sit in a
-    /// block: the block's close leaves the model in no answer, so the answer's close stands once
-    /// ahead and the opener of a block is the tag's one trigger, which holds a later block as
-    /// the first. With the answer's close as the one trigger, a later block was free text to
-    /// the tag and calls to the table. One call ends the turn behind its block: its tag keeps
-    /// the answer's close as its trigger.
     #[test]
     fn a_later_block_of_calls_owed_from_inside_the_answer_is_held_by_the_tag() {
         use crate::formats::registry::Table;
@@ -5351,15 +4523,9 @@ mod tests {
         assert_eq!(reached, ["kimi_k3"]);
     }
 
-    /// A call the request owes on a prompt that opened the answer, over the whole registry. A
-    /// table with no answer region has no opened tag. Each table with one knows a turn that
-    /// replays into the answer; there its opened tag passes its own check, for one call and for
-    /// several, and the reader, from inside the answer, reads a text the tag admits as the owed
-    /// call with no answer text.
     #[test]
     fn a_call_owed_on_a_prompt_that_opened_the_answer_is_read_from_inside_it() {
         use crate::{engine::Engine, formats::registry::Table, testing};
-        // One text a tag admits: the first choice at every node.
         fn sample(node: &Value) -> String {
             let text = |key: &str| node[key].as_str().unwrap_or_default().to_string();
             let each = |key: &str| -> Vec<String> {
@@ -5381,7 +4547,6 @@ mod tests {
                 "json_schema" => "{\"city\":\"Paris\"}".to_string(),
                 "any_text" | "optional" | "star" => String::new(),
                 "plus" => sample(&node["content"]),
-                // The patterns a call tag of these tables holds: a call's index, a parameter's name.
                 "regex" => match text("pattern").as_str() {
                     "[1-9][0-9]*" => "1".to_string(),
                     "[^\"]+" => "city".to_string(),
@@ -5439,14 +4604,6 @@ mod tests {
         );
     }
 
-    /// The reach of a prompt that opened the answer, over the whole registry. The tables that
-    /// write the answer in a region of its own are named here as a gate on purpose: a table
-    /// registered with such a region changes the JSON answer of a prompt that ends inside it,
-    /// and whoever adds it names it here. Each knows a turn that replays into the answer with
-    /// the way in behind it. For each, the opened grammar is the schema first and then what
-    /// ends the answer, where the grammar of a prompt that opened no answer writes the way in
-    /// again whatever the engine's start. The other side: the turn alone is not inside the
-    /// answer, and a table with no such region says no of its turns and has no opened grammar.
     #[test]
     fn a_prompt_that_opened_the_answer_owes_the_schema_and_its_end_alone() {
         use crate::formats::registry::Table;
@@ -5466,7 +4623,6 @@ mod tests {
                 continue;
             };
             regions.push(name);
-            // The way in as the grammar of a prompt that opened no answer begins.
             let way = format.way_in(0, content).expect("a way into the answer");
             let (opener, rows) = way.rows.split_last().expect("an opener");
             let before = format.around(|layout| layout.answer.as_ref()).0;
@@ -5516,7 +4672,6 @@ mod tests {
                 "beam"
             ]
         );
-        // An answer that ends at the model's stop with nothing after it: the schema alone.
         assert_eq!(alone, ["muse_spark"]);
         let kimi = formats::kimi_k3().opened_answer_grammar(&schema);
         assert_eq!(
@@ -5529,10 +4684,6 @@ mod tests {
         );
     }
 
-    /// One replay says what the prompt leaves the model inside as the two questions say it
-    /// apart, over the whole registry: each turn a table knows, alone, with the thought's opener
-    /// behind it and with the way into an answer's region behind it. All three answers are met:
-    /// a thought, an answer on each table that writes it in a region of its own, and neither.
     #[test]
     fn one_replay_says_the_thought_and_the_opened_answer_as_the_two_questions_do() {
         use crate::formats::registry::Table;
@@ -5593,9 +4744,6 @@ mod tests {
         );
     }
 
-    /// A thought that closes into framing of its own, a second marker `<n>` that leads on into
-    /// the framing the turn starts in, and the answer between `<a>` and `</a>`: the way in from
-    /// the thought is all three.
     fn two_markers() -> Format {
         Format::new("two markers")
             .terminal("think_open", "<t>")
@@ -5618,8 +4766,6 @@ mod tests {
 
     #[test]
     fn a_way_in_passes_through_the_framing_between_two_markers() {
-        // The thought closes into framing of its own, and a second marker leads on into the
-        // framing the turn starts in, from where the answer opens: the way in is all three.
         let format = two_markers();
         assert_eq!(format.validate(), Ok(()));
         assert_eq!(format.path(2, 3), Some(vec!["<n>", "<a>"]));
@@ -5635,13 +4781,6 @@ mod tests {
 
     #[test]
     fn a_layouts_text_before_an_answer_stands_before_the_terminal_that_opens_it() {
-        // The way in from the open thought is its close and two rows, `<n>` and the answer's
-        // opener `<a>`: the layout's text after a thought follows the close, and its text before
-        // an answer comes right before `<a>`, not before the first row. With the thought not
-        // open, the thought is a message of its own (it closes into the framing between the
-        // messages, and `<n>` leads back): the tag admits it first, closed and followed by `<n>`
-        // and then the way into the answer, the layout's text and `<a>`, which is owed after the
-        // thought and optional on its own.
         let format = two_markers().with_layout(Layout {
             thought: Some(Message {
                 after: "\n".into(),
@@ -5671,9 +4810,6 @@ mod tests {
         assert_eq!(closed["format"]["elements"][1]["type"], "json_schema");
     }
 
-    /// A thought the template closes two ways, `<u>` or `<e></t>`, the row on `<u>` first in the
-    /// table; `<e>` alone closes the answer; calls of JSON between `<c>` and `</c>`. The template
-    /// writes the thought before every call and answer.
     fn closed_two_ways() -> Format {
         Format::new("closed two ways")
             .terminal("think_open", "<t>")
@@ -5706,10 +4842,7 @@ mod tests {
         let thought_end = |format: &Format| {
             answer(format, false).map(|payload| payload["format"]["elements"][0]["end"].clone())
         };
-        // Without a layout that names one, the tags write the first row out of the thought.
         assert_eq!(thought_end(&format), Some(value!("<u>")));
-        // The layout names the close the chat template renders: the thought written first ends
-        // with it, and with the thought open the way into the answer starts with it.
         let format = format.with_layout(Layout {
             thought: Some(Message {
                 close: Some("<e></t>".into()),
@@ -5722,9 +4855,6 @@ mod tests {
             answer(&format, true).map(|payload| payload["format"]["begin"].clone()),
             Some(value!("<e></t><a>"))
         );
-        // With the thought open, the prefix a forced call takes can write neither of the
-        // thought's closes: one of them follows it, or none. `<e>`, which stands inside the one
-        // the template renders, stays writable, and no other marker.
         let wrapped = format
             .grammar(&weather_tools(), true, true)
             .expect("a grammar")
@@ -5740,7 +4870,6 @@ mod tests {
                 {"type": "const_string", "value": "<e></t>"},
             ]}})
         );
-        // Either close ends the thought, and `<e>` alone is the thought's text.
         let json = "{\"city\": \"Paris\"}";
         let message = read(&format, &[], "<t>", &format!("plan<e></t><a>{json}<e>"));
         assert_eq!(message["reasoning"], value!("plan"));
@@ -5752,16 +4881,13 @@ mod tests {
 
     #[test]
     fn an_answer_closed_more_than_one_way_ends_as_its_layout_says_the_template_writes_it() {
-        // `closed_two_ways` with its answer closed by `</a>` as well, the row on `<e>` first.
         let format = closed_two_ways().terminal("answer_end", "</a>");
         let format = format.transition("content", "answer_end", "outside");
         assert_eq!(format.validate(), Ok(()));
         let answer_end = |format: &Format| {
             answer(format, false).map(|payload| payload["format"]["elements"][1]["end"].clone())
         };
-        // Without a layout that names one, the answer ends with the first row out of it.
         assert_eq!(answer_end(&format), Some(value!("<e>")));
-        // The layout names the close the chat template renders, and the answer ends with it.
         let format = format.with_layout(Layout {
             answer: Some(Message {
                 close: Some("</a>".into()),
@@ -5772,7 +4898,6 @@ mod tests {
         assert_eq!(answer_end(&format), Some(value!("</a>")));
     }
 
-    /// Every node of `payload` of `kind`, depth first.
     fn nodes_of<'v>(payload: &'v Value, kind: &str, out: &mut Vec<&'v Value>) {
         match payload {
             Value::Object(map) => {
@@ -5792,8 +4917,6 @@ mod tests {
         }
     }
 
-    /// `grammar` with every token written back as its text: each constant string a marker
-    /// token cut apart joined again, so a bounded tag compares with the tag without tokens.
     fn unbound(grammar: Grammar) -> Grammar {
         let in_tag = |tag: Tag| Tag {
             content: Box::new(unbound(*tag.content)),
@@ -5850,15 +4973,9 @@ mod tests {
 
     #[test]
     fn a_marker_that_is_one_token_is_written_as_that_token_inside_a_tag() {
-        // Gemma 4's string delimiter is one token of its vocabulary: inside each call's tag,
-        // every string stands between that token, not its spelling in other tokens; the tag's
-        // begin and end, the trigger and the prefix's excludes stay text, as the engines take
-        // them. Written back as text, the tag is the one without tokens.
         let tools = weather_tools();
         let plain = formats::gemma4();
         let bounded = formats::gemma4().marker_tokens(["<|\"|>", "<|tool_call>", "<tool_call|>"]);
-        // Several required calls stand back to back (the table says its template writes nothing
-        // between two calls), so only the tag of a free choice has a trigger.
         for (at_least_one, reasoning_open, one_call, triggers) in [
             (true, false, false, Value::Null),
             (true, true, false, Value::Null),
@@ -5883,8 +5000,6 @@ mod tests {
             assert!(strings
                 .iter()
                 .all(|string| !string["value"].as_str().unwrap_or("").contains("<|\"|>")));
-            // The case with the thought open owes its call: the prefix, the thought's close,
-            // the tags.
             let tags = if reasoning_open {
                 &payload["format"]["elements"][2]
             } else {
@@ -5893,15 +5008,11 @@ mod tests {
             assert_eq!(tags["triggers"], triggers);
             assert_eq!(tags["tags"][0]["begin"], "<|tool_call>call:get_weather{");
         }
-        // The answer holds no marker, and is the same.
         assert_eq!(answer(&bounded, true), answer(&plain, true));
     }
 
     #[test]
     fn a_token_inside_a_longer_marker_is_cut_out_of_it() {
-        // DeepSeek V4.1's block opener begins with one token, `<｜DSML｜`: the opener, written
-        // before the invokes, takes that token and the rest as text; the close, which does not
-        // hold it, stays text, and the invokes' tags keep their begins and ends.
         let tools = weather_tools();
         let plain = formats::deepseek_v4_1();
         let bounded = formats::deepseek_v4_1().marker_tokens(["<｜DSML｜"]);
@@ -5927,8 +5038,6 @@ mod tests {
             payload["format"]["elements"][1]["tags"][0]["begin"],
             "<｜DSML｜ invoke name=\"get_weather\">\n"
         );
-        // Kimi K3's tags are made of its structural tokens: every argument tag inside a call
-        // writes them as tokens, and the block's ways in stay text.
         let kimi = formats::kimi_k3().marker_tokens(["<|open|>", "<|close|>", "<|sep|>"]);
         let grammar = kimi.grammar(&tools, true, true).expect("a grammar");
         assert_eq!(
@@ -5951,8 +5060,6 @@ mod tests {
 
     #[test]
     fn the_marker_tokens_are_the_tables_own_the_longest_first() {
-        // A token no marker holds is no marker's; the empty text is none; of two, the longer is
-        // tried first, so a token inside a longer one never cuts it.
         let format = formats::kimi_k3().marker_tokens([
             "<|sep|>",
             "hello",
@@ -5966,7 +5073,6 @@ mod tests {
             ["<|close|>message<|sep|>", "<|open|>", "<|sep|>"]
         );
         assert!(formats::kimi_k3().marker_token_texts().is_empty());
-        // The syntax's own tags count: Gemma 4's string delimiter is no terminal.
         assert_eq!(
             formats::gemma4()
                 .marker_tokens(["<|\"|>"])
@@ -6058,9 +5164,6 @@ mod tests {
 
     #[test]
     fn an_end_list_json_excludes_and_ebnf_write_the_engines_keys() {
-        // A tag that ends at whichever of several texts comes first, JSON whose strings leave
-        // words out (written only when there are words to leave out), JSON whose whitespace is
-        // bounded (written only when it is), and an EBNF grammar.
         let excluding = |excludes: &[&str]| Grammar::JsonSchema {
             schema: Arc::new(value!({"type": "string"})),
             style: None,
@@ -6097,8 +5200,6 @@ mod tests {
         );
     }
 
-    /// The JSON schema node of a tag, wherever it stands: the answer's, under the thought or the
-    /// rows that lead to it.
     fn json_schema_node(format: &Value) -> Option<&Value> {
         if format["type"] == "json_schema" {
             return Some(format);
@@ -6113,10 +5214,6 @@ mod tests {
 
     #[test]
     fn a_table_that_bounds_the_answers_whitespace_writes_the_bound_on_its_schema_alone() {
-        // LFM2.5's table and MiniMax M3's bound the runs of whitespace in a JSON answer, written on
-        // the answer's schema node, for every start and whether or not the prompt left the thought
-        // open, for a schema and for `json_object`'s bare object alike, and nowhere else: the
-        // calls' values are the schema's, and a table that does not bound keeps the node as it was.
         let schema =
             Arc::new(value!({"type": "object", "properties": {"city": {"type": "string"}}}));
         for table in [formats::lfm2_5(), formats::minimax_m3()] {
@@ -6164,9 +5261,6 @@ mod tests {
 
     #[test]
     fn the_payload_text_is_the_payloads_json_written_straight() {
-        // Every node, both kinds of bound, a schema with a style and with words to leave out, tags
-        // that stop after the first and tags that do not: the text written from the tree is the
-        // JSON tree's, and its length is counted alike.
         let tag = |end: Bound| {
             Tag::bounded(
                 "<t\"\n>",
@@ -6220,10 +5314,6 @@ mod tests {
         assert_eq!(grammar.payload_len(), text.len());
     }
 
-    /// Blocks back to back take the close once, before the first, only where every way in with a
-    /// close is that close and then the one way in with none: one close as the constant itself,
-    /// several as one of them. A close with rows of its own behind it, or a second way in with
-    /// no close, keeps one tag a way in.
     #[test]
     fn blocks_back_to_back_take_the_close_once_only_before_the_one_way_in_with_none() {
         let call = Grammar::ConstString("call".to_string());

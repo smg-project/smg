@@ -1,5 +1,3 @@
-//! A limit of the whole admission bounds the tenants that a full table passes uncounted.
-
 use super::*;
 
 fn enforcing(by: RateLimitBy, requests: Option<u32>) -> Limit {
@@ -10,9 +8,8 @@ fn judge(limits: &[Limit], tenant: u64) -> bool {
     super::judge(limits, true, tenant, 0, MINUTE, |_| ()).is_none()
 }
 
-/// rate-limit-tenants.md, "How a budget is counted": past the bound a new tenant
-/// passes a limit by tenant uncounted, and a limit with `shared: true` still bounds
-/// them all. Its refusal counts nothing past the bound.
+/// Past the bound a new tenant passes a limit by tenant uncounted, and a limit with `shared: true`
+/// still bounds them all.
 #[test]
 fn a_shared_limit_still_bounds_the_tenants_past_the_bound() {
     let tenants = u64::try_from(TENANTS).expect("a count that fits");

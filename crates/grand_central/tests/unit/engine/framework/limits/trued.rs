@@ -1,26 +1,19 @@
-//! Only marked token limits settle a successful end. `Charged::first` marks those that charged
-//! the request. `Charged::again` marks all applicable token limits without charging again.
-
 use std::{cell::Cell, mem::size_of};
 
 use super::*;
 
 impl<const N: usize> Counters<N> {
-    /// Uncounted passes past the bound in this tenant's shard. Zero for admission limits.
     fn uncounted_beside(&self, tenant: u64) -> u64 {
         match self {
             Self::Admission(_) => 0,
-            Self::Tenants(tenants) => tenants.shard(tenant).0.lock().past_bound,
+            Self::Tenants(tenants) => tenants.uncounted_beside(tenant),
         }
     }
 
     fn spent(&self, tenant: u64) -> Option<[f64; N]> {
         match self {
             Self::Admission(counter) => Some(counter.lock().0.spent),
-            Self::Tenants(tenants) => {
-                let shard = tenants.shard(tenant).0.lock();
-                shard.counters.get(&tenant).map(|counter| counter.spent)
-            }
+            Self::Tenants(tenants) => tenants.spent(tenant),
         }
     }
 }
@@ -33,13 +26,10 @@ impl Limit {
         }
     }
 
-    /// Total tokens spent, with the same counter selection as `Self::spent_of`.
     pub(crate) fn spent(&self, tenant: u64) -> Option<f64> {
         self.spent_of(tenant, LimitAmount::Tokens)
     }
 
-    /// Read without refilling. An admission limit has one counter. Return `None` for an absent
-    /// tenant counter or an amount the counter does not keep.
     pub(crate) fn spent_of(&self, tenant: u64, amount: LimitAmount) -> Option<f64> {
         let at = amount as usize;
         match &self.state().counters {
@@ -50,12 +40,10 @@ impl Limit {
 }
 
 impl Charged {
-    /// One bit per limit, in admission list order.
     fn limits(&self) -> u8 {
         self.marks & LIMITS
     }
 
-    /// `Again::No` has no bit of its own.
     fn made(&self) -> Again {
         let again = [Again::Sized, Again::Taking, Again::Unsized];
         let made = again.into_iter().find(|again| self.is(*again));
@@ -95,7 +83,6 @@ fn charged(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Charged {
     Charged::first(limits, 0, passed, tenant, tokens)
 }
 
-/// Settlement adjusts spend without counting the request a second time.
 #[test]
 fn a_good_end_takes_the_output_and_the_prompts_true_count_less_the_charge() {
     let limits = a_minute(1_000);
@@ -136,7 +123,6 @@ fn a_give_back_stops_at_a_full_budget() {
     );
 }
 
-/// The next request waits for the debt plus its own tokens.
 #[test]
 fn a_long_answer_leaves_a_debt_that_the_refill_pays() {
     let limits = a_minute(100);
@@ -176,7 +162,6 @@ fn a_good_end_under_the_charge_shortens_the_wait_behind_a_shares_debt() {
     );
 }
 
-/// On a first attempt, a reported prompt replaces the size estimate, even if no size was given.
 #[test]
 fn an_end_settles_by_the_counts_it_states() {
     let limits = a_minute(1_000);
@@ -200,7 +185,6 @@ fn an_end_settles_by_the_counts_it_states() {
     );
 }
 
-/// An unsized retry leaves any original prompt charge intact, even if the end reports a prompt.
 #[test]
 fn a_retry_that_states_no_size_settles_its_output_alone() {
     let limits = a_minute(1_000);
@@ -229,8 +213,6 @@ fn a_retry_that_states_no_size_settles_its_output_alone() {
     assert_eq!(limits[0].spent(NOBODY), Some(150.0));
 }
 
-/// A retry or a ticket under a new spec may see limits that never charged the request.
-/// `Again::Taking` therefore takes only the excess and cannot refund another request's tokens.
 #[test]
 fn a_word_that_takes_alone_gives_nothing_back() {
     let by_tenant = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
@@ -249,7 +231,6 @@ fn a_word_that_takes_alone_gives_nothing_back() {
     }
 }
 
-/// Without a tenant, neither the original nor the rebuilt charge marks a tenant limit.
 #[test]
 fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
     let limits = [
@@ -295,7 +276,6 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
     assert_eq!(Charged::again(&counted, 0, a, 100, false), Charged::NONE);
 }
 
-/// With no token limit marked, no limit reads the end.
 #[test]
 fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
@@ -312,7 +292,6 @@ fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
     assert!(!Charged::first(&limits, 0, passed, new, 100).any());
 }
 
-/// The returned tenant passed uncounted before the sweep freed all counters.
 fn overflowed() -> ([Limit; 1], u64) {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(60), 1.0).enforcing(true)];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
@@ -330,8 +309,6 @@ fn overflowed() -> ([Limit; 1], u64) {
     (limits, late)
 }
 
-/// Even under the issuing spec, a rebuilt ticket charge cannot refund in a shard that passed
-/// a tenant uncounted. The counter may belong to a later request. Excess usage still counts.
 #[test]
 fn a_word_made_again_gives_back_nothing_of_another_requests_charge() {
     let (limits, late) = overflowed();
@@ -369,7 +346,6 @@ fn a_shard_that_counted_every_tenant_gives_back_to_a_word_made_again() {
     assert_eq!(limits[0].spent(elsewhere), Some(15.0));
 }
 
-/// `Again::Sized` allows refunds for admission limits and in shards with no uncounted passes.
 #[test]
 fn a_word_made_again_settles_both_ways_where_nobody_passed_uncounted() {
     let by_tenant = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
@@ -383,8 +359,6 @@ fn a_word_made_again_settles_both_ways_where_nobody_passed_uncounted() {
     }
 }
 
-/// For plain limits, skip the clock on zero change or a suppressed `Again::Taking` refund.
-/// Otherwise, read it once for all marked limits.
 #[test]
 fn an_end_that_moves_no_counter_reads_no_clock() {
     let limits = a_minute(1_000);
@@ -405,7 +379,6 @@ fn an_end_that_moves_no_counter_reads_no_clock() {
     );
 }
 
-/// A dropped counter means a full budget. Only a positive adjustment needs a new slot.
 #[test]
 fn a_late_end_gives_nothing_to_a_dropped_counter_and_a_debt_takes_one() {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0)];

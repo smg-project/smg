@@ -21,8 +21,6 @@ use crate::routers::grpc::{
 
 const MODEL: &str = "test-model";
 
-/// A prepared input told apart by `offset`: a text of 64 KiB beside a
-/// mebibyte of ids.
 fn prepared(offset: u8) -> (String, Vec<u32>) {
     let text = char::from(b'a' + offset).to_string().repeat(1 << 16);
     let ids = (0..1_u32 << 18)
@@ -31,8 +29,6 @@ fn prepared(offset: u8) -> (String, Vec<u32>) {
     (text, ids)
 }
 
-/// The plan the build makes of `inputs` on the mock engine's client, and the
-/// bytes the build allocated.
 async fn build_counted(inputs: &[(String, Vec<u32>)]) -> (ExecutionPlan, u64) {
     let (client, _engine) = mock_backend_client(MODEL).await;
     let request: EmbeddingRequest =
@@ -60,7 +56,6 @@ async fn build_counted(inputs: &[(String, Vec<u32>)]) -> (ExecutionPlan, u64) {
     (build.plan, bytes)
 }
 
-/// The engine request carries the input's text and every one of its ids.
 fn assert_carries(request: &ProtoEmbedRequest, (text, ids): &(String, Vec<u32>)) {
     assert_eq!(request.token_ids(), ids.as_slice());
     let ProtoEmbedRequest::Vllm(request) = request else {
@@ -70,9 +65,6 @@ fn assert_carries(request: &ProtoEmbedRequest, (text, ids): &(String, Vec<u32>))
     assert_eq!(carried, Some(text));
 }
 
-/// The build is the preparation's last reader, so a single input's text and
-/// ids move into the engine's request: the build allocates less than the
-/// text, and the request carries the text and every id.
 #[tokio::test]
 async fn the_build_moves_a_single_inputs_text_and_ids_into_its_request() {
     let input = prepared(0);
@@ -88,9 +80,6 @@ async fn the_build_moves_a_single_inputs_text_and_ids_into_its_request() {
     );
 }
 
-/// Each input of a batch moves into its own engine request: the build
-/// allocates less than one input's text, and each request carries its own
-/// text and ids.
 #[tokio::test]
 async fn the_build_moves_each_inputs_text_and_ids_into_its_request() {
     let inputs = [prepared(0), prepared(1)];

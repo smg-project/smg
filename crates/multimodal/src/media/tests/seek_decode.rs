@@ -25,14 +25,10 @@ fn long_clip_metadata() -> VideoMetadata {
     }
 }
 
-/// 100 s of 64x48 at 30 fps as an mp4, a keyframe every 48 frames with
-/// two B-frames between references; `false` when ffmpeg is not on PATH.
 async fn generate_clip(path: &Path) -> bool {
     generate_clip_at(path, "30").await
 }
 
-/// [`generate_clip`] at the source rate `rate` (a lavfi rate, `30003/1000`
-/// for 30.003 fps).
 async fn generate_clip_at(path: &Path, rate: &str) -> bool {
     Command::new("ffmpeg")
         .args([
@@ -62,7 +58,6 @@ async fn generate_clip_at(path: &Path, rate: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// `source` remuxed to start 7 s into its container's timeline.
 async fn remux_starting_late(source: &Path, path: &Path) -> bool {
     Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
@@ -95,7 +90,6 @@ fn frame_bytes(video: &DecodedRgbVideo) -> Vec<(u32, u32, Vec<u8>)> {
         .collect()
 }
 
-/// Skipped when ffmpeg or ffprobe is not on PATH.
 #[tokio::test]
 async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -124,7 +118,6 @@ async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames()
             plan.decoded_frames()
         );
 
-        // The same bytes as the sequential decode, pick for pick.
         let seeked = decode_video_with_ffmpeg_seek(&path, metadata, &selection, &plan, None)
             .await
             .expect("seek decode");
@@ -139,7 +132,6 @@ async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames()
             .collect();
         assert_eq!(distinct.len(), 8, "eight distinct source frames");
 
-        // The route takes the plan and reports the sampling.
         let budget = VideoByteBudget {
             reserve: Arc::new(|_| Ok(())),
             usage: Mutex::default(),
@@ -159,7 +151,6 @@ async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames()
             }
         }
 
-        // The combined RGB buffer overlaps the per-segment stdout buffers.
         assert!(budget.usage.lock().unwrap().peak >= 2 * seeked.data.len());
 
         let sequential_bytes = selection.unique_count()
@@ -179,8 +170,6 @@ async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames()
             assert_eq!(usage.pick_records, pick_bytes);
         }
 
-        // A seek that lands past its picks leaves them missing: an error
-        // the sequential decode answers, never another frame.
         let mut misplaced = plan.clone();
         misplaced.segments[1].seek_seconds = plan.segments[2].seek_seconds.clone();
         let error = decode_video_with_ffmpeg_seek(&path, metadata, &selection, &misplaced, None)
@@ -215,7 +204,6 @@ async fn a_long_clip_sampled_sparsely_is_decoded_by_seeking_to_the_same_frames()
     assert_eq!(frame_bytes(&seeked), frame_bytes(&sequential));
 }
 
-/// Skipped when ffmpeg or ffprobe is not on PATH.
 #[tokio::test]
 async fn a_short_clip_keeps_the_sequential_decode() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -224,7 +212,6 @@ async fn a_short_clip_keeps_the_sequential_decode() {
         return;
     }
     let metadata = probe_video_metadata(&path).await.expect("metadata");
-    // 3000 frames for 200 picks: fifteen frames a pick, no plan is looked into.
     let selection =
         FrameSelection::from_metadata(metadata, VideoFetchConfig::default()).expect("a selection");
     assert_eq!(selection.unique_count(), 200);
@@ -259,10 +246,6 @@ fn a_seek_decode_enters_the_stream_at_the_position_and_keeps_its_timestamps() {
     );
 }
 
-/// A run is bounded at its last pick: the trim before the `select` ends
-/// the filter graph, and the run, as soon as the decoder is past it, so a
-/// pick the seek missed costs the run its segment (the keyframe to the
-/// last pick) and not the rest of the stream.
 #[test]
 fn a_seek_run_ends_right_after_its_last_pick() {
     let segment = SeekSegment {
@@ -305,9 +288,6 @@ fn a_seek_run_ends_right_after_its_last_pick() {
     );
 }
 
-/// The cap is in pixels, so it follows the clip's size: ten hours at
-/// 30 fps are 1,080,000 source frames, 3.3 gigapixels at 64x48 and
-/// 2.2 terapixels at 1920x1080, over the terapixel.
 #[test]
 fn a_decode_past_the_work_cap_is_refused_before_it_starts() {
     let metadata = long_clip_metadata();
@@ -335,8 +315,6 @@ fn a_decode_past_the_work_cap_is_refused_before_it_starts() {
             && text.contains("a clip of 36000 s"),
         "{text}"
     );
-    // The frames one cap admits scale with the frame: four times as many
-    // at 640x360 as at 1280x720.
     let hd = VideoMetadata {
         width: 1280,
         height: 720,
@@ -353,11 +331,6 @@ fn a_decode_past_the_work_cap_is_refused_before_it_starts() {
     assert!(ensure_decode_work_limit(4_340_278, &selection, sd).is_err());
 }
 
-/// A container that overstates the stream's size is judged again on the
-/// probe's size before its refusal stands: the decoder's size fits the
-/// cap, so the decode goes on with it. A probe that states no size or
-/// cannot run leaves the refusal standing, a size the probe itself stated
-/// is not probed again, and a size under the cap asks no probe.
 #[tokio::test]
 async fn an_overstated_container_size_is_judged_again_on_the_probes_size() {
     let metadata = long_clip_metadata();
@@ -386,7 +359,6 @@ async fn an_overstated_container_size_is_judged_again_on_the_probes_size() {
         .expect("the decoder's size fits the cap");
     assert_eq!((judged.width, judged.height), (64, 48));
     assert!(!judged.from_container);
-    // A probe that states no size leaves the refusal standing.
     probe_switch::ANSWER.with(|answer| {
         answer.set(Some(ProbedVideoInfo {
             width: Some(0),
@@ -399,14 +371,12 @@ async fn an_overstated_container_size_is_judged_again_on_the_probes_size() {
         .expect_err("no size from the probe: the container's refusal stands");
     assert!(is_video_budget_error(&error));
     probe_switch::ANSWER.with(|answer| answer.set(None));
-    // So does a probe that cannot run.
     probe_switch::UNAVAILABLE.with(|off| off.set(true));
     let error = decode_work_limit_on_the_decoders_size(frames, &selection, overstated, path)
         .await
         .expect_err("no probe: the container's refusal stands");
     probe_switch::UNAVAILABLE.with(|off| off.set(false));
     assert!(is_video_budget_error(&error));
-    // A size the probe itself stated is final: no second probe is asked.
     probe_switch::ANSWER.with(|answer| answer.set(Some(decoders)));
     let probed = VideoMetadata {
         from_container: false,
@@ -418,7 +388,6 @@ async fn an_overstated_container_size_is_judged_again_on_the_probes_size() {
             .is_err()
     );
     probe_switch::ANSWER.with(|answer| answer.set(None));
-    // A size under the cap goes on as it is, no probe asked.
     probe_switch::UNAVAILABLE.with(|off| off.set(true));
     let kept = decode_work_limit_on_the_decoders_size(frames, &selection, metadata, path)
         .await
@@ -427,11 +396,6 @@ async fn an_overstated_container_size_is_judged_again_on_the_probes_size() {
     assert_eq!((kept.width, kept.height), (metadata.width, metadata.height));
 }
 
-/// The interval picks' budget is judged the same way: a container that
-/// overstates the stream's size refuses on the entry's size, the probe's
-/// size fits, and the decode goes on with it; a probe that states no size
-/// or cannot run leaves the refusal standing; a size the probe itself
-/// stated is final; a clip within the budget asks no probe.
 #[tokio::test]
 async fn an_overstated_container_size_is_judged_again_for_the_interval_picks_budget() {
     let interval = VideoFetchConfig {
@@ -498,12 +462,6 @@ async fn an_overstated_container_size_is_judged_again_for_the_interval_picks_bud
     assert_eq!((kept.width, kept.height), (64, 48));
 }
 
-/// A listed selection longer than the decoder can be given is refused by the
-/// runner pass itself: the refusal is a budget error to it and to the
-/// selection's fallbacks, so the clip is not resampled by rate under a
-/// warning (the generic sampler's frames in place of the picks). No rule
-/// builds such a list today (the interval walk is stated as itself), so the
-/// selection is built by hand from the walk's picks.
 #[tokio::test]
 async fn a_frame_list_past_the_decoders_bound_refuses_the_decode_instead_of_resampling() {
     let interval = VideoFetchConfig {
@@ -546,13 +504,6 @@ async fn a_frame_list_past_the_decoders_bound_refuses_the_decode_instead_of_resa
     assert!(is_video_budget_error(&error));
 }
 
-/// The walk stated as a `select` expression picks the same frames as the
-/// walk's own picks listed explicitly: the decoder evaluates the walk's step
-/// frame by frame in the same doubles. Two clips whose strides flip at two
-/// picks a second less a hair (30 fps: strides of 15 and 16; 24 fps: 12 and
-/// 13) are decoded by the expression and, chunk by chunk, by short lists of
-/// the same picks, and compared byte for byte. Skipped when ffmpeg or
-/// ffprobe is not on PATH.
 #[tokio::test]
 async fn an_interval_walk_stated_as_itself_decodes_the_walks_own_frames() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -580,9 +531,8 @@ async fn an_interval_walk_stated_as_itself_decodes_the_walks_own_frames() {
         let as_walk = decode_video_with_ffmpeg_ppm(&path, cfg, metadata, Some(&stated), None)
             .await
             .expect("decode by the walk's expression");
-        // The ground truth: the same picks as explicit lists short enough for
-        // every ffmpeg build to parse (a 201-term list does not parse on
-        // 8.1.3), decoded chunk by chunk and joined.
+        // The ground truth: explicit lists short enough for every ffmpeg build to parse (a 201-term
+        // list does not parse on 8.1.3).
         let mut as_lists = Vec::new();
         for chunk in stated.frame_indices.chunks(FFMPEG_MAX_SELECT_TERMS) {
             let listed = FrameSelection::new(
@@ -623,7 +573,6 @@ fn a_run_past_the_process_budget_is_reported_in_the_clips_terms() {
             && text.contains("SMG_VIDEO_PROCESS_TIMEOUT_SECS"),
         "{text}"
     );
-    // Any other error is left as it is.
     let other = MediaConnectorError::PayloadTooLarge {
         media: "video",
         limit: 1,

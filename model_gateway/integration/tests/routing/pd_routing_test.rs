@@ -1,7 +1,3 @@
-//! Prefill/Decode (PD) routing integration tests
-//!
-//! Tests for prefill-decode disaggregation routing mode.
-
 use std::sync::Arc;
 
 use axum::{
@@ -29,7 +25,6 @@ mod pd_routing_tests {
     const CANONICAL_MODEL: &str = "GLM-5.2";
     const MODEL_ALIAS: &str = "GLM-5.2-Coding";
 
-    /// Test basic PD mode routing with prefill and decode workers
     #[tokio::test]
     async fn test_pd_mode_basic_routing() {
         let mut config = RouterConfig::builder()
@@ -55,15 +50,11 @@ mod pd_routing_tests {
             .build_unchecked();
         config.health_check.disable_health_check = true;
 
-        // Note: For PD mode tests, we need to start prefill and decode workers separately
-        // The test context will need to handle this specially
         let ctx = AppTestContext::new_with_config(
             config,
             vec![
-                // Prefill workers
                 TestWorkerConfig::prefill(19800),
                 TestWorkerConfig::prefill(19801),
-                // Decode workers
                 TestWorkerConfig::decode(19802),
                 TestWorkerConfig::decode(19803),
             ],
@@ -72,7 +63,6 @@ mod pd_routing_tests {
 
         let app = ctx.create_app();
 
-        // Send requests and verify they succeed
         for i in 0..10 {
             let payload = json!({
                 "text": format!("PD mode request {}", i),
@@ -97,7 +87,6 @@ mod pd_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// Test PD mode with round robin policy
     #[tokio::test]
     async fn test_pd_mode_round_robin() {
         let mut config = RouterConfig::builder()
@@ -160,10 +149,6 @@ mod pd_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// A request addressed to a model alias must reach both PD workers under
-    /// the canonical model ID. The workers were registered under the canonical
-    /// ID and have never heard of the alias, so forwarding the alias would
-    /// hand them a model they cannot serve.
     #[tokio::test]
     async fn test_pd_model_alias() {
         let prefill_url = "http://127.0.0.1:19840".to_string();
@@ -233,7 +218,6 @@ mod pd_routing_tests {
         let alias_json: serde_json::Value = serde_json::from_slice(&alias_body).unwrap();
         assert_eq!(alias_json["model"], "mock-model");
 
-        // The part the response body cannot show: what the gateway forwarded.
         for (role, recorder) in [("prefill", &prefill_recorder), ("decode", &decode_recorder)] {
             let forwarded = recorder.only_body();
             assert_eq!(
@@ -246,10 +230,6 @@ mod pd_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// A non-streaming PD request must emit the SMG-only PD metrics, including
-    /// the honest `smg_pd_ttft_seconds`. The harness capture runs it on a
-    /// current-thread runtime under a recorder local to the call, so the request
-    /// path's emissions are what renders.
     #[test]
     fn test_pd_metrics_emitted_on_request() {
         let rendered = render_after(|| async {
@@ -303,7 +283,6 @@ mod pd_routing_tests {
         );
     }
 
-    /// Test PD mode handles worker failures gracefully
     #[tokio::test]
     async fn test_pd_mode_with_failing_decode_worker() {
         use smg::config::RetryConfig;
@@ -352,7 +331,6 @@ mod pd_routing_tests {
 
         let app = ctx.create_app();
 
-        // Request should succeed via retry to healthy decode worker
         let payload = json!({
             "text": "Test with failing decode worker",
             "stream": false

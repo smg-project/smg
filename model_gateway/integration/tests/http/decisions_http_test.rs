@@ -1,4 +1,3 @@
-//! Decisions contract at the production server/Gateway/HTTP-router boundary.
 #![expect(clippy::unwrap_used, reason = "test failures should panic")]
 
 use std::sync::{Arc, Mutex};
@@ -185,7 +184,6 @@ async fn sglang_translates_questions_and_restores_order_names_and_typed_values()
     let response = app.oneshot(request(body.clone())).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
-    // Middleware may replace x-request-id with the incoming ID; it must survive conversion.
     assert!(response.headers().contains_key("x-request-id"));
     let length = response
         .headers()

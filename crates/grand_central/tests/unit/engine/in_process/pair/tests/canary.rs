@@ -1,8 +1,5 @@
-//! The classic router has no canary. A `pd-pair` binding tests its canary only at the first pick.
-//! A later decode uses the held pair's bit even if the seed, key, tenant or header changes.
-//! A set bit selects the current canary's decode profile if present. Otherwise the binding's
-//! own decode profile runs. Each decision records whether its pair was under the canary,
-//! even if the canary named only the prefill.
+//! The classic router has no canary. A `pd-pair` binding tests its canary only at the first pick; a
+//! later decode uses the held pair's bit even if the seed, key, tenant or header changes.
 
 use std::{collections::BTreeMap, sync::atomic::AtomicU64};
 
@@ -19,22 +16,16 @@ use crate::{
     Draw,
 };
 
-/// The place on its side's list that a binding's own profile takes.
 const LIVE: usize = 0;
-/// The place a canary's profile takes.
 const NEXT: usize = 1;
 
-/// A canary by a header that names no value: the header's presence.
 const BY_HEADER: &str = r#""header": { "name": "x-canary" }"#;
 
-/// The canary's header, carried: the cases' view lists it first.
 const CARRIED: [Header<'static>; 1] = [Header {
     name: 0,
     value: "on",
 }];
 
-/// Each prefill can partner either decode. The host supplies tenants and the first decision
-/// for later decode calls. The counters track canary picker calls, prefill first.
 fn canaried(
     named: [bool; 2],
     by: &str,
@@ -44,7 +35,6 @@ fn canaried(
     (Host::under((spec, Arc::default()), 2, 2), asked)
 }
 
-/// `edit` can raise the default generation of 3 for a subsequent apply.
 fn canaried_spec(
     named: [bool; 2],
     by: &str,
@@ -139,7 +129,6 @@ fn stating<'a>(
     asks
 }
 
-/// The second call uses the held target one millisecond after the first decision.
 fn both_calls(host: &Host, first: &Asks<'_>, again: &Asks<'_>) -> ((usize, usize), usize) {
     let now = Instant::now();
     let decided = leased(host, first, now);
@@ -149,7 +138,6 @@ fn both_calls(host: &Host, first: &Asks<'_>, again: &Asks<'_>) -> ((usize, usize
     (host.picked(&decided.decision), decode)
 }
 
-/// Without a session key, the first seed determines the share draw for both sides.
 #[test]
 fn a_pair_with_no_key_is_one_sides_at_its_first_decision_and_at_its_decode_call() {
     let (host, asked) = canaried([true; 2], r#""percent": 50"#, |_| {});
@@ -173,7 +161,6 @@ fn a_pair_with_no_key_is_one_sides_at_its_first_decision_and_at_its_decode_call(
     assert_eq!(asks, [taken, 2 * taken]);
 }
 
-/// A session key's fingerprint replaces the seed in the share draw.
 #[test]
 fn a_keyed_pair_is_its_keys_side_at_both_calls() {
     let (host, _) = canaried([true; 2], r#""percent": 50"#, |_| {});
@@ -204,7 +191,6 @@ fn a_keyed_pair_is_its_keys_side_at_both_calls() {
     );
 }
 
-/// Tenant and header matches require no draw.
 #[test]
 fn a_canary_by_tenants_or_by_a_header_takes_its_pairs_at_both_calls() {
     let classes = every(2, 2);
@@ -311,7 +297,6 @@ fn a_later_call_that_states_another_key_tenant_or_header_moves_no_pair() {
     }
 }
 
-/// `next` must have a higher generation. Returns the new decode position and its pair's bit.
 fn behind_a_new_spec(
     first: AppliedSpec,
     next: AppliedSpec,
@@ -362,7 +347,6 @@ fn a_spec_applied_between_a_pairs_two_calls_decides_by_the_pairs_bit() {
     let plain = |document: &mut PolicySpec| document.bindings[0].canary = None;
     let every_pair = r#""percent": 100"#;
 
-    // The request lacks the new tenant, and the new canary picker takes the old live position.
     let taken = behind_a_new_spec(first(), next(by_a_tenant, swapped), true, (NEXT, NEXT));
     assert_eq!(taken, (LIVE, true), "the canary's profile of the new spec");
     for (carried, sides) in [(true, (NEXT, NEXT)), (false, (LIVE, LIVE))] {
@@ -388,7 +372,6 @@ fn a_pair_says_at_both_calls_whether_its_canary_decided_it() {
     }
 }
 
-/// Here masking all prefills forces the default, which the trace identifies by the lifted veto.
 #[test]
 fn a_pair_the_default_makes_says_its_canary_too() {
     use crate::engine::decision::LiftedVeto;
@@ -411,7 +394,6 @@ fn a_pair_the_default_makes_says_its_canary_too() {
     }
 }
 
-/// Without a canary even the later decode's trace is independent of the first seed.
 #[test]
 fn a_decode_call_under_no_canary_is_decided_alike_behind_any_first_seed() {
     let plain = |document: &mut PolicySpec| document.bindings[0].canary = None;
@@ -434,7 +416,6 @@ fn a_decode_call_under_no_canary_is_decided_alike_behind_any_first_seed() {
     assert_eq!(asks, [0, 0]);
 }
 
-/// The pair trace names the prefill profile even for a decode-only canary.
 #[test]
 fn a_canary_that_names_one_side_leaves_the_other_to_the_bindings_own_profile() {
     let classes = every(2, 2);
@@ -456,7 +437,6 @@ fn a_canary_that_names_one_side_leaves_the_other_to_the_bindings_own_profile() {
     }
 }
 
-/// This sessions rule leaves new sessions to the selected profiles but gives each side a verdict.
 #[test]
 fn a_keyed_pair_under_a_sessions_rule_is_placed_by_the_profiles_that_decide_it() {
     let mut profiles = Vec::new();
@@ -489,14 +469,11 @@ fn a_keyed_pair_under_a_sessions_rule_is_placed_by_the_profiles_that_decide_it()
     assert_eq!(asks, [1, 1], "the canary's pickers place its one pair");
 }
 
-/// Without a rule, manual assignment uses the fewest requests in flight, as for live profiles.
 #[test]
 fn a_canarys_side_whose_picker_leaves_the_placement_is_placed_by_the_assignment() {
-    // For the canary's pair, only the other side calls its picker, once per decision placing it.
     for (side, asked_for) in [("prefill", [0, 2]), ("decode", [1, 0])] {
         let mut profiles = Vec::new();
         let by_assignment = |document: &mut PolicySpec| {
-            // The picker that leaves the placement takes no scorer.
             let placed = document.profiles.get_mut(&format!("canary-{side}"));
             let placed = placed.expect("the canary's profile of the side");
             placed.score.clear();
@@ -528,7 +505,6 @@ fn a_canarys_side_whose_picker_leaves_the_placement_is_placed_by_the_assignment(
     }
 }
 
-/// Each phase must expose its canary profile's needs and any canary header to the host.
 #[test]
 fn a_pairs_place_reads_what_its_canarys_profiles_read() {
     let unscored = |document: &mut PolicySpec| {
@@ -557,7 +533,6 @@ fn a_pairs_place_reads_what_its_canarys_profiles_read() {
         assert_eq!(reads(&by_share), [true, true, false, false], "{phase:?}");
         assert_eq!(reads(&by_header), [true; 4], "{phase:?}");
     }
-    // Only the canary's decode profile needs load reports here.
     let (decode_alone, _) = canaried([false, true], r#""percent": 50"#, unscored);
     let spec = decode_alone.engine.spec();
     assert!(spec.engine().needs_for(MODEL, Phase::Decode).loads);
@@ -600,7 +575,6 @@ fn a_pair_its_canary_decides_asks_no_sides_shadow() {
     assert_eq!(side_kinds(&host).map(sum), [2, 2]);
 }
 
-/// Only the long-prompt binding has shadows, so the request must match it to exercise the rule.
 #[test]
 fn a_pair_its_canary_decides_beside_a_match_asks_no_sides_shadow() {
     const LONG: u32 = 4_096;

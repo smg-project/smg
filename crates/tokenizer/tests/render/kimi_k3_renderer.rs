@@ -1,11 +1,3 @@
-//! Golden tests for the Kimi-K3 XTML chat-template renderer.
-//!
-//! Each case builds the equivalent messages/tools/params in Rust and asserts
-//! the rendered `String` equals the `text` field of the corresponding entry in
-//! `tests/fixtures/kimi_k3/k3_render_fixtures.json` byte-for-byte. Those
-//! fixtures are the authoritative expected outputs produced by the upstream
-//! Python `encoding_k3.py::build_chat_segments`.
-
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::{collections::HashMap, fs};
@@ -23,7 +15,6 @@ use crate::common;
 
 const MIN_TIKTOKEN_MODEL: &str = "aGVsbG8= 0\n";
 
-/// Load a single fixture's expected `text` by case name.
 fn fixture_text(case: &str) -> String {
     let raw = fs::read_to_string(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -49,8 +40,6 @@ fn render(messages: &[Value], tools: Option<&[Value]>, thinking: bool) -> String
     apply_kimi_k3_xtml(messages, &params).expect("k3 render should succeed")
 }
 
-/// A K3 directory with a stub vocabulary and, intentionally, no
-/// chat_template.json / .jinja.
 fn k3_tokenizer_without_chat_template() -> (TempDir, TiktokenTokenizer) {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("tiktoken.model"), MIN_TIKTOKEN_MODEL).unwrap();
@@ -183,8 +172,6 @@ fn thinking_effort_ignored_when_thinking_off() {
 
 #[test]
 fn thinking_effort_invalid_is_rejected() {
-    // Mirrors the reference `assert thinking_effort in _VALID_THINKING_EFFORTS`;
-    // `medium` is described in the body text but not an accepted value.
     let messages = vec![json!({"role": "user", "content": "Hi"})];
     let template_kwargs = HashMap::from([("thinking_effort".to_string(), json!("medium"))]);
     let params = ChatTemplateParams {
@@ -196,14 +183,8 @@ fn thinking_effort_invalid_is_rejected() {
     assert!(apply_kimi_k3_xtml(&messages, &params).is_err());
 }
 
-/// End-to-end: a tokenizer loaded from a K3 directory (no chat template at all)
-/// must load successfully, detect the K3 renderer, and render XTML through
-/// `apply_chat_template`.
-///
-/// `apply_chat_template` stands in for the checkpoint's `tokenization_kimi`
-/// wrapper, so its output is the plain fixture *plus* the `max` effort
-/// directive. The expected bytes are the `thinking_effort_low` fixture with its
-/// effort word swapped — the directive is identical at every level.
+/// `apply_chat_template` stands in for the checkpoint's `tokenization_kimi` wrapper, so its output
+/// is the plain fixture plus the `max` effort directive; the directive is identical at every level.
 #[test]
 fn tokenizer_loads_and_renders_k3_without_chat_template() {
     let (_dir, tok) = k3_tokenizer_without_chat_template();
@@ -228,9 +209,6 @@ fn tokenizer_loads_and_renders_k3_without_chat_template() {
     );
 }
 
-/// The K3 encoder coerces tool-call `arguments` itself, so the gateway must
-/// forward them as written; the engine's own server rewrites `enable_thinking`
-/// into the encoder's `thinking`, so the alias is declared as well.
 #[test]
 fn k3_tokenizer_reports_raw_tool_call_arguments() {
     let (_dir, tok) = k3_tokenizer_without_chat_template();
@@ -240,9 +218,6 @@ fn k3_tokenizer_reports_raw_tool_call_arguments() {
     assert!(!caps.native_assistant_continuation, "{caps:?}");
 }
 
-/// The K3 tokenizer hands the gateway the renderer's own thinking decision
-/// (a typed `disabled` beats an effort word; `none` switches it off), a
-/// Jinja-less mock has no rule of its own.
 #[test]
 fn k3_tokenizer_answers_the_renderer_s_thinking_mode() {
     let (_dir, tok) = k3_tokenizer_without_chat_template();
@@ -264,8 +239,6 @@ fn k3_tokenizer_answers_the_renderer_s_thinking_mode() {
     );
 }
 
-/// An image part is exactly one `<|media_pad|>` id at its authored position:
-/// the text ids on either side are untouched and no separator is added.
 #[test]
 fn image_part_adds_exactly_one_anchor_token() {
     let model_dir = common::ensure_kimi_k3_cached();
@@ -304,7 +277,6 @@ fn image_part_adds_exactly_one_anchor_token() {
         };
         assert_eq!(&with_image[..p], &base[..p]);
         assert_eq!(&with_image[p + 1..], &base[p..]);
-        // Text-first: the anchor precedes `<|close|>`; image-first: it follows `<|sep|>`.
         let beside = if neighbour == close {
             with_image[p + 1]
         } else {
@@ -314,9 +286,6 @@ fn image_part_adds_exactly_one_anchor_token() {
     }
 }
 
-/// A `<|media_pad|>` spelling typed in user text is text, as the checkpoint's
-/// own encoder renders it (the ids below are its user segment for this
-/// message): the anchor id comes from an image part only.
 #[test]
 fn media_anchor_spelling_in_user_text_stays_text() {
     let model_dir = common::ensure_kimi_k3_cached();
@@ -354,16 +323,6 @@ fn media_anchor_spelling_in_user_text_stays_text() {
     assert_eq!(with_image.len(), typed.len() + 1, "{with_image:?}");
 }
 
-/// Token-id parity with the checkpoint's own `apply_chat_template(tokenize=True)`
-/// (`build_chat_segments` + `_encode_chat_segments`), recorded in
-/// `tests/fixtures/kimi_k3/k3_render_ids_fixtures.json` from
-/// `nvidia/Kimi-K3-NVFP4` (the same tokenizer files as `moonshotai/Kimi-K3`)
-/// and reproduced under transformers 4.57.6 and 5.16.1; `tool_call_bad_arguments`
-/// was recorded from the same tokenizer files under transformers 5.17.0.
-///
-/// The real `tiktoken.model` and `tokenizer_config.json` are fetched once
-/// into `.tokenizer_cache/kimi_k3/`; `KIMI_K3_MODEL_DIR` points at a local
-/// checkpoint directory instead.
 #[test]
 fn segment_encoding_matches_vendor_token_ids() {
     let model_dir = common::ensure_kimi_k3_cached();
@@ -376,9 +335,8 @@ fn segment_encoding_matches_vendor_token_ids() {
     .expect("k3 id fixtures must exist");
     let cases: Value = serde_json::from_str(&raw).expect("fixtures must be valid JSON");
 
-    // Cases where a flat encode of the rendered text cannot reproduce the
-    // reference ids: marker strings inside message text become control ids,
-    // and BPE merges across attribute-piece boundaries (`=".hidden`).
+    // A flat encode of these cases' rendered text cannot reproduce the reference ids: marker
+    // strings in message text become control ids, and BPE merges across attribute-piece boundaries.
     const FLAT_DIFFERS: &[&str] = &[
         "injected_markers",
         "tool_call_round_trip",
@@ -434,11 +392,8 @@ fn segment_encoding_matches_vendor_token_ids() {
     }
 }
 
-/// The checkpoint tokenizer encodes a text in 400,000-character windows, so
-/// a longer text's ids are not the whole text's: the merge across the seam
-/// does not happen (`" dog"` at the seam becomes `" "` + `"dog"`), on the
-/// plain encode and inside the rendered prompt alike. Counts and ids from
-/// the `tiktoken` library with the checkpoint's windows on the same text.
+/// The checkpoint tokenizer encodes a text in 400,000-character windows, so the merge across the
+/// seam does not happen (`" dog"` at the seam becomes `" "` + `"dog"`).
 #[test]
 fn long_text_encodes_in_the_checkpoint_windows() {
     let model_dir = common::ensure_kimi_k3_cached();

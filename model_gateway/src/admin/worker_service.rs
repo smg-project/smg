@@ -1,9 +1,3 @@
-//! Worker Service - Business logic layer for worker operations
-//!
-//! This module provides a clean separation between HTTP concerns (in routers)
-//! and business logic for worker management. The service orchestrates
-//! WorkerRegistry and JobQueue operations.
-
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
@@ -47,10 +41,8 @@ use crate::{
     },
 };
 
-/// Validate the URL of an incoming worker-management request, translating a
-/// config-layer rejection into `400 Bad Request`. Must run before
-/// `WorkerRegistry::reserve_id_for_url` so rejected input can never leave an
-/// orphaned reservation (#1533).
+/// Must run before `WorkerRegistry::reserve_id_for_url` so rejected input never leaves an orphaned
+/// reservation.
 fn validate_worker_url_request(url: &str) -> Result<(), WorkerServiceError> {
     validate_worker_url(url).map_err(|e| WorkerServiceError::BadRequest {
         message: e.to_string(),
@@ -65,34 +57,23 @@ fn validate_worker_url_request(url: &str) -> Result<(), WorkerServiceError> {
 /// worker but a mistake or a probe, and every log line and metric label
 /// derived from the URL would carry them.
 const MAX_WORKER_URL_BYTES: usize = 2048;
-/// Most labels a worker carries (an engine reports a few dozen); held at
-/// registration, at the admin check of a PATCH and again where the PATCH
-/// merges into the worker.
 pub(crate) const MAX_WORKER_LABELS: usize = 128;
 const MAX_LABEL_KEY_BYTES: usize = 128;
 const MAX_LABEL_VALUE_BYTES: usize = 4096;
-/// Labels the routers read as the decode window, a positive count
-/// (`Worker::max_running_requests`, which saturates a figure wider than
-/// 65535); any other value is read as "not reported", silently.
+/// The routers read these as a positive count; any other value is read as "not reported", silently.
 const WINDOW_LABELS: [&str; 2] = ["max_running_requests", "max_num_seqs"];
-/// Labels the routers read as a positive count.
 const COUNT_LABELS: [&str; 1] = ["dp_size"];
-/// Labels the routers read as a boolean, spelled `"true"` or `"false"`; any
-/// other spelling is read as unset, silently.
+/// Spelled `"true"` or `"false"`; any other spelling is read as unset, silently.
 const BOOLEAN_LABELS: [&str; 2] = ["supports_vision", "realtime"];
 
 fn bad_request(message: String) -> WorkerServiceError {
     WorkerServiceError::BadRequest { message }
 }
 
-/// A worker's view with its address as a read shows it: a plain address
-/// exactly as registered, any other in the form of the log lines
-/// ([`WorkerSpec::redacted_url`]). Applied where the answer is written: the
-/// engine load and the manifest export read the registered address.
+/// Applied where the answer is written: the engine load and the manifest export read the registered
+/// address.
 fn redacted(mut info: WorkerInfo) -> WorkerInfo {
     let url = info.spec.redacted_url();
-    // A rank's address is its group's base and `@rank`; a base that is no
-    // part of the url is shown by its own value.
     let base = info
         .spec
         .dp_base_url
@@ -101,8 +82,6 @@ fn redacted(mut info: WorkerInfo) -> WorkerInfo {
             Some((shown, _)) if info.spec.url_is_ranked() => shown.to_string(),
             _ => WorkerSpec::new(base).redacted_url(),
         });
-    // A status kept under another registration's key shows that one's
-    // address, by its own value.
     if let Some(status) = &mut info.job_status {
         if status.worker_url == info.spec.url {
             status.worker_url.clone_from(&url);
@@ -118,8 +97,6 @@ fn redacted(mut info: WorkerInfo) -> WorkerInfo {
     info
 }
 
-/// The strings of a model card that log lines and a failed job's text write
-/// as they came, each under its field's name in a registration body.
 pub(crate) fn logged_strings(
     card: &openai_protocol::model_card::ModelCard,
 ) -> [(&'static str, Option<&str>); 3] {
@@ -133,7 +110,6 @@ pub(crate) fn logged_strings(
     ]
 }
 
-/// The refusal for the first of `strings` that carries a control character.
 pub(crate) fn control_character_refusal<'a>(
     strings: impl IntoIterator<Item = (&'static str, Option<&'a str>)>,
 ) -> Option<String> {
@@ -172,8 +148,7 @@ fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
     validate_labels(&spec.labels)?;
     validate_cost(spec.cost)?;
     validate_health(&spec.health)?;
-    // The start checks the effective settings; here a given zero is refused
-    // whatever the breaker's switches say, and an override left out passes.
+    // A given zero is refused whatever the breaker's switches say; an override left out passes.
     let breaker = &spec.resilience;
     ConfigValidator::validate_circuit_breaker(
         [
@@ -213,7 +188,6 @@ fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
     }
 }
 
-/// The bounds of an update: the fields it may change, under the same rules.
 fn validate_update(update: &WorkerUpdateRequest) -> Result<(), WorkerServiceError> {
     if let Some(cost) = update.cost {
         validate_cost(cost)?;
@@ -227,7 +201,6 @@ fn validate_update(update: &WorkerUpdateRequest) -> Result<(), WorkerServiceErro
     Ok(())
 }
 
-/// The cost weighs the worker in the policies' arithmetic: finite and above 0.
 fn validate_cost(cost: f32) -> Result<(), WorkerServiceError> {
     if !cost.is_finite() || cost <= 0.0 {
         return Err(bad_request(format!(
@@ -237,8 +210,7 @@ fn validate_cost(cost: f32) -> Result<(), WorkerServiceError> {
     Ok(())
 }
 
-/// The health settings a caller sends: a probe interval and a probe timeout
-/// the schedule can hold. The schedule adds each to its clock.
+/// The schedule adds each delay to its clock.
 fn validate_health(health: &HealthCheckUpdate) -> Result<(), WorkerServiceError> {
     let max = MAX_PROBE_DELAY.as_secs();
     let delays = [
@@ -255,9 +227,6 @@ fn validate_health(health: &HealthCheckUpdate) -> Result<(), WorkerServiceError>
     Ok(())
 }
 
-/// A rejected key as the error shows it: whole when short, else its first
-/// characters and its length, so a key the size of the payload limit does
-/// not come back as a body (or a log line) of that size.
 fn shown_key(key: &str) -> String {
     const SHOWN: usize = 64;
     if key.chars().count() <= SHOWN {
@@ -267,17 +236,8 @@ fn shown_key(key: &str) -> String {
     format!("{head:?}... ({} bytes)", key.len())
 }
 
-/// The labels a PATCH would leave on the worker: the request's merged into
-/// the existing ones (`UpdateWorkerPropertiesStep` keeps every key it does not
-/// name, except a running window under the other name when the request sets
-/// one, see `merge_labels`), held to the same cap as a registration, so repeated updates cannot
-/// grow a worker past it; an update that adds no key (a rewrite of keys the
-/// worker has) passes, so a worker over the cap through the labels discovered
-/// at registration can still be updated. This is the early check against the
-/// labels the worker has when the request arrives, for a clear 400; the merge
-/// runs later in the queued job, where `UpdateWorkerPropertiesStep` holds the
-/// cap again, under the same condition, over the labels it actually merges,
-/// so PATCHes queued together cannot pass it between them.
+/// An update that does not grow the count passes, so a worker over the cap through labels
+/// discovered at registration can still be updated; the queued merge holds the cap again.
 fn validate_merged_labels(
     existing: &HashMap<String, String>,
     update: &HashMap<String, String>,
@@ -312,9 +272,8 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
                 shown_key(key)
             )));
         }
-        // Discovery decides which workers it owns, and the health checker
-        // which it may remove, by these labels: one set here would hand a
-        // manual worker to a provider, or forge a discovered worker's record.
+        // Discovery and the health checker decide ownership and removal by these labels, so one set
+        // here would hand a manual worker to a provider or forge a discovered worker's record.
         if key.starts_with(DISCOVERY_LABEL_PREFIX) {
             return Err(bad_request(format!(
                 "label '{key}' is under '{DISCOVERY_LABEL_PREFIX}', a prefix reserved for \
@@ -347,13 +306,8 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
     Ok(())
 }
 
-/// A worker a discovery provider registered takes its spec and labels from
-/// its discovery source, which is authoritative: a PUT, or a PATCH of its
-/// labels, would disagree with the source until the source next changes the
-/// worker and overwrites the edit. What no provider publishes (priority,
-/// cost, API key, health checks) is still a PATCH's to change, and a DELETE
-/// stays allowed; the provider adds the worker back while it still
-/// publishes it.
+/// A discovered worker's spec and labels come from its discovery source, which overwrites any edit;
+/// other fields can still be PATCHed and a DELETE stays allowed.
 fn refuse_discovery_owned(worker: &dyn Worker) -> Result<(), WorkerServiceError> {
     match discovery_provider(worker) {
         Some(provider) => Err(WorkerServiceError::DiscoveryOwned {
@@ -364,13 +318,11 @@ fn refuse_discovery_owned(worker: &dyn Worker) -> Result<(), WorkerServiceError>
     }
 }
 
-/// The provider that owns `worker`, from the provenance label the
-/// reconciler writes; `None` for a worker registered locally.
 fn discovery_provider(worker: &dyn Worker) -> Option<&String> {
     worker.metadata().spec.labels.get(DISCOVERY_PROVIDER_LABEL)
 }
 
-/// Error types for worker service operations
+/// Why a worker admin operation failed; each variant answers with its own HTTP status and code.
 #[derive(Debug)]
 pub enum WorkerServiceError {
     /// Worker with given ID was not found
@@ -381,26 +333,19 @@ pub enum WorkerServiceError {
     BadRequest { message: String },
     /// Worker with this URL already exists (duplicate POST)
     Conflict { url: String, worker_id: WorkerId },
-    /// A worker at this URL is being removed: its removal drains it for
-    /// `drain_secs` before the URL is free (a POST of the URL or a PUT of
-    /// the worker inside that window)
     RemovalInProgress {
         url: String,
         worker_id: WorkerId,
         drain_secs: u64,
     },
-    /// A create for this URL is still in flight (concurrent POST)
-    /// `worker_id` is the reservation of the `POST` in flight, or `None` when
-    /// the registration in flight has no id to poll: a startup or discovery
-    /// one, or a `POST`'s before its reservation or after its release.
+    /// `worker_id` is `None` when the registration in flight has no id to poll: a startup or
+    /// discovery one, or a POST's before its reservation or after its release.
     CreateInProgress {
         url: String,
         worker_id: Option<WorkerId>,
     },
-    /// A discovery provider owns the worker (a PUT, or a PATCH of labels, of a
-    /// discovered worker)
+    /// A discovery provider owns the worker (a PUT, or a PATCH of labels, of a discovered worker)
     DiscoveryOwned { url: String, provider: String },
-    /// The spec targets a provider whose router this build does not carry
     ProviderNotCompiled {
         url: String,
         family: &'static str,
@@ -523,8 +468,6 @@ impl std::error::Error for WorkerServiceError {}
 
 impl IntoResponse for WorkerServiceError {
     fn into_response(self) -> Response {
-        // A registration refused for a removal in progress says when to
-        // retry: the drain window, a second at least.
         let retry_after = if let Self::RemovalInProgress { drain_secs, .. } = &self {
             Some(http::HeaderValue::from((*drain_secs).max(1)))
         } else {
@@ -615,7 +558,6 @@ impl IntoResponse for UpdateWorkerResult {
     }
 }
 
-/// Result of listing workers.
 #[derive(Debug)]
 pub struct ListWorkersResult {
     pub workers: Vec<WorkerInfo>,
@@ -627,9 +569,6 @@ pub struct ListWorkersResult {
 
 impl IntoResponse for ListWorkersResult {
     fn into_response(self) -> Response {
-        // Serialize the typed response directly with `Json` (a single
-        // `serde_json::to_vec` pass) instead of building an intermediate
-        // `serde_json::Value` via `json!`.
         #[derive(serde::Serialize)]
         struct Body {
             workers: Vec<WorkerInfo>,
@@ -655,7 +594,7 @@ impl IntoResponse for ListWorkersResult {
     }
 }
 
-/// Wrapper for WorkerInfo to implement IntoResponse
+/// A worker's info answered as JSON, with its address redacted.
 pub struct GetWorkerResponse(pub WorkerInfo);
 
 impl IntoResponse for GetWorkerResponse {
@@ -664,11 +603,8 @@ impl IntoResponse for GetWorkerResponse {
     }
 }
 
-/// Worker Service - Orchestrates worker business logic
-///
-/// This service provides a clean API for worker operations, separating
-/// business logic from HTTP concerns. Handlers in server.rs become thin
-/// wrappers that translate between HTTP and this service.
+/// Serves the admin API's worker requests: validates them, reads the registry and queues the jobs
+/// that register, update and remove workers.
 pub struct WorkerService {
     worker_registry: Arc<WorkerRegistry>,
     job_queue: Arc<std::sync::OnceLock<Arc<JobQueue>>>,
@@ -676,7 +612,6 @@ pub struct WorkerService {
 }
 
 impl WorkerService {
-    /// Create a new WorkerService
     pub fn new(
         worker_registry: Arc<WorkerRegistry>,
         job_queue: Arc<std::sync::OnceLock<Arc<JobQueue>>>,
@@ -689,7 +624,7 @@ impl WorkerService {
         }
     }
 
-    /// Parse and validate a worker ID string
+    /// The worker id `raw` names; [`WorkerServiceError::InvalidId`] when `raw` is not a UUID.
     pub fn parse_worker_id(raw: &str) -> Result<WorkerId, WorkerServiceError> {
         uuid::Uuid::parse_str(raw)
             .map(|_| WorkerId::from_string(raw.to_string()))
@@ -699,7 +634,6 @@ impl WorkerService {
             })
     }
 
-    /// Get the job queue, returning an error if not initialized
     fn get_job_queue(&self) -> Result<&Arc<JobQueue>, WorkerServiceError> {
         self.job_queue
             .get()
@@ -727,17 +661,8 @@ impl WorkerService {
         let worker_url = config.url.clone();
         let queue = self.get_job_queue()?;
 
-        // A URL with a worker behind its mapping is a 409. A worker its
-        // removal is draining holds the URL for the drain window; that answer
-        // says so and when to retry, instead of offering a PUT or a PATCH of
-        // a worker that is leaving. A data-parallel group stands under its
-        // rank URLs, none under the id its POST answered: a rank that stays
-        // answers for the group, else the rank whose drain its removal waits
-        // for, the longest. Not while a registration of the URL is in flight:
-        // its id may never reach the ranks found (ranks registered at startup
-        // fail it, and its end releases the id). That POST is told to poll
-        // here, not at the claim below: a registration that ended before the
-        // claim would have this POST admitted over the ranks it registered.
+        // A rank found by URL answers for the group, but not while a registration of the URL is in
+        // flight: one that ended before the claim below would admit this POST over its ranks.
         let live = match self
             .worker_registry
             .get_id_by_url_or_reservation(&worker_url)
@@ -782,15 +707,8 @@ impl WorkerService {
             expected_pool_tls_digest: None,
         };
 
-        // Exactly one create per URL is in flight at a time, so that attempt
-        // alone owns the reservation and a failed one can safely release it;
-        // a second create is told to poll the first rather than silently
-        // merged into it, since its spec may differ (#1533). The queue's claim
-        // comes before the reservation: a POST refused here reserves nothing,
-        // so no id without a job behind it is left for a DELETE to mark, and
-        // names the id in flight when the registration is a POST's (a startup
-        // or discovery one reserves none; a POST's before its reservation or
-        // after its release leaves none to name).
+        // The queue's claim comes before the reservation, so a POST refused here reserves nothing
+        // and no id without a job behind it is left for a DELETE to mark.
         if !queue.claim_if_idle(&job) {
             let worker_id = self
                 .worker_registry
@@ -809,7 +727,8 @@ impl WorkerService {
 
         queue.submit_claimed(job).await.map_err(|e| {
             // No 202 goes out, so nothing may keep this URL reserved (#1533).
-            self.worker_registry.release_reservation(&worker_url);
+            self.worker_registry
+                .release_reservation_if_id(&worker_url, &worker_id);
             WorkerServiceError::QueueSubmitFailed { message: e }
         })?;
 
@@ -822,10 +741,6 @@ impl WorkerService {
         })
     }
 
-    /// A worker that targets a provider is reachable only through that
-    /// provider's router, which exists only in a build that compiled it in.
-    /// Admitting one otherwise would leave it routable by nothing, so refuse
-    /// here rather than after the 202, inside the background workflow.
     fn require_provider_router(config: &WorkerSpec) -> Result<(), WorkerServiceError> {
         match provider_support::missing_router(config) {
             Some(missing) => Err(WorkerServiceError::ProviderNotCompiled {
@@ -851,9 +766,8 @@ impl WorkerService {
                 .ok_or_else(|| WorkerServiceError::NotFound {
                     worker_id: worker_id_raw.to_string(),
                 })?;
-        // Before the body is read: a discovered worker's own spec, sent back,
-        // carries the reserved labels, and the useful answer is where to make
-        // the change, not which labels to strip.
+        // Checked before the body is validated: a discovered worker's own spec sent back carries
+        // the reserved labels, and the useful answer is where to make the change.
         refuse_discovery_owned(existing.as_ref())?;
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
@@ -861,10 +775,6 @@ impl WorkerService {
         self.check_key_for(&url, config.api_key.as_deref())?;
         Self::require_provider_router(&config)?;
 
-        // A data-parallel engine registers as one worker per rank, each
-        // under a rank-suffixed URL. Re-running registration for the ID of
-        // one rank cannot express that, so refuse here instead of answering
-        // 202 and failing in the background.
         if existing.is_dp_aware() {
             return Err(WorkerServiceError::BadRequest {
                 message: format!(
@@ -875,8 +785,6 @@ impl WorkerService {
             });
         }
 
-        // Validate that the URL in the request body matches the existing worker.
-        // URL changes are not supported via replace — use DELETE + POST instead.
         if config.url != url {
             return Err(WorkerServiceError::BadRequest {
                 message: "URL mismatch: a PUT carries the worker's URL exactly as it was \
@@ -886,9 +794,7 @@ impl WorkerService {
             });
         }
 
-        // A worker that a removal is draining is leaving: a PUT gets the
-        // answer a POST of its URL gets. A replacement would share the
-        // Draining status and be served again inside the drain.
+        // A replacement would share the Draining status and be served again inside the drain.
         if existing.status() == WorkerStatus::Draining {
             return Err(WorkerServiceError::RemovalInProgress {
                 url: shown_url.to_string(),
@@ -897,12 +803,8 @@ impl WorkerService {
             });
         }
 
-        // Re-run the full registration workflow (model discovery, etc.).
-        // The workflow registers with overwrite-then-diff, bound to the ID and
-        // revision validated above: the job runs after this call returns 202,
-        // so a concurrent DELETE, DELETE + POST, or second PUT must make the
-        // write fail rather than resurrect this worker, overwrite its
-        // successor, or restore this specification over a newer one.
+        // The job runs after the 202, so it is bound to this ID and revision: a concurrent DELETE,
+        // DELETE + POST or second PUT must make its write fail.
         let job = Job::AddWorker {
             config: Box::new(config),
             registration_mode: WorkerRegistrationMode::ReplaceById {
@@ -922,14 +824,7 @@ impl WorkerService {
         Ok(UpdateWorkerResult { worker_id, url })
     }
 
-    /// List all workers with their info, optionally filtered to workers
-    /// serving `model` and to the workers of one `origin` (registered
-    /// locally, or by a discovery provider). Building each `WorkerInfo` is
-    /// cheap: `WorkerSpec` is shared via `Arc`, so there is no per-worker
-    /// spec deep clone.
-    ///
-    /// The counts reflect the returned (filtered) list, not the whole
-    /// registry.
+    /// The counts reflect the returned (filtered) list, not the whole registry.
     pub fn list_workers(
         &self,
         model: Option<&str>,
@@ -956,8 +851,6 @@ impl WorkerService {
                 WorkerType::Prefill => prefill_count += 1,
                 WorkerType::Decode => decode_count += 1,
                 WorkerType::Regular => regular_count += 1,
-                // EPD encode workers are a distinct pool: counted in `total` and
-                // listed, but not in the P/D/Regular sub-counts.
                 WorkerType::Encode => {}
             }
             let mut info = worker_to_info(&worker);
@@ -988,9 +881,8 @@ impl WorkerService {
             return Ok(GetWorkerResponse(worker_info));
         }
 
-        // A registration in flight holds its id. One that failed has released
-        // it: the queue keeps its failed status under the id until its
-        // finished statuses age out.
+        // A failed registration has released its id; the queue keeps its failed status under the id
+        // until finished statuses age out.
         let url = self.worker_registry.get_url_by_id(&worker_id);
         let in_flight = url
             .as_deref()
@@ -1008,11 +900,8 @@ impl WorkerService {
             )));
         }
 
-        // A registered data-parallel group stands under its rank URLs, none
-        // under the id its POST answered. The read of that id answers with
-        // the least ready rank, so a client that polls it reads healthy once
-        // every rank is. Each rank is read once, into its view, so the
-        // health compared is the health answered.
+        // The read of the group's id answers with the least ready rank, so a client polling it
+        // reads healthy once every rank is.
         let group = url.and_then(|url| {
             find_workers_by_url(&self.worker_registry, &url)
                 .iter()
@@ -1044,16 +933,8 @@ impl WorkerService {
             })?;
         let job_queue = self.get_job_queue()?;
 
-        // An id with no worker behind it is a POST's registration still in
-        // flight: queued, or polling an engine unreachable or still starting
-        // for the startup timeout. Its removal is that poll's cancellation; the
-        // cancelled job releases the id and the URL when it ends, and nothing
-        // is registered to drain or remove. A registration that reached the
-        // registry meanwhile is removed below as any worker. A startup or
-        // discovery registration reserves no id, and a POST reserves only
-        // once it holds the queue's claim (one refused for a registration in
-        // flight reserves nothing), so no DELETE reaches this path for such a
-        // registration before its worker exists.
+        // An id with no worker is a POST's registration still in flight; removing it cancels that
+        // job, which releases the id and the URL when it ends.
         if self.worker_registry.get(&worker_id).is_none() {
             let cancelled = cancel_registration(job_queue, &url, &worker_id)
                 .await
@@ -1063,15 +944,8 @@ impl WorkerService {
             }
         }
 
-        // The removal is pinned to the worker this DELETE named, by the id
-        // of the request itself, and to the rest of its group by theirs, at
-        // no revision, as the removal step's guard reads it: a worker
-        // rebuilt under its id before the removal runs (a PATCH or a PUT
-        // answered earlier and still in flight, a label refresh) is the one
-        // this DELETE named and goes; a worker registered under a fresh id
-        // since is not and stays. A revision pin held the removal behind
-        // the job that moves the revision and then skipped the worker,
-        // every time.
+        // The removal is pinned by id at no revision: a worker rebuilt under its id meanwhile still
+        // goes, one registered under a fresh id stays.
         let mut entries = find_workers_by_url(&self.worker_registry, &url)
             .into_iter()
             .filter_map(|worker| {
@@ -1079,26 +953,16 @@ impl WorkerService {
                 Some((id.as_str().to_string(), None))
             })
             .collect::<HashMap<String, Option<u64>>>();
-        // The named worker's own id, not one read back through the URL: a
-        // registration landing at the URL between the two reads is not this
-        // request's to remove.
+        // The named worker's own id, not one read back through the URL: a registration landing at
+        // the URL between the two reads is not this request's to remove.
         entries.insert(worker_id.as_str().to_string(), None);
         let job = Job::RemoveWorker {
             url: url.clone(),
             expected_revisions: Some(entries),
             asker: WorkerJobAsker::Api,
         };
-        // One removal per URL at a time: a registration's own end queues one
-        // for the workers it registered and did not finish, and a repeated
-        // DELETE would queue another; the second would find the worker
-        // draining and remove it without the drain wait the first sits out.
-        // The removal in flight holds the URL; this DELETE's removal is kept
-        // and runs on its heels (`run_kept`), after it and never beside it.
-        // A repeated DELETE's removal finds nothing left then; one behind a
-        // guarded cleanup that skipped a worker replaced since the cleanup's
-        // snapshot removes that worker, where a DELETE answered by the
-        // cleanup alone removed nothing. A kept label refresh runs after
-        // the kept removals, on any worker they leave standing.
+        // One removal per URL at a time: a second would find the worker draining and remove it
+        // without the drain wait; this one is kept and runs after the one in flight.
         job_queue
             .submit_or_defer(job)
             .await
@@ -1107,8 +971,6 @@ impl WorkerService {
         Ok(DeleteWorkerResult { worker_id, url })
     }
 
-    /// A key is checked against the transport of every worker a write replaces, each rank of a
-    /// data-parallel group included.
     fn check_key_for(&self, url: &str, key: Option<&str>) -> Result<(), WorkerServiceError> {
         let Some(key) = key else {
             return Ok(());
@@ -1139,9 +1001,8 @@ impl WorkerService {
                 worker_id: worker_id_raw.to_string(),
             })?;
         let worker = self.worker_registry.get_by_url(&url);
-        // Only a PATCH of labels edits what a provider publishes. Decided
-        // before the body is validated, as for a PUT, so reserved labels sent
-        // to a discovered worker are told where to make the change.
+        // Decided before the body is validated, as for a PUT, so reserved labels sent to a
+        // discovered worker are told where to make the change.
         if let (Some(_), Some(worker)) = (&update.labels, &worker) {
             refuse_discovery_owned(worker.as_ref())?;
         }
@@ -1165,17 +1026,8 @@ impl WorkerService {
                 .await
                 .map_err(|e| WorkerServiceError::QueueSubmitFailed { message: e })?;
         } else {
-            // An id whose URL's registration job is still in the queue is a
-            // registration in flight: it is polled (GET) or ended (DELETE), not
-            // edited. An update job for it would write its status over the
-            // registration's entry in the job queue, and with it the claim that
-            // keeps a second POST of the URL off the same id. An id with no
-            // worker under its URL and no such job is a completed data-parallel
-            // group (its ranks stand under the rank URLs, the POST's id maps to
-            // the base), whose update reaches every rank through the URL. The
-            // check and the update's claim are one entry operation, and the
-            // update writes only over its own entry once it holds a slot, so a
-            // registration that claims the URL in between keeps its entry.
+            // An update job for a registration in flight would overwrite its queue entry and the
+            // claim that keeps a second POST off the id; check and claim are one entry operation.
             let admitted = job_queue
                 .submit_unless_registering(job)
                 .await

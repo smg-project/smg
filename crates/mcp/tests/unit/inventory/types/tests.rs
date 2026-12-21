@@ -67,10 +67,8 @@ fn test_tool_entry_expiration() {
     let tool = create_test_tool("expiring_tool");
     let entry = ToolEntry::from_server_tool("server", tool).with_ttl(Duration::from_millis(1));
 
-    // Should not be expired immediately
     assert!(!entry.is_expired());
 
-    // After waiting, should be expired
     std::thread::sleep(Duration::from_millis(5));
     assert!(entry.is_expired());
 }

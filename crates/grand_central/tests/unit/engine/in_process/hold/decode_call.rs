@@ -1,20 +1,26 @@
-//! If a decode call takes no decode, the pair keeps its chosen decode and regains its booking
-//! without another room check, even when a route rule panics. The booking ends when the host
-//! sends that decode, a later call issues its decode, or the prefill ends.
-
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
+    future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
+    pin::pin,
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    task::{Context, Poll, Waker},
 };
 
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
 use tokio::time::{sleep, Duration};
 
 use super::*;
-use crate::engine::{
-    framework::admission::booked::{tests::records, DECODES, FIRST},
-    in_process::task::tests::{monitor, settle, spawned},
+use crate::{
+    engine::{
+        framework::admission::booked::{
+            tests::{records, worker_on_reader},
+            DECODES, FIRST,
+        },
+        in_process::task::tests::{monitor, settle, spawned},
+    },
+    tracking::rank_credit::tests::ended::{clear_live_read_step, on_live_read_step},
 };
 
 fn load_limits(decodes: u32) -> Value {
@@ -24,7 +30,6 @@ fn load_limits(decodes: u32) -> Value {
     })
 }
 
-/// Enforce the send limits and defer the decode decision until after prefill.
 fn later() -> PolicySpec {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = holding(presets, 1, load_limits(4), 8);
@@ -46,7 +51,6 @@ fn reports() -> HashMap<String, WorkerLoadResponse> {
     names.into_iter().map(report).collect()
 }
 
-/// Include booking records with and without a pool.
 fn kept_records(engine: &InProcess) -> usize {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -111,7 +115,6 @@ async fn a_decode_call_that_takes_no_decode_books_the_pairs_part_again() {
     task.abort();
 }
 
-/// With a fractional share, `count-only` keeps bookings without holding requests.
 #[tokio::test(start_paused = true)]
 async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted() {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -139,7 +142,6 @@ async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted(
     settle().await;
     assert_eq!(held(engine), (vec![0.0, 1.0], 1), "its part stands again");
 
-    // The restored booking fills this host's half, yet one more pair can book alongside it.
     let second = engine.place(&request).expect("placed at once");
     assert_eq!(counted(engine, AdmissionResult::Passed), 2);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
@@ -157,13 +159,13 @@ async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted(
     task.abort();
 }
 
-/// A session pin bypasses the profile. No send count takes over at issue, so release ends
-/// the booking. The call restores it, and admission counts the chosen decode when sent.
 #[test]
 fn a_kept_decode_whose_call_takes_no_decode_books_its_part_again() {
     let mut document = later();
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let sides = Sides::two();
@@ -176,7 +178,6 @@ fn a_kept_decode_whose_call_takes_no_decode_books_its_part_again() {
         ..sides.request(true)
     };
 
-    // The first pair uses the profiles and establishes the session pins.
     let mut first = engine.place(&request).expect("room on both pools");
     first.sent(Side::Prefill);
     assert_eq!(first.decode_again(&request), Ok(()));
@@ -263,4 +264,232 @@ fn a_prefills_end_that_takes_its_chosen_decodes_part_wakes_the_pair_that_waits()
     assert_eq!(stood(engine).0[1].iter().sum::<f64>(), 1.0, "the part left");
     assert!(turned(), "the prefill's end is the call that wakes it");
     drop(second);
+}
+
+#[tokio::test]
+async fn a_decode_call_that_takes_no_decode_wakes_a_ticket_filed_under_a_late_mark() {
+    struct ClearLiveRead;
+    impl Drop for ClearLiveRead {
+        fn drop(&mut self) {
+            clear_live_read_step();
+        }
+    }
+
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut document = holding(presets, 1, load_limits(2), 8);
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = hosted(&document);
+    let sides = Arc::new(Sides {
+        published: [
+            PublishedList::new(side("prefill", WorkerType::Prefill, 1)),
+            PublishedList::new(side("decode", WorkerType::Decode, 1)),
+        ],
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    });
+
+    let mut pair_a = engine
+        .place(&sides.request(true))
+        .expect("pair_a fits")
+        .kept();
+    pair_a.sent(Side::Prefill);
+    pair_a.sent(Side::Decode);
+
+    let mut pair_b = engine.place(&sides.request(true)).expect("pair_b fits");
+    pair_b.sent(Side::Prefill);
+
+    let decode_on = {
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admission");
+        worker_on_reader(admitted, 1)
+    };
+    let walk_rejected = Arc::new(AtomicBool::new(false));
+    let phase = Arc::new(AtomicU8::new(0));
+    let queued: Arc<parking_lot::Mutex<Option<Ticket>>> = Arc::new(parking_lot::Mutex::new(None));
+
+    let pair_a_slot = RefCell::new(Some(pair_a));
+    let walk_rejected_hook = Arc::clone(&walk_rejected);
+    let phase_hook = Arc::clone(&phase);
+    let queued_hook = Arc::clone(&queued);
+    let sides_hook = Arc::clone(&sides);
+    let _clear = ClearLiveRead;
+    on_live_read_step(move |point| {
+        let current = phase_hook.load(Ordering::SeqCst);
+        if current == 0
+            && point == 1
+            && walk_rejected_hook.load(Ordering::SeqCst)
+            && decode_on() == 3
+        {
+            phase_hook.store(1, Ordering::SeqCst);
+            if let Some(pair_a) = pair_a_slot.borrow_mut().as_mut() {
+                pair_a.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+            }
+        } else if current == 1 && point == 0 {
+            phase_hook.store(2, Ordering::SeqCst);
+            if let Err(Unplaced::Held(ticket)) = engine.place(&sides_hook.request(true)) {
+                *queued_hook.lock() = Some(ticket);
+            }
+        }
+    });
+
+    let walk_rejected_admits = Arc::clone(&walk_rejected);
+    let admits = |_: &dyn Worker| {
+        walk_rejected_admits.store(true, Ordering::SeqCst);
+        false
+    };
+    let unsendable = PlaceRequest {
+        admits: Some(&admits),
+        ..sides.request(true)
+    };
+    assert_eq!(pair_b.decode_again(&unsendable), Err(Unplaced::NoWorkers));
+    assert!(pair_b.decode_chosen());
+    assert_eq!(phase.load(Ordering::SeqCst), 2);
+
+    let ticket = queued
+        .lock()
+        .take()
+        .expect("ticket filed while the late mark stood");
+    let mut turn = pin!(engine.turn(ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "decode_stands_again must take the wake owed by its recheck"
+    );
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("granted turn places");
+    drop((placed, pair_b));
+}
+
+#[tokio::test]
+async fn a_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_document() {
+    struct ClearLiveRead;
+    impl Drop for ClearLiveRead {
+        fn drop(&mut self) {
+            clear_live_read_step();
+        }
+    }
+
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut doc1 = holding(presets.clone(), 1, load_limits(2), 8);
+    doc1.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let mut doc2 = holding(presets, 3, load_limits(2), 8);
+    doc2.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let engine = hosted(&doc1);
+
+    let standing = engine.in_force().applied;
+    assert_eq!(engine.in_force().spec.generation(), 1);
+    engine.apply(validated(&doc2)).expect("gen 3 applies");
+    let next = engine.applied.swap(standing, Ordering::Release);
+    assert_eq!(
+        engine.in_force().spec.generation(),
+        1,
+        "test thread keeps gen 1 between apply's two stores"
+    );
+
+    let sides = Arc::new(Sides {
+        published: [
+            PublishedList::new(side("prefill", WorkerType::Prefill, 1)),
+            PublishedList::new(side("decode", WorkerType::Decode, 1)),
+        ],
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    });
+
+    let (pair_a, mut pair_b) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert_eq!(engine.in_force().spec.generation(), 3);
+                let mut pair_a = engine
+                    .place(&sides.request(true))
+                    .expect("pair_a fits")
+                    .kept();
+                pair_a.sent(Side::Prefill);
+                pair_a.sent(Side::Decode);
+
+                let mut pair_b = engine.place(&sides.request(true)).expect("pair_b fits");
+                pair_b.sent(Side::Prefill);
+                (pair_a, pair_b)
+            })
+            .join()
+            .expect("gen 3 placement thread")
+    });
+
+    let decode_on = {
+        let doc = engine.document.load_full();
+        assert_eq!(doc.spec.generation(), 3);
+        let admitted = doc.spec.engine().admitted().expect("admission");
+        worker_on_reader(admitted, 1)
+    };
+    let walk_rejected = Arc::new(AtomicBool::new(false));
+    let phase = Arc::new(AtomicU8::new(0));
+    let queued: Arc<parking_lot::Mutex<Option<Ticket>>> = Arc::new(parking_lot::Mutex::new(None));
+
+    let pair_a_slot = RefCell::new(Some(pair_a));
+    let walk_rejected_hook = Arc::clone(&walk_rejected);
+    let phase_hook = Arc::clone(&phase);
+    let queued_hook = Arc::clone(&queued);
+    let sides_hook = Arc::clone(&sides);
+    let _clear = ClearLiveRead;
+    on_live_read_step(move |point| {
+        let current = phase_hook.load(Ordering::SeqCst);
+        if current == 0
+            && point == 1
+            && walk_rejected_hook.load(Ordering::SeqCst)
+            && decode_on() == 2
+        {
+            phase_hook.store(1, Ordering::SeqCst);
+            if let Some(pair_a) = pair_a_slot.borrow_mut().as_mut() {
+                pair_a.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+            }
+        } else if current == 1 && point == 0 {
+            phase_hook.store(2, Ordering::SeqCst);
+            let filed = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| engine.place(&sides_hook.request(true)))
+                    .join()
+                    .expect("gen 3 ticket thread")
+            });
+            if let Err(Unplaced::Held(ticket)) = filed {
+                *queued_hook.lock() = Some(ticket);
+            }
+        }
+    });
+
+    let walk_rejected_admits = Arc::clone(&walk_rejected);
+    let admits = |_: &dyn Worker| {
+        walk_rejected_admits.store(true, Ordering::SeqCst);
+        false
+    };
+    let unsendable = PlaceRequest {
+        admits: Some(&admits),
+        ..sides.request(true)
+    };
+    assert_eq!(engine.in_force().spec.generation(), 1);
+    let outcome = pair_b.decode_again(&unsendable);
+    engine.applied.store(next, Ordering::Release);
+    assert_eq!(outcome, Err(Unplaced::NoWorkers));
+    assert!(pair_b.decode_chosen());
+    assert_eq!(phase.load(Ordering::SeqCst), 2);
+
+    let ticket = queued
+        .lock()
+        .take()
+        .expect("ticket filed while the late mark stood");
+    let mut turn = pin!(engine.turn(ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "decode_stands_again must read the cell and wake the newer document's ticket"
+    );
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("granted turn places");
+    drop((placed, pair_b));
 }

@@ -3,18 +3,15 @@ use std::time::Duration;
 /// Configuration for the SMG client.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// Base URL of the SMG server (e.g. `http://localhost:30000`).
     pub base_url: String,
-    /// Optional API key for authentication. Falls back to `SMG_API_KEY` env var.
     pub api_key: Option<String>,
-    /// Request timeout. Defaults to 60 seconds.
     pub timeout: Duration,
-    /// Maximum number of retries for transient errors. Defaults to 2.
     pub max_retries: u32,
 }
 
 impl ClientConfig {
-    /// Create a new config with just a base URL. API key is read from `SMG_API_KEY`.
+    /// Create a config for `base_url` with the API key from `SMG_API_KEY` when set, a 60-second
+    /// timeout and 2 retries.
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
@@ -24,13 +21,11 @@ impl ClientConfig {
         }
     }
 
-    /// Set the API key explicitly.
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
         self
     }
 
-    /// Set the request timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self

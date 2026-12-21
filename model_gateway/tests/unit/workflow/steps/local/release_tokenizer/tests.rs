@@ -34,7 +34,6 @@ fn app_context() -> Arc<AppContext> {
     )
 }
 
-/// Models a gRPC registration that loaded its tokenizer from `tokenizer_path`.
 fn worker(app_context: &AppContext, url: &str, model: &str, source: &str) -> Arc<dyn Worker> {
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
@@ -47,7 +46,6 @@ fn worker(app_context: &AppContext, url: &str, model: &str, source: &str) -> Arc
     worker
 }
 
-/// Simulates a startup or `POST /v1/tokenizers` entry loaded outside worker registration.
 async fn tokenizer(app_context: &AppContext, name: &str, source: &str) {
     app_context
         .tokenizer_registry
@@ -72,7 +70,6 @@ async fn worker_tokenizer(app_context: &AppContext, name: &str, source: &str) {
     }
 }
 
-/// Match the removal workflow's order after draining and stop just before tokenizer release.
 async fn remove_from_registries(
     app_context: &Arc<AppContext>,
     worker: Arc<dyn Worker>,
@@ -126,7 +123,6 @@ fn bare_http_worker(app_context: &AppContext, url: &str, model: &str) -> Arc<dyn
     worker
 }
 
-/// Lets the tasks the step spawned run to their next wait.
 async fn settle() {
     for _ in 0..16 {
         tokio::task::yield_now().await;
@@ -223,7 +219,6 @@ async fn a_model_a_worker_only_lists_keeps_its_entry() {
     );
 }
 
-/// With autoload disabled the gateway treats all entries as the operator's and skips release.
 #[tokio::test]
 async fn autoload_disabled_keeps_the_entry() {
     let app_context = app_context_for_tests(
@@ -243,7 +238,6 @@ async fn autoload_disabled_keeps_the_entry() {
     );
 }
 
-/// An HTTP worker can keep the tokenizer loaded by a gRPC worker's registration.
 #[tokio::test]
 async fn a_mixed_pools_tokenizer_leaves_with_its_last_worker_of_either_wire() {
     for grpc_first in [true, false] {
@@ -270,7 +264,6 @@ async fn a_mixed_pools_tokenizer_leaves_with_its_last_worker_of_either_wire() {
     }
 }
 
-/// HTTP registration loads no tokenizer. Startup names this entry after its `--model-path`.
 #[tokio::test]
 async fn the_startup_entry_stays_when_an_http_workers_model_is_the_model_path() {
     let app_context = app_context_for_tests(
@@ -296,8 +289,6 @@ async fn the_startup_entry_stays_when_an_http_workers_model_is_the_model_path() 
     );
 }
 
-/// Between candidate selection and removal, the new worker's load finds the existing entry.
-/// Release must restore it under the same id.
 #[tokio::test]
 async fn a_registration_under_the_release_keeps_the_entry() {
     let app_context = app_context();
@@ -369,7 +360,6 @@ async fn a_put_back_waits_out_a_competing_load_that_succeeds() {
     );
 }
 
-/// If the competing load fails, `put_back` takes the lock and restores the original id.
 #[tokio::test]
 async fn a_put_back_waits_out_a_competing_load_that_fails() {
     let app_context = app_context();
@@ -405,7 +395,6 @@ async fn a_put_back_waits_out_a_competing_load_that_fails() {
     assert_eq!(app_context.tokenizer_registry.len(), 1);
 }
 
-/// A registration can claim the free name after removal but before `put_back`.
 #[tokio::test]
 async fn a_fresh_load_under_the_put_back_drops_the_removed_entry_config() {
     let app_context = app_context();
@@ -441,8 +430,6 @@ async fn a_fresh_load_under_the_put_back_drops_the_removed_entry_config() {
     );
 }
 
-/// The replacement leaves while its load holds the lock, so removal finds no entry.
-/// After that load fails, `put_back` must check for workers again once it restores the entry.
 #[tokio::test]
 async fn the_replacement_leaving_under_the_put_back_empties_the_registry() {
     let app_context = app_context();
@@ -492,8 +479,6 @@ async fn the_replacement_leaving_under_the_put_back_empties_the_registry() {
     assert!(!app_context.worker_loaded_tokenizers.contains(&id));
 }
 
-/// The replacement's successful load creates a worker-owned entry. If the last worker
-/// left during that load, the second check in `put_back` releases the fresh entry.
 #[tokio::test]
 async fn the_replacement_leaving_under_a_fresh_load_empties_the_registry() {
     let app_context = app_context();
@@ -539,7 +524,6 @@ async fn the_replacement_leaving_under_a_fresh_load_empties_the_registry() {
     assert!(!app_context.worker_loaded_tokenizers.contains(&fresh));
 }
 
-/// Removal can miss an in-flight load. After publication, registration rechecks for workers.
 #[tokio::test]
 async fn the_last_worker_leaving_under_its_own_load_empties_the_registry() {
     let app_context = app_context();
@@ -563,7 +547,6 @@ async fn the_last_worker_leaving_under_its_own_load_empties_the_registry() {
     assert!(!app_context.worker_loaded_tokenizers.contains(&id));
 }
 
-/// Release must match both name and id in case an operator reused the name after another removal.
 #[tokio::test]
 async fn a_replacement_registered_between_the_look_and_the_release_stays() {
     let app_context = app_context();
@@ -588,8 +571,6 @@ async fn a_replacement_registered_between_the_look_and_the_release_stays() {
     assert!(!app_context.worker_loaded_tokenizers.contains(&replacement));
 }
 
-/// Removing the last two workers can select the same entry twice. If a new worker appears,
-/// the second release must leave the entry intact while the first reloads it under the same id.
 #[tokio::test]
 async fn a_release_under_a_put_backs_load_of_the_same_entry_takes_nothing() {
     let app_context = app_context();

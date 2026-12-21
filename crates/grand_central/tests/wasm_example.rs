@@ -1,6 +1,5 @@
-//! Run the component built by `examples/wasm/wasm-guest-policy/build.sh`.
-//! If the artifact can't be read, report a skip on stderr unless `SMG_REQUIRE_POLICY_GUEST`
-//! is nonempty. The CI job that builds the example sets it to make read errors fatal.
+//! If the artifact can't be read, report a skip on stderr unless `SMG_REQUIRE_POLICY_GUEST` is
+//! nonempty.
 #![cfg(feature = "wasm")]
 #![expect(
     clippy::expect_used,
@@ -28,6 +27,7 @@ const ARTIFACT: &str = concat!(
     "/../../examples/wasm/wasm-guest-policy/target/wasm32-unknown-unknown/release/wasm_guest_policy.component.wasm"
 );
 
+/// `.github/workflows/pr-test-rust.yml` sets this where it builds the example.
 const REQUIRE_POLICY_GUEST: &str = "SMG_REQUIRE_POLICY_GUEST";
 
 #[expect(
@@ -51,7 +51,6 @@ fn example_or_skip(test: &str) -> Option<Vec<u8>> {
 }
 
 /// `init` accepts one byte (0–100% session bonus) or an empty config for the 20% default.
-/// The example counts completions, so the spec subscribes only to those events.
 fn spec_with(component: Vec<u8>, config: &[u8]) -> PluginSpec {
     let mut spec = PluginSpec::new("example", component);
     spec.config = config.to_vec();
@@ -61,12 +60,10 @@ fn spec_with(component: Vec<u8>, config: &[u8]) -> PluginSpec {
     spec
 }
 
-/// Use the default failure mode.
 fn engine_with(component: Vec<u8>, config: &[u8]) -> (Arc<Plugin>, Engine) {
     engine_under(spec_with(component, config))
 }
 
-/// The example supplies all three stages without a fallback.
 fn engine_under(spec: PluginSpec) -> (Arc<Plugin>, Engine) {
     let runtime = Arc::new(Runtime::new(&OpenDecisions::new()).expect("a runtime"));
     let plugin = Plugin::load(&runtime, spec).expect("the example loads");
@@ -127,7 +124,6 @@ fn first_pick(engine: &Engine, candidates: &[Candidate]) -> Option<u64> {
         .and_then(|pick| pick.targets.iter().next().map(|target| target.id.0))
 }
 
-/// The record component imports only the package's own interfaces.
 #[test]
 fn the_example_loads_and_picks_the_least_loaded_healthy_worker() {
     let Some(component) =
@@ -158,7 +154,6 @@ fn the_example_loads_and_picks_the_least_loaded_healthy_worker() {
     full[2].has_capacity = false;
     assert_eq!(first_pick(&engine, &full), Some(101));
 
-    // With no session hit, the lower position wins this tie.
     let mut tied = pool([true, true, true, false]);
     tied[1].in_flight = tied[2].in_flight;
     assert_eq!(first_pick(&engine, &tied), Some(101));
@@ -189,7 +184,6 @@ fn the_examples_session_bonus_is_its_configuration() {
     assert_eq!(first_pick(&by_default, &candidates), Some(100));
 }
 
-/// Invalid bonus configs must fail loading with the plugin's own message and block the apply.
 #[test]
 fn the_example_refuses_a_configuration_it_cannot_read() {
     let Some(component) = example_or_skip("the_example_refuses_a_configuration_it_cannot_read")
@@ -214,7 +208,6 @@ fn the_example_refuses_a_configuration_it_cannot_read() {
     }
 }
 
-/// With no fallback, emptying an unusable pool counts as a valid answer in both failure modes.
 #[test]
 fn the_example_sheds_an_unusable_pool_and_counts_completions() {
     let Some(component) =

@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-/// Only ordinary text can bypass the prepared-control stream on a prepared worker.
 fn managed_pool_accepts_ordinary_text_but_not_media_or_control_envelopes() {
     let mut request = sg::GenerateRequest::default();
     assert!(!requires_managed_control(&request));

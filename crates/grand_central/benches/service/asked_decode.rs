@@ -43,10 +43,9 @@ use smg_grand_central::{
     tracking::{Outcome, Placement, PlacementSide, Side, TransportClass},
     worker_host::Members,
 };
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, runtime::PoolRoutingSummary};
 use tokio::runtime::Runtime;
 
-/// Allow ample time for loopback even under Callgrind.
 const WAIT: Duration = Duration::from_secs(60);
 
 fn later() -> AppliedSpec {
@@ -70,7 +69,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// The first answer must name only the prefill. Local placement would measure a different path.
 fn chosen<'a>(host: &Host, dials: &Runtime, request: &PlaceRequest<'a>) -> Placement<'a> {
     let asked = host
         .engine
@@ -82,10 +80,9 @@ fn chosen<'a>(host: &Host, dials: &Runtime, request: &PlaceRequest<'a>) -> Place
     placement
 }
 
-/// Call after dispatching the measured prefill. A decode call on the decide stream can
-/// overtake dispatch on the session stream and be refused, leaving the decode chosen.
-/// In place of the gateway's prefill work, retry on a second pair. Once its decode is
-/// accepted, session ordering guarantees the controller has read both dispatches.
+/// Call after dispatching the measured prefill. A decode call on the decide stream can overtake
+/// dispatch on the session stream and be refused, so retry on a second pair; once its decode is
+/// accepted, the controller has read both pairs' prefill dispatches.
 fn ordered(host: &Host, dials: &Runtime, request: &PlaceRequest<'_>) {
     let mut pair = chosen(host, dials, request);
     pair.sent(Side::Prefill);
@@ -127,7 +124,6 @@ fn main() {
         match arg.as_str() {
             "--requests" => requests = number().expect("a count of pairs"),
             "--workers" => workers = number().expect("a count of workers a side"),
-            // What `cargo bench` hands every target.
             _ => {}
         }
     }
@@ -138,8 +134,12 @@ fn main() {
     let (host, rows) = Host::of(later(), &roles, link);
     assert_eq!(rows, served.rows, "one numbering of the workers");
     let (prefills, decodes) = host.list.lent().workers.split_at(workers);
-    let prefills = PublishedList::new(prefills.iter().cloned().collect());
-    let decodes = PublishedList::new(decodes.iter().cloned().collect());
+    // Each side published with its routing summary, as a gateway publishes its lists.
+    let summed = |side: &[Arc<dyn Worker>]| {
+        let summary = PoolRoutingSummary::from_workers(side);
+        PublishedList::with_summary(side.iter().cloned().collect(), summary)
+    };
+    let (prefills, decodes) = (summed(prefills), summed(decodes));
     // The host's own word of a pair: every prefill with every decode.
     let every: Vec<u32> = (0..).take(workers).collect();
     let classes = PartnerClasses::number(workers, (0..workers).map(|_| &every[..]));

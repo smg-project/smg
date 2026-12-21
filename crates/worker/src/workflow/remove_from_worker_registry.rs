@@ -1,5 +1,3 @@
-//! Step to remove workers from worker registry.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,17 +17,8 @@ use crate::{
     worker::WorkerStatus,
 };
 
-/// Step to remove workers from the worker registry.
-///
-/// A pinned removal (`WorkerRemovalRequest::expected_revisions`) removes the incarnation it
-/// selected: an id pinned at a revision, while the worker is at that revision or still reads
-/// `Draining` under a mark entered at or below it (this job's, or an earlier removal's that
-/// never completed; a rebuild under the id inherits it, a registration of the URL alone starts
-/// without it); an id pinned at no revision (a `DELETE`'s), as it stands. A replacement that
-/// stands on its own (a registration's, one never drained, or one a later removal drains again)
-/// and a registration under the URL since the selection are left standing and leave the job, so
-/// the policy step touches nothing of them. An unguarded removal removes whatever stands under
-/// each URL.
+/// A pinned removal takes only the incarnation it selected: the pinned revision, or a rebuild still
+/// `Draining` under a mark at or below the pin; an id pinned at no revision goes as it stands.
 pub struct RemoveFromWorkerRegistryStep;
 
 #[async_trait]
@@ -70,13 +59,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                                 standing.push(worker_url);
                                 None
                             }
-                            // The `DELETE`'s pin: the id as it stands.
                             Some(None) => registry.remove(&worker_id),
-                            // The incarnation selected: at the pinned revision, or a rebuild
-                            // still reading `Draining`, the drained worker continued. A
-                            // replacement that read neither the revision nor the mark stands
-                            // on its own; so does one a later removal drains (a mark above
-                            // the pin), whose window still runs.
+                            // A replacement that read neither the revision nor the mark stands on
+                            // its own; so does one a later removal drains (a mark above the pin),
+                            // whose window still runs.
                             Some(Some(pinned)) => {
                                 let pinned = *pinned;
                                 let removed = registry.remove_if(&worker_id, |worker| {
@@ -100,9 +86,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                         }
                     }
                 };
-                // A pinned removal that took nothing, with a worker under the URL now (the pinned
-                // id gone and a registration since, between the lookup and the removal): not
-                // this job's, so the URL leaves the job.
+                // The pinned id may be gone and a registration landed between the lookup and the
+                // removal: not this job's, so the URL leaves the job.
                 if outcome.is_none()
                     && pins.is_some()
                     && standing.last().copied() != Some(worker_url.as_str())
@@ -152,11 +137,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
     }
 }
 
-/// Up to this many URLs left standing are searched as a list; above it, as a set, so a removal
-/// that leaves many standing does not compare every pair.
 const STANDING_LIST_MAX: usize = 32;
 
-/// The workers whose URL is not among the URLs left `standing`.
 fn not_standing(workers: &[Arc<dyn Worker>], standing: &[&str]) -> Vec<Arc<dyn Worker>> {
     if standing.len() <= STANDING_LIST_MAX {
         return workers
@@ -205,8 +187,6 @@ mod tests {
         })
     }
 
-    /// The data the selection leaves for the step: the workers found under
-    /// `url`, and the request's pins, if any.
     fn make_context(
         host: Arc<RegistryHost>,
         url: &str,
@@ -230,8 +210,6 @@ mod tests {
         WorkflowContext::new(WorkflowInstanceId::new(), data)
     }
 
-    /// A pinned removal takes the worker it selected and nothing else: the worker found left
-    /// after the selection and a registration landed under the URL since, which stays standing.
     #[tokio::test]
     async fn a_pinned_removal_leaves_a_worker_registered_under_the_url_since_its_selection() {
         let url = "http://w1:8080";
@@ -278,8 +256,6 @@ mod tests {
             ctx.data.removed_workers.is_empty(),
             "the step removed nothing"
         );
-        // The job carries nothing of the URL any more: the policy step after
-        // this one leaves the fresh worker's state alone.
         assert!(
             ctx.data.worker_urls.is_empty(),
             "the fresh worker's URL is out of the job"
@@ -297,8 +273,6 @@ mod tests {
         );
     }
 
-    /// A rebuild under a revision-pinned id that still reads `Draining` (it inherited the
-    /// drain's mark; nothing re-activated it) goes with the removal, by id.
     #[tokio::test]
     async fn a_rebuild_that_still_drains_goes_with_a_revision_pinned_removal() {
         let url = "http://w1:8080";
@@ -317,7 +291,6 @@ mod tests {
                 Some(pinned),
             )])),
         );
-        // The drain wrote `Draining`; the rebuild under the id inherits it.
         found.set_status(WorkerStatus::Draining);
         let rebuilt = build_worker(url);
         assert!(
@@ -353,9 +326,6 @@ mod tests {
         );
     }
 
-    /// A replacement that stands on its own under a revision-pinned id is left standing and
-    /// leaves the job: a registration's during the drain wait (activated or not), one a later
-    /// removal drains again, one of a worker the drain never marked.
     #[tokio::test]
     async fn a_replacement_that_stands_on_its_own_survives_a_revision_pinned_removal() {
         let as_installed: &[WorkerStatus] = &[];
@@ -406,8 +376,6 @@ mod tests {
                 "the replacement moved the revision"
             );
             assert_eq!(replacement.status(), installed, "it stands on its own");
-            // Put back in service and drained again by a later removal: a
-            // mark entered above the pin.
             for status in after {
                 replacement.set_status(*status);
             }
@@ -442,8 +410,6 @@ mod tests {
         }
     }
 
-    /// An id pinned at no revision (a `DELETE`'s) is removed as it stands, a rebuild under the
-    /// id too, drained or activated: the `DELETE` named the id.
     #[tokio::test]
     async fn a_no_revision_pin_removes_the_rebuild_under_its_id_as_it_stands() {
         for after in [WorkerStatus::Draining, WorkerStatus::Ready] {
@@ -487,7 +453,6 @@ mod tests {
         }
     }
 
-    /// An unguarded removal (no pins) takes whatever stands under the URL.
     #[tokio::test]
     async fn an_unguarded_removal_takes_the_worker_under_the_url() {
         let url = "http://w1:8080";
@@ -528,8 +493,6 @@ mod tests {
         );
     }
 
-    /// A removal that leaves more URLs standing than the list bound keeps the workers it
-    /// removed, and only those, as one below the bound does.
     #[tokio::test]
     async fn a_removal_that_leaves_many_urls_standing_keeps_the_workers_it_removed() {
         let registry = Arc::new(WorkerRegistry::new());
@@ -549,7 +512,6 @@ mod tests {
             found.clone(),
             Some(pins),
         );
-        // Every other URL takes a new registration since the selection.
         for worker in found.iter().step_by(2) {
             let id = registry.get_id_by_url(worker.url()).expect("registered");
             assert!(registry.remove(&id).is_some(), "the worker found leaves");
@@ -580,8 +542,6 @@ mod tests {
         assert_eq!(kept, removed);
     }
 
-    /// Every worker of a URL left standing leaves the job, also where the URL repeats, whether
-    /// the URLs are searched as a list or as a set.
     #[test]
     fn a_repeated_url_left_standing_takes_each_worker_of_it() {
         let workers = vec![

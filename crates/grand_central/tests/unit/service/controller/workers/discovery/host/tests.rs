@@ -13,9 +13,6 @@ use crate::{
 const URL: &str = "http://worker:8000";
 const CALLED: &str = "http://called:8000";
 
-/// The holder of a store's worker objects with two rows written through
-/// it: one the provider found, and a call's row that bears the provider's
-/// label. With the found row's object.
 fn a_laid_row() -> (WorkerObjects, Option<WorkerId>) {
     let store = Arc::new(MemoryStore::new());
     let workers = WorkerObjects::new(Arc::clone(&store));
@@ -56,11 +53,6 @@ fn the_host_lists_the_objects_of_the_rows_the_provider_made() {
     assert_eq!(actual, [(id.expect("the laid row"), URL.to_owned())]);
 }
 
-/// A worker owed a registration again is left out of one list, and stands
-/// in the next: the pass that does not see it registers it anew. While a
-/// job holds the worker's address, the refresh that owes it among them,
-/// the worker is listed and stays owed: a pass asks no registration of
-/// such an address, and would spend what is owed on nothing.
 #[test]
 fn a_worker_owed_a_registration_is_left_out_of_one_list_once_no_job_holds_its_address() {
     let (workers, id) = a_laid_row();
@@ -68,7 +60,6 @@ fn a_worker_owed_a_registration_is_left_out_of_one_list_once_no_job_holds_its_ad
     let listed = |host: &Host| -> Vec<_> { host.workers().into_iter().map(|(id, _)| id).collect() };
     let id = id.expect("the laid row");
     let standing = std::slice::from_ref(&id);
-    // With no queue a pass asks nothing, and nothing owed is spent.
     assert!(host.owed().owe(URL));
     assert_eq!(listed(&host), standing, "no queue stands");
     let jobs = Arc::new(RecordedJobs::default());

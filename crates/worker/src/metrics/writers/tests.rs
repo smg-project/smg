@@ -10,8 +10,6 @@ use crate::{
     worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 
-/// Core engine gauges share these labels for the snapshot fixtures: a
-/// worker that is on neither side of a pair, whose engine reports no role.
 const CORE_LABELS: [&str; 4] = [
     "dp_rank=\"2\"",
     "model=\"m\"",
@@ -45,15 +43,12 @@ fn record_engine_load_sets_core_gauges_per_dp_rank() {
     assert_metric(&rendered, "smg_engine_running_requests", &CORE_LABELS, "7");
     assert_metric(&rendered, "smg_engine_waiting_requests", &CORE_LABELS, "3");
     assert_metric(&rendered, "smg_engine_gen_throughput", &CORE_LABELS, "42");
-    // PD gauges absent when no disagg section was reported.
     assert!(
         !rendered.contains("smg_engine_pd_"),
         "PD gauges must not appear without a disagg section; rendered:\n{rendered}"
     );
 }
 
-/// The capacity behind the usage ratio is a series of its own when the
-/// engine reports it, and absent when the record carries the ratio alone.
 #[test]
 fn record_engine_load_sets_the_kv_capacity_when_the_engine_reports_it() {
     let mut response = WorkerLoadResponse {
@@ -89,8 +84,6 @@ fn record_engine_load_sets_the_kv_capacity_when_the_engine_reports_it() {
     assert_metric(&rendered, "smg_engine_token_usage", &CORE_LABELS, "0.5");
 }
 
-/// A model's block size is one gauge, set from what the gateway knows, and
-/// 0 once it knows none.
 #[test]
 fn the_kv_block_size_of_a_model_is_a_gauge() {
     let rendered = render_with_recorder(|| {
@@ -217,11 +210,304 @@ fn record_engine_load_sums_running_and_waiting_per_rank_for_annotated_rollups() 
     }
 }
 
-/// The `smg_engine_*` set recorded through kept handles renders exactly as
-/// it does with a key built per record: the same series with the same
-/// values, a capacity or PD series only where a load carried the figure,
-/// and a rank's own record (the pushed shape) moving that rank's values
-/// alone.
+#[test]
+fn record_engine_load_skips_verdict_excluded_ranks() {
+    let single = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 2,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 9,
+                max_total_num_tokens: 4096,
+                verdict_excluded: true,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 2,
+                max_total_num_tokens: 8192,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let excluded_rank = SchedulerLoadSnapshot {
+        dp_rank: 2,
+        num_running_reqs: 7,
+        max_total_num_tokens: 4096,
+        verdict_excluded: true,
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        let worker = held("http://w:1").0;
+        Metrics::record_engine_load(worker.as_ref(), "m", "null", &single);
+        Metrics::record_engine_rank_load(worker.as_ref(), "m", "null", &excluded_rank);
+    });
+    assert!(
+        !rendered.contains("dp_rank=\"0\""),
+        "verdict_excluded rank must not be exported:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("dp_rank=\"2\""),
+        "verdict_excluded rank load must not be exported:\n{rendered}"
+    );
+    assert!(
+        rendered.lines().any(|line| {
+            line == "smg_engine_running_requests{worker=\"http://w:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 2"
+        }),
+        "current rank missing:\n{rendered}"
+    );
+
+    let rollup = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 3,
+        loads: vec![
+            SchedulerLoadSnapshot {
+                worker: Some("http://a:1".to_string()),
+                dp_rank: 0,
+                num_running_reqs: 3,
+                max_total_num_tokens: 1000,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                worker: Some("http://b:1".to_string()),
+                dp_rank: 0,
+                num_running_reqs: 9,
+                max_total_num_tokens: 3000,
+                verdict_excluded: true,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                worker: Some("http://c:1".to_string()),
+                dp_rank: 1,
+                num_running_reqs: 5,
+                verdict_excluded: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", &rollup);
+    });
+    assert!(
+        !rendered.contains("dp_rank=\"1\""),
+        "verdict_excluded rollup rank must not be exported:\n{rendered}"
+    );
+    for expected in [
+        "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 3",
+        "smg_engine_kv_capacity_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 1000",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+}
+
+#[test]
+fn record_engine_load_aggregates_throughput_capacity_ratios_and_pd_queues_for_annotated_rollups() {
+    let row = |worker: &str,
+               dp_rank: i32,
+               running: i32,
+               waiting: i32,
+               token_usage: f64,
+               gen_throughput: f64,
+               cache_hit_rate: f64,
+               capacity: i32| SchedulerLoadSnapshot {
+        worker: Some(worker.to_string()),
+        dp_rank,
+        num_running_reqs: running,
+        num_waiting_reqs: waiting,
+        token_usage,
+        gen_throughput,
+        cache_hit_rate,
+        max_total_num_tokens: capacity,
+        ..Default::default()
+    };
+    let with_pd = |mut snap: SchedulerLoadSnapshot,
+                   mode: &str,
+                   latency: Option<f64>,
+                   speed: Option<f64>,
+                   prefill_q: Option<i32>,
+                   decode_q: Option<i32>| {
+        snap.disagg_mode = Some(mode.to_string());
+        snap.kv_transfer_latency_ms = latency;
+        snap.kv_transfer_speed_gb_s = speed;
+        snap.prefill_queue_reqs = prefill_q;
+        snap.decode_queue_reqs = decode_q;
+        snap
+    };
+    let a0 = with_pd(
+        row("http://a:1", 0, 3, 1, 0.25, 40.0, 0.5, 1000),
+        "prefill",
+        Some(2.0),
+        Some(10.0),
+        Some(4),
+        Some(1),
+    );
+    let b0 = with_pd(
+        row("http://b:1", 0, 9, 40, 0.75, 60.0, 1.0, 3000),
+        "prefill",
+        Some(6.0),
+        Some(20.0),
+        Some(6),
+        Some(3),
+    );
+    let a1 = with_pd(
+        row("http://a:1", 1, 2, 8, 0.4, 25.0, 0.25, 2000),
+        "decode",
+        Some(1.5),
+        Some(8.0),
+        None,
+        Some(5),
+    );
+    let full = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 3,
+        loads: vec![a0.clone(), b0.clone(), a1.clone()],
+        ..Default::default()
+    };
+    let reordered = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 3,
+        loads: vec![b0, a1, a0],
+        ..Default::default()
+    };
+    for keep in [false, true] {
+        for response in [&full, &reordered] {
+            let rendered = render_with_recorder(|| {
+                handles::force_on_this_thread(Some(keep));
+                Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", response);
+                handles::reset();
+            });
+            for expected in [
+                "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 12",
+                "smg_engine_waiting_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 41",
+                "smg_engine_token_usage{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.625",
+                "smg_engine_gen_throughput{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 100",
+                "smg_engine_cache_hit_rate{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.75",
+                "smg_engine_kv_capacity_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 4000",
+                "smg_engine_pd_kv_transfer_latency_ms{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 4",
+                "smg_engine_pd_kv_transfer_speed_gb_s{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 15",
+                "smg_engine_pd_prefill_queue_reqs{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 10",
+                "smg_engine_pd_decode_queue_reqs{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 4",
+                "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 2",
+                "smg_engine_gen_throughput{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 25",
+                "smg_engine_kv_capacity_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"1\",role=\"null\"} 2000",
+                "smg_engine_pd_decode_queue_reqs{worker=\"http://gw:1\",role=\"decode\",dp_rank=\"1\"} 5",
+            ] {
+                assert!(
+                    rendered.lines().any(|line| line == expected),
+                    "keep={keep}: missing {expected} in:\n{rendered}"
+                );
+            }
+        }
+    }
+
+    let partial = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 2,
+        loads: vec![
+            row("http://a:1", 0, 3, 1, 0.25, 40.0, 0.5, 1000),
+            row("http://b:1", 0, 9, 40, 0.75, 60.0, 1.0, 0),
+        ],
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", &partial);
+    });
+    for expected in [
+        "smg_engine_token_usage{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.5",
+        "smg_engine_gen_throughput{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 100",
+        "smg_engine_cache_hit_rate{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.75",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains("smg_engine_kv_capacity_tokens"),
+        "partial capacity must not be exported:\n{rendered}"
+    );
+
+    let mixed_pd = |p2_q: i32, d1_q: i32| WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 3,
+        loads: vec![
+            with_pd(
+                row("http://p1:1", 0, 1, 0, 0.5, 10.0, 0.5, 1000),
+                "prefill",
+                Some(2.0),
+                None,
+                Some(3),
+                None,
+            ),
+            with_pd(
+                row("http://p2:1", 0, 2, 0, 0.5, 15.0, 0.5, 1000),
+                "prefill",
+                None,
+                None,
+                Some(p2_q),
+                None,
+            ),
+            with_pd(
+                row("http://d1:1", 0, 4, 0, 0.5, 25.0, 0.5, 1000),
+                "decode",
+                None,
+                None,
+                None,
+                Some(d1_q),
+            ),
+        ],
+        ..Default::default()
+    };
+    for keep in [false, true] {
+        let rendered = render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let worker = held("http://gw:1").0;
+            Metrics::record_engine_load(worker.as_ref(), "m", "null", &mixed_pd(4, 9));
+            Metrics::record_engine_load(worker.as_ref(), "m", "null", &mixed_pd(8, 11));
+            handles::reset();
+        });
+        for expected in [
+            "smg_engine_pd_kv_transfer_latency_ms{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 2",
+            "smg_engine_pd_prefill_queue_reqs{worker=\"http://gw:1\",role=\"prefill\",dp_rank=\"0\"} 11",
+            "smg_engine_pd_decode_queue_reqs{worker=\"http://gw:1\",role=\"decode\",dp_rank=\"0\"} 11",
+        ] {
+            assert!(
+                rendered.lines().any(|line| line == expected),
+                "keep={keep}: missing {expected} in:\n{rendered}"
+            );
+        }
+    }
+
+    let mut excluded = row("http://b:1", 0, 9, 40, 0.75, 60.0, 1.0, 0);
+    excluded.verdict_excluded = true;
+    let with_excluded = WorkerLoadResponse {
+        timestamp: "t".to_string(),
+        dp_rank_count: 2,
+        loads: vec![row("http://a:1", 0, 3, 1, 0.25, 40.0, 0.5, 1000), excluded],
+        ..Default::default()
+    };
+    let rendered = render_with_recorder(|| {
+        Metrics::record_engine_load(held("http://gw:1").0.as_ref(), "m", "null", &with_excluded);
+    });
+    for expected in [
+        "smg_engine_running_requests{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 3",
+        "smg_engine_token_usage{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 0.25",
+        "smg_engine_gen_throughput{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 40",
+        "smg_engine_kv_capacity_tokens{worker=\"http://gw:1\",model=\"m\",dp_rank=\"0\",role=\"null\"} 1000",
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+}
+
 #[test]
 fn the_engine_load_set_renders_the_same_through_kept_handles() {
     let report = |running: i32, hit_rate: f64| WorkerLoadResponse {
@@ -294,9 +580,6 @@ fn the_engine_load_set_renders_the_same_through_kept_handles() {
     );
 }
 
-/// A worker's load series carry the role it is registered in, whether or
-/// not its engine reports one, so a pool's load splits by role for every
-/// engine. The pair series keep the role the engine reports.
 #[test]
 fn a_load_series_carries_its_workers_registered_role() {
     let load = |disagg_mode: Option<&str>| WorkerLoadResponse {
@@ -348,8 +631,6 @@ fn a_load_series_carries_its_workers_registered_role() {
         3,
         "one series a worker, under one role:\n{rendered}"
     );
-    // The engine that reports its role has its pair series under it, and an
-    // engine that reports none has no pair series.
     assert_eq!(
         rendered
             .lines()
@@ -360,8 +641,6 @@ fn a_load_series_carries_its_workers_registered_role() {
     );
 }
 
-/// The registered role of each worker type: the two sides of a pair by
-/// name, and the engines' own `null` for a worker on neither.
 #[test]
 fn the_registered_role_is_the_side_of_a_pair_or_null() {
     use crate::worker::WorkerType;
@@ -376,7 +655,6 @@ fn test_intern_string_returns_same_arc() {
     let s1 = intern_string("test_model");
     let s2 = intern_string("test_model");
 
-    // Should return the same Arc (pointer equality)
     assert!(Arc::ptr_eq(&s1, &s2));
     assert_eq!(&*s1, "test_model");
 }
@@ -386,7 +664,6 @@ fn test_intern_string_different_strings() {
     let s1 = intern_string("model_a");
     let s2 = intern_string("model_b");
 
-    // Different strings should have different Arcs
     assert!(!Arc::ptr_eq(&s1, &s2));
     assert_eq!(&*s1, "model_a");
     assert_eq!(&*s2, "model_b");
@@ -401,8 +678,6 @@ fn test_intern_string_empty() {
     assert_eq!(&*s1, "");
 }
 
-/// A rank's label is its decimal text, from the table and past it: a
-/// rank's series keep one name whichever way the label is built.
 #[test]
 fn a_ranks_label_is_its_decimal_text_in_the_table_and_past_it() {
     for rank in [0, 1, 15, 16, 1000, -1] {
@@ -414,17 +689,12 @@ fn a_ranks_label_is_its_decimal_text_in_the_table_and_past_it() {
 fn test_interner_size_grows() {
     let initial_size = interner_size();
 
-    // Intern some unique strings
     let unique = format!("unique_test_string_{initial_size}");
     intern_string(&unique);
 
     assert!(interner_size() > initial_size);
 }
 
-/// The kept worker counters follow the worker set: a removal drops the
-/// address's series and the handles kept to them, so a write after the
-/// removal lands nowhere, and a re-registration starts the counter over
-/// instead of feeding the handle built while the address was retired.
 #[test]
 fn kept_worker_counters_follow_the_workers_registrations() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
@@ -432,7 +702,6 @@ fn kept_worker_counters_follow_the_workers_registrations() {
         PrometheusBuilder::new().build_recorder(),
         Arc::clone(&workers),
     );
-    // The rendered `smg_worker_requests_total` of each worker, in order.
     let counts = || {
         let mut rendered = String::new();
         workers.render_into(&mut rendered);
@@ -456,7 +725,6 @@ fn kept_worker_counters_follow_the_workers_registrations() {
 
         workers.retire("http://w1", gone("http://w1"));
         handles::worker_set_changed();
-        // A send racing the removal: its write is dropped, not kept.
         Metrics::record_worker_request(w1.as_ref());
         assert_eq!(counts(), [None, Some("1".to_owned())]);
 
@@ -470,10 +738,6 @@ fn kept_worker_counters_follow_the_workers_registrations() {
     handles::reset();
 }
 
-/// With handles kept, the per-request worker gauges set the recorder's
-/// own series (the last value written shows), and a retirement drops the
-/// kept handle: a set racing the removal feeds nothing, a re-registration
-/// gets a fresh handle.
 #[test]
 fn kept_worker_gauges_set_the_recorders_series() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
@@ -482,7 +746,6 @@ fn kept_worker_gauges_set_the_recorders_series() {
         Arc::clone(&workers),
     );
     workers.activate("http://w1");
-    // The rendered value of one per-worker series.
     let value = |series: &str, worker: &str| -> Option<String> {
         let mut rendered = String::new();
         workers.render_into(&mut rendered);
@@ -535,9 +798,6 @@ fn kept_worker_gauges_set_the_recorders_series() {
     handles::reset();
 }
 
-/// A removed worker a handle still holds keeps its address retired through
-/// the upkeep, so its late write lands nowhere; the address is forgotten
-/// once the handle is gone.
 #[test]
 fn a_held_removed_worker_keeps_its_address_retired_through_upkeep() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
@@ -561,7 +821,6 @@ fn a_held_removed_worker_keeps_its_address_retired_through_upkeep() {
         workers.retire("http://w1", witness);
         handles::worker_set_changed();
         workers.run_upkeep();
-        // A write from a handle that still holds the removed worker lands nowhere.
         Metrics::record_worker_request(w1.as_ref());
         assert!(!listed());
         assert_eq!(workers.retired_len(), 1);
@@ -572,8 +831,6 @@ fn a_held_removed_worker_keeps_its_address_retired_through_upkeep() {
     handles::reset();
 }
 
-/// A worker's handles are its own: another worker object at its address
-/// builds its handles and does not write through the first one's.
 #[test]
 fn a_workers_handles_are_not_shared_with_another_worker_at_its_address() {
     let (first, second) = (held("http://w1").0, held("http://w1").0);
@@ -589,10 +846,6 @@ fn a_workers_handles_are_not_shared_with_another_worker_at_its_address() {
     }
 }
 
-/// The registry's hooks are what move the worker-set generation the kept
-/// counters are checked against: a removal, and the registration the store
-/// reports a kept no-op handle to. A first registration is one only after
-/// the upkeep forgot a retired address.
 #[test]
 fn a_removal_or_the_registration_after_it_drops_the_kept_worker_counters() {
     let store = WorkerSeries::with_exporter_quantiles();
@@ -604,8 +857,7 @@ fn a_removal_or_the_registration_after_it_drops_the_kept_worker_counters() {
     assert!(store.activate("http://first"), "the upkeep forgot one");
     assert!(!store.activate("http://first"), "the registration after it");
 
-    // The hooks, on the process's store. The witness is held, so no other
-    // test's upkeep forgets the address before it registers again.
+    // The witness is held so no other test's upkeep forgets the address before it registers again.
     series::installed_or_default();
     let (_removed, witness) = held("http://gone");
     let worker = WorkerHandles::new("http://w");
@@ -625,8 +877,7 @@ fn a_removal_or_the_registration_after_it_drops_the_kept_worker_counters() {
         .set(metrics::Counter::noop());
     Metrics::worker_registered("http://gone");
     assert!(!keeps(), "the registration after it");
-    // Another test's removal may move the generation at any moment, hence
-    // the tries.
+    // Another test's removal may move the generation at any moment, hence the tries.
     let kept = (0..100).any(|fresh| {
         let _ = handles::Kept::current(&worker.kept)
             .requests
@@ -637,11 +888,6 @@ fn a_removal_or_the_registration_after_it_drops_the_kept_worker_counters() {
     assert!(kept, "a first registration");
 }
 
-/// The breaker's outcome counter is a per-worker series: through kept
-/// handles it counts on the recorder's own series, a retirement drops the
-/// kept handle (an outcome racing the removal feeds nothing), and a
-/// re-registration starts the counter over instead of feeding the handle
-/// built while the address was retired.
 #[test]
 fn kept_worker_outcome_counters_follow_the_workers_registrations() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
@@ -650,7 +896,6 @@ fn kept_worker_outcome_counters_follow_the_workers_registrations() {
         Arc::clone(&workers),
     );
     workers.activate("http://w1");
-    // The rendered value of one worker's outcome series.
     let value = |worker: &str, outcome: &str| -> Option<String> {
         let mut rendered = String::new();
         workers.render_into(&mut rendered);
@@ -685,9 +930,6 @@ fn kept_worker_outcome_counters_follow_the_workers_registrations() {
     handles::reset();
 }
 
-/// A breaker record writes its outcome and its two consecutive counts,
-/// with the handles kept or built per call, and renders the same series
-/// either way.
 #[test]
 fn a_breaker_record_renders_the_same_series_kept_and_built() {
     let record = |keep: bool| {
@@ -716,9 +958,6 @@ fn a_breaker_record_renders_the_same_series_kept_and_built() {
     }
 }
 
-/// The KV-event set a batch moves, recorded through kept handles, renders
-/// exactly as it does with a key built per record: the same series with
-/// the same values, each worker's own.
 #[test]
 fn the_kv_event_set_renders_the_same_through_kept_handles() {
     let records = || {
@@ -762,10 +1001,6 @@ fn the_kv_event_set_renders_the_same_through_kept_handles() {
     }
 }
 
-/// The records of an applied batch, taken through one lookup of the
-/// worker's handles, render as its separate records of blocks, lag and
-/// batch do, kept and built; a count of zero and an unknown lag record
-/// nothing.
 #[test]
 fn an_applied_batch_renders_as_its_separate_records() {
     let separate = || {
@@ -796,11 +1031,136 @@ fn an_applied_batch_renders_as_its_separate_records() {
     }
 }
 
-/// The KV-event set is per-worker series: through kept handles a batch's
-/// records land on the recorder's own series, a retirement drops the kept
-/// handles (a batch racing the removal feeds nothing), and a
-/// re-registration starts the counter over instead of feeding the handles
-/// built while the address was retired.
+#[test]
+fn clear_pd_admission_window_removes_from_series_and_resets_on_plain_recorder() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        test_support::no_health_check,
+    };
+
+    let grpc_decode = <BasicWorkerBuilder>::new("grpc://pd-clear:9001")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .label("max_running_requests", "64")
+        .health_config(no_health_check())
+        .build();
+    let http_decode = <BasicWorkerBuilder>::new("http://pd-clear:9002")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Http)
+        .label("max_running_requests", "16")
+        .health_config(no_health_check())
+        .build();
+
+    let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
+    let series_recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(&workers),
+    );
+    metrics::with_local_recorder(&series_recorder, || {
+        gauge!(PD_ADMISSION_WINDOW, "worker" => grpc_decode.url().to_owned()).set(64.0);
+        Metrics::clear_pd_admission_window_with(&grpc_decode, Some(&workers));
+        let mut rendered = String::new();
+        workers.render_into(&mut rendered);
+        assert!(!rendered.contains(PD_ADMISSION_WINDOW), "{rendered}");
+    });
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        Metrics::set_pd_admission_window(&grpc_decode, Some(64));
+        Metrics::clear_pd_admission_window_with(&grpc_decode, None);
+        Metrics::clear_pd_admission_window_with(&http_decode, None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        rendered.contains("smg_pd_admission_window{worker=\"grpc://pd-clear:9001\"} 0"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("http://pd-clear:9002"), "{rendered}");
+}
+
+#[test]
+fn plain_recorder_cleanup_skips_decoder_that_never_published_a_window() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        test_support::no_health_check,
+    };
+
+    let unpublished = <BasicWorkerBuilder>::new("grpc://pd-never-published:9003")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Grpc)
+        .label("max_running_requests", "32")
+        .health_config(no_health_check())
+        .build();
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        Metrics::clear_pd_admission_window_with(&unpublished, None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        !rendered.contains("grpc://pd-never-published:9003"),
+        "clearing an unpublished decoder must not mint a zero gauge:\n{rendered}"
+    );
+}
+
+#[test]
+fn rebuilt_decode_worker_removed_before_republication_resets_plain_recorder_gauge() {
+    use crate::{
+        identity::{
+            basic::{ConnectionMode, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        model_card::ModelCard,
+        registry::WorkerRegistry,
+        test_support::{no_health_check, Members},
+    };
+
+    const URL: &str = "grpc://pd-rebuilt-remove:9004";
+    let first: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "64")
+            .health_config(no_health_check())
+            .build(),
+    );
+    let rebuilt: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(URL)
+            .model(ModelCard::new("m"))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .label("max_running_requests", "64")
+            .health_config(no_health_check())
+            .build(),
+    );
+
+    let plain_recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&plain_recorder, || {
+        let registry = WorkerRegistry::<Members>::new();
+        let id = registry.register(Arc::clone(&first)).expect("registers");
+        Metrics::set_pd_admission_window(first.as_ref(), Some(64));
+        assert!(registry.replace(&id, Arc::clone(&rebuilt)));
+        Metrics::clear_pd_admission_window_with(rebuilt.as_ref(), None);
+    });
+    let rendered = plain_recorder.handle().render();
+    assert!(
+        rendered.contains(&format!("smg_pd_admission_window{{worker=\"{URL}\"}} 0")),
+        "removing a rebuilt decoder before republication must reset plain-recorder gauge to 0:\n{rendered}"
+    );
+}
+
 #[test]
 fn kept_kv_event_handles_follow_the_workers_registrations() {
     let workers = Arc::new(WorkerSeries::with_exporter_quantiles());
@@ -809,7 +1169,6 @@ fn kept_kv_event_handles_follow_the_workers_registrations() {
         Arc::clone(&workers),
     );
     workers.activate("grpc://w1");
-    // The rendered value of the worker's one series of a name.
     let value = |name: &str| -> Option<String> {
         let mut rendered = String::new();
         workers.render_into(&mut rendered);
@@ -842,4 +1201,202 @@ fn kept_kv_event_handles_follow_the_workers_registrations() {
         assert_eq!(value("smg_kv_index_blocks").as_deref(), Some("2"));
     });
     handles::reset();
+}
+
+#[test]
+fn set_engine_rank_gauges_keeps_pd_handles_per_role_up_to_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use metrics::{
+        Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+    };
+
+    use crate::worker::RankPdLoad;
+
+    struct CountingGaugeRecorder<R> {
+        inner: R,
+        gauge_registrations: AtomicUsize,
+    }
+
+    impl<R: Recorder> Recorder for CountingGaugeRecorder<R> {
+        fn describe_counter(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_counter(key, unit, description);
+        }
+
+        fn describe_gauge(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_gauge(key, unit, description);
+        }
+
+        fn describe_histogram(&self, key: KeyName, unit: Option<Unit>, description: SharedString) {
+            self.inner.describe_histogram(key, unit, description);
+        }
+
+        fn register_counter(&self, key: &Key, metadata: &Metadata<'_>) -> Counter {
+            self.inner.register_counter(key, metadata)
+        }
+
+        fn register_gauge(&self, key: &Key, metadata: &Metadata<'_>) -> Gauge {
+            self.gauge_registrations.fetch_add(1, Ordering::Relaxed);
+            self.inner.register_gauge(key, metadata)
+        }
+
+        fn register_histogram(&self, key: &Key, metadata: &Metadata<'_>) -> Histogram {
+            self.inner.register_histogram(key, metadata)
+        }
+    }
+
+    let prometheus = PrometheusBuilder::new().build_recorder();
+    let handle = prometheus.handle();
+    let recorder = CountingGaugeRecorder {
+        inner: prometheus,
+        gauge_registrations: AtomicUsize::new(0),
+    };
+    fn view_of<'a>(pd: &'a [RankPdLoad<'a>]) -> RankMetricsView<'a> {
+        RankMetricsView {
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            token_usage: 0.5,
+            gen_throughput: 10.0,
+            cache_hit_rate: 0.25,
+            kv_capacity_tokens: Some(4096),
+            pd,
+        }
+    }
+    let mut rank = handles::EngineRankHandles::default();
+    let kept_roles: Vec<String> = (0..handles::MAX_KEPT_PD_ROLES)
+        .map(|i| format!("pd-role-unit-{i}"))
+        .collect();
+    let overflow_role = "pd-role-unit-overflow";
+
+    metrics::with_local_recorder(&recorder, || {
+        for (i, pd_role) in kept_roles.iter().enumerate() {
+            let pd = [RankPdLoad {
+                role: pd_role,
+                kv_transfer_latency_ms: None,
+                kv_transfer_speed_gb_s: None,
+                prefill_queue_reqs: Some((i + 1) as i64),
+                decode_queue_reqs: None,
+            }];
+            Metrics::set_engine_rank_gauges(
+                Some(&mut rank),
+                "http://pd-unit:1",
+                "m",
+                "null",
+                0,
+                &view_of(&pd),
+            );
+        }
+        let after_warmup = recorder.gauge_registrations.load(Ordering::Relaxed);
+        assert_eq!(after_warmup, 6 + handles::MAX_KEPT_PD_ROLES);
+
+        let mixed = [
+            RankPdLoad {
+                role: &kept_roles[0],
+                kv_transfer_latency_ms: None,
+                kv_transfer_speed_gb_s: None,
+                prefill_queue_reqs: Some(100),
+                decode_queue_reqs: None,
+            },
+            RankPdLoad {
+                role: &kept_roles[1],
+                kv_transfer_latency_ms: None,
+                kv_transfer_speed_gb_s: None,
+                prefill_queue_reqs: Some(200),
+                decode_queue_reqs: None,
+            },
+        ];
+        Metrics::set_engine_rank_gauges(
+            Some(&mut rank),
+            "http://pd-unit:1",
+            "m",
+            "null",
+            0,
+            &view_of(&mixed),
+        );
+        assert_eq!(
+            recorder.gauge_registrations.load(Ordering::Relaxed),
+            after_warmup,
+            "mixed roles within cap must not rebuild handles"
+        );
+
+        let overflow = [RankPdLoad {
+            role: overflow_role,
+            kv_transfer_latency_ms: None,
+            kv_transfer_speed_gb_s: None,
+            prefill_queue_reqs: Some(999),
+            decode_queue_reqs: None,
+        }];
+        Metrics::set_engine_rank_gauges(
+            Some(&mut rank),
+            "http://pd-unit:1",
+            "m",
+            "null",
+            0,
+            &view_of(&overflow),
+        );
+        assert!(!is_interned(overflow_role));
+        let after_overflow = recorder.gauge_registrations.load(Ordering::Relaxed);
+        assert_eq!(after_overflow, after_warmup + 1);
+
+        for (i, pd_role) in kept_roles.iter().enumerate() {
+            let pd = [RankPdLoad {
+                role: pd_role,
+                kv_transfer_latency_ms: None,
+                kv_transfer_speed_gb_s: None,
+                prefill_queue_reqs: Some((i + 10) as i64),
+                decode_queue_reqs: None,
+            }];
+            Metrics::set_engine_rank_gauges(
+                Some(&mut rank),
+                "http://pd-unit:1",
+                "m",
+                "null",
+                0,
+                &view_of(&pd),
+            );
+        }
+        assert_eq!(
+            recorder.gauge_registrations.load(Ordering::Relaxed),
+            after_overflow,
+            "overflow role must not evict kept PD handles"
+        );
+    });
+
+    let rendered = handle.render();
+    for (i, pd_role) in kept_roles.iter().enumerate() {
+        let expected = format!(
+            "smg_engine_pd_prefill_queue_reqs{{worker=\"http://pd-unit:1\",role=\"{pd_role}\",dp_rank=\"0\"}} {}",
+            i + 10
+        );
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected} in:\n{rendered}"
+        );
+    }
+    let expected_overflow = format!(
+        "smg_engine_pd_prefill_queue_reqs{{worker=\"http://pd-unit:1\",role=\"{overflow_role}\",dp_rank=\"0\"}} 999"
+    );
+    assert!(
+        rendered.lines().any(|line| line == expected_overflow),
+        "missing {expected_overflow} in:\n{rendered}"
+    );
+}
+
+#[test]
+fn pd_role_label_reuses_known_roles_and_does_not_intern_unknown_ones() {
+    for known in ["prefill", "decode", "encode", "null"] {
+        let first = pd_role_label(known);
+        let second = pd_role_label(known);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "{known} should reuse static Arc"
+        );
+        assert_eq!(&*first, known);
+    }
+    let unknown = "pd-role-label-unknown-test";
+    let first = pd_role_label(unknown);
+    let second = pd_role_label(unknown);
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(&*first, unknown);
+    assert!(!is_interned(unknown));
 }

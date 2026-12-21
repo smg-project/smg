@@ -1,5 +1,3 @@
-//! Metrics helper functions (shared by HTTP routers and gRPC pipeline).
-
 use axum::response::Response;
 use http::StatusCode;
 use llm_multimodal::MediaErrorCode;
@@ -24,7 +22,6 @@ use crate::{
     },
 };
 
-/// Map route path to endpoint label for metrics
 pub(crate) fn route_to_endpoint(route: &str) -> &'static str {
     match route {
         "/v1/chat/completions" => metrics_labels::ENDPOINT_CHAT,
@@ -41,10 +38,6 @@ pub(crate) fn route_to_endpoint(route: &str) -> &'static str {
     }
 }
 
-/// Map HTTP status code to error type label for metrics.
-///
-/// A 429 is capacity pushback, counted as the `rate_limit_error` the client
-/// reads in the error body, not as an internal error of the router.
 pub(crate) fn error_type_from_status(status: StatusCode) -> &'static str {
     match status.as_u16() {
         400 => metrics_labels::ERROR_VALIDATION,
@@ -73,23 +66,8 @@ const GATEWAY_REFUSAL_CODES: &[&str] = &[
     SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
 ];
 
-/// The `error_type` label of a response the gateway answers.
-///
-/// A policy rate limit, full queue or timeout counts as `rate_limit_error`
-/// even when its refusal block changes the status. Other capacity refusals
-/// in `GATEWAY_REFUSAL_CODES` count as `unavailable` because no worker took
-/// the request. The one relay that copies a worker's own code
-/// into the response, the Decisions path, counts a worker that answers with
-/// one of these codes the same way. A failure of the request's media
-/// (a response under one of the [`MediaErrorCode`]s, from the router's own
-/// media pipeline or a worker's report) counts as the request's error,
-/// `validation_error`, whichever status tells the client what to do about
-/// it: a 400 to fix the reference, a 502 to try the host again later; the
-/// reference is the request's input, and a host a client names must not
-/// count as a backend's failure. Every other response counts by its status
-/// through [`error_type_from_status`], the map a worker's status takes at
-/// dispatch and after the first chunk alike. The client's `error.type` is
-/// untouched: a 503 reads `server_error` as before.
+/// A media failure counts as the request's error whatever its status: a host a client names must
+/// not count as a backend's failure.
 pub(crate) fn error_type_for_response(response: &Response) -> &'static str {
     let code = extract_error_code_from_response(response);
     if is_admission_refusal(code) {
@@ -98,53 +76,22 @@ pub(crate) fn error_type_for_response(response: &Response) -> &'static str {
     if GATEWAY_REFUSAL_CODES.contains(&code) {
         return metrics_labels::ERROR_UNAVAILABLE;
     }
-    // The engine could not continue the request under its constraint: the
-    // request's outcome, counted on its own (see
-    // `TonicStatusExt::constraint_failure_response`).
     if code == CONSTRAINT_FAILED_CODE {
         return metrics_labels::ERROR_CONSTRAINT;
     }
-    // The request's media failed (see `TonicStatusExt::media_fault`,
-    // `multimodal::processing_failed_response`): the request's error whichever
-    // status tells the client what to do about it.
     if MediaErrorCode::parse(code).is_some() {
         return metrics_labels::ERROR_VALIDATION;
     }
     error_type_from_status(response.status())
 }
 
-/// Response extension: the `reason` label of the router error this response
-/// ends a request with, decided where the cause was known (the worker's
-/// status, see `TonicStatusExt::error_reason`) and read where the error is
-/// counted (see [`error_reason_for_response`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ErrorReason(pub(crate) &'static str);
 
-/// Carry `reason` on `response` for the router that counts the error.
 pub(crate) fn mark_error_reason(response: &mut Response, reason: &'static str) {
     response.extensions_mut().insert(ErrorReason(reason));
 }
 
-/// The `reason` label of a response the gateway answers: the cause behind
-/// [`error_type_for_response`]'s class, one of the `metrics_labels::REASON_*`
-/// values.
-///
-/// A response made of a worker's status carries the reason the status named
-/// ([`ErrorReason`], set by `TonicStatusExt::to_http_error`). Else the
-/// gateway's own code names the refusal: a pool with no available worker (the
-/// placement's verdict, the HTTP routers' and the prefill side's own words
-/// for it), policy admission refusals, overload and a full prefill queue,
-/// the bound of the selection queue or of the prefill admission queue, a
-/// model nobody serves, the tenant limit, a constraint the engine could not
-/// continue under, a pool with no capable worker or a policy spec with no
-/// plan of the request's kind, an upstream call that
-/// timed out or whose connection failed before or under the call, a worker's
-/// answer that could not be read or decoded. A response with no gateway code
-/// is a worker's answer relayed as it came, classed by its status; one with
-/// another gateway code is the gateway's own: its 429 is a shed of its own
-/// (a budget or a cap the gateway holds), its other 4xx the request's fault,
-/// its 504 a deadline (the silence verdicts), any other 5xx its own
-/// processing.
 pub(crate) fn error_reason_for_response(response: &Response) -> &'static str {
     use metrics_labels::*;
     if let Some(ErrorReason(reason)) = response.extensions().get::<ErrorReason>() {

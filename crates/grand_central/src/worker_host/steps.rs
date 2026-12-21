@@ -1,5 +1,3 @@
-//! Registration and removal steps for a host that keeps a membership store.
-
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -30,7 +28,6 @@ use crate::store::{ProviderKeyError, Registrant};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RegistrantError {
-    /// Health checks ask for removals.
     #[error("health checks do not register workers")]
     Health,
     #[error(transparent)]
@@ -75,16 +72,8 @@ pub(crate) struct RemoveWorkersFromStore<G> {
     scope: UnhealthyRemovalScope,
 }
 
-/// Write local workers once all steps in `behind` finish, or after creation if empty.
-/// The write must be the sole direct successor of each listed step. Parallel successors
-/// can overwrite each other's changes because each writes back the whole run.
-/// The host's own steps write other worker kinds. Rows keep no credentials.
-///
-/// The door writes one engine's ranks in one turn. Upserts impose no precondition.
-/// Create-only expects absence. After losing leadership, a retry may add the missing
-/// ranks under [`Precondition::Absent`]. Replacement by ID requires a single worker
-/// whose URL matches the registry worker at the job's revision and a row for that
-/// registry worker in `objects`.
+/// The write must be the sole direct successor of each listed step: parallel successors can
+/// overwrite each other's changes because each writes back the whole run.
 pub fn registration_into_store<H: WorkflowHost>(
     settings: &RegistrationSettings,
     gates: RegistrationGates,
@@ -109,14 +98,8 @@ pub fn registration_into_store<H: WorkflowHost>(
     )
 }
 
-/// A door writing through the holder drains the object with its row so decisions
-/// reading its status stop picking it. After settling, the door drops the object
-/// with the row on successful removal. A row-only drain leaves the object's status unchanged.
-///
-/// As in the registry, each removal write gets one attempt. Later host steps see
-/// workers removed or found gone and objects without rows. They skip workers left
-/// standing under a changed registration or after a refusal. If the door refuses
-/// the asker and the job drained nothing, the drain step fails with the door's reason.
+/// The worker removal workflow that drains and then removes each worker's row through `door`,
+/// draining the object with its row so decisions stop picking it.
 pub fn removal_from_store<H: WorkflowHost>(
     door: Arc<dyn MembershipWriter>,
     objects: Arc<Objects<H::Generation>>,
@@ -185,7 +168,6 @@ fn registration_refusal(engine: &str, refusal: MembershipWriteRefused) -> Workfl
     failed(WRITE_WORKERS_TO_STORE_STEP, message)
 }
 
-/// The door rechecks the row in its turn, and the holder rechecks the worker.
 fn replaced<G: Generation>(
     registry: &WorkerRegistry<G>,
     objects: &Objects<G>,
@@ -271,7 +253,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>>
 }
 
 impl<G: Generation> WriteWorkersToStore<G> {
-    /// The door takes the turn. All ranks dial one address, so the first identifies the engine.
     fn write_at_door(
         &self,
         maker: &Registrant,
@@ -286,12 +267,10 @@ impl<G: Generation> WriteWorkersToStore<G> {
     }
 }
 
-/// What the registry holds for a removal's worker at a step's second read.
 enum Held {
     Is(Arc<dyn Worker>),
     /// Neither ID nor URL resolves. The worker left or a replacement is still being laid.
     Gone,
-    /// The ID is gone but the URL has another registration.
     Anew,
 }
 
@@ -311,7 +290,6 @@ fn skipped(url: &str, why: &str) {
 enum Left {
     Wrote(MembershipWriteOutcome),
     Gone,
-    /// A different registration stands under the URL.
     Standing,
     Refused(String),
 }

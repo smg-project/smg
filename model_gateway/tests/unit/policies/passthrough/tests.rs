@@ -19,7 +19,6 @@ fn test_selects_only_worker() {
 fn test_selects_first_healthy_with_two_workers() {
     let policy = PassthroughPolicy::new();
     let workers = vec![make_worker("http://w1:8000"), make_worker("http://w2:8000")];
-    // Deterministic: always the first healthy index.
     for _ in 0..10 {
         assert_eq!(
             policy.select_worker(&workers, &SelectWorkerInfo::default()),

@@ -1,0 +1,56 @@
+shows: A pd-pair binding's header canary selects its own prefill and decode profiles for matching requests while unmatched requests stay on the binding's primary profiles.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: p2
+    role: prefill
+  - name: d1
+    role: decode
+  - name: d2
+    role: decode
+
+script:
+  # Counts of 4 and 6: a cohort that runs the other's profile on a side moves that side's totals.
+  - send: { as: stable, count: 4, headers: { x-canary: "off" } }
+  - send: { as: trial, count: 6, headers: { x-canary: "blue" } }
+
+expect:
+  - answers:
+      of: stable
+      status: 200
+      one_worker: true
+      attempts: 2
+  - answers:
+      of: trial
+      status: 200
+      worker: { p1: 3, p2: 3, d1: 3, d2: 3 }
+      in_turn: true
+      attempts: 2
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable_p }
+      is: 4
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable_d }
+      is: 4
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: canary_p }
+      is: 6
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: canary_d }
+      is: 6
+
+mutants:
+  - name: prefill-profiles-swapped
+    spec:
+      bindings:
+        - match: { model: "*" }
+          plan: pd-pair
+          profile: { prefill: canary_p, decode: stable_d }
+          canary:
+            profile: { prefill: stable_p, decode: canary_d }
+            header: { name: x-canary, values: [blue] }

@@ -1,7 +1,3 @@
-//! When the admission timeout exceeds the host's wait, a local ticket can keep the first
-//! ask pending. A second frame would count as another arrival at the controller.
-//! The first frame uses the admission timeout. The ticket measures from that frame under
-//! the spec in force at issue. A nonzero wait on a kept ask cannot extend either deadline.
 //! Pausing Tokio does not pause the engine's clock.
 
 use super::*;
@@ -23,7 +19,6 @@ fn holding_for(wait_ms: u32) -> InProcess {
     holds(document)
 }
 
-/// The host's wait has expired, but the first frame still awaits an answer.
 async fn own_keeping(
     host: &Host,
     peer: &mut Peer,
@@ -112,7 +107,6 @@ async fn the_hosts_own_ticket_counts_its_wait_from_its_first_frame() {
     assert_eq!(report(&mut peer).await, released(Reason::LateDecision));
 }
 
-/// The decide window covers all outstanding asks. Without credit a new ticket has no ask to keep.
 #[tokio::test(start_paused = true)]
 async fn the_links_credit_bounds_the_asks_that_tickets_keep() {
     let mut peer = Peer::speaking(2, 3);
@@ -167,7 +161,6 @@ async fn a_request_over_the_admissions_cap_lets_its_first_ask_go() {
     assert_eq!(report(&mut peer).await, released(Reason::LateDecision));
 }
 
-/// Releasing a late answer after the client leaves preserves the controller's charge.
 #[tokio::test(start_paused = true)]
 async fn a_client_that_leaves_lets_its_tickets_first_ask_go() {
     let mut peer = Peer::speaking(8, 3);
@@ -202,7 +195,6 @@ async fn a_client_that_leaves_lets_its_tickets_first_ask_go() {
     assert!(second.is_pending(), "no second frame");
 }
 
-/// On retry here the ticket's remaining budget extends the host's shorter wait.
 #[tokio::test(start_paused = true)]
 async fn a_kept_ask_that_is_refused_asks_again_by_a_new_frame() {
     let mut peer = Peer::speaking(8, 3);
@@ -246,7 +238,6 @@ async fn a_kept_ask_that_is_refused_asks_again_by_a_new_frame() {
     asked.place(&again).expect("the pick is placed");
 }
 
-/// Session loss ends the kept ask. The ticket survives to retry with a new frame.
 #[tokio::test(start_paused = true)]
 async fn a_kept_ask_whose_session_ends_asks_again_at_the_next_session() {
     let mut peer = Peer::speaking(8, 3);
@@ -309,7 +300,6 @@ async fn the_hosts_close_lets_a_tickets_first_ask_go() {
     assert_eq!(report(&mut peer).await, released(Reason::LateDecision));
 }
 
-/// The replacement cannot extend the local ticket's remaining wait.
 #[tokio::test(start_paused = true)]
 async fn a_queue_that_answers_a_kept_ask_takes_the_place_of_the_hosts_own_ticket() {
     let mut peer = Peer::speaking(8, 3);
@@ -338,10 +328,9 @@ async fn a_queue_that_answers_a_kept_ask_takes_the_place_of_the_hosts_own_ticket
     let ended = host.engine.turn(second).await;
     assert!(matches!(ended, Turn::Waited { .. }), "{ended:?}");
     assert!(began.elapsed() < LEFT, "the wait of the host's own ticket");
-    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Abandoned));
+    assert_eq!(report(&mut peer).await, given_up(TICKET, Reason::Expired));
 }
 
-/// Even after expiry the controller keeps its charge and the local ticket counts as a turn.
 #[tokio::test(start_paused = true)]
 async fn a_kept_asks_pick_behind_its_dispatch_deadline_is_given_up() {
     let mut peer = Peer::speaking(8, 3);
@@ -377,7 +366,6 @@ async fn a_kept_asks_pick_behind_its_dispatch_deadline_is_given_up() {
 
 const SHORT: Duration = Duration::from_secs(1);
 
-/// Change the wait while the first ask is outstanding, before placement issues the ticket.
 async fn kept_then_spec<'h>(
     host: &'h Host,
     peer: &mut Peer,
@@ -401,7 +389,6 @@ async fn kept_then_spec<'h>(
     asked
 }
 
-/// The shortened ticket still keeps the ask and is ready to retry.
 async fn own_shortened(host: &Host, peer: &mut Peer, request: &PlaceRequest<'_>) -> Ticket {
     let asked = kept_then_spec(host, peer, request, 1_000).await;
     let own = kept_by(asked.place(request));
@@ -439,7 +426,6 @@ async fn a_kept_ask_is_waited_for_no_longer_than_its_ticket_has_left() {
     assert_eq!(report(&mut peer).await, released(Reason::LateDecision));
 }
 
-/// The ticket's remaining time is read at the call, even if the host delays the first poll.
 #[tokio::test(start_paused = true)]
 async fn a_kept_ask_ends_with_its_ticket_whatever_its_host_waits() {
     let mut peer = Peer::speaking(8, 3);
@@ -463,7 +449,6 @@ async fn a_kept_ask_ends_with_its_ticket_whatever_its_host_waits() {
     assert!(waited <= SHORT, "no longer than the ticket: {waited:?}");
 }
 
-/// An answer can miss the ticket deadline while still within the original frame's budget.
 #[tokio::test(start_paused = true)]
 async fn an_answer_behind_the_tickets_wait_is_given_back_ahead_of_a_late_poll() {
     let mut peer = Peer::speaking(8, 3);
@@ -483,7 +468,6 @@ async fn an_answer_behind_the_tickets_wait_is_given_back_ahead_of_a_late_poll() 
     assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
 }
 
-/// An answer already on hand can be late under the spec in force when the ticket is issued.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_with_nothing_left_at_its_mint_keeps_no_ask() {
     let mut peer = Peer::speaking(8, 3);

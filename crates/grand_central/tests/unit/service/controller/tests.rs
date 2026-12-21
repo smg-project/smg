@@ -1,13 +1,9 @@
-//! Losing the election thread or a decision thread must end the serve so the supervisor
-//! can restart the process. On listener failure or shutdown by signal, a leader waits for
-//! lease release up to the grace deadline. Clock overflow leaves that wait unbounded.
-
 use std::{
     fs::File,
     future::pending,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc as sync_mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -55,6 +51,17 @@ use crate::{
 
 #[cfg(feature = "follower")]
 mod silent_gateways;
+
+impl Controller {
+    async fn serve_until(
+        self,
+        shutdown: impl std::future::Future<Output = ()>,
+        fault: impl std::future::Future<Output = Error>,
+    ) -> Result<(), Error> {
+        let warm = super::warm_up::executable(self.config.controller_id.clone());
+        Box::pin(self.serve_with(shutdown, fault, warm)).await
+    }
+}
 
 struct GivesWay {
     lease: MemoryLease,
@@ -130,7 +137,6 @@ async fn the_controller_starts_the_deciding_threads_its_configuration_counts() {
     assert_eq!(highest, Some(2));
 }
 
-/// Randomizing the start helps keep a reader from resuming at a previous run's position.
 #[tokio::test]
 async fn the_bind_draws_its_logs_first_place() {
     let mut starts = Vec::new();
@@ -142,7 +148,6 @@ async fn the_bind_draws_its_logs_first_place() {
     assert!(starts.iter().all(|start| start.seq != 0 && start.term == 0));
 }
 
-/// Readiness and new appliers must see the same journal head as the controller's store.
 #[tokio::test]
 async fn the_bind_takes_its_handles_of_one_journal() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
@@ -170,7 +175,6 @@ async fn a_controller_hands_out_the_fence_its_bind_took() {
     assert!(!Arc::ptr_eq(&controller.elector.fence(), &bound));
 }
 
-/// Lag can report a replica out of sync only once a standby runs.
 #[tokio::test]
 async fn a_controller_hands_its_candidate_the_sync_its_lag_reads() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
@@ -178,7 +182,6 @@ async fn a_controller_hands_its_candidate_the_sync_its_lag_reads() {
     assert_eq!(controller.elector.reads_unsynced(now), Some(None));
 }
 
-/// The write budget puts the panic at acquisition or at the first renewal.
 #[tokio::test]
 async fn a_serve_whose_election_thread_is_gone_ends_with_an_error() {
     let settings = ElectionSettings {
@@ -205,6 +208,71 @@ async fn a_serve_whose_election_thread_is_gone_ends_with_an_error() {
             "a lease that gave way after {writes} writes: {served:?}"
         );
     }
+}
+
+struct Away;
+
+impl LeaseBackend for Away {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        Err(ElectError::Io {
+            place: self.place(),
+            source: std::io::Error::other("the store is away"),
+        })
+    }
+
+    fn write(
+        &mut self,
+        _expected: Option<&LeaseRecord>,
+        _record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        self.read().map(|_| ConditionalWriteOutcome::Moved)
+    }
+
+    fn place(&self) -> String {
+        "a store that is away".to_owned()
+    }
+}
+
+#[tokio::test]
+async fn a_served_controller_counts_the_election_steps_its_lease_store_fails() {
+    use super::{decision_slots::DecideStats, metrics::LoadTotals};
+    use crate::store::StoreStats;
+
+    let settings = ElectionSettings {
+        duration: Duration::from_millis(300),
+        renew_period: Duration::from_millis(20),
+        renew_deadline: Duration::from_millis(200),
+    };
+    let mut controller = Controller::bind(valid()).await.expect("the listeners bind");
+    controller.elector = Elector::new(Box::new(Away), "controller-0@127.0.0.1:1", settings)
+        .expect("the settings are in order");
+    let metrics = Arc::clone(&controller.metrics);
+    let failed = |kind: &str| {
+        let scrape = metrics.render(
+            || State::Starting,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        let series = format!("smg_grand_central_election_step_failures_total{{kind=\"{kind}\"}} ");
+        let line = scrape.lines().find(|line| line.starts_with(&series))?;
+        line.rsplit(' ').next()?.parse::<u64>().ok()
+    };
+    assert_eq!(failed("take"), Some(0), "the series stands before a step");
+    let serve = controller.serve(async {
+        while failed("take") < Some(3) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    timeout(Duration::from_secs(20), serve)
+        .await
+        .expect("three looks fail within twenty seconds")
+        .expect("a clean stop");
+    assert_eq!(
+        (failed("renew"), failed("renew_late")),
+        (Some(0), Some(0)),
+        "a replica that never held the lease renewed nothing"
+    );
 }
 
 #[tokio::test]
@@ -246,7 +314,6 @@ async fn overlapping_lone_binds_issue_distinct_first_leases_under_the_store_lock
     assert_eq!(ids, [(41_u64 << 32) | 1, (42_u64 << 32) | 1]);
 }
 
-/// At the lease id mark the deciders request a hand-over and resume under the next term.
 #[tokio::test]
 async fn a_served_controller_decides_under_its_next_term_past_a_terms_mark() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
@@ -291,8 +358,6 @@ async fn a_served_controller_decides_under_its_next_term_past_a_terms_mark() {
     served.expect("a serve that leaves by its signal");
 }
 
-/// The engine has no upkeep task. Once the store reports a model's last worker gone, the
-/// presence sweep must clear its sent prefixes within one sweep period without another request.
 #[tokio::test]
 async fn a_served_controller_keeps_no_sent_prefixes_of_a_model_whose_workers_left() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
@@ -336,8 +401,6 @@ async fn a_served_controller_keeps_no_sent_prefixes_of_a_model_whose_workers_lef
     served.expect("a serve that leaves by its signal");
 }
 
-/// While the controller leads, the holder updates objects before returning. No task follows
-/// the store's table to build an object for a row written directly to the store.
 #[tokio::test]
 async fn a_served_controller_lays_a_worker_written_through_its_holder() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
@@ -431,8 +494,6 @@ async fn a_served_controller_probes_its_rows_while_it_leads() {
     served.expect("a serve that leaves by its signal");
 }
 
-/// After a minute without a part, the next tick frees the restore even without stream
-/// activity or another restore.
 #[tokio::test]
 async fn a_served_controller_lets_a_stalled_restore_go_by_its_clock() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
@@ -460,8 +521,6 @@ async fn a_served_controller_lets_a_stalled_restore_go_by_its_clock() {
     served.expect("a serve that leaves by its signal");
 }
 
-/// A panic strands the thread's models. A receiver created after the panic must check
-/// the stored value because it missed the notification.
 #[tokio::test]
 async fn a_serve_whose_deciding_thread_unwound_ends_with_an_error() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -487,7 +546,14 @@ async fn a_serve_whose_deciding_thread_unwound_ends_with_an_error() {
             }
         };
         let (served, ()) = timeout(Duration::from_secs(20), async {
-            tokio::join!(controller.serve(pending()), unwinds)
+            if told == Told::BeforeReady {
+                tokio::join!(
+                    Box::pin(controller.serve_with(pending(), pending(), std::future::ready(()))),
+                    unwinds
+                )
+            } else {
+                tokio::join!(controller.serve(pending()), unwinds)
+            }
         })
         .await
         .expect("the serve ends within twenty seconds");
@@ -524,7 +590,6 @@ impl LeaseBackend for ReleasesSlowly {
     }
 }
 
-/// Read the lease on return to check release order independently of elapsed time.
 #[tokio::test]
 async fn a_serve_that_leaves_by_an_error_while_it_leads_has_released_its_lease() {
     let mut lease = MemoryLease::new();
@@ -570,7 +635,137 @@ async fn a_serve_that_leaves_by_an_error_while_it_leads_has_released_its_lease()
     );
 }
 
-/// Keep the task alive so a pending stream read depends on the stream's own waker.
+struct StallsRenewal {
+    lease: MemoryLease,
+    armed: Arc<AtomicBool>,
+    entered: Option<oneshot::Sender<()>>,
+    resume: sync_mpsc::Receiver<()>,
+}
+
+impl LeaseBackend for StallsRenewal {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        self.lease.read()
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        if expected.is_some() && !record.is_released() && self.armed.load(Ordering::SeqCst) {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                let _ = self.resume.recv();
+            }
+        }
+        self.lease.write(expected, record)
+    }
+
+    fn place(&self) -> String {
+        self.lease.place()
+    }
+}
+
+#[tokio::test]
+async fn a_stop_during_a_stalled_renewal_waits_and_releases_the_lease() {
+    let mut lease = MemoryLease::new();
+    let prior = LeaseRecord {
+        term: 1,
+        ..LeaseRecord::default()
+    };
+    assert_eq!(
+        lease.write(None, &prior).expect("seed"),
+        ConditionalWriteOutcome::Done
+    );
+    let armed = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = sync_mpsc::channel();
+    let mut config = valid();
+    config.shutdown_settle = Duration::ZERO;
+    config.shutdown_grace = Duration::from_secs(30);
+    let mut controller = Controller::bind(config).await.expect("the listeners bind");
+    controller.elector = Elector::new(
+        Box::new(StallsRenewal {
+            lease: lease.clone(),
+            armed: Arc::clone(&armed),
+            entered: Some(entered_tx),
+            resume: resume_rx,
+        }),
+        "controller-0@127.0.0.1:1",
+        ElectionSettings {
+            duration: Duration::from_millis(600),
+            renew_period: Duration::from_millis(50),
+            renew_deadline: Duration::from_millis(400),
+        },
+    )
+    .expect("the settings are in order");
+    let addresses = controller.addresses();
+    let mut role = controller.shared.role.clone();
+    let fence = controller.elector.fence();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let mut serve = JoinSet::new();
+    serve.spawn(async move {
+        controller
+            .serve(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    let stalled = async {
+        while fence.leader_term(Instant::now()) != Some(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        armed.store(true, Ordering::SeqCst);
+        entered_rx.await.expect("a renewal stalls");
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            () = stalled => {}
+            ended = serve.join_next() => {
+                panic!("the serve ended before the renewal stalled: {ended:?}");
+            }
+        }
+    })
+    .await
+    .expect("the controller takes term 2 and stalls a renewal within 30 s");
+    stop.send(()).expect("the serve waits for its stop");
+    timeout(Duration::from_secs(30), async {
+        while role.changed().await.is_ok() {}
+        for addr in addresses
+            .listeners
+            .iter()
+            .map(|listener| listener.addr)
+            .chain([addresses.admin])
+        {
+            while TcpStream::connect(addr).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await
+    .expect("the listeners and role task drain within 30 s");
+    assert!(
+        timeout(Duration::from_millis(100), serve.join_next())
+            .await
+            .is_err(),
+        "the serve returned before the stalled renewal and release finished"
+    );
+    drop(resume_tx);
+    timeout(Duration::from_secs(60), serve.join_next())
+        .await
+        .expect("the serve ends within its grace period")
+        .expect("the serve task is present")
+        .expect("the serve task joins")
+        .expect("a clean stop");
+    let record = lease.read().expect("a read").expect("a record");
+    assert!(record.is_released(), "{record:?}");
+    assert_eq!(record.term, 2);
+    assert_eq!(
+        record.released_by,
+        Some(("controller-0@127.0.0.1:1".to_owned(), 2))
+    );
+}
+
 fn polled<S>(mut stream: S) -> (JoinSet<()>, mpsc::Receiver<S::Item>)
 where
     S: Stream + Send + Unpin + 'static,
@@ -595,7 +790,6 @@ async fn word<T>(heard: &mut mpsc::Receiver<T>) -> T {
         .expect("the stream is open")
 }
 
-/// Consume the first page so the watch waits for an event.
 async fn waiting_watch(
     gateways: &Service,
 ) -> (
@@ -615,8 +809,6 @@ async fn waiting_watch(
     (watcher, heard)
 }
 
-/// Listener failure sends no stop. Losing the role sender must wake the watch just as
-/// losing leadership does, without waiting for the connection.
 #[tokio::test]
 async fn a_serve_that_leaves_by_an_error_ends_a_watch_that_waits() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
@@ -638,8 +830,6 @@ async fn a_serve_that_leaves_by_an_error_ends_a_watch_that_waits() {
     assert!(matches!(served, Err(Error::Task(_))), "{served:?}");
 }
 
-/// The role sender ends with the listener tasks, so a waiting watch must end even while
-/// the serve waits for the lease file lock.
 #[tokio::test]
 async fn a_watch_that_waits_ends_ahead_of_the_release_of_a_serve_that_left_by_an_error() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -684,13 +874,10 @@ async fn a_watch_that_waits_ends_ahead_of_the_release_of_a_serve_that_left_by_an
     assert!(matches!(served, Err(Error::Task(_))), "{served:?}");
 }
 
-/// Only the serve holds the close sender. On listener failure, dropping it on return must
-/// end a stream whose polling task outlives the listeners, even without a close message.
 #[tokio::test]
 async fn a_serve_that_leaves_by_an_error_ends_a_decide_stream_still_open() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
     let fence = controller.elector.fence();
-    // Opening before leadership avoids requesting a session.
     let (frames, inbound) = mpsc::channel(1);
     let open = decide::serve(
         Arc::clone(&controller.shared),
@@ -727,7 +914,6 @@ async fn a_serve_that_leaves_by_an_error_ends_a_decide_stream_still_open() {
     assert!(matches!(served, Err(Error::Task(_))), "{served:?}");
 }
 
-/// The maximum grace period exercises the unbounded wait on both shutdown paths.
 #[tokio::test]
 async fn a_serve_under_a_grace_period_the_clock_cannot_hold_leaves_with_its_lease_released() {
     for by_error in [false, true] {
@@ -787,7 +973,6 @@ async fn a_serve_under_a_grace_period_the_clock_cannot_hold_leaves_with_its_leas
     }
 }
 
-/// `Elector::alone` leads immediately on acquisition.
 #[tokio::test]
 async fn the_role_is_told_at_each_change_and_as_left_at_the_stop() {
     let mut elector = Elector::alone("controller-0@127.0.0.1:1", ElectionSettings::default())
@@ -834,8 +1019,6 @@ async fn the_role_is_told_at_each_change_and_as_left_at_the_stop() {
     );
 }
 
-/// Without another election step the role must still change one renew deadline after
-/// the last renewal.
 #[tokio::test]
 async fn the_role_is_told_where_the_clock_alone_closes_the_fence() {
     let settings = ElectionSettings {
@@ -884,7 +1067,6 @@ async fn the_role_is_told_where_the_clock_alone_closes_the_fence() {
     assert_eq!(elector.fence().leader_term(Instant::now()), None);
 }
 
-/// Repeated notifications would wake every watch once per renewal.
 #[tokio::test]
 async fn a_step_under_a_standing_leader_tells_the_watches_nothing() {
     async fn told_as(role: &mut watch::Receiver<Option<u64>>, leads: bool) {
@@ -930,7 +1112,6 @@ async fn a_step_under_a_standing_leader_tells_the_watches_nothing() {
     told_as(&mut role, false).await;
 }
 
-/// A task tied to a term must see it end even if the replica leads at both reads.
 #[tokio::test]
 async fn a_take_under_another_term_between_two_reads_is_another_word() {
     async fn names(role: &mut watch::Receiver<Option<u64>>, term: u64) {
@@ -967,8 +1148,6 @@ async fn a_take_under_another_term_between_two_reads_is_another_word() {
     names(&mut role, second).await;
 }
 
-/// The fence can admit watches during startup. The election step must announce their term
-/// without repeating the no-leader notification or announcing the term again at phase change.
 #[tokio::test]
 async fn a_take_under_a_serve_still_starting_is_told_as_its_term() {
     let mut elector = Elector::alone("controller-0@127.0.0.1:1", ElectionSettings::default())
@@ -1026,14 +1205,11 @@ async fn a_take_under_a_serve_still_starting_is_told_as_its_term() {
     assert_eq!(*opened.borrow_and_update(), None);
 }
 
-/// A watch admitted between the fence opening and the teller running still sees no leader.
-/// A drain or loss must notify it even though the published value remains `None`.
 struct Unstepped {
     elector: Elector,
     steps: watch::Sender<ElectionObservation>,
     phase: watch::Sender<Phase>,
     watch: watch::Receiver<Option<u64>>,
-    /// The serve's stop, never said, and the teller's task.
     _serve: (watch::Sender<bool>, JoinSet<()>),
 }
 
@@ -1118,7 +1294,6 @@ async fn a_watch_admitted_before_the_role_was_told_as_leading_hears_the_loss_of_
 
 type Door<'a> = (&'a [Scope], Layer);
 
-/// Bind distinct ports to identify which listener the follow rule chose.
 async fn followed(doors: &[Door<'_>]) -> (Vec<u16>, Result<u16, NoFollow>) {
     let mut listeners = Vec::new();
     for &(scopes, layer) in doors {
@@ -1157,7 +1332,6 @@ async fn a_replica_follows_at_its_replication_listener_that_takes_a_name_in_the_
 
 #[tokio::test]
 async fn a_replica_follows_under_a_shared_lease_alone_and_is_synced_within_its_poll_interval() {
-    // A lease of its own: nobody to follow, whatever its listeners.
     let mut alone = Controller::bind(valid()).await.expect("the listeners bind");
     alone
         .identity_as_told("replication")
@@ -1177,7 +1351,6 @@ async fn a_replica_follows_under_a_shared_lease_alone_and_is_synced_within_its_p
         .of(Scope::Replication)
         .map(|addr| addr.port());
     assert_eq!(replica.follows().ok().map(|(port, _)| port), port);
-    // Readiness and shared state must read the same lag.
     replica.phase.send_replace(Phase::Serving);
     assert_eq!(replica.readiness.read().0, State::Follower);
     replica.lag.follow();
@@ -1275,8 +1448,6 @@ async fn a_replica_under_a_shared_lease_that_follows_no_leader_reads_replication
     assert_eq!(open.metrics.replication_off_line(), read("0"));
 }
 
-/// Under a shared lease the spec hook needs leadership to settle worker status even without
-/// a source. File startup validates and defers the spec. A lone replica applies it at startup.
 #[tokio::test]
 async fn the_bind_puts_the_door_under_the_fence_of_a_shared_lease() {
     let alone = Controller::bind(valid()).await.expect("the listeners bind");
@@ -1297,7 +1468,6 @@ async fn the_bind_puts_the_door_under_the_fence_of_a_shared_lease() {
 async fn a_replica_that_follows_is_refused_port_zero_before_it_serves() {
     let mut config = valid();
     assert_eq!(unnamed_port(&config.listeners), Some("replication"));
-    // A lease of its own: nobody dials this replica as a leader.
     let mut alone = Controller::bind(valid()).await.expect("the listeners bind");
     alone
         .identity_as_told("replication")
@@ -1384,7 +1554,6 @@ async fn a_standbys_word_follows_its_sync_with_no_step_of_the_election() {
     let first = Instant::now();
     writer.applied(first);
     told(&mut teller, &service, Word::Serving).await;
-    // Sync lapses by the clock alone, without an election step or run loop update.
     told(&mut teller, &service, Word::NotServing).await;
     // The frame is dated within the sync interval but applied after sync lapses.
     writer.applied(first + bound - Duration::from_millis(1));

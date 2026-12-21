@@ -1,6 +1,5 @@
-//! A backend that records what the request paths settle, for the tests of
-//! the settle sites, and the reservation request the backends' tests
-//! reserve with.
+//! A backend that records what the request paths settle, and the reservation request the backends'
+//! tests reserve with.
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -17,7 +16,6 @@ use super::{
 };
 use crate::tenant::TenantKey;
 
-/// Admits everything and records every settlement and close.
 #[derive(Default)]
 pub(crate) struct RecordingBackend {
     settlements: Mutex<Vec<UsageSettlement>>,
@@ -25,8 +23,6 @@ pub(crate) struct RecordingBackend {
 }
 
 impl RecordingBackend {
-    /// A reservation on a fresh recording backend, and the backend to read
-    /// back what the path under test did with it.
     pub(crate) fn reservation() -> (Arc<SharedReservationHandle>, Arc<Self>) {
         let backend = Arc::new(Self::default());
         let handle = Arc::new(SharedReservationHandle::new(
@@ -36,12 +32,10 @@ impl RecordingBackend {
         (handle, backend)
     }
 
-    /// The settlements recorded so far, in order.
     pub(crate) fn settlements(&self) -> Vec<UsageSettlement> {
         self.settlements.lock().clone()
     }
 
-    /// How many reservations were closed without a settlement.
     pub(crate) fn closes(&self) -> usize {
         self.closes.load(Ordering::SeqCst)
     }
@@ -66,8 +60,6 @@ impl RateLimitBackend for RecordingBackend {
     }
 }
 
-/// A reservation of `tokens` input tokens for `tenant`: a fresh charge id and
-/// no model, as the backends' tests reserve.
 pub(crate) fn reserve_request(tenant: &str, tokens: u32) -> ReserveRequest<'static> {
     ReserveRequest {
         request_charge_id: Uuid::now_v7(),

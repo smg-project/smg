@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use super::*;
+use super::{stage_plan::StagePlan, *};
 use crate::{
     document::spec::{self, PolicySpec, Recovery, RulePlaced},
     engine::{
@@ -48,10 +48,10 @@ mod shadow_reads;
 mod sheds;
 #[path = "pair/side_traces.rs"]
 mod side_traces;
+mod stage_cost;
+mod stage_plan;
 
 impl Binding {
-    /// What an engine's entry answers for the binding ([`Entry::takes`]),
-    /// of a binding no engine holds.
     fn matches(&self, model: &str, phase: Phase) -> bool {
         self.pattern().glob().covers(&self.model, model) && self.covers(phase)
     }
@@ -166,7 +166,6 @@ fn single_binding() -> Binding {
     }
 }
 
-/// A column whose entries hold `overlaps`, in the candidates' order.
 fn held(overlaps: &[u32]) -> Vec<AffinityFacts> {
     overlaps
         .iter()
@@ -177,7 +176,6 @@ fn held(overlaps: &[u32]) -> Vec<AffinityFacts> {
         .collect()
 }
 
-/// `n` routable candidates of pair class 1.
 fn paired(n: u32) -> Vec<Candidate> {
     (0..n)
         .map(|position| Candidate {
@@ -187,15 +185,12 @@ fn paired(n: u32) -> Vec<Candidate> {
         .collect()
 }
 
-/// The position a decision leads with.
 fn lead(decision: &Decision) -> Option<u32> {
     decision
         .pick()
         .and_then(|pick| pick.targets.first().map(|target| target.position))
 }
 
-/// A scorer that keeps the rows it was handed and scores a row by its
-/// position, the later the better.
 #[derive(Debug)]
 struct Handed(Arc<Mutex<Vec<u32>>>);
 
@@ -222,8 +217,6 @@ impl Scorer for Handed {
     }
 }
 
-/// The probe scorer under `picker` over the healthy workers, with the
-/// rows the scorer was handed last.
 fn probed(
     picker: Box<dyn Picker>,
     sessions: Option<SessionRule>,
@@ -254,8 +247,6 @@ fn probed(
     (engine, handed)
 }
 
-/// The first survivor, unless it is of the refused pair class: then the
-/// picker declines.
 #[derive(Debug)]
 struct RefusesClass(u32);
 
@@ -284,8 +275,6 @@ impl Picker for RefusesClass {
     }
 }
 
-/// The two slices of a table whose prefill class `k` pairs with the
-/// decode classes `lists[k - 1]`.
 fn table_of(lists: &[&[u32]]) -> (Vec<u32>, Vec<u32>) {
     let ends = lists
         .iter()
@@ -297,7 +286,6 @@ fn table_of(lists: &[&[u32]]) -> (Vec<u32>, Vec<u32>) {
     (ends, lists.concat())
 }
 
-/// Routable idle rows of the given pair classes, in order.
 fn classed_rows(classes: &[u32]) -> Vec<Candidate> {
     classes
         .iter()
@@ -309,7 +297,6 @@ fn classed_rows(classes: &[u32]) -> Vec<Candidate> {
         .collect()
 }
 
-/// The decode positions a pick's targets name, ascending.
 fn decodes_of(decision: &Decision) -> Vec<u32> {
     let mut decodes: Vec<u32> = decision
         .pick()
@@ -321,7 +308,6 @@ fn decodes_of(decision: &Decision) -> Vec<u32> {
     decodes
 }
 
-/// The reason and the stage of a shed.
 fn shed_of(decision: &Decision) -> Option<(ShedReason, &'static str)> {
     match decision {
         Decision::Shed(shed) => Some((shed.reason, shed.emptied_by)),
@@ -338,7 +324,6 @@ fn strict_pair_engine() -> Engine {
     )
 }
 
-/// Round robin over the two health tests, with no scorer.
 fn round_robin_profile() -> Profile {
     Profile {
         name: "rotated".into(),
@@ -348,12 +333,10 @@ fn round_robin_profile() -> Profile {
     }
 }
 
-/// The engine of one pair profile, on both sides.
 fn pair_engine(profile: Profile) -> Engine {
     Engine::new(vec![profile], vec![pair_binding()], 1, Needs::default())
 }
 
-/// Hands the first survivor alone: no alternate follows it.
 #[derive(Debug)]
 struct FirstKept;
 
@@ -389,12 +372,10 @@ const SESSIONS: SessionRule = SessionRule {
     sides: SessionSides::Any,
 };
 
-/// The least-requests profile under a sessions rule.
 fn session_engine(rule: SessionRule) -> Engine {
     session_engine_of(least_requests_profile(), rule)
 }
 
-/// `profile` under a sessions rule.
 fn session_engine_of(profile: Profile, rule: SessionRule) -> Engine {
     Engine::new(
         vec![profile],
@@ -412,8 +393,6 @@ fn session_engine_of(profile: Profile, rule: SessionRule) -> Engine {
     )
 }
 
-/// The session `key` names in the keyed cases' requests (model `m`, the
-/// single phase): what a lease carries and the table is keyed by.
 fn session(key: u64) -> Session {
     RequestFacts {
         model: "m",
@@ -423,7 +402,6 @@ fn session(key: u64) -> Session {
     .session()
 }
 
-/// Decide for `key` at `now` without committing.
 fn decide_keyed(engine: &Engine, pool: &[Candidate], key: u64, now: u64) -> Decision {
     let facts = RequestFacts {
         model: "m",
@@ -441,8 +419,6 @@ fn decide_keyed(engine: &Engine, pool: &[Candidate], key: u64, now: u64) -> Deci
     )
 }
 
-/// Decide for `key` at `now` and dispatch the first target, as a host
-/// commits it.
 fn place_keyed(engine: &Engine, pool: &[Candidate], key: u64, now: u64) -> Target {
     let facts = RequestFacts {
         model: "m",
@@ -460,8 +436,6 @@ fn place_keyed(engine: &Engine, pool: &[Candidate], key: u64, now: u64) -> Targe
     );
     let pick = decision.pick().expect("a pick");
     let target = *pick.targets.first().expect("a target");
-    // The lease takes the request's session and the pick's verdict, as a
-    // host commits them.
     let lease = Lease {
         session: facts.session(),
         session_verdict: pick.session_verdict,
@@ -472,7 +446,6 @@ fn place_keyed(engine: &Engine, pool: &[Candidate], key: u64, now: u64) -> Targe
     target
 }
 
-/// The `manual` picker's profile: the filters, no scorer.
 fn manual_profile() -> Profile {
     Profile {
         name: "manual".into(),
@@ -503,10 +476,6 @@ fn encode_facts(images: u16) -> RequestFacts<'static> {
     }
 }
 
-// ---- a decision that draws first
-
-/// `rows` ready candidates in the host's order, the rows `refused`
-/// names not ready.
 fn pool_of(rows: u32, refused: impl Fn(u32) -> bool) -> Vec<Candidate> {
     (0..rows)
         .map(|i| Candidate {
@@ -519,8 +488,6 @@ fn pool_of(rows: u32, refused: impl Fn(u32) -> bool) -> Vec<Candidate> {
         .collect()
 }
 
-/// A preset's engine. `power_of_two/requests` is that preset's form
-/// that compares its two draws by the requests in flight.
 fn preset(name: &str) -> Engine {
     let document = match name {
         "power_of_two/requests" => PolicySpec::power_of_two(PowerOfTwoMetric::Requests),
@@ -540,8 +507,6 @@ fn request(seed: u64) -> RequestFacts<'static> {
     }
 }
 
-/// The whole pass of the engine's profile over `pool`, as a decision
-/// under [`DRAW_FROM`] rows runs it.
 fn whole_pass(engine: &Engine, facts: &RequestFacts<'_>, pool: &[Candidate]) -> Decision {
     let (entry, index, _) = engine
         .resolve(facts.model, Phase::Single)
@@ -580,8 +545,6 @@ fn positions(decision: &Decision) -> Vec<u32> {
     })
 }
 
-/// A host's filter around one of the engine's: the same word on
-/// every row, and no filter the build knows.
 #[derive(Debug)]
 struct Hosted(Box<dyn Filter>);
 impl Filter for Hosted {
@@ -602,11 +565,6 @@ impl Filter for Hosted {
     }
 }
 
-/// `release` frees a caught payload whole. Where a payload's drop
-/// panics, the payload of that panic is freed the same way, so a storm
-/// of such faults leaves none alive. A chain of drops that each raise
-/// the next is freed down to the depth, and the one payload past it is
-/// forgotten.
 #[test]
 fn a_storm_of_payloads_whose_drop_panics_leaves_none_alive() {
     use std::{
@@ -616,9 +574,6 @@ fn a_storm_of_payloads_whose_drop_panics_leaves_none_alive() {
 
     static ALIVE: AtomicUsize = AtomicUsize::new(0);
 
-    /// A payload counted while it is alive, whose drop raises the next
-    /// of its chain `left` times. No hook runs for a payload raised by
-    /// `resume_unwind`, so a storm writes nothing.
     struct Chained {
         left: usize,
     }
@@ -647,10 +602,7 @@ fn a_storm_of_payloads_whose_drop_panics_leaves_none_alive() {
         0,
         "payloads alive after a storm of drops that panic"
     );
-    // The two chains by their numbers, never by the constant: a depth
-    // one off either way fails one of them, and a payload past the
-    // depth that is dropped where it should be forgotten fails the
-    // second at once, since the last of a chain raises nothing.
+    // The two chains use literal numbers, never the constant: a depth off by one fails one of them.
     release(Chained::boxed(3));
     assert_eq!(
         ALIVE.load(Ordering::Relaxed),

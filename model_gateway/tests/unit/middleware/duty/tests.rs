@@ -10,7 +10,6 @@ use axum::body::Body;
 
 use super::*;
 
-/// A duty that writes what it was told into a shared log.
 struct Logged {
     log: Rc<RefCell<Vec<&'static str>>>,
 }
@@ -26,8 +25,6 @@ impl Duty for Logged {
     }
 }
 
-/// A duty with the default `unanswered`: dropped, nothing more; its
-/// drop writes to the log.
 struct Silent {
     log: Rc<RefCell<Vec<&'static str>>>,
 }
@@ -96,7 +93,6 @@ fn a_duty_without_a_word_for_the_unanswered_is_dropped_with_the_future() {
     assert_eq!(*log.borrow(), ["dropped"]);
 }
 
-/// A route future whose drop writes to the log.
 struct LoggedRoute {
     log: Rc<RefCell<Vec<&'static str>>>,
 }

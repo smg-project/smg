@@ -1,5 +1,3 @@
-//! The registration order's cases.
-
 use std::time::Duration;
 
 use wfaas::{
@@ -30,9 +28,6 @@ fn detection(workflow: &WorkflowDefinition<Data>) -> &StepDefinition<Data> {
         .unwrap()
 }
 
-/// With a gate named, the detection waits on the host's step and carries no
-/// delay: the delay stands on the step that opens the workflow, the host's.
-/// The engine refuses the definition until the host has added that step.
 #[test]
 fn a_named_gate_holds_the_detection_behind_the_hosts_step() {
     let mut workflow = worker_registration_workflow::<RegistryHost>(
@@ -49,8 +44,6 @@ fn a_named_gate_holds_the_detection_behind_the_hosts_step() {
     assert!(workflow.validate().is_err());
 }
 
-/// With no gate the detection opens the workflow and carries the startup
-/// delay. A delay of zero is none.
 #[test]
 fn with_no_gate_the_detection_opens_the_workflow_and_carries_the_delay() {
     let mut workflow = worker_registration_workflow::<RegistryHost>(
@@ -70,8 +63,6 @@ fn with_no_gate_the_detection_opens_the_workflow_and_carries_the_delay() {
     assert_eq!(detection(&immediate).delay, None);
 }
 
-/// The detection polls at the startup cadence: one probe a check interval,
-/// for the budget of [`startup_attempts`], inside the startup timeout.
 #[test]
 fn the_detection_polls_at_the_startup_cadence() {
     let workflow = worker_registration_workflow::<RegistryHost>(
@@ -88,9 +79,6 @@ fn the_detection_polls_at_the_startup_cadence() {
     assert_eq!(step.timeout, Some(Duration::from_secs(300)));
 }
 
-/// The budget of attempts is nine tenths of the startup timeout over the
-/// check interval, rounded up, and never under three. An interval of zero
-/// counts as one second.
 #[test]
 fn the_budget_of_attempts_follows_the_startup_cadence() {
     for (timeout_secs, interval_secs, attempts) in [
@@ -108,8 +96,6 @@ fn the_budget_of_attempts_follows_the_startup_cadence() {
     }
 }
 
-/// The runtime detection waits on the connection detection and polls with
-/// the same budget of attempts.
 #[test]
 fn the_runtime_detection_waits_on_the_connection_detection() {
     let workflow = worker_registration_workflow::<RegistryHost>(
@@ -129,6 +115,7 @@ fn the_runtime_detection_waits_on_the_connection_detection() {
     assert_eq!(step.delay, None);
     assert_eq!(step.retry_policy.as_ref().unwrap().max_attempts, 54);
     assert_eq!(step.timeout, Some(Duration::from_secs(10)));
+    assert!(matches!(step.on_failure, FailureAction::FailWorkflow));
 }
 
 /// The metadata read waits on the runtime detection, with three attempts of

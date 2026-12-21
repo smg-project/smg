@@ -1,0 +1,24 @@
+# The decode side allows one running request; the scheduler holds a second pair in one queue until it finishes.
+apiVersion: smg.policy/v1
+profiles:
+  prefill_rr:
+    pick: round-robin
+  decode_rr:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      decode:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 4
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_rr, decode: decode_rr }
+    admission: gate

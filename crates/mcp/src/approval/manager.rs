@@ -1,9 +1,3 @@
-//! Approval manager for MCP tool execution.
-//!
-//! Provides a dual-mode approval system:
-//! - **Interactive mode**: Returns approval requests to the caller for user confirmation
-//! - **Policy-only mode**: Auto-decides using the PolicyEngine
-
 use std::{
     collections::VecDeque,
     sync::Arc,
@@ -29,7 +23,6 @@ use crate::{
 
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The capacity the creation queue keeps once it is empty.
 const QUEUE_KEPT: usize = 64;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -144,11 +137,8 @@ pub enum ApprovalOutcome {
 pub struct ApprovalManager {
     policy_engine: Arc<PolicyEngine>,
     pending: DashMap<ApprovalKey, PendingApproval>,
-    /// The creation time and key of each approval eviction has not passed
-    /// yet, in creation order. One timeout holds for all of them, so this
-    /// is also the order in which they expire: eviction reads the heads
-    /// alone. A decided or cancelled approval leaves only as the head, so
-    /// the queue holds at most the approvals created inside one timeout.
+    /// One timeout holds for all entries, so creation order is expiry order and eviction reads the
+    /// heads alone; a decided or cancelled approval leaves only as the head.
     creation_order: Mutex<VecDeque<(Instant, ApprovalKey)>>,
     audit_log: Arc<AuditLog>,
     approval_timeout: Duration,
@@ -171,13 +161,13 @@ impl ApprovalManager {
         self
     }
 
-    /// Evicts expired pending approvals on each call.
+    /// Handle a tool call's approval in `mode`, by asking the user or applying the policy, after
+    /// evicting expired pending approvals.
     pub async fn handle_approval(
         &self,
         mode: ApprovalMode,
         params: ApprovalParams<'_>,
     ) -> McpResult<ApprovalOutcome> {
-        // Lazy cleanup of expired approvals
         self.evict_expired();
 
         match mode {
@@ -292,7 +282,6 @@ impl ApprovalManager {
             DecisionSource::UserInteractive,
         );
 
-        // Send response to waiting handler
         pending
             .response_tx
             .send(decision)
@@ -313,10 +302,8 @@ impl ApprovalManager {
         self.evict_expired_heads();
     }
 
-    /// Drops the expired pending approvals and answers how many heads of
-    /// the creation queue it read. It stops at the first head that is
-    /// neither expired nor gone, so a call costs the heads that leave and
-    /// one more, whatever the count of pending approvals.
+    /// Drops the expired pending approvals and answers how many heads of the creation queue it
+    /// read.
     fn evict_expired_heads(&self) -> usize {
         let now = Instant::now();
         let timeout = self.approval_timeout;
@@ -325,9 +312,8 @@ impl ApprovalManager {
         while let Some((created_at, key)) = order.front() {
             read += 1;
             if now.duration_since(*created_at) < timeout {
-                // Not expired: where its approval is gone (decided or
-                // cancelled) the head leaves all the same. A gone approval
-                // behind a pending head stays until that head leaves.
+                // Not expired: where its approval is gone (decided or cancelled) the head leaves
+                // all the same.
                 if self.pending.contains_key(key) {
                     break;
                 }

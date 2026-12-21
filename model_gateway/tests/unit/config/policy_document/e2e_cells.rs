@@ -1,15 +1,9 @@
-//! Every end-to-end cell's spec starts this gateway. A cell's own check
-//! reads its spec file as bytes, so a spec the gateway refuses would fail
-//! only when the cell runs, at the gateway's start, before any of its
-//! answers is checked.
-
 use std::path::{Path, PathBuf};
 
 use serde_yaml::Value;
 
 use super::*;
 
-/// The folders under `root` that hold a `spec.yaml`.
 fn cell_specs(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut open = vec![root.to_path_buf()];
@@ -27,7 +21,6 @@ fn cell_specs(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Whether `node` holds a metric check on the overloaded-workers gauge.
 fn reads_the_overloaded_gauge(node: &Value) -> bool {
     match node {
         Value::Mapping(fields) => {
@@ -39,9 +32,6 @@ fn reads_the_overloaded_gauge(node: &Value) -> bool {
     }
 }
 
-/// The start's own check of the spec file at `path`, over the settings the
-/// cell's gateway runs with: Grand Central on, and the tenant header
-/// trusted where the cell's `cell.yaml` asks for it.
 fn started(path: &Path) -> Result<(), String> {
     let cell = std::fs::read_to_string(path.with_file_name("cell.yaml")).unwrap_or_default();
     let config = RouterConfig::builder()

@@ -31,7 +31,7 @@ A build holds its folder alone until the side names it: named by its own path be
 A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
 Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
-A run writes `cells.json`, `results.json`, `results.txt`, `summary.md`, `numbers.md`, `scaling.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
+A run writes `cells.json`, `head-cells.json`, `results.json`, `results.txt`, `summary.md`, `numbers.md`, `scaling.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
 `summary.md` is the table a reviewer reads first: the gated metrics of each cell at each pool size, the rows over a gate first.
 `numbers.md` holds the tables for a pull request's `## Numbers` section.
@@ -50,7 +50,7 @@ A figure rounds as its table rounds, and a figure of one repeat has no `spread`.
 Each cell with a ratio gives `RESULT metric=gc_perf.<cell>.instructions_a_candidate_512_over_64`.
 The last line is the largest ratio, `gc_perf.instructions_a_candidate_512_over_64_largest`, with `cell=<cell>`.
 The run prints these lines before its pages, so the print ends on what fails the run.
-`scaling.md` ends with the growth gate ([`growth.toml`](growth.toml)): flat cells stay at most `1.02` at 512/64 and full-pass cells stay at most `1.02` per candidate, outside issue-tagged allowances.
+`scaling.md` ends with the growth gate ([`growth.toml`](growth.toml)): flat cells stay at most `1.02` at 512/64 and full-pass cells stay at most `1.02` per candidate, outside per-cell `[[bound]]` entries and issue-tagged allowances.
 
 
 `grand-central-perf report --out <folder>` prints the pages of a finished run again, writes its `results.txt` anew where the folder allows it, and ends with the run's code.
@@ -62,7 +62,7 @@ Useful switches of `run`:
 |---|---|
 | `--cells plain,turn-fifo` | Runs these cells with the cell each is read beside, and that cell's own: by the head's table, or the base's where the head's names none. |
 | `--set nightly` | Runs the cells of one set of the head's table in the place of `--cells`. `pull-request`, the default, is the whole run. |
-| `--sizes 8,512` | Runs these pool sizes, or `--sizes full` for 8, 16, 64, 256 and 512. |
+| `--sizes 8,512` | Runs these pool sizes, or `--sizes full` for 8, 16, 64, 256 and 512. A size outside the pools a cell states refuses the run. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
 | `--counters off` | Counts no instructions. The default counts them where `perf stat` can. |
@@ -107,7 +107,19 @@ A cell is one line of one of Grand Central's own bench programs.
 | `eviction` | An arrival that puts a placed request out, takes a ticket and is placed in its turn. |
 | `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
 | `sessions-no-key` | That document with a request that carries no session header. |
+| `sessions-ruled` | A returning sticky session under `session-affinity` and `least-load` (`best`) with a route `admits` rule. |
 | `consistent-hashing`, `consistent-hashing-no-key` | A keyed decision on the `consistent_hashing` preset's ring, and an unkeyed one through `place`. |
+| `consistent-hashing-by-header`, `consistent-hashing-by-header-no-key` | The same keyed and unkeyed ring decisions behind a binding matching the session-key header. |
+| `random`, `round-robin`, `passthrough` | A plain decision under each of those presets, which one pick of its picker decides. |
+| `least-load` | A plain decision under the `least_load` preset, which reads every worker's report. |
+| `bucket`, `pair-bucket` | A single request and a pair under the `bucket` preset: its scorer leads a pair's prefill alone. |
+| `prefix-hash` | A request with no routing key under the `prefix_hash` preset, keyed by its prompt's first 256 tokens. |
+| `manual` | A returning routing key under the `manual` preset, placed by its pin. |
+| `cache-aware`, `cache-aware-held` | A conversation's turn under the `cache_aware` preset, whose holder the host's token tree names, or its cache-event index. |
+| `cache-aware-no-holder` | That preset over a prompt no worker holds, beside an index that holds another prompt's block. |
+
+Every shipped preset has a cell that runs it as its own document through `place`: `plain` is `power_of_two`'s.
+A unit test names a preset that has none.
 
 The rest of the table measures individual stages, composed profiles and the work around a decision.
 Only `--cell composed` accepts `--profile`, `--keep-all`, `--constant` and `--plain-stages`.
@@ -117,10 +129,12 @@ Profiles that score `resident-work` get a resident token count for each worker.
 |---|---|
 | `pick-...` | One picker alone, with no filter, and `least-load` where the picker needs a scorer. |
 | `filter-...`, `score-...` | One built-in filter or scorer alone, under the `best` picker, beside `pick-best`. |
+| `score-session-affinity-pinned` | `session-affinity` alone under `best` over a keyed returning request with its session's pin armed, beside `score-session-affinity`. |
 | `plugins-1`, `plugins-4`, `plugins-16` | That many host filters that keep every worker and scorers that score one: the framework's cost a stage. |
 | `filters-16`, `plugins-16-plain-stages` | The filters' share of `plugins-16`, and its stages with no word of their own. |
 | `compose-...` | A profile a user writes, beside the preset it differs from. |
 | `limit-...`, `tenants-...` | Each amount of a rate limit and lookups over 1, 1,000 or 50,000 tenant counters populated before timing. |
+| `listed-tenants-1024`, `named-tenants-1024` | A tenant limit over 1,024 tenants that the spec lists by id, and the same limit naming each with an amount of its own: the lookup of a named tenant's budget. |
 | `canary-half`, `shadow-twin`, `bindings-16`, `bindings-256` | A canary, a shadow, and many bindings of other models, whose match a list keeps from its first request. |
 | `decide-at`, `list-new`, `spec-validate`, `spec-apply` | A plain decision, then the added cost of publishing a list, validating a document and applying it. |
 
@@ -153,6 +167,10 @@ Use `--tenants` with `--admission enforced-queue` or a plain `place` request tha
 The wait requests under `--put-out 2` and `--put-out 3` carry no tenant.
 For counted runs above 65,536 tenants, each caller must cover the warm-up seeds, at least 4,096 or eight per worker, whichever is larger.
 The total across callers must fit 65,536 counters, including each caller's 256 untimed requests.
+
+A cell states its `smallest_size` or `largest_size` where its bench refuses a pool outside it.
+The ticket, turn and eviction cells run at two workers or more, `tenants-new` at 2,532 at the most, and `cache-aware-held` at 1,024 at the most.
+A run asked a size outside refuses before it measures, and names the cell: `cell cache-aware-held runs at 1024 workers at the most, not at 4096`.
 
 A cell's `set` is `pull-request`, the default, or `nightly`.
 A run that names no cell, or `--set pull-request`, runs the pull-request cells, and on the base alone each base pull-request cell that the head leaves out.
@@ -204,6 +222,17 @@ head_dir=target/grand-central-perf/head
 IN_PROCESS="$head_dir/$(cat "$head_dir/current.build")/in_process" python3 crates/grand_central_perf/tests/test_in_process.py
 ```
 
+A count must not follow where a build puts the strings a decision compares.
+`test_layout.py` holds that for every cell whose count the gate judges, at the smallest pool size, under valgrind:
+
+```sh
+IN_PROCESS="$head_dir/$(cat "$head_dir/current.build")/in_process" python3 crates/grand_central_perf/tests/test_layout.py
+```
+
+It runs each cell plain and with strings planted outside every decision's path (`--planted`), twice each.
+A cell whose two counts agree within one instruction is steady, and a steady cell's count may move by two instructions at the most.
+`CELLS=a,b` names cells in the place of every gated one, and `JOBS` the counted runs at a time.
+
 A change that turns a word of the policy spec turns its cells' lines and sentences here too.
 The table, the bars and this page write the spec's words as they stand today.
 
@@ -225,6 +254,15 @@ Ids are `<cell>/<workers>/<metric>`.
 A cell at one pool size is two plain runs of two lengths, and two counted runs more where instructions are counted.
 For instructions and allocation calls, what one decision costs is the difference of the two runs over the difference of their lengths.
 The setup and the untimed first decisions are in both runs, so they are in neither figure.
+A count follows a decision's code and its data, and not where its strings lie.
+For 2 to 31 bytes, glibc's x86-64 `memcmp` costs 18 instructions.
+It costs 4 to 9 more where a 32-byte read of an operand could cross a page.
+So the `in_process` bench defines `memcmp` and `bcmp` for its whole program ([`short_compare.rs`](../grand_central/benches/common/short_compare.rs)).
+For those lengths they cost 14 to 18 instructions, by the length and the bytes alone.
+A compare of 32 bytes or more goes on to the library's.
+Two builds of one engine then differ as one build counted twice does: by 0.002 % in the middle of 255 gated ids.
+Before, two builds read `round-robin` 0.8 % apart ([`gates.toml`](gates.toml) has the figures).
+A conversation's caller prepares its prompts by the run's length: `cache-aware` and `cache-aware-held` prepare the longer run's in both runs (`--prepared`), and state their own lengths.
 The time is the long run's mean, and the memory is the whole process's: the difference takes nothing out of them.
 Memory is read from `/proc/<pid>/status` from outside the process, with half a millisecond between two reads.
 Only Linux has that file, so elsewhere `run` stops at once with an error that names it.
@@ -239,7 +277,7 @@ Its figure has an id of its own, so no table reads it beside `perf stat`'s.
 [`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every pull-request cell at every size on a pull request that touches Grand Central's code or its benches.
 It builds both sides on a hosted runner and counts instructions under valgrind.
 It posts `failures.md` and `summary.md` as a comment that each run updates, and writes `failures.md`, `summary.md`, `scaling.md`, `numbers.md` and `gate.md` to the job's summary.
-It fails on allocation calls over their 1 % gate, steady valgrind instruction counts over their 1 % gate, dropped gated cells, 512/64 growth bounds in `growth.toml`, and run errors.
+It fails on the head build's layout check (`test_layout.py`, on the 12 cheap cells in its `CELLS`), allocation calls over their 1 % gate, steady valgrind instruction counts over their 1 % gate, dropped gated cells, 512/64 growth bounds in `growth.toml`, and run errors.
 Failing instruction or growth cells are re-counted in a second repeat (`--confirm-counted`) before failing.
 The nine unsteady clock and queue cells stay report-only under valgrind, along with memory and time.
 
@@ -253,7 +291,7 @@ A change for the worse beyond the threshold whose repeats overlap is suspect, ne
 A gated id that the base has and the head has not is missing, and fails.
 
 **The growth gate** ([`growth.toml`](growth.toml)) judges each cell's 512-worker instructions against 64 workers.
-Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, and known scaling offenders stand under issue-tagged allowances.
+Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, a `[[bound]]` entry replaces its cell's bound of that kind (`per_candidate_under` for a `full_pass` cell, else `flat_under`), and known scaling offenders stand under issue-tagged allowances.
 A cell fails only where no repeat of the head is within its bound.
 
 **The speed bar** ([`bars.toml`](bars.toml)) judges the head against numbers.

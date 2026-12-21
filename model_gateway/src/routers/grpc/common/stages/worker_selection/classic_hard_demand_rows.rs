@@ -1,65 +1,6 @@
-//! The recorder of the gateway's hard demands on a single worker: what a
-//! request must have of the worker that takes it, kept before any policy
-//! runs. Four sheets, one a demand:
-//!
-//! - `retry_wire`: a retry stays on the runtime and the transport its
-//!   retained plan was built for.
-//! - `media_refs`: forwarded media references go to a worker that processes
-//!   them, on the side of the pipeline the plan pins, and pixel media to a
-//!   worker with a vision encoder. References that carry per-item hints go
-//!   to a worker that applies hints. Preparation forwards a hinted plan
-//!   under `--mm-processing worker` alone, and only where the workers that
-//!   process references all apply hints. So the stage's test is the backstop
-//!   for a pool that changed behind that verdict, and the rows record it.
-//! - `context_window`: the input and the completion budget are each held
-//!   against the worker's context window, never their sum.
-//! - `constraint_decider`: a retry stays on the workers that decide the
-//!   request's constraint as the first attempt's worker did.
-//!
-//! Each row is a pool of regular workers, with what the gateway reads of
-//! each from its registration and its state, whether an all-overloaded pool
-//! is shed, and a list of requests. The row records what the gateway's own
-//! selection answered at each request: the workers it placed the request on,
-//! or its refusal. The Grand Central crate replays the rows through its
-//! own decision.
-//!
-//! A row runs the two functions a first attempt and a retry of the gRPC
-//! pipeline both call for a single worker: the selection, and the refusal
-//! where it names nobody. A retry states the wire of its retained plan,
-//! or in the constraint sheet the worker its constraint was decided on:
-//! no row names a worker the request tried. What the preparation ahead of
-//! the selection refuses is no row's either. The pool runs under
-//! `round_robin`, and a request is
-//! placed sixteen times the pool's size: a rotation walks every worker the
-//! demands leave it, and a pool over on every such worker, steered by a draw
-//! among the fewest in flight, reaches each of them. So `placed` is the whole
-//! set a request may land on, by each worker's place in the row's list. A
-//! refusal is the response's status, its code, whether it says when to come
-//! back, and its message.
-//!
-//! A worker's facts are written twice where the gateway derives one from
-//! another: the registration's own words (its runtime, its transport, its
-//! window, its labels) and what the gateway's predicates read of them.
-//!
-//! This file is an ignored test of the gateway crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the
-//! sheets under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the
-//! commit it recorded from. The sheets the Grand Central crate replays
-//! are in `crates/grand_central/tests/classic/sheets`; to record these
-//! again:
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib worker_selection::classic_hard_demand_rows -- --ignored --nocapture
-//! ```
-//!
-//! Every row is recorded twenty times, each time from a fresh pool and a
-//! fresh policy, and the recorder stops if two recordings differ.
-//!
-//! A row is answered by the gateway's own policy, which is what a sheet
-//! records. The same bed answers it with Grand Central on ([`Placer`]): the
-//! cases of the stage hold a hinted request's answers to that
-//! (`tests/hints.rs`), and no sheet is written from it.
+//! Records the gateway's own single-worker selection answers to its hard demands, as rows the Grand
+//! Central crate replays. Run: `CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> cargo test -p
+//! smg --lib worker_selection::classic_hard_demand_rows -- --ignored --nocapture`.
 
 use std::{collections::BTreeSet, fs, path::PathBuf, sync::Arc};
 
@@ -79,14 +20,10 @@ use crate::{
 };
 
 const MODEL: &str = "m";
-/// A request is placed this many times the pool's size.
 const ROUNDS: usize = 16;
-/// The `mm_processor` label of a worker that runs the gateway's own pipeline.
 const OWN: &str = multimodal::GATEWAY_PIPELINE_PROCESSOR;
-/// The same label of a worker that runs its engine's processor.
 const ENGINE: &str = "engine";
 
-/// The sheet a row belongs to: the demand it records.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sheet {
     Wire,
@@ -108,14 +45,10 @@ impl Sheet {
     }
 }
 
-/// What the router holds of a worker.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// Ready and under its overload thresholds.
     Free,
-    /// Ready and over its overload thresholds.
     Over,
-    /// Not ready.
     Down,
 }
 
@@ -129,7 +62,6 @@ impl State {
     }
 }
 
-/// A worker's transport, as a wire names it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {
     Grpc,
@@ -152,27 +84,19 @@ impl Transport {
     }
 }
 
-/// A runtime in a sheet's spelling.
 fn runtime_name(runtime: RuntimeType) -> String {
     format!("{runtime:?}").to_lowercase()
 }
 
-/// One worker of a row, as it registers.
 #[derive(Clone, Copy)]
 struct Member {
     runtime: RuntimeType,
     transport: Transport,
     state: State,
-    /// The context window its model card states.
     window: Option<u32>,
-    /// Its `mm_processor` label.
     processor: Option<&'static str>,
-    /// It registers `supports_vision=false`.
     language_only: bool,
-    /// It registers `mm_item_hints=true`.
     hints: bool,
-    /// Its `constrained_decoding`, `constrained_decoding_start` and
-    /// `structural_tag_vocabulary` labels.
     decoding: [Option<&'static str>; 3],
 }
 
@@ -241,7 +165,6 @@ impl Member {
         }
     }
 
-    /// The labels of the registration, in the gateway's own names.
     fn labels(&self) -> Vec<(&'static str, &'static str)> {
         let mut labels = Vec::new();
         if let Some(processor) = self.processor {
@@ -267,7 +190,6 @@ impl Member {
     }
 }
 
-/// The pin of a plan that forwards references.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pin {
     Any,
@@ -293,21 +215,14 @@ impl Pin {
     }
 }
 
-/// One request of a row: its demands, each absent where the request has none.
 #[derive(Clone, Copy)]
 struct Request {
     /// The wire of the retained plan on a retry; none on a first attempt.
     wire: Option<(RuntimeType, Transport)>,
-    /// The request forwards media references, under this pin.
     refs: Option<Pin>,
-    /// The references it forwards carry per-item hints ([`hinted`]).
     hints: bool,
-    /// The request carries pixel media.
     vision: bool,
-    /// The input's token count, whether the request reads a scoring
-    /// position, and the completion budget.
     window: Option<(usize, bool, Option<u32>)>,
-    /// The worker the first attempt's constraint was decided on, by place.
     decided_on: Option<usize>,
 }
 
@@ -334,8 +249,7 @@ const fn refs(pin: Pin) -> Request {
     }
 }
 
-/// A request whose references carry per-item hints. A hint rides an image
-/// or a video reference and no other part, and either is pixel media.
+/// A hint rides an image or a video reference and no other part, and either is pixel media.
 const fn hinted(pin: Pin) -> Request {
     Request {
         refs: Some(pin),
@@ -428,7 +342,6 @@ impl Request {
     }
 }
 
-/// One row as it is written down.
 pub(super) struct Row {
     sheet: Sheet,
     name: &'static str,
@@ -458,16 +371,12 @@ impl Row {
     }
 }
 
-/// Who places a row's requests.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Placer {
-    /// The gateway's own policy: what a sheet records.
     Classic,
-    /// Grand Central, under the document the row's routing settings mean.
     Engine,
 }
 
-/// A fresh pool in the row's state, under a fresh policy.
 struct Bed {
     stage: WorkerSelectionStage,
     workers: Vec<Arc<dyn Worker>>,
@@ -511,9 +420,6 @@ impl Bed {
         }
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
         if placer == Placer::Engine {
-            // The document the row's settings mean, validated by the
-            // function the gateway's start validates its own with. A row
-            // states overload by each worker's flag, under no load limit.
             let settings = RouterConfig {
                 policy: PolicyConfig::RoundRobin,
                 worker_overload_shed: row.shed,
@@ -536,8 +442,6 @@ impl Bed {
         Self { stage, workers }
     }
 
-    /// A worker as the sheet writes it: its registration's words, and what
-    /// the gateway's own predicates read of it for the sheet's demand.
     fn worker_json(&self, sheet: Sheet, at: usize, member: &Member) -> Value {
         let worker = &self.workers[at];
         let mut out = Map::new();
@@ -596,12 +500,8 @@ impl Bed {
         Value::Object(out)
     }
 
-    /// The gateway's answer to one request: the workers its selection placed
-    /// the request on over the rounds, or its refusal.
     async fn answer(&self, request: &Request) -> Value {
         let pin = request.refs.map_or(PipelinePin::Any, Pin::of);
-        // A retry's wire carries the plan's media pins, as the dispatch
-        // context hands them to the stage.
         let wire = request.wire.map(|(runtime, transport)| WireConstraint {
             runtime,
             connection: transport.mode(),
@@ -615,8 +515,6 @@ impl Bed {
             vision: request.vision,
             pipeline: pin,
             refs_stripped_decode: false,
-            // Hints ride the references a request forwards: one builder
-            // states the two ([`hinted`]).
             hints: request.hints,
             detail: false,
         };
@@ -680,7 +578,6 @@ impl Bed {
     }
 }
 
-/// A refusal as a sheet writes it.
 async fn refused(refusal: Response) -> Value {
     let status = refusal.status().as_u16();
     let code = error::extract_error_code_from_response(&refusal).to_string();
@@ -695,8 +592,6 @@ async fn refused(refusal: Response) -> Value {
     json!({"refused": {"status": status, "code": code, "retry_after": retry_after, "message": message}})
 }
 
-/// One recording of a row under `placer`: its workers as the gateway reads
-/// them, and the answer to each request.
 pub(super) async fn recorded(row: &Row, placer: Placer) -> Value {
     let bed = Bed::of(row, placer);
     assert_eq!(
@@ -728,7 +623,6 @@ fn rows() -> Vec<Row> {
     use RuntimeType::{Sglang, TokenSpeed, Vllm};
     use Transport::{Grpc, Zmq};
     let mut rows = vec![
-        // The wire of a retry.
         row(
             Sheet::Wire,
             "a-retry-stays-on-its-runtime-and-its-transport",
@@ -789,7 +683,6 @@ fn rows() -> Vec<Row> {
             &[wired(Vllm, Grpc), wired(TokenSpeed, Grpc)],
         ),
         row(Sheet::Wire, "a-model-no-worker-serves", &[], &[ANY]),
-        // Media by reference, and pixel media.
         row(
             Sheet::Media,
             "references-go-to-the-workers-that-process-them",
@@ -886,15 +779,8 @@ fn rows() -> Vec<Row> {
             &[],
             &[refs(Pin::Any), pixels()],
         ),
-        // Per-item hints on the references. A vLLM worker alone applies
-        // them, by its `mm_item_hints` label. Each row first asks a
-        // reference to pixel media with no hint: every worker of its pool
-        // takes one. The first row's two requests on the other runtime's
-        // wire state the stage's order of refusals, and are no retry a
-        // gateway keeps: a hinted request is first placed on a worker that
-        // applies hints, and its retries keep that worker's wire. The last
-        // of the two is refused by its pin, which the stage judges ahead of
-        // the hints: the one worker of its wire runs the gateway's pipeline.
+        // The first row's two requests on the other runtime's wire state the stage's order of
+        // refusals, not a retry a gateway keeps; the pin is judged ahead of the hints.
         row(
             Sheet::Media,
             "hinted-references-go-to-the-workers-that-apply-hints",
@@ -931,7 +817,6 @@ fn rows() -> Vec<Row> {
                 hinted(Pin::Any).on_wire(Vllm, Grpc),
             ],
         ),
-        // The context window.
         row(
             Sheet::Window,
             "each-bound-is-held-against-the-window-alone",
@@ -1020,7 +905,6 @@ fn rows() -> Vec<Row> {
         ),
     ];
 
-    // The constraint's decider on a retry.
     let whole = on(TokenSpeed).decoding(Some("always"), Some("first_token"), None);
     let later = on(TokenSpeed).decoding(Some("always"), Some("after_reasoning"), None);
     let unsaid = on(TokenSpeed).decoding(Some("always"), None, None);
@@ -1084,7 +968,6 @@ fn rows() -> Vec<Row> {
     rows
 }
 
-/// The rows of a request whose references carry per-item hints.
 pub(super) fn hinted_rows() -> Vec<Row> {
     rows()
         .into_iter()
@@ -1092,11 +975,6 @@ pub(super) fn hinted_rows() -> Vec<Row> {
         .collect()
 }
 
-/// Every pool of the media sheet, asked a hinted request under each pin in
-/// place of its own requests: the pool as its row states it, then the same
-/// pool with the hints' label on every worker. The pools whose workers are
-/// down or over their thresholds are among them, and no row records a
-/// hinted request over one.
 pub(super) fn media_pools_asked_hinted() -> Vec<Row> {
     let asked = [hinted(Pin::Any), hinted(Pin::Only), hinted(Pin::Never)];
     let mut pools = Vec::new();

@@ -1,10 +1,5 @@
-//! SGLang 0.5.21 translation for the public OpenAI Decisions contract.
-//!
-//! System One scores the answer labels without generating reasoning. Its
-//! confidence is SGLang's documented statistic; it is not asserted to be
-//! numerically equivalent to OpenAI's confidence.
-//! System One schedules within its own data-parallel group and does not honor
-//! SMG's `data_parallel_rank` pinning, so per-rank cache affinity is unavailable.
+//! System One does not honor SMG's `data_parallel_rank` pinning, so per-rank cache affinity is
+//! unavailable; its confidence is not asserted equivalent to OpenAI's.
 
 use axum::{
     body::{to_bytes, Body},
@@ -151,9 +146,6 @@ impl SglangDecisionAdapter {
         if questions.is_empty() {
             return Err("SGLang Decisions requires at least one question".into());
         }
-        // Structured text evidence is rendered by System One as ordered JSON,
-        // preserving message/part boundaries and roles. Images are rejected above.
-        // safety_identifier is consumed at the gateway boundary, not a backend field.
         Ok(Self {
             request: json!({"model":request.model, "state":request.input, "questions":questions}),
             questions: request
@@ -181,8 +173,8 @@ impl SglangDecisionAdapter {
         &self.request
     }
 
-    /// Drop evidence, instructions and descriptions after dispatch serialization.
-    /// Only the original names, typed choices and score labels remain for mapping.
+    /// Drops the mapped request once it is serialized for dispatch; [`Self::request`] then returns
+    /// `null`.
     pub fn release_request(&mut self) {
         self.request = Value::Null;
     }
@@ -236,16 +228,20 @@ impl SglangDecisionAdapter {
                                 .map(Value::to_string)
                                 .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
                         });
+                    const UPSTREAM_ERROR: &str = "upstream_decisions_error";
                     let code = value
                         .as_ref()
                         .and_then(|value| value.pointer("/error/code"))
                         .and_then(Value::as_str)
-                        .unwrap_or("upstream_decisions_error");
+                        .unwrap_or(UPSTREAM_ERROR);
                     let mut response = error::create_error(parts.status, code, message);
-                    // A worker's own answer (not the gateway's failed send or
-                    // body read), re-minted under its code or the relay's: the
-                    // error counter's reason is the worker's status.
+                    // Worker codes are unbounded, so both response counters label a worker's own
+                    // answer by one code while its body and header keep the worker's. Its status
+                    // gives the reason; the gateway's own errors keep their code and reason.
                     if parts.extensions.get::<UpstreamAnswer>().is_some() {
+                        let headers = std::mem::take(response.headers_mut());
+                        error::attach_gateway_error_code(&mut response, UPSTREAM_ERROR);
+                        *response.headers_mut() = headers;
                         mark_error_reason(&mut response, error_reason_from_status(parts.status));
                     }
                     if let Some(value) = value.filter(|value| {
@@ -254,8 +250,6 @@ impl SglangDecisionAdapter {
                             .and_then(Value::as_str)
                             .is_some()
                     }) {
-                        // Keep the backend's OpenAI error type, param and extensions.
-                        // The helper response still supplies trusted metric extensions.
                         *response.body_mut() = Json(value).into_response().into_body();
                     }
                     response
@@ -263,7 +257,6 @@ impl SglangDecisionAdapter {
             }
         };
         // Rewriting the body invalidates lengths, encodings and entity validators.
-        // Keep routing/request identifiers, Retry-After, and other safe headers.
         for name in [
             "content-length",
             "content-encoding",
@@ -436,7 +429,6 @@ impl SglangDecisionAdapter {
                     cached_tokens: 0,
                     cache_write_tokens: 0,
                 },
-                // Label scoring generates no reasoning or output tokens.
                 output_tokens_details: DecisionOutputTokensDetails {
                     reasoning_tokens: 0,
                 },
@@ -503,8 +495,7 @@ fn probability_value(value: &Value) -> Result<f64, String> {
         .ok_or_else(|| "SGLang Decisions returned an invalid probability or confidence".into())
 }
 
-/// Reject duplicate JSON keys before they can silently replace an answer or
-/// candidate probability. The normal Value deserializer retains only the last.
+/// Rejects duplicate JSON keys, since the normal Value deserializer silently keeps only the last.
 struct UniqueValue(Value);
 
 impl<'de> Deserialize<'de> for UniqueValue {

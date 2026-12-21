@@ -1,13 +1,9 @@
-//! Pair shadow counts belong to the `epd` binding selected for each call, including a later
-//! decode. The classic router runs no second policy alongside a pair's.
-
 use super::{
     side_shadows::{asked_by, asks_of, shadowing, takes, Asked},
     *,
 };
 use crate::{document::spec::Bounds, engine::in_process::with_shadow::tests::Rule};
 
-/// The fewest token ids of a prompt the document's first binding takes.
 const LONG: u32 = 4_096;
 
 struct Sized<'a>(Asks<'a>, u32);
@@ -30,9 +26,6 @@ impl LendsLists for Sized<'_> {
     }
 }
 
-/// `named` enables shadows in binding order. With no `rest` bounds the second binding takes
-/// all remaining prompts. Live pickers take the first row and shadows the second, so their
-/// targets differ. `edit` runs after the bindings are set up.
 fn shadowed_by_size(
     named: [bool; 2],
     rest: Option<Bounds<u32>>,
@@ -56,7 +49,6 @@ fn shadowed_by_size(
     })
 }
 
-/// The encoder used here shares a class with both prefills.
 fn sized<'a>(host: &'a Host, encoders: &'a [EncoderFacts], tokens: u32, later: bool) -> Sized<'a> {
     let asks = Asks {
         later,
@@ -74,8 +66,6 @@ fn decided(host: &Host, tokens: u32, later: bool) -> DecideOutcome {
     asked_by(host, &sized(host, &[of(1)], tokens, later), items).0
 }
 
-/// After a successful pass, each side shadow named by the matched binding runs once.
-/// The live profiles still pick the pair.
 #[test]
 fn an_encode_request_under_a_match_asks_the_shadows_of_the_binding_its_request_takes() {
     for (named, at, [own, other]) in [
@@ -112,8 +102,6 @@ fn an_encode_request_under_a_match_counts_its_shadows_under_its_own_binding() {
     assert_eq!(asks_of(&asked), [3, 3]);
 }
 
-/// If a key finds no encoder after the pair pick, each due shadow counts as skipped without
-/// running its stages.
 #[test]
 fn a_keys_refusal_under_a_match_counts_each_side_as_skipped_under_its_requests_binding() {
     let nobody = |document: &mut PolicySpec, catalog: &mut StageRegistry| {
@@ -139,11 +127,8 @@ fn a_keys_refusal_under_a_match_counts_each_side_as_skipped_under_its_requests_b
     assert_eq!(asks_of(&asked), [0, 0]);
 }
 
-/// The later call keeps the prefill and asks only for the decode shadow of its own match.
-/// If neither binding matches, it uses the first binding's decode profile and shadow settings.
 #[test]
 fn a_decode_call_of_an_encode_request_under_a_match_asks_the_shadow_of_its_own_requests_binding() {
-    // A 1,000-token prompt falls between the two bindings.
     let short = Bounds {
         min: None,
         max: Some(99),

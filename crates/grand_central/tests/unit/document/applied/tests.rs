@@ -1,6 +1,3 @@
-//! `keep_from` requires the same profile name and definition for stage reuse. A change to
-//! `signals` rebuilds all profiles. Send counts survive if their settings still match.
-
 use std::collections::BTreeMap;
 
 use super::*;
@@ -39,7 +36,7 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
     assert_eq!(random.block_hashes_read(Token, 0), 0);
     assert_eq!(random.block_hashes_read(Text, 0), 0);
     assert_eq!(AppliedSpec::unbound().block_hashes_read(Token, 0), 0);
-    assert_eq!(AppliedSpec::unbound().max_block_hashes(), 256);
+    assert_eq!(AppliedSpec::unbound().max_block_hashes(), 4_096);
     // This key spans 256 tokens or 1,024 characters in the request's blocks. A zero block
     // size selects the view's size (16 here). The view caps the number of blocks.
     let mut keyed = preset("prefix_hash");
@@ -49,7 +46,7 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
     assert_eq!(ring.block_hashes_read(Token, 32), 8);
     assert_eq!(ring.block_hashes_read(Text, 0), 64);
     assert_eq!(ring.block_hashes_read(Text, 64), 16);
-    assert_eq!(ring.max_block_hashes(), 256);
+    assert_eq!(ring.max_block_hashes(), 4_096);
     keyed.view.block_size = Some(32);
     keyed.view.max_block_hashes = 24;
     let ring = applied(&keyed);
@@ -65,16 +62,13 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
         assert_eq!(applied.block_hashes_read(Token, 0), 8);
     }
     let mut held = preset("cache_aware");
-    assert_eq!(applied(&held).block_hashes_read(Token, 0), 256);
+    assert_eq!(applied(&held).block_hashes_read(Token, 0), 4_096);
     held.view.max_block_hashes = 128;
-    // Read to the cap for a requested hash kind with no depth. Skip kinds no stage requests.
-    // The prefix stage needs text hashes for sent prefixes, but not for cache events alone.
     read_from(&mut held, AffinitySource::Index);
     assert_eq!(applied(&held).block_hashes_read(Token, 0), 128);
     assert_eq!(applied(&held).block_hashes_read(Text, 4), 0);
     read_from(&mut held, AffinitySource::Merged);
     assert_eq!(applied(&held).block_hashes_read(Text, 4), 128);
-    // A generation reads as deep as the deepest of its profiles.
     let two = doc(r#"{"apiVersion":"smg.policy/v1",
             "profiles":{
               "p":{"score":[{"consistent-hash":{"prefix_tokens":256}}],"pick":"best"},
@@ -82,7 +76,6 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
             "bindings":[{"match":{"model":"a*"},"profile":"p"},
                 {"match":{"model":"*"},"profile":"q"}]}"#);
     assert_eq!(applied(&two).block_hashes_read(Token, 0), 32);
-    // Allow for the deepest reachable boundary or the key's own depth, whichever is greater.
     let mut levelled = preset("prefix_hash");
     levelled.view.boundaries = vec![64, 1024];
     assert_eq!(applied(&levelled).block_hashes_read(Token, 0), 64);
@@ -90,7 +83,6 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
     assert_eq!(applied(&levelled).block_hashes_read(Token, 0), 16);
 }
 
-/// A guest stage that requests token hashes without specifying a depth.
 #[derive(Debug)]
 struct ReadsHashes(&'static str);
 
@@ -246,16 +238,12 @@ fn the_lists_read_a_worker_by_position_and_by_bit() {
         (silver.engine_kind, silver.zone, silver.labels),
         (1, 1, 0b001)
     );
-    // Family and zone positions come from independent lists.
     let apart = lists.positions("beta", Some("east"), &labels(&[]));
     assert_eq!((apart.engine_kind, apart.zone), (2, 1));
-    // Bits follow selector order, even for nonadjacent selectors of the same key.
     let mixed = spec_with_view(r#"{"labels":["z","b=1","m","b","a=2","q=x"]}"#);
     let mixed = AppliedSpec::validate(&mixed).expect("the document validates");
     let held = labels(&[("a", "2"), ("b", "1"), ("c", "9"), ("m", ""), ("q", "y")]);
     assert_eq!(mixed.lists().positions("", None, &held).labels, 0b01_1110);
-    // Unknown and absent names both read as zero. Only a nonempty name missing from
-    // a nonempty list counts as outside.
     let stray = lists.positions("gamma", Some("north"), &labels(&[]));
     assert_eq!((stray.engine_kind, stray.zone, stray.labels), (0, 0, 0));
     assert_eq!(lists.outside("gamma", Some("north")), (true, true));
@@ -312,7 +300,7 @@ fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
         let bound = serde_json::from_str(r#"{"match":{"model":"s"},"profile":"s"}"#);
         spec.bindings.insert(0, bound.expect("a binding"));
     };
-    let view: Edit = |spec| spec.view.max_report_age_ms = Some(900);
+    let view: Edit = |spec| spec.view.max_block_hashes = 512;
     let signals: Edit = |spec| {
         let signal = serde_json::from_str(r#"{"unit":"tokens"}"#);
         spec.signals
@@ -338,7 +326,6 @@ fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
     }
 }
 
-/// Headers, routing keys and priorities apply per request. Other view edits rebuild every profile.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
@@ -382,11 +369,10 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
         assert_eq!(kept(&next, &standing), ([true; 3], true), "keys {at}");
     }
     type Edit = fn(&mut ViewSpec);
-    let fields: [Edit; 7] = [
+    let fields: [Edit; 6] = [
         |view| view.block_size = Some(32),
         |view| view.boundaries = vec![64],
         |view| view.max_block_hashes = 512,
-        |view| view.max_report_age_ms = Some(900),
         |view| view.labels = vec!["tier".to_owned()],
         |view| view.zones = vec!["east".to_owned()],
         |view| view.engines = vec!["alpha".to_owned()],
@@ -402,7 +388,6 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
             assert_eq!(kept(&next, &standing), anew, "field {at} beside {later:?}");
         }
     }
-    // Equal lengths can hide changes to boundaries, labels, zones or engines.
     let full = |edit: Edit| {
         let mut spec = listing(&["x-a"]);
         spec.view.boundaries = vec![64];
@@ -448,11 +433,9 @@ fn a_view_that_differs_in_its_priority_table_alone_keeps_every_profile() {
     }
 }
 
-/// `p` and `q` share a send count. `r` reads none.
 #[cfg(feature = "in-process")]
 const KEPT: &str = r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["least-load"],"pick":"best"},"q":{"score":["least-load"],"pick":"best"},"r":{"pick":"random"}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"n"},"profile":"q"},{"match":{"model":"*"},"profile":"r"}]}"#;
 
-/// Tests object identity for `p`, `q`, `r` and the first send count in both engines.
 #[cfg(feature = "in-process")]
 fn kept(next: &AppliedSpec, standing: &AppliedSpec) -> ([bool; 3], bool) {
     let (new, old) = (next.engine(), standing.engine());
@@ -468,7 +451,6 @@ fn kept(next: &AppliedSpec, standing: &AppliedSpec) -> ([bool; 3], bool) {
     (["p", "q", "r"].map(same), count)
 }
 
-/// Stage reuse needs stock registries or one host registry with no intervening stage additions.
 #[cfg(feature = "in-process")]
 #[test]
 fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
@@ -501,11 +483,9 @@ fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
     assert_eq!(keeps(&hosted, &table), none);
 }
 
-/// A host stage may see whole rows, so registration alone triggers in-process age stamping.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_reports_age_is_stamped_under_a_table_that_holds_a_hosts_stage() {
-    // Stock stages use sample instants even with a judge. `KEPT` names no guest stage.
     let over = |stages: &StageRegistry| {
         let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
         spec.expect("a valid document")
@@ -519,7 +499,6 @@ fn a_reports_age_is_stamped_under_a_table_that_holds_a_hosts_stage() {
     assert!(over(&own).engine().reads_report_age());
 }
 
-/// A judge builds no stage, so adding one preserves registry identity.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_judge_leaves_a_table_under_the_number_it_had() {
@@ -603,7 +582,6 @@ fn a_table_goes_under_a_number_of_its_own_by_each_of_its_six_adders() {
     }
 }
 
-/// A failed name check leaves the standing profile reusable if the next build matches.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_profile_whose_factory_builds_a_stage_of_another_name_is_refused() {
@@ -640,7 +618,6 @@ fn a_profile_whose_factory_builds_a_stage_of_another_name_is_refused() {
     assert!(same(&third, &standing), "the same name again: kept");
 }
 
-/// Reuse requires matching stage declarations, even when the factory and spec are unchanged.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
@@ -717,7 +694,6 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
             (self.0 == 7).then_some(rule)
         }
     }
-    /// Use a distinct type with `Healthy`'s behavior so the guest can report its own name.
     #[derive(Debug)]
     struct Wraps(&'static str);
     impl Filter for Wraps {
@@ -754,7 +730,6 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
         _ => Box::new(Wraps("guest")),
     });
     added.expect("a free name");
-    // `p` and `q` read one count of sends, and `p` holds the guests.
     let document = doc(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["guest"],"score":["says"],"pick":"best"},"q":{"score":["least-load"],"pick":"best"}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"*"},"profile":"q"}]}"#,
     );
@@ -802,13 +777,108 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
     );
 }
 
+/// Reload rebuilds a profile when its factory changes `match_threshold` for unchanged profile text.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_whose_scorer_changes_match_threshold_is_built_new() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    #[derive(Debug)]
+    struct Thresholded(f32);
+    impl Lifecycle for Thresholded {}
+    impl Scorer for Thresholded {
+        fn name(&self) -> &'static str {
+            "thresholded"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                affinity: true,
+                ..Needs::default()
+            }
+        }
+
+        fn match_threshold(&self) -> Option<f32> {
+            Some(self.0)
+        }
+    }
+
+    let threshold = Arc::new(AtomicU32::new(0.3_f32.to_bits()));
+    let reads = Arc::clone(&threshold);
+    let mut own = StageRegistry::builtin();
+    own.scorer("thresholded", move || {
+        Box::new(Thresholded(f32::from_bits(reads.load(Relaxed))))
+    })
+    .expect("a free name");
+    let document = doc(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["thresholded"],"pick":"best"},"q":{"score":["least-load"],"pick":"best"}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"*"},"profile":"q"}]}"#,
+    );
+    let validated = || AppliedSpec::validate_in(&document, &own, &[]);
+    let standing = validated().expect("a valid document");
+    threshold.store(0.8_f32.to_bits(), Relaxed);
+    let mut next = validated().expect("a valid document");
+    next.keep_from(&standing);
+    assert_eq!(
+        kept(&next, &standing),
+        ([false, true, false], true),
+        "changed match_threshold must rebuild `p` instead of retaining the old scorer"
+    );
+    let mut third = validated().expect("a valid document");
+    third.keep_from(&next);
+    assert_eq!(
+        kept(&third, &next),
+        ([true, true, false], true),
+        "unchanged match_threshold keeps `p`"
+    );
+}
+
+/// A document none of whose profiles reads affinity keeps no match threshold: its list is empty.
+/// The perf table's `spec-validate` cell counts that the build allocates nothing for it. A later
+/// document that adds a profile that reads affinity keeps the profiles that stand unchanged: a
+/// profile with no threshold kept reads as one that reads none.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_none_of_whose_profiles_reads_affinity_keeps_no_threshold() {
+    let standing = AppliedSpec::validate(&doc(KEPT)).expect("a valid document");
+    assert!(standing.engine().selection_thresholds().is_empty());
+    let with_reader = KEPT
+        .replace(
+            r#""r":{"pick":"random"}"#,
+            r#""r":{"pick":"random"},"s":{"score":["prefix-affinity"],"pick":"best"}"#,
+        )
+        .replace(
+            r#"{"match":{"model":"*"},"profile":"r"}"#,
+            r#"{"match":{"model":"o"},"profile":"s"},{"match":{"model":"*"},"profile":"r"}"#,
+        );
+    let mut next = AppliedSpec::validate(&doc(&with_reader)).expect("a valid document");
+    let thresholds = next.engine().selection_thresholds();
+    assert_eq!(thresholds.len(), next.engine().profiles().len());
+    let stated = thresholds.iter().filter(|own| **own >= 0.0).count();
+    assert_eq!(
+        stated, 1,
+        "the one profile that reads affinity states its threshold"
+    );
+    next.keep_from(&standing);
+    assert_eq!(kept(&next, &standing), ([true; 3], true));
+}
+
 /// The engine caches `takes_turns` at build time. It must agree with the picker in use.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_profile_whose_picker_says_another_word_of_its_turns_is_built_new() {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-    /// This picker draws nothing first, so no profile mark records `takes_turns`.
     #[derive(Debug)]
     struct Turns(bool);
     impl Lifecycle for Turns {}
@@ -857,7 +927,71 @@ fn a_profile_whose_picker_says_another_word_of_its_turns_is_built_new() {
     assert!(same(&third, &next), "the same word again: kept");
 }
 
-/// A reused scorer must agree on `reads_request` with the engine's build-time fast path check.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_whose_filter_changes_softness_is_built_new() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    use crate::engine::{PoolFacts, Role, Scratch, WorkerId};
+
+    #[derive(Debug)]
+    struct FlipSoft(bool);
+    impl Filter for FlipSoft {
+        fn name(&self) -> &'static str {
+            "flip-soft"
+        }
+
+        fn soft(&self) -> bool {
+            self.0
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            false
+        }
+    }
+
+    let soft = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&soft);
+    let mut own = StageRegistry::builtin();
+    own.filter("flip-soft", move || Box::new(FlipSoft(read.load(Relaxed))))
+        .expect("a free name");
+    let document = doc(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["flip-soft"],"pick":"best"}},"bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    );
+    let validated = || AppliedSpec::validate_in(&document, &own, &[]).expect("a valid document");
+    let same = |next: &AppliedSpec, standing: &AppliedSpec| {
+        let (new, old) = (next.engine(), standing.engine());
+        Arc::ptr_eq(&new.profiles()[0], &old.profiles()[0])
+    };
+    let standing = validated();
+    let mut again = validated();
+    again.keep_from(&standing);
+    assert!(same(&again, &standing), "same softness: kept");
+    soft.store(true, Relaxed);
+    let mut next = validated();
+    next.keep_from(&standing);
+    assert!(!same(&next, &standing), "changed softness: built anew");
+    let facts = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
+    let pool = [Candidate::ready(0, WorkerId(1), Role::Single)];
+    let decision = next.engine().decide(
+        &facts,
+        &PoolFacts::default(),
+        &pool,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    assert!(
+        decision.pick().is_some(),
+        "reloaded soft filter steps aside"
+    );
+    let mut third = validated();
+    third.keep_from(&next);
+    assert!(same(&third, &next), "same softness again: kept");
+}
+
 #[cfg(feature = "in-process")]
 #[test]
 fn a_profile_whose_scorer_says_another_word_of_what_it_reads_is_built_new() {
@@ -928,7 +1062,6 @@ fn a_profile_whose_scorer_says_another_word_of_what_it_reads_is_built_new() {
     assert!(same(&third, &next), "the same word again: kept");
 }
 
-/// A count with new settings copies sends into its own entries. The kept count needs no copy.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_count_built_beside_a_count_kept_takes_a_copy_of_its_sends() {
@@ -961,7 +1094,6 @@ fn a_count_built_beside_a_count_kept_takes_a_copy_of_its_sends() {
     assert_eq!(held, [2, 2], "each send once in each count");
 }
 
-/// Rebuilding `q` leaves it sharing `p`'s count, even for workers first seen after the edit.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_count_built_beside_a_reader_kept_follows_the_standing_one() {
@@ -995,7 +1127,6 @@ fn a_count_built_beside_a_reader_kept_follows_the_standing_one() {
     assert_eq!(held(own), [1, 1], "each send once");
 }
 
-/// Each new reader must reach the original entries directly, without a chain of counts.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_count_followed_across_three_specs_is_one_set_of_entries() {
@@ -1040,7 +1171,6 @@ fn a_count_followed_across_three_specs_is_one_set_of_entries() {
     }
 }
 
-/// A new TTL needs one copy per send, even when both kept and rebuilt counts hold it.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_count_built_new_takes_its_copy_among_counts_kept_and_counts_built() {
@@ -1061,7 +1191,6 @@ fn a_count_built_new_takes_its_copy_among_counts_kept_and_counts_built() {
         AppliedSpec::validate(&doc(&text)).expect("a valid document")
     };
     let first = spec(&[("a", 40), ("b", 41), ("x", 42)]);
-    // `c` reads the count kept for `x`, and `m` a count built new.
     let mut second = spec(&[("a", 40), ("b", 41), ("c", 42), ("m", 43), ("x", 42)]);
     second.keep_from(&first);
     second.engine().succeed(first.engine());
@@ -1087,7 +1216,6 @@ fn a_count_built_new_takes_its_copy_among_counts_kept_and_counts_built() {
     assert_eq!(shared, 0, "the entries of no standing count");
 }
 
-/// Use the view's routing key if present, otherwise the binding's session headers, if any.
 #[test]
 fn the_applied_document_answers_a_bindings_key_sources() {
     let applied = |text: &str| AppliedSpec::validate(&doc(text)).expect("the document validates");
@@ -1104,20 +1232,19 @@ fn the_applied_document_answers_a_bindings_key_sources() {
     assert!(key.reads_rid());
 
     let ruled = applied(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"],"routing_key":{"sources":[{"header":"x-tenant-session"},{"header":"x-session-id"}]}},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{}},"bindings":[
                 {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                 {"profile":"p"}]}"#,
     );
     let rule = ruled
         .key_sources_for("code/a", Phase::Single)
-        .expect("the rule's headers");
+        .expect("the view's headers");
     assert_eq!(
         rule.headers().collect::<Vec<_>>(),
         ["x-tenant-session", "x-session-id"]
     );
     assert!(!rule.reads_rid());
-    assert_eq!(ruled.key_sources_for("other", Phase::Single), None);
-    // The view allows this header, so its key stays in plain text.
+    assert_eq!(ruled.key_sources_for("other", Phase::Single), Some(rule));
     let derived = rule
         .derive(|name| (name == "x-session-id").then_some(&b"s-1"[..]), None)
         .expect("a key");
@@ -1129,7 +1256,6 @@ fn the_applied_document_answers_a_bindings_key_sources() {
     assert!(!applied(&spec.replace(r#",{"rid":true}"#, "")).reads_request_id());
     assert!(!ruled.reads_request_id());
     assert!(!AppliedSpec::unbound().reads_request_id());
-    // A lone profile's implicit binding also uses the view's routing key when present.
     let unwritten = applied(
         r#"{"apiVersion":"smg.policy/v1","view":{"routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},"profiles":{"p":{"pick":"best"}}}"#,
     );
@@ -1140,7 +1266,6 @@ fn the_applied_document_answers_a_bindings_key_sources() {
     assert!(unwritten.reads_request_id());
 }
 
-/// When keys vary by request, resolve each phase's binding from facts that carry no key.
 #[test]
 fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
@@ -1172,76 +1297,86 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     let of_code = plain.key_sources_for("code/a", Phase::Single);
     assert_eq!(headers(of_code), Some(vec!["x-smg-routing-key"]));
 
-    // Different keys selected by prompt length require a host that keys by binding.
-    // The stock registry reports the later rule and the earlier binding's index.
-    let sized = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"sessions":{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}},"bindings":[
-                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":"talk"},
-                {"match":{"model":"code/*"},"profile":"p","sessions":"chat"},
-                {"profile":"p"}]}"#,
-    );
-    let refused = AppliedSpec::validate(&sized).err();
-    let at = refused.as_ref().map(ToString::to_string);
-    assert!(
-        matches!(refused, Some(SpecError::NotAlikeInBuild { other: 0, .. })),
-        "{at:?}"
-    );
-    let by_binding = StageRegistry::builtin().keying_by_binding();
-    let sized = AppliedSpec::validate_in(&sized, &by_binding, &[]);
-    let sized = sized.expect("the document validates over the word");
-    let of_model = |model| sized.key_sources_for(model, Phase::Single);
-    let of_request = |model, tokens| sized.key_sources_of(&facts(model, Phase::Single, tokens));
-    assert_eq!(of_model("code/a"), None, "no one binding answers");
-    assert_eq!(headers(of_request("code/a", 8)), Some(vec!["x-talk"]));
-    assert_eq!(headers(of_request("code/a", 7)), Some(vec!["x-chat"]));
-    assert_eq!(of_model("other"), None);
-    assert_eq!(of_request("other", 8), None);
-
-    let pair = [Phase::Prefill, Phase::Decode];
-    let three = [Phase::Encode, Phase::Prefill, Phase::Decode];
-    let plans = [
-        ("pd-pair", r#"{"prefill":"p","decode":"p"}"#, &pair[..]),
-        (
-            "epd",
-            r#"{"encode":"p","prefill":"p","decode":"p"}"#,
-            &three[..],
-        ),
-    ];
-    for (plan, sides, phases) in plans {
-        let keyed = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},
-                "sessions":{{"talk":{{"sticky_header":"x-talk"}},"chat":{{"sticky_header":"x-chat"}}}},"bindings":[
-                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profile":{sides},
-                 "sessions":"talk"}},
-                {{"match":{{"model":"code/*"}},"plan":"{plan}","profile":{sides},
-                 "sessions":"chat"}}]}}"#
-        ));
-        let refused = AppliedSpec::validate(&keyed).err();
-        assert_eq!(
-            refused,
-            Some(SpecError::NotAlikeInBuild {
-                path: "bindings[1].sessions".to_owned(),
-                what: "a sessions key chosen by a fact of the request",
-                other: 0,
-            }),
-            "{plan}"
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        let by_binding = StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding();
+        let sized = doc(
+            r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},"profiles":{"p":{"pick":"best"}},"sessions":{"talk":{"issue_session_id":true},"chat":{}},"bindings":[
+                    {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":"talk"},
+                    {"match":{"model":"code/*"},"profile":"p","sessions":"chat"},
+                    {"profile":"p"}]}"#,
         );
-        let keyed = AppliedSpec::validate_in(&keyed, &by_binding, &[]);
-        let keyed = keyed.expect("the document validates over the word");
-        for &phase in phases {
-            let of_request = |tokens| keyed.key_sources_of(&facts("code/a", phase, tokens));
-            let at = format!("{plan} {phase:?}");
-            assert_eq!(headers(of_request(8)), Some(vec!["x-talk"]), "{at}");
-            assert_eq!(headers(of_request(7)), Some(vec!["x-chat"]), "{at}");
+        let refused = AppliedSpec::validate_in(&sized, &issuing, &[]).err();
+        let at = refused.as_ref().map(ToString::to_string);
+        assert!(
+            matches!(refused, Some(SpecError::NotAlikeInBuild { other: 0, .. })),
+            "{at:?}"
+        );
+        let sized = AppliedSpec::validate_in(&sized, &by_binding, &[]);
+        let sized = sized.expect("the document validates over the word");
+        let of_model = |model| sized.key_sources_for(model, Phase::Single);
+        let of_request = |model, tokens| sized.key_sources_of(&facts(model, Phase::Single, tokens));
+        assert_eq!(of_model("code/a"), None, "no one binding answers");
+        assert_eq!(
+            of_request("code/a", 8).and_then(KeySources::issues),
+            Some("x-talk")
+        );
+        assert_eq!(of_request("code/a", 7).and_then(KeySources::issues), None);
+        assert_eq!(headers(of_model("other")), Some(vec!["x-talk"]));
+        assert_eq!(headers(of_request("other", 8)), Some(vec!["x-talk"]));
+
+        let pair = [Phase::Prefill, Phase::Decode];
+        let three = [Phase::Encode, Phase::Prefill, Phase::Decode];
+        let plans = [
+            ("pd-pair", r#"{"prefill":"p","decode":"p"}"#, &pair[..]),
+            (
+                "epd",
+                r#"{"encode":"p","prefill":"p","decode":"p"}"#,
+                &three[..],
+            ),
+        ];
+        for (plan, sides, phases) in plans {
+            let keyed = doc(&format!(
+                r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"],"routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},"profiles":{{"p":{{"pick":"best"}}}},
+                    "sessions":{{"talk":{{"issue_session_id":true}},"chat":{{}}}},"bindings":[
+                    {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profile":{sides},
+                     "sessions":"talk"}},
+                    {{"match":{{"model":"code/*"}},"plan":"{plan}","profile":{sides},
+                     "sessions":"chat"}}]}}"#
+            ));
+            let refused = AppliedSpec::validate_in(&keyed, &issuing, &[]).err();
+            assert_eq!(
+                refused,
+                Some(SpecError::NotAlikeInBuild {
+                    path: "bindings[1].sessions".to_owned(),
+                    what: "a sessions key chosen by a fact of the request",
+                    other: 0,
+                }),
+                "{plan}"
+            );
+            let keyed = AppliedSpec::validate_in(&keyed, &by_binding, &[]);
+            let keyed = keyed.expect("the document validates over the word");
+            for &phase in phases {
+                let of_request = |tokens| keyed.key_sources_of(&facts("code/a", phase, tokens));
+                let at = format!("{plan} {phase:?}");
+                assert_eq!(
+                    of_request(8).and_then(KeySources::issues),
+                    Some("x-talk"),
+                    "{at}"
+                );
+                assert_eq!(of_request(7).and_then(KeySources::issues), None, "{at}");
+            }
         }
     }
 }
 
-/// Model lookup returns no sources if possible bindings for that phase disagree or all lack keys.
 #[test]
 fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
     const TALK: &str = r#","sessions":"sticky""#;
-    const RULE: &str = r#""sticky":{"sticky_header":"x-talk"}"#;
+    const RULE: &str = r#""sticky":{}"#;
     fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
         sources.map(|sources| sources.headers().collect())
     }
@@ -1252,16 +1387,17 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
         prompt_tokens: tokens,
         ..Default::default()
     };
-    let spec = |long: &str, rest: &str, rules: &str| {
+    let spec = |key: &str, long: &str, rest: &str, rules: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]{key}}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
                 {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"profile":"p"{long}}},
                 {{"match":{{"model":"code/*"}},"profile":"p"{rest}}},
                 {{"profile":"p"}}]}}"#
         ))
     };
+    let rk = r#","routing_key":{"sources":[{"header":"x-talk"}]}"#;
     let one =
-        AppliedSpec::validate(&spec(TALK, TALK, RULE)).expect("the stock table takes one key");
+        AppliedSpec::validate(&spec(rk, TALK, TALK, RULE)).expect("the stock table takes one key");
     for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
         let by_model = one.key_sources_for("code/a", phase);
         assert_eq!(headers(by_model), Some(vec!["x-talk"]), "{phase:?}");
@@ -1270,26 +1406,40 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
             assert_eq!(by_request, by_model, "{phase:?} {tokens}");
         }
     }
-    assert_eq!(one.key_sources_for("other", Phase::Single), None);
-
-    let alone = spec(TALK, "", RULE);
-    let refused = AppliedSpec::validate(&alone).err();
-    let at = refused.as_ref().map(ToString::to_string);
-    let rule = concat!(
-        "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
-        "this build: it differs from that of bindings[0], which takes requests of the ",
-        "same model"
+    assert_eq!(
+        headers(one.key_sources_for("other", Phase::Single)),
+        Some(vec!["x-talk"])
     );
-    assert_eq!(at.as_deref(), Some(rule));
-    let by_binding = StageRegistry::builtin().keying_by_binding();
-    let alone = AppliedSpec::validate_in(&alone, &by_binding, &[]);
-    let alone = alone.expect("the document validates over the word");
-    assert_eq!(alone.key_sources_for("code/a", Phase::Single), None);
-    let long = alone.key_sources_of(&facts(Phase::Single, 8));
-    assert_eq!(headers(long), Some(vec!["x-talk"]));
-    assert_eq!(alone.key_sources_of(&facts(Phase::Single, 7)), None);
 
-    let none = AppliedSpec::validate(&spec("", "", "")).expect("no rule, as before");
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        let by_binding = StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding();
+        let alone = spec(rk, TALK, "", r#""sticky":{"issue_session_id":true}"#);
+        let refused = AppliedSpec::validate_in(&alone, &issuing, &[]).err();
+        let at = refused.as_ref().map(ToString::to_string);
+        let rule = concat!(
+            "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
+            "this build: it differs from that of bindings[0], which takes requests of the ",
+            "same model"
+        );
+        assert_eq!(at.as_deref(), Some(rule));
+        let alone = AppliedSpec::validate_in(&alone, &by_binding, &[]);
+        let alone = alone.expect("the document validates over the word");
+        assert_eq!(alone.key_sources_for("code/a", Phase::Single), None);
+        let long = alone.key_sources_of(&facts(Phase::Single, 8));
+        assert_eq!(long.and_then(KeySources::issues), Some("x-talk"));
+        assert_eq!(
+            alone
+                .key_sources_of(&facts(Phase::Single, 7))
+                .and_then(KeySources::issues),
+            None
+        );
+    }
+
+    let none = AppliedSpec::validate(&spec("", "", "", "")).expect("no rule, as before");
     assert_eq!(none.key_sources_for("code/a", Phase::Single), None);
 }
 
@@ -1315,7 +1465,11 @@ fn the_applied_document_says_whether_its_requests_have_a_key_source() {
         "",
     );
     assert!(keyed.names_key_source());
-    assert!(applied("", r#""sticky":{"sticky_header":"x-talk"}"#).names_key_source());
+    assert!(applied(
+        r#","routing_key":{"sources":[{"header":"x-talk"}]}"#,
+        r#""sticky":{}"#,
+    )
+    .names_key_source());
     assert!(!AppliedSpec::unbound().names_key_source());
 }
 
@@ -1342,7 +1496,6 @@ fn the_applied_document_says_whether_the_view_names_a_target() {
     assert!(!AppliedSpec::unbound().names_target());
 }
 
-/// For token limits, only bound admissions count. Both total and per-kind limits qualify.
 #[test]
 fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit() {
     let limits = |admissions: &[(&str, bool)]| {
@@ -1380,7 +1533,6 @@ fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit(
     assert!(!AppliedSpec::unbound().limits_tokens());
 }
 
-/// Add the limit after validation to isolate what `AppliedSpec::of` records.
 #[test]
 fn a_generation_stores_its_limits_word_where_it_is_made() {
     let mut limited = PolicySpec::preset("random").expect("a preset of this build");
@@ -1395,7 +1547,6 @@ fn a_generation_stores_its_limits_word_where_it_is_made() {
     assert!(AppliedSpec::of(&limited, digest, built).limits_tokens());
 }
 
-/// Applying a spec records the switch independently of shedding. It defaults to on even unbound.
 #[test]
 fn the_applied_document_says_its_bindings_overload_switch_as_one_word() {
     let said = |first: &str, second: &str| {
@@ -1471,7 +1622,6 @@ fn the_first_binding_that_differs_on_the_overload_switch_is_handed_by_its_place(
     assert_eq!(OverloadSwitch::differs(&[]), None, "no binding");
 }
 
-/// An omitted shed setting, a missing overload block and no bindings all use the block default.
 #[test]
 fn a_document_says_its_bindings_shed_word_or_the_first_binding_that_differs() {
     let heads = [
@@ -1517,7 +1667,6 @@ fn a_document_says_its_bindings_shed_word_or_the_first_binding_that_differs() {
     assert_eq!(unbound.shed_word(), Ok(stock), "no binding");
 }
 
-/// Check both process settings in one pass. At the first mismatch, `enabled` takes precedence.
 #[test]
 fn a_document_says_its_two_overload_words_or_the_first_binding_that_differs() {
     let heads = [
@@ -1565,7 +1714,6 @@ fn a_document_says_its_two_overload_words_or_the_first_binding_that_differs() {
     assert_eq!(unbound.overload_words(), Ok(stock), "no binding");
 }
 
-/// Count only whole blocks at the view's block size and preserve ascending boundary order.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_boundary_is_past_where_its_whole_blocks_are_more_than_the_views_hashes() {
@@ -1706,7 +1854,6 @@ fn validate_in_preserves_the_stock_generation_digest_and_depth() {
     assert_eq!(depth(&applied), depth(&stock));
 }
 
-/// Passing the digest through lets the controller compute it once per apply.
 #[cfg(feature = "controller")]
 #[test]
 fn a_digest_handed_on_is_carried_as_given() {
@@ -1734,7 +1881,6 @@ fn a_generation_under_a_handed_digest_takes_its_documents_pairing_mode() {
     assert_eq!(own.pairing(), Pairing::Strict);
 }
 
-/// Overrides preserve admissions and their assignments, so refusal headers can be shared.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
@@ -1754,7 +1900,6 @@ fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
         .naming_profiles()
         .answering_refusal_blocks();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
-    // The binding's own profile holds no generation; the other holds one.
     let named = applied.named.iter().filter_map(|named| named.spec.as_ref());
     let shared: Vec<bool> = named
         .map(|spec| Arc::ptr_eq(&spec.refusals, &applied.refusals))

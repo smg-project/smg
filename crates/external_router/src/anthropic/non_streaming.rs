@@ -1,8 +1,3 @@
-//! Non-streaming processor for Anthropic Messages API
-//!
-//! Handles both plain (no MCP) and MCP tool loop paths for
-//! non-streaming requests, composing worker and mcp primitives.
-
 use std::time::Instant;
 
 use axum::{
@@ -20,9 +15,6 @@ use super::{
 };
 use crate::{error, mcp_utils::DEFAULT_MAX_ITERATIONS, metrics::Metrics};
 
-/// Execute a non-streaming Messages API request, handling both
-/// plain and MCP tool loop paths. The plain path relays the provider's answer
-/// as it wrote it; the MCP loop reads each answer typed to find its tool calls.
 pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext) -> Response {
     if req_ctx.mcp_servers.is_none() {
         return match send_to_worker(router, &req_ctx).await {
@@ -33,12 +25,10 @@ pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext)
         };
     }
 
-    // MCP tool loop path
     let session_id = format!("msg_{}", uuid::Uuid::now_v7());
     let mcp_servers = req_ctx.mcp_servers.take().unwrap_or_default();
     let session = McpToolSession::new(&router.mcp_orchestrator, mcp_servers, session_id);
 
-    // Inject MCP tools into the request as regular tools
     mcp::inject_mcp_tools_into_request(&mut req_ctx.request, &session);
 
     let mut all_mcp_calls: Vec<mcp::McpToolCall> = Vec::new();
@@ -69,8 +59,6 @@ pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext)
                 return error::bad_gateway("mcp_tool_loop_error", msg);
             }
             mcp::ToolLoopAction::Continue(cont) => {
-                // This iteration's blocks, kept for the final response: moved,
-                // the message is sent no further.
                 prior_content_blocks.extend(result.content_blocks);
                 all_mcp_calls.extend(cont.mcp_calls);
                 req_ctx.request.messages.push(InputMessage {
@@ -90,7 +78,6 @@ pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext)
         };
     }
 
-    // Max iterations — check if the last response completed naturally
     let result = mcp::IterationResult::take_from(&mut message);
     if result.tool_use_blocks.is_empty() {
         message.content = result.content_blocks;
@@ -109,7 +96,6 @@ pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext)
     )
 }
 
-/// Send a single non-streaming request to a worker and parse the response.
 async fn send_one_request(
     router: &RouterContext,
     req_ctx: &RequestContext,
@@ -118,9 +104,6 @@ async fn send_one_request(
     worker::parse_response(response, &req_ctx.model_id, start_time).await
 }
 
-/// Send a single non-streaming request to a worker: its successful answer,
-/// unread, with the time the request started; a refusal answered as the
-/// provider's error.
 async fn send_to_worker(
     router: &RouterContext,
     req_ctx: &RequestContext,

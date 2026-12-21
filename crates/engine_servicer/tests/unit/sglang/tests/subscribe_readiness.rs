@@ -3,7 +3,6 @@ use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
 use super::*;
 use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
 
-/// `SubscribeKvEvents` and `GetLoads` stay unavailable during connect and warm-up.
 #[tokio::test]
 async fn subscribe_kv_events_and_get_loads_wait_for_connect_and_warm_up() {
     let (mut publisher, endpoint) = bound_publisher().await;
@@ -136,7 +135,6 @@ async fn subscribe_kv_events_and_get_loads_wait_for_connect_and_warm_up() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Disabled KV events still return `UNAVAILABLE` until the servicer is serving.
 #[tokio::test]
 async fn disabled_kv_events_wait_for_serving_before_unimplemented_or_loads() {
     let dir = tempfile::tempdir().expect("servicer directory");
@@ -201,7 +199,6 @@ async fn disabled_kv_events_wait_for_serving_before_unimplemented_or_loads() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A dead engine link makes both `SubscribeKvEvents` modes and `GetLoads` unavailable.
 #[tokio::test]
 async fn dead_engine_link_makes_subscribe_kv_events_and_get_loads_unavailable() {
     let (_publisher, endpoint) = bound_publisher().await;

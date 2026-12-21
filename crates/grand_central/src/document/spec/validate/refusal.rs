@@ -1,19 +1,18 @@
-//! The checks of a `refusal` block ([`RefusalSpec`]): its status, its
-//! headers, and that the limits of one admission which can refuse with the
-//! same amount answer alike.
-//!
-//! A refusal names the amount that had no room, and no limit: the engine
-//! finds the block by that amount. So the amount names one answer.
+//! A refusal names the amount that had no room, not a limit: the engine finds the block by that
+//! amount, so one amount names one answer.
 
 use std::collections::BTreeMap;
 
 use super::{check_header_outside, At};
-use crate::document::spec::{Admission, AdmissionMode, AdmissionRateLimit, RefusalSpec, SpecError};
+use crate::document::spec::{
+    Admission, AdmissionMode, AdmissionRateLimit, FilterSpec, ProfileSpec, RefusalSpec, SpecError,
+};
+
+pub(super) const BLOCK_WITH_NO_ANSWER: &str =
+    "a `refusal` block, under a host that does not answer by it";
 
 const STATUS: &str = "a status from 400 to 599";
 
-/// What a block that names a header of the answer's own is told
-/// ([`RefusalSpec::KEPT_HEADERS`]).
 const KEPT_HEADER: &str =
     "a header that a refusal may add: the answer's host writes the retry hint, the headers of \
      the answer's body and those of its connection itself";
@@ -24,18 +23,15 @@ const HEADERS_COUNT: &str = "a map of at most 64 headers";
 
 const HEADERS_BYTES: &str = "names and texts of at most 8192 bytes together";
 
-/// What the later of two limits in `enforce` that state one amount and
-/// answer apart is told.
 const ONE_ANSWER_AN_AMOUNT: &str =
     "the answer of every limit in `enforce` of its admission that states the same amount: a \
      refusal is answered by the amount that it names";
 
-/// The `refusal` block of the place under `at`: a status from 400 to 599,
-/// and headers that the answer's host does not write itself, each a
-/// lowercase name with a printable text, within the block's bounds. A
-/// text begins and ends with no space: a field's value that does is
-/// malformed where the answer leaves over HTTP/2, and its peer may refuse
-/// the whole answer. A text of no byte and a space inside a text stand.
+const ONE_OVERLOAD_ANSWER: &str =
+    "consistent with the profile's other explicit `has-capacity` refusal blocks";
+
+/// A text may not begin or end with a space: such a field value is malformed over HTTP/2, and its
+/// peer may refuse the whole answer.
 pub(super) fn check_refusal(refusal: &RefusalSpec, at: &At) -> Result<(), SpecError> {
     let at = at.sub("refusal");
     if let Some(status) = refusal.status {
@@ -72,19 +68,12 @@ pub(super) fn check_refusal(refusal: &RefusalSpec, at: &At) -> Result<(), SpecEr
     Ok(())
 }
 
-/// The limits of one admission, under `at`, answer alike by amount: a
-/// limit in `enforce` that states an amount which an earlier limit in
-/// `enforce` states answers as that limit does, by the same status and
-/// the same headers. A status left out is the place's own, so a block
-/// that writes 429 and one that writes none answer alike. A limit in
-/// `count-only` refuses nobody: it is held to no other limit's answer,
-/// and no other limit to its.
+/// A status left out is the place's own, so 429 written and none written answer alike; a
+/// `count-only` limit is held to no other's answer.
 pub(super) fn check_one_block_an_amount(
     limits: &[AdmissionRateLimit],
     at: &At,
 ) -> Result<(), SpecError> {
-    /// What `limit` answers a refusal with: its status, the place's own
-    /// where it writes none, and its headers.
     fn answer(limit: &AdmissionRateLimit) -> (u16, &BTreeMap<String, String>) {
         let status = limit.refusal.status_or(RefusalSpec::RATE_LIMIT_STATUS);
         (status, &limit.refusal.headers)
@@ -111,18 +100,12 @@ pub(super) fn check_one_block_an_amount(
     Ok(())
 }
 
-/// The amounts `limit` can refuse with, by their names: each one it
-/// states.
+/// The names of the amounts `limit` states, each one it can refuse with.
 fn stated(limit: &AdmissionRateLimit) -> impl Iterator<Item = &'static str> {
     let amounts = limit.amounts().into_iter();
     amounts.filter_map(|(name, amount)| amount.map(|_| name))
 }
 
-/// The path of the first `refusal` block that `admission`, under `at`,
-/// writes: a rate limit's, in the list's order, ahead of the scheduler's.
-/// `None` where no place of it writes one. A host that does not answer by
-/// the block is refused the document there: its stage registry says
-/// `answering_refusal_blocks` where it does.
 pub(super) fn written_at(admission: &Admission, at: &At) -> Option<String> {
     let unwritten = RefusalSpec::default();
     let limits = &admission.rate_limits;
@@ -131,4 +114,41 @@ pub(super) fn written_at(admission: &Admission, at: &At) -> Option<String> {
     }
     let scheduler = admission.scheduler.as_ref()?;
     (scheduler.refusal != unwritten).then(|| at.sub("scheduler").field("refusal"))
+}
+
+fn capacity_refusals(profile: &ProfileSpec) -> impl Iterator<Item = (usize, &RefusalSpec)> {
+    let unwritten = RefusalSpec::default();
+    let listed = profile.filter.iter().enumerate();
+    listed.filter_map(move |(i, f)| {
+        let FilterSpec::Params(stage) = f else {
+            return None;
+        };
+        stage
+            .overload_refusal()
+            .filter(|r| **r != unwritten)
+            .map(|r| (i, r))
+    })
+}
+
+pub(super) fn check_capacity_refusals(profile: &ProfileSpec, at: &At) -> Result<(), SpecError> {
+    fn answer(r: &RefusalSpec) -> (u16, &BTreeMap<String, String>) {
+        (r.status_or(RefusalSpec::OVERLOAD_STATUS), &r.headers)
+    }
+    let mut blocks = capacity_refusals(profile);
+    let Some((first_at, first)) = blocks.next() else {
+        return Ok(());
+    };
+    for (index, refusal) in blocks {
+        if answer(first) != answer(refusal) {
+            let stage = At::new(format!("{}.filter[{index}].has-capacity", at.0));
+            let written = format!("another answer than that of filter[{first_at}]");
+            return Err(stage.bad("refusal", written, ONE_OVERLOAD_ANSWER));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn capacity_written_at(profile: &ProfileSpec, name: &str) -> Option<String> {
+    let (i, _) = capacity_refusals(profile).next()?;
+    Some(format!("profiles.{name}.filter[{i}].has-capacity.refusal"))
 }

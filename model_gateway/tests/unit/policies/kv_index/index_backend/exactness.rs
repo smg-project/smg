@@ -1,26 +1,5 @@
-//! Exactness of the gateway's index backends (`crates/kv_index/docs/kv-router-leap.md`,
-//! guardrails 1 to 3): the chain index, fed through
-//! the monitor's own apply path, must answer every lookup exactly as the
-//! reference indexer does, after every batch, and hold exactly the same blocks.
-//!
-//! Two corpora. Engine streams generated in-process by the mock engine
-//! (`mock_streams`: a vLLM-shaped run with a restart, an SGLang-shaped run,
-//! two data-parallel ranks merged by receive order, and a run with a host
-//! tier) leave the engine on its publisher wire and go through the relay's
-//! decoder and normalizer, then through [`apply_event`], so
-//! what reaches the index is what reaches it in production; at every
-//! checkpoint the backends must also predict for every prompt the hit the
-//! engine itself holds. A seeded synthetic corpus then does what an engine's
-//! own stream does too little of: holes (evictions in the middle or at the
-//! head of a chain the engine keeps using), heals (the missing block stored
-//! again after its parent), divergent siblings sharing a prefix, duplicate
-//! physical copies, host-tier copies, clears and worker removals, over
-//! several workers at once.
-//!
-//! The request set replayed against the indexes is built from the chains the
-//! events describe: every chain in full, its first half, a copy with the middle
-//! block replaced, one with the last block replaced, one extended by a block
-//! nobody stored, and a request nobody stored at all.
+//! The chain index, fed through the monitor's apply path, must answer every lookup exactly as the
+//! reference indexer does and hold the same blocks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -39,10 +18,6 @@ use super::{
     KvIndex, WorkerBlocks,
 };
 use crate::routers::common::snapshot::test_support::kv_cache_cleared;
-
-// ---------------------------------------------------------------------------
-// The two backends side by side
-// ---------------------------------------------------------------------------
 
 struct Backend {
     index: KvIndex,
@@ -73,7 +48,6 @@ impl Backend {
             .collect()
     }
 
-    /// Scores by worker name, so backends with different interned ids compare.
     fn scores(&self, query: &[ContentHash], early_exit: bool) -> BTreeMap<String, u32> {
         let names = self.names();
         self.index
@@ -101,7 +75,6 @@ impl Backend {
     }
 }
 
-/// The production backend next to the reference, fed identically.
 struct Pair {
     backends: Vec<Backend>,
     lookups: usize,
@@ -124,7 +97,6 @@ impl Pair {
         }
     }
 
-    /// One batch through the monitor's apply path, for every backend.
     fn apply(&mut self, worker: &str, batch: &KvEventBatch) {
         for backend in &mut self.backends {
             let Backend { index, workers } = backend;
@@ -148,8 +120,6 @@ impl Pair {
         }
     }
 
-    /// Every backend answers every query as the reference does, holds the
-    /// reference's blocks and counts them the same way.
     fn check(&mut self, queries: &[Vec<ContentHash>], label: &str) {
         let (reference, production) = self.backends.split_first().expect("two backends");
         for backend in production {
@@ -178,9 +148,6 @@ impl Pair {
         }
     }
 
-    /// Every backend predicts for every prompt the hit the engine holds: the
-    /// prompt's leading blocks the worker has, by the engine's own count at
-    /// the checkpoint. Returns the prompts checked.
     fn agree(
         &mut self,
         worker: &str,
@@ -210,18 +177,12 @@ impl Pair {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Queries from chains
-// ---------------------------------------------------------------------------
-
 /// A request nobody stored: distinct per call, never a real content hash.
 fn novel(counter: &mut u64) -> ContentHash {
     *counter += 1;
     ContentHash(0xdead_beef_0000_0000 | *counter)
 }
 
-/// The request set for a chain: itself, its first half, the middle block
-/// replaced, the last block replaced, extended by a block nobody stored.
 fn variants(chain: &[ContentHash], counter: &mut u64) -> Vec<Vec<ContentHash>> {
     let mut out = vec![chain.to_vec()];
     if chain.len() > 1 {
@@ -239,7 +200,6 @@ fn variants(chain: &[ContentHash], counter: &mut u64) -> Vec<Vec<ContentHash>> {
     out
 }
 
-/// The query set over every chain seen so far, plus one nobody stored.
 fn query_set(chains: &BTreeSet<Vec<ContentHash>>) -> Vec<Vec<ContentHash>> {
     let mut counter = 0u64;
     let mut queries: Vec<Vec<ContentHash>> = chains
@@ -250,16 +210,8 @@ fn query_set(chains: &BTreeSet<Vec<ContentHash>>) -> Vec<Vec<ContentHash>> {
     queries
 }
 
-// ---------------------------------------------------------------------------
-// Engine streams
-// ---------------------------------------------------------------------------
-
-/// Chains the stores of a stream describe, as a request would hash them:
-/// each store's blocks appended to the chain of its parent block. Only plain
-/// (unsalted, non-LoRA) stores, which is all the engine's stores carry.
 #[derive(Default)]
 struct Chains {
-    /// Engine hash of a block -> the token chain from the root through it.
     tokens: BTreeMap<i64, Vec<u32>>,
     block_size: usize,
     seen: BTreeSet<Vec<ContentHash>>,
@@ -294,31 +246,21 @@ impl Chains {
     }
 }
 
-/// What a stream carried, by its normalized batches: each shape's claims are
-/// checked against these counts.
 #[derive(Debug, Default)]
 struct Carried {
     stored: usize,
     removed: usize,
     cleared: usize,
-    /// The ranks that stored blocks.
     ranks: BTreeSet<Option<i32>>,
-    /// Stores of a block its rank already held: second physical copies.
     second_copies: usize,
-    /// Device removals that left a copy on the same rank: the block stays.
     pinned_by_copy: usize,
-    /// Stores of a block another rank held at the time.
     shared_across_ranks: usize,
     host_stored: usize,
     host_removed: usize,
-    /// Device removals of a block the host still held: the block stays.
     pinned_by_host: usize,
-    /// Host removals of a block no device copy was left of: the block goes.
     last_copy: usize,
 }
 
-/// The copies a stream has announced so far: per rank and block on the
-/// device, and the blocks on the host.
 #[derive(Default)]
 struct Copies {
     device: HashMap<Option<i32>, HashMap<i64, u32>>,
@@ -418,10 +360,8 @@ fn is_host(tier: Option<i32>) -> bool {
     tier == Some(KvCacheTier::Host as i32)
 }
 
-/// What a replayed stream established.
 struct Replayed {
     carried: Carried,
-    /// Ranks that published payloads.
     publishers: usize,
     checkpoints: usize,
     lookups: usize,
@@ -429,9 +369,6 @@ struct Replayed {
 }
 
 impl Replayed {
-    /// Enough of the stream was checked: the engine was caught up at enough
-    /// checkpoints, and every one compared the whole query set and every
-    /// prompt.
     fn assert_coverage(&self) {
         assert!(
             self.checkpoints >= 16,
@@ -447,9 +384,6 @@ impl Replayed {
     }
 }
 
-/// One engine stream through the monitor into every backend. At every
-/// checkpoint the backends answer the query set as the reference does, hold
-/// its blocks, and predict for every prompt the hit the engine holds.
 fn replay_stream(shape: Shape, seed: u64, requests: usize) -> Replayed {
     let stream = Stream::generate(shape, seed, requests);
     let batches = stream.normalized();
@@ -582,11 +516,6 @@ fn host_tier_stream_scores_as_the_reference_and_predicts_the_engine_hit() {
     replayed.assert_coverage();
 }
 
-// ---------------------------------------------------------------------------
-// Synthetic corpus with holes
-// ---------------------------------------------------------------------------
-
-/// xorshift64*, as in `kv_index`'s exactness tests.
 struct Rng(u64);
 
 impl Rng {
@@ -618,8 +547,6 @@ impl Rng {
 
 const BLOCK: usize = 4;
 
-/// Token ids of block `position` of content stream `stream`: distinct per
-/// (stream, position), so a chain's content hashes are distinct too.
 fn tokens(stream: u64, position: usize) -> Vec<u32> {
     vec![
         (stream & 0xffff_ffff) as u32,
@@ -629,16 +556,12 @@ fn tokens(stream: u64, position: usize) -> Vec<u32> {
     ]
 }
 
-/// One block of a chain as the engine names it: its tokens and its engine
-/// hash, the chain hash of the contents so far (shared by every worker that
-/// stores the same prefix, as the engines' hashes are).
 #[derive(Clone)]
 struct Block {
     tokens: Vec<u32>,
     hash: i64,
 }
 
-/// A chain a worker stored, with what the generator believes is still held.
 struct Chain {
     blocks: Vec<Block>,
     alive: Vec<bool>,
@@ -758,8 +681,6 @@ impl Corpus {
         self.chains.insert(chain.contents());
     }
 
-    /// Store a chain: a shared prompt prefix with a novel suffix (the common
-    /// case) or something entirely new, in one event or split at a parent.
     fn store_new(&mut self, pair: &mut Pair) {
         let worker = self.worker();
         let mut token_blocks = if self.rng.chance(3, 4) {
@@ -796,9 +717,6 @@ impl Corpus {
         (count > 0).then(|| (worker, self.rng.below(count)))
     }
 
-    /// Decode extends the chain after its last block, while that block is
-    /// held (an engine extends what it holds; a store naming an evicted parent
-    /// is the gateway's fallback regime, which has its own test below).
     fn extend(&mut self, pair: &mut Pair) {
         let Some((worker, at)) = self.pick_chain() else {
             return;
@@ -826,7 +744,6 @@ impl Corpus {
         self.chains.insert(contents);
     }
 
-    /// A sibling diverges from a chain's prefix, possibly on another worker.
     fn sibling(&mut self, pair: &mut Pair) {
         let Some((worker, at)) = self.pick_chain() else {
             return;
@@ -848,8 +765,6 @@ impl Corpus {
         } else {
             self.worker()
         };
-        // The target stores the shared prefix first unless it holds it already
-        // (the parent must be its own block), then the divergent tail.
         let holds_prefix = self.held.get(&target).is_some_and(|chains| {
             chains.iter().any(|chain| {
                 chain.blocks.len() >= keep
@@ -874,8 +789,6 @@ impl Corpus {
         self.held.entry(target).or_default().push(chain);
     }
 
-    /// Evict from the tail, or punch a hole in the middle or at the head
-    /// while the blocks after it stay (what block-level LRU eviction does).
     fn evict(&mut self, pair: &mut Pair) {
         let Some((worker, at)) = self.pick_chain() else {
             return;
@@ -906,8 +819,6 @@ impl Corpus {
         pair.apply(&worker, &batch(vec![removed(hashes, None)]));
     }
 
-    /// Store a dead block again after its parent (or at the head), as an
-    /// engine does when the request comes back.
     fn heal(&mut self, pair: &mut Pair) {
         let Some((worker, at)) = self.pick_chain() else {
             return;
@@ -917,7 +828,6 @@ impl Corpus {
             return;
         };
         if dead > 0 && !chain.alive[dead - 1] {
-            // The parent is gone too: healing starts from the head.
             return;
         }
         let parent = (dead > 0).then(|| chain.blocks[dead - 1].hash);
@@ -927,8 +837,6 @@ impl Corpus {
         pair.apply(&worker, &batch(vec![stored(parent, &[block], None)]));
     }
 
-    /// A second physical copy of a held prefix (vLLM re-prefills the last
-    /// block of an exact resend) followed later by its own removal.
     fn duplicate(&mut self, pair: &mut Pair) {
         let Some((worker, at)) = self.pick_chain() else {
             return;
@@ -941,12 +849,9 @@ impl Corpus {
         let blocks = chain.blocks[..keep].to_vec();
         let last = blocks[keep - 1].hash;
         pair.apply(&worker, &batch(vec![stored(None, &blocks, None)]));
-        // One copy of the last block goes away: the block must stay indexed.
         pair.apply(&worker, &batch(vec![removed(vec![last], None)]));
     }
 
-    /// HiCache write-through: a host copy of a held prefix, the device copy
-    /// evicted (the block stays through the host copy), then the host copy.
     fn host_copy(&mut self, pair: &mut Pair) {
         let Some((worker, at)) = self.pick_chain() else {
             return;
@@ -1034,13 +939,6 @@ fn synthetic_corpus_with_holes_scores_identically_on_every_backend() {
     }
 }
 
-/// The gateway's fallback regime: a store names a parent the index no longer
-/// holds, so the monitor stores it again without a parent and the blocks land
-/// at position 0 under engine hashes that belong further down the chain. When
-/// the engine later stores the same hashes at their true positions, the
-/// latest store wins in every index: a hash is held at one place per worker,
-/// the mislaid pair scores nothing, and nothing is left for the next worker
-/// interned into a freed id to inherit.
 #[test]
 fn a_hash_stored_again_at_its_true_position_after_a_fallback() {
     let mut pair = Pair::new();
@@ -1052,8 +950,6 @@ fn a_hash_stored_again_at_its_true_position_after_a_fallback() {
         .iter()
         .map(|tokens| compute_content_hash(tokens))
         .collect();
-    // b0..b3 held, b2 and b3 evicted, then the engine extends after b3: the
-    // parent is unknown to the index, the fallback puts b4 and b5 at 0 and 1.
     pair.apply(worker, &batch(vec![stored(None, &blocks[..4], None)]));
     pair.apply(
         worker,
@@ -1070,8 +966,6 @@ fn a_hash_stored_again_at_its_true_position_after_a_fallback() {
         Some(&2),
         "the fallback placed the pair at the head"
     );
-    // The engine recomputes the chain and announces it whole: b4 and b5 move
-    // to positions 4 and 5.
     pair.apply(worker, &batch(vec![stored(None, &blocks, None)]));
     pair.check(
         &[mislaid.clone(), contents.clone()],
@@ -1094,7 +988,6 @@ fn a_hash_stored_again_at_its_true_position_after_a_fallback() {
             "{name}: six blocks, one place each"
         );
     }
-    // The worker leaves and another takes its id: nothing comes with it.
     pair.remove_worker(worker);
     pair.add_worker("grpc://w9:9000");
     for backend in &pair.backends {
@@ -1107,10 +1000,6 @@ fn a_hash_stored_again_at_its_true_position_after_a_fallback() {
     }
 }
 
-/// A second physical copy of a block arrives inside a longer store under the
-/// same parent (its first blocks second copies, the rest first copies), as
-/// vLLM publishes one; a removal takes one copy. The block stays, and a
-/// lookup through it still hits, until its last copy goes.
 #[test]
 fn a_second_copy_inside_a_longer_store_pins_the_block_until_its_last_removal() {
     let mut pair = Pair::new();
@@ -1122,8 +1011,6 @@ fn a_second_copy_inside_a_longer_store_pins_the_block_until_its_last_removal() {
         .iter()
         .map(|tokens| compute_content_hash(tokens))
         .collect();
-    // The preamble b0..b3; b4 b5 under b3; then b4 b5 b6 under b3: second
-    // copies of b4 and b5 and the first copy of b6.
     pair.apply(worker, &batch(vec![stored(None, &blocks[..4], None)]));
     pair.apply(
         worker,
@@ -1135,8 +1022,6 @@ fn a_second_copy_inside_a_longer_store_pins_the_block_until_its_last_removal() {
     );
     let queries = [contents[..6].to_vec(), contents.clone()];
     pair.check(&queries, "two copies");
-    // One copy each of b5 and b4 goes, tail first: the chain still hits
-    // through b6.
     pair.apply(
         worker,
         &batch(vec![removed(vec![blocks[5].hash, blocks[4].hash], None)]),
@@ -1151,7 +1036,6 @@ fn a_second_copy_inside_a_longer_store_pins_the_block_until_its_last_removal() {
         );
         assert_eq!(backend.counts()[worker], 7, "{name}");
     }
-    // The last copies go: the chain is cut at b4; b6 stays, unreachable.
     pair.apply(
         worker,
         &batch(vec![removed(vec![blocks[5].hash, blocks[4].hash], None)]),
@@ -1168,14 +1052,6 @@ fn a_second_copy_inside_a_longer_store_pins_the_block_until_its_last_removal() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Guardrails 2 and 3 on the chain index
-// ---------------------------------------------------------------------------
-
-/// Lookups leave the chain index as they found it: the same runs, arena words
-/// and blocks before and after a burst of queries (the store-free property of
-/// the read path is established in `kv_index`; this checks the gateway's use
-/// of it adds nothing).
 #[test]
 fn chain_index_lookups_change_nothing() {
     let mut pair = Pair::new();
@@ -1213,11 +1089,6 @@ fn chain_index_lookups_change_nothing() {
     );
 }
 
-/// A clear and a worker removal give the chain index's memory back: nothing
-/// stays live, every arena word is back in a free list, and the same corpus
-/// stored again after the release is served from what was freed, so neither
-/// the run slab nor the arena grows across fill-release cycles (guardrail 3:
-/// bounded, recycled).
 #[test]
 fn chain_index_releases_state_on_clear_and_worker_removal() {
     let mut pair = Pair {
@@ -1247,7 +1118,6 @@ fn chain_index_releases_state_on_clear_and_worker_removal() {
                 "cycle {cycle}: the refill grew the index: {filled:?} after {runs} runs, {arena} B"
             ),
         }
-        // Half the workers clear and leave, the rest just leave.
         let names: Vec<String> = chain.workers.keys().cloned().collect();
         for (n, name) in names.iter().enumerate() {
             let (id, mut state) = chain.workers.remove(name).expect("state");

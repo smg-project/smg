@@ -1,5 +1,3 @@
-//! Model discovery step for external API endpoints.
-
 use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
@@ -58,11 +56,8 @@ pub struct ModelInfo {
     pub owned_by: Option<String>,
 }
 
-/// Group models by base name (stripping date suffixes) and create ModelCards with aliases.
-///
-/// # Example
-/// Input:  `["gpt-4o", "gpt-4o-2024-05-13", "gpt-4o-2024-08-06"]`
-/// Output: `ModelCard { id: "gpt-4o", aliases: ["gpt-4o-2024-05-13", "gpt-4o-2024-08-06"] }`
+/// Groups model ids that differ only by a date suffix into one card each: the shortest id is the
+/// primary id, the others its aliases.
 pub fn group_models_into_cards(models: Vec<ModelInfo>) -> Vec<ModelCard> {
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
     for model in &models {
@@ -95,7 +90,7 @@ pub fn group_models_into_cards(models: Vec<ModelInfo>) -> Vec<ModelCard> {
         .collect()
 }
 
-/// Infers the type from the id by pattern rules; the first match wins.
+/// Infers a model's type from substrings of its id; the first rule that matches wins, else LLM.
 pub fn infer_model_type_from_id(id: &str) -> ModelType {
     let id_lower = id.to_lowercase();
 
@@ -138,7 +133,7 @@ pub fn infer_model_type_from_id(id: &str) -> ModelType {
     ModelType::LLM
 }
 
-fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
+pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
     let id_lower = id.to_lowercase();
 
     if id_lower.starts_with("gpt")
@@ -165,6 +160,10 @@ fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
 
     if id_lower.starts_with("gemini") {
         return Some(ProviderType::Gemini);
+    }
+
+    if openai_protocol::profile::is_openai_vendor_model(id) {
+        return Some(ProviderType::OpenAI);
     }
 
     None
@@ -200,7 +199,6 @@ fn resolve_discovery_api_key(
     None
 }
 
-/// Fetch models from /v1/models endpoint.
 async fn fetch_models(
     url: &str,
     api_key: Option<&str>,
@@ -259,7 +257,8 @@ async fn fetch_models(
     Ok(model_cards)
 }
 
-/// Discovers models from the external `/v1/models` endpoint.
+/// Fetches an external worker's models from its `/v1/models` endpoint; without an API key it
+/// fetches none, which leaves a wildcard worker.
 pub struct DiscoverModelsStep;
 
 #[async_trait]
@@ -314,10 +313,8 @@ impl StepExecutor<WorkerWorkflowData> for DiscoverModelsStep {
             });
         }
 
-        // A discovered model reaches the provider router its id implies, which
-        // may not be compiled into this build. Keep what this build can route
-        // and say what the rest would need; a worker left with nothing is
-        // refused, since admission could not judge models it had not seen.
+        // A discovered model reaches the provider router its id implies, which may not be compiled
+        // into this build; a worker left with nothing routable is refused.
         let (model_cards, unroutable) = provider_support::partition_routable(config, model_cards);
         for (card, missing) in &unroutable {
             warn!(

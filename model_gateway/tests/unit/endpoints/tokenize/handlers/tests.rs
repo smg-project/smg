@@ -11,9 +11,6 @@ fn test_get_tokenizer_empty_registry() {
     }
 }
 
-/// Detokenize places each sequence as tokenize places each text: a short
-/// one decodes in place, one at the bound on the blocking pool, and the
-/// texts read the same.
 #[tokio::test]
 async fn detokenize_places_each_sequence_as_tokenize_places_each_text() {
     use crate::{
@@ -35,8 +32,7 @@ async fn detokenize_places_each_sequence_as_tokenize_places_each_text() {
         .await
         .expect("the mock loads");
     let hello = tokenizer.token_to_id("Hello").expect("mock vocab");
-    // Eight ids decode in place; 4,096 ids, 16 KiB at four bytes an id, reach
-    // the bound of the pool.
+    // 4,096 ids, 16 KiB at four bytes an id, reach the bound of the pool.
     let lists = vec![vec![hello; 8], vec![hello; 4_096]];
     let expected: Vec<String> = lists
         .iter()

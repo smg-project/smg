@@ -51,7 +51,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import importlib
-import importlib.abc
 import importlib.metadata
 import logging
 import re
@@ -61,6 +60,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from smg_grpc_servicer.vllm import SERVICER_IMPL_ENV, attach_vllm_logging, settle_logging
+from smg_grpc_servicer.vllm.import_hook import install_post_exec_finder
 
 
 @dataclasses.dataclass(frozen=True)
@@ -211,6 +211,10 @@ def _rebind(namespace: dict[str, Any]) -> None:
         namespace[HOOK_ATTRIBUTE] = with_servicer_switch(serve_grpc)
 
 
+def _rebind_module(module: types.ModuleType) -> None:
+    _rebind(vars(module))
+
+
 def _bound(namespace: dict[str, Any]) -> bool:
     return bool(getattr(namespace.get(HOOK_ATTRIBUTE), _SWITCH_MARK, False))
 
@@ -223,43 +227,6 @@ class _SwitchedLauncher(types.ModuleType):
         if name != "__dict__":
             _rebind(object.__getattribute__(self, "__dict__"))
         return super().__getattribute__(name)
-
-
-class _SwitchingLoader(importlib.abc.Loader):
-    """The launcher's own loader, plus the switch bound right after the module
-    body ran (so the name is rebound before anything can call it)."""
-
-    def __init__(self, inner: Any) -> None:
-        self.inner = inner
-
-    def create_module(self, spec: Any) -> Any:
-        create = getattr(self.inner, "create_module", None)
-        return create(spec) if create is not None else None
-
-    def exec_module(self, module: types.ModuleType) -> None:
-        self.inner.exec_module(module)
-        _rebind(vars(module))
-
-    def __getattr__(self, name: str) -> Any:  # get_code, get_source, is_package, ...
-        return getattr(self.inner, name)
-
-
-class _LauncherFinder(importlib.abc.MetaPathFinder):
-    """For a launcher imported after this package: the real spec from the
-    other finders, with the loader wrapped in :class:`_SwitchingLoader`."""
-
-    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-        if fullname not in LAUNCHER_MODULES:
-            return None
-        for finder in sys.meta_path:
-            if finder is self or not hasattr(finder, "find_spec"):
-                continue
-            spec = finder.find_spec(fullname, path, target)
-            if spec is not None:
-                if spec.loader is not None and not isinstance(spec.loader, _SwitchingLoader):
-                    spec.loader = _SwitchingLoader(spec.loader)
-                return spec
-        return None
 
 
 def launcher_main() -> Any | None:
@@ -281,8 +248,7 @@ def install_launcher_switch() -> list[str]:
     Idempotent; returns the names hooked now (``"__main__"`` for the
     launcher run by ``python -m``). A module another extension already
     replaced with its own class is left alone."""
-    if not any(isinstance(finder, _LauncherFinder) for finder in sys.meta_path):
-        sys.meta_path.insert(0, _LauncherFinder())
+    install_post_exec_finder(LAUNCHER_MODULES, _rebind_module)
     hooked: list[str] = []
     for name in LAUNCHER_MODULES:
         module = sys.modules.get(name)

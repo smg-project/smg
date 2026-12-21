@@ -1,9 +1,3 @@
-//! A prefill and a decode on two runtimes cannot be served on the gRPC wire:
-//! the pair's one request is in the prefill runtime's message type, and the
-//! decode's client sends only its own. With pairing off such a fleet is
-//! refused by name, in the lenient mode's words, and a pair on one runtime
-//! is served as before, whatever the handoff's facts say.
-
 use std::{sync::Arc, time::Duration};
 
 use common::grpc_harness::{
@@ -22,15 +16,12 @@ use crate::common;
 
 const MODEL: &str = "pd-pairing-off-runtime-test-model";
 
-/// The wires the mock engine speaks, each with the runtime its worker
-/// registers as.
 const WIRES: [(SchedulerWire, RuntimeType); 3] = [
     (SchedulerWire::TokenSpeed, RuntimeType::TokenSpeed),
     (SchedulerWire::Vllm, RuntimeType::Vllm),
     (SchedulerWire::Sglang, RuntimeType::Sglang),
 ];
 
-/// One mock engine on `wire`, answering three tokens at once.
 async fn engine(wire: SchedulerWire) -> u16 {
     serve_mock_worker_with(|port| Config {
         http_count: 0,
@@ -47,11 +38,6 @@ async fn engine(wire: SchedulerWire) -> u16 {
     .await
 }
 
-/// One completion through a PD gRPC router under `mode`, round robin on both
-/// roles, over one prefill and one decode, each on its wire with its
-/// runtime and under the pairing protocol its operator named in
-/// `protocols`, if any: the status and the body's `error` member (null on a
-/// success).
 async fn answer(
     mode: PdPairingMode,
     (prefill_wire, prefill_runtime): (SchedulerWire, RuntimeType),
@@ -102,10 +88,6 @@ async fn answer(
     (status, body["error"].clone())
 }
 
-/// Every ordered pair of the three wires under pairing off: a pair on one
-/// runtime is served; a pair across two is refused with the code and the
-/// message the lenient mode gives the same fleet, naming the runtime and
-/// both pools' keys. The request's task used to panic at the dispatch there.
 #[tokio::test]
 async fn pairing_off_refuses_a_pair_across_two_runtimes_by_name() {
     for prefill in WIRES {
@@ -139,9 +121,6 @@ async fn pairing_off_refuses_a_pair_across_two_runtimes_by_name() {
     }
 }
 
-/// Off still compares nothing of the handoff. A pair on one runtime whose
-/// operators named two pairing protocols is refused under the lenient mode
-/// and served under off: the router reads the mode its configuration names.
 #[tokio::test]
 async fn pairing_off_serves_a_pair_on_one_runtime_that_the_lenient_mode_refuses() {
     let protocols = Some(("protocol-a", "protocol-b"));

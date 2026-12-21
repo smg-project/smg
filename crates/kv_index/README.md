@@ -33,8 +33,11 @@ worker that holds it) and, per run, a coverage bitset with one bit per worker sl
 partial holders, `(worker, cutoff)` entries for workers that hold a prefix of the run. A worker is
 in the bitset or in the table, never both. A tail eviction lowers a cutoff or turns a full holder
 into a partial one; a prefix join adds a partial entry; a decode that extends a prefix to the end
-of the run promotes the worker back to the bitset. None of those split the run, so a popular
-prompt prefix stays one run however many workers hold different lengths of it.
+of the run promotes the worker back to the bitset. None of those splits the run by itself. Past
+16 partial holders a run is split at their median cutoff (where the arena and the run slab have
+room for the split), and the holders at or past the cut hold the prefix whole. So the table a
+lookup reads stays small, and a prompt head a whole fleet shares becomes a run of its own, whose
+holders are coverage bits.
 
 **Children at any offset.** A chain that diverges from a run becomes a child keyed by the offset
 and the next block hash in the run's child table (an open-addressing table in the arena, so the
@@ -42,9 +45,10 @@ root with tens of thousands of children inserts in constant time). The run itsel
 the divergence. This is what keeps the index's shape stable under the engines' churn: a request's
 decode blocks are private content stored under the prompt's last block, they diverge from the
 prompt chain at the prompt's end, and they die when the engine evicts them; as children they come
-and go without leaving a boundary in the prompt chain. Splits remain for the two cases that need
+and go without leaving a boundary in the prompt chain. Splits remain for the three cases that need
 one: a hole (a worker evicted a block in the middle of a chain it otherwise keeps, so the coverage
-genuinely changes at that position) and a store whose parent sits inside a run (a stale parent).
+genuinely changes at that position), a store whose parent sits inside a run (a stale parent), and
+a run past 16 partial holders (above).
 
 **Holes are exact.** Because coverage is uniform within a run, a worker that evicts a middle block
 stops covering the piece that holds it and nothing else; a lookup stops there for that worker and
@@ -77,10 +81,11 @@ quarter of its words to its class.
 
 **Lanes.** Events of one worker apply in the order the engine sent them, so the unit of
 scheduling is the worker. Each event lane keeps, for the workers it owns, a lane map
-(`src/lane_map.rs`): an open-addressing table from engine hash to (run, offset) with 16-byte slots
-and a tag byte per slot, a keyed home slot, linear probing over the tags, backward-shift deletion
-so steady churn never accumulates tombstones, and the home slots of the next keys prefetched a few
-keys ahead so one event's cache misses overlap. The lane pool (`src/lane_pool.rs`) gives every
+(`src/lane_map.rs`): an open-addressing table from engine hash to (run, offset) storing parallel
+`u64` mixed keys and packed `u32` values (12 bytes per slot in compact mode, widening to `BlockRef`
+at 16 bytes per slot when needed) with no tag array, a keyed home slot, linear probing over the
+keys, backward-shift deletion so steady churn never accumulates tombstones, and the home slots of
+the next keys prefetched a few keys ahead so one event's cache misses overlap. The lane pool (`src/lane_pool.rs`) gives every
 worker a bounded FIFO queue, puts a worker with queued events on exactly one lane's ready list, and
 lets any lane steal a whole ready worker from a lane busy with another one, or from a lane that has
 stopped running once a worker's backlog behind it is `steal_after` deep; `enqueue` never blocks
@@ -95,11 +100,16 @@ the shards' scores is the single index's answer whatever the assignment. One sha
 index behind one indirection, byte for byte. On a machine with several memory nodes, one shard per
 node removes every cache line the event lanes of different nodes would otherwise write in common.
 
-**Memory.** 16 bytes per distinct block on a chain (its content hash and its engine hash), shared
-by every worker that holds it, plus a run header, the coverage words and a child table per
-branching run, against the 16-byte lane-map slot each lane keeps per held block for removals. The
-index holds exactly what the engines report and shrinks with their removals; nothing in it ages or
-is pruned.
+**Memory.** 16 bytes per distinct block on a chain (its content hash and its engine hash, rounded
+to an arena size class with an 8-word minimum), shared by every worker that holds it, plus a
+48-byte slab slot (`32 B` reader-hot `Run` header and `16 B` writer-side `RunWriter` in parallel
+arrays), coverage words (`1` word while `<= 64` workers are interned, expanding new and touched
+slab chunks to `max_workers.div_ceil(64)` words from worker 65), and a child table per branching
+run — against a 12-byte compact (16-byte wide) `ChainBlockMap` slot each lane keeps per held block
+for removals. The index holds exactly what the engines report and nothing in it ages or is pruned;
+removals drop live entries and return freed runs, hash arrays and child tables to lock-free free
+lists for reuse. A worker's lane-map buffers stay at their high-water mark until its clear or
+removal; 8 MiB arena chunks and slab chunks stay allocated until the index is dropped.
 
 **Exactness.** `src/reference.rs` is a single-threaded reference indexer kept as literal as
 possible: per worker, blocks by engine hash and by (position, content hash) with the prefix hashes
@@ -111,6 +121,164 @@ lanes with worker replacement, under churn, and, in the gateway, on recorded eng
 the gateway's own apply path. Guardrail tests also check that a burst of lookups leaves the index's
 counters and content as they were and that a clear and a removal return every arena word but the
 root's child table to a free list.
+
+## Performance & Memory (10 Physical Cores / 20 GiB RSS)
+
+### Test environment and pinning
+
+- **Hardware & pinning:** 2 × AMD EPYC 7B13 (32 physical cores/socket), pinned to **10 distinct
+  physical cores on Socket 1 (NUMA node 1), zero SMT siblings** (`taskset -c 50-59`; 100% local
+  anonymous pages, `N0=0` verified via `/proc/self/numa_maps`).
+- **Build & measurement:** Linux, glibc allocator, bench profile (`opt-level = 3`, `lto = "thin"`,
+  `codegen-units = 1`; the shipped release profile uses `lto = "fat"`). Two-clock `Instant::now()`
+  overhead (`p50 = 30 ns`, `p99 = 31 ns`) is kept inside all reported latencies.
+- **Revisions:** The 10-core / 20 GiB throughput and memory sweep ran on SMG `main` `2a8743669`
+  (`2a8743669abd9c5e1cc27d5fabc6b9c54f9b10e4`). `read_tail` was re-measured on `316751731`
+  (`3167517311af29e2848602ee9233c4819542a324`, after `#13660` split `Run` and `RunWriter` into
+  parallel arrays with identical 48 B/run slab size). Production gateway defaults (`model_gateway`
+  and `smg-grand-central`) currently use **1 shard, `max_workers = 1024`**.
+
+### Throughput & tail latency
+
+All runs use 10 pinned physical cores (`max_workers = 1024`; `read_tail` reserves 1 core for its
+driver thread). Each `apply_stored` or `apply_removed` call counts as one batch.
+
+| Workload | 1 Shard (Default) | 8–10 Shards (`ShardedChainIndex`) |
+| --- | --- | --- |
+| **Pure reads — stock `reads`** (`10T`, 88-blk, 20 holders) | `15.1M ops/s` (`~100%` linear vs `token_tree` `5.1%`, `string_tree` `11.4%`) | — |
+| **Pure reads — localized** (`10R`, 256-blk, 512w, 8 holders/chain) | `17.79M ops/s` (`4.55B blk/s`), `p50 = 0.51 µs`, `p99 = 0.72 µs` | `15.24M ops/s` (`3.90B blk/s`), `p50 = 0.58 µs`, `p99 = 0.95 µs` (`10S`) |
+| **Pure reads — all-512w shared** (`10R`, 32-blk, `find_matches` vs `score_into`) | `1.31M find_matches/s` (`p50 = 7.45 µs`, `p99 = 10.80 µs`) · **`18.99M score_into/s`** (`p50 = 0.48 µs`, `p99 = 0.58 µs`) | `0.93M find_matches/s` (`p50 = 10.40 µs`, `p99 = 14.59 µs`) · `8.52M score_into/s` (`p50 = 1.12 µs`, `p99 = 1.60 µs`) (`10S`) |
+| **Pure reads — all-512w shared** (`10R`, 256-blk, `find_matches` vs `score_into`) | `1.28M find_matches/s` (`p50 = 7.55 µs`, `p99 = 11.28 µs`) · **`16.42M score_into/s`** (`p50 = 0.56 µs`, `p99 = 0.69 µs`) | `0.85M find_matches/s` (`p50 = 11.52 µs`, `p99 = 15.61 µs`) · `4.50M score_into/s` (`p50 = 2.11 µs`, `p99 = 3.61 µs`) (`10S`) |
+| **Read tail beside writers — stock `read_tail`** (`5R+4W`, 88-blk shared, `316751731`) | `14.6M R/s` + `126.9M W blk/s`, `p50 = 0.23 µs`, **`p99 = 0.585 µs`** (`p99.9 = 0.80–0.87 µs`; `8R+1W` `p99 = 0.510 µs`, `7R+2W` `p99 = 0.520 µs`) | — |
+| **Mixed `8R + 2W`** (512w, 88-blk shared hot chain) | `7.80M R/s` (`p99 = 1.37 µs`) + `993k W bat/s` (`87.4M blk/s`, `p99 = 6.11 µs`) | `4.22M R/s` (`p99 = 2.67 µs`) + `1.86M W bat/s` (`163.4M blk/s`, `p99 = 1.86 µs`) (`10S`) |
+| **Mixed `2R + 8W`** (512w, 88-blk shared hot chain) | `1.96M R/s` (`p99 = 1.36 µs`) + `1.14M W bat/s` (`100.3M blk/s`, `p99 = 42.09 µs`) | `0.66M R/s` (`p99 = 3.89 µs`) + **`9.71M W bat/s` (`854.7M blk/s`, `p99 = 1.55 µs`)** (`8S`) |
+| **Mixed `8R + 2W`** (512w, 88-blk divergent chains) | `22.45M R/s` (`p99 = 0.67 µs`) + `1.06M W bat/s` (`93.6M blk/s`, `p99 = 3.62 µs`) | `18.13M R/s` (`p99 = 0.84 µs`) + `1.45M W bat/s` (`127.7M blk/s`, `p99 = 2.46 µs`) (`10S`) |
+| **Mixed `2R + 8W`** (512w, 88-blk divergent chains) | `4.38M R/s` (`p99 = 0.97 µs`) + `2.26M W bat/s` (`199.3M blk/s`, `p99 = 13.56 µs`) | `2.35M R/s` (`p99 = 2.02 µs`) + `7.15M W bat/s` (`629.4M blk/s`, `p99 = 2.31 µs`) (`10S`) |
+| **Pure writes (`10W`, 88-blk batches)** | Shared: `1.26M bat/s` (`110.7M blk/s`, `p99 = 50.88 µs`) · Disjoint: `2.35M bat/s` (`206.6M blk/s`, `p99 = 28.11 µs`) | Shared: **`14.40M bat/s` (`1.267B blk/s`, `p99 = 1.59 µs`)** · Disjoint: **`12.38M bat/s` (`1.089B blk/s`, `p99 = 1.52 µs`)** (`10S`) |
+| **Pure writes (`10W`, 32-blk batches)** | Shared: `1.55M bat/s` (`49.5M blk/s`, `p99 = 44.52 µs`) · Disjoint: `2.57M bat/s` (`82.2M blk/s`, `p99 = 39.19 µs`) | Shared: **`28.99M bat/s` (`927.6M blk/s`, `p99 = 0.57 µs`)** · Disjoint: **`22.52M bat/s` (`720.8M blk/s`, `p99 = 0.77 µs`)** (`10S`) |
+
+Key takeaways:
+
+- **Trie walks vs. map allocation:** On prefixes held by all 512–1,024 workers, **92–93% of
+  `find_matches` time** goes to allocating and inserting into `OverlapScores` (`FxHashMap<u32, u32>`),
+  not walking `ChainIndex` (`score_into` runs `13–15×` faster at `0.48–0.56 µs` p50 on 1 shard).
+- **Lock-free reads under writer load:** Splitting writer state (`RunWriter`) away from reader-hot
+  fields (`Run`) in `#13660` cut `read_tail` `5R+4W` lookup `p99` on 1 shard from `0.815 µs` down to
+  **`0.585 µs`**. On divergent chains (`8R+2W` through `2R+8W`), lookup `p99` stays `0.67–0.97 µs`
+  on 1 shard and `0.84–2.02 µs` on 10 shards.
+- **Sharding trades global-fanout read cost for linear write ingest:** 10 shards scale 10-writer
+  ingest to `92%–98%` linear (`1.27B blk/s` on 88-blk batches, `28.99M bat/s` on 32-blk batches —
+  `11.4×–18.7×` higher throughput and `32×–78×` lower write `p99` on the shared chain, `5.3×–8.8×`
+  and `18×–51×` on disjoint chains), while localized lookups add `70 ns` at p50 (`230 ns` at p99)
+  for empty-shard root probes.
+
+### Memory / RSS & 20 GiB capacity
+
+Per-block footprint varies ~5× by workload shape across three components:
+
+1. **`WordArena` (8 MiB chunks):** two `AtomicU64` arrays per run (`content` + `engine` hashes),
+   minimum class 8 words + 2 header words = `80 B/array` (`160 B/run` floor even on 4-block runs),
+   plus open-addressing child tables (`>= 48 B`) on branching runs.
+2. **`RunSlab` (1,024-run chunks):** `32 B Run + 16 B RunWriter = 48 B/run` plus coverage words —
+   `1` word (`56 B/run` total) while `<= 64` workers are interned, expanding new chunks (and lazily
+   extending touched existing chunks) to `16` words (`176 B/run` total at `max_workers = 1024`)
+   from the 65th worker.
+3. **Per-worker `ChainBlockMap`:** parallel `keys` + `vals` doubling at 3/4 load — **`12 B/slot`
+   compact** while `run_id < 2^20 (1,048,576)` and `offset < 4096`, permanently widening to
+   **`16 B/slot` wide** (`21.3–42.7 B` per held block at 37.5%–75% load) past those bounds.
+
+Net RSS (`VmRSS` minus harness generator overhead, `cap_refusals = 0`) scales linearly across
+4×–20× pushes (`long-unique` `21.2 B/blk` arena+slab up to `207.8M` live blocks / `11.26 GiB` RSS;
+`multiturn-branch` `128.9 B/live` at `42.8M` live blocks; `short-4blk-branch` `214.0 B/live` at
+`28.0M` live blocks) and holds steady under saturated LRU churn (`benches/churn`: `+0 MiB` arena
+chunk growth across 2M–2.4M requests in both tail-first and hash/hole eviction modes).
+
+Each row below reports the ceiling set by its **first binding limit** (20 GiB RSS, the compact
+lane-map transition at `2^20` runs/shard, or the per-shard root child cap of `12,582,912` distinct
+first blocks):
+
+| Workload Shape (`max_workers = 1024`, 1-shard unless noted) | Workers | Measured Net RSS (`B/live` · `B/mem`) | First Binding Limit | Reachable Distinct `blocks_live` | Reachable Fleet Memberships | Fleet HBM @ `5` / `20 MiB/blk` (70B 16t / 64t) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| **Long runs (`128–256b`, 5% share, compact lmap)** | 64–1024 | `43.6` · `42.3` | Compact lmap (`< 2^20` runs, `~8.0 GiB`; widens to next row) | `~198M` | `~204M` | `~972` / `~3,887 TiB` |
+| **Long runs (`128–256b`, wide lmap, `208M` live push)** | 512 | `58.1` · `57.5` | `20 GiB` RSS | **`370M`** | **`373M`** | `1,779` / `7,118 TiB` |
+| **Long runs (worst sawtooth peak, wide lmap @ 37.5% load)** | 512 | `~74` · `~73` | `20 GiB` RSS | **`~290M`** | **`~294M`** | `~1,402` / `~5,608 TiB` |
+| **Multi-turn branching (`4–16b + 4 dec`, 1.42× share)** | 64 | `105.4` · `74.3` | `20 GiB` RSS | **`204M`** | **`289M`** | `1,378` / `5,510 TiB` |
+| **Multi-turn branching (`4–16b + 4 dec`, 1.54×–1.62× share)** | 512–1024 | `128.7–128.9` · `79.5–83.6` | `20 GiB` RSS | **`167M`** | **`257M–270M`** | `1,225–1,288` / `4,901–5,150 TiB` |
+| **Multi-turn branching — 10 shards (`<= 64w/shard`, `-21%` RSS at `17.3M` mem)** | 512 | `68.2`† · **`66.3`** | Compact lmap (`< 2^20` runs/shard, `~5.4 GiB`; widens past this) | `~84M`† | `~87M` | `~414` / `~1,656 TiB` |
+| **Adversarial unique 4-block (`4–4b`, 0% share)** | 512–1024 | `136.8–139.2` · `136.8–139.2` | Root cap (`12.58M` roots, `~6.4–6.5 GiB`) | **`50.3M`** | **`50.3M`** | `240` / `960 TiB` |
+| **Adversarial 4-block + holes (`4–4b`, 50% share, `28M` push)** | 512 | `214.0` · `87.6` | Root cap (`12.58M` roots, `~14.5 GiB` on 1 shard)‡ | **`~73M`** | **`~178M`** | `~848` / `~3,393 TiB` |
+
+*†At 10 shards and 512 workers (`17.28M` fleet memberships, `~209k` runs/shard), each shard holds
+51–52 workers (`<= 64`, keeping 1-word `56 B/run` slab coverage instead of `176 B/run` and cutting
+slab RAM 3.27×) and `< 2^20` runs (keeping compact `12 B/slot` lane maps), reducing total `VmRSS`
+by **21%** (`1,134.5` vs `1,437.9 MiB`). Past `2^20` runs/shard (`~84M` summed `blocks_live` /
+`~87M` memberships at the measured `8.05`-block mean run length, `~5.4 GiB` RSS), lane maps widen
+to `16 B/slot`, so `66.3 B/mem` does not carry linearly to 20 GiB (the `<= 64w/shard` 1-word slab
+saving persists). `blocks_live` sums per-shard distinct blocks, so cross-shard shared prefixes
+count once per shard.*
+
+*‡In the 1-shard `4–4b` 50%-share benchmark (`28.0M` live blocks, `4.84M` live root children), the
+per-shard root cap (`12,582,912`) binds at `~73M` distinct / `~178M` memberships (`~14.5 GiB` RSS).
+With fewer distinct root first blocks on 1 shard, `20 GiB` RSS at `214.0` / `87.6 B` holds up to
+`100M` distinct blocks / `245M` memberships (`1,169` / `4,677 TiB` HBM); sharding also multiplies
+the root cap by `S`.*
+
+### Caveats and operational limits
+
+- **Monotonic HWM on `apply_removed`:** `WordArena` 8 MiB chunks, `RunSlab` chunks and per-worker
+  `ChainBlockMap` buffers never shrink on `apply_removed`. Freed runs, hash arrays and child tables
+  return to lock-free `SegQueue` free lists for reuse (`98.5%–100%` of `arena_bytes` free after full
+  eviction, with `~3–7%` transient RSS for free-list blocks). Only `apply_cleared` / `remove_worker`
+  drops `ChainBlockMap` buffers (which glibc `munmap`s immediately for large maps `>= 4–16 MiB`,
+  while smaller per-worker maps stay in the glibc heap until reused or `malloc_trim`), and arena /
+  slab chunks stay allocated until the index is dropped. Size memory budgets for **peak burst HWM
+  plus lane-map doubling headroom**, not steady-state average.
+- **65th-worker slab step:** Interning the 65th worker (`id = 64`) on a shard switches new
+  `RunChunk`s (and lazily extends existing 1-word chunks on writes from workers `>= 64`) from 1
+  coverage word (`56 B/run`) to `max_workers.div_ceil(64)` words (`176 B/run` at
+  `max_workers = 1024`), a `3.14×` slab step on short runs.
+- **`2^20` wide lane-map step & per-shard caps:** Reaching `run_id = 1,048,576` (`2^20`) or
+  `offset >= 4096` permanently widens affected workers' `ChainBlockMap` from `12` to `16 B/slot`
+  (`+33%` lane-map RAM). Each shard enforces hard limits (declining stores past them with
+  `ApplyError::ArenaCapReached` and incrementing `cap_refusals`):
+  - **Per-run child cap:** any run holds at most `196,608` live children (`2^18` table slots at
+    3/4 load) — capping distinct root first blocks across the 64 root shards at
+    `64 × 196,608 = 12,582,912` and distinct live continuations off any single hot shared prefix
+    (such as a system prompt) at `196,608` on one shard.
+  - **Run slab cap:** `RUN_DIR × RUN_CHUNK = 2^26 = 67,108,864` run slots per shard (64 reserved
+    for root shards), which can bind before the arena on hole-heavy short-run workloads.
+  - **Arena & single-run caps:** `WordArena` caps at `32 GiB` (`4,096 × 8 MiB` chunks) per shard,
+    and a single run caps at `815,559` blocks.
+- **1-shard shared-prefix write ceiling:** On 1 shard, concurrent writers on a hot chain saturate at
+  `~1.0–1.87M batches/s` (`~87–165M blk/s`) with write `p99` reaching `30–51 µs` at 5–10 writers;
+  sharding eliminates the ceiling at the cost of `~2–3×` slower lookups on globally-hot prefixes
+  (`2.67–3.89 µs p99` in the shared mixed rows above) and cross-shard hash duplication under heavy
+  fleet-wide sharing.
+- **Not covered here:** End-to-end gateway costs (ZMQ/gRPC decode, normalization, copy-counting,
+  request hashing, policy scoring), cross-NUMA penalties (all runs pinned to one socket), and
+  non-glibc allocators (`jemalloc` / `mimalloc`).
+
+### Reproducing the stock benchmarks
+
+Pin to 10 distinct idle physical cores on one NUMA socket (no SMT siblings):
+
+```bash
+CPUS=50-59  # replace with 10 physical cores on one socket of your host
+
+taskset -c "$CPUS" cargo bench -p kv-index --bench reads -- --threads 10 --millis 1000
+taskset -c "$CPUS" cargo bench -p kv-index --bench read_tail -- --readers 5 --writers 0,1,4 --millis 1000
+taskset -c "$CPUS" cargo bench -p kv-index --bench read_tail -- --readers 8 --writers 0,1 --millis 1000
+taskset -c "$CPUS" cargo bench -p kv-index --bench read_tail -- --readers 7 --writers 2 --millis 1000
+taskset -c "$CPUS" cargo bench -p kv-index --bench applies -- --threads 10 --millis 500
+taskset -c "$CPUS" cargo bench -p kv-index --bench churn -- \
+  --workers 512 --max-workers 1024 --shards 1 --chains 120000 \
+  --min-chain-len 4 --max-chain-len 16 --share 0.75 --cache-blocks 4096 \
+  --decode-blocks 4 --free-order tail-first --requests 4000000 \
+  --sample-every-requests 400000 --no-reference
+```
+
+See `benches/README.md` for `mooncake_replay`, Criterion micro-benchmarks (`throughput_bench`,
+`match_insert`), and all churn flags.
 
 ## The relay
 
@@ -311,7 +479,9 @@ capture on, and they are independent of each other. A request header asks for it
     as a classic one: a pair's side is under that side's policy, and an entry whose profile the
     engine does not name, as one with no worker, is under the policy the settings name. Under a
     supplied policy document `policy` is the profile's own name, and empty where the engine names
-    none: the settings name nothing that runs there.
+    none: the settings name nothing that runs there. Custom profile names beyond 1,024 distinct
+    names per process or longer than 256 bytes collapse to `other`, sharing that label with a
+    profile literally named `other`.
   - The last entry is not always the response's `x-smg-routed-worker-id`. Under a document that
     picks a pair's decode behind its prefill, that decode may be decided again after the record is
     written: the record holds the prefill's entry alone. A decode the engine booked with its

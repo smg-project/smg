@@ -1,7 +1,3 @@
-//! Allocation pins of the chain index: a stored event hands its hashes to the arena where they
-//! lie. An event builds no list of its hashes on the heap, and a leaf that outgrows its array
-//! moves to a larger one with no copy of the run on the heap.
-
 #![expect(unsafe_code, reason = "a global allocator that counts allocations")]
 
 use std::{
@@ -11,7 +7,6 @@ use std::{
 
 use kv_index::{ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock};
 
-/// An allocation of at least this many bytes is counted as a large one.
 const LARGE: usize = 1024;
 
 thread_local! {
@@ -20,8 +15,6 @@ thread_local! {
     static BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Counts the allocation calls of the calling thread and the bytes they ask for; a growth in
-/// place counts as a call of its whole new size.
 struct Counting;
 
 // SAFETY: every call is handed to the system allocator unchanged; the counters are plain
@@ -57,7 +50,6 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The allocation calls of `work` on this thread: all of them, and the large ones.
 fn counted(work: impl FnOnce()) -> (u64, u64) {
     let before = (CALLS.get(), LARGE_CALLS.get());
     work();
@@ -71,7 +63,6 @@ fn mix(mut word: u64) -> u64 {
     word
 }
 
-/// `len` blocks of the chain `stream`, from the position `from`.
 fn blocks(stream: u64, from: usize, len: usize) -> Vec<StoredBlock> {
     (from..from + len)
         .map(|position| {
@@ -84,8 +75,6 @@ fn blocks(stream: u64, from: usize, len: usize) -> Vec<StoredBlock> {
         .collect()
 }
 
-/// The fewest allocation calls of one of `events`, each handed to `store`. The fewest is the
-/// cost of the event itself: an event that also grows a table or the block map asks for more.
 fn fewest_calls(events: &[Vec<StoredBlock>], mut store: impl FnMut(&[StoredBlock])) -> Option<u64> {
     events.iter().map(|event| counted(|| store(event)).0).min()
 }
@@ -115,8 +104,6 @@ fn an_event_that_continues_a_shared_run_builds_no_list_of_its_hashes() {
         let worker = index.intern_worker("http://w1:8000").unwrap();
         let other = index.intern_worker("http://w2:8000").unwrap();
         let (mut map, mut other_map) = (ChainBlockMap::new(), ChainBlockMap::new());
-        // Two workers hold each trunk, so the first blocks one of them stores behind its end
-        // open a run of their own.
         let trunks: Vec<_> = (0..64).map(|stream| blocks(stream, 0, 32)).collect();
         for trunk in &trunks {
             index.apply_stored(worker, trunk, None, &mut map).unwrap();
@@ -153,7 +140,6 @@ fn a_leaf_grown_block_by_block_moves_with_no_copy_on_the_heap() {
     let worker = index.intern_worker("http://w1:8000").unwrap();
     let chain = blocks(0, 0, EVENTS + 1);
     let mut map = ChainBlockMap::new();
-    // The first block stands before the count: it opens the chain and the arena.
     index
         .apply_stored(worker, &chain[..1], None, &mut map)
         .unwrap();
@@ -165,16 +151,12 @@ fn a_leaf_grown_block_by_block_moves_with_no_copy_on_the_heap() {
                 .unwrap();
         }
     });
-    // An append that built its two lists asked three times an event; a move that copied the
-    // run through the heap asked for two large lists at every eighth of its length.
     assert!(
         calls < 2 * EVENTS as u64 && large < 16,
         "{EVENTS} appends of one block asked the heap {calls} times, {large} of them for {LARGE} bytes or more"
     );
 }
 
-/// A new index lays out the chunk of its root and the block of the run directory that holds it,
-/// not a slot for each of the 65,536 chunks it may make (40 bytes a slot, 2.5 MiB an index).
 #[test]
 fn a_new_index_lays_out_no_slot_for_every_chunk_it_may_make() {
     let before = BYTES.get();

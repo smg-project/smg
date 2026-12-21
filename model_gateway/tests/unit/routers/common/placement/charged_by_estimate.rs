@@ -1,14 +1,8 @@
-//! With a profile that reads holders, the standalone gateway charges only the estimated
-//! held share for a cached input limit or only the remainder for an uncached input limit.
-//! Keep the gRPC requests in flight so the record of sent prompts names the holder.
-
 use super::{
     super::hold::{amount_with_no_room, limited_spec, placed_or_limited},
     *,
 };
 
-/// The admission enforces `budget` tokens per minute of the kind named by `unit` for prompts
-/// of at least `LONG_FROM` tokens. Shorter prompts have no limit.
 fn limited_beside_holders(unit: &str, budget: u32) -> RouterConfig {
     let mut config = supplied("cache_aware", "cache_aware");
     let limits = json!([{ "by": "admission", unit: budget, "mode": "enforce" }]);
@@ -16,7 +10,6 @@ fn limited_beside_holders(unit: &str, budget: u32) -> RouterConfig {
     config
 }
 
-/// The gRPC route's 429 names the budget with too few tokens for this request.
 async fn asked(
     gateway: &(WorkerRegistry, PolicyRegistry),
     tokens: &[u32],
@@ -40,8 +33,6 @@ const PROMPT: u32 = 300;
 /// Applying that share to the stated size gives 300 × 16 / 18, rounded down to 266 cached tokens.
 const HELD_PART: u32 = 266;
 
-/// Charging 300 then 34 leaves exactly `LONG_FROM`. One extra token would block the smallest
-/// unheld prompt under the limit. Charging both in full would reject the repeat itself.
 #[tokio::test]
 async fn a_held_prompt_takes_an_uncached_budget_by_the_part_nobody_holds() {
     let rest = PROMPT - HELD_PART;
@@ -68,8 +59,6 @@ async fn a_held_prompt_takes_an_uncached_budget_by_the_part_nobody_holds() {
     assert_eq!(whole.err().as_deref(), Some("uncached_tokens"));
 }
 
-/// Two cached shares fit exactly. The fourth request would pass if repeats cost nothing.
-/// An unheld prompt costs no cached tokens even when that budget is exhausted.
 #[tokio::test]
 async fn a_held_prompt_takes_a_cached_budget_by_the_part_its_worker_holds() {
     let config = limited_beside_holders("cached_tokens_per_minute", 2 * HELD_PART);

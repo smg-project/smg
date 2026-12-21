@@ -1,17 +1,13 @@
-//! Scope, leadership and field refusals send no handover request to the election.
-
 use super::*;
 use crate::service::controller::{
     replication::{election::tests::Said, standby::synced_within, tests::Stood},
     service::successor,
 };
 
-/// The test publishes role changes in place of the serving task.
 struct Stepping {
     elector: Elector,
     standing: watch::Sender<ElectionObservation>,
     role: watch::Sender<Option<u64>>,
-    /// The stop's teller: its word stays open while the case holds it.
     stop: watch::Sender<bool>,
     shared: Arc<Shared>,
 }
@@ -21,7 +17,6 @@ fn told_by_the_case(settings: ElectionSettings) -> Stepping {
     stepping(elector, &LeasePlace::Process)
 }
 
-/// A shared lease allows standbys to follow the log over streams at this replica.
 fn told_under_a_shared_lease(settings: ElectionSettings) -> Stepping {
     let lease = Box::new(MemoryLease::new());
     let elector = Elector::new(lease, IDENTITY, settings).expect("the settings are in order");
@@ -56,7 +51,6 @@ fn step_down(successor: &str, wait_ms: u32) -> Request<proto::StepDownRequest> {
     from("operator-a", proto::StepDownRequest { successor, wait_ms })
 }
 
-/// A process-local lease has no standby to name as successor.
 #[tokio::test]
 async fn a_step_down_reads_its_scope_then_the_lead_then_its_fields() {
     let (_elector, _standing, gateway) = service(&[Scope::Gateway]);
@@ -107,7 +101,6 @@ async fn a_step_down_reads_its_scope_then_the_lead_then_its_fields() {
             "{name:?}"
         );
     }
-    // The longest name a standby can state is waited for, as any name.
     let refused = refuses(&longest).await;
     assert_eq!(refused.code(), Code::FailedPrecondition);
     let refused = leader.step_down(step_down("", 30_001)).await;
@@ -167,7 +160,6 @@ async fn a_step_down_hands_the_lease_over_and_answers_when_that_lead_is_over() {
     teller.abort_all();
 }
 
-/// Each role update prompts a fence check. Repeating an unnamed request in one term is harmless.
 #[tokio::test]
 async fn a_step_down_answers_at_the_roles_word_once_the_fence_says_the_lead_is_over() {
     let Stepping {
@@ -205,7 +197,6 @@ async fn a_step_down_answers_at_the_roles_word_once_the_fence_says_the_lead_is_o
     }
 }
 
-/// Stopping before leadership ends gives no proof of release.
 #[tokio::test]
 async fn a_step_down_whose_serve_ends_first_is_aborted() {
     let Stepping {
@@ -231,7 +222,6 @@ async fn a_step_down_whose_serve_ends_first_is_aborted() {
     );
 }
 
-/// Keep the first name and notify the election under one lock so later calls cannot overtake it.
 #[tokio::test]
 async fn a_second_name_under_one_term_says_no_word_to_the_election() {
     let Stepping { shared, .. } = told_by_the_case(ElectionSettings::default());
@@ -244,7 +234,6 @@ async fn a_second_name_under_one_term_says_no_word_to_the_election() {
     assert_eq!(said.hand_overs(), [(8, true)]);
 }
 
-/// Here the first shared take waits one renew deadline after its write before leading.
 fn brief() -> ElectionSettings {
     ElectionSettings {
         duration: Duration::from_millis(600),
@@ -277,7 +266,6 @@ fn end_of(stream: &mut Stood) -> tonic::Status {
     }
 }
 
-/// Only the named standby can satisfy the wait. A refusal must leave no name from that call.
 #[tokio::test(start_paused = true)]
 async fn a_named_step_down_whose_wait_is_unmet_is_refused_and_the_leader_leads_on() {
     let Stepping {
@@ -330,7 +318,6 @@ async fn a_named_step_down_whose_wait_is_unmet_is_refused_and_the_leader_leads_o
     assert_eq!((status.code(), successor(&status)), (Code::Aborted, None));
 }
 
-/// Once the election replies, all standby streams name the chosen standby that held the head.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_step_down_names_the_successor_at_the_end_of_each_standbys_stream() {
     let Stepping {

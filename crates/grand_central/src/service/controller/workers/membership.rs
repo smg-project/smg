@@ -1,38 +1,5 @@
-//! Control calls and [`ReplicaMembershipWriter`] share one turn. Each write answers with its
-//! watch event. Waiting calls can refresh health. A ranked reply covers all its writes at
-//! one final position. A call that wrote nothing reports the current position. A watcher
-//! past the reported position has seen the call's own row or status entry; an overload
-//! clear the call's rebuild journals can land after it.
-//!
-//! A registered row is pending. One whose checks are off is sent the store's connect signal at
-//! once: the registrant says "do not check", never "healthy", and says it of its own registration
-//! alone (one that states no policy is checked, whatever stood under its URL). A row the replica's
-//! writer built from a worker it dialed is sent it too ([`ReplicaMembershipWriter::lay_rows`]). A
-//! signal that was not written is sent again by a registration of equal facts: an upsert, or the
-//! same add of several rows tried again ([`awaits_connect`]). An add refused over a standing row
-//! or a whole standing engine, and a term's start, send none.
-//!
-//! A registration that states several ranks is one write: every rule holds before its first
-//! write, so a refusal writes nothing, except that a lead lost between two ranks leaves the
-//! ranks written before it ([`Precondition::Absent`]). A registration of one rank for an
-//! engine that stands as ranks is refused: a plain row beside its ranks is the engine twice.
-//!
-//! A control call's upsert, replacement, patch or removal checks the row's maker
-//! ([`Registrant`]) whole before its revision. A second writer (discovery, a standby's apply on
-//! a replica that also serves) breaks a mode's test: it and the door then go through the
-//! store's compare-and-write.
-//!
-//! # Invariants
-//! - The door is the process's only membership writer: a call's read, its write and its read
-//!   back run under the door's one lock, so a mode's test and the answered row are exact.
-//! - A call reads its term under the lock, first: one that waited its turn writes under the
-//!   term of its own minute or is refused, never under a term read before the wait.
-//! - A call reads rows off the worker objects and writes through them ([`Objects`]), which
-//!   decisions read: one behind an acknowledged registration, drain or removal sees its write.
-//! - A row or a status is written under its call's admitted term or not at all ([`Log::leads`]
-//!   has the lock order); a row write or drain not taken answers [`MembershipCalls::unwritten`].
-//! - Each life of a URL has its own number ([`membership::life`]): a patch's or removal's guard
-//!   names one registration, never a later one (at a later run under one term, by the draw only).
+//! The door is the process's only membership writer: a call's read, its write and its read back run
+//! under the door's one lock, so a mode's test and the answered row are exact.
 
 use std::{cell::RefCell, sync::Arc};
 
@@ -66,8 +33,6 @@ use crate::{
     },
 };
 
-/// A registration's refusal where the store's log does not lead the term the
-/// call was admitted under.
 const LEADS_NO_TERM: &str =
     "this replica's store does not lead the term the call was admitted under";
 const INCARNATION_LIMIT: FactPastBound = FactPastBound {
@@ -75,18 +40,13 @@ const INCARNATION_LIMIT: FactPastBound = FactPastBound {
     why: "the worker incarnation count is exhausted",
 };
 
-/// The control calls that write worker membership, over one store.
 pub(crate) struct MembershipCalls {
     store: Arc<MemoryStore>,
     /// Each run draws a base below `membership::HALF` in case a term recurs.
     base: u64,
     lives: Incarnations,
-    /// The log the store journals to: where an answer reads its place.
     log: Arc<Log>,
-    /// One call at a time, from its read to its read back.
     turn: Mutex<()>,
-    /// The replica's worker objects: a call's write of a row is decided over them, and its
-    /// write of a status goes through them ([`Self::connect_row`], [`Self::drain_row`]).
     objects: Arc<Objects<Members>>,
 }
 
@@ -98,36 +58,26 @@ const ABSENT: &str = "no worker is registered under the URL";
 const MOVED: &str = "the row moved under the call";
 const DRAINING: &str = "the worker under the URL is draining";
 
-/// A `REPLACE` of a URL no row stands under.
 fn absent() -> Status {
     Status::not_found(ABSENT)
 }
 
-/// A row that left or moved between a call's read and its write: no call of
-/// the door does that to another, so a second writer did.
+/// No call of the door moves another's row, so a second writer did.
 fn moved() -> Status {
     Status::aborted(MOVED)
 }
 
-/// A write of a row by a caller that did not make it. The words name the
-/// row's maker by its provider, never by its key, and never the URL. A
-/// caller of that provider under another key is told so: where a new worker
-/// took an address, its provider takes the old one away by the old key.
+/// The words name the row's maker by its provider, never by its key, and never the URL.
 fn made_by(row: &WorkerRow, caller: &Registrant) -> Result<(), Status> {
     row.made_by(caller)
         .map_err(|not| Status::permission_denied(not.to_string()))
 }
 
-/// The contract's names of the door's three calls, as an audit line says
-/// them.
 const REGISTER: &str = "RegisterWorker";
 const PATCH: &str = "PatchWorker";
 const DEREGISTER: &str = "DeregisterWorker";
 
 impl MembershipCalls {
-    /// The door over `store`, the log it journals to and `objects`, the
-    /// holder of the replica's worker objects, which its decisions read.
-    /// The count of lives starts at a draw for this run.
     pub(crate) fn new(
         store: Arc<MemoryStore>,
         log: Arc<Log>,
@@ -136,8 +86,6 @@ impl MembershipCalls {
         Self::based(store, log, membership::base(), objects)
     }
 
-    /// The door over `store`, its log and `objects`, its count starting at
-    /// `base`, below `membership::HALF`. A run draws it, a case fixes it.
     pub(crate) fn based(
         store: Arc<MemoryStore>,
         log: Arc<Log>,
@@ -154,11 +102,8 @@ impl MembershipCalls {
         }
     }
 
-    /// The door's write of a registration's facts, in its turn, decided over the worker objects
-    /// ([`Objects::upsert_under`]) under `term`, the term the call was admitted under: the
-    /// store's journal takes the row's event only while the log leads it. `None`, with nothing
-    /// written, where another writer moved the row under the turn or the log has left `term`
-    /// ([`Self::unwritten`]).
+    /// `None`, with nothing written, where another writer moved the row under the turn or the log
+    /// has left `term`.
     fn lay_row(
         &self,
         facts: WorkerFacts,
@@ -169,8 +114,6 @@ impl MembershipCalls {
             .upsert_under(&self.store, facts, maker, Some(term))
     }
 
-    /// The door's write of a patch, as [`Self::lay_row`] writes a
-    /// registration.
     fn patch_row(
         &self,
         id: WorkerId,
@@ -182,18 +125,11 @@ impl MembershipCalls {
             .patch_under(&self.store, id, patch, revision, Some(term))
     }
 
-    /// The door's removal of a row, as [`Self::lay_row`] writes a
-    /// registration.
     fn take_row(&self, id: WorkerId, revision: u64, term: u64) -> Option<MembershipChange> {
         self.objects
             .remove_under(&self.store, id, revision, Some(term))
     }
 
-    /// The door's connect signal for a row whose checks are off, in its turn: written on the
-    /// row's worker object, and the store is told ([`Objects::connect_row_under`]), with the word
-    /// of `term`, the term the call was admitted under, and the term itself. A call whose term
-    /// ended while the write waited for a lock writes nothing, and the store's journal takes the
-    /// status only while the log leads `term`.
     fn connect_row(&self, id: WorkerId, revision: u64, term: u64) {
         let leads = || self.log.leads(term).is_ok();
         let word = Self::word(&leads, term);
@@ -201,10 +137,7 @@ impl MembershipCalls {
             .connect_row_under(&self.store, id, revision, word);
     }
 
-    /// The door's drain of a row, as [`Self::connect_row`] writes a
-    /// status, with the word of `term` and the term. Whether the row
-    /// moved: a drain whose term ended by its event's place moves nothing,
-    /// as one whose row left the revision.
+    /// Returns whether the row moved: a drain whose term ended by its event's place moves nothing.
     fn drain_row(&self, id: WorkerId, revision: u64, term: u64) -> bool {
         let leads = || self.log.leads(term).is_ok();
         let word = Self::word(&leads, term);
@@ -212,8 +145,6 @@ impl MembershipCalls {
             .drain_row_under(&self.store, id, revision, word)
     }
 
-    /// The door's word for a status it writes under `term`: `leads`, its
-    /// read of the log, and the term for the store's journal.
     fn word(leads: &dyn Fn() -> bool, term: u64) -> LeadWord<'_> {
         LeadWord {
             leads,
@@ -270,15 +201,10 @@ impl MembershipCalls {
         Ok((row, epoch, at))
     }
 
-    /// The door's read of the rows that name `engine`, as [`Self::row`]
-    /// reads one.
     fn rows_of(&self, engine: &str) -> Vec<WorkerRow> {
         self.objects.records_of(engine)
     }
 
-    /// Whether a found row of `facts` asks for its engine's cache events,
-    /// under the generation in force at the door's store
-    /// ([`asks_events_under`]).
     #[cfg_attr(
         not(any(test, feature = "discovery")),
         expect(dead_code, reason = "a row is found at the replica's own writer")
@@ -287,15 +213,10 @@ impl MembershipCalls {
         asks_events_under(facts, &self.store)
     }
 
-    /// The log's place: read after a call's write, that write's own or one
-    /// past it.
     fn place(&self) -> Position {
         self.log.head()
     }
 
-    /// The audit line of what `call`, from `by`, made of a row: `wrote`
-    /// names the row and what was made of it. The line carries the store's
-    /// epoch and the log's place ([`Self::place`]), both read here.
     fn audit(
         &self,
         call: &'static str,
@@ -341,26 +262,17 @@ impl MembershipCalls {
         Ok(())
     }
 
-    /// The refusal of a call whose write the store did not take, asked behind that write. Where
-    /// the term the call was admitted under has ended by this ask, the call says the store does
-    /// not lead it, whatever refused the write: the row need not have moved. Otherwise it is
-    /// refused as one whose row another writer moved: the table did not hold what the holder read.
+    /// Where the admitted term has ended, the call says the store does not lead it, whatever
+    /// refused the write; otherwise the row is taken as moved by another writer.
     fn unwritten(&self, admitted: u64) -> Status {
         self.check_term(admitted).err().unwrap_or_else(moved)
     }
 
-    /// Run `call` in the door's turn: one call at a time, from its read to
-    /// its read back. The turn is let go when `call` returns.
     fn in_turn<T>(&self, call: impl FnOnce() -> T) -> T {
         let _turn = self.turn.lock();
         call()
     }
 
-    /// One call of the door, admitted from `by`: its turn, the term `leading` (the service's read
-    /// of the fence) tells once the turn is held, its write under that term, and the audit line
-    /// of a refusal. Every call leaves a line with its caller: a write's is [`told`]'s, a
-    /// refusal's says its code and its words, which hold no URL. The replica's worker objects
-    /// hold the write when the call answers.
     fn call(
         &self,
         call: &'static str,
@@ -375,11 +287,6 @@ impl MembershipCalls {
         answer
     }
 
-    /// One call of the replica's own writer ([`ReplicaMembershipWriter`]),
-    /// from `by`: its turn, the term `leading` (the replica's read of the
-    /// fence) tells once the turn is held, and its write under that term.
-    /// A refusal, the fence's or the write's, leaves its audit line once
-    /// the turn is let go, with `asker` where the write was asked for.
     #[cfg_attr(
         not(any(test, feature = "discovery")),
         expect(dead_code, reason = "the replica's own writer makes the call")
@@ -393,8 +300,6 @@ impl MembershipCalls {
         write: impl FnOnce(u64) -> Result<T, MembershipWriteRefused>,
     ) -> Result<T, MembershipWriteRefused> {
         match self.in_turn(|| leading().map(write)) {
-            // The worker objects hold the write when the call answers, as
-            // behind a control call's ([`Self::call`]).
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(refusal)) => {
                 let status = refused(&refusal);
@@ -410,18 +315,6 @@ impl MembershipCalls {
         }
     }
 
-    /// `RegisterWorker`, admitted from `by` under the term `leading` reads.
-    ///
-    /// `ADD` (and no mode) wants the URL absent; `REPLACE` wants it standing and makes its next
-    /// incarnation; `UPSERT` registers an absent URL and lays the registration over a standing
-    /// row: equal facts write no row and answer the row unmoved, a change of role, wire or models
-    /// is a new incarnation, any other change is made in place. Over a draining row an `UPSERT`
-    /// is the URL's next incarnation, whatever its facts.
-    ///
-    /// A registration whose checks are off ends with its row's connect signal, and so does an
-    /// `UPSERT` of equal facts where the row waits for that signal still ([`awaits_connect`]).
-    /// `wait_ready` is honoured where the checks are off (the answer is the row read after its
-    /// connect signal, written or not) and refused otherwise: no handshake runs here.
     pub(crate) fn register(
         &self,
         by: &Principal,
@@ -433,7 +326,6 @@ impl MembershipCalls {
         })
     }
 
-    /// The write of [`Self::register`], in the door's turn, from `maker`.
     fn upsert(
         &self,
         by: &Principal,
@@ -470,9 +362,6 @@ impl MembershipCalls {
             }
             read => read.map_err(invalid)?,
         };
-        // An engine that stands as ranks refuses a registration of one row. The ranks are asked
-        // under the address the standing row dials, its key where it names no engine. A caller
-        // that did not make the ranks is told so first, unless it adds: an add asks no maker.
         {
             let engine = standing
                 .as_ref()
@@ -504,17 +393,11 @@ impl MembershipCalls {
                 let laid = if mode == Mode::Replace {
                     WorkerFactsChange::Another
                 } else {
-                    // The row keeps its engine's KV transfer id where the
-                    // registration is silent of it: equal facts then
-                    // answer the row unmoved.
                     keep_engine_id(&mut facts, &row, maker);
                     row.compare_new_facts(&facts)
                 };
                 match laid {
                     WorkerFactsChange::Unmoved => {
-                        // Equal facts write no row. A row that waits for its connect signal
-                        // still is sent it again under this call's term; a call that waits
-                        // answers the row read behind it, as a registration that wrote does.
                         let (mut row, mut epoch, mut at) = self.published(row)?;
                         if awaits_connect(&row) {
                             self.connect_row(row.id, row.revision, admitted);
@@ -530,8 +413,6 @@ impl MembershipCalls {
                 }
             }
         };
-        // The row's bound holds with its maker: the facts' own was told
-        // where they were read.
         worker_wire::room(&facts, &facts.labels, maker, "spec").map_err(invalid)?;
         if new_life {
             facts.incarnation = self.next_life(admitted).map_err(|why| refused(&why))?;
@@ -553,9 +434,6 @@ impl MembershipCalls {
         Ok(told(REGISTER, by, event, true, epoch, entry.at))
     }
 
-    /// `PatchWorker`, admitted from `by` under the term `leading` reads: the
-    /// labels merged, the overload block replaced when present, under the
-    /// revision the caller read. A patch that changes nothing writes nothing.
     pub(crate) fn patch(
         &self,
         by: &Principal,
@@ -567,8 +445,6 @@ impl MembershipCalls {
         })
     }
 
-    /// The write of [`Self::patch`], in the door's turn, from `maker`,
-    /// under `admitted`, the term the call was admitted under.
     fn relabel(
         &self,
         by: &Principal,
@@ -590,11 +466,6 @@ impl MembershipCalls {
         })
     }
 
-    /// `DeregisterWorker`, admitted from `by` under the term `leading`
-    /// reads, under the revision the caller read. A drain moves the row to
-    /// draining and answers the status change; no lease is counted here, so
-    /// the row leaves by a later call without the flag. A drain of a
-    /// draining row writes nothing and answers the row unmoved.
     pub(crate) fn deregister(
         &self,
         by: &Principal,
@@ -606,9 +477,6 @@ impl MembershipCalls {
         })
     }
 
-    /// The write of [`Self::deregister`], in the door's turn, from `maker`.
-    /// A drain is no exception: it is a write of the row, and it goes
-    /// with the word of `admitted`, the term the call was admitted under.
     fn remove(
         &self,
         by: &Principal,
@@ -630,9 +498,8 @@ impl MembershipCalls {
         })
     }
 
-    /// The row under `id` when `maker` made it and `revision` is the one it
-    /// stands at. The maker is tested first: a caller that did not make the
-    /// row is told so whatever revision it read.
+    /// The maker is tested first: a caller that did not make the row is told so whatever revision
+    /// it read.
     fn guarded(&self, maker: &Registrant, id: u64, revision: u64) -> Result<WorkerRow, Status> {
         let row = self
             .row(WorkerId(id))
@@ -653,13 +520,11 @@ impl MembershipCalls {
     }
 }
 
-/// A `wait_ready` where no handshake ends the wait.
 const NO_HANDSHAKE: Refused = Refused {
     path: "wait_ready",
     why: "no handshake runs in this build: only a worker whose checks are off is ready at once",
 };
 
-/// An add of a URL a row stands under, whoever made the row.
 fn stands(row: &WorkerRow) -> Status {
     Status::already_exists(format!(
         "the URL is registered as worker {:016x} at revision {}",
@@ -667,11 +532,9 @@ fn stands(row: &WorkerRow) -> Status {
     ))
 }
 
-/// A registration of one row for an engine that stands as ranks.
 const AS_RANKS: &str =
     "the worker stands as ranks: a registration states its width, or its ranks are removed first";
 
-/// The host door's refusal as a call's answer and an audit line's words.
 fn refused(refusal: &MembershipWriteRefused) -> Status {
     match refusal {
         MembershipWriteRefused::NotRegistrant(why) => Status::permission_denied(why.as_str()),
@@ -694,7 +557,6 @@ fn refused(refusal: &MembershipWriteRefused) -> Status {
     }
 }
 
-/// What a write made of its row, as its audit line names it, and the row.
 fn made(wrote: MembershipWriteOutcome) -> (&'static str, WorkerId) {
     match wrote {
         MembershipWriteOutcome::Registered(id) => ("registered", id),
@@ -706,10 +568,6 @@ fn made(wrote: MembershipWriteOutcome) -> (&'static str, WorkerId) {
     }
 }
 
-/// A control call that states several ranks keeps the term of the call,
-/// each row as its write left it for the call's answer,
-/// and each write's audit line as it lands. A call refused behind its
-/// first write leaves the lines of the writes that stand.
 struct CallTurn<'a> {
     door: &'a MembershipCalls,
     by: &'a Principal,
@@ -784,11 +642,6 @@ impl Turn for CallTurn<'_> {
 }
 
 impl MembershipCalls {
-    /// The write of a registration that states more than one rank, in the door's turn, from
-    /// `maker`: each rank's row is stated by the call's own rules, then the host door's routine
-    /// ([`lay_ready`]) runs the group's rule, the rows that leave and the writes. The answer tells
-    /// each rank in rank order, then each of the engine's rows that left, under the one place read
-    /// after the call's last write. A call that waits answers each row after its connect signal.
     fn upsert_ranks(
         &self,
         by: &Principal,
@@ -818,12 +671,10 @@ impl MembershipCalls {
             let laid = match (mode, &standing) {
                 (Mode::Replace, None) => return Err(absent()),
                 (_, None) => None,
-                // An add asks its maker of no row: the group's rule says
-                // which standing ranks are the same add's.
                 (Mode::Add, Some(row)) => {
-                    // A probe may have written the engine's id onto a rank
-                    // an add laid before it lost its lead. The same add
-                    // called again is silent of it, and the rank keeps it.
+                    // A probe may have written the engine's id onto a rank an add laid before it
+                    // lost its lead; the same add called again is silent of it, and the rank keeps
+                    // it.
                     keep_engine_id(&mut facts, row, maker);
                     Some((row.id, row.compare_new_facts(&facts)))
                 }
@@ -850,8 +701,6 @@ impl MembershipCalls {
         };
         let fits = |ready: &[Ready]| self.check_registration(admitted, ready);
         let wrote = lay_ready(&turn, maker, mode == Mode::Add, ready, fits).map_err(|refusal| {
-            // An add refused where a rank it states stands names that row,
-            // as a call of one row does.
             match (&refusal, stood.iter().flatten().next()) {
                 (MembershipWriteRefused::Stands, Some(row)) => stands(row),
                 _ => refused(&refusal),
@@ -859,8 +708,6 @@ impl MembershipCalls {
         })?;
         let laid = turn.laid.into_inner();
         let mut entries = laid.iter();
-        // An unchanged rank has no write. Only a waiting call needs to
-        // refresh the health of a rank it wrote.
         for (row, outcome) in stood.iter_mut().zip(&wrote) {
             if !matches!(outcome, MembershipWriteOutcome::Unmoved(_)) {
                 let entry = entries.next().ok_or_else(moved)?;
@@ -898,8 +745,6 @@ impl MembershipCalls {
     }
 }
 
-/// A controller replica's own membership writer: the same calls for the
-/// program's own writers, sharing the turn of its control calls.
 #[cfg_attr(
     not(any(test, feature = "discovery")),
     expect(dead_code, reason = "the replica's discovery owns the door")
@@ -917,8 +762,6 @@ pub(crate) struct ReplicaMembershipWriter {
 impl ReplicaMembershipWriter {
     const REGISTRATION: &str = "worker registration";
 
-    /// Open the host's door with the principal its calls name and the
-    /// replica's read of the leading term.
     pub(crate) fn new(
         door: Arc<MembershipCalls>,
         by: Principal,
@@ -937,17 +780,12 @@ impl ReplicaMembershipWriter {
         asker: Option<&str>,
         write: impl FnOnce(u64) -> Result<T, MembershipWriteRefused>,
     ) -> Result<T, MembershipWriteRefused> {
-        // The door reads the term and makes the write in its own turn, and
-        // writes a refusal's audit line ([`MembershipCalls::writer_call`]).
         self.door
             .writer_call(call, &self.by, asker, || (self.leading)(), write)
     }
 
-    /// The registration's write of `rows`, in the door's turn, under the term read there. `built`
-    /// holds the dialed workers of the rows, one per row in order, or none where the caller states
-    /// facts alone. A row the write registered or gave its URL's next life is sent the connect
-    /// signal under that term, checked or not, as a gateway's registration leaves its worker; a
-    /// host-local (ZMQ) one waits for its handshake. An unmoved or in-place row keeps its status.
+    /// A row the write registered or gave its URL's next life is sent the connect signal, checked
+    /// or not; a host-local (ZMQ) one waits for its handshake.
     fn lay_rows(
         &self,
         maker: &Registrant,
@@ -1088,8 +926,6 @@ impl MembershipWriter for ReplicaMembershipWriter {
         })
     }
 
-    // The controller builds each object from its row: the facts alone. The
-    // built workers say which rows the registration dialed ([`Self::lay_rows`]).
     fn found_rows(
         &self,
         maker: &Registrant,
@@ -1125,10 +961,7 @@ impl MembershipWriter for ReplicaMembershipWriter {
     }
 }
 
-/// The call's answer at `at`, the log's place after the call, and its audit
-/// line: the call, who it was from, the worker, what the call made of it
-/// (`nothing` where it wrote no row: a connect signal has no line of its
-/// own) and that place. Never the URL: it may carry a credential.
+/// Never log the URL: it may carry a credential.
 fn told(
     call: &'static str,
     by: &Principal,

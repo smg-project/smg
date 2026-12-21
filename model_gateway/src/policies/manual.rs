@@ -61,14 +61,10 @@ impl ExecutionBranch {
     }
 }
 
-/// Result of a non-mutating pin probe for a sticky key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PinState {
-    /// A healthy pinned worker exists at this index.
     Pinned(usize),
-    /// An entry exists but none of its candidates are healthy.
     Stale,
-    /// No entry for this key.
     Vacant,
 }
 
@@ -81,8 +77,6 @@ impl RoutingId {
     }
 }
 
-/// `RoutingId` hashes and compares as its string, so the map is read by `&str` and a key is
-/// copied only when inserted.
 impl Borrow<str> for RoutingId {
     fn borrow(&self) -> &str {
         &self.0
@@ -91,9 +85,6 @@ impl Borrow<str> for RoutingId {
 
 const MAX_CANDIDATE_WORKERS: usize = 2;
 
-/// Most keys a routing map holds; a new key in a full map is placed with no pin until idle
-/// eviction frees room. Racing inserts may overshoot by one key per shard
-/// ([`ManualPolicy::admits_new_entry`]).
 const MAX_ROUTING_KEYS: usize = 4_194_304;
 
 #[derive(Debug, Clone)]
@@ -189,18 +180,13 @@ impl ManualPolicy {
         }
     }
 
-    /// Whether the map holds [`MAX_ROUTING_KEYS`]: a read of the kept count.
     fn is_full(&self) -> bool {
         self.entries.load(Ordering::Relaxed) >= MAX_ROUTING_KEYS
     }
 
-    /// Whether a key the map does not hold is recorded; none is once the map holds
-    /// [`MAX_ROUTING_KEYS`]. Moves the count and size gauge here, before the insert. The gauge
-    /// moves by one, not to the count read back: racing inserts could publish in either order
-    /// and nothing rewrites it until the next change. Inserts into different shards racing for
-    /// the last room each take it, so the map may exceed the maximum by one key per shard.
+    /// The gauge moves by one, not to the count read back. Racing inserts into different shards may
+    /// each take the last room, exceeding the maximum by one key per shard.
     fn admits_new_entry(&self) -> bool {
-        // A full map refuses by a read alone; an admitted key writes the count once.
         if self.is_full() {
             return false;
         }
@@ -209,7 +195,6 @@ impl ManualPolicy {
         true
     }
 
-    /// The entry count as kept: what the size gauge shows.
     #[cfg(test)]
     pub(crate) fn entry_count(&self) -> usize {
         self.entries.load(Ordering::Relaxed)
@@ -229,9 +214,7 @@ impl ManualPolicy {
         self.assignment_mode
     }
 
-    /// Probe the pin for `key` without reassigning: the first of its candidates that `eligible`
-    /// admits, by position in `workers`. Refreshes `last_access` when an entry exists, so probing
-    /// counts as use. Allocates nothing.
+    /// Refreshes `last_access` when an entry exists, so probing counts as use.
     pub(crate) fn peek_pin(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -250,9 +233,6 @@ impl ManualPolicy {
         }
     }
 
-    /// Pin `key` to `url` as the primary candidate, keeping the previous primary as bounded
-    /// failover. For delegated assignment and cap-respill, where the pin must follow the latest
-    /// dispatch. Copies `key` only to insert a new entry.
     pub(crate) fn pin_front(&self, key: &str, url: &str) {
         let front = |node: &mut Node| {
             node.candi_worker_urls.retain(|u| u != url);
@@ -285,8 +265,6 @@ impl ManualPolicy {
         }
     }
 
-    /// Assign a worker for `key` via this policy's assignment mode, recording
-    /// the pin exactly like keyed selection does.
     pub(crate) fn assign_pin(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -296,7 +274,6 @@ impl ManualPolicy {
         self.select_by_routing_id(workers, key, healthy_indices)
     }
 
-    /// Raw assignment via this policy's mode, without touching the pin map.
     pub(crate) fn assign_index(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -325,9 +302,7 @@ impl ManualPolicy {
         if let Some(mut entry) = self.routing_map.get_mut(routing_id) {
             return occupied(&mut entry);
         }
-        // A full map records no new key; look up once more first: a pin written since the miss
-        // above is followed. The test under the entry's lock, below, holds for a writer that
-        // found room here and none there.
+        // A full map looks up once more first, so a pin written since the miss above is followed.
         if self.is_full() {
             if let Some(mut entry) = self.routing_map.get_mut(routing_id) {
                 return occupied(&mut entry);
@@ -367,9 +342,7 @@ impl ManualPolicy {
             .or_else(|| extract_routing_key_hint(info.headers))
             .or(info.rid_key);
         if let Some(routing_id) = routing_id {
-            // Single is the common role; route on the bare key to skip the
-            // per-request allocation. PD roles namespace so prefill and decode
-            // stick independently.
+            // PD roles namespace the key so prefill and decode stick independently.
             let (idx, branch) = if info.role == WorkerRole::Single {
                 self.select_by_routing_id(workers, routing_id, &healthy_indices)
             } else {
@@ -410,8 +383,6 @@ impl LoadBalancingPolicy for ManualPolicy {
     }
 }
 
-/// Removes every entry not used within `max_idle` of `now`, lowers the kept count and size gauge
-/// by the number removed, logs if any, and returns that number.
 fn evict_idle(
     routing_map: &DashMap<RoutingId, Node>,
     entries: &AtomicUsize,
@@ -441,9 +412,6 @@ fn evict_idle(
     evicted
 }
 
-/// The first of a pin's candidate URLs that is in `workers` and that
-/// `eligible` admits, by position. A pin holds at most two URLs, each found
-/// by one scan of the pool.
 fn find_healthy_worker(
     urls: &[String],
     workers: &[Arc<dyn Worker>],
@@ -493,8 +461,7 @@ where
     }
     match pick {
         Some((idx, _)) => idx,
-        // Every caller returns early on an empty pool, so a pick always exists;
-        // this index is the invariant's check, not a recovery path.
+        // Every caller returns early on an empty pool, so a pick always exists.
         None => indices[0],
     }
 }

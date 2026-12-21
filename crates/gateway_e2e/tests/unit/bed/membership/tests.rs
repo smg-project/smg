@@ -15,8 +15,11 @@ use serde_json::json;
 
 use super::*;
 use crate::bed::{
+    controller::Controller,
     gateway::Gateway,
-    tests::{bed_of, gateway_of, serving, with_admin, writing},
+    tests::{
+        bed_of, gateway_of, idle_admin, serving, timed_out_behind_an_answer, with_admin, writing,
+    },
     topology::WorkerPlace,
     HOST,
 };
@@ -118,8 +121,7 @@ async fn join_starts_posts_and_waits_for_healthy_and_leave_deletes_until_absent(
     let worker_addr = serving(|_| json!({}));
     let worker_port = port_of(&worker_addr);
     let listener = format!("http:{worker_port}");
-    let admin_addr =
-        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
 
     let registered = Arc::new(AtomicUsize::new(0));
@@ -183,6 +185,7 @@ async fn join_starts_posts_and_waits_for_healthy_and_leave_deletes_until_absent(
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: c, joins: later }").unwrap(),
         ports: (worker_port, admin_port),
+        bootstrap_port: None,
     }];
 
     bed.join_worker("c").await.unwrap();
@@ -193,7 +196,6 @@ async fn join_starts_posts_and_waits_for_healthy_and_leave_deletes_until_absent(
     bed.leave_worker("c").await.unwrap();
     assert_eq!(removed.load(Ordering::SeqCst), 3);
     assert!(!bed.worker("c").unwrap().is_listed());
-    // The worker process stays tracked and running after `leave`.
     assert_eq!(bed.programs.len(), 1);
     bed.all_alive().unwrap();
     bed.stop().await;
@@ -309,7 +311,6 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     .await
     .unwrap();
 
-    // Wait for the first stand-in to append its start line before restarting.
     let worker = bed.workers[0].clone();
     bed.wait_worker(&worker, Instant::now() + START_TIMEOUT)
         .await
@@ -333,7 +334,6 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
         ]
     );
 
-    // Simulate 2 more requests, then restart a second time to catch double-counting.
     count.store(2, Ordering::SeqCst);
     receipts_now
         .lock()
@@ -404,8 +404,7 @@ async fn multi_gateway_join_and_leave_submit_to_every_gateway_before_polling() {
     let worker_addr = serving(|_| json!({}));
     let worker_port = port_of(&worker_addr);
     let listener = format!("http:{worker_port}");
-    let admin_addr =
-        serving(move |_| json!({ "workers": [{ "worker": listener, "requests": 0 }] }));
+    let admin_addr = idle_admin(&listener, 0);
     let admin_port = port_of(&admin_addr);
     let url = format!("http://{HOST}:{worker_port}");
 
@@ -481,6 +480,7 @@ async fn multi_gateway_join_and_leave_submit_to_every_gateway_before_polling() {
     bed.later = vec![WorkerPlace {
         spec: serde_yaml::from_str("{ name: c, joins: later }").unwrap(),
         ports: (worker_port, admin_port),
+        bootstrap_port: None,
     }];
 
     bed.join_worker("c").await.unwrap();
@@ -549,41 +549,41 @@ async fn until_listed_reports_last_row_and_error_on_timeout() {
 
     let mut bed = bed_of(&[]);
     let client = http::client().unwrap();
+    let (unanswered, expired) = ("it last listed: no answer", "timed out waiting for b");
 
-    let err = format!(
-        "{:#}",
-        bed.until_listed(
-            &client,
-            &unhealthy_gw,
-            url,
-            Instant::now() + Duration::from_millis(200),
-            "timed out waiting for b",
-            |_| false,
-        )
-        .await
-        .unwrap_err()
-    );
+    let err = timed_out_behind_an_answer(unanswered, async |deadline| {
+        bed.until_listed(&client, &unhealthy_gw, url, deadline, expired, |_| false)
+            .await
+    })
+    .await;
     assert!(err.contains("\"is_healthy\":false"), "{err}");
     assert!(err.contains("\"status\":\"pending\""), "{err}");
 
-    let err = format!(
-        "{:#}",
-        bed.until_listed(
-            &client,
-            &failing_gw,
-            url,
-            Instant::now() + Duration::from_millis(200),
-            "timed out waiting for b",
-            |_| false,
-        )
-        .await
-        .unwrap_err()
-    );
+    let err = timed_out_behind_an_answer(unanswered, async |deadline| {
+        bed.until_listed(&client, &failing_gw, url, deadline, expired, |_| false)
+            .await
+    })
+    .await;
     assert!(err.contains("HTTP 503"), "{err}");
 
     assert_eq!(last_row(r#"{"workers":[]}"#, url), "absent");
     assert_eq!(last_row("{}", url), "unexpected `{}`");
     assert_eq!(last_row("not json", url), "unexpected `not json`");
+}
+
+fn receipts_page(count: usize) -> String {
+    let records: Vec<Value> = (1..=count)
+        .map(|seq| {
+            json!({
+                "seq": seq,
+                "arrived_unix_ns": seq * 100,
+                "role": null,
+                "request_id": "",
+                "x_request_id": format!("req-{seq}"),
+            })
+        })
+        .collect();
+    json!({ "records": records, "next": count }).to_string()
 }
 
 #[tokio::test]
@@ -629,6 +629,7 @@ async fn restart_fails_without_stopping_worker_when_receipts_do_not_match_receiv
     )
     .await
     .unwrap();
+
     let pid_before = bed
         .programs
         .iter()
@@ -655,4 +656,501 @@ async fn restart_fails_without_stopping_worker_when_receipts_do_not_match_receiv
     assert_eq!(bed.workers[0].prior_received, 0);
     assert!(bed.workers[0].prior_receipts.is_empty());
     bed.stop().await;
+}
+
+#[tokio::test]
+async fn kill_preserves_received_count_and_restart_revives_stopped_worker() {
+    let root = tempfile::tempdir().unwrap();
+    let starts = root.path().join("starts");
+    let count = Arc::new(AtomicUsize::new(4));
+    let worker_addr = serving(|_| json!({}));
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("http:{worker_port}");
+    let admin_count = Arc::clone(&count);
+    let (admin_addr, _) = mock_server(move |first, _| {
+        let n = admin_count.load(Ordering::SeqCst);
+        if first.starts_with("GET /admin/received/") {
+            return ok(&receipts_page(n));
+        }
+        ok(&json!({ "workers": [{ "worker": listener, "requests": n }] }).to_string())
+    });
+    let admin_port = port_of(&admin_addr);
+    let worker_url = format!("http://{HOST}:{worker_port}");
+    let listed_url = worker_url.clone();
+    let gateway_addr = serving(
+        move |_| json!({ "workers": [{ "id": "wid-a", "url": listed_url, "is_healthy": true }] }),
+    );
+    let mock = stand_in(
+        root.path(),
+        "mock",
+        &format!("echo \"$*\" >> '{}'\nexec sleep 60", starts.display()),
+    );
+
+    let mut bed = bed_of(&[("a", &worker_url)]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = mock.clone();
+    with_admin(&mut bed, "a", &admin_addr, &format!("http:{worker_port}"));
+    bed.workers[0].place.ports = (worker_port, admin_port);
+    bed.spawn(
+        "worker-a".to_string(),
+        tokio::process::Command::new(&mock),
+        root.path(),
+    )
+    .await
+    .unwrap();
+
+    bed.kill_worker("a").await.unwrap();
+    assert!(bed.workers[0].is_listed());
+    assert!(!bed.workers[0].alive);
+    assert!(bed.programs.is_empty());
+    bed.all_alive().unwrap();
+
+    count.store(99, Ordering::SeqCst);
+    let client = http::client().unwrap();
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 4);
+    assert_eq!(
+        bed.receipts(&client, &bed.workers[0]).await.unwrap().len(),
+        4
+    );
+
+    count.store(2, Ordering::SeqCst);
+    bed.restart_worker("a").await.unwrap();
+    assert!(bed.workers[0].alive);
+    assert_eq!(bed.programs.len(), 1);
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 6);
+    assert_eq!(
+        bed.receipts(&client, &bed.workers[0]).await.unwrap().len(),
+        6
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn restart_waits_for_stalled_veto_to_clear_before_declaring_recovery() {
+    let url = "grpc://127.0.0.1:41055";
+    let stalled = json!({
+        "workers": [{ "id": "wid-a", "url": url, "is_healthy": true, "stalled": "unreachable" }]
+    })
+    .to_string();
+    let cleared_null = json!({
+        "workers": [{ "id": "wid-a", "url": url, "is_healthy": true, "stalled": null }]
+    })
+    .to_string();
+    let cleared_absent = json!({
+        "workers": [{ "id": "wid-a", "url": url, "is_healthy": true }]
+    })
+    .to_string();
+    assert!(!healthy_row(&stalled, url, None));
+    assert!(healthy_row(&cleared_null, url, None));
+    assert!(healthy_row(&cleared_absent, url, None));
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_port = 41055;
+    let listener = format!("grpc:{worker_port}");
+    let admin_addr = idle_admin(&listener, 0);
+    let admin_port = port_of(&admin_addr);
+    let worker_url = format!("grpc://{HOST}:{worker_port}");
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let gw_polls = Arc::clone(&polls);
+    let gw_url = worker_url.clone();
+    let (gateway_addr, _) = mock_server(move |first, _| {
+        if first.starts_with("GET /readiness ") {
+            return ok("{}");
+        }
+        if first.starts_with("GET /workers ") {
+            let n = gw_polls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return ok(&json!({
+                    "workers": [{ "id": "wid-a", "url": gw_url, "is_healthy": true, "stalled": "unreachable" }]
+                })
+                .to_string());
+            }
+            return ok(&json!({
+                "workers": [{ "id": "wid-a", "url": gw_url, "is_healthy": true }]
+            })
+            .to_string());
+        }
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+
+    let mock = stand_in(root.path(), "mock", "exec sleep 60");
+    let mut bed = bed_of(&[("a", &worker_url)]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = mock.clone();
+    with_admin(&mut bed, "a", &admin_addr, &format!("grpc:{worker_port}"));
+    bed.workers[0].place.spec = serde_yaml::from_str("{ name: a, wire: grpc }").unwrap();
+    bed.workers[0].place.ports = (worker_port, admin_port);
+    bed.workers[0].alive = false;
+
+    bed.restart_worker("a").await.unwrap();
+    assert!(
+        polls.load(Ordering::SeqCst) >= 2,
+        "restart returned on a healthy-but-stalled row"
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn replace_deregisters_restarts_and_requires_new_worker_id() {
+    let root = tempfile::tempdir().unwrap();
+    let count = Arc::new(AtomicUsize::new(3));
+    let worker_addr = serving(|_| json!({}));
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("http:{worker_port}");
+    let admin_count = Arc::clone(&count);
+    let (admin_addr, _) = mock_server(move |first, _| {
+        let n = admin_count.load(Ordering::SeqCst);
+        if first.starts_with("GET /admin/received/") {
+            return ok(&receipts_page(n));
+        }
+        ok(&json!({ "workers": [{ "worker": listener, "requests": n }] }).to_string())
+    });
+    let admin_port = port_of(&admin_addr);
+    let worker_url = format!("http://{HOST}:{worker_port}");
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let gw_phase = Arc::clone(&phase);
+    let gw_url = worker_url.clone();
+    let (gateway_addr, requests) = mock_server(move |first, body| {
+        if first.starts_with("DELETE /workers/wid-1 ") {
+            gw_phase.store(1, Ordering::SeqCst);
+            return "HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                .to_string();
+        }
+        if first.starts_with("POST /workers ") {
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed["url"], gw_url);
+            gw_phase.store(2, Ordering::SeqCst);
+            return "HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                .to_string();
+        }
+        if first.starts_with("GET /workers ") {
+            return match gw_phase.load(Ordering::SeqCst) {
+                0 => ok(&json!({
+                    "workers": [{ "id": "wid-1", "url": gw_url, "is_healthy": true }]
+                })
+                .to_string()),
+                1 => ok(&json!({ "workers": [] }).to_string()),
+                2 => {
+                    gw_phase.store(3, Ordering::SeqCst);
+                    ok(&json!({
+                        "workers": [{ "id": "wid-1", "url": gw_url, "is_healthy": true }]
+                    })
+                    .to_string())
+                }
+                _ => ok(&json!({
+                    "workers": [{ "id": "wid-2", "url": gw_url, "is_healthy": true }]
+                })
+                .to_string()),
+            };
+        }
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+
+    let mock = stand_in(root.path(), "mock", "exec sleep 60");
+    let mut bed = bed_of(&[("a", &worker_url)]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = mock.clone();
+    with_admin(&mut bed, "a", &admin_addr, &format!("http:{worker_port}"));
+    bed.workers[0].place.ports = (worker_port, admin_port);
+    bed.spawn(
+        "worker-a".to_string(),
+        tokio::process::Command::new(&mock),
+        root.path(),
+    )
+    .await
+    .unwrap();
+
+    bed.replace_worker("a").await.unwrap();
+    assert_eq!(phase.load(Ordering::SeqCst), 3);
+    assert!(bed.workers[0].is_listed());
+    assert!(bed.workers[0].alive);
+    assert_eq!(bed.workers[0].prior_before_registration(), 3);
+    assert_eq!(bed.workers[0].prior_receipts.len(), 3);
+    bed.stop().await;
+
+    let verbs: Vec<String> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            line.split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert_eq!(
+        verbs,
+        [
+            "GET /workers",
+            "DELETE /workers/wid-1",
+            "GET /workers",
+            "POST /workers",
+            "GET /workers",
+            "GET /workers",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn controller_join_leave_and_replace_publish_manifest_and_grpc_waits_for_readiness() {
+    let root = tempfile::tempdir().unwrap();
+    let worker_port = 41001;
+    let listener = format!("grpc:{worker_port}");
+    let admin_addr = idle_admin(&listener, 0);
+    let admin_port = port_of(&admin_addr);
+    let url_a = "grpc://127.0.0.1:41000".to_string();
+    let url_b = format!("grpc://{HOST}:{worker_port}");
+
+    let manifest_path = root.path().join("workers.json");
+    let readiness_calls = Arc::new(AtomicUsize::new(0));
+    let id_gen = Arc::new(AtomicUsize::new(1));
+    let last_b_present = Arc::new(AtomicBool::new(false));
+    let gw_manifest = manifest_path.clone();
+    let gw_readiness = Arc::clone(&readiness_calls);
+    let gw_id_gen = Arc::clone(&id_gen);
+    let gw_b_present = Arc::clone(&last_b_present);
+    let gw_url_b = url_b.clone();
+    let (gateway_addr, requests) = mock_server(move |first, _| {
+        if first.starts_with("GET /readiness ") {
+            let n = gw_readiness.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
+            }
+            return ok("{}");
+        }
+        if first.starts_with("GET /workers ") {
+            let text = fs::read_to_string(&gw_manifest)
+                .unwrap_or_else(|_| r#"{"workers":[]}"#.to_string());
+            let manifest: Value = serde_json::from_str(&text).unwrap();
+            let listed = manifest["workers"].as_array().cloned().unwrap_or_default();
+            let has_b = listed.iter().any(|row| row["url"] == gw_url_b);
+            if has_b && !gw_b_present.swap(true, Ordering::SeqCst) {
+                gw_id_gen.fetch_add(1, Ordering::SeqCst);
+            } else if !has_b {
+                gw_b_present.store(false, Ordering::SeqCst);
+            }
+            let b_id = format!("ctl-b-{}", gw_id_gen.load(Ordering::SeqCst));
+            let rows: Vec<Value> = listed
+                .into_iter()
+                .map(|row| {
+                    let u = row["url"].as_str().unwrap().to_string();
+                    let id = if u == gw_url_b {
+                        b_id.clone()
+                    } else {
+                        "ctl-a-1".to_string()
+                    };
+                    json!({ "id": id, "url": u, "is_healthy": true })
+                })
+                .collect();
+            return ok(&json!({ "workers": rows }).to_string());
+        }
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+
+    let mut bed = bed_of(&[("a", &url_a)]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:41999".to_string(),
+        metrics: "http://127.0.0.1:41998/metrics".to_string(),
+    });
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = stand_in(root.path(), "mock", "exec sleep 60");
+    bed.later = vec![WorkerPlace {
+        spec: serde_yaml::from_str("{ name: b, wire: grpc, joins: later }").unwrap(),
+        ports: (worker_port, admin_port),
+        bootstrap_port: None,
+    }];
+
+    bed.join_worker("b").await.unwrap();
+    let after_join: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        after_join["workers"],
+        json!([{ "url": url_a }, { "url": url_b }])
+    );
+    assert!(readiness_calls.load(Ordering::SeqCst) >= 2);
+
+    bed.replace_worker("b").await.unwrap();
+    let after_replace: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        after_replace["workers"],
+        json!([{ "url": url_a }, { "url": url_b }])
+    );
+
+    bed.leave_worker("b").await.unwrap();
+    let after_leave: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(after_leave["workers"], json!([{ "url": url_a }]));
+    bed.stop().await;
+
+    let seen = requests.lock().unwrap();
+    assert!(seen
+        .iter()
+        .all(|line| !line.starts_with("POST ") && !line.starts_with("DELETE ")));
+}
+
+#[tokio::test]
+async fn cancelled_stop_during_reap_keeps_collected_receipts() {
+    use tokio::{sync::Notify, time::timeout};
+
+    use crate::receipts::Receipt;
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = "http:7001";
+    let admin_dead = Arc::new(AtomicBool::new(false));
+    let server_dead = Arc::clone(&admin_dead);
+    let (admin_addr, _) = mock_server(move |first, _| {
+        if server_dead.load(Ordering::SeqCst) {
+            return String::new();
+        }
+        if first.starts_with("GET /admin/received/") {
+            return ok(&receipts_page(2));
+        }
+        ok(&json!({ "workers": [{ "worker": listener, "requests": 2 }] }).to_string())
+    });
+    let mock = stand_in(root.path(), "mock", "exec sleep 60");
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &admin_addr, listener);
+    bed.workers[0].prior_received = 1;
+    bed.workers[0].prior_receipts = vec![Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 50,
+        request_id: String::new(),
+        x_request_id: Some("req-0".to_string()),
+    }];
+    bed.spawn(
+        "worker-a".to_string(),
+        tokio::process::Command::new(&mock),
+        root.path(),
+    )
+    .await
+    .unwrap();
+
+    let reap_entered = Arc::new(Notify::new());
+    bed.before_reap = Some(Arc::clone(&reap_entered));
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            res = bed.kill_worker("a") => panic!("kill_worker finished before reap pause: {res:?}"),
+            () = reap_entered.notified() => {}
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(bed.programs.len(), 1, "cancelled stop left program to reap");
+
+    admin_dead.store(true, Ordering::SeqCst);
+    let client = http::client().unwrap();
+    let (records, status) = bed.collect_receipts(&client).await;
+    let ids: Vec<Option<String>> = records.into_iter().map(|r| r.x_request_id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            Some("req-0".to_string()),
+            Some("req-1".to_string()),
+            Some("req-2".to_string()),
+        ]
+    );
+    status.expect("cancelled stop should not probe dead admin port");
+    assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
+    assert!(!bed.workers[0].alive);
+
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn stop_failure_before_kill_leaves_worker_state_unchanged() {
+    let listener = "http:7001";
+    let (admin_addr, _) = mock_server(move |first, _| {
+        if first.starts_with("GET /admin/received/") {
+            return ok(&receipts_page(2));
+        }
+        ok(&json!({ "workers": [{ "worker": listener, "requests": 2 }] }).to_string())
+    });
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    with_admin(&mut bed, "a", &admin_addr, listener);
+
+    let err = format!("{:#}", bed.kill_worker("a").await.unwrap_err());
+    assert!(err.contains("no running program `worker-a`"), "{err}");
+    assert!(bed.workers[0].alive);
+    assert_eq!(bed.workers[0].prior_received, 0);
+    assert!(bed.workers[0].prior_receipts.is_empty());
+}
+
+#[tokio::test]
+async fn join_worker_posts_role_and_bootstrap_port_for_disaggregated_workers() {
+    let root = tempfile::tempdir().unwrap();
+    let (worker_addr, _) = mock_server(|_, _| ok("OK"));
+    let worker_port = port_of(&worker_addr);
+    let listener = format!("http:{worker_port}");
+    let listener_copy = listener.clone();
+    let (admin_addr, _) = mock_server(move |_, _| {
+        ok(&json!({ "workers": [{ "worker": listener_copy, "requests": 0 }] }).to_string())
+    });
+    let admin_port = port_of(&admin_addr);
+    let url = format!("http://{HOST}:{worker_port}");
+    let url_copy = url.clone();
+    let posted = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let posted_copy = Arc::clone(&posted);
+    let (gateway_addr, _) = mock_server(move |first, body| {
+        if first.starts_with("POST /workers ") {
+            posted_copy
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(body).unwrap());
+            return ok(&json!({ "status": "accepted" }).to_string());
+        }
+        ok(
+            &json!({ "workers": [{ "id": "wid-p2", "url": url_copy, "is_healthy": true }] })
+                .to_string(),
+        )
+    });
+
+    let mut bed = bed_of(&[]);
+    *gateway_of(&mut bed) = gateway_addr;
+    bed.dir = root.path().to_path_buf();
+    bed.paths.mock_worker = stand_in(root.path(), "mock", "exec sleep 60");
+    bed.later = vec![
+        WorkerPlace {
+            spec: serde_yaml::from_str("{ name: p2, role: prefill, joins: later }").unwrap(),
+            ports: (worker_port, admin_port),
+            bootstrap_port: Some(8999),
+        },
+        WorkerPlace {
+            spec: serde_yaml::from_str("{ name: d2, role: decode, joins: later }").unwrap(),
+            ports: (worker_port, admin_port),
+            bootstrap_port: None,
+        },
+    ];
+
+    bed.join_worker("p2").await.unwrap();
+    bed.join_worker("d2").await.unwrap();
+    bed.stop().await;
+
+    let bodies = posted.lock().unwrap();
+    assert_eq!(
+        *bodies,
+        vec![
+            json!({
+                "url": url,
+                "worker_type": "prefill",
+                "bootstrap_port": 8999,
+            }),
+            json!({
+                "url": url,
+                "worker_type": "decode",
+            }),
+        ]
+    );
 }

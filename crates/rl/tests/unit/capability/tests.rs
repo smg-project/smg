@@ -72,11 +72,8 @@ fn partial_override_keeps_static_rest() {
     assert_eq!(c.pause_modes, ["abort", "retract", "in_place"]);
 }
 
-/// The fallback for TokenSpeed builds that predate advertisement. `keep`
-/// is absent on purpose: pre-advertisement builds cannot reach it over
-/// HTTP, and an advertising engine overrides this row anyway. `disk` and
-/// `tensor` are absent too: the scheduler has no receive path for
-/// either, only the trainer-driven NCCL broadcast (`distributed`) works.
+/// `keep` is absent because pre-advertisement builds cannot reach it over HTTP; `disk` and `tensor`
+/// are absent because the scheduler has no receive path for them, only `distributed` works.
 #[test]
 fn tokenspeed_static_row() {
     let t = capabilities_for(RuntimeType::TokenSpeed, &HashMap::new());

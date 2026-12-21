@@ -1,8 +1,3 @@
-//! Where a lease lives and the identity a replica holds it under: an identity
-//! and its address, a lease's place, the process's own place, a lease client's
-//! timeouts and its one try, a refused call that comes back inside the renew
-//! deadline, and a lease file before its first step.
-
 use super::*;
 
 #[test]
@@ -92,8 +87,6 @@ async fn the_process_place_makes_an_elector_alone_that_leads_at_its_take() {
     assert_eq!(term, alone.highest_term());
 }
 
-/// What the client library gives a client by itself is read first, so a
-/// release that moves its retry's default again fails here.
 #[cfg(feature = "kubernetes")]
 #[test]
 fn a_lease_clients_round_trip_is_bounded_by_the_renew_deadline_and_made_once() {
@@ -109,10 +102,8 @@ fn a_lease_clients_round_trip_is_bounded_by_the_renew_deadline_and_made_once() {
     assert!(!lease.default_retry);
 }
 
-/// The API server here refuses every call with 503 and names an hour to
-/// wait. The refusal comes back inside the renew deadline, after one
-/// call: the client library's own retry would hold the election thread
-/// behind that call for the hour.
+/// The server names an hour to wait: the client library's own retry would hold the election thread
+/// for that hour.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lease_call_the_api_server_refuses_comes_back_inside_the_renew_deadline() {
@@ -147,8 +138,7 @@ async fn a_lease_call_the_api_server_refuses_comes_back_inside_the_renew_deadlin
     let mut lease =
         super::super::kubernetes_lease(inferred, Some("policy"), "smg-policy", deadline)
             .expect("a client of the server");
-    // The election's thread is no runtime worker: a call blocks its
-    // thread on the runtime.
+    // The election's thread is no runtime worker: a call blocks its thread on the runtime.
     let read = tokio::task::spawn_blocking(move || lease.read());
     let refused = tokio::time::timeout(deadline, read)
         .await
@@ -189,7 +179,6 @@ async fn a_lease_file_needs_its_directory_and_writes_nothing_before_the_first_st
     assert!(!opened.is_holder());
     assert!(!lease.exists(), "nothing is written before the first step");
 
-    // A file named without a directory lives where the process runs.
     let alone = PathBuf::from("a-lease-named-without-a-directory");
     let opened = elector(&at(alone.clone()), candidate)
         .await

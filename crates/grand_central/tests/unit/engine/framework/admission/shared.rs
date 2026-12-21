@@ -1,8 +1,3 @@
-//! The cases of a host's share of a load limit: the share stands on each
-//! worker by itself. A load limit keeps the host's own sends in what a
-//! worker holds apart, and they stay on the host's side of the share's rule
-//! across that worker's restate.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -31,8 +26,6 @@ use crate::{
 };
 
 impl Room {
-    /// The end of one send of `tokens` tokens to `worker`, made at `sent`,
-    /// told to `tally` as the engine tells a request's end to a count.
     pub(super) fn end(&self, tally: &DispatchCredit, worker: usize, tokens: u32, sent: Instant) {
         let lease = Lease {
             issued_micros: self.clock.micros(sent),
@@ -42,9 +35,6 @@ impl Room {
         tally.send_ended(0, (self.ids[worker], 0), &lease, Side::Single, 0);
     }
 
-    /// What the room's first load limit held of `worker` at that worker's
-    /// last restate: its load with the host's own sends in it, and what
-    /// the worker can hold.
     fn stated(&self, worker: usize) -> ((f64, f64), f64) {
         let picked = (self.ids[worker], 0);
         let member = self.admitted.member_of(&self.load_limits, 0, picked);
@@ -52,9 +42,6 @@ impl Room {
         member.load.stated[0].read()
     }
 
-    /// One request of `tokens` tokens takes its turn and is sent to
-    /// `worker` at `at`, as a placing call does: whether the turn stood.
-    /// A request that does not pass is sent nowhere.
     pub(super) fn placed(
         &self,
         tally: &DispatchCredit,
@@ -71,10 +58,6 @@ impl Room {
     }
 }
 
-/// A room of two workers, twelve each, under a host that keeps `share`
-/// of a load limit. Its load limit reads the workers' queues and this
-/// host's sends, with the count the load limit reads. Its list was asked
-/// at `start`, under reports that state nothing.
 fn sharing(share: f64, start: Instant) -> (Room, Arc<DispatchCredit>) {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
@@ -111,7 +94,6 @@ fn a_restate_states_the_hosts_own_sends_beside_what_its_workers_hold() {
         [((2.0, 2.0), 12.0), ((1.0, 1.0), 12.0)],
         "each worker holds its own sends, each the host's own"
     );
-    // The first worker's report states its two sends.
     let later = sent + Duration::from_secs(1);
     let loads = room.loads_each(&[(0, 2, later), (1, 0, start)]);
     room.admitted.reported(&loads, &room.clock, later);
@@ -184,7 +166,6 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
         !room.load_limits.candidate(part),
         "and a look says what the turn says"
     );
-    // Two of the first worker's sends end.
     room.end(&tally, 0, 0, sent);
     room.end(&tally, 0, 0, sent);
     assert!(
@@ -194,9 +175,6 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
     room.admitted.swept(&room.clock, sent);
     assert_eq!(room.first(), (4.0, 24.0, 2));
     assert_eq!(room.stated(0), ((1.0, 1.0), 12.0));
-    // A quarter of the first worker's eleven, less three quarters of the
-    // one that is out, is two: the worker takes two more, and no third.
-    // The second worker stands at its share all along.
     for at in 0..2 {
         assert!(
             room.placed(&tally, 0, 0, sent),
@@ -204,7 +182,6 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
         );
     }
     assert!(!room.load_limits.book(part, FIRST), "and no third");
-    // Each worker's report states its sends: three requests wait on each.
     let later = sent + Duration::from_secs(1);
     let loads = room.loads(&[(0, 3), (1, 3)], later);
     room.admitted.reported(&loads, &room.clock, later);
@@ -213,8 +190,7 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
         [((3.0, 0.0), 12.0); 2],
         "the reports hold the six, and none of the host's is out"
     );
-    // A quarter of a worker's nine is 2.25: two requests stand inside it,
-    // and the third reaches it.
+    // A quarter of a worker's nine is 2.25: two requests stand inside it, and the third reaches it.
     for at in 0..6 {
         assert!(
             room.placed(&tally, at % 2, 0, later),
@@ -275,10 +251,6 @@ fn a_worker_that_is_counted_no_more_takes_its_own_sends_with_it() {
     );
 }
 
-/// A room of one worker whose load limit holds 1,000 and reopens at 900,
-/// under a host that keeps `share` of it. The load limit reads the
-/// worker's queue and the tokens of this host's sends. The worker's report
-/// states `reports` at `start`.
 fn of_a_thousand(share: f64, reports: i32, start: Instant) -> (Room, Arc<DispatchCredit>) {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let terms = [(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)];
@@ -296,7 +268,6 @@ fn of_a_thousand(share: f64, reports: i32, start: Instant) -> (Room, Arc<Dispatc
     (room, tally)
 }
 
-/// A part of `tokens` tokens.
 const fn sized(tokens: u32) -> Part {
     Part {
         tokens,
@@ -304,9 +275,6 @@ const fn sized(tokens: u32) -> Part {
     }
 }
 
-/// What the two roads say of a request of the top level now: the turn,
-/// which counts itself and is judged behind its count, and the look, which
-/// writes no count. A turn that stands is given back.
 fn both(load_limits: &LoadLimits) -> [bool; 2] {
     let part = sized(1);
     let looked = load_limits.candidate(part);
@@ -321,8 +289,6 @@ fn both(load_limits: &LoadLimits) -> [bool; 2] {
 fn a_hosts_own_sends_in_what_the_workers_hold_stand_beside_its_other_parts() {
     let start = Instant::now();
     let later = start + Duration::from_secs(1);
-    // What the report states, the host's send that a restate moved into
-    // what its worker holds, its sends since, and whether a request passes.
     let rows = [
         (300, 100, 0, true),
         (300, 100, 74, true),
@@ -348,8 +314,6 @@ fn a_hosts_own_sends_in_what_the_workers_hold_stand_beside_its_other_parts() {
 #[test]
 fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
     let start = Instant::now();
-    // The tokens of the host's sends, whether a starved ticket asks, and
-    // whether its request passes.
     let rows = [
         (199, false, true),
         (200, false, false),
@@ -359,8 +323,8 @@ fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
     for (others, starved, passes) in rows {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let entry = BandTerms {
-            bands: (-10, -1),
-            reserved_share: 0.2,
+            bands: (-100, -11),
+            limit_percent: 80,
             ..BandTerms::default()
         };
         let hold = Hold {
@@ -401,8 +365,6 @@ fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
 #[test]
 fn hosts_on_one_report_each_place_their_share_and_one_part_more() {
     let start = Instant::now();
-    // The hosts, the share of each, a request's tokens, how many requests
-    // each host places, and the tokens they place together.
     let rows = [
         (4, 0.25, 100, 3, 1200),
         (2, 0.5, 100, 5, 1000),
@@ -621,5 +583,119 @@ fn a_host_over_its_share_books_no_part_that_its_look_refuses() {
         assert!(room.pick(1, 0, sized(1)), "{a_token}: one part");
         let second = both(load_limits);
         assert_eq!(second, [false; 2], "{a_token}: and no second");
+    }
+}
+
+#[test]
+fn resized_dispatch_behind_an_ended_send_is_not_double_counted() {
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 90,
+        ..load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally))
+    };
+    let room = room_holding(putting_out(), |_| vec![rule], 1);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let t1 = start + Duration::from_secs(1);
+    room.send(&tally, 0, 10, t1);
+    room.end(&tally, 0, 10, t1);
+    room.admitted.ended_on((room.ids[0], 0));
+    assert_eq!(both(&room.load_limits), [true, true]);
+
+    assert!(room.pick(1, 0, sized(100)));
+    assert_eq!(both(&room.load_limits), [false, false]);
+
+    let t2 = t1 + Duration::from_secs(1);
+    let lease = Lease {
+        issued_micros: room.clock.micros(t2),
+        tokens: 60,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    assert!(room.admitted.sent_booked(
+        (0, Key::Seed(1)),
+        (FIRST, false),
+        (room.ids[0], 0),
+        (sized(60), None)
+    ));
+    assert_eq!(
+        both(&room.load_limits),
+        [true, true],
+        "resized 60-token dispatch must reopen a 100-token limit"
+    );
+}
+
+#[test]
+fn end_racing_a_restate_that_sets_first_overload_mark_clears_it() {
+    use std::rc::Rc;
+
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(
+        &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+        2.0,
+        Some(&tally),
+    );
+    let room = Rc::new(room_holding(putting_out(), |_| vec![rule], 1));
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let sent_at = start + Duration::from_secs(1);
+    room.send(&tally, 0, 1, sent_at);
+    assert_eq!(both(&room.load_limits), [true, true]);
+
+    let inside = Rc::clone(&room);
+    let tally_in = Arc::clone(&tally);
+    let mut fired = false;
+    super::between(move || {
+        if !fired {
+            fired = true;
+            inside.end(&tally_in, 0, 1, sent_at);
+            inside.admitted.ended_on((inside.ids[0], 0));
+        }
+    });
+    let report_at = start + Duration::from_millis(500);
+    room.admitted
+        .reported(&room.loads(&[(0, 1)], report_at), &room.clock, sent_at);
+    super::between(|| {});
+    assert_eq!(
+        both(&room.load_limits),
+        [true, true],
+        "send ended before restate published the first overload mark must clear it"
+    );
+}
+
+#[test]
+fn ending_a_large_send_preserves_the_exact_reported_load_at_the_reopen_mark() {
+    for (weight, open) in [(99.000_000_01, false), (99.0, true)] {
+        let start = Instant::now();
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = LoadLimitRule {
+            reopen: 99,
+            ..load_limit(
+                &[(QUEUED, weight), (CostTerm::SentTokens, 1.0)],
+                100.0,
+                Some(&tally),
+            )
+        };
+        let room = room_holding(putting_out(), |_| vec![rule], 1);
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        let at = start + Duration::from_secs(1);
+        let sent = at + Duration::from_secs(1);
+        let tokens = 1 << 27;
+        room.send(&tally, 0, tokens, sent);
+        room.admitted
+            .reported(&room.loads(&[(0, 1)], at), &room.clock, sent);
+        assert_eq!(both(&room.load_limits), [false, false]);
+
+        room.end(&tally, 0, tokens, sent);
+        room.admitted.ended_on((room.ids[0], 0));
+        assert_eq!(
+            both(&room.load_limits),
+            [open; 2],
+            "reported weight {weight} after ending {tokens} tokens"
+        );
     }
 }

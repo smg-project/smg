@@ -1,29 +1,10 @@
-//! GLM 4.5 and 4.6: reasoning between `<think>` and `</think>`, each call between `<tool_call>`
-//! and `</tool_call>` as its name and keyed arguments (`<arg_key>`, `<arg_value>`), typed by the
-//! request's tools, with the template's newline after the name, after each `</arg_key>` and after
-//! each `</arg_value>`. Everything else is content. A turn opens with `<|assistant|>`, so the
-//! prompt's replay starts there, and the model writes its own `<think>`: the template puts
-//! `\n<think></think>` into the prompt only when the request turns thinking off. Recorded as
-//! `glm-4.6` (zai-org/GLM-4.6). GLM 4.7 and later write the tags with nothing between them and
-//! open the thought in the prompt ([`glm()`](super::glm())); Ling writes the newline before the
-//! close instead of after each pair, under its own turn opener ([`ling()`](super::ling()));
-//! LongCat writes these newlines under `longcat_`-prefixed markers, each call bare after the
-//! content ([`longcat()`](super::longcat())).
-//!
-//! The table carries the one part of its chat template's layout the tags write: after the
-//! thought's close the template writes a newline before the content or the first call
-//! (`</think>\n<tool_call>`), so a forced call written where the close left the engine begins on
-//! its own line, as the template writes it, and the call's marker is not the grammar's first text
-//! ([`Format::grammar_for`]). The thought the model opens and closes itself: a `<tool_call>`
-//! inside it is thought text, as the template reads it.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! GLM 4.5 and 4.6: the model writes its own `<think>`, as the template puts `\n<think></think>`
+//! into the prompt only when thinking is off; the template writes a newline after `</think>`.
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::keyed,
 };
 
-/// The GLM 4.5 and 4.6 table.
 pub fn glm4() -> Format {
     Format::new("glm4")
         .terminal("think_open", "<think>")
@@ -59,7 +40,6 @@ mod tests {
         Declared, EngineFinish,
     };
 
-    /// The recorded tool and one without parameters, as a request lists them.
     fn tools() -> Vec<Tool> {
         let tool = |name: &str, parameters: serde_json::Value| Tool {
             tool_type: "function".to_string(),
@@ -87,16 +67,10 @@ mod tests {
         Declared::of(&tools()[..1])
     }
 
-    /// The generation prompt's tail when the request leaves thinking on: the turn opened, and
-    /// nothing more; the model writes the thought.
     const PROMPT: &str = "<|assistant|>";
 
-    /// The generation prompt's tail when the request turns thinking off: the template closes an
-    /// empty thought on its own line.
     const PROMPT_THINKING_OFF: &str = "<|assistant|>\n<think></think>";
 
-    /// An output as the template renders a turn: the thought, then one call with a string and an
-    /// object, each tag on its own line.
     const OUTPUT: &str = concat!(
         "\n<think>The user wants a latte, large and hot.</think>\n<tool_call>ChaDri_change_drink\n",
         "<arg_key>drink_id</arg_key>\n<arg_value>latte</arg_value>\n",
@@ -112,8 +86,6 @@ mod tests {
     fn a_rendered_turn_gives_its_thought_and_its_call_typed_by_the_tools_and_every_byte() {
         let events = run(PROMPT, &[OUTPUT]);
         assert_eq!(bytes(&events), OUTPUT);
-        // The newline before the thought is the template's spacing, held until the thought's
-        // open showed no text followed it, and dropped; the markers are wrappers.
         assert_eq!(
             events[..3],
             [
@@ -131,8 +103,6 @@ mod tests {
                 Event::Reasoning(Text::uncounted("The user wants a latte, large and hot.")),
                 dropped("</think>"),
                 Event::ReasoningEnd,
-                // The newline between the thought and the call is the template's spacing,
-                // held until the call's opener came and dropped.
                 Event::Dropped {
                     text: Text::uncounted("\n"),
                     why: DropReason::Whitespace,
@@ -144,7 +114,6 @@ mod tests {
             &events[8],
             Event::ToolCallStart { index: 0, name, .. } if name == "ChaDri_change_drink"
         ));
-        // The newlines between the tags are the template's, taken as wrappers, not as values.
         assert_eq!(
             arguments_of(&events, 0),
             r#"{"drink_id": "latte", "new_preferences": {"size": "large", "temperature": "hot"}}"#
@@ -181,9 +150,8 @@ mod tests {
         );
         let events = run(PROMPT, &[output]);
         assert_eq!(bytes(&events), output);
-        // The template's newlines around the words ride in the content stream (bellwether #17);
-        // the newline before the thought, with no text after it in its stay, and the one between
-        // the calls are the template's spacing, dropped.
+        // The template's newlines around the words ride in the content stream; the newline before
+        // the thought and the one between the calls are the template's spacing, dropped.
         assert_eq!(content(&events), "\nTwo drinks.\n");
         // A declared string keeps the digits as text.
         assert_eq!(arguments_of(&events, 0), r#"{"drink_id": "123"}"#);
@@ -216,7 +184,6 @@ mod tests {
         glm4().validate().expect("a sound table");
     }
 
-    /// The tool of a recorded case: a question answered through one string parameter.
     fn answer_tool() -> Vec<Tool> {
         vec![Tool {
             tool_type: "function".to_string(),
@@ -234,25 +201,17 @@ mod tests {
         }]
     }
 
-    /// A recorded shape: the model answers through the string parameter and ends its output
-    /// with its own end-of-box marker, a newline and the end of the stream, writing neither
-    /// `</arg_value>` nor `</tool_call>`.
     const OPEN_AT_THE_STOP: &str = concat!(
         "\n<think></think>\n<tool_call>answer_string\n<arg_key>answer</arg_key>\n",
         "<arg_value>Logistic regression is a statistical method for a binary outcome.",
         "<|end_of_box|>\n"
     );
 
-    /// The value of that shape, whole: every byte the model wrote between the tag and its end.
     const ANSWER: &str =
         "Logistic regression is a statistical method for a binary outcome.<|end_of_box|>\n";
 
     #[test]
     fn a_string_value_the_model_leaves_open_at_its_own_end_is_closed_there_and_said() {
-        // Whole, one character at a time and at every two-way cut: the call carries the value
-        // with every byte of the model's text, its arguments one JSON object under `stop` with
-        // one call, which a client reading `tool_calls` parses; the one `Malformed` event of no
-        // bytes says the stop closed the string, right before the closing quote.
         let run = |pieces: &[&str]| {
             drive(
                 &mut Engine::new(glm4(), Declared::of(&answer_tool())),
@@ -292,10 +251,6 @@ mod tests {
         assert_eq!(bytes(&events), OPEN_AT_THE_STOP);
     }
 
-    /// The same shape as the live stream carries it: the model ends the value with its end-of-box
-    /// marker and a newline, skips `</arg_value>` alone, writes `</tool_call>`, and then its
-    /// turn's stop token, which the engine hides and reports as a stop. The closing marker, not
-    /// the stop, ends the call with the string open.
     const OPEN_AT_THE_MARKER: &str = concat!(
         "\n<think></think>\n<tool_call>answer_string\n<arg_key>answer</arg_key>\n",
         "<arg_value>Logistic regression is a statistical method for a binary outcome.",
@@ -304,12 +259,6 @@ mod tests {
 
     #[test]
     fn a_string_value_the_model_leaves_open_at_the_calls_closing_marker_is_closed_there_and_said() {
-        // Whole, one character at a time, at every two-way cut, and one piece per token at the
-        // end as the stream carries it (the text, the box marker, the newline, the marker): the
-        // call carries the value with every byte of the model's text, its arguments one JSON
-        // object under `stop` with one call, which a client reading `tool_calls` parses; the one
-        // `Malformed` event of no bytes says the marker closed the string, right before the
-        // closing quote; the marker's bytes are the call's end.
         let run = |pieces: &[&str]| {
             drive(
                 &mut Engine::new(glm4(), Declared::of(&answer_tool())),
@@ -361,8 +310,6 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(bytes(&events), as_streamed.concat());
-        // Cut by the token limit after the marker: the marker closed the call before the cut, so
-        // the arguments are the same whole object, and the engine's finish is kept.
         let cut = drive_to(
             &mut Engine::new(glm4(), Declared::of(&answer_tool())),
             PROMPT,
@@ -379,9 +326,6 @@ mod tests {
 
     #[test]
     fn the_same_value_cut_by_the_token_limit_stays_open_and_says_so() {
-        // The twin under `length`: the prefix as written, no closing quote and no brace, the
-        // one `Malformed { UnterminatedRegion }` event; whole, one character at a time and at
-        // every two-way cut.
         let run = |pieces: &[&str]| {
             drive_to(
                 &mut Engine::new(glm4(), Declared::of(&answer_tool())),
@@ -407,12 +351,6 @@ mod tests {
 
     #[test]
     fn a_call_the_token_limit_cut_inside_an_object_keeps_it_in_its_arguments() {
-        // The report's shape under `length`: the string whole, the object cut inside a nested
-        // string. The arguments are the prefix as written, the cut member's key and bytes
-        // included (before this the member left the call as a failed call's bytes and the
-        // arguments stopped at the string), no closing quote and no brace, the one `Malformed {
-        // UnterminatedRegion }` event of no bytes, nothing dropped as a failed call; whole, one
-        // character at a time and at every two-way cut.
         let output = concat!(
             "\n<think></think>\n<tool_call>ChaDri_change_drink\n",
             "<arg_key>drink_id</arg_key>\n<arg_value>latte</arg_value>\n",
@@ -457,9 +395,6 @@ mod tests {
 
     #[test]
     fn a_call_the_model_leaves_open_between_its_pairs_at_its_own_end_is_closed_there_and_said() {
-        // The sibling shape: the second call's last value closed, then the end of the output
-        // with no `</tool_call>`. Both calls read whole, the second's object closed at the stop,
-        // and the one word says so.
         let output = concat!(
             "\n<think></think>\n<tool_call>ChaDri_change_drink\n",
             "<arg_key>drink_id</arg_key>\n<arg_value>latte</arg_value>\n</tool_call>\n",
@@ -488,7 +423,6 @@ mod tests {
             malformed(&run(PROMPT, &[output])),
             [(String::new(), MalformedReason::OpenAtTheStop)]
         );
-        // Cut by the token limit, the second call stays open, as before.
         let cut = drive_to(
             &mut Engine::new(glm4(), declared()),
             PROMPT,
@@ -502,16 +436,13 @@ mod tests {
         );
     }
 
-    /// One call as the tag writes it after the thought's close, and as the template renders one.
     const FORCED_CALL: &str = "<tool_call>ChaDri_change_drink\n<arg_key>drink_id</arg_key>\n\
                                <arg_value>latte</arg_value>\n</tool_call>";
 
     #[test]
     fn a_prompt_with_thinking_off_ends_with_the_bare_close_and_the_newline_stays_the_tags() {
-        // The thinking-off prompt closes an empty thought without the newline the template writes
-        // after the close before the content or a call, so the prompt has not written it: a
-        // forced call written after the gate of the engine's reasoning parser still begins with
-        // it, as with the thought left to the model.
+        // The thinking-off prompt closes the empty thought without the newline the template writes
+        // after the close, so a forced call still begins with it.
         use crate::grammar::{GrammarStart, Options};
         let format = glm4();
         assert!(!format.thought_closed(PROMPT_THINKING_OFF));
@@ -537,11 +468,6 @@ mod tests {
 
     #[test]
     fn a_forced_call_after_the_thoughts_close_begins_with_the_templates_newline() {
-        // The GLM 4.5 and 4.6 templates write a newline after the thought's close before the
-        // content or the first call, and the table carries that part of its layout: where the
-        // grammar starts after the close, the calls' tag begins with it, so the call's marker is
-        // not the grammar's first text; with the thought closed, at the first token or where the
-        // engine does not say, the calls at once, as before.
         a_forced_tag_begins_with_the_templates_text(
             &glm4(),
             &tools(),
@@ -554,10 +480,6 @@ mod tests {
     #[test]
     fn a_forced_call_written_after_the_thoughts_close_reads_as_the_call_with_the_rehearsal_as_thought(
     ) {
-        // The tag's shape on an engine whose grammar starts after the thought's close: the thought
-        // with the call's format rehearsed inside it, its close, the template's newline and the
-        // call. The rehearsal is thought text, the newline the template's spacing, the call the
-        // call; whole, one character at a time and at every cut.
         let rehearsed = format!("The user wants a latte. The format is {FORCED_CALL}. So:");
         let output = format!("<think>{rehearsed}</think>\n{FORCED_CALL}");
         assert_eq!(
@@ -576,12 +498,6 @@ mod tests {
 
     #[test]
     fn a_call_marker_inside_the_thought_stays_thought_text() {
-        // An engine whose reasoning gate took the rehearsed marker for the thought's end and
-        // started a forced call there wrote the call inside the thought, the output ending there;
-        // the table reads it as the template does: thought text, no call, `stop`. The tag no
-        // longer lets such an engine start there (its first text after the close is the
-        // template's newline, not the marker); the reading is pinned here, whole, one character
-        // at a time and at every cut.
         let thought = format!("The user wants a latte. The format is {FORCED_CALL}");
         let output = format!("<think>{thought}");
         assert_eq!(

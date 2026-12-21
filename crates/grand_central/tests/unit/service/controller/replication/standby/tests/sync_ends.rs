@@ -1,6 +1,3 @@
-//! A standby loses its sync as soon as something shows it behind its leader
-//! or the lease names another take; a stream that only ends keeps it.
-
 use std::{
     future::Future,
     pin::pin,
@@ -268,7 +265,6 @@ async fn a_first_frame_delayed_past_a_retake_must_identify_the_new_acquisition()
                 lag.tell(Some((&take(&held.holder, stamp), term)));
                 opened.says(frame).await;
                 let ack = opened.frame().await;
-                // A revoked take's batch is neither written nor acknowledged.
                 assert_eq!(
                     matches!(ack, Some(Frame::Ack(_))),
                     current,
@@ -452,7 +448,6 @@ async fn a_new_streams_first_batch_behind_the_head_ends_the_kept_frame() {
     assert!(lag.heard().is_some());
 }
 
-/// The three fields of a take can be absent together only on an older stream.
 #[tokio::test]
 async fn a_frame_states_one_whole_take_or_none_for_the_entire_stream() {
     for mask in 0..8 {
@@ -632,7 +627,6 @@ async fn a_standby_inside_a_restore_waits_two_renew_periods_more_for_a_silent_le
     assert_eq!(ended.next, Next::Wait);
 }
 
-/// Taking over synced over a leader's row proves the list; halting on an unread event leaves it unproven.
 #[tokio::test]
 async fn a_standby_halted_on_an_unread_event_takes_the_lead_with_an_unproven_list() {
     for unread in [false, true] {
@@ -758,7 +752,6 @@ fn a_standby_that_forgets_sync_during_the_lease_write_takes_with_an_unproven_lis
     let mut b = Elector::new(Box::new(backend), "b@127.0.0.1:2", settings).expect("valid settings");
     elect_synced_first(&mut b, &lag);
 
-    // Observe the leader holding the lease so lag records its take, then the leader releases.
     assert!(matches!(
         b.tick(opened).expect("follow leader"),
         TickOutcome::Following { term: 1, .. }
@@ -766,7 +759,6 @@ fn a_standby_that_forgets_sync_during_the_lease_write_takes_with_an_unproven_lis
     assert!(lag.synced(opened));
     assert!(a.release().expect("leader releases"));
 
-    // First look observes the leader's release while the standby is still synced.
     let saw = opened + Duration::from_secs(1);
     let first = b
         .tick_with_readiness(saw, false, |term, synced| taken(&store, term, synced))
@@ -893,7 +885,6 @@ fn a_reset_stream_keeps_the_frame_and_an_unread_message_does_not() {
     assert!(!unread_message(&Status::unavailable("gone")));
 }
 
-/// Copies are judged once they land ([`Follower::at_head`]), never as their batch arrives.
 #[test]
 fn a_batch_of_copies_keeps_the_frame_and_a_batch_of_another_take_ends_it() {
     let (ours, other) = (take("leader", 11), take("other", 11));

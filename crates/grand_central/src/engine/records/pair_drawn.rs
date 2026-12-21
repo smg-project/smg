@@ -1,5 +1,3 @@
-//! Pair decisions by draw use both lists' fixed rows and the same row writer as single draws.
-
 use std::sync::{atomic::Ordering, Arc};
 
 use smg_worker::{identity::basic::Worker, runtime::published_word};
@@ -16,7 +14,6 @@ use crate::engine::{
 /// repeat attempts on that prefill list to ten per second, except for draws in flight.
 const NO_DRAW_BEHIND_A_REFUSAL_MICROS: u64 = 100_000;
 
-/// The stamp asks the host whether it admits a drawn place.
 type DrawnWorkers<'a> = (
     &'a [Arc<dyn Worker>],
     &'a Live<'a>,
@@ -24,7 +21,6 @@ type DrawnWorkers<'a> = (
 );
 
 impl PoolRecords {
-    /// Keeps the later deadline if a failed draw met a refusal at a gate its side tests.
     pub(crate) fn refused_draw(&self, fallback: &PairFallback, now_micros: u64) {
         if matches!(fallback, PairFallback::GateRefused) {
             let until = now_micros.saturating_add(NO_DRAW_BEHIND_A_REFUSAL_MICROS);
@@ -33,12 +29,7 @@ impl PoolRecords {
         }
     }
 
-    /// After [`Engine::pairs_drawn`], check eligibility with [`Engine::pairs_drawn_over`]
-    /// before checking the prefill pause against the request's timestamp. A quiet list may
-    /// still pay for a failed draw on every request. A false result leaves the whole pass
-    /// unchanged and writes no shared state.
-    ///
-    /// Keep this out of line so the caller's stamp loop can stay in registers.
+    /// A false result leaves the whole pass unchanged and writes no shared state.
     #[cfg(feature = "in-process")]
     #[inline(never)]
     pub(crate) fn pair_drawn_now(
@@ -53,10 +44,8 @@ impl PoolRecords {
             && facts.now_micros >= prefills.no_draw_before.load(Ordering::Relaxed)
     }
 
-    /// The caller must check classes via [`Self::pair_drawn_now`] and rule out constraints
-    /// beyond the two lists. Each draw writes only the rows it names. Read the decision only
-    /// on success. On failure the whole pass needs to know whether either side retried a rank,
-    /// even if no gate was asked.
+    /// The caller must check classes via [`Self::pair_drawn_now`] and rule out constraints beyond
+    /// the two lists; read the decision only on success.
     #[cfg(feature = "in-process")]
     pub(crate) fn decide_pair_drawn<'a>(
         engine: &Engine,
@@ -75,10 +64,7 @@ impl PoolRecords {
         }
     }
 
-    /// At rest, the draw must match the whole pass. The rest test checked both lists, so
-    /// writers need no list states and drawn rows carry no worker veto. When reading records
-    /// in full, check both lists before calling the host. In either case the call may change
-    /// availability, so recheck both lists before accepting the pick.
+    /// The host call may change availability, so recheck both lists before accepting the pick.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     fn pair_drawn_in<'a, const RESTS: bool>(
@@ -125,8 +111,6 @@ impl PoolRecords {
                 Singly::new(decodes, decode_workers, decode_live),
             )
         };
-        // Check eligibility (ranks, binding, availability) first to avoid stale reads on fallback.
-        // Ask the host once per drawn place. Only that side's filters can veto it.
         let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
             prefill_singly.write_as::<RESTS>(fixed, row);
             prefill_stamp(row);
@@ -161,7 +145,6 @@ impl PoolRecords {
         if !decided {
             return Err(fallback);
         }
-        // A later availability change invalidates the pick, without suspending future draws.
         if stand() {
             Ok(())
         } else if fallback.retried() {

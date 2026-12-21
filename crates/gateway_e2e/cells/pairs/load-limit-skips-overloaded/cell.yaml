@@ -1,0 +1,39 @@
+shows: Under prefill and decode load limits with not-overloaded, an overloaded worker on each side is skipped so every pair uses the idle prefill and idle decode worker.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: p2
+    role: prefill
+  - name: d1
+    role: decode
+  - name: d2
+    role: decode
+
+script:
+  # Until each side's load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: prefill }, is: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: decode }, is: 2 }
+  # p2 has one request after the primes: its count of 1 in `received` leaves none for the burst.
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${p2}" }, is: 1 }
+  - state_load: { worker: p2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: d2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  # The engine reads the reports after the gateway shows them: 8 of 16 on each side.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, role: prefill }, is: 0.5 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, role: decode }, is: 0.5 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { d1: 1, d2: 1 }, attempts: 2 }
+  - answers:
+      of: burst
+      status: 200
+      worker: { d1: 6 }
+      attempts: 2
+  - received: { p1: 7, p2: 1, d1: 7, d2: 1 }
