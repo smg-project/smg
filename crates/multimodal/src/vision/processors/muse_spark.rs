@@ -613,9 +613,7 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         }
         impl RunScratch {
             fn clear(&mut self) {
-                self.shared = None;
-                self.resize_scratch.drop_slots_from(0);
-                self.reuse_buf = Vec::new();
+                *self = Self::default();
             }
         }
         let mut run = RunScratch::default();
