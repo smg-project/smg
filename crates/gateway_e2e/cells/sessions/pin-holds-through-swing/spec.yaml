@@ -3,6 +3,9 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 admissions:
   worker_load:
     load_limits:
@@ -14,8 +17,7 @@ profiles:
     score: [least-load]
     pick: best
 sessions:
-  sticky:
-    sticky_header: x-session-id
+  sticky: {}
 bindings:
   - match: { model: "*" }
     profile: default
