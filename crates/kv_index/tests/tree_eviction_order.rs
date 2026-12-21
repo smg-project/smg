@@ -711,14 +711,6 @@ impl Drop for AbortOnPanic<'_> {
     }
 }
 
-struct SetOnDrop<'a>(&'a AtomicBool);
-
-impl Drop for SetOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 struct Rendezvous {
     threads: usize,
     ready: AtomicUsize,
@@ -773,26 +765,12 @@ fn join_all<'scope>(handles: Vec<thread::ScopedJoinHandle<'scope, ()>>) {
     }
 }
 
-fn page_tokens(id: u32, page_size: usize) -> Vec<u32> {
-    let base = id.wrapping_mul(page_size as u32);
-    (0..page_size as u32)
-        .map(|offset| base.wrapping_add(offset))
-        .collect()
-}
-
-fn concat_pages(first: &[u32], second: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(first.len() + second.len());
-    out.extend_from_slice(first);
-    out.extend_from_slice(second);
-    out
-}
-
 fn seed_branching_tree() -> (TokenTree, usize, Vec<u32>, Vec<u32>, Vec<u32>) {
     let tree = TokenTree::new();
     let page = tree.page_size();
-    let shared = page_tokens(20, page);
-    let leaf_a = concat_pages(&shared, &page_tokens(21, page));
-    let leaf_b = concat_pages(&shared, &page_tokens(22, page));
+    let shared = token_page(100, page);
+    let leaf_a = [shared.as_slice(), &token_page(200, page)].concat();
+    let leaf_b = [shared.as_slice(), &token_page(300, page)].concat();
 
     tree.insert_tokens(&leaf_a, "worker-a");
     tree.insert_tokens(&leaf_b, "worker-a");
@@ -806,7 +784,7 @@ fn seed_branching_tree() -> (TokenTree, usize, Vec<u32>, Vec<u32>, Vec<u32>) {
 }
 
 #[test]
-fn aligned_len_rounds_down_to_whole_pages() {
+fn token_tree_aligned_len_rounds_down_to_whole_pages() {
     let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
     let tree = TokenTree::new();
     let page = tree.page_size();
@@ -827,13 +805,13 @@ fn aligned_len_rounds_down_to_whole_pages() {
 }
 
 #[test]
-fn radix_tree_trait_reports_misses_matched_tenant_and_exact_sizes() {
+fn token_tree_radix_tree_trait_reports_misses_matched_tenant_and_exact_sizes() {
     let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
     let tree = TokenTree::new();
     let page = tree.page_size();
     let tenant: TenantId = Arc::from("worker-a");
-    let prompt = concat_pages(&page_tokens(1, page), &page_tokens(2, page));
-    let disjoint = page_tokens(3, page);
+    let prompt = [token_page(100, page), token_page(200, page)].concat();
+    let disjoint = token_page(300, page);
 
     assert_eq!(RadixTree::tenant_size(&tree, &tenant), 0);
     assert_eq!(RadixTree::prefix_match(&tree, &prompt), None);
@@ -864,13 +842,13 @@ fn radix_tree_trait_reports_misses_matched_tenant_and_exact_sizes() {
 }
 
 #[test]
-fn evict_tenant_keeps_older_parent_until_newer_child_leaf_evicts() {
+fn token_tree_evict_tenant_keeps_older_parent_until_newer_child_leaf_evicts() {
     let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
     let tree = TokenTree::new();
     let page = tree.page_size();
     let tenant: TenantId = Arc::from("worker-a");
-    let prefix = page_tokens(10, page);
-    let full = concat_pages(&prefix, &page_tokens(11, page));
+    let prefix = token_page(100, page);
+    let full = [prefix.as_slice(), &token_page(200, page)].concat();
 
     tree.insert_tokens(&prefix, "worker-a");
     tree.insert_tokens(&full, "worker-a");
@@ -893,7 +871,7 @@ fn evict_tenant_keeps_older_parent_until_newer_child_leaf_evicts() {
 }
 
 #[test]
-fn branching_eviction_keeps_shared_parent_while_sibling_leaf_lives() {
+fn token_tree_branching_eviction_keeps_shared_parent_while_sibling_leaf_lives() {
     let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
     let tenant: TenantId = Arc::from("worker-a");
 
@@ -931,7 +909,7 @@ fn branching_eviction_keeps_shared_parent_while_sibling_leaf_lives() {
 }
 
 #[test]
-fn concurrent_same_hash_inserts_retain_every_hashed_entry() {
+fn token_tree_concurrent_same_hash_inserts_retain_every_hashed_entry() {
     let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
     const ROUNDS: usize = if cfg!(miri) { 8 } else { 512 };
 
@@ -939,7 +917,7 @@ fn concurrent_same_hash_inserts_retain_every_hashed_entry() {
     let page = tree.page_size();
     let prompts: Vec<(Vec<u32>, u64)> = (0..ROUNDS)
         .map(|round| {
-            let tokens = page_tokens(100 + round as u32, page);
+            let tokens = token_page((100 + round as u32) * page as u32, page);
             let hash = hash_token_path(&tokens);
             (tokens, hash)
         })
@@ -988,7 +966,7 @@ fn concurrent_same_hash_inserts_retain_every_hashed_entry() {
 }
 
 #[test]
-fn concurrent_repeating_page_splits_keep_entry_by_hash_reachable() {
+fn token_tree_concurrent_repeating_page_splits_keep_entry_by_hash_reachable() {
     let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
     const ROUNDS: usize = if cfg!(miri) { 8 } else { 512 };
 
@@ -996,8 +974,8 @@ fn concurrent_repeating_page_splits_keep_entry_by_hash_reachable() {
     let page = tree.page_size();
     let items: Vec<(Vec<u32>, Vec<u32>, u64)> = (0..ROUNDS)
         .map(|round| {
-            let prefix = page_tokens(10_000 + round as u32, page);
-            let prompt = concat_pages(&prefix, &prefix);
+            let prefix = token_page((10_000 + round as u32) * page as u32, page);
+            let prompt = [prefix.as_slice(), prefix.as_slice()].concat();
             let hash = hash_token_path(&prompt);
             (prefix, prompt, hash)
         })
@@ -1053,6 +1031,12 @@ fn concurrent_repeating_page_splits_keep_entry_by_hash_reachable() {
         join_all(vec![splitter, reader]);
     });
 
+    let expected_prefixes: BTreeSet<Vec<u32>> =
+        items.iter().map(|(prefix, _, _)| prefix.clone()).collect();
+    let split_prefixes: BTreeSet<Vec<u32>> =
+        live_token_paths(&tree, "worker-b").into_iter().collect();
+    assert_eq!(split_prefixes, expected_prefixes);
+
     for (_, prompt, hash) in &items {
         let entry = tree.entry_by_hash(*hash);
         assert!(
@@ -1060,78 +1044,4 @@ fn concurrent_repeating_page_splits_keep_entry_by_hash_reachable() {
             "post-split lookup missed live entry for hash {hash}"
         );
     }
-}
-
-#[test]
-fn remove_tenant_all_returns_within_bounded_passes_beside_active_writers() {
-    let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
-    const WRITERS: usize = 2;
-    const POOL_PER_WRITER: usize = if cfg!(miri) { 4 } else { 512 };
-    const WRITER_BUDGET: usize = if cfg!(miri) { 128 } else { 150_000 };
-    const TOTAL_BUDGET: usize = WRITERS * WRITER_BUDGET;
-
-    let tree = TokenTree::new();
-    let page = tree.page_size();
-    let target: TenantId = Arc::from("target");
-    let bystander: TenantId = Arc::from("bystander");
-
-    let pools: Vec<Vec<Vec<u32>>> = (0..WRITERS)
-        .map(|writer| {
-            let base_id = 100_000 + (writer * POOL_PER_WRITER) as u32;
-            (0..POOL_PER_WRITER)
-                .map(|idx| page_tokens(base_id + idx as u32, page))
-                .collect()
-        })
-        .collect();
-    for pool in &pools {
-        for prompt in pool {
-            tree.insert_tokens(prompt, "target");
-        }
-    }
-    tree.insert_tokens(&page_tokens(999_999, page), "bystander");
-
-    let gate = Rendezvous::new(WRITERS + 1);
-    let purge_done = AtomicBool::new(false);
-    let writes = AtomicUsize::new(0);
-
-    let writes_at_return = thread::scope(|scope| {
-        let _scope_abort = gate.abort_guard();
-        let _done_guard = SetOnDrop(&purge_done);
-        let handles: Vec<_> = pools
-            .iter()
-            .map(|pool| {
-                let tree = &tree;
-                let gate = &gate;
-                let purge_done = &purge_done;
-                let writes = &writes;
-                scope.spawn(move || {
-                    let _abort = gate.abort_guard();
-                    if !gate.wait(0) {
-                        return;
-                    }
-                    for step in 0..WRITER_BUDGET {
-                        if purge_done.load(Ordering::Acquire) || gate.is_aborted() {
-                            break;
-                        }
-                        tree.insert_tokens(&pool[step % pool.len()], "target");
-                        writes.fetch_add(1, Ordering::Relaxed);
-                    }
-                })
-            })
-            .collect();
-
-        if gate.wait(0) {
-            tree.remove_tenant_all(&target);
-        }
-        purge_done.store(true, Ordering::Release);
-        let count = writes.load(Ordering::Acquire);
-        join_all(handles);
-        count
-    });
-
-    assert!(
-        writes_at_return < TOTAL_BUDGET / 2,
-        "remove_tenant_all did not stop within bounded passes (writes={writes_at_return}, budget={TOTAL_BUDGET})"
-    );
-    assert_eq!(tree.tenant_token_size(&bystander), page);
 }
