@@ -565,11 +565,8 @@ fn a_revived_decode_later_prefill_holds_no_decode_preemption_credit() {
         "revived prefill holds only prefill capacity"
     );
 
-    println!("DECODE OVERLOADED? {:?}", counted_out(store));
-
     let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
     let named = session.take_named();
-    println!("TAKEN NAMED: {:?}", named);
     assert_eq!(
         named,
         [holder.id.0],
