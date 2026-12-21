@@ -42,17 +42,21 @@ use crate::{
 const BLOCK_SIZE: usize = 4;
 const READER_THREADS: usize = 4;
 const MIN_READS_PER_PHASE: usize = 64;
+const MAX_SIBLING_YIELDS: usize = 10_000;
 const VIRTUAL_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 struct GateState {
     generation: usize,
     arrived: usize,
+    checkpoint_seq: usize,
+    checkpoint_acked: usize,
 }
 
-/// Abortable reusable barrier so a panic in any thread or between spawns wakes all waiters.
+/// Abortable barrier and writer-driven reader checkpoint gate so any panic unwinds immediately.
 struct PhaseGate {
     participants: usize,
     aborted: AtomicBool,
+    checkpoint_seq: AtomicUsize,
     state: Mutex<GateState>,
     cvar: Condvar,
 }
@@ -62,9 +66,12 @@ impl PhaseGate {
         Self {
             participants,
             aborted: AtomicBool::new(false),
+            checkpoint_seq: AtomicUsize::new(0),
             state: Mutex::new(GateState {
                 generation: 0,
                 arrived: 0,
+                checkpoint_seq: 0,
+                checkpoint_acked: 0,
             }),
             cvar: Condvar::new(),
         }
@@ -78,6 +85,38 @@ impl PhaseGate {
 
     fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
+    }
+
+    fn checkpoint_seq(&self) -> usize {
+        self.checkpoint_seq.load(Ordering::Acquire)
+    }
+
+    /// Blocks until every reader starts and completes a lookup after this call, or the gate aborts.
+    fn checkpoint_and_wait(&self) -> bool {
+        let reader_count = self.participants - 1;
+        let mut state = self.state.lock();
+        if self.is_aborted() {
+            return false;
+        }
+        state.checkpoint_seq += 1;
+        state.checkpoint_acked = 0;
+        let target = state.checkpoint_seq;
+        self.checkpoint_seq.store(target, Ordering::Release);
+        while state.checkpoint_acked < reader_count && !self.is_aborted() {
+            self.cvar.wait(&mut state);
+        }
+        !self.is_aborted()
+    }
+
+    fn ack_checkpoint(&self, seq: usize) {
+        let reader_count = self.participants - 1;
+        let mut state = self.state.lock();
+        if state.checkpoint_seq == seq {
+            state.checkpoint_acked += 1;
+            if state.checkpoint_acked == reader_count {
+                self.cvar.notify_all();
+            }
+        }
     }
 
     fn wait(&self) -> bool {
@@ -126,56 +165,128 @@ impl Drop for ScopeAbortGuard<'_> {
     }
 }
 
-/// Runs synchronized reader/writer phases; installs abort guards before the first spawn and inside
+struct PhaseMonotonicity {
+    seen: Vec<(u32, u32)>,
+}
+
+impl PhaseMonotonicity {
+    fn new() -> Self {
+        Self { seen: Vec::new() }
+    }
+
+    fn observe(
+        &mut self,
+        reader_id: usize,
+        phase: usize,
+        old_score: u32,
+        new_score: u32,
+        label: &str,
+    ) {
+        if let Some(&(prev_old, prev_new)) = self.seen.last() {
+            assert!(
+                old_score <= prev_old,
+                "{label} reader {reader_id} phase {phase}: old score increased {prev_old} -> {old_score}"
+            );
+            assert!(
+                new_score >= prev_new,
+                "{label} reader {reader_id} phase {phase}: new score decreased {prev_new} -> {new_score}"
+            );
+            if (old_score, new_score) == (prev_old, prev_new) {
+                return;
+            }
+        }
+        self.seen.push((old_score, new_score));
+    }
+
+    fn assert_trajectory(
+        &self,
+        reader_id: usize,
+        phase: usize,
+        required: &[(u32, u32)],
+        label: &str,
+    ) {
+        assert_eq!(
+            self.seen.first().copied(),
+            required.first().copied(),
+            "{label} reader {reader_id} phase {phase}: unexpected initial scores; seen={:?}",
+            self.seen
+        );
+        assert_eq!(
+            self.seen.last().copied(),
+            required.last().copied(),
+            "{label} reader {reader_id} phase {phase}: unexpected final scores; seen={:?}",
+            self.seen
+        );
+        let mut cursor = 0;
+        for &pair in &self.seen {
+            if cursor < required.len() && pair == required[cursor] {
+                cursor += 1;
+            }
+        }
+        assert_eq!(
+            cursor,
+            required.len(),
+            "{label} reader {reader_id} phase {phase}: missing checkpoint states; required={required:?}, seen={:?}",
+            self.seen
+        );
+    }
+}
+
+/// Runs synchronized reader/writer phases with abort guards before the first spawn and inside
 /// every worker so any panic unwinds immediately without deadlocking on a barrier.
-fn run_scoped_phases<R, W, A>(
+fn run_scoped_phases<R, V, W, A>(
     reader_count: usize,
     phase_count: usize,
     reader_step: R,
+    reader_verify: V,
     mut writer_phase: W,
     mut after_phase: A,
-) -> Vec<usize>
-where
-    R: Fn(usize, usize) + Sync,
-    W: FnMut(usize),
+) where
+    R: Fn(usize, usize, &mut PhaseMonotonicity) + Sync,
+    V: Fn(usize, usize, &PhaseMonotonicity) + Sync,
+    W: FnMut(usize, &PhaseGate),
     A: FnMut(usize),
 {
     let gate = PhaseGate::new(reader_count + 1);
     let phase_done = AtomicUsize::new(0);
-    let reader_counts: Vec<AtomicUsize> = (0..reader_count).map(|_| AtomicUsize::new(0)).collect();
-    let phase_entered: Vec<AtomicUsize> = (0..reader_count).map(|_| AtomicUsize::new(0)).collect();
 
     thread::scope(|scope| {
         let mut scope_guard = ScopeAbortGuard::new(&gate);
         for reader_id in 0..reader_count {
             let gate_ref = &gate;
             let phase_done_ref = &phase_done;
-            let total_reads = &reader_counts[reader_id];
-            let entered = &phase_entered[reader_id];
             let step = &reader_step;
+            let verify = &reader_verify;
             scope.spawn(move || {
                 let mut worker_guard = ScopeAbortGuard::new(gate_ref);
+                let mut last_acked_cp = 0_usize;
                 for phase in 0..phase_count {
                     if !gate_ref.wait() {
                         return;
                     }
+                    let mut mono = PhaseMonotonicity::new();
                     let mut reads = 0_usize;
                     loop {
                         if gate_ref.is_aborted() {
                             return;
                         }
-                        step(reader_id, phase);
+                        let observed_cp = gate_ref.checkpoint_seq();
+                        step(reader_id, phase, &mut mono);
                         reads += 1;
-                        if reads == 1 {
-                            entered.store(phase + 1, Ordering::Release);
+                        if observed_cp > last_acked_cp {
+                            last_acked_cp = observed_cp;
+                            gate_ref.ack_checkpoint(observed_cp);
                         }
-                        total_reads.fetch_add(1, Ordering::Relaxed);
                         if phase_done_ref.load(Ordering::Acquire) > phase
                             && reads >= MIN_READS_PER_PHASE
                         {
                             break;
                         }
                     }
+                    if gate_ref.is_aborted() {
+                        return;
+                    }
+                    verify(reader_id, phase, &mono);
                     if !gate_ref.wait() {
                         return;
                     }
@@ -188,17 +299,13 @@ where
             if !gate.wait() {
                 break;
             }
-            while !gate.is_aborted()
-                && phase_entered
-                    .iter()
-                    .any(|c| c.load(Ordering::Acquire) <= phase)
-            {
-                thread::yield_now();
-            }
-            if gate.is_aborted() {
+            if !gate.checkpoint_and_wait() {
                 break;
             }
-            writer_phase(phase);
+            writer_phase(phase, &gate);
+            if !gate.checkpoint_and_wait() {
+                break;
+            }
             phase_done.store(phase + 1, Ordering::Release);
             if !gate.wait() {
                 break;
@@ -207,11 +314,6 @@ where
         }
         scope_guard.disarm();
     });
-
-    reader_counts
-        .into_iter()
-        .map(|count| count.load(Ordering::Relaxed))
-        .collect()
 }
 
 fn kv_block(id: u32) -> KvBlock {
@@ -449,31 +551,27 @@ fn concurrent_readers_during_gap_replay_never_stall_and_converge() {
         BatchOutcome::Applied
     );
 
-    let counts = run_scoped_phases(
+    run_scoped_phases(
         READER_THREADS,
         3,
-        |_reader, phase| {
+        |reader, phase, mono| {
             assert_eq!(score_of(&pair.index, &ctrl_hashes, pair.id_b), 4);
             assert_eq!(score_of(&pair.index, &ctrl_hashes, pair.id_a), 0);
             assert_eq!(select_tokens(&pair.policy, &pair.workers, &ctrl_tokens), 1);
 
             let old_score = score_of(&pair.index, &hashes[phase], pair.id_a);
             let new_score = score_of(&pair.index, &hashes[phase + 1], pair.id_a);
-            assert!(
-                (2..=4).contains(&old_score),
-                "phase {phase} old={old_score}"
-            );
-            assert!(
-                (2..=4).contains(&new_score),
-                "phase {phase} new={new_score}"
-            );
+            mono.observe(reader, phase, old_score, new_score, "gap");
             assert_eq!(score_of(&pair.index, &hashes[phase + 1], pair.id_b), 0);
             assert_eq!(
                 select_tokens(&pair.policy, &pair.workers, &tokens[phase + 1]),
                 0
             );
         },
-        |phase| {
+        |reader, phase, mono| {
+            mono.assert_trajectory(reader, phase, &[(4, 2), (3, 2), (2, 2), (2, 4)], "gap");
+        },
+        |phase, gate| {
             let base_seq = 2 + (phase as u64) * 3;
             let evict_hi = chains[phase][3];
             let evict_lo = chains[phase][2];
@@ -490,8 +588,18 @@ fn concurrent_readers_during_gap_replay_never_stall_and_converge() {
                     received: base_seq + 3,
                 }
             );
+            assert_eq!(
+                pair.sink.cursor(pair.row_a_id, 0),
+                Some(KvCursor {
+                    applied: base_seq,
+                    replay_pending: true,
+                    degraded: false,
+                })
+            );
+            if !gate.checkpoint_and_wait() {
+                return;
+            }
             pair.sink.reconnected(pair.row_a_id);
-            thread::yield_now();
             assert_eq!(
                 admit(
                     &pair.sink,
@@ -500,7 +608,9 @@ fn concurrent_readers_during_gap_replay_never_stall_and_converge() {
                 ),
                 BatchOutcome::Applied
             );
-            thread::yield_now();
+            if !gate.checkpoint_and_wait() {
+                return;
+            }
             assert_eq!(
                 admit(
                     &pair.sink,
@@ -509,7 +619,9 @@ fn concurrent_readers_during_gap_replay_never_stall_and_converge() {
                 ),
                 BatchOutcome::Applied
             );
-            thread::yield_now();
+            if !gate.checkpoint_and_wait() {
+                return;
+            }
             assert_eq!(
                 admit(
                     &pair.sink,
@@ -541,7 +653,6 @@ fn concurrent_readers_during_gap_replay_never_stall_and_converge() {
         },
     );
 
-    assert!(counts.iter().all(|&n| n >= 3 * MIN_READS_PER_PHASE));
     pair.sink.removed(pair.row_a_id);
     pair.sink.removed(pair.row_b_id);
     assert_eq!(pair.index.current_size(), 0);
@@ -584,22 +695,27 @@ fn concurrent_readers_during_publisher_restart_preserve_peer_and_drop_stale_bloc
         BatchOutcome::Applied
     );
 
-    let counts = run_scoped_phases(
+    run_scoped_phases(
         READER_THREADS,
         4,
-        |_reader, phase| {
+        |reader, phase, mono| {
             assert_eq!(score_of(&pair.index, &ctrl_hashes, pair.id_b), 4);
             assert_eq!(score_of(&pair.index, &ctrl_hashes, pair.id_a), 0);
             assert_eq!(select_tokens(&pair.policy, &pair.workers, &ctrl_tokens), 1);
 
-            assert!(score_of(&pair.index, &hashes[phase], pair.id_a) <= 4);
-            assert!(score_of(&pair.index, &hashes[phase + 1], pair.id_a) <= 4);
+            let old_score = score_of(&pair.index, &hashes[phase], pair.id_a);
+            let new_score = score_of(&pair.index, &hashes[phase + 1], pair.id_a);
+            mono.observe(reader, phase, old_score, new_score, "restart");
             assert_eq!(score_of(&pair.index, &hashes[phase + 1], pair.id_b), 0);
-            assert!(
-                select_tokens(&pair.policy, &pair.workers, &tokens[phase + 1]) < pair.workers.len()
-            );
+            let picked = select_tokens(&pair.policy, &pair.workers, &tokens[phase + 1]);
+            if new_score > 0 {
+                assert_eq!(picked, 0, "phase {phase} new={new_score} picked={picked}");
+            }
         },
-        |phase| {
+        |reader, phase, mono| {
+            mono.assert_trajectory(reader, phase, &[(4, 0), (0, 0), (0, 2), (0, 4)], "restart");
+        },
+        |phase, gate| {
             let next = &incarnations[phase + 1];
             let restart_seq = if phase % 2 == 0 {
                 // Sequence 0 under an advanced cursor signals a publisher restart on a live stream.
@@ -613,17 +729,31 @@ fn concurrent_readers_during_publisher_restart_preserve_peer_and_drop_stale_bloc
                 admit(
                     &pair.sink,
                     pair.row_a_id,
-                    &event_batch(restart_seq, None, vec![stored_event(None, &next[..2])]),
+                    &event_batch(restart_seq, None, vec![]),
                 ),
                 BatchOutcome::Applied
             );
-            thread::yield_now();
+            assert_eq!(pair.index.worker_block_count(pair.id_a), 0);
+            if !gate.checkpoint_and_wait() {
+                return;
+            }
+            assert_eq!(
+                admit(
+                    &pair.sink,
+                    pair.row_a_id,
+                    &event_batch(restart_seq + 1, None, vec![stored_event(None, &next[..2])]),
+                ),
+                BatchOutcome::Applied
+            );
+            if !gate.checkpoint_and_wait() {
+                return;
+            }
             assert_eq!(
                 admit(
                     &pair.sink,
                     pair.row_a_id,
                     &event_batch(
-                        restart_seq + 1,
+                        restart_seq + 2,
                         None,
                         vec![stored_event(Some(next[1]), &[next[2]])],
                     ),
@@ -635,19 +765,10 @@ fn concurrent_readers_during_publisher_restart_preserve_peer_and_drop_stale_bloc
                     &pair.sink,
                     pair.row_a_id,
                     &event_batch(
-                        restart_seq + 2,
+                        restart_seq + 3,
                         None,
                         vec![stored_event(Some(next[2]), &[next[3]])],
                     ),
-                ),
-                BatchOutcome::Applied
-            );
-            // Advance past sequence 3 so the next phase's restart is strictly below cursor.
-            assert_eq!(
-                admit(
-                    &pair.sink,
-                    pair.row_a_id,
-                    &event_batch(restart_seq + 3, None, vec![])
                 ),
                 BatchOutcome::Applied
             );
@@ -675,7 +796,6 @@ fn concurrent_readers_during_publisher_restart_preserve_peer_and_drop_stale_bloc
         },
     );
 
-    assert!(counts.iter().all(|&n| n >= 4 * MIN_READS_PER_PHASE));
     pair.sink.removed(pair.row_a_id);
     pair.sink.removed(pair.row_b_id);
     assert_eq!(pair.index.current_size(), 0);
@@ -737,20 +857,32 @@ fn concurrent_readers_during_single_dp_rank_restart_keep_sibling_rank_intact() {
         BatchOutcome::Applied
     );
 
-    let counts = run_scoped_phases(
+    run_scoped_phases(
         READER_THREADS,
         4,
-        |_reader, phase| {
+        |reader, phase, mono| {
             assert_eq!(score_of(&index, &r1_hashes, id_r1), 4);
             assert_eq!(score_of(&index, &r1_hashes, id_r0), 0);
             assert_eq!(select_tokens(&policy, &workers, &r1_tokens), 1);
 
-            assert!(score_of(&index, &r0_hashes[phase], id_r0) <= 4);
-            assert!(score_of(&index, &r0_hashes[phase + 1], id_r0) <= 4);
+            let old_score = score_of(&index, &r0_hashes[phase], id_r0);
+            let new_score = score_of(&index, &r0_hashes[phase + 1], id_r0);
+            mono.observe(reader, phase, old_score, new_score, "dp-restart");
             assert_eq!(score_of(&index, &r0_hashes[phase + 1], id_r1), 0);
-            assert!(select_tokens(&policy, &workers, &r0_tokens[phase + 1]) < workers.len());
+            let picked = select_tokens(&policy, &workers, &r0_tokens[phase + 1]);
+            if new_score > 0 {
+                assert_eq!(picked, 0, "phase {phase} new={new_score} picked={picked}");
+            }
         },
-        |phase| {
+        |reader, phase, mono| {
+            mono.assert_trajectory(
+                reader,
+                phase,
+                &[(4, 0), (0, 0), (0, 2), (0, 4)],
+                "dp-restart",
+            );
+        },
+        |phase, gate| {
             let next = &r0_chains[phase + 1];
             let (dp_rank, restart_seq) = match phase {
                 0 => (Some(0), 0),
@@ -762,14 +894,13 @@ fn concurrent_readers_during_single_dp_rank_restart_keep_sibling_rank_intact() {
                 _ => (Some(0), 0),
             };
             assert_eq!(
-                admit(
-                    &sink,
-                    row_id,
-                    &event_batch(restart_seq, dp_rank, vec![stored_event(None, &next[..2])]),
-                ),
+                admit(&sink, row_id, &event_batch(restart_seq, dp_rank, vec![])),
                 BatchOutcome::Applied
             );
-            thread::yield_now();
+            assert_eq!(index.worker_block_count(id_r0), 0);
+            if !gate.checkpoint_and_wait() {
+                return;
+            }
             assert_eq!(
                 admit(
                     &sink,
@@ -777,16 +908,23 @@ fn concurrent_readers_during_single_dp_rank_restart_keep_sibling_rank_intact() {
                     &event_batch(
                         restart_seq + 1,
                         Some(0),
-                        vec![stored_event(Some(next[1]), &next[2..])],
+                        vec![stored_event(None, &next[..2])],
                     ),
                 ),
                 BatchOutcome::Applied
             );
+            if !gate.checkpoint_and_wait() {
+                return;
+            }
             assert_eq!(
                 admit(
                     &sink,
                     row_id,
-                    &event_batch(restart_seq + 2, Some(0), vec![])
+                    &event_batch(
+                        restart_seq + 2,
+                        Some(0),
+                        vec![stored_event(Some(next[1]), &next[2..])],
+                    ),
                 ),
                 BatchOutcome::Applied
             );
@@ -832,7 +970,6 @@ fn concurrent_readers_during_single_dp_rank_restart_keep_sibling_rank_intact() {
         },
     );
 
-    assert!(counts.iter().all(|&n| n >= 4 * MIN_READS_PER_PHASE));
     sink.removed(row_id);
     assert_eq!(index.current_size(), 0);
 }
@@ -873,37 +1010,38 @@ fn concurrent_readers_during_abandoned_and_replacement_snapshots_never_stall() {
         BatchOutcome::Applied
     );
 
-    let counts = run_scoped_phases(
+    run_scoped_phases(
         READER_THREADS,
         3,
-        |_reader, phase| {
+        |reader, phase, mono| {
             assert_eq!(score_of(&pair.index, &ctrl_hashes, pair.id_b), 4);
             assert_eq!(score_of(&pair.index, &ctrl_hashes, pair.id_a), 0);
             assert_eq!(select_tokens(&pair.policy, &pair.workers, &ctrl_tokens), 1);
 
             match phase {
                 0 => {
-                    assert!(score_of(&pair.index, &live_hashes, pair.id_a) <= 4);
-                    assert!(score_of(&pair.index, &abandoned_hashes, pair.id_a) <= 2);
-                    assert!(
-                        select_tokens(&pair.policy, &pair.workers, &abandoned_tokens)
-                            < pair.workers.len()
-                    );
+                    let old_score = score_of(&pair.index, &live_hashes, pair.id_a);
+                    let new_score = score_of(&pair.index, &abandoned_hashes, pair.id_a);
+                    mono.observe(reader, phase, old_score, new_score, "snapshot");
+                    let picked = select_tokens(&pair.policy, &pair.workers, &abandoned_tokens);
+                    if new_score > 0 {
+                        assert_eq!(picked, 0, "phase 0 new={new_score} picked={picked}");
+                    }
                 }
                 1 => {
-                    assert!(score_of(&pair.index, &abandoned_hashes, pair.id_a) <= 2);
-                    assert!(score_of(&pair.index, &replaced_hashes, pair.id_a) <= 4);
+                    let old_score = score_of(&pair.index, &abandoned_hashes, pair.id_a);
+                    let new_score = score_of(&pair.index, &replaced_hashes, pair.id_a);
+                    mono.observe(reader, phase, old_score, new_score, "snapshot");
                     assert_eq!(score_of(&pair.index, &replaced_hashes, pair.id_b), 0);
-                    assert!(
-                        select_tokens(&pair.policy, &pair.workers, &replaced_tokens)
-                            < pair.workers.len()
-                    );
+                    let picked = select_tokens(&pair.policy, &pair.workers, &replaced_tokens);
+                    if new_score > 0 {
+                        assert_eq!(picked, 0, "phase 1 new={new_score} picked={picked}");
+                    }
                 }
                 _ => {
                     let old_depth = score_of(&pair.index, &replaced_hashes, pair.id_a);
                     let new_depth = score_of(&pair.index, &post_live_hashes, pair.id_a);
-                    assert!((3..=4).contains(&old_depth), "old_depth={old_depth}");
-                    assert!((3..=4).contains(&new_depth), "new_depth={new_depth}");
+                    mono.observe(reader, phase, old_depth, new_depth, "snapshot");
                     assert_eq!(
                         select_tokens(&pair.policy, &pair.workers, &post_live_tokens),
                         0
@@ -911,7 +1049,12 @@ fn concurrent_readers_during_abandoned_and_replacement_snapshots_never_stall() {
                 }
             }
         },
-        |phase| match phase {
+        |reader, phase, mono| match phase {
+            0 => mono.assert_trajectory(reader, phase, &[(4, 0), (0, 2)], "snapshot"),
+            1 => mono.assert_trajectory(reader, phase, &[(2, 0), (0, 2), (0, 4)], "snapshot"),
+            _ => mono.assert_trajectory(reader, phase, &[(4, 3), (3, 3), (3, 4)], "snapshot"),
+        },
+        |phase, gate| match phase {
             0 => {
                 let partial_chunk0 = snapshot_batch(
                     10,
@@ -925,9 +1068,15 @@ fn concurrent_readers_during_abandoned_and_replacement_snapshots_never_stall() {
                     admit(&pair.sink, pair.row_a_id, &partial_chunk0),
                     BatchOutcome::Applied
                 );
-                thread::yield_now();
+                if !gate.checkpoint_and_wait() {
+                    return;
+                }
                 pair.sink
                     .resync(pair.row_a_id, None, ResyncReason::SnapshotAbandoned);
+                assert_eq!(
+                    pair.sink.cursor(pair.row_a_id, 0),
+                    Some(KvCursor::default())
+                );
             }
             1 => {
                 let chunk0 = snapshot_batch(
@@ -950,7 +1099,9 @@ fn concurrent_readers_during_abandoned_and_replacement_snapshots_never_stall() {
                     admit(&pair.sink, pair.row_a_id, &chunk0),
                     BatchOutcome::Applied
                 );
-                thread::yield_now();
+                if !gate.checkpoint_and_wait() {
+                    return;
+                }
                 assert_eq!(
                     admit(&pair.sink, pair.row_a_id, &chunk1),
                     BatchOutcome::Applied
@@ -961,11 +1112,18 @@ fn concurrent_readers_during_abandoned_and_replacement_snapshots_never_stall() {
                     admit(
                         &pair.sink,
                         pair.row_a_id,
-                        &event_batch(
-                            22,
-                            None,
-                            vec![removed_event(&[623]), stored_event(Some(622), &[624])],
-                        ),
+                        &event_batch(22, None, vec![removed_event(&[623])]),
+                    ),
+                    BatchOutcome::Applied
+                );
+                if !gate.checkpoint_and_wait() {
+                    return;
+                }
+                assert_eq!(
+                    admit(
+                        &pair.sink,
+                        pair.row_a_id,
+                        &event_batch(23, None, vec![stored_event(Some(622), &[624])]),
                     ),
                     BatchOutcome::Applied
                 );
@@ -1004,7 +1162,7 @@ fn concurrent_readers_during_abandoned_and_replacement_snapshots_never_stall() {
                 assert_eq!(
                     pair.sink.cursor(pair.row_a_id, 0),
                     Some(KvCursor {
-                        applied: 22,
+                        applied: 23,
                         replay_pending: false,
                         degraded: false,
                     })
@@ -1021,7 +1179,6 @@ fn concurrent_readers_during_abandoned_and_replacement_snapshots_never_stall() {
         },
     );
 
-    assert!(counts.iter().all(|&n| n >= 3 * MIN_READS_PER_PHASE));
     pair.sink.removed(pair.row_a_id);
     pair.sink.removed(pair.row_b_id);
     assert_eq!(pair.index.current_size(), 0);
@@ -1063,6 +1220,9 @@ impl KvEventSink for CoopRow {
     }
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
+        if reason == ResyncReason::SnapshotAbandoned {
+            self.in_snapshot.store(false, Ordering::Release);
+        }
         self.inner.resync(id, rank, reason);
         self.updated.notify_waiters();
     }
@@ -1072,6 +1232,7 @@ impl KvEventSink for CoopRow {
     }
 
     fn removed(&self, id: RowId) {
+        self.in_snapshot.store(false, Ordering::Release);
         self.inner.removed(id);
     }
 
@@ -1196,6 +1357,7 @@ async fn snapshot_recovery_yields_cooperatively_on_current_thread_runtime() {
         Script::Stream(vec![Ok(pre_drop), Err(Status::unavailable("drop"))]),
         Script::Refuse(Status::out_of_range("expired cursor")),
         Script::StreamOpen(recovery_stream),
+        Script::Open,
     ]));
 
     let worker_url = "grpc://coop-snapshot-recovery:9000";
@@ -1213,7 +1375,10 @@ async fn snapshot_recovery_yields_cooperatively_on_current_thread_runtime() {
     let sibling = tokio::spawn(async move {
         snapshot_started.notified().await;
         let mut ticks = 0_usize;
-        while !snapshot_done.load(Ordering::Acquire) {
+        for _ in 0..MAX_SIBLING_YIELDS {
+            if snapshot_done.load(Ordering::Acquire) {
+                break;
+            }
             if in_snapshot.load(Ordering::Acquire) {
                 ticks += 1;
             }
@@ -1237,8 +1402,12 @@ async fn snapshot_recovery_yields_cooperatively_on_current_thread_runtime() {
         .expect("sibling task completes promptly")
         .expect("sibling task does not panic");
     assert!(
-        sibling_ticks > 0,
-        "snapshot ingestion must yield cooperatively to sibling tasks on a current-thread runtime"
+        host.snapshot_done.load(Ordering::Acquire),
+        "multi-chunk snapshot must finish before convergence"
+    );
+    assert!(
+        sibling_ticks > 0 && sibling_ticks < MAX_SIBLING_YIELDS,
+        "snapshot ingestion must yield cooperatively without starving or spinning sibling (ticks={sibling_ticks})"
     );
 
     assert_eq!(
