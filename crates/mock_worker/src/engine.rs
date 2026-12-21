@@ -1468,8 +1468,9 @@ async fn run(
             }
         }
 
-        let cold_shape_ms = shared.faults.cold_shape_ms.load(Ordering::Relaxed);
-        while let Some(hold) = state.cold_shape_hold(cold_shape_ms) {
+        while let Some(hold) =
+            state.cold_shape_hold(shared.faults.cold_shape_ms.load(Ordering::Relaxed))
+        {
             schedule.reset();
             tokio::time::sleep(hold).await;
         }
@@ -7334,54 +7335,65 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn prefill_plan_ahead_cancellation_during_cold_shape_hold_holds_late_prompt_once() {
         let ms = Duration::from_millis;
-        let engine = Engine::spawn(EngineParams {
-            timing: TimingModel::Linear {
-                prefill_tps: 1000.0,
-                decode_base_ms: 10.0,
-                decode_per_req_ms: 0.0,
-            },
-            ..plan_ahead(128)
-        });
-        engine.fault_cold_shape_ms(100);
-        let t0 = tokio::time::Instant::now();
-        let (r0, mut rx0) = req("r0", vec![1; 32], 2);
-        engine.submit(r0);
-        tokio::time::sleep(ms(110)).await;
-        let (p1, rx_p1) = req("p1", vec![2; 64], 1);
-        engine.submit(p1);
-        assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
-        assert_eq!(t0.elapsed(), ms(132));
+        for clear_before_cancel in [false, true] {
+            let engine = Engine::spawn(EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 1000.0,
+                    decode_base_ms: 10.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..plan_ahead(128)
+            });
+            engine.fault_cold_shape_ms(100);
+            let t0 = tokio::time::Instant::now();
+            let (r0, mut rx0) = req("r0", vec![1; 32], 2);
+            engine.submit(r0);
+            tokio::time::sleep(ms(110)).await;
+            let (p1, rx_p1) = req("p1", vec![2; 64], 1);
+            engine.submit(p1);
+            assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+            assert_eq!(t0.elapsed(), ms(132));
 
-        tokio::time::sleep(ms(3)).await;
-        let (late, mut rx_late) = req("late", vec![3; 96], 1);
-        engine.submit(late);
-        assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
-        assert!(matches!(rx0.recv().await, Some(GenEvent::Done { .. })));
-        assert_eq!(t0.elapsed(), ms(142));
+            tokio::time::sleep(ms(3)).await;
+            let (late, mut rx_late) = req("late", vec![3; 96], 1);
+            engine.submit(late);
+            assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+            assert!(matches!(rx0.recv().await, Some(GenEvent::Done { .. })));
+            assert_eq!(t0.elapsed(), ms(142));
 
-        tokio::time::sleep(ms(50)).await;
-        drop(rx_p1);
-        assert!(matches!(rx_late.recv().await, Some(GenEvent::Token { .. })));
-        assert!(matches!(rx_late.recv().await, Some(GenEvent::Done { .. })));
-        assert_eq!(
-            t0.elapsed(),
-            ms(438),
-            "late 96-token prompt pays its cold-shape hold after planned prompt cancels"
-        );
+            tokio::time::sleep(ms(50)).await;
+            if clear_before_cancel {
+                engine.fault_cold_shape_ms(0);
+            }
+            drop(rx_p1);
+            assert!(matches!(rx_late.recv().await, Some(GenEvent::Token { .. })));
+            assert!(matches!(rx_late.recv().await, Some(GenEvent::Done { .. })));
+            let want_late = if clear_before_cancel {
+                ms(338)
+            } else {
+                ms(438)
+            };
+            assert_eq!(
+                t0.elapsed(),
+                want_late,
+                "clear_before_cancel={clear_before_cancel}"
+            );
 
-        let t_after = tokio::time::Instant::now();
-        let (after, mut rx_after) = req("after", vec![4; 96], 1);
-        engine.submit(after);
-        assert!(matches!(
-            rx_after.recv().await,
-            Some(GenEvent::Token { .. })
-        ));
-        assert!(matches!(rx_after.recv().await, Some(GenEvent::Done { .. })));
-        assert_eq!(
-            t_after.elapsed(),
-            ms(96),
-            "96-token shape already ran and is not charged a second hold"
-        );
+            engine.fault_cold_shape_ms(100);
+            let t_after = tokio::time::Instant::now();
+            let (after, mut rx_after) = req("after", vec![4; 96], 1);
+            engine.submit(after);
+            assert!(matches!(
+                rx_after.recv().await,
+                Some(GenEvent::Token { .. })
+            ));
+            assert!(matches!(rx_after.recv().await, Some(GenEvent::Done { .. })));
+            assert_eq!(
+                t_after.elapsed(),
+                ms(96),
+                "clear_before_cancel={clear_before_cancel}: 96-token shape already ran"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
