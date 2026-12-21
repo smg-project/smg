@@ -1545,3 +1545,30 @@ fn a_metric_reads_values_and_rises_between_marks_across_programs() {
         ]
     );
 }
+
+#[test]
+fn answers_stream_checks_completed_sse_answers_through_expect() {
+    let mut sse = answer(200, Some("idle"), 5);
+    sse.headers
+        .insert("content-type".to_string(), "text/event-stream".to_string());
+    sse.body = "\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n\
+data: [DONE]\n\n"
+        .to_string();
+    let seen = seen_of(vec![sse]);
+    let ok = findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200, stream: { events: 2, usage: true, done: true, error: false } }",
+    );
+    assert_eq!(ok, Vec::<String>::new());
+
+    let bad = findings_of(
+        &seen,
+        "  - answers: { of: burst, status: 200, stream: { error: true } }",
+    );
+    assert_eq!(
+        bad,
+        ["`burst`: 1 of 1 answers break `answers.stream`; answer 1: carried no error event"]
+    );
+}

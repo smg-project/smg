@@ -33,14 +33,16 @@ pub use self::{
     step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
         Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend, Until, UntilCount,
-        Wait,
+        Wait, WorkerCount,
     },
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, Wire, Worker},
 };
 pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
+pub use crate::faults::FaultStep;
 use crate::{
     bed, files,
+    invariants::rate_limit::flag_value,
     metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
     suite,
     written::{key_written, Written},
@@ -645,6 +647,14 @@ impl Cell {
                         "{}: no gateway is named `{of}`",
                         at()
                     ),
+                    Condition::Aborts(aborts) => {
+                        known(&aborts.worker).with_context(at)?;
+                        ensure!(
+                            !aborts.count.holds_of_all(),
+                            "{}: `until.aborts.count` holds of every number",
+                            at()
+                        );
+                    }
                     unbuilt => {
                         let word = format!("`{}`", unbuilt.word());
                         return Err(not_supported_yet(&word)).with_context(at);
@@ -652,6 +662,13 @@ impl Cell {
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
                 Step::Health(health) => known(&health.worker).with_context(at)?,
+                Step::Fault(fault) => {
+                    let real = self.workers.iter().any(|w| {
+                        w.name == fault.worker
+                            && flag_value(&w.args, "--engine") == Some("realistic")
+                    });
+                    fault.check(&known, real).with_context(at)?;
+                }
                 Step::Spec(spec) => {
                     if gateways.len() > 1 {
                         return Err(not_supported_yet("`spec` with more than one gateway"))
@@ -811,6 +828,17 @@ impl Cell {
                         "{}: `attempts` holds of every count",
                         at()
                     );
+                    if let Some(stream) = answers.stream {
+                        let s = stream
+                            .with_context(|| format!("{}: `answers.stream` is null", at()))?;
+                        let any = s.events.is_some()
+                            || s.done.is_some()
+                            || s.usage.is_some()
+                            || s.error.is_some();
+                        ensure!(any, "{}: `answers.stream` names no field", at());
+                        let ok = !s.events.is_some_and(|b| b.holds_of_all());
+                        ensure!(ok, "{}: `answers.stream.events` holds of all", at());
+                    }
                     if answers.attempts.is_some() {
                         self.check_receipt_ids(of, "attempts", &at)?;
                     } else if answers.in_turn == Some(Some(true))

@@ -219,10 +219,12 @@ impl<'a> Tracker<'a> {
                         &|_| Ok(()),
                     )?;
                 }
+                Condition::Aborts(aborts) => self.require_started(&aborts.worker)?,
                 _ => {}
             },
             Step::StateLoad(state) => self.require_running(&state.worker)?,
             Step::Health(health) => self.require_running(&health.worker)?,
+            Step::Fault(fault) => self.require_running(&fault.worker)?,
             // Under a controller the gateways hear of a worker from the controller alone.
             Step::Join(_) | Step::Leave(_) | Step::Replace(_) | Step::Restart(_) => ensure!(
                 self.replica == Replica::Running,

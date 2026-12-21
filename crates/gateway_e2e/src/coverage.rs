@@ -201,6 +201,7 @@ cell_file_kinds! {
         Step::Resume(_) => "resume",
         Step::Kill(_) => "kill",
         Step::Health(_) => "health",
+        Step::Fault(_) => "fault",
         Step::Reports(_) => "reports",
         Step::Spec(_) => "spec",
         Step::Load(_) => "load",

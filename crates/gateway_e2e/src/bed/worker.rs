@@ -36,6 +36,7 @@ pub struct Worker {
     pub(super) listed: bool,
     pub(super) alive: bool,
     pub(super) prior_received: u64,
+    pub(super) prior_aborts: u64,
     pub(super) prior_received_at_replace: u64,
     pub(super) prior_receipts: Vec<Receipt>,
 }
@@ -108,6 +109,7 @@ impl Bed {
                 listed: true,
                 alive: true,
                 prior_received: 0,
+                prior_aborts: 0,
                 prior_received_at_replace: 0,
                 prior_receipts: Vec::new(),
             });
@@ -170,6 +172,13 @@ impl Bed {
         http::post_json(client, &url, &body).await.map(drop)
     }
 
+    /// Arms or clears the worker's `/admin/fault/{listener}/fail` hook.
+    pub async fn set_fault(&self, client: &Client, worker: &Worker, query: &str) -> Result<()> {
+        let (a, l) = (&worker.admin, &worker.listener);
+        http::post_empty(client, &format!("{a}/admin/fault/{l}/fail?{query}")).await?;
+        Ok(())
+    }
+
     /// How many generation requests a worker says it received, whoever sent
     /// them, across any restarts or kills in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
@@ -184,6 +193,19 @@ impl Bed {
         let current =
             count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
         Ok(worker.prior_received + current)
+    }
+
+    /// How many aborted requests a worker says it observed across any restarts or kills.
+    pub async fn aborts(&self, client: &Client, worker: &Worker) -> Result<u64> {
+        if !worker.alive {
+            return Ok(worker.prior_aborts);
+        }
+        let url = format!("{}/admin/ops/all", worker.admin);
+        let ops = http::get_json(client, &url).await?;
+        let row = rows(&ops).find(|r| r["worker"] == worker.listener.as_str());
+        let n = row.and_then(|r| r["aborts"]["count"].as_u64());
+        let n = n.ok_or_else(|| anyhow!("{url} states no abort count of {}", worker.listener))?;
+        Ok(worker.prior_aborts + n)
     }
 
     pub async fn receipts(&self, client: &Client, worker: &Worker) -> Result<Vec<Receipt>> {

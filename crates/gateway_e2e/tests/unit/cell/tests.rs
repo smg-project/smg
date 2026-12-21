@@ -1923,10 +1923,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "the map `{ not: x }`",
         ),
         (
-            answers("stream: { events: { min: 40 }, done: false, error: false }"),
-            "entry 1 of the expected answers: `answers.stream`",
-        ),
-        (
             answers("still_open: 3"),
             "entry 1 of the expected answers: `answers.still_open`",
         ),
@@ -1966,10 +1962,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
-        ),
-        (
-            answers("stream: ~"),
-            "entry 1 of the expected answers: `answers.stream`",
         ),
         (
             answers("still_open: ~"),
@@ -4082,4 +4074,73 @@ expect:
             && got.contains("`send.ends`"),
         "unexpected refusal: {got}"
     );
+}
+
+#[test]
+fn answers_stream_fault_and_until_aborts_parse_and_refuse_invalid_forms() {
+    let ok = "\
+shows: Requests in motion.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - fault: { worker: a, status: 503, count: 1 }
+  - until: { aborts: { worker: a, count: 1 } }
+  - send: { as: one, body: { model: mock-model, stream: true, messages: [{ role: user, content: hi }] } }
+expect:
+  - answers: { of: one, status: 200, stream: { events: { min: 1 }, done: true, usage: true, error: false } }
+";
+    let cell = parse(ok).unwrap();
+    assert!(matches!(cell.script[0], Step::Fault(_)));
+    assert!(matches!(
+        cell.script[1],
+        Step::Until(Until {
+            condition: Condition::Aborts(_),
+            ..
+        })
+    ));
+
+    for (edit_from, edit_to, want) in [
+        (
+            "args: [--engine, realistic]",
+            "args: []",
+            "`fault` requires `--engine realistic`",
+        ),
+        (
+            "aborts: { worker: a, count: 1 }",
+            "aborts: { worker: a, count: { min: 0 } }",
+            "`until.aborts.count` holds of every number",
+        ),
+        (
+            "stream: { events: { min: 1 }, done: true, usage: true, error: false }",
+            "stream: ~",
+            "`answers.stream` is null",
+        ),
+        (
+            "stream: { events: { min: 1 }, done: true, usage: true, error: false }",
+            "stream: {}",
+            "`answers.stream` names no field",
+        ),
+        (
+            "stream: { events: { min: 1 }, done: true, usage: true, error: false }",
+            "stream: { events: { min: 0 } }",
+            "`answers.stream.events` holds of all",
+        ),
+    ] {
+        let got = refusal(&ok.replacen(edit_from, edit_to, 1));
+        assert!(got.contains(want), "{edit_to}: {got}");
+    }
+
+    let after_kill = "\
+shows: Fault on killed worker.
+workers: [{ name: a, args: [--engine, realistic] }]
+script:
+  - kill: a
+  - fault: { worker: a, status: 503 }
+  - restart: a
+  - send: { as: one }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    let got = refusal(after_kill);
+    assert!(got.contains("is not running"), "{got}");
 }

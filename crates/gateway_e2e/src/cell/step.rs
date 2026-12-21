@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::{each_text, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound};
 use crate::{
+    faults::FaultStep,
     metrics::Metric,
     written::{key_written, Written},
 };
@@ -27,6 +28,7 @@ pub enum Step {
     Resume(String),
     Kill(Kill),
     Health(Health),
+    Fault(FaultStep),
     Reports(Reports),
     Spec(SpecChange),
     Load(LoadStep),
@@ -51,6 +53,7 @@ impl Step {
             Self::Resume(_) => "resume",
             Self::Kill(_) => "kill",
             Self::Health(_) => "health",
+            Self::Fault(_) => "fault",
             Self::Reports(_) => "reports",
             Self::Spec(_) => "spec",
             Self::Load(_) => "load",
@@ -91,6 +94,8 @@ struct StepFile {
     #[serde(default, deserialize_with = "key_written")]
     health: Written<Health>,
     #[serde(default, deserialize_with = "key_written")]
+    fault: Written<FaultStep>,
+    #[serde(default, deserialize_with = "key_written")]
     reports: Written<Reports>,
     #[serde(default, deserialize_with = "key_written")]
     spec: Written<SpecChange>,
@@ -122,6 +127,7 @@ impl TryFrom<StepFile> for Step {
             resume,
             kill,
             health,
+            fault,
             reports,
             spec,
             load,
@@ -144,6 +150,7 @@ impl TryFrom<StepFile> for Step {
                 kind(resume, Step::Resume),
                 kind(kill, Step::Kill),
                 kind(health, Step::Health),
+                kind(fault, Step::Fault),
                 kind(spec, Step::Spec),
             ],
             [
@@ -154,8 +161,8 @@ impl TryFrom<StepFile> for Step {
                 ("together", kind(together, Step::Together)),
             ],
             "a step is one of `send`, `wait`, `until`, `state_load`, `mark`, `join`, `leave`, \
-             `restart`, `replace`, `pause`, `resume`, `kill`, `health`, `reports`, `spec`, \
-             `load`, `load_rate`, `end_load` and `together`",
+             `restart`, `replace`, `pause`, `resume`, `kill`, `health`, `fault`, `reports`, \
+             `spec`, `load`, `load_rate`, `end_load` and `together`",
         )
     }
 }
@@ -305,6 +312,7 @@ pub enum Condition {
     Ended(UntilCount),
     Metric(Metric),
     Ready(String),
+    Aborts(WorkerCount),
 }
 
 impl Condition {
@@ -317,6 +325,7 @@ impl Condition {
             Self::Ended(_) => "ended",
             Self::Metric(_) => "metric",
             Self::Ready(_) => "ready",
+            Self::Aborts(_) => "aborts",
         }
     }
 }
@@ -338,6 +347,8 @@ struct UntilFile {
     metric: Written<Metric>,
     #[serde(default, deserialize_with = "key_written")]
     ready: Written<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    aborts: Written<WorkerCount>,
     #[serde(default = "ten_seconds")]
     within_ms: u64,
 }
@@ -351,6 +362,7 @@ impl TryFrom<UntilFile> for Until {
                 kind(file.report_read, Condition::ReportRead),
                 kind(file.metric, Condition::Metric),
                 kind(file.ready, Condition::Ready),
+                kind(file.aborts, Condition::Aborts),
             ],
             [
                 ("overloaded", kind(file.overloaded, Condition::Overloaded)),
@@ -359,7 +371,7 @@ impl TryFrom<UntilFile> for Until {
                 ("ended", kind(file.ended, Condition::Ended)),
             ],
             "`until` waits for one of `report_read`, `overloaded`, `leader`, `answered`, `ended`, \
-             `metric` and `ready`",
+             `metric`, `ready` and `aborts`",
         )?;
         Ok(Self {
             condition,
@@ -411,6 +423,14 @@ impl<'de> de::Visitor<'de> for ReportReadVisitor {
 pub struct UntilCount {
     pub of: String,
     pub count: u64,
+}
+
+/// Worker abort count awaited by an `until.aborts` step.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerCount {
+    pub worker: String,
+    pub count: Bound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
