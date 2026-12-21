@@ -3705,6 +3705,84 @@ fn unwind_during_staffed_does_not_publish_uncounted_rebound_membership() {
 }
 
 #[test]
+fn unwind_during_staffed_retains_dirty_key_when_replaced_object_stays_named() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "live",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("live");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let a2 = ready_worker("http://unwind-a:8000", MODEL);
+    let id_a = worker_id(&*a2);
+    let l_a2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2)]);
+    admitted.staffed(&lim, 0, (&l_a2, &[id_a], None), None, &clock, now);
+
+    let a1 = ready_worker("http://unwind-a:8000", MODEL);
+    let l_a1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a1)]);
+    admitted.staffed(&lim, 0, (&l_a1, &[id_a], None), None, &clock, now);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(false)
+    );
+
+    let b = ready_worker("http://unwind-b:8000", MODEL);
+    let id_b = worker_id(&*b);
+    let l_ab: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2), Arc::clone(&b)]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hook = on_join_runtime_state(|worker| {
+            assert_ne!(
+                worker.url(),
+                "http://unwind-b:8000",
+                "simulated runtime_state panic on B"
+            );
+        });
+        admitted.staffed(&lim, 0, (&l_ab, &[id_a, id_b], None), None, &clock, now);
+    }));
+    assert!(result.is_err(), "worker B runtime_state panic must unwind");
+
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        None,
+        "unwind must not publish A2's uncounted membership before restate"
+    );
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert!(
+        admitted
+            .kept
+            .lock()
+            .workers
+            .get(&(id_a, 0))
+            .expect("A stays bound to A2")
+            .holds(&a2),
+        "sweep must keep A2 bound while its earlier list l_a2 remains alive"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(false),
+        "sweep must publish A2 via the retained dirty key without rebinding A"
+    );
+    assert!(admitted.member_of(&lim, 0, (id_b, 0)).is_none());
+
+    drop(l_a1);
+    drop(l_a2);
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert!(admitted.senders.load().is_empty());
+}
+
+#[test]
 fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
     let mut admitted = Admitted::new(2);
     for (idx, name) in [(0, "adm-wide"), (1, "adm-pin")] {

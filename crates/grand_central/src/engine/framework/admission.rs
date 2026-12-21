@@ -1545,6 +1545,8 @@ struct Held {
     role: Role,
     /// How many ranks the object stands for, from its first.
     ranks: u16,
+    /// On a wide `(id, 0)` binding, how many of ranks `1..ranks` a live pinned binding shares.
+    /// `sync_senders` keeps it from the published table, so every change to `of` must mark dirty.
     overlapped: u16,
     /// The summed row and its oldest rank's sample on the engine's clock.
     report: Option<(LoadRow, u64)>,
@@ -1985,6 +1987,8 @@ struct Kept {
     known_by_number: FxHashMap<u64, usize>,
     known_by_model: Vec<FxHashMap<Box<str>, usize>>,
     workers: FxHashMap<Key, Held>,
+    /// Keys whose senders entries the next whole pass republishes, with the widest rank span each
+    /// stood for; kept across an unwind so that pass catches up.
     dirty: FxHashMap<Key, u16>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
