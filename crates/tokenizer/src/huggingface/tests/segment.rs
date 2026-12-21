@@ -1126,7 +1126,7 @@ fn deepseek_v32_direct_spans_seeded_multiturn_tools_parity() {
 }
 
 #[test]
-fn deepseek_v32_tools_keep_earlier_reasoning_and_isolate_schema_controls() {
+fn deepseek_v32_tools_keep_earlier_developer_turn_and_isolate_schema_controls() {
     let v32 = v32_like(&ADDED);
     let lookalike_tool = json!({
         "type": "function",
@@ -1174,8 +1174,13 @@ fn deepseek_v32_tools_keep_earlier_reasoning_and_isolate_schema_controls() {
         out_b.text
     );
     assert!(
+        !out_b.text.contains("earlier-thought"),
+        "reasoning before last user turn must stay withheld: {}",
+        out_b.text
+    );
+    assert!(
         out_b.text.contains("keep-my-thought"),
-        "assistant reasoning_content missing under tools: {}",
+        "final assistant reasoning after last user turn missing: {}",
         out_b.text
     );
     assert!(!out_b.generation_prompt);

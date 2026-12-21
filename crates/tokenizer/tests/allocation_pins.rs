@@ -2780,22 +2780,33 @@ fn deepseek_v32_tools_render_skips_message_and_tool_clone() {
         let _ = tok_body
             .apply_chat_template_with_encoding(&big, thin_p(), None)
             .expect("warm big body with tools");
+        let b0 = bytes();
         let (small_out, small_calls) = allocations_during(|| {
             tok_body
                 .apply_chat_template_with_encoding(&small, thin_p(), None)
                 .expect("small body with tools")
         });
+        let small_bytes = bytes().wrapping_sub(b0);
+        let b1 = bytes();
         let (big_out, big_calls) = allocations_during(|| {
             tok_body
                 .apply_chat_template_with_encoding(&big, thin_p(), None)
                 .expect("big body with tools")
         });
+        let big_bytes = bytes().wrapping_sub(b1);
         assert_single_leading_tools(&small_out.text, "small_body");
         assert_single_leading_tools(&big_out.text, "big_body");
         assert!(big_out.text.len() > 100_000);
         assert!(
             big_calls <= small_calls + 4,
             "100 KB V3.2 tool render must not re-flatten or clone body ({big_calls} vs 10 B {small_calls})"
+        );
+        let small_extra = small_bytes.saturating_sub(small_out.text.capacity());
+        let big_extra = big_bytes.saturating_sub(big_out.text.capacity());
+        assert!(
+            big_extra <= small_extra + 4096,
+            "100 KB V3.2 tool render must not clone body bytes \
+             (extra {big_extra} B vs 10 B extra {small_extra} B)"
         );
     })
     .join()

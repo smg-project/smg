@@ -4784,8 +4784,9 @@ fn deepseek_response_format(
 }
 
 /// Attach `tools` and the request's `response_format` to a leading system
-/// message (prepending an empty one when needed) for `apply_deepseek_v4`; V3.2
-/// attaches borrowed request tools directly inside `deepseek_v32::render_into`.
+/// message (an empty one put first when needed), mirroring the wrapper step in
+/// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving
+/// path, for `apply_deepseek_v4` (V3.2 does it inside `deepseek_v32::render_into`).
 /// Returns `None` when no rewrite is needed so callers borrow the input slice.
 fn inject_tools_and_response_format(
     messages: &[serde_json::Value],

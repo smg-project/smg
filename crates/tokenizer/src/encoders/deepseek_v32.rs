@@ -680,14 +680,14 @@ fn render_into<S: PromptSink>(
                     .take_while(|m| text(m, "role") == "tool")
                     .count();
             let run_len = run_end - idx;
-            let call_count = if idx == 0 && synthetic_leading_system {
+            // Same context text as `tool_run_call_count` for a preceding `"system"` role.
+            if idx == 0 && synthetic_leading_system {
                 return Err(DsEncodingError::InvalidToolMessages {
                     index: 0,
                     context: "tool result follows a system message, not an assistant turn with tool_calls".to_string(),
                 });
-            } else {
-                tool_run_call_count(idx, full_messages).map_err(remap_err)?
-            };
+            }
+            let call_count = tool_run_call_count(idx, full_messages).map_err(remap_err)?;
             if run_len > call_count {
                 return Err(DsEncodingError::NoToolCalls);
             }
@@ -1316,7 +1316,7 @@ pub(crate) mod tests {
                     json!({"role": "system", "content": "Sys.", "tools": [other_tool.clone()]}),
                     user("hi"),
                 ],
-                Some(vec![no_fn_tool]),
+                Some(vec![no_fn_tool.clone()]),
             ),
             ("no_system", vec![user("hi")], Some(vec![tool.clone()])),
             (
@@ -1391,6 +1391,11 @@ pub(crate) mod tests {
                     json!({"role": "system", "ro\u{FDD0}le": "developer", "content": "dev"}),
                     user("u"),
                 ],
+                Some(vec![tool.clone()]),
+            ),
+            (
+                "colliding_marked_role_developer_is_last_user",
+                vec![json!({"role": "system", "ro\u{FDD0}le": "developer", "content": "dev"})],
                 Some(vec![tool.clone()]),
             ),
             (
@@ -1599,8 +1604,9 @@ pub(crate) mod tests {
             &EncodeParams::default(),
             0,
         )
-        .expect("keep reasoning with tools");
+        .expect("keep earlier developer turn with tools");
         assert!(keep_spans.text().contains("Keep dev."));
+        assert!(!keep_spans.text().contains("earlier"));
         assert!(keep_spans.text().contains("keep-thought"));
 
         // An invalid colliding leading turn omits server-injected tools from the error dump.
@@ -1649,36 +1655,41 @@ pub(crate) mod tests {
             add_default_bos_token: true,
             drop_thinking: false,
         };
-        let want_err = injected_render(
-            &lead_tool,
-            Some(std::slice::from_ref(&tool)),
-            ThinkingMode::Chat,
-            &p,
-        )
-        .unwrap_err();
-        let Err(got_marked_err) = render_messages_with_tools(
-            &lead_tool,
-            Some(std::slice::from_ref(&tool)),
-            ThinkingMode::Chat,
-            &p,
-        ) else {
-            panic!("expected leading tool error from render_messages_with_tools");
-        };
-        let Err(got_spans_err) = render_spans(
-            &lead_tool,
-            Some(std::slice::from_ref(&tool)),
-            ThinkingMode::Chat,
-            &p,
-            0,
-        ) else {
-            panic!("expected leading tool error from render_spans");
-        };
-        assert_eq!(got_marked_err.to_string(), want_err.to_string());
-        assert_eq!(got_spans_err.to_string(), want_err.to_string());
-        assert!(matches!(
-            got_spans_err,
-            DsEncodingError::InvalidToolMessages { index: 0, .. }
-        ));
+        for (kind, t) in [("fn_tool", &tool), ("non_fn_tool", &no_fn_tool)] {
+            let want_err = injected_render(
+                &lead_tool,
+                Some(std::slice::from_ref(t)),
+                ThinkingMode::Chat,
+                &p,
+            )
+            .unwrap_err();
+            let Err(got_marked_err) = render_messages_with_tools(
+                &lead_tool,
+                Some(std::slice::from_ref(t)),
+                ThinkingMode::Chat,
+                &p,
+            ) else {
+                panic!("{kind}: expected leading tool error from render_messages_with_tools");
+            };
+            let Err(got_spans_err) = render_spans(
+                &lead_tool,
+                Some(std::slice::from_ref(t)),
+                ThinkingMode::Chat,
+                &p,
+                0,
+            ) else {
+                panic!("{kind}: expected leading tool error from render_spans");
+            };
+            assert_eq!(got_marked_err.to_string(), want_err.to_string(), "{kind}");
+            assert_eq!(got_spans_err.to_string(), want_err.to_string(), "{kind}");
+            assert!(
+                matches!(
+                    got_spans_err,
+                    DsEncodingError::InvalidToolMessages { index: 0, .. }
+                ),
+                "{kind}: got {got_spans_err:?}"
+            );
+        }
     }
 
     #[test]
