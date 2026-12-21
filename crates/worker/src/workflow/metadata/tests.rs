@@ -727,3 +727,78 @@ async fn a_text_that_names_no_runtime_is_refused_before_a_connect() {
     );
     assert_eq!(connector.connects(), 0);
 }
+
+#[tokio::test]
+async fn keyed_grpcs_label_refresh_honors_connector_tls_for_grpc_mode_only() {
+    use crate::identity::metadata::KEYED_GRPC_NEEDS_TLS;
+
+    let client = worker_client();
+    let tls = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[])).with_tls();
+    let (labels, detected) = discover_engine_labels(
+        &client,
+        &tls,
+        "grpcs://worker-a:9000",
+        ConnectionMode::Grpc,
+        GRPC_RUNTIME.as_str(),
+        Some("worker-secret"),
+        true,
+    )
+    .await
+    .expect("TLS-capable connector accepts keyed grpcs:// in gRPC mode");
+    assert_eq!(label(&labels, "model_path"), Some("org/model-a"));
+    assert_eq!(detected.as_deref(), Some(GRPC_RUNTIME.as_str()));
+    assert_eq!(tls.connects(), 1);
+
+    let plain = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[]));
+    let plain_err = discover_engine_labels(
+        &client,
+        &plain,
+        "grpcs://worker-a:9000",
+        ConnectionMode::Grpc,
+        GRPC_RUNTIME.as_str(),
+        Some("worker-secret"),
+        true,
+    )
+    .await
+    .expect_err("plaintext connector refuses keyed grpcs://");
+    assert_eq!(plain_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain.connects(), 0);
+
+    let tls_refused = describing(Ok(&[("model_path", "org/model-a")]), Ok(&[])).with_tls();
+    for (url, mode, reason) in [
+        (
+            "grpcs://worker-a:9000",
+            ConnectionMode::Http,
+            "requires gRPC",
+        ),
+        (
+            "grpcs://worker-a:9000",
+            ConnectionMode::Zmq,
+            "requires gRPC",
+        ),
+        (
+            "GRPCS://worker-a:9000",
+            ConnectionMode::Grpc,
+            KEYED_GRPC_NEEDS_TLS,
+        ),
+        (
+            "https://worker-a:9000",
+            ConnectionMode::Grpc,
+            KEYED_GRPC_NEEDS_TLS,
+        ),
+    ] {
+        let err = discover_engine_labels(
+            &client,
+            &tls_refused,
+            url,
+            mode,
+            GRPC_RUNTIME.as_str(),
+            Some("worker-secret"),
+            true,
+        )
+        .await
+        .expect_err("refused");
+        assert!(err.contains(reason), "{url} {mode}: {err}");
+    }
+    assert_eq!(tls_refused.connects(), 0);
+}

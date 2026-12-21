@@ -21,7 +21,9 @@ use crate::{
     identity::{
         basic::ConnectionMode,
         endpoint::Endpoint,
-        metadata::{KEYED_GRPC_NEEDS_EXPLICIT_URL, KEYED_GRPC_NEEDS_TLS, UNSENT_KEY},
+        metadata::{
+            WorkerKeyCheck, KEYED_GRPC_NEEDS_EXPLICIT_URL, KEYED_GRPC_NEEDS_TLS, UNSENT_KEY,
+        },
     },
     jobs::WorkerJobAsker,
     worker::{EngineDial, WorkerSpec},
@@ -201,9 +203,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
             message,
         };
-        config
-            .check_key()
-            .map_err(|reason| failed(reason.to_owned()))?;
+        let supports_tls = host.engine_connector().supports_tls();
+        let key_mode = if supports_tls && config.url.starts_with("grpcs://") {
+            ConnectionMode::Grpc
+        } else {
+            config.key_transport()
+        };
+        if let Some(key) = config.api_key.as_deref() {
+            WorkerKeyCheck::default()
+                .check_with_tls(config, key_mode, key, supports_tls)
+                .map_err(|reason| failed(reason.to_owned()))?;
+        }
         let connection_mode = if let Some(connection_mode) = ConnectionMode::from_url(&url) {
             let result = match connection_mode {
                 ConnectionMode::Http => {

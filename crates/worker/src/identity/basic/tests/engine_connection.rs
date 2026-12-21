@@ -14,13 +14,17 @@ use tokio::sync::OnceCell;
 
 use crate::{
     connection::engine::{
-        EngineConnection, EngineConnectionCache, EngineConnector, ZmqLink, NO_ENGINE_CONNECTOR,
+        ConnectorDefault, EngineConnection, EngineConnectionCache, EngineConnector, ZmqLink,
+        NO_ENGINE_CONNECTOR,
     },
     identity::{
-        basic::Worker, builder::BasicWorkerBuilder, error::WorkerError, metadata::UNSENT_KEY,
+        basic::Worker,
+        builder::BasicWorkerBuilder,
+        error::WorkerError,
+        metadata::{KEYED_GRPC_NEEDS_TLS, UNSENT_KEY},
     },
     test_support::{no_health_check, CountingConnector, NoEngine},
-    worker::{ConnectionMode, EngineDial, RuntimeType},
+    worker::{ConnectionMode, EngineDial, RuntimeType, WorkerSpec},
 };
 
 fn grpc_worker() -> BasicWorkerBuilder {
@@ -421,4 +425,252 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
         worker.engine_connection_if_initialized().is_none(),
         "restoring plaintext must still see an empty connection cell"
     );
+}
+
+#[tokio::test]
+async fn a_keyed_grpcs_worker_honors_a_tls_capable_connector() {
+    let tls = Arc::new(CountingConnector::default().with_tls());
+    let worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("grpcs://engine:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .api_key("worker-key")
+            .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+
+    assert!(worker.engine_connector().is_some());
+    assert_eq!(
+        EngineDial::for_worker(worker.as_ref())
+            .expect("TLS-capable connector accepts keyed grpcs://")
+            .api_key(),
+        Some("worker-key")
+    );
+    assert!(worker.engine_connection().await.unwrap().is_some());
+    assert_eq!(tls.connects(), 1);
+    assert_eq!(tls.keys(), [Some("worker-key".to_owned())]);
+
+    assert_eq!(
+        <BasicWorkerBuilder>::check_replacement_key(worker.as_ref(), "next-key"),
+        Ok(())
+    );
+    assert_eq!(
+        <BasicWorkerBuilder>::check_replacement_key(worker.as_ref(), "bad "),
+        Err(UNSENT_KEY)
+    );
+    let rebuilt = <BasicWorkerBuilder>::carrying(&worker)
+        .api_key("next-key")
+        .build();
+    assert!(rebuilt.engine_connector().is_some());
+    assert_eq!(
+        EngineDial::for_worker(&rebuilt)
+            .expect("rebuilt worker keeps TLS connector")
+            .api_key(),
+        Some("next-key")
+    );
+
+    let dp_tls = Arc::new(CountingConnector::default().with_tls());
+    let dp_worker = <BasicWorkerBuilder>::new("grpcs://engine:50051")
+        .connection_mode(ConnectionMode::Grpc)
+        .dp_config(0, 2)
+        .api_key("dp-key")
+        .engine_connector(Arc::clone(&dp_tls) as Arc<dyn EngineConnector>)
+        .build();
+    assert_eq!(
+        EngineDial::for_worker(&dp_worker)
+            .expect("DP-aware keyed grpcs:// passes")
+            .api_key(),
+        Some("dp-key")
+    );
+    assert!(dp_worker.engine_connection().await.unwrap().is_some());
+    assert_eq!(dp_tls.keys(), [Some("dp-key".to_owned())]);
+
+    let discovered = <BasicWorkerBuilder>::new("grpcs://engine:50051")
+        .connection_mode(ConnectionMode::Grpc)
+        .discovery_api_key("grpcs://engine:50051", "disc-key")
+        .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+        .build();
+    assert_eq!(
+        EngineDial::for_worker(&discovered)
+            .expect("discovered keyed grpcs:// passes with TLS connector")
+            .api_key(),
+        Some("disc-key")
+    );
+
+    struct TlsDefault;
+    impl ConnectorDefault for TlsDefault {
+        fn default_connector() -> Option<Arc<dyn EngineConnector>> {
+            Some(Arc::new(CountingConnector::default().with_tls()))
+        }
+    }
+    let defaulted: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<TlsDefault>::new("grpcs://engine:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("default-key")
+            .build(),
+    );
+    assert!(defaulted.engine_connector().is_some());
+    assert_eq!(
+        EngineDial::for_worker(defaulted.as_ref())
+            .expect("default TLS connector accepts keyed grpcs://")
+            .api_key(),
+        Some("default-key")
+    );
+    assert_eq!(
+        BasicWorkerBuilder::<TlsDefault>::check_replacement_key(defaulted.as_ref(), "rotated"),
+        Ok(())
+    );
+}
+
+#[tokio::test]
+async fn a_keyed_grpcs_worker_refuses_plaintext_absent_or_mismatched_inputs() {
+    let plain = Arc::new(CountingConnector::default());
+    let tls = Arc::new(CountingConnector::default().with_tls());
+
+    let plain_worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("grpcs://engine:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("worker-key")
+            .engine_connection(NoEngine)
+            .engine_connector(Arc::clone(&plain) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+    let absent_worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("grpcs://engine:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("worker-key")
+            .engine_connection(NoEngine)
+            .build(),
+    );
+    for refused in [&plain_worker, &absent_worker] {
+        assert!(refused.engine_connector().is_none());
+        assert!(refused.engine_connection_if_initialized().is_none());
+        assert_eq!(
+            EngineDial::for_worker(refused.as_ref()).expect_err("refused"),
+            KEYED_GRPC_NEEDS_TLS
+        );
+        assert_eq!(
+            <BasicWorkerBuilder>::check_replacement_key(refused.as_ref(), "next-key"),
+            Err(KEYED_GRPC_NEEDS_TLS)
+        );
+        let err = refused.engine_connection().await.err().expect("refused");
+        assert!(err.to_string().contains(KEYED_GRPC_NEEDS_TLS), "{err}");
+    }
+    assert_eq!(plain.connects(), 0);
+
+    let keyless_plain: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("grpcs://engine:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connector(Arc::clone(&plain) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+    assert_eq!(
+        <BasicWorkerBuilder>::check_replacement_key(keyless_plain.as_ref(), "next-key"),
+        Err(KEYED_GRPC_NEEDS_TLS)
+    );
+
+    let tls_worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("grpcs://engine:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .api_key("worker-key")
+            .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+    let downgraded = <BasicWorkerBuilder>::carrying(&tls_worker)
+        .engine_connector(Arc::clone(&plain) as Arc<dyn EngineConnector>)
+        .build();
+    assert!(downgraded.engine_connector().is_none());
+    assert_eq!(
+        EngineDial::for_worker(&downgraded).expect_err("downgrade refused"),
+        KEYED_GRPC_NEEDS_TLS
+    );
+
+    for (url, mode) in [
+        ("GRPCS://engine:50051", ConnectionMode::Grpc),
+        ("Grpcs://engine:50051", ConnectionMode::Grpc),
+        ("grpcs:engine:50051", ConnectionMode::Grpc),
+        (" grpcs://engine:50051", ConnectionMode::Grpc),
+        ("https://engine:50051", ConnectionMode::Grpc),
+        ("grpcs://engine:50051", ConnectionMode::Http),
+        ("grpcs://engine:50051", ConnectionMode::Zmq),
+    ] {
+        let worker: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .connection_mode(mode)
+                .api_key("worker-key")
+                .engine_connection(NoEngine)
+                .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+                .build(),
+        );
+        assert!(worker.engine_connector().is_none(), "{url} {mode}");
+        assert!(
+            worker.engine_connection_if_initialized().is_none(),
+            "{url} {mode}"
+        );
+        assert!(
+            EngineDial::for_worker(worker.as_ref()).is_err(),
+            "{url} {mode}"
+        );
+        assert!(
+            <BasicWorkerBuilder>::check_replacement_key(worker.as_ref(), "next-key").is_err(),
+            "{url} {mode}"
+        );
+    }
+
+    let keyless_http: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("grpcs://engine:50051")
+            .connection_mode(ConnectionMode::Http)
+            .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+            .build(),
+    );
+    assert!(
+        <BasicWorkerBuilder>::check_replacement_key(keyless_http.as_ref(), "next-key").is_err()
+    );
+
+    for (original, connector) in [
+        (
+            "grpcs://engine:50051",
+            Arc::clone(&plain) as Arc<dyn EngineConnector>,
+        ),
+        (
+            "GRPCS://engine:50051",
+            Arc::clone(&tls) as Arc<dyn EngineConnector>,
+        ),
+        ("engine:50051", Arc::clone(&tls) as Arc<dyn EngineConnector>),
+    ] {
+        let worker = <BasicWorkerBuilder>::new("grpcs://engine:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .discovery_api_key(original, "disc-key")
+            .engine_connector(connector)
+            .build();
+        assert!(worker.api_key().is_none(), "{original}");
+        assert!(worker.engine_connector().is_none(), "{original}");
+        assert!(EngineDial::for_worker(&worker).is_err(), "{original}");
+    }
+
+    let bad_header = <BasicWorkerBuilder>::new("grpcs://engine:50051")
+        .connection_mode(ConnectionMode::Grpc)
+        .api_key("worker-key ")
+        .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+        .build();
+    assert!(bad_header.engine_connector().is_none());
+    assert_eq!(
+        EngineDial::for_worker(&bad_header).expect_err("malformed key refused"),
+        UNSENT_KEY
+    );
+
+    let mut bad_base_spec = WorkerSpec::new("grpcs://engine:50051@0");
+    bad_base_spec.connection_mode = ConnectionMode::Grpc;
+    bad_base_spec.dp_base_url = Some("GRPCS://engine:50051".to_string());
+    bad_base_spec.api_key = Some("worker-key".to_string());
+    let bad_base = <BasicWorkerBuilder>::from_spec(bad_base_spec)
+        .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
+        .build();
+    assert!(bad_base.engine_connector().is_none());
+    assert_eq!(
+        EngineDial::for_worker(&bad_base).expect_err("uppercase dp_base_url refused"),
+        KEYED_GRPC_NEEDS_TLS
+    );
+
+    assert_eq!(tls.connects(), 0);
 }

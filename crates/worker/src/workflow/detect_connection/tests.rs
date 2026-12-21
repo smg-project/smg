@@ -1068,3 +1068,55 @@ async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
     };
     assert!(is_retryable(&transient));
 }
+
+#[tokio::test]
+async fn keyed_grpcs_connection_detection_honors_connector_tls() {
+    let mut spec = WorkerSpec::new("grpcs://worker-a:9000");
+    spec.api_key = Some("worker-secret".to_owned());
+
+    let tls_host = ProbingHost::new(false, grpc_engine(true).with_tls());
+    let mut tls_ctx = local_context(Arc::clone(&tls_host), spec.clone());
+    assert_eq!(
+        DetectConnectionModeStep
+            .execute(&mut tls_ctx)
+            .await
+            .expect("TLS-capable connector detects keyed grpcs://"),
+        StepResult::Success
+    );
+    assert_eq!(tls_ctx.data.connection_mode, Some(ConnectionMode::Grpc));
+    assert!(tls_host.connects() > 0);
+
+    let plain_host = ProbingHost::new(false, grpc_engine(true));
+    let mut plain_ctx = local_context(Arc::clone(&plain_host), spec);
+    let plain_err = DetectConnectionModeStep
+        .execute(&mut plain_ctx)
+        .await
+        .expect_err("plaintext connector refuses keyed grpcs://");
+    assert!(
+        plain_err.to_string().contains(KEYED_GRPC_NEEDS_TLS),
+        "{plain_err}"
+    );
+    assert!(!is_retryable(&plain_err));
+    assert_eq!(plain_host.connects(), 0);
+
+    let refused_host = ProbingHost::new(false, grpc_engine(true).with_tls());
+    for (url, key, reason) in [
+        (
+            "GRPCS://worker-a:9000",
+            "worker-secret",
+            KEYED_GRPC_NEEDS_TLS,
+        ),
+        ("grpcs://worker-a:9000", "worker-secret ", UNSENT_KEY),
+    ] {
+        let mut bad = WorkerSpec::new(url);
+        bad.api_key = Some(key.to_owned());
+        let mut ctx = local_context(Arc::clone(&refused_host), bad);
+        let err = DetectConnectionModeStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains(reason), "{url}: {err}");
+        assert!(!is_retryable(&err), "{url}: {err}");
+    }
+    assert_eq!(refused_host.connects(), 0);
+}

@@ -1865,3 +1865,40 @@ async fn http_detection_aborts_when_policy_rotates_before_skipped_legacy_404() {
     run_case(false).await;
     run_case(true).await;
 }
+
+#[tokio::test]
+async fn keyed_grpcs_runtime_detection_honors_connector_tls() {
+    use crate::identity::metadata::KEYED_GRPC_NEEDS_TLS;
+
+    let runtime = GRPC_DETECTION_ORDER[0];
+    let engine = Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    })));
+    let dial = EngineDial::for_key(Some("secret"));
+
+    let tls = ScriptedConnector::default()
+        .with_tls()
+        .with_engine(runtime, Arc::clone(&engine));
+    assert_eq!(
+        detect_grpc_runtime_with(&tls, "grpcs://worker-a:9000", 5, &dial).await,
+        Ok(runtime)
+    );
+    assert_eq!(tls.connects(), 1);
+
+    let plain = ScriptedConnector::default().with_engine(runtime, Arc::clone(&engine));
+    let plain_err = detect_grpc_runtime_with(&plain, "grpcs://worker-a:9000", 5, &dial)
+        .await
+        .expect_err("plaintext connector refuses keyed grpcs://");
+    assert_eq!(plain_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(plain.connects(), 0);
+
+    let tls_upper = ScriptedConnector::default()
+        .with_tls()
+        .with_engine(runtime, engine);
+    let upper_err = detect_grpc_runtime_with(&tls_upper, "GRPCS://worker-a:9000", 5, &dial)
+        .await
+        .expect_err("uppercase GRPCS:// is refused even with TLS");
+    assert_eq!(upper_err, KEYED_GRPC_NEEDS_TLS);
+    assert_eq!(tls_upper.connects(), 0);
+}

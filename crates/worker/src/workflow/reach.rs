@@ -225,7 +225,7 @@ pub async fn connect_grpc_for_probe(
     runtime: RuntimeType,
     dial: &EngineDial,
 ) -> Result<Arc<dyn EngineConnection>, String> {
-    dial.check_grpc(url)?;
+    dial.check_grpc_with_tls(url, connector.supports_tls())?;
     grpc_probe(
         dial,
         connector.connect_grpc_with(&grpc_base_url(url), runtime, dial),
@@ -356,7 +356,7 @@ pub(super) async fn probe_grpc<T>(
     dial: &EngineDial,
     accept: fn(HealthAnswer) -> Result<T, String>,
 ) -> Result<T, String> {
-    dial.check_grpc(url)?;
+    dial.check_grpc_with_tls(url, connector.supports_tls())?;
     let grpc_url = grpc_reachable_url(url)?;
     let timeout = Duration::from_secs(timeout_secs);
 

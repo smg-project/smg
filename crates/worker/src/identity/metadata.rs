@@ -131,13 +131,13 @@ impl WorkerKeyCheck {
         }
     }
 
-    pub(crate) fn validate(&mut self, spec: &mut WorkerSpec) {
+    pub(crate) fn validate_with_tls(&mut self, spec: &mut WorkerSpec, supports_tls: bool) {
         // A withheld discovery key leaves only its refusal until a caller supplies a new key.
         let Some(key) = spec.api_key.as_deref() else {
             return;
         };
         let mode = spec.key_transport();
-        self.refusal = self.check(spec, mode, key).err();
+        self.refusal = self.check_with_tls(spec, mode, key, supports_tls).err();
         if (mode == ConnectionMode::Grpc && key.is_empty())
             || (self.original.is_some() && self.refusal.is_some())
         {
@@ -151,15 +151,25 @@ impl WorkerKeyCheck {
         mode: ConnectionMode,
         key: &str,
     ) -> Result<(), &'static str> {
+        self.check_with_tls(spec, mode, key, false)
+    }
+
+    pub(crate) fn check_with_tls(
+        &self,
+        spec: &WorkerSpec,
+        mode: ConnectionMode,
+        key: &str,
+        supports_tls: bool,
+    ) -> Result<(), &'static str> {
         if mode == ConnectionMode::Grpc && key.is_empty() {
             return Ok(());
         }
         if let Some(original) = &self.original {
-            check_worker_key(original, Some(mode), true)?;
+            check_worker_key_with_tls(original, Some(mode), true, supports_tls)?;
         }
-        check_worker_key(&spec.url, Some(mode), true)?;
+        check_worker_key_with_tls(&spec.url, Some(mode), true, supports_tls)?;
         if let (ConnectionMode::Grpc, Some(base)) = (mode, &spec.dp_base_url) {
-            check_worker_key(base, Some(mode), true)?;
+            check_worker_key_with_tls(base, Some(mode), true, supports_tls)?;
         }
         check_grpc_header(Some(mode), Some(key))
     }
@@ -181,10 +191,23 @@ impl EngineDial {
     /// Check the original address before adding a scheme. A malformed key cannot authorize an
     /// anonymous probe.
     pub fn check_grpc(&self, url: &str) -> Result<(), &'static str> {
+        self.check_grpc_with_tls(url, false)
+    }
+
+    pub(crate) fn check_grpc_with_tls(
+        &self,
+        url: &str,
+        supports_tls: bool,
+    ) -> Result<(), &'static str> {
         if self.key_unsent() {
             return Err(UNSENT_KEY);
         }
-        check_worker_key(url, Some(ConnectionMode::Grpc), self.api_key().is_some())
+        check_worker_key_with_tls(
+            url,
+            Some(ConnectionMode::Grpc),
+            self.api_key().is_some(),
+            supports_tls,
+        )
     }
 }
 
@@ -213,6 +236,15 @@ pub fn check_worker_key(
     mode: Option<ConnectionMode>,
     has_key: bool,
 ) -> Result<(), &'static str> {
+    check_worker_key_with_tls(url, mode, has_key, false)
+}
+
+pub(crate) fn check_worker_key_with_tls(
+    url: &str,
+    mode: Option<ConnectionMode>,
+    has_key: bool,
+    supports_tls: bool,
+) -> Result<(), &'static str> {
     if !has_key {
         return Ok(());
     }
@@ -220,6 +252,12 @@ pub fn check_worker_key(
         return match mode {
             None | Some(ConnectionMode::Grpc) => Ok(()),
             _ => Err("a grpc:// URL requires gRPC to send the API key."),
+        };
+    }
+    if supports_tls && url.starts_with("grpcs://") {
+        return match mode {
+            Some(ConnectionMode::Grpc) => Ok(()),
+            _ => Err("a grpcs:// URL requires gRPC to send the API key."),
         };
     }
     match (Scheme::split_from(url), mode) {
@@ -442,4 +480,37 @@ pub fn http_route_url(base: &str, route: &str) -> String {
         url.push_str(params);
     }
     url
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_checks_retain_keyed_grpcs_tls_refusal() {
+        for mode in [
+            None,
+            Some(ConnectionMode::Grpc),
+            Some(ConnectionMode::Http),
+            Some(ConnectionMode::Zmq),
+        ] {
+            assert_eq!(
+                check_worker_key("grpcs://engine:50051", mode, true),
+                Err(KEYED_GRPC_NEEDS_TLS),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            EngineDial::for_key(Some("secret")).check_grpc("grpcs://engine:50051"),
+            Err(KEYED_GRPC_NEEDS_TLS)
+        );
+        let mut spec = WorkerSpec::new("grpcs://engine:50051");
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.api_key = Some("secret".to_string());
+        assert_eq!(spec.check_key(), Err(KEYED_GRPC_NEEDS_TLS));
+        assert_eq!(
+            WorkerKeyCheck::default().check(&spec, ConnectionMode::Grpc, "secret"),
+            Err(KEYED_GRPC_NEEDS_TLS)
+        );
+    }
 }

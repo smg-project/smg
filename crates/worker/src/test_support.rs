@@ -400,9 +400,18 @@ pub fn connected_zmq_group(url: &str, ranks: usize) -> Arc<dyn Worker> {
 pub struct CountingConnector {
     connects: AtomicUsize,
     keys: Mutex<Vec<Option<String>>>,
+    #[cfg(test)]
+    tls: bool,
 }
 
 impl CountingConnector {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_tls(mut self) -> Self {
+        self.tls = true;
+        self
+    }
+
     pub fn connects(&self) -> usize {
         self.connects.load(Ordering::SeqCst)
     }
@@ -440,6 +449,11 @@ impl EngineConnector for CountingConnector {
 
     async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn supports_tls(&self) -> bool {
+        self.tls
     }
 }
 
@@ -590,6 +604,8 @@ pub struct ScriptedConnector {
     engines: Vec<(RuntimeType, Arc<ScriptedAnswers>)>,
     connects: AtomicUsize,
     keeps_load_source: bool,
+    #[cfg(all(test, feature = "workflow"))]
+    tls: bool,
 }
 
 struct DownLoadSource;
@@ -602,6 +618,13 @@ impl LoadSource for DownLoadSource {
 }
 
 impl ScriptedConnector {
+    #[cfg(all(test, feature = "workflow"))]
+    #[must_use]
+    pub(crate) fn with_tls(mut self) -> Self {
+        self.tls = true;
+        self
+    }
+
     #[must_use]
     pub fn refusing_the_dial(mut self, reason: &str) -> Self {
         self.dial_refusal = Some(reason.to_string());
@@ -656,6 +679,11 @@ impl EngineConnector for ScriptedConnector {
             Some(reason) => Err(reason.clone()),
             None => Ok(()),
         }
+    }
+
+    #[cfg(all(test, feature = "workflow"))]
+    fn supports_tls(&self) -> bool {
+        self.tls
     }
 
     async fn http_load_source(
