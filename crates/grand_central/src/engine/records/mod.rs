@@ -506,7 +506,7 @@ pub(crate) fn stated_rank(spec: &WorkerSpec) -> u16 {
     u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX)
 }
 
-pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
+pub(crate) fn stated_ranks(spec: &WorkerSpec) -> usize {
     match (spec.dp_rank, spec.dp_size) {
         (None, Some(width)) => width.max(1),
         _ => 1,
