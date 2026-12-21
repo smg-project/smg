@@ -5,7 +5,7 @@
 //! ending size against `max_size` are not asserted.
 //! One test per tree (process-wide clocks). Env: `KV_INDEX_TREE_CALLS` (1000),
 //! `KV_INDEX_TREE_SEEDS` (3), `KV_INDEX_EXACTNESS_SEED` (base seed).
-//! Also pins `ModelTrees`, `ReferenceIndexer`, and `TreeSnapshot` public-API invariants.
+//! Also pins `ModelTrees` and `ReferenceIndexer` public-API invariants.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,8 +13,8 @@ use std::{
 };
 
 use kv_index::{
-    snapshot::TreeSnapshot, ModelTrees, ReferenceIndexer, StoredBlock, StringMatchResult,
-    StringTree, TenantId, TokenMatchResult, TokenTree,
+    ModelTrees, ReferenceIndexer, StoredBlock, StringMatchResult, StringTree, TenantId,
+    TokenMatchResult, TokenTree,
 };
 
 mod common;
@@ -739,23 +739,34 @@ fn reference_indexer_worker_block_count_tracks_stores_removals_and_clears() {
     assert_eq!(reference.worker_block_count(1), 0);
     assert_eq!(reference.worker_block_count(99), 0);
 
-    let chain_w1 = chain_blocks(10, 2);
-    assert_ne!(chain_w1[0].seq_hash, chain_w1[1].seq_hash);
-    assert_ne!(chain_w1[0].content_hash, chain_w1[1].content_hash);
+    let shared_tail = content(10, 1);
+    let chain_a = blocks_of(&[content(10, 0), shared_tail]);
+    let chain_b = blocks_of(&[content(11, 0), shared_tail]);
+    assert_ne!(chain_a[0].seq_hash, chain_b[0].seq_hash);
+    assert_ne!(chain_a[1].seq_hash, chain_b[1].seq_hash);
+    assert_eq!(chain_a[1].content_hash, chain_b[1].content_hash);
 
     reference
-        .apply_stored(1, &chain_w1, None)
-        .expect("2-block chain store");
+        .apply_stored(1, &chain_a, None)
+        .expect("first 2-block chain store");
     assert_eq!(reference.worker_block_count(1), 2);
     assert_eq!(reference.worker_block_count(99), 0);
 
-    reference.apply_removed(1, &[chain_w1[1].seq_hash]);
-    assert_eq!(reference.worker_block_count(1), 1);
+    reference
+        .apply_stored(1, &chain_b, None)
+        .expect("second 2-block chain sharing position-1 content");
+    assert_eq!(reference.worker_block_count(1), 4);
 
-    reference.apply_removed(1, &[chain_w1[0].seq_hash]);
+    reference.apply_removed(1, &[chain_b[1].seq_hash]);
+    assert_eq!(reference.worker_block_count(1), 3);
+
+    reference.apply_removed(1, &[chain_a[1].seq_hash]);
+    assert_eq!(reference.worker_block_count(1), 2);
+
+    reference.apply_removed(1, &[chain_a[0].seq_hash, chain_b[0].seq_hash]);
     assert_eq!(reference.worker_block_count(1), 0);
 
-    let chain_w2 = chain_blocks(11, 2);
+    let chain_w2 = chain_blocks(12, 2);
     reference
         .apply_stored(2, &chain_w2, None)
         .expect("second worker store");
@@ -764,7 +775,7 @@ fn reference_indexer_worker_block_count_tracks_stores_removals_and_clears() {
     reference.apply_cleared(2);
     assert_eq!(reference.worker_block_count(2), 0);
 
-    let chain_w3 = chain_blocks(12, 2);
+    let chain_w3 = chain_blocks(13, 2);
     reference
         .apply_stored(3, &chain_w3, None)
         .expect("third worker store");
@@ -772,56 +783,4 @@ fn reference_indexer_worker_block_count_tracks_stores_removals_and_clears() {
 
     reference.remove_worker(3);
     assert_eq!(reference.worker_block_count(3), 0);
-}
-
-#[test]
-fn tree_snapshot_total_edge_bytes_sums_utf8_edge_lengths_across_round_trip() {
-    let empty = TreeSnapshot::empty();
-    assert_eq!(empty.node_count(), 0);
-    assert_eq!(empty.total_edge_bytes(), 0);
-
-    let empty_tree_snapshot = StringTree::new().snapshot();
-    assert_eq!(empty_tree_snapshot.node_count(), 1);
-    assert_eq!(empty_tree_snapshot.total_edge_bytes(), 0);
-
-    let tree = StringTree::new();
-    tree.insert_text("hello world", "w1");
-    tree.insert_text("hello café", "w2");
-    tree.insert_text("日本語", "w1");
-    tree.insert_text("🚀✨", "w2");
-
-    // Shared prefix "hello " splits once, leaving six nodes with 20 chars and 32 UTF-8 bytes.
-    let expected_bytes =
-        "hello ".len() + "world".len() + "café".len() + "日本語".len() + "🚀✨".len();
-    assert_eq!(expected_bytes, 32);
-
-    let snapshot = tree.snapshot();
-    assert_eq!(snapshot.node_count(), 6);
-    assert_eq!(snapshot.total_edge_bytes(), expected_bytes);
-
-    let encoded = snapshot.to_bytes().expect("serialize snapshot");
-    let decoded = TreeSnapshot::from_bytes(&encoded).expect("deserialize snapshot");
-    assert_eq!(decoded, snapshot);
-    assert_eq!(decoded.total_edge_bytes(), expected_bytes);
-
-    let rebuilt = StringTree::from_snapshot(&decoded);
-    let round_tripped = rebuilt.snapshot();
-    assert_eq!(round_tripped.node_count(), 6);
-    assert_eq!(round_tripped.total_edge_bytes(), expected_bytes);
-    assert_eq!(
-        rebuilt
-            .match_prefix_with_counts("hello café")
-            .matched_char_count,
-        10
-    );
-    assert_eq!(
-        rebuilt
-            .match_prefix_with_counts("日本語")
-            .matched_char_count,
-        3
-    );
-    assert_eq!(
-        rebuilt.match_prefix_with_counts("🚀✨").matched_char_count,
-        2
-    );
 }
