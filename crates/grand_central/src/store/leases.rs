@@ -48,6 +48,9 @@ impl LeaseState {
     }
 }
 
+/// A record's stated overlap, or a decode side's issue in µs after its record's (capped at
+/// `u32::MAX`, which only dates its end earlier). One slot holds both: only a record states an
+/// overlap (`of_decodes` never does), and only a decode side is issued after its record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickExtra {
     Stated(Overlap),
@@ -180,10 +183,10 @@ impl PickRecord {
     }
 
     pub(crate) const fn issued_after(&self) -> u64 {
-        let PickExtra::After(bytes) = self.stated else {
-            return 0;
-        };
-        u32::from_le_bytes(bytes) as u64
+        match self.stated {
+            PickExtra::After(bytes) => u32::from_le_bytes(bytes) as u64,
+            PickExtra::Stated(_) => 0,
+        }
     }
 
     pub(crate) fn set_issued_after(&mut self, from: Instant, at: Instant) {

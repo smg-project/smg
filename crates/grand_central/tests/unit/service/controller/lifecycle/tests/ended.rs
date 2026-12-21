@@ -5,6 +5,7 @@ use std::{
 };
 
 use smg_worker::load::state::{one_rank_load, LoadSnapshot};
+use tokio::sync::watch;
 
 use super::{
     super::{dispatched, tells},
@@ -87,7 +88,7 @@ fn single_record(
 
 fn ended_on(store: &MemoryStore, rank: (WorkerId, u16), at: Instant, publication: u64) -> u32 {
     store.deciding(|world| {
-        let (count, _) = world
+        let (count, delay) = world
             .spec()
             .engine()
             .counting_ended()
@@ -95,7 +96,7 @@ fn ended_on(store: &MemoryStore, rank: (WorkerId, u16), at: Instant, publication
             .expect("count");
         let tally = count.credits().tally.load();
         tally.get(&rank).map_or(0, |row| {
-            row.release_counting(world.micros(at), publication, 0)
+            row.release_counting(world.micros(at), publication, delay)
         })
     })
 }
@@ -123,7 +124,8 @@ fn snap_for(url: &str, running: i32, sampled_at: Instant) -> Arc<LoadSnapshot> {
 fn delayed_dispatch_receipt_does_not_discount_already_finished_request() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    assert!(tells(&store, &objects));
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    assert!(tells(&store, &objects, rx));
     store.apply(least_load_doc(1, false)).expect("apply");
     store.set_term(1);
     let w = ready(
@@ -139,7 +141,7 @@ fn delayed_dispatch_receipt_does_not_discount_already_finished_request() {
     let t0 = Instant::now();
 
     // Issued at t0 (0 ms), Dispatched received late at 8 ms, duration 10 ms (ended <= 10 ms).
-    // Report sampled at 11 ms, told at 12 ms: already reflects completion, so ended must stay 0.
+    // Report sampled and published at 11 ms: already reflects completion, so ended must stay 0.
     let rec1 = single_record(&store, 1, w, t0);
     store.issue(rec1).expect("issue 1");
     dispatched(
@@ -167,11 +169,12 @@ fn delayed_dispatch_receipt_does_not_discount_already_finished_request() {
         .expect("sample")
         .0
         .publication;
+    tx.send_replace(Arc::clone(&snap));
     store.deciding(|world| {
         frame_loads::tell(world, &objects, &snap, t0 + Duration::from_millis(12));
     });
 
-    // Lease 1 finished at <= 10 ms (before report told at 12 ms): must NOT count!
+    // Lease 1 finished at <= 10 ms (before report published_at 11 ms): must NOT count!
     let mut c1 = a_completed(1, w);
     c1.duration_micros = 10_000;
     completed(&store, &hand, &c1).expect("complete 1");
@@ -181,7 +184,7 @@ fn delayed_dispatch_receipt_does_not_discount_already_finished_request() {
         "delayed Dispatched receipt + duration must not discount an already-finished request"
     );
 
-    // Converse: Lease 2 has issued_at (0 ms) + duration (15 ms) = 15 ms > told (12 ms): MUST count!
+    // Converse: Lease 2 has issued_at (0 ms) + duration (15 ms) = 15 ms > published_at (11 ms): MUST count!
     let mut c2 = a_completed(2, w);
     c2.duration_micros = 15_000;
     completed(&store, &hand, &c2).expect("complete 2");
@@ -198,7 +201,8 @@ fn hello_restored_single_and_decode_leases_are_excluded_from_ended_counts() {
 
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    assert!(tells(&store, &objects));
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    assert!(tells(&store, &objects, rx));
     store.apply(least_load_doc(1, false)).expect("apply");
     store.set_term(1);
     let single_w = ready(
@@ -242,7 +246,7 @@ fn hello_restored_single_and_decode_leases_are_excluded_from_ended_counts() {
         .sum();
     assert_eq!(restored, 2);
 
-    // Tell reports sampled at t_hello + 5 ms, told at t_hello + 6 ms.
+    // Tell reports sampled and published at t_hello + 5 ms.
     let mut s_rep = one_rank_load(1, 0.1, 10.0);
     s_rep.sampled_at = Some(t_hello + Duration::from_millis(5));
     s_rep.loads[0].sampled_at = Some(t_hello + Duration::from_millis(5));
@@ -260,11 +264,12 @@ fn hello_restored_single_and_decode_leases_are_excluded_from_ended_counts() {
         .expect("d")
         .0
         .publication;
+    tx.send_replace(Arc::clone(&snap));
     store.deciding(|world| {
         frame_loads::tell(world, &objects, &snap, t_hello + Duration::from_millis(6));
     });
 
-    // Both restored leases complete with duration 10 ms (synthesized issued_at + 10 ms > told):
+    // Both restored leases complete with duration 10 ms (synthesized issued_at + 10 ms > published_at 5 ms):
     // without PickRecord::RESTORED they would falsely count as 1.
     let mut s_done = a_completed(10, single_w);
     s_done.duration_micros = 10_000;
@@ -366,14 +371,15 @@ fn hello_restored_single_and_decode_leases_are_excluded_from_ended_counts() {
 fn report_before_queued_dispatch_drains_seeds_row_on_completion_without_precreating_rows() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    assert!(tells(&store, &objects));
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    assert!(tells(&store, &objects, rx));
     // Admission load limit on single: singles enter tally at Dispatched, not at issue.
     store.apply(least_load_doc(1, true)).expect("apply");
     store.set_term(1);
     let w = ready(
         &store,
         &objects,
-        "w-glncp",
+        "w-queued",
         MODEL,
         Role::Single,
         WireModes::HTTP,
@@ -411,6 +417,7 @@ fn report_before_queued_dispatch_drains_seeds_row_on_completion_without_precreat
         .expect("sample")
         .0
         .publication;
+    tx.send_replace(Arc::clone(&snap));
     store.deciding(|world| {
         frame_loads::tell(world, &objects, &snap, t0 + Duration::from_millis(6));
     });
@@ -423,7 +430,7 @@ fn report_before_queued_dispatch_drains_seeds_row_on_completion_without_precreat
     work.apply();
     assert!(holds_any(&store), "drained Dispatched created the rank row");
 
-    // Completed arrives (issued_at + 10 ms > told 6 ms): count_ended seeds row once and counts it.
+    // Completed arrives (issued_at + 10 ms > published_at 5 ms): completed seeds row once and counts it.
     let mut done = a_completed(1, w);
     done.duration_micros = 10_000;
     completed(&store, &hand, &done).expect("queued complete");
@@ -431,7 +438,7 @@ fn report_before_queued_dispatch_drains_seeds_row_on_completion_without_precreat
     assert_eq!(
         ended_on(&store, (w, 0), t0 + Duration::from_millis(5), publication),
         1,
-        "row created after tell() must be seeded from last_loads and count completion"
+        "row created after tell() must be seeded from monitor snapshot and count completion"
     );
 
     // Removing the worker leaves zero zombie rows even if tell() runs again.
@@ -451,7 +458,8 @@ fn report_before_queued_dispatch_drains_seeds_row_on_completion_without_precreat
 fn completion_naming_wrong_worker_does_not_discount_booked_worker() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    assert!(tells(&store, &objects));
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    assert!(tells(&store, &objects, rx));
     store.apply(least_load_doc(1, false)).expect("apply");
     store.set_term(1);
     let w1 = ready(
@@ -578,6 +586,7 @@ fn completion_naming_wrong_worker_does_not_discount_booked_worker() {
         .expect("d1 sample")
         .0
         .publication;
+    tx.send_replace(Arc::clone(&snap));
     store.deciding(|world| {
         frame_loads::tell(world, &objects, &snap, t0 + Duration::from_millis(6));
     });
@@ -607,7 +616,8 @@ fn completion_naming_wrong_worker_does_not_discount_booked_worker() {
 fn separately_issued_decode_dates_completion_from_decode_issue_time() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    assert!(tells(&store, &objects));
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    assert!(tells(&store, &objects, rx));
     store.apply(least_load_doc(1, false)).expect("apply");
     store.set_term(1);
     let prefill_w = ready(
@@ -718,11 +728,12 @@ fn separately_issued_decode_dates_completion_from_decode_issue_time() {
         .expect("d sample")
         .0
         .publication;
+    tx.send_replace(Arc::clone(&snap));
     store.deciding(|world| {
         frame_loads::tell(world, &objects, &snap, t0 + Duration::from_millis(106));
     });
 
-    // Issued at 100 ms, duration 20 ms -> ended at 120 ms > 106 ms: must count 1.
+    // Issued at 100 ms, duration 20 ms -> ended at 120 ms > published_at 105 ms: must count 1.
     let mut c1 = a_completed(1, decode_w);
     c1.side = proto::Side::Decode.into();
     c1.duration_micros = 20_000;
@@ -738,7 +749,7 @@ fn separately_issued_decode_dates_completion_from_decode_issue_time() {
         "separately issued decode must date completion from decode issue time"
     );
 
-    // Converse: issued at 100 ms, duration 5 ms -> ended at 105 ms <= 106 ms: must not count.
+    // Converse: issued at 100 ms, duration 5 ms -> ended at 105 ms == published_at 105 ms: must not count.
     let mut c2 = a_completed(2, decode_w);
     c2.side = proto::Side::Decode.into();
     c2.duration_micros = 5_000;
@@ -759,7 +770,8 @@ fn separately_issued_decode_dates_completion_from_decode_issue_time() {
 fn completion_racing_newer_load_publication_reconciles_row_before_counting() {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    assert!(tells(&store, &objects));
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    assert!(tells(&store, &objects, rx));
     store.apply(least_load_doc(1, false)).expect("apply");
     store.set_term(1);
     let w = ready(
@@ -784,18 +796,19 @@ fn completion_racing_newer_load_publication_reconciles_row_before_counting() {
     .expect("disp");
 
     let snap1 = snap_for(&url, 1, t0 + Duration::from_millis(5));
+    tx.send_replace(Arc::clone(&snap1));
     store.deciding(|world| {
         frame_loads::tell(world, &objects, &snap1, t0 + Duration::from_millis(6));
     });
 
-    // Expose a newer publication in last_loads before tell()'s rank loop reaches w.
+    // Expose a newer publication on the monitor channel before tell() runs for snap2.
     let snap2 = snap_for(&url, 1, t0 + Duration::from_millis(15));
     let pub2 = snap2
         .scored_for(objects.object_of(w).expect("w").as_ref())
         .expect("sample")
         .0
         .publication;
-    objects.last_loads.store(Some(Arc::clone(&snap2)));
+    tx.send_replace(Arc::clone(&snap2));
 
     let mut done = a_completed(1, w);
     done.duration_micros = 25_000;
@@ -819,7 +832,14 @@ async fn unrelated_worker_publication_keeps_queued_dispatch_observation_instant(
 
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
-    assert!(tells(&store, &objects));
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(objects.registry()),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    assert!(tells(&store, &objects, monitor.subscribe()));
     store.apply(least_load_doc(1, true)).expect("apply");
     store.set_term(1);
     let wa = ready(
@@ -849,13 +869,6 @@ async fn unrelated_worker_publication_keeps_queued_dispatch_observation_instant(
     let obj_a = objects.object_of(wa).expect("wa");
     let obj_b = objects.object_of(wb).expect("wb");
     let obj_c = objects.object_of(wc).expect("wc");
-    let monitor = Arc::new(WorkerMonitor::new(
-        Arc::clone(objects.registry()),
-        Arc::new(LoadReaders::Aware),
-        1,
-        false,
-        false,
-    ));
     let hand = Hand::new(GW);
     let t0 = Instant::now();
 
@@ -898,19 +911,30 @@ async fn unrelated_worker_publication_keeps_queued_dispatch_observation_instant(
         pub_a
     );
     assert_eq!(
-        snap_abc.published_at_for(obj_a.as_ref()),
-        snap_ac.published_at_for(obj_a.as_ref()),
+        snap_abc
+            .scored_coverage_for(obj_a.as_ref())
+            .map(|(_, at, _)| at),
+        snap_ac
+            .scored_coverage_for(obj_a.as_ref())
+            .map(|(_, at, _)| at),
         "unrelated publish must keep worker A's snapshot observation instant"
     );
     store.deciding(|world| {
         frame_loads::tell(world, &objects, &snap_abc, t0 + Duration::from_secs(16));
     });
 
-    // Drain Dispatched: A is lazily seeded on Completed; C is seeded by a subsequent tell().
+    // Drain Dispatched, then apply A's Completed before the second tell() so A exercises lazy
+    // seeding while C is seeded eagerly by tell().
     work.apply();
     let mut done_a = a_completed(1, wa);
     done_a.duration_micros = 10_000_000;
     completed(&store, &hand, &done_a).expect("complete wa");
+    work.apply();
+    assert_eq!(
+        ended_on(&store, (wa, 0), t0 + Duration::from_secs(6), pub_a),
+        1,
+        "unrelated worker publication must not overwrite A's earlier observation instant"
+    );
 
     store.deciding(|world| {
         frame_loads::tell(world, &objects, &snap_abc, t0 + Duration::from_secs(16));
@@ -922,13 +946,291 @@ async fn unrelated_worker_publication_keeps_queued_dispatch_observation_instant(
     monitor.stop().await;
 
     assert_eq!(
-        ended_on(&store, (wa, 0), t0 + Duration::from_secs(6), pub_a),
-        1,
-        "unrelated worker publication must not overwrite A's earlier observation instant"
-    );
-    assert_eq!(
         ended_on(&store, (wc, 0), t0 + Duration::from_secs(6), pub_c),
         1,
         "tell() loop after row creation must also keep C's earlier observation instant"
+    );
+}
+
+#[test]
+fn unpaired_decode_completed_with_decode_side_credits_booked_worker() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    assert!(tells(&store, &objects, rx));
+    store.apply(least_load_doc(1, false)).expect("apply");
+    store.set_term(1);
+    let d1 = ready(
+        &store,
+        &objects,
+        "d-alone-1",
+        MODEL,
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let d2 = ready(
+        &store,
+        &objects,
+        "d-alone-2",
+        MODEL,
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    let p1 = ready(
+        &store,
+        &objects,
+        "p-only-1",
+        MODEL,
+        Role::Prefill,
+        WireModes::HTTP,
+    );
+    let d1_url = objects.object_of(d1).expect("d1").url().to_owned();
+    let p1_url = objects.object_of(p1).expect("p1").url().to_owned();
+    let hand = Hand::new(GW);
+    let t0 = Instant::now();
+
+    // Standalone decode lease: single LeaseRecord (decode: None, side: Side::Single).
+    store
+        .issue(single_record(&store, 1, d1, t0))
+        .expect("issue standalone decode 1");
+    dispatched(
+        &store,
+        &hand,
+        &a_dispatched(1),
+        t0 + Duration::from_millis(2),
+    )
+    .expect("disp standalone decode 1");
+    store
+        .issue(single_record(&store, 2, d1, t0))
+        .expect("issue standalone decode 2");
+    dispatched(
+        &store,
+        &hand,
+        &a_dispatched(2),
+        t0 + Duration::from_millis(2),
+    )
+    .expect("disp standalone decode 2");
+
+    // Prefill-only lease (decode not yet issued) must not match a Side::Decode completion.
+    let mut prefill_rec = single_record(&store, 3, p1, t0);
+    prefill_rec.lease.side = Side::Prefill;
+    store.issue(prefill_rec).expect("issue prefill-only");
+    let mut p_disp = a_dispatched(3);
+    p_disp.side = proto::Side::Prefill.into();
+    dispatched(&store, &hand, &p_disp, t0 + Duration::from_millis(2)).expect("disp prefill");
+
+    let mut d_rep = one_rank_load(2, 0.1, 10.0);
+    d_rep.sampled_at = Some(t0 + Duration::from_millis(5));
+    d_rep.loads[0].sampled_at = Some(t0 + Duration::from_millis(5));
+    let mut p_rep = one_rank_load(1, 0.1, 10.0);
+    p_rep.sampled_at = Some(t0 + Duration::from_millis(5));
+    p_rep.loads[0].sampled_at = Some(t0 + Duration::from_millis(5));
+    let snap = LoadSnapshot::from_loads_for_test(vec![(d1_url, d_rep), (p1_url, p_rep)]);
+    let d_pub = snap
+        .scored_for(objects.object_of(d1).expect("d1").as_ref())
+        .expect("d1 sample")
+        .0
+        .publication;
+    let p_pub = snap
+        .scored_for(objects.object_of(p1).expect("p1").as_ref())
+        .expect("p1 sample")
+        .0
+        .publication;
+    tx.send_replace(Arc::clone(&snap));
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap, t0 + Duration::from_millis(6));
+    });
+
+    // Wrong served worker on standalone decode still deducts 0.
+    let mut wrong = a_completed(1, d2);
+    wrong.side = proto::Side::Decode.into();
+    wrong.duration_micros = 10_000;
+    completed(&store, &hand, &wrong).expect("complete wrong worker");
+    assert_eq!(
+        ended_on(&store, (d1, 0), t0 + Duration::from_millis(5), d_pub),
+        0
+    );
+
+    // Prefill-only lease completed with Side::Decode still deducts 0.
+    let mut prefill_as_decode = a_completed(3, p1);
+    prefill_as_decode.side = proto::Side::Decode.into();
+    prefill_as_decode.duration_micros = 10_000;
+    completed(&store, &hand, &prefill_as_decode).expect("complete prefill with decode side");
+    assert_eq!(
+        ended_on(&store, (p1, 0), t0 + Duration::from_millis(5), p_pub),
+        0
+    );
+
+    // Standalone decode completed with Side::Decode and matching served worker must count 1.
+    let mut ok = a_completed(2, d1);
+    ok.side = proto::Side::Decode.into();
+    ok.duration_micros = 10_000;
+    completed(&store, &hand, &ok).expect("complete standalone decode");
+    assert_eq!(
+        ended_on(&store, (d1, 0), t0 + Duration::from_millis(5), d_pub),
+        1,
+        "unpaired decode completed with Side::Decode must credit the booked worker"
+    );
+}
+
+#[test]
+fn completion_between_monitor_send_replace_and_tell_keeps_credit() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    assert!(tells(&store, &objects, rx));
+    store.apply(least_load_doc(1, false)).expect("apply");
+    store.set_term(1);
+    let w = ready(
+        &store,
+        &objects,
+        "w-gap",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let url = objects.object_of(w).expect("w").url().to_owned();
+    let hand = Hand::new(GW);
+    let t0 = Instant::now();
+
+    store.issue(single_record(&store, 1, w, t0)).expect("issue");
+    dispatched(
+        &store,
+        &hand,
+        &a_dispatched(1),
+        t0 + Duration::from_millis(2),
+    )
+    .expect("disp");
+
+    let snap1 = snap_for(&url, 1, t0 + Duration::from_millis(5));
+    tx.send_replace(Arc::clone(&snap1));
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap1, t0 + Duration::from_millis(5));
+    });
+
+    // Monitor publishes snap2 (sampled at 6 ms) via send_replace, BEFORE tell_engine wakes up.
+    let snap2 = snap_for(&url, 1, t0 + Duration::from_millis(6));
+    let pub2 = snap2
+        .scored_for(objects.object_of(w).expect("w").as_ref())
+        .expect("snap2")
+        .0
+        .publication;
+    tx.send_replace(Arc::clone(&snap2));
+
+    // Completion arrives at 10 ms between send_replace and tell.
+    let mut done = a_completed(1, w);
+    done.duration_micros = 10_000;
+    completed(&store, &hand, &done).expect("complete before tell");
+    assert_eq!(
+        ended_on(&store, (w, 0), t0 + Duration::from_millis(6), pub2),
+        1,
+        "completion between send_replace and tell must reconcile against the monitor's snapshot"
+    );
+
+    // Delayed tell_engine catches up with snap2 and must preserve the credit.
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap2, t0 + Duration::from_millis(12));
+    });
+    assert_eq!(
+        ended_on(&store, (w, 0), t0 + Duration::from_millis(6), pub2),
+        1,
+        "subsequent tell for snap2 must keep credit earned between send_replace and tell"
+    );
+}
+
+#[test]
+fn stale_generation_teller_does_not_invalidate_reloaded_completion_credit() {
+    use crate::document::spec::API_VERSION;
+
+    let doc_with_delay = |generation: u64, delay_ms: Option<u32>| {
+        let mut profile = serde_json::json!({
+            "score": ["least-load"],
+            "pick": "best",
+        });
+        if let Some(delay) = delay_ms {
+            profile["sent_report_delay_ms"] = serde_json::json!(delay);
+        }
+        let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": API_VERSION,
+            "generation": generation,
+            "profiles": { "p": profile },
+            "admissions": {
+                "batch": {
+                    "load_limits": {
+                        "single": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }]
+                    },
+                    "scheduler": {
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }]
+                    }
+                }
+            },
+            "bindings": [{ "profile": "p", "admission": "batch" }]
+        }))
+        .expect("valid spec");
+        AppliedSpec::validate(&spec).expect("valid")
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let (tx, rx) = watch::channel(Arc::new(LoadSnapshot::default()));
+    assert!(tells(&store, &objects, rx));
+    store.apply(doc_with_delay(1, None)).expect("apply gen 1");
+    store.set_term(1);
+    let w = ready(
+        &store,
+        &objects,
+        "w-stale-gen",
+        MODEL,
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let url = objects.object_of(w).expect("w").url().to_owned();
+    let hand = Hand::new(GW);
+    let t0 = Instant::now();
+
+    store.issue(single_record(&store, 1, w, t0)).expect("issue");
+    dispatched(
+        &store,
+        &hand,
+        &a_dispatched(1),
+        t0 + Duration::from_millis(4),
+    )
+    .expect("disp");
+
+    // Capture gen-1 snapshot as a teller paused before updating rank rows.
+    let gen1_world = store.snapshot();
+
+    // Reload raises sent_report_delay_ms to 5 ms, reusing the sent.requests tally.
+    store
+        .apply(doc_with_delay(2, Some(5)))
+        .expect("apply gen 2");
+
+    // Report sampled at 10 ms; under gen 2 (delay 5 ms -> through 5 ms), the 4 ms send qualifies.
+    let snap = snap_for(&url, 1, t0 + Duration::from_millis(10));
+    let pub_no = snap
+        .scored_for(objects.object_of(w).expect("w").as_ref())
+        .expect("sample")
+        .0
+        .publication;
+    tx.send_replace(Arc::clone(&snap));
+    store.deciding(|world| {
+        frame_loads::tell(world, &objects, &snap, t0 + Duration::from_millis(10));
+    });
+    let mut done = a_completed(1, w);
+    done.duration_micros = 15_000;
+    completed(&store, &hand, &done).expect("complete under gen 2");
+    assert_eq!(
+        ended_on(&store, (w, 0), t0 + Duration::from_millis(10), pub_no),
+        1,
+        "gen 2 completion must earn credit under 5 ms delay"
+    );
+
+    // Paused gen-1 (0 ms delay) teller resumes on the same snapshot.
+    frame_loads::tell(&gen1_world, &objects, &snap, t0 + Duration::from_millis(10));
+    assert_eq!(
+        ended_on(&store, (w, 0), t0 + Duration::from_millis(10), pub_no),
+        1,
+        "older-generation teller must not overwrite told_delay and invalidate reloaded credit"
     );
 }

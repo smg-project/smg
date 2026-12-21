@@ -22,7 +22,7 @@ fn end_on(ll: &LeastLoad, row: &Candidate, ends: u32) {
     since.count_behind(
         row.load_publication,
         || row.load_sampled_at_micros,
-        0,
+        (1, 0),
         10_100,
     );
     for _ in 0..ends {
@@ -347,9 +347,15 @@ fn raising_report_delay_on_reload_rejects_earlier_zero_delay_deduction_before_ne
             || true,
         );
     }
-    count1.reported((a.id, a.dp_rank), a.load_publication, || 10_000, 0, 10_100);
-    count1.completed((a.id, a.dp_rank), (8_000, 10_500), 0, None, || 0);
-    count1.completed((a.id, a.dp_rank), (8_000, 10_500), 0, None, || 0);
+    count1.reported(
+        (a.id, a.dp_rank),
+        a.load_publication,
+        || 10_000,
+        (1, 0),
+        10_100,
+    );
+    count1.completed((a.id, a.dp_rank), (8_000, 10_500), (1, 0), None, || 0);
+    count1.completed((a.id, a.dp_rank), (8_000, 10_500), (1, 0), None, || 0);
 
     let facts = RequestFacts {
         now_micros: 10_600,
@@ -394,5 +400,32 @@ fn raising_report_delay_on_reload_rejects_earlier_zero_delay_deduction_before_ne
     assert_eq!(
         pick2, b.id,
         "raising report delay on reload must reject earlier zero-delay deductions before next tell"
+    );
+}
+
+#[test]
+fn ended_request_on_single_never_raises_cost_when_in_flight_exceeds_report() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    // Single worker with running=1, in_flight=2 (unaccounted=1 -> 1280) vs peer with 1500 waiting
+    // tokens and running=1 (1756). Subtracting ended=1 from running below in_flight would turn the
+    // 0.25-share running request into a 1.0-share unaccounted request (2048 > 1756).
+    let near = row_with(0, Role::Single, 1, 0, 2);
+    let mut far = row_with(1, Role::Single, 1, 0, 1);
+    far.load.as_mut().expect("load").waiting_uncached_tokens = 1_500;
+    end_on(&ll, &near, 1);
+
+    let mut scores = [0.0f32; 2];
+    ll.score(
+        &RequestFacts {
+            now_micros: 10_600,
+            ..RequestFacts::default()
+        },
+        &[near, far],
+        &[0, 1],
+        &mut scores,
+    );
+    assert!(
+        scores[0] > scores[1],
+        "deducting ended requests must never raise a single worker's score: {scores:?}"
     );
 }

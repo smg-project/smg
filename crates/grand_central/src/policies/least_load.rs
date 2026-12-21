@@ -303,7 +303,8 @@ impl LeastLoad {
         kv: Option<&DecodeKv<'_>>,
     ) -> f32 {
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-        self.owed_for(facts, (c, r), sends, mean, Self::decode_tokens(c, kv))
+        let active = Self::decode_tokens(c, kv);
+        self.owed_for(facts, (c, r), sends.entry(c), mean, active)
             .unwrap_or_else(|owed| owed)
     }
 
@@ -312,13 +313,13 @@ impl LeastLoad {
         &self,
         facts: &RequestFacts<'_>,
         (c, r): (&Candidate, &LoadRow),
-        sends: &impl ReportedSends,
+        entry: Option<(&RankCredit, u64)>,
         mean: f32,
         active: Option<u32>,
     ) -> Result<f32, f32> {
         let sent = if active.is_some() {
-            sends.reported(c)
-        } else if let Some((since, at)) = sends.entry(c) {
+            entry.map_or_else(SentCredit::default, |(since, at)| since.sent_through(at))
+        } else if let Some((since, at)) = entry {
             if since.reaches(at) {
                 if let Some(owed) = self.reached(facts, (c, r), since, at) {
                     return Err(owed);
@@ -344,6 +345,9 @@ impl LeastLoad {
         if ended == 0 || !Self::uses_default_rate(c.role) {
             return None;
         }
+        let (in_flight, sent) = (facts.in_flight(c), since.sent_now());
+        let seen = u64::from(r.running) + u64::from(r.queued) + u64::from(sent.requests);
+        let ended = u64::from(ended).min(seen.saturating_sub(u64::from(in_flight))) as u32;
         let drop_q = c.role == Role::Decode && r.waiting_uncached_tokens == 0;
         let less = LoadRow {
             running: r.running - ended.saturating_sub(r.queued).min(r.running),
@@ -351,7 +355,7 @@ impl LeastLoad {
             ..*r
         };
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-        Some(self.owed_row(&less, facts.in_flight(c), since.sent_now(), mean, None))
+        Some(self.owed_row(&less, in_flight, sent, mean, None))
     }
 
     #[inline(always)]
@@ -396,8 +400,9 @@ impl LeastLoad {
                     } else {
                         prefill_mean
                     };
+                    let entry = sends.entry(c);
                     let price =
-                        |active| self.owed_for(facts, (c, report), sends, running_mean, active);
+                        |active| self.owed_for(facts, (c, report), entry, running_mean, active);
                     let owed = match price(Self::decode_tokens(c, kv)) {
                         Ok(owed) => owed,
                         Err(owed) => {
@@ -501,11 +506,10 @@ impl LeastLoad {
         let kv = facts
             .decode_kv
             .filter(|_| c0.decode_comparable() && c1.decode_comparable());
-        let a = self.owed_of(facts, c0, r0, sends, kv);
-        let b = self.owed_of(facts, c1, r1, sends, kv);
+        let owed = |c, r| self.owed_of(facts, c, r, sends, kv);
         Self::normalize_pair(
-            self.wait_of(r0, a, drain(c0, s0, s1)),
-            self.wait_of(r1, b, drain(c1, s1, s0)),
+            self.wait_of(r0, owed(c0, r0), drain(c0, s0, s1)),
+            self.wait_of(r1, owed(c1, r1), drain(c1, s1, s0)),
             o0,
             o1,
         )

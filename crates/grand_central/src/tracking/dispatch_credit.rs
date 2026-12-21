@@ -16,12 +16,12 @@ use parking_lot::Mutex;
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
+#[cfg(all(test, feature = "in-process"))]
+use crate::tracking::rank_credit::SentCredit;
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
-        rank_credit::{
-            Credits, DispatchCounts, RankCredit, RankRows, RankTable, SendSize, SentCredit,
-        },
+        rank_credit::{Credits, DispatchCounts, RankCredit, RankRows, RankTable, SendSize},
         Lease, Membership, Side,
     },
 };
@@ -145,11 +145,11 @@ impl DispatchCredit {
         rank: (WorkerId, u16),
         publication: u64,
         sampled: impl FnOnce() -> u64,
-        delay_micros: u64,
+        delay: (u64, u64),
         told_micros: u64,
     ) {
         if let Some(row) = self.credits().tally.load().get(&rank) {
-            row.count_behind(publication, sampled, delay_micros, told_micros);
+            row.count_behind(publication, sampled, delay, told_micros);
         }
     }
 
@@ -158,7 +158,7 @@ impl DispatchCredit {
         &self,
         rank: (WorkerId, u16),
         (sent, ended): (u64, u64),
-        delay: u64,
+        delay: (u64, u64),
         latest: Option<(u64, u64)>,
         sampled: impl FnOnce() -> u64,
     ) {
@@ -660,6 +660,7 @@ pub(crate) struct UnlimitedPass<'a> {
 /// [`UnlimitedPass::rows`]). The count of sends of no stated size may differ by a send that lands
 /// between the reads.
 pub(crate) trait ReportedSends {
+    #[cfg(all(test, feature = "in-process"))]
     fn reported(&self, row: &Candidate) -> SentCredit;
 
     fn entry(&self, row: &Candidate) -> Option<(&RankCredit, u64)>;
@@ -692,6 +693,7 @@ struct RowReads<'a, T> {
 }
 
 impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
+    #[cfg(all(test, feature = "in-process"))]
     #[inline(always)]
     fn reported(&self, row: &Candidate) -> SentCredit {
         debug_assert!(row.load.is_some(), "the row holds a report");

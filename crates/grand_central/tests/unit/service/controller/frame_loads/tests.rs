@@ -165,7 +165,6 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
             "tell must not precreate rows before first dispatch"
         );
     });
-    assert!(objects.last_loads.load().is_some());
 
     // Enter the rank via dispatch so subsequent tells update the existing row.
     store.deciding(|world| {
@@ -248,7 +247,7 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
         count.completed(
             rank,
             (sent_micros, world.micros(t0 + Duration::from_millis(15))),
-            delay,
+            (world.spec().generation(), delay),
             None,
             || 0,
         );
@@ -300,7 +299,7 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
         count.completed(
             rank,
             (sent_micros, world.micros(t0 + Duration::from_millis(25))),
-            delay,
+            (world.spec().generation(), delay),
             None,
             || 0,
         );
@@ -352,7 +351,7 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
                 world.micros(t0 + Duration::from_millis(32)),
                 world.micros(t0 + Duration::from_millis(40)),
             ),
-            delay,
+            (world.spec().generation(), delay),
             None,
             || 0,
         );
@@ -360,7 +359,7 @@ fn partial_aggregate_report_disables_completion_deduction_until_complete() {
         count.completed(
             rank,
             (sent_micros, world.micros(t0 + Duration::from_millis(40))),
-            delay,
+            (world.spec().generation(), delay),
             None,
             || 0,
         );

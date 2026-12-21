@@ -718,7 +718,6 @@ impl RankCredit {
         &self.lanes[4].ended
     }
 
-    #[cfg(feature = "controller")]
     #[inline(always)]
     fn told_delay(&self) -> &AtomicU64 {
         &self.lanes[5].ended.since
@@ -732,14 +731,18 @@ impl RankCredit {
         &self,
         publication: u64,
         sampled: impl FnOnce() -> u64,
-        delay_micros: u64,
+        (generation, delay_micros): (u64, u64),
         told_micros: u64,
     ) {
+        let told_gen = &self.lanes[6].ended.since;
         let unchanged = || {
             let current = self.done.load(Ordering::Acquire) >> DONE_BITS;
+            let seen = told_gen.load(Ordering::Acquire);
             publication == 0
                 || current > publication
+                || generation < seen
                 || (current == publication
+                    && generation == seen
                     && self.told_delay().load(Ordering::Acquire) == delay_micros)
         };
         if unchanged() {
@@ -764,6 +767,7 @@ impl RankCredit {
             self.oldest_micros.store(oldest, Ordering::Release);
         }
         self.told_delay().store(delay_micros, Ordering::Release);
+        told_gen.store(generation, Ordering::Release);
     }
 
     /// Counts a completed request when the newest report reflects its send and was told ahead of
@@ -782,19 +786,18 @@ impl RankCredit {
         }
     }
 
+    /// `0` while the row was last told under a delay below `delay`. `count_behind` stores
+    /// `told_delay` after `done` and this loads it on both sides of `done`, so a delay change
+    /// mid-read can't pair the new delay with counts made under the old cutoff.
     #[cold]
     #[inline(never)]
     pub(crate) fn release_counting(&self, through: u64, publication: u64, delay: u64) -> u32 {
         self.release_through(through);
-        #[cfg(not(feature = "controller"))]
-        let _ = delay;
-        #[cfg(feature = "controller")]
         let before = self.told_delay().load(Ordering::Acquire);
         let done = self.done.load(Ordering::Acquire);
         if done >> DONE_BITS != publication {
             return 0;
         }
-        #[cfg(feature = "controller")]
         if before < delay || self.told_delay().load(Ordering::Acquire) < delay {
             return 0;
         }

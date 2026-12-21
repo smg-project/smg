@@ -32,6 +32,8 @@ use crate::{
     },
 };
 
+/// Scored `(publication, published_at, complete_ranks)` for O(1) completion-credit checks.
+pub type ScoredCoverage = (u64, Instant, Option<(usize, Instant)>);
 /// The watch guard must not be held across a scan.
 pub type LoadReceiver = watch::Receiver<Arc<LoadSnapshot>>;
 
@@ -87,24 +89,31 @@ pub(super) struct Reading {
     replayed: bool,
     decode_slot: Option<NonZeroU32>,
     unmeasured_decode: bool,
+    complete: Option<(usize, Instant)>,
 }
 
 impl Reading {
     fn new(load: Arc<WorkerLoadResponse>, sampled_at: Instant, state: SampleState) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
-        let busy = state == SampleState::Live
-            && load
-                .current_ranks()
-                .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
+        let (busy, n, lo) = load
+            .current_ranks()
+            .fold((false, 0, None), |(b, n, lo), r| {
+                let at = r.sampled_at.unwrap_or(sampled_at);
+                let b = b || r.num_running_reqs > 0 || r.num_waiting_reqs > 0;
+                (b, n + 1, Some(lo.map_or(at, |p: Instant| p.min(at))))
+            });
+        let complete = (load.lists_every_rank() && n == load.loads.len())
+            .then(|| (n, lo.unwrap_or(sampled_at)));
         Self {
             load,
             sampled_at,
             local_at_sample: None,
             state,
-            busy,
+            busy: state == SampleState::Live && busy,
             replayed: false,
             decode_slot: None,
             unmeasured_decode: false,
+            complete,
         }
     }
 
@@ -519,11 +528,13 @@ impl LoadSnapshot {
         Some((entry.update().sample()?, scored.decode_slot))
     }
 
-    /// When `worker`'s current publication entered the snapshot.
+    /// `worker`'s scored `(publication, published_at, complete_ranks)` for O(1) credit checks.
     #[inline]
-    pub fn published_at_for(&self, worker: &dyn Worker) -> Option<Instant> {
-        let entry = self.entries.get(worker.url())?;
-        entry.matches_worker(worker).then_some(entry.published_at)
+    pub fn scored_coverage_for(&self, worker: &dyn Worker) -> Option<ScoredCoverage> {
+        let e = self.entries.get(worker.url())?;
+        let s = e.matches_worker(worker).then_some(e.sample.as_ref()?)?;
+        s.scored()
+            .then_some((e.publication, e.published_at, s.complete))
     }
 
     /// [`Self::report_for`] with the report's publication number and whether
@@ -1459,7 +1470,7 @@ mod tests {
             LoadOutcome::report(Arc::clone(&base)),
         )]);
         let p1 = pub_of(&state.snapshot());
-        let observed1 = state.snapshot().published_at_for(worker.as_ref());
+        let observed1 = state.snapshot().scored_coverage_for(worker.as_ref());
         assert!(observed1.is_some());
         let count1 = state.publish_count();
 
@@ -1470,7 +1481,7 @@ mod tests {
         )]);
         assert_eq!(pub_of(&state.snapshot()), p1);
         assert_eq!(
-            state.snapshot().published_at_for(worker.as_ref()),
+            state.snapshot().scored_coverage_for(worker.as_ref()),
             observed1
         );
         assert_eq!(state.publish_count(), count1);
@@ -1501,6 +1512,97 @@ mod tests {
             assert_eq!(sample.load.dp_rank_count_unverified, expected_unverified);
             assert_eq!(sample.load.loads[0].num_waiting_reqs, expected_waiting);
         }
+    }
+
+    #[test]
+    fn scored_coverage_for_precomputes_rank_coverage_and_oldest_sample() {
+        use std::time::Duration;
+
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w-cov:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let base = Instant::now();
+        let older = base - Duration::from_millis(50);
+        let newer = base - Duration::from_millis(10);
+
+        let complete = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(newer),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    sampled_at: Some(newer),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 0,
+                    sampled_at: Some(older),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        state.publish(vec![(Arc::clone(&worker), LoadOutcome::report(complete))]);
+        let (pub1, _, cov1) = state
+            .snapshot()
+            .scored_coverage_for(worker.as_ref())
+            .expect("scored");
+        assert_eq!(cov1, Some((2, older)));
+
+        let omitted = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(newer),
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 1,
+                sampled_at: Some(newer),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        state.publish(vec![(Arc::clone(&worker), LoadOutcome::report(omitted))]);
+        let (pub2, _, cov2) = state
+            .snapshot()
+            .scored_coverage_for(worker.as_ref())
+            .expect("scored");
+        assert!(pub2 > pub1);
+        assert_eq!(cov2, None);
+
+        let excluded = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 2,
+            sampled_at: Some(newer),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    sampled_at: Some(newer),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    verdict_excluded: true,
+                    sampled_at: Some(older),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        state.publish(vec![(Arc::clone(&worker), LoadOutcome::report(excluded))]);
+        assert_eq!(
+            state
+                .snapshot()
+                .scored_coverage_for(worker.as_ref())
+                .expect("scored")
+                .2,
+            None
+        );
+
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert!(state
+            .snapshot()
+            .scored_coverage_for(worker.as_ref())
+            .is_none());
     }
 
     #[test]
