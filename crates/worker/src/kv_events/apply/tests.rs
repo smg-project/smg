@@ -1939,6 +1939,12 @@ fn cap_refusal_that_empties_worker_map_clears_copies_and_restarts_groups() {
     assert_eq!(wb.block_of_record(), Some(4));
     assert!(wb.copies.is_empty());
 
+    apply_events(&[store_event(root_main.clone())], w1, &indexer, &mut wb);
+    assert_eq!(
+        wb.copies.get(&SequenceHash::from(1i64)),
+        Some(&Copies { device: 2, host: 0 })
+    );
+
     indexer.empty_next.set(true);
     let mut refused_host = root_main.clone();
     refused_host.tier = Some(KvCacheTier::Host as i32);
