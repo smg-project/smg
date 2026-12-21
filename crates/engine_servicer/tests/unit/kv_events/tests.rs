@@ -193,6 +193,7 @@ async fn a_relay_that_gave_up_has_nothing_to_wait_for() {
             start_sequence_number: 0,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         })
         .err()
         .expect("a down relay refuses");
@@ -207,6 +208,7 @@ async fn a_latched_relay_failure_returns_failed_precondition_and_stops_open_stre
         start_sequence_number: 0,
         load_records_before_first_batch: false,
         loads_only: false,
+        content_hashes_only: false,
     };
     let mut open = relay
         .subscribe(request)
@@ -909,6 +911,7 @@ impl Lab {
             start_sequence_number: cursor,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         })
     }
 
@@ -920,6 +923,7 @@ impl Lab {
             start_sequence_number: cursor,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
     }
 
@@ -2064,6 +2068,7 @@ impl RankLab {
             start_sequence_number: cursor,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         })
     }
 }
@@ -2550,6 +2555,7 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
             start_sequence_number: 0,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         });
         (stream, started.elapsed())
     });
@@ -2720,6 +2726,7 @@ async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runti
                     start_sequence_number: 0,
                     load_records_before_first_batch: false,
                     loads_only: false,
+                    content_hashes_only: false,
                 });
                 (stream.expect("a snapshot"), started.elapsed())
             })

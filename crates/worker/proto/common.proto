@@ -35,6 +35,8 @@ message SubscribeKvEventsRequest {
   // by load and keeps no KV index. A servicer that predates the field
   // streams its events too; such a subscriber drops them.
   bool loads_only = 3;
+  // Request flat pre-hashed KvBlocksStored fields instead of per-block token_ids.
+  bool content_hashes_only = 4;
 }
 
 message KvEventBatch {
@@ -276,6 +278,10 @@ message KvBlocksStored {
   // engine's group i, from a publisher that reports a boundary once for
   // every group; group_idx then names the lowest group the store is about.
   optional uint64 group_mask = 13;
+  // Flat pre-hashed encoding for content_hashes_only subscribers; blocks is empty.
+  repeated int64 block_hashes = 14;
+  repeated fixed64 content_hashes = 15;
+  uint32 block_size = 16;
 }
 
 // One entry of an engine's per-block `extra_keys`: the inputs beyond token
