@@ -3713,7 +3713,8 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
         engine.place(&ask)
     });
     let (mut listed, wait) = (listed.expect("room on worker A"), wait.expect("listed"));
-    let first_idx = usize::from(listed.decode_id() != Some(d0));
+    let first_id = listed.decode_id().expect("initial decode");
+    let first_idx = usize::from(first_id != d0);
     let other_idx = 1 - first_idx;
     let other_id = if other_idx == 0 { d0 } else { d1 };
     listed.sent(Side::Prefill);
@@ -3752,8 +3753,17 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
         "booking on unavailable worker A cannot reopen B"
     );
 
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     let stop = AtomicBool::new(false);
     let evicted = AtomicBool::new(false);
+    let checks = AtomicUsize::new(0);
+    let started = std::sync::Barrier::new(2);
     let reject = |_: &dyn Worker| false;
     let failed = PlaceRequest {
         admits: Some(&reject),
@@ -3761,28 +3771,54 @@ fn moving_a_decode_listing_updates_worker_and_token_credit_atomically() {
         ..sides.request(true)
     };
     thread::scope(|scope| {
-        let reader = scope.spawn(|| {
-            while !stop.load(Ordering::Relaxed) {
+        let _stop = Stop(&stop);
+        scope.spawn(|| {
+            started.wait();
+            loop {
+                checks.fetch_add(1, Ordering::Relaxed);
                 if room.put_out(-5, None).is_some() {
                     evicted.store(true, Ordering::Relaxed);
                     break;
                 }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
             }
         });
+        started.wait();
         for _ in 0..20_000 {
             if evicted.load(Ordering::Relaxed) {
                 break;
             }
             assert_eq!(listed.decode_again(&failed), Err(Unplaced::NoWorkers));
         }
-        stop.store(true, Ordering::Relaxed);
-        reader.join().expect("reader thread");
     });
 
+    assert!(
+        checks.load(Ordering::Relaxed) > 0,
+        "reader ran concurrently"
+    );
     assert!(
         !evicted.load(Ordering::Relaxed),
         "arrival must not evict moved 20-token decode on B using worker A's 90-token credit"
     );
     assert!(put_out(&wait).is_none());
-    drop((fill, listed, wait));
+
+    sides.published[1].workers()[first_idx].set_status(WorkerStatus::Ready);
+    sides.published[1].workers()[other_idx].set_status(WorkerStatus::NotReady);
+    engine.sweep(Instant::now());
+    let fill_a = engine
+        .place(&PlaceRequest {
+            prompt: sized(10),
+            ..sides.request(true)
+        })
+        .expect("remaining 10 tokens fill worker A");
+    assert_eq!(fill_a.decode_id(), Some(first_id));
+    assert_eq!(
+        room.put_out(-5, None),
+        Some(-100),
+        "restored 90-token listing reopens worker A at the 50-token threshold"
+    );
+    assert!(put_out(&wait).is_some());
+    drop((fill, fill_a, listed, wait));
 }

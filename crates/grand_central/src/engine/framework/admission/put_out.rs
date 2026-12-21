@@ -331,19 +331,23 @@ impl Listed {
         (u64::from(part.tokens) << 32) | u64::from(part.uncached)
     }
 
-    fn part_on(&self, pool: usize) -> Part {
-        if pool != 0 {
-            let tokens = self.decode.lock().tokens.unwrap_or(0);
-            return Part {
-                tokens,
-                uncached: 0,
-            };
-        }
+    fn first_part(&self) -> Part {
         let word = self.parts.load(Relaxed);
         Part {
             tokens: (word >> 32) as u32,
             uncached: word as u32,
         }
+    }
+
+    fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+        let decode = self.decode.lock();
+        let Some(tokens) = decode.tokens else {
+            return ([0; 3], None);
+        };
+        (
+            [1, tokens.into(), 0],
+            decode.on.as_ref().and_then(Weak::upgrade),
+        )
     }
 
     fn clear_holding(&self) {
@@ -923,23 +927,27 @@ impl LoadLimits {
         listed.holding.fetch_or(pool, AcqRel);
     }
 
-    pub(crate) fn frees(&self, listed: &Listed, pool: usize) -> [i64; 3] {
+    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
         if pool != 0 {
-            return listed
-                .decode
-                .lock()
-                .tokens
-                .map_or([0; 3], |tokens| [1, tokens.into(), 0]);
+            return listed.decode_frees();
         }
-        if listed.holding.load(Acquire) & (1 << pool) == 0 {
-            return [0; 3];
+        if listed.holding.load(Acquire) & FIRST == 0 {
+            return ([0; 3], None);
         }
-        let part = listed.part_on(pool);
-        if pool != 0 || !self.sized() {
-            return [1, part.tokens.into(), 0];
-        }
-        let whole = Left(part).whole();
-        [1, whole.tokens.into(), whole.uncached.into()]
+        let on = listed.on[0].as_ref().and_then(Weak::upgrade);
+        let part = listed.first_part();
+        let frees = if self.sized() {
+            let whole = Left(part).whole();
+            [1, whole.tokens.into(), whole.uncached.into()]
+        } else {
+            [1, part.tokens.into(), 0]
+        };
+        (frees, on)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frees(&self, listed: &Listed, pool: usize) -> [i64; 3] {
+        self.frees_on(listed, pool).0
     }
 
     fn gives(
@@ -954,19 +962,7 @@ impl LoadLimits {
             if !lacks && untaken & (1 << pool) == 0 {
                 return true;
             }
-            let ([requests, tokens, left], on) = if pool == 0 {
-                let on = listed.on[0].as_ref().and_then(Weak::upgrade);
-                (self.frees(listed, 0), on)
-            } else {
-                let decode = listed.decode.lock();
-                let Some(tokens) = decode.tokens else {
-                    return false;
-                };
-                (
-                    [1, tokens.into(), 0],
-                    decode.on.as_ref().and_then(Weak::upgrade),
-                )
-            };
+            let ([requests, tokens, left], on) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
             let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
             let off = (requests, tokens, left);
