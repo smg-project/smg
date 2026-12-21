@@ -155,7 +155,10 @@ impl<T> Sink<T> for Vec<T> {
     type Target = Self;
 
     #[inline]
-    fn ensure_vec(&mut self, _fit: bool) -> &mut Self {
+    fn ensure_vec(&mut self, fit: bool) -> &mut Self {
+        if fit && self.is_empty() {
+            self.reserve_exact(1);
+        }
         self
     }
 
@@ -184,6 +187,7 @@ impl<T> Sink<T> for FirstSlot<T> {
     }
 }
 
+/// Matches std's `RawVec` `MIN_NON_ZERO_CAP`, the capacity `Vec::push` picks for element 0.
 const fn min_non_zero_cap<T>() -> usize {
     let size = size_of::<T>();
     if size == 0 {
@@ -197,34 +201,65 @@ const fn min_non_zero_cap<T>() -> usize {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn init_vec<T, const FIT: bool>() -> Vec<T> {
-    Vec::with_capacity(if FIT { 1 } else { min_non_zero_cap::<T>() })
-}
-
 /// Defers initial `Vec` allocation until the first element succeeds so empty
 /// arrays and element-0 refusals allocate nothing while avoiding `RawVec::grow_one`.
-struct LazyVec<T>(Option<Vec<T>>);
+enum LazyVec<T> {
+    Hint(usize),
+    Ready(Vec<T>),
+}
+
+impl<T> LazyVec<T> {
+    #[inline]
+    fn new(hint: usize) -> Self {
+        Self::Hint(hint)
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::Ready(vec) => vec,
+            Self::Hint(_) => Vec::new(),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_lazy_vec<T, const FIT: bool>(slot: &mut LazyVec<T>) -> &mut Vec<T> {
+    let hint = match *slot {
+        LazyVec::Hint(hint) => hint,
+        LazyVec::Ready(ref mut vec) => return vec,
+    };
+    let vec = if hint == 0 {
+        Vec::with_capacity(if FIT { 1 } else { min_non_zero_cap::<T>() })
+    } else {
+        Vec::with_capacity(hint)
+    };
+    *slot = LazyVec::Ready(vec);
+    match slot {
+        LazyVec::Ready(vec) => vec,
+        LazyVec::Hint(_) => init_lazy_vec::<T, FIT>(slot),
+    }
+}
 
 impl<T> Sink<T> for LazyVec<T> {
     type Target = Vec<T>;
 
     #[inline]
     fn ensure_vec(&mut self, fit: bool) -> &mut Vec<T> {
-        match self.0 {
-            Some(ref mut vec) => vec,
-            None => self.0.insert(if fit {
-                init_vec::<T, true>()
-            } else {
-                init_vec::<T, false>()
-            }),
+        if let Self::Ready(ref mut vec) = self {
+            return vec;
+        }
+        if fit {
+            init_lazy_vec::<T, true>(self)
+        } else {
+            init_lazy_vec::<T, false>(self)
         }
     }
 
     #[inline]
     fn push(&mut self, value: T, fit: bool) {
-        Sink::push(self.ensure_vec(fit), value, fit);
+        Sink::push(self.ensure_vec(fit), value, false);
     }
 }
 
@@ -329,6 +364,25 @@ impl<'de> Pass<'de> for Nested {
 
 struct List<T, P>(PhantomData<(T, P)>);
 
+impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> List<T, P> {
+    #[inline(always)]
+    fn visit_seq_into<A: SeqAccess<'de>>(
+        mut seq: A,
+        items: &mut LazyVec<T>,
+    ) -> Result<(), A::Error> {
+        let mut before = ScratchBefore(None);
+        while seq
+            .next_element_seed(Item::<T, P, _> {
+                items,
+                before: &mut before.0,
+                of: PhantomData,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
 impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P> {
     type Value = Vec<T>;
 
@@ -336,23 +390,10 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P
         f.write_str("a sequence")
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let hint = cautious_capacity::<T>(seq.size_hint());
-        let mut items = LazyVec(if hint > 0 {
-            Some(Vec::with_capacity(hint))
-        } else {
-            None
-        });
-        let mut before = ScratchBefore(None);
-        while seq
-            .next_element_seed(Item::<T, P, _> {
-                items: &mut items,
-                before: &mut before.0,
-                of: PhantomData,
-            })?
-            .is_some()
-        {}
-        let mut items = items.0.unwrap_or_default();
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = LazyVec::new(cautious_capacity::<T>(seq.size_hint()));
+        Self::visit_seq_into(seq, &mut items)?;
+        let mut items = items.into_vec();
         if P::FIT {
             items.shrink_to_fit();
         }
@@ -3160,18 +3201,25 @@ mod tests {
     #[cfg(feature = "axum")]
     #[test]
     fn late_tag_clears_scratch_on_exit_and_lazy_vec_defers_allocation() {
-        use std::marker::PhantomData;
+        use std::{borrow::Cow, marker::PhantomData};
 
-        use serde::de::DeserializeSeed;
+        use serde::de::{value::SeqDeserializer, DeserializeSeed, SeqAccess};
 
-        use crate::chat::ChatMessage;
+        use crate::{
+            chat::{ChatMessage, MessageContent},
+            messages::{CreateMessageRequest, DocumentSource, InputContentBlock},
+        };
 
         // Spilling late-tag items clear `before` on exit (both `Ok` and `Err`) while
         // retaining small capacity for reuse across subsequent elements.
         let spill_ok = r#"{"a":1,"b":2,"c":3,"d":4,"content":"m1","role":"user"}"#;
         let spill_err = r#"{"a":1,"b":2,"c":3,"d":4,"role":"user","content":"m1","role":"user"}"#;
+        assert_eq!(
+            size_of::<super::LazyVec<ChatMessage>>(),
+            size_of::<Vec<ChatMessage>>()
+        );
         let mut before = None;
-        let mut lazy = super::LazyVec::<ChatMessage>(None);
+        let mut lazy = super::LazyVec::<ChatMessage>::new(0);
         direct::<ChatCompletionRequest, _>(|| {
             super::Item::<ChatMessage, super::Outer, _> {
                 items: &mut lazy,
@@ -3181,7 +3229,7 @@ mod tests {
             .deserialize(&mut serde_json::Deserializer::from_str(spill_err))
             .expect_err("duplicate role after spill must refuse");
             assert!(
-                lazy.0.is_none(),
+                matches!(lazy, super::LazyVec::Hint(0)),
                 "element-0 refusal after valid tag must not allocate output Vec"
             );
             assert!(before.as_ref().is_some_and(Vec::is_empty));
@@ -3193,9 +3241,68 @@ mod tests {
             }
             .deserialize(&mut serde_json::Deserializer::from_str(spill_ok))
             .expect("reused scratch parses spilling late-tag message");
-            assert_eq!(lazy.0.as_ref().map(Vec::len), Some(1));
+            assert!(matches!(lazy, super::LazyVec::Ready(ref v) if v.len() == 1));
             assert!(before.as_ref().is_some_and(Vec::is_empty));
+
+            let hinted_fail = SeqDeserializer::<_, serde_json::Error>::new(
+                vec![super::Held::Map(Vec::new())].into_iter(),
+            );
+            let mut hinted_items =
+                super::LazyVec::<InputContentBlock>::new(super::cautious_capacity::<
+                    InputContentBlock,
+                >(hinted_fail.size_hint()));
+            let hinted_res = super::List::<InputContentBlock, super::Nested>::visit_seq_into(
+                hinted_fail,
+                &mut hinted_items,
+            );
+            assert!(hinted_res.is_err());
+            assert!(matches!(hinted_items, super::LazyVec::Hint(1)));
+
+            let hinted_ok_elems: Vec<_> = (0..5)
+                .map(|_| {
+                    super::Held::Map(vec![
+                        (
+                            Cow::Borrowed("type"),
+                            super::Held::Str(Cow::Borrowed("text")),
+                        ),
+                        (Cow::Borrowed("text"), super::Held::Str(Cow::Borrowed("hi"))),
+                    ])
+                })
+                .collect();
+            let hinted_ok =
+                SeqDeserializer::<_, serde_json::Error>::new(hinted_ok_elems.into_iter());
+            let mut ok_items =
+                super::LazyVec::<InputContentBlock>::new(super::cautious_capacity::<
+                    InputContentBlock,
+                >(hinted_ok.size_hint()));
+            let ok_res = super::List::<InputContentBlock, super::Outer>::visit_seq_into(
+                hinted_ok,
+                &mut ok_items,
+            );
+            assert!(ok_res.is_ok());
+            assert!(
+                matches!(ok_items, super::LazyVec::Ready(ref v) if v.capacity() == 5 && v.len() == 5)
+            );
+
+            let mut fit_vec = Vec::<ChatMessage>::new();
+            let ensured = super::Sink::ensure_vec(&mut fit_vec, true);
+            super::Sink::push(
+                ensured,
+                ChatMessage::System {
+                    content: MessageContent::Text(String::new()),
+                    name: None,
+                    ext: Default::default(),
+                },
+                false,
+            );
+            assert_eq!(fit_vec.capacity(), 1);
         });
+
+        let bad_doc = r#"{"content":[{}],"type":"content"}"#;
+        assert!(direct::<CreateMessageRequest, _>(|| {
+            serde_json::from_str::<DocumentSource>(bad_doc)
+        })
+        .is_err());
 
         // Direct and non-direct list reads agree on spilling multi-item lists and empty lists.
         let multi = r#"{"model":"m","messages":[{"a":1,"b":2,"c":3,"d":4,"content":"m1","role":"user"},{"a":5,"b":6,"c":7,"d":8,"content":"m2","role":"system"},{"role":"user","content":"m3"}]}"#;

@@ -430,7 +430,7 @@ fn push_message_with_cold_tools<S: crate::kind_read::Sink<ChatMessage>>(
                 name,
                 ext: KimiUserExt { tools },
             },
-            fit,
+            false,
         ),
         ColdMessageTools::System(tools) => crate::kind_read::Sink::push(
             out,
@@ -439,7 +439,7 @@ fn push_message_with_cold_tools<S: crate::kind_read::Sink<ChatMessage>>(
                 name,
                 ext: KimiSystemExt { tools },
             },
-            fit,
+            false,
         ),
         ColdMessageTools::None => crate::kind_read::Sink::push(
             out,
@@ -448,7 +448,7 @@ fn push_message_with_cold_tools<S: crate::kind_read::Sink<ChatMessage>>(
                 name,
                 ext: KimiSystemExt { tools: None },
             },
-            fit,
+            false,
         ),
     }
 }
@@ -533,7 +533,7 @@ fn push_user_or_system_message<
                         name,
                         ext: KimiUserExt { tools: None },
                     },
-                    self.fit,
+                    false,
                 );
             } else {
                 crate::kind_read::Sink::push(
@@ -543,7 +543,7 @@ fn push_user_or_system_message<
                         name,
                         ext: KimiSystemExt { tools: None },
                     },
-                    self.fit,
+                    false,
                 );
             }
             Ok(())
@@ -686,7 +686,7 @@ fn push_assistant_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
                         tools: tools.flatten(),
                     },
                 },
-                self.fit,
+                false,
             );
             Ok(())
         }
@@ -714,7 +714,7 @@ fn push_tool_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
             content: fields.content,
             tool_call_id: fields.tool_call_id,
         },
-        fit,
+        false,
     );
     Ok(())
 }
@@ -739,7 +739,7 @@ fn push_function_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<Ch
             content: fields.content,
             name: fields.name,
         },
-        fit,
+        false,
     );
     Ok(())
 }
@@ -768,7 +768,7 @@ fn push_developer_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<C
                 tools: fields.tools,
             },
         },
-        fit,
+        false,
     );
     Ok(())
 }
@@ -799,7 +799,7 @@ fn push_root_message<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<ChatMe
             current_date: fields.current_date,
             current_location: fields.current_location,
         },
-        fit,
+        false,
     );
     Ok(())
 }
