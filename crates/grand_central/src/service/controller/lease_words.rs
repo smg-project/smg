@@ -190,7 +190,8 @@ fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<
 
 fn stood_on(found: &Sides, said: Said) -> Target {
     let record = &found.record;
-    // `found` stands as before the word: a dispatch names its worker by its own index.
+    // `found` stands as before the word: a single's or a decode's dispatch names its worker by
+    // its own index.
     let dispatched = match said {
         Said::Dispatched(dispatch, _) => Some(dispatch),
         _ => None,

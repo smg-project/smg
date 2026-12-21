@@ -507,6 +507,12 @@ fn a_late_prefill_dispatch_restores_an_expired_pairs_preemption_offer_in_the_sam
     assert_eq!(store.expire(after_ttl).len(), 1);
     assert_eq!(kept_outs(store), 0);
 
+    let first_room = store.with_snapshot(|world| {
+        let admitted = world.spec().engine().admitted().expect("admission is on");
+        admitted
+            .load_limits(0, PAIRED)
+            .expect("generation 1 load-limits room")
+    });
     store
         .apply(full_document_at([1, 4], 2))
         .expect("generation 2 applies");
@@ -520,6 +526,7 @@ fn a_late_prefill_dispatch_restores_an_expired_pairs_preemption_offer_in_the_sam
         0,
         "stale-generation offer is not restored into a newer generation"
     );
+    drop(first_room);
 }
 
 #[test]

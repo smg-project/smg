@@ -355,4 +355,35 @@ fn stood_on_resolves_single_dispatch_target_index_and_retains_stored_index_on_en
         (WorkerId(7), 0),
         "single-lease fallback override must leave pair prefill listing on its stored index"
     );
+
+    let decode_moved = Said::Dispatched(
+        Dispatch {
+            side: Side::Decode,
+            target_index: 1,
+            ..Dispatch::default()
+        },
+        now,
+    );
+    let at_decode = stood_on(&pair, decode_moved);
+    let paired = at_decode.pair.expect("a pair's target");
+    assert_eq!(
+        ((at_decode.id, at_decode.dp_rank), paired.decode_id),
+        ((WorkerId(7), 0), WorkerId(12)),
+        "a decode's dispatch lists its dispatched decode; the prefill keeps its stored index"
+    );
+
+    let decode_oob = Said::Dispatched(
+        Dispatch {
+            side: Side::Decode,
+            target_index: 2,
+            ..Dispatch::default()
+        },
+        now,
+    );
+    let at_decode_oob = stood_on(&pair, decode_oob);
+    assert_eq!(
+        at_decode_oob.pair.expect("a pair's target").decode_id,
+        WorkerId(11),
+        "out-of-range decode dispatch falls back to stored decode target"
+    );
 }
