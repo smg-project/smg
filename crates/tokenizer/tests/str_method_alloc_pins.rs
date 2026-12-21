@@ -32,9 +32,13 @@ fn strip_with_up_to_sixteen_multibyte_chars_does_not_heap_allocate() {
         "role": "user",
         "content": "unchanged_shared_arc_string_payload_12345"
     })];
-    let trimmed_msg = [serde_json::json!({
+    let trimmed_16 = [serde_json::json!({
         "role": "user",
-        "content": "αunchanged_shared_arc_string_payload_12345α"
+        "content": "απunchanged_shared_arc_string_payload_12345πα"
+    })];
+    let trimmed_17 = [serde_json::json!({
+        "role": "user",
+        "content": "αρunchanged_shared_arc_string_payload_12345ρα"
     })];
 
     let measure = |st: &ChatTemplateState| {
@@ -47,8 +51,14 @@ fn strip_with_up_to_sixteen_multibyte_chars_does_not_heap_allocate() {
     };
 
     assert_eq!(
-        st16_1
-            .apply(&trimmed_msg, ChatTemplateParams::default())
+        st16_65
+            .apply(&trimmed_16, ChatTemplateParams::default())
+            .unwrap(),
+        "unchanged_shared_arc_string_payload_12345"
+    );
+    assert_eq!(
+        st17_65
+            .apply(&trimmed_17, ChatTemplateParams::default())
             .unwrap(),
         "unchanged_shared_arc_string_payload_12345"
     );

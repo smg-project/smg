@@ -1283,17 +1283,20 @@ fn all_render_entries_agree_on_string_methods_and_formatter() {
         "{% if add_generation_prompt %}<gen>{% endif %}",
     );
     let state = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
+    const {
+        assert!(OWNED_MESSAGE_INLINE_MAX >= 2 && OWNED_MESSAGE_INLINE_MAX < OWNED_MAP_LINEAR_MAX);
+    };
     let make_msg = |role: &str, content: &str, width: usize| {
         let mut map = serde_json::Map::new();
         map.insert("role".to_owned(), serde_json::json!(role));
         map.insert("content".to_owned(), serde_json::json!(content));
-        for i in 0..width.saturating_sub(2) {
+        for i in 0..(width - 2) {
             map.insert(format!("f{i}"), serde_json::json!(format!("  !tail{i}?  ")));
         }
         JsonValue::Object(map)
     };
     let wide_width = OWNED_MAP_LINEAR_MAX + 1;
-    let wide_last = wide_width - 3;
+    let wide_last = OWNED_MAP_LINEAR_MAX - 2;
     let messages = vec![
         make_msg("user", "  !hello?  ", OWNED_MESSAGE_INLINE_MAX),
         make_msg("assistant", "  !box?  ", OWNED_MESSAGE_INLINE_MAX + 1),
