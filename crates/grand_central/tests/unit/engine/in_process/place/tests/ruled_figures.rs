@@ -772,3 +772,223 @@ fn stale_places_and_retry_exclusions_price_only_effective_kept_decoders() {
         "soft not-tried fallback keeps 150k active KV mean so 600k/4 beats 5 unaccounted requests"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_decoder_does_not_skew_active_kv_mean_under_power_of_two() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        test_support::{no_health_check, BasicWorkerBuilder},
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+    };
+
+    let make = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .models(vec![ModelCard::new(MODEL)])
+                .worker_type(worker_type)
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker
+    };
+    let decode_report = |running: i32, active: f64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: false,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            max_total_num_tokens: 1_000_000,
+            token_usage: active,
+            active_token_usage: Some(active),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let prefills: Arc<[Arc<dyn Worker>]> =
+        Arc::from([make("http://p2p0:8000", WorkerType::Prefill)]);
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([
+        make("http://p2d0:8000", WorkerType::Decode),
+        make("http://p2d1:8000", WorkerType::Decode),
+        make("http://p2d2:8000", WorkerType::Decode),
+        make("http://p2d3:8000", WorkerType::Decode),
+    ]);
+    for _ in 0..4 {
+        decodes[0].increment_load();
+        decodes[2].increment_load();
+    }
+    for _ in 0..5 {
+        decodes[1].increment_load();
+    }
+    for _ in 0..100 {
+        decodes[3].increment_load();
+    }
+    let reports = HashMap::from([
+        (decodes[0].url().to_owned(), decode_report(4, 0.60)),
+        (decodes[1].url().to_owned(), decode_report(0, 0.0)),
+        (decodes[2].url().to_owned(), decode_report(4, 0.60)),
+        (decodes[3].url().to_owned(), decode_report(100, 0.10)),
+    ]);
+
+    // Prefill's least_load holds the route rule ahead, narrowing decodes to [d0, d1, d2] before
+    // decode's power_of_two narrows 3 -> 2 (the exact path that must not leak refused d3).
+    let mut document =
+        PolicySpec::pair_presets("least_load", "power_of_two").expect("pair presets");
+    document.generation = 1;
+    let engine = hosted(engine_of(&document));
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish_with_workers(&decodes, &reports);
+    engine.set_loads(channel.expect("the feed's channel"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    sleep(Duration::from_millis(1)).await;
+
+    let id = |at: usize| worker_id(decodes[at].as_ref());
+    let refused = id(3);
+    let rule = |worker: &dyn Worker| worker_id(worker) != refused;
+    let prefill_list = PublishedList::new(prefills);
+    let decode_list = PublishedList::new(Arc::clone(&decodes));
+    let classes = PartnerClasses::number(4, [&[0, 1, 2, 3][..]]);
+    let pair = PairLists::of(prefill_list.lent(), decode_list.lent(), &classes, &Open);
+    for _ in 0..32 {
+        let request = PlaceRequest {
+            admits: Some(&rule),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+        };
+        let placed = engine
+            .place(&request)
+            .expect("a placement")
+            .decode_id()
+            .expect("a decode id");
+        assert_ne!(
+            placed,
+            id(1),
+            "refused 100k/100 decoder must not leak into narrowed power_of_two pair mean"
+        );
+        assert_ne!(placed, refused);
+    }
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_decoder_does_not_skew_active_kv_mean_under_count_first() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{
+        test_support::{no_health_check, BasicWorkerBuilder},
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+    };
+
+    let make = |url: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .models(vec![ModelCard::new(MODEL)])
+                .worker_type(worker_type)
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker
+    };
+    let decode_report = |running: i32, active: f64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        dp_rank_count_unverified: false,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            max_total_num_tokens: 1_000_000,
+            token_usage: active,
+            active_token_usage: Some(active),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let sent = |ruled: bool| async move {
+        let prefills: Arc<[Arc<dyn Worker>]> =
+            Arc::from([make("http://cfp0:8000", WorkerType::Prefill)]);
+        let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([
+            make("http://cfd0:8000", WorkerType::Decode),
+            make("http://cfd1:8000", WorkerType::Decode),
+            make("http://cfd2:8000", WorkerType::Decode),
+            make("http://cfd3:8000", WorkerType::Decode),
+        ]);
+        // d0: 300k/2 (load=2), d1: 200k/3 (load=3), d2: 0/0 (load=2), d3: 700k/1 (load=1, refused).
+        for _ in 0..2 {
+            decodes[0].increment_load();
+            decodes[2].increment_load();
+        }
+        for _ in 0..3 {
+            decodes[1].increment_load();
+        }
+        decodes[3].increment_load();
+        let reports = HashMap::from([
+            (decodes[0].url().to_owned(), decode_report(2, 0.30)),
+            (decodes[1].url().to_owned(), decode_report(3, 0.20)),
+            (decodes[2].url().to_owned(), decode_report(0, 0.0)),
+            (decodes[3].url().to_owned(), decode_report(1, 0.70)),
+        ]);
+
+        let mut document = PolicySpec::pair_presets("random", "least_load").expect("pair presets");
+        document.generation = 1;
+        document
+            .profiles
+            .get_mut("decode")
+            .expect("decode profile")
+            .pick = "count-first".into();
+        let engine = hosted(engine_of(&document));
+        let mut channel = None;
+        let feed = TestFeed::attached_to(|loads| channel = loads);
+        feed.publish_with_workers(&decodes, &reports);
+        engine.set_loads(channel.expect("the feed's channel"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case holds the task's handle and ends the task"
+        )]
+        let task = tokio::spawn(engine.run());
+        sleep(Duration::from_millis(1)).await;
+
+        let id = |at: usize| worker_id(decodes[at].as_ref());
+        let refused = id(3);
+        let rule = |worker: &dyn Worker| worker_id(worker) != refused;
+        let prefill_list = PublishedList::new(prefills);
+        let decode_list = PublishedList::new(Arc::clone(&decodes));
+        let narrowed = PublishedList::new(decodes[..3].iter().cloned().collect());
+        let slots: &[u32] = if ruled { &[0, 1, 2, 3] } else { &[0, 1, 2] };
+        let classes = PartnerClasses::number(slots.len(), [slots]);
+        let pair = PairLists::of(
+            prefill_list.lent(),
+            if ruled {
+                decode_list.lent()
+            } else {
+                narrowed.lent()
+            },
+            &classes,
+            &Open,
+        );
+        let request = PlaceRequest {
+            admits: ruled.then_some(&rule as &dyn Fn(&dyn Worker) -> bool),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+        };
+        let placed = engine
+            .place(&request)
+            .expect("a placement")
+            .decode_id()
+            .expect("a decode id");
+        task.abort();
+        (0..4)
+            .find(|&at| id(at) == placed)
+            .expect("a decode worker of the list")
+    };
+
+    let (alone, ruled) = (sent(false).await, sent(true).await);
+    assert_eq!(
+        (alone, ruled),
+        (2, 2),
+        "count-first must exclude refused 700k/1 decoder from mean so d2 wins in both"
+    );
+}

@@ -1107,13 +1107,13 @@ fn a_drawn_decode_pair_matches_the_whole_pass_with_off_list_reports_and_unaccoun
     let every_prefill: Vec<u32> = (0..8).collect();
     let every_decode: Vec<u32> = (0..8).collect();
     let now = Instant::now();
-    let run = |seed: u64, places: [Option<&[u32]>; 2]| {
+    let run = |seed: u64, places: [Option<&[u32]>; 2], admission: &dyn PairAdmission| {
         let [prefill, decode] = &host.lists;
         let lists = PairLists {
             prefill: prefill.lent(),
             decode: decode.lent(),
             classes: &classes,
-            admission: &OPEN,
+            admission,
             prefill_places: places[0],
             decode_places: places[1],
             prefill_stalled: &[],
@@ -1129,9 +1129,9 @@ fn a_drawn_decode_pair_matches_the_whole_pass_with_off_list_reports_and_unaccoun
         lists.decide(&host.engine, Some(&loads), now, &mut request, None)
     };
     for seed in 0..64 {
-        let drawn = run(seed, [None, None]);
-        let whole_none = run(seed, [Some(&every_prefill), None]);
-        let whole_all = run(seed, [None, Some(&every_decode)]);
+        let drawn = run(seed, [None, None], &OPEN);
+        let whole_none = run(seed, [Some(&every_prefill), None], &OPEN);
+        let whole_all = run(seed, [None, Some(&every_decode)], &OPEN);
         assert_eq!(
             format!("{drawn:?}"),
             format!("{whole_none:?}"),
@@ -1142,6 +1142,36 @@ fn a_drawn_decode_pair_matches_the_whole_pass_with_off_list_reports_and_unaccoun
             format!("{whole_all:?}"),
             "seed {seed}: drawn and whole (decode_places=all) must agree"
         );
+    }
+
+    // When RefusedSet narrows the decode pool to two survivors (0 and 1), drawn and whole must
+    // still use the same pair-scoped active KV mean and both pick decoder 0 over decoder 1.
+    let only_two = Refusing {
+        prefills: &[],
+        decodes: &[2, 3, 4, 5, 6, 7],
+    };
+    let expected_decode = worker_id(host.decodes[0].as_ref());
+    for seed in 0..32 {
+        for (label, places) in [
+            ("drawn", [None, None]),
+            ("whole_none", [Some(&every_prefill[..]), None]),
+            ("whole_all", [None, Some(&every_decode[..])]),
+        ] {
+            let decision = run(seed, places, &only_two);
+            let picked = decision
+                .pick()
+                .expect("a pick")
+                .targets
+                .first()
+                .expect("a target")
+                .pair
+                .expect("a pair")
+                .decode_id;
+            assert_eq!(
+                picked, expected_decode,
+                "seed {seed} ({label}): two-survivor RefusedSet must pick decoder 0"
+            );
+        }
     }
 }
 

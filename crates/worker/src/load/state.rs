@@ -87,8 +87,38 @@ struct DecodeContribution {
 /// High bit of a `denom_pages` entry marks a clean sample (`reported > 0` with a known
 /// `local_at_sample <= reported`); the low 31 bits hold the request denominator (`0` when idle,
 /// unscored, or retired).
-pub const DECODE_DENOM_CLEAN_BIT: u32 = 1 << 31;
+const DECODE_DENOM_CLEAN_BIT: u32 = 1 << 31;
 const DECODE_DENOM_MASK: u32 = !DECODE_DENOM_CLEAN_BIT;
+
+/// Accumulator for mean active KV tokens per decode request across a subset of snapshot slots.
+/// Uses the same clean-sample preference and fallback as [`LoadSnapshot::decode_active_kv_mean`].
+#[derive(Default, Debug, Clone, Copy)]
+pub struct DecodeActiveKvMean(DecodeModelTotals);
+
+impl DecodeActiveKvMean {
+    /// Fold one decode slot's `active_tokens` from [`LoadSnapshot::decode_pages`] and packed
+    /// denominator from [`LoadSnapshot::decode_denom_pages`].
+    #[inline]
+    pub fn record(&mut self, active_tokens: u32, packed_denom: u32) {
+        let denom = u64::from(packed_denom & DECODE_DENOM_MASK);
+        if denom == 0 {
+            return;
+        }
+        let clean = (packed_denom & DECODE_DENOM_CLEAN_BIT) != 0;
+        self.0.add_contrib(DecodeContribution {
+            active_tokens,
+            reported_requests: if clean { denom } else { 0 },
+            effective_requests: denom,
+            clean,
+        });
+    }
+
+    /// Mean active KV tokens per decode request over recorded slots, or `0` when none is active.
+    #[inline]
+    pub fn mean_active_tokens(&self) -> u32 {
+        self.0.mean_active_tokens()
+    }
+}
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
@@ -698,9 +728,8 @@ impl LoadSnapshot {
         &self.counts.pages
     }
 
-    /// Per-slot packed request denominators aligned with [`Self::decode_pages`]. High bit
-    /// ([`DECODE_DENOM_CLEAN_BIT`]) marks clean samples; low 31 bits hold the denominator (`0`
-    /// when idle, unscored, or retired).
+    /// Per-slot packed request denominators aligned with [`Self::decode_pages`], decoded via
+    /// [`DecodeActiveKvMean::record`].
     pub fn decode_denom_pages(&self) -> &[Arc<[u32; 256]>] {
         &self.counts.denom_pages
     }
@@ -729,29 +758,19 @@ impl LoadSnapshot {
     /// [`Self::decode_pages`], preferring clean samples just like [`Self::decode_active_kv_mean`].
     #[cfg(test)]
     fn decode_active_kv_mean_for_slots(&self, slots: impl IntoIterator<Item = NonZeroU32>) -> u32 {
-        let mut totals = DecodeModelTotals::default();
+        let mut mean = DecodeActiveKvMean::default();
         for slot in slots {
             let i = (slot.get() - 1) as usize;
             let (page, offset) = (i / 256, i % 256);
             let Some(packed) = self.counts.denom_pages.get(page).map(|p| p[offset]) else {
                 continue;
             };
-            let denom = u64::from(packed & DECODE_DENOM_MASK);
-            if denom == 0 {
-                continue;
-            }
             let Some(active_tokens) = self.counts.pages.get(page).map(|p| p[offset]) else {
                 continue;
             };
-            let clean = (packed & DECODE_DENOM_CLEAN_BIT) != 0;
-            totals.add_contrib(DecodeContribution {
-                active_tokens,
-                reported_requests: if clean { denom } else { 0 },
-                effective_requests: denom,
-                clean,
-            });
+            mean.record(active_tokens, packed);
         }
-        totals.mean_active_tokens()
+        mean.mean_active_tokens()
     }
 
     /// `worker`'s live or retained report for scoring, with its sample instant and its one-based

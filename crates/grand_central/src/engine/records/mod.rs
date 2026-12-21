@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
-    load::state::{LoadSnapshot, DECODE_DENOM_CLEAN_BIT as WORKER_DECODE_DENOM_CLEAN_BIT},
+    load::state::LoadSnapshot,
     runtime::{published_word, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -47,7 +47,7 @@ use super::{
     framework::{Engine, Scratch},
     view::{
         Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
-        PoolFacts, Role, WireModes, WorkerId, DECODE_DENOM_CLEAN_BIT, LOAD_REPORT_CLOCK_HISTORY_MS,
+        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -190,9 +190,6 @@ impl<'a> Live<'a> {
         reserve_decode_waits(rows);
         let loads = self.loads?;
         let pages = loads.decode_pages();
-        const {
-            assert!(DECODE_DENOM_CLEAN_BIT == WORKER_DECODE_DENOM_CLEAN_BIT);
-        }
         (!pages.is_empty()).then(|| DecodeKv {
             pages,
             denom_pages: loads.decode_denom_pages(),

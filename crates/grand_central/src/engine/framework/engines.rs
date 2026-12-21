@@ -186,8 +186,7 @@ fn by_engines(
         Some(((a_engine, a), (b_engine, b))) => {
             buf.keep_none();
             buf.keep_rows([a, b]);
-            let band =
-                super::with_drawn_kv(&after, |scored| buf.combine(profile, scored, candidates));
+            let band = buf.combine(profile, &after, candidates);
             let mut two = Targets::new();
             let picker = &profile.picker;
             picker.order_drawn(&after, candidates, &buf.kept, buf.scores(), band, &mut two);

@@ -1739,16 +1739,14 @@ impl Buffers {
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
     ) -> TieBand {
-        with_drawn_kv(facts, |scored| {
-            combine(
-                profile,
-                scored,
-                candidates,
-                &self.before_soft,
-                &mut self.scores,
-                &mut self.stage,
-            )
-        })
+        combine(
+            profile,
+            facts,
+            candidates,
+            &self.before_soft,
+            &mut self.scores,
+            &mut self.stage,
+        )
     }
 
     #[inline(always)]
@@ -2068,21 +2066,6 @@ fn score_and_pick<const TURNLESS: bool>(
 }
 
 #[inline(always)]
-fn with_drawn_kv<R>(facts: &RequestFacts<'_>, f: impl FnOnce(&RequestFacts<'_>) -> R) -> R {
-    match facts.decode_kv {
-        Some(kv) if !kv.denom_pages.is_empty() => {
-            let drawn_kv = kv.for_drawn();
-            let drawn = RequestFacts {
-                decode_kv: Some(&drawn_kv),
-                ..*facts
-            };
-            f(&drawn)
-        }
-        _ => f(facts),
-    }
-}
-
-#[inline(always)]
 fn score_and(
     profile: Planned<'_>,
     facts: &RequestFacts<'_>,
@@ -2092,13 +2075,7 @@ fn score_and(
     pick: impl FnOnce(&[u32], &[f32], TieBand, &mut Targets),
 ) {
     let (compared, alternates) = buf.narrow(&*profile.picker, facts, candidates);
-    let band = if compared < buf.kept.len() {
-        with_drawn_kv(facts, |scored| {
-            buf.combine_compared(profile, scored, candidates, compared)
-        })
-    } else {
-        buf.combine_compared(profile, facts, candidates, compared)
-    };
+    let band = buf.combine_compared(profile, facts, candidates, compared);
     let before = targets.len();
     pick(buf.compared(compared), buf.scores(), band, targets);
     if targets.len() == before {
@@ -4194,9 +4171,7 @@ fn run_drawn(
                 );
             }
             _ => {
-                let band = with_drawn_kv(after, |scored| {
-                    buf.combine(engine.planned_at(index), scored, candidates)
-                });
+                let band = buf.combine(engine.planned_at(index), after, candidates);
                 profile.picker.order_drawn(
                     after,
                     candidates,
@@ -4725,9 +4700,7 @@ fn run_drawn_written<const AGAIN: bool>(
                 return Decision::again();
             }
             _ => {
-                let band = with_drawn_kv(after, |scored| {
-                    buf.combine(engine.planned_at(index), scored, rows)
-                });
+                let band = buf.combine(engine.planned_at(index), after, rows);
                 profile.picker.order_drawn(
                     after,
                     rows,
@@ -4858,10 +4831,10 @@ fn pick_drawn_written(
         facts.seed = draw.state();
     }
     let (kept, plan) = ([a as u32, b as u32], engine.planned_at(index));
-    let (scores, band) = with_drawn_kv(facts, |scored| match plan.scorers.as_slice() {
+    let (scores, band) = match plan.scorers.as_slice() {
         [only] if plan.sole_unit() => {
             let mut out = [0.0f32; 2];
-            let sb = only.scorer.score(scored, rows, &kept, &mut out);
+            let sb = only.scorer.score(facts, rows, &kept, &mut out);
             debug_assert!(bandless(only, sb));
             let c = |v: f32| 0.0 + v.clamp(0.0, 1.0);
             ([c(out[0]), c(out[1])], TieBand(c(sb.0)))
@@ -4869,10 +4842,10 @@ fn pick_drawn_written(
         _ => {
             buf.reserve_empty(2);
             buf.kept.extend(kept);
-            let band = buf.combine(plan, scored, rows);
+            let band = buf.combine(plan, facts, rows);
             ([buf.scores()[0], buf.scores()[1]], band)
         }
-    });
+    };
     // Only the scorers read the advanced seed; the caller gets `facts` back unchanged.
     facts.seed = saved_seed;
     let picked = match score_order(&scores, band, 0, 1) {
@@ -4950,9 +4923,7 @@ fn pick_drawn_admitted(
         };
         &resumed
     };
-    let band = with_drawn_kv(after, |scored| {
-        buf.combine(engine.planned_at(index), scored, rows)
-    });
+    let band = buf.combine(engine.planned_at(index), after, rows);
     let mut targets = Targets::new();
     profile
         .picker
@@ -5046,9 +5017,7 @@ fn run_side_drawn_written<'r, const PASS: bool, const ONE: bool>(
     } else {
         facts
     };
-    let band = with_drawn_kv(order, |scored| {
-        buf.combine(engine.planned_at(index), scored, rows)
-    });
+    let band = buf.combine(engine.planned_at(index), order, rows);
     *room = Decision::Pick(Pick {
         targets: Targets::new(),
         trace: Trace::default(),
