@@ -1381,6 +1381,7 @@ impl BasicWorker {
 
     async fn grpc_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
+        let rpc_started = AtomicBool::new(false);
         let probe = async {
             let Some(backend_client) = self.engine_connection().await? else {
                 tracing::error!(
@@ -1389,6 +1390,7 @@ impl BasicWorker {
                 );
                 return Ok(false);
             };
+            rpc_started.store(true, Ordering::Relaxed);
             match backend_client.health_check().await {
                 Ok(healthy) => {
                     tracing::debug!(
@@ -1408,7 +1410,7 @@ impl BasicWorker {
             }
         };
         time::timeout(timeout, probe).await.unwrap_or_else(|_| {
-            let phase = if self.engine_connection.load_full().get().is_some() {
+            let phase = if rpc_started.load(Ordering::Relaxed) {
                 "awaiting the health RPC"
             } else {
                 "connecting"

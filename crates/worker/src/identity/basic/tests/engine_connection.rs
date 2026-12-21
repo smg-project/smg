@@ -25,7 +25,10 @@ use crate::{
     },
     health::manager::{WorkerManager, WorkerManagerConfig},
     identity::{
-        basic::Worker, builder::BasicWorkerBuilder, error::WorkerError, metadata::UNSENT_KEY,
+        basic::{Worker, GRPC_CONNECT_FAILED},
+        builder::BasicWorkerBuilder,
+        error::WorkerError,
+        metadata::UNSENT_KEY,
     },
     settings::UnhealthyRemovalScope,
     test_support::{no_health_check, CountingConnector, NoEngine, WorkerRegistry},
@@ -948,7 +951,7 @@ async fn grpc_health_check_timeout_warning_distinguishes_dial_and_rpc_phase() {
 async fn grpc_health_check_surfaces_dial_failure_and_rpc_status_within_budget() {
     let dial_fail = TimedHealthConnector::new([DialStep::Fail {
         after: Duration::from_secs(1),
-        reason: "GRPC_CONNECT_FAILED: connection refused",
+        reason: "connection refused",
     }]);
     let worker = probed_grpc_worker(Arc::clone(&dial_fail), 5).build();
     let started = Instant::now();
@@ -962,7 +965,7 @@ async fn grpc_health_check_surfaces_dial_failure_and_rpc_status_within_budget() 
             &err,
             WorkerError::ConnectionFailed { url, reason }
                 if url == "grpc://engine:50051"
-                    && reason.contains("GRPC_CONNECT_FAILED: connection refused")
+                    && *reason == format!("{GRPC_CONNECT_FAILED}connection refused")
         ),
         "{err:?}"
     );
