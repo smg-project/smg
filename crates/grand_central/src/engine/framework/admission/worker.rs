@@ -7,7 +7,7 @@ use std::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, SeqCst},
         },
-        Arc, Weak,
+        Arc,
     },
     time::Instant,
 };
@@ -470,13 +470,17 @@ struct RecheckStep {
 impl Since {
     #[inline(always)]
     pub(super) fn owns_slot(&self) -> bool {
-        self.load.slot.generation.load(Acquire) == self.load_limits.generation
+        self.load.generation.load(Acquire) == self.load_limits.generation
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn owner_slow(&self) -> Option<Arc<Self>> {
-        self.load.slot.owner.lock().as_ref().and_then(Weak::upgrade)
+        self.load
+            .owner
+            .lock()
+            .as_ref()
+            .and_then(|(w, _)| w.upgrade())
     }
 
     #[cold]
@@ -489,8 +493,18 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn recheck_owner(&self) {
-        if self.load.slot.generation.load(SeqCst) != self.load_limits.generation {
+        if self.load.generation.load(SeqCst) != self.load_limits.generation {
             self.rejudge_owner();
+        }
+    }
+
+    pub(super) fn rejudge_slot(&self) {
+        if self.owns_slot() {
+            self.rejudged();
+            self.recheck_owner();
+        } else if let Some(owner) = self.owner_slow() {
+            owner.rejudged();
+            owner.recheck_owner();
         }
     }
 
@@ -520,15 +534,16 @@ impl Since {
     #[inline(never)]
     pub(super) fn picked_slow(&self, part: Part, left: i64) -> Option<Option<Arc<Self>>> {
         let owner = {
-            let guard = self.load.slot.owner.lock();
-            let weak = guard.as_ref()?;
-            match weak.upgrade() {
-                Some(owner) => owner,
-                None => {
-                    self.load.on.add(part, left);
-                    return Some(None);
+            let guard = self.load.owner.lock();
+            let (weak, _) = guard.as_ref()?;
+            let Some(owner) = weak.upgrade() else {
+                self.load.on.add(part, left);
+                if self.load.live_worker.is_some() {
+                    self.load.add_unsent(1);
                 }
-            }
+                return Some(None);
+            };
+            owner
         };
         owner.picked_as_owner(part, left);
         Some(Some(owner))
@@ -539,16 +554,15 @@ impl Since {
         self.load.on.add(part, left);
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
-            self.judged_unobservable(part, left);
+            self.judged_or_undone(part, left);
         } else {
             self.judged();
             self.recheck_owner();
         }
     }
 
-    #[cold]
     #[inline(never)]
-    fn judged_unobservable(&self, part: Part, left: i64) {
+    fn judged_or_undone(&self, part: Part, left: i64) {
         struct UndoOnUnwind<'a> {
             since: &'a Since,
             part: Part,
@@ -628,17 +642,11 @@ impl Since {
     }
 
     pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
+        self.load.on.less(one(part, left));
         if release_in_flight && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
         }
-        self.load.on.less(one(part, left));
-        if self.owns_slot() {
-            self.rejudged();
-            self.recheck_owner();
-        } else if let Some(owner) = self.owner_slow() {
-            owner.rejudged();
-            owner.recheck_owner();
-        }
+        self.rejudge_slot();
     }
 
     /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable

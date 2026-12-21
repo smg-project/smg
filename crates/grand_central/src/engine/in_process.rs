@@ -879,7 +879,7 @@ impl InProcess {
     /// No live count read may see a partial transfer.
     pub(crate) fn pair_primary_guard<R>(
         &self,
-        key: Option<booked::Key>,
+        key: Option<booked::BookingKey>,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,

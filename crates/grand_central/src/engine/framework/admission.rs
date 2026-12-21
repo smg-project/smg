@@ -1013,13 +1013,22 @@ pub(super) struct Since {
     last_unobservable_in_flight: AtomicI64,
 }
 
+type SlotOwner = (Weak<Since>, Weak<(AtomicBool, AtomicI32)>);
+
 /// Shared tallies for `(admission, model, pool, worker, rank)`; `owner` is a leaf lock.
 #[derive(Debug)]
 struct BookedSlot {
+    /// Unsent picks plus sends since the last restate.
     on: Tally,
+    /// Only the owning `generation` drains `sent` at restate; unsent picks stay in `on`.
     sent: Tally,
+    /// Picks add one until the primary guard takes over, the request sends or it ends.
+    unsent_in_flight: AtomicI64,
+    tx_active: AtomicU32,
+    tx_epoch: AtomicU64,
     generation: AtomicU64,
-    owner: Mutex<Option<Weak<Since>>>,
+    /// `None`: retired, so late picks drop. Dead `Weak`: owner dropped, so late picks still count.
+    owner: Mutex<Option<SlotOwner>>,
     worker: Weak<dyn Worker>,
     slots: Weak<booked::Slots>,
     key: booked::SlotKey,
@@ -1051,10 +1060,6 @@ struct WorkerLoad {
     restating: AtomicU32,
     /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
-    /// Picks add one until the primary guard takes over, the request sends or it ends.
-    unsent_in_flight: AtomicI64,
-    tx_active: AtomicU32,
-    tx_epoch: AtomicU64,
     /// Set by a recheck that met a restate under way and left the worker
     /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
     rejudge: AtomicBool,
@@ -1492,7 +1497,7 @@ impl AheadState {
             }
         };
         if ended {
-            self.0.member.rejudged();
+            self.0.member.rejudge_slot();
         }
     }
 }
@@ -1893,9 +1898,6 @@ impl Held {
                 restating: AtomicU32::new(0),
                 live_worker: (pool == 0 && load_limits.reads_in_flight())
                     .then(|| Arc::downgrade(&self.worker)),
-                unsent_in_flight: AtomicI64::new(0),
-                tx_active: AtomicU32::new(0),
-                tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
@@ -3177,7 +3179,7 @@ impl Admitted {
             #[cfg(test)]
             tests::run_the_set_step();
             for since in &**pools {
-                if but.is_some_and(|but| std::ptr::eq(but, &**since)) {
+                if but.is_some_and(|but| Arc::ptr_eq(&but.load.slot, &since.load.slot)) {
                     continue;
                 }
                 since.sent(part, held);
@@ -3219,7 +3221,7 @@ impl Admitted {
 
     #[inline(always)]
     pub(crate) fn ended_on(&self, rank: (WorkerId, u16)) {
-        if self.takes_ends && self.owes.1.load(SeqCst) != 0 {
+        if self.owes.1.load(SeqCst) != 0 {
             self.rejudge_ended(rank);
         }
     }
@@ -3229,13 +3231,8 @@ impl Admitted {
     fn rejudge_ended(&self, rank: (WorkerId, u16)) {
         if let Some(members) = self.senders.load().get(&rank) {
             for since in &**members {
-                let owner;
-                let since: &Since = if since.owns_slot() {
-                    since
-                } else if let Some(found) = since.owner_slow() {
-                    owner = found;
-                    &owner
-                } else {
+                let owner = (!since.owns_slot()).then(|| since.owner_slow());
+                let Some(since) = owner.as_ref().map_or(Some(&**since), Option::as_deref) else {
                     continue;
                 };
                 if !since.load_limits.takes_ends {

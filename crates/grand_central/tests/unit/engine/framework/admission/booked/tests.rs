@@ -271,9 +271,6 @@ fn a_slot_claimed_by_generation_one_is_shared_with_generation_zero() {
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
                 live_worker: None,
-                unsent_in_flight: AtomicI64::new(0),
-                tx_active: AtomicU32::new(0),
-                tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
                 worker: (worker.0, worker.1, 1),
                 report_at: AtomicU64::new(0),
@@ -316,6 +313,141 @@ fn a_slot_claimed_by_generation_one_is_shared_with_generation_zero() {
         "lower-generation install did not clobber gen 1's live slot"
     );
     drop(claim2);
+}
+
+#[test]
+fn claim_does_not_upgrade_replaced_worker_under_slots_lock() {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        },
+        thread,
+    };
+
+    use serde_json::json;
+    use smg_worker::{
+        identity::{
+            basic::{RequestCompletionSink, Worker},
+            builder::BasicWorkerBuilder,
+        },
+        worker::WorkerType,
+    };
+
+    use super::{ActiveBookings, Slots};
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        engine::{records::DecisionClock, view::WorkerId},
+        stages::registry::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct CheckUnlocked {
+        slots: Arc<Slots>,
+        saw_unlocked: Arc<AtomicBool>,
+    }
+
+    impl RequestCompletionSink for CheckUnlocked {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+
+    impl Drop for CheckUnlocked {
+        fn drop(&mut self) {
+            assert!(
+                !self.slots.0.is_locked(),
+                "worker destructor must not run under Slots lock"
+            );
+            self.saw_unlocked.store(true, SeqCst);
+        }
+    }
+
+    let make = |generation: u64, active: &Arc<ActiveBookings>| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        let adm: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission");
+        doc.admissions.insert("batch".to_owned(), adm);
+        doc.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+        let admitted = Arc::clone(spec.engine().admitted().expect("admitted"));
+        admitted.share_active(Arc::clone(active));
+        let limits = admitted.load_limits(0, "model-a").expect("limits");
+        (admitted, limits)
+    };
+
+    let active = Arc::new(ActiveBookings::default());
+    let (admitted1, limits1) = make(1, &active);
+    let (_admitted2, limits2) = make(2, &active);
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://w0:8000")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    let saw_unlocked = Arc::new(AtomicBool::new(false));
+    worker_a.set_completion_sink(Some(Arc::new(CheckUnlocked {
+        slots: Arc::clone(&active.slots),
+        saw_unlocked: Arc::clone(&saw_unlocked),
+    })));
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://w0:8000")
+            .worker_type(WorkerType::Regular)
+            .build(),
+    );
+    let id = WorkerId(1);
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
+    let clock = DecisionClock::new();
+    let _ = admitted1.staffed(
+        &limits1,
+        0,
+        (&list_a, &[id], None),
+        None,
+        &clock,
+        std::time::Instant::now(),
+    );
+    let _keep_since = Arc::clone(&admitted1.senders.load()[&(id, 0)][0]);
+    drop((list_a, admitted1, limits1));
+    assert_eq!(Arc::strong_count(&worker_a), 1);
+
+    let done = AtomicBool::new(false);
+    let upgraded = AtomicBool::new(false);
+    let ready = Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            ready.wait();
+            for _ in 0..2000 {
+                let claim = active.slots.claim(&limits2, 0, (id, 0), &worker_b);
+                drop(claim);
+                if upgraded.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut held = Some(worker_a);
+        ready.wait();
+        while !done.load(Ordering::Acquire) {
+            if held.as_ref().is_some_and(|w| Arc::strong_count(w) > 1) {
+                upgraded.store(true, Ordering::Release);
+                held = None;
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        drop(held);
+    });
+    assert!(
+        !upgraded.load(Ordering::Acquire),
+        "Slots::claim must not upgrade the old worker's Weak under the lock"
+    );
+    assert!(saw_unlocked.load(SeqCst));
 }
 
 #[cfg(feature = "controller")]

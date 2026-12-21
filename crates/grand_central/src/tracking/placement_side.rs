@@ -188,7 +188,7 @@ impl Of {
     }
 
     /// [`PlacementSide::in_flight_booking_key`].
-    fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
+    fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::BookingKey)> {
         match self {
             Self::Whole(placement) => placement.in_flight_booking_key(),
             Self::Shared(pair) => pair.lock().placement.in_flight_booking_key(),
@@ -386,7 +386,7 @@ impl PlacementSide {
     }
 
     /// [`Placement::in_flight_booking_key`], for an unsent single or prefill placement.
-    pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::Key)> {
+    pub(super) fn in_flight_booking_key(&self) -> Option<(&'static InProcess, booked::BookingKey)> {
         if !matches!(self.side, Side::Single | Side::Prefill) {
             return None;
         }

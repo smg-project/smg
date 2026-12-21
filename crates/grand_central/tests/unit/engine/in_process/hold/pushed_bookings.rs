@@ -675,3 +675,324 @@ fn a_late_pick_that_unwinds_in_the_next_documents_load_read_leaves_nothing_booke
         "a pick that unwound left nothing on its worker"
     );
 }
+
+fn in_flight_spec(generation: u64, limit: u32) -> AppliedSpec {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let limits =
+        json!({ "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let doc = holding(stock("round_robin"), generation, limits, 8);
+    AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates")
+}
+
+#[tokio::test]
+async fn a_reload_keeps_unsent_in_flight_and_ahead_guard_restore_across_generations() {
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(in_flight_spec(1, 1))));
+    let members = PublishedList::new(pool(1));
+    let first = place_now(engine, &members).expect("room under gen 1");
+
+    engine.apply(in_flight_spec(2, 1)).expect("applies gen 2");
+    let Err(Unplaced::Held(ticket)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("gen 2 must hold while gen 1's unsent sent.in_flight booking stands");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    drop(first);
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let second = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("woken gen 2 ticket places");
+
+    let ahead = second.guard_ahead(None);
+    engine.apply(in_flight_spec(3, 1)).expect("applies gen 3");
+    let Err(Unplaced::Held(ticket2)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("gen 3 must hold while gen 2's ahead guard stands");
+    };
+    let mut turn2 = pin!(engine.turn(ticket2));
+    assert!(turn2.as_mut().poll(&mut cx).is_pending());
+
+    drop(ahead);
+    assert!(
+        turn2.as_mut().poll(&mut cx).is_pending(),
+        "dropping gen 2's ahead guard before send must restore unsent_in_flight on shared slot"
+    );
+    let Err(Unplaced::Held(extra)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("worker stays held while unsent booking stands");
+    };
+    engine.give_up(extra, ReleaseReason::Abandoned);
+
+    drop(second);
+    assert_eq!(turn2.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let placed = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket2),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("woken gen 3 ticket places after gen 2 booking drops");
+    drop(placed);
+
+    engine.apply(in_flight_spec(4, 2)).expect("applies gen 4");
+    let third = place_now(engine, &members).expect("1/2 under gen 4");
+    engine.apply(in_flight_spec(5, 2)).expect("applies gen 5");
+    let ahead3 = third.guard_ahead(None);
+    let fourth =
+        place_now(engine, &members).expect("cross-reload guard_ahead must not double-count");
+    let Err(Unplaced::Held(full)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("2 of 2 fills limit");
+    };
+    engine.give_up(full, ReleaseReason::Abandoned);
+    drop((ahead3, third, fourth));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_late_pick_after_takeover_pairs_its_guard_ahead_without_double_counting() {
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(in_flight_spec(1, 2))));
+    let members = PublishedList::new(pool(1));
+    drop(place_now(engine, &members).expect("gen 1 staffs its pool"));
+
+    let reloaded = Cell::new(false);
+    let admits = |_: &dyn Worker| {
+        if !reloaded.replace(true) {
+            engine.apply(in_flight_spec(2, 2)).expect("applies gen 2");
+            drop(place_now(engine, &members).expect("gen 2 takes slot ownership"));
+        }
+        true
+    };
+    let req = PlaceRequest {
+        admits: Some(&admits),
+        ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+    };
+    let first = engine
+        .place(&req)
+        .expect("late gen 1 pick completes after gen 2 took over");
+    assert!(reloaded.get(), "gen 2 applied mid-pick");
+
+    let ahead = first.guard_ahead(None);
+    let second = place_now(engine, &members)
+        .expect("late gen 1 pick paired guard_ahead must count as 1 of 2, not 2");
+    let Err(Unplaced::Held(full)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("2 of 2 fills limit");
+    };
+    engine.give_up(full, ReleaseReason::Abandoned);
+    drop((ahead, first, second));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_dispatch_told_under_a_replaced_document_keeps_a_closed_worker_closed() {
+    let spec = |generation: u64| {
+        let ll = json!({
+            "single": [{
+                "limit": 2,
+                "reopen_at_percent": 25,
+                "metrics": [{ "name": "sent.requests" }],
+            }]
+        });
+        holding(stock("round_robin"), generation, ll, 8)
+    };
+    let engine = hosted(&spec(1));
+    let members = PublishedList::new(pool(1));
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let outcome = decided(engine, &asks);
+    let lease = outcome.lease.expect("a lease").lease;
+    let target = *outcome
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("a target");
+    let replaced = engine.in_force();
+
+    engine.apply(validated(&spec(2))).expect("applies gen 2");
+    let second = place_now(engine, &members).expect("2/2 under gen 2 closes worker");
+    drop(second);
+    let Err(Unplaced::Held(probe)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("worker stays closed at 1/2 above 25% reopen");
+    };
+    engine.give_up(probe, ReleaseReason::Abandoned);
+
+    let lent = HeldDecision {
+        decision: &outcome.decision,
+        lease: &lease,
+        index: 0,
+        target: &target,
+        decode: HeldDecode {
+            session: lease.session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: false,
+        },
+    };
+    let dispatch = Dispatch {
+        target_index: 0,
+        side: Side::Single,
+        since_decision_micros: 0,
+    };
+    engine.told_in_line(&replaced, &lent, Said::Dispatched(dispatch, Instant::now()));
+    assert_eq!(held(engine).0, vec![1.0]);
+    let Err(Unplaced::Held(probe)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("dispatch under captured gen 1 must not reopen closed worker");
+    };
+    engine.give_up(probe, ReleaseReason::Abandoned);
+    let done = Outcome {
+        served: target.id,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    engine.told_in_line(&replaced, &lent, Said::Completed(done));
+    let third = place_now(engine, &members).expect("completion reopens worker");
+    drop(third);
+    assert_eq!(record_count(engine), 0);
+
+    let two_spec = |generation: u64| {
+        let mut doc = spec(generation);
+        let other = doc.admissions["batch"].clone();
+        doc.admissions.insert("other".to_owned(), other);
+        let mut binding = doc.bindings[0].clone();
+        binding.matcher.model = "other-model".to_owned();
+        binding.admission = Some("other".to_owned());
+        doc.bindings.insert(0, binding);
+        doc
+    };
+    let engine = hosted(&two_spec(1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let other_members = PublishedList::new(list);
+    fn other_req(m: &PublishedList) -> PlaceRequest<'_> {
+        PlaceRequest {
+            model: "other-model",
+            ..request(-100, 0, None, WorkerLists::Single(m.lent()))
+        }
+    }
+    drop(
+        engine
+            .place(&other_req(&other_members))
+            .expect("gen 1 staffs other"),
+    );
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let outcome = decided(engine, &asks);
+    let lease = outcome.lease.expect("a lease").lease;
+    let target = *outcome
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("a target");
+    let replaced = engine.in_force();
+
+    engine
+        .apply(validated(&two_spec(2)))
+        .expect("applies gen 2");
+    drop(
+        engine
+            .place(&other_req(&other_members))
+            .expect("gen 2 staffs other"),
+    );
+    let second = place_now(engine, &members).expect("2/2 closes gate");
+    drop(second);
+
+    let lent = HeldDecision {
+        decision: &outcome.decision,
+        lease: &lease,
+        index: 0,
+        target: &target,
+        decode: HeldDecode {
+            session: lease.session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: false,
+        },
+    };
+    engine.told_in_line(&replaced, &lent, Said::Dispatched(dispatch, Instant::now()));
+    assert_eq!(
+        held(engine).0,
+        vec![1.0, 1.0],
+        "converted slot is excluded by identity while sibling membership counts the send"
+    );
+    let Err(Unplaced::Held(probe)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("gate stays closed");
+    };
+    engine.give_up(probe, ReleaseReason::Abandoned);
+    let done = Outcome {
+        served: target.id,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    engine.told_in_line(&replaced, &lent, Said::Completed(done));
+    engine.sweep(Instant::now());
+    assert_eq!(held(engine).0, vec![0.0, 0.0]);
+    assert_eq!(record_count(engine), 0);
+}
+
+#[tokio::test]
+async fn a_completion_told_under_a_replaced_document_wakes_a_new_generations_ticket_without_a_sweep(
+) {
+    let engine = hosted(&single_spec(1, 3));
+    let members = PublishedList::new(pool(1));
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let outcome = decided(engine, &asks);
+    let lease = outcome.lease.expect("a lease").lease;
+    let target = *outcome
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("a target");
+    let lent = HeldDecision {
+        decision: &outcome.decision,
+        lease: &lease,
+        index: 0,
+        target: &target,
+        decode: HeldDecode {
+            session: lease.session,
+            tokens: lease.tokens,
+            chars: lease.chars,
+            bytes: lease.bytes,
+            chosen: false,
+        },
+    };
+    let dispatch = Dispatch {
+        target_index: 0,
+        side: Side::Single,
+        since_decision_micros: 0,
+    };
+    let replaced = engine.in_force();
+    engine.told_in_line(&replaced, &lent, Said::Dispatched(dispatch, Instant::now()));
+    let second = place_now(engine, &members).expect("2/3 under gen 1 leaves gen 1 unmarked");
+
+    engine
+        .apply(validated(&single_spec(2, 2)))
+        .expect("applies gen 2 at limit 2");
+    let Err(Unplaced::Held(ticket)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("gen 2 must hold at 2/2");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    let done = Outcome {
+        served: target.id,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    engine.told_in_line(&replaced, &lent, Said::Completed(done));
+    assert_eq!(
+        turn.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "gen 2 ticket must wake without a sweep when gen 1 completion frees shared credit"
+    );
+    let third = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("woken gen 2 ticket places");
+    drop((second, third));
+    assert_eq!(record_count(engine), 0);
+}
