@@ -5170,12 +5170,12 @@ pub(crate) mod tests {
             ("half_steps", half_steps()),
             ("distinct_channels", distinct_channels),
         ] {
-            let table = steps.table_f32();
             #[cfg(all(
                 target_arch = "x86_64",
                 not(all(target_feature = "avx2", target_feature = "f16c"))
             ))]
             {
+                let table = steps.table_f32();
                 let got_formula = StepsF16Formula::reproducing(&steps);
                 assert_eq!(
                     got_formula.is_some(),
@@ -5297,18 +5297,32 @@ pub(crate) mod tests {
             )))]
             {
                 assert!(!crate::encoder_inputs::f16c_kernel_runs());
-                let writer = StepsWriter::new(&steps, EncoderDtype::Float16).unwrap();
-                let src: Vec<u8> = (0u8..=255).collect();
-                for (ch, ch_table) in table.iter().enumerate() {
-                    let mut dst = vec![0xA5u8; 512];
-                    writer.write_run(&mut dst, &src, ch);
-                    assert_eq!(
-                        dst,
-                        table_words(ch_table, &src, EncoderDtype::Float16),
-                        "{name}: table road ch={ch}"
-                    );
-                }
+                assert_f16_steps_table_road(&steps, &name);
             }
+        }
+    }
+
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )))]
+    fn assert_f16_steps_table_road(steps: &Bf16Steps, label: &dyn std::fmt::Display) {
+        let table = steps.table_f32();
+        let writer = StepsWriter::new(steps, EncoderDtype::Float16)
+            .unwrap_or_else(|| panic!("{label}: table fallback must accept {steps:?}"));
+        assert!(
+            writer.patch_writer().is_none() && writer.f32_patch_writer().is_none(),
+            "{label}: Float16 must take table road for {steps:?}"
+        );
+        let src: Vec<u8> = (0u8..=255).collect();
+        for (ch, ch_table) in table.iter().enumerate() {
+            let mut dst = vec![0xA5u8; 512];
+            writer.write_run(&mut dst, &src, ch);
+            assert_eq!(
+                dst,
+                table_words(ch_table, &src, EncoderDtype::Float16),
+                "{label}: table road ch={ch} {steps:?}"
+            );
         }
     }
 
@@ -5323,7 +5337,12 @@ pub(crate) mod tests {
             Bf16Steps {
                 factor: 1.0 / 255.0,
                 mean: [0.5; 3],
-                std: [0.3; 3],
+                std: [0.3, 0.5, 0.5],
+            },
+            Bf16Steps {
+                factor: 1.0 / 255.0,
+                mean: [0.5; 3],
+                std: [0.5, 0.3, 0.5],
             },
             Bf16Steps {
                 factor: 1.0 / 255.0,
@@ -5364,20 +5383,8 @@ pub(crate) mod tests {
             not(all(target_feature = "avx2", target_feature = "f16c"))
         )))]
         {
-            let src: Vec<u8> = (0u8..=255).collect();
             for steps in declined {
-                let table = steps.table_f32();
-                let writer = StepsWriter::new(&steps, EncoderDtype::Float16)
-                    .expect("table fallback must accept declined norm");
-                for (ch, ch_table) in table.iter().enumerate() {
-                    let mut dst = vec![0xA5u8; 512];
-                    writer.write_run(&mut dst, &src, ch);
-                    assert_eq!(
-                        dst,
-                        table_words(ch_table, &src, EncoderDtype::Float16),
-                        "table fallback ch={ch} {steps:?}"
-                    );
-                }
+                assert_f16_steps_table_road(&steps, &"declined");
             }
         }
     }
