@@ -3,7 +3,9 @@
 //! through, and copied in short steps.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{hash_map, BTreeMap, HashMap},
+    hash::{BuildHasherDefault, Hasher},
+    ops::Deref,
     sync::Arc,
 };
 
@@ -12,9 +14,52 @@ use smg_grpc_client::common_proto::{self as common, kv_cache_event, KvCacheTier}
 
 use crate::kv_wire::MAIN_ATTENTION_KINDS;
 
+const FX_K: u64 = 0xf135_7aea_2e62_a9c5;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = self.0.wrapping_add(word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.mix(u64::from(byte));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.mix(u64::from(value));
+    }
+
+    #[inline]
+    fn write_i32(&mut self, value: i32) {
+        self.mix(u64::from(value.cast_unsigned()));
+    }
+
+    #[inline]
+    fn write_i64(&mut self, value: i64) {
+        self.mix(value.cast_unsigned());
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
 /// The gateway's `COPIES_CAP` in `crates/worker/src/kv_events/apply.rs`, mirrored so a snapshot
 /// rebuilds the counts the gateway would hold.
 pub const COPIES_CAP: u32 = 8;
+const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
 
 /// The most blocks a snapshot chunk holds, doubled while a rank would get more chunks than it has
 /// sequences to number them.
@@ -71,7 +116,7 @@ impl StoredTail {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct LiveBlockExtras {
     lora_id: Option<i64>,
     extra_keys: Box<[common::KvBlockExtraKey]>,
@@ -79,13 +124,17 @@ struct LiveBlockExtras {
 
 const FLAG_HAS_PARENT: u8 = 1 << 0;
 const FLAG_HAS_CACHE_LEVEL: u8 = 1 << 1;
+const FLAG_TOKEN_FIXED: u8 = 1 << 2;
+const FLAG_TOKEN_OVERFLOW: u8 = 1 << 3;
+const TOKEN_CHUNK_SHIFT: usize = 10;
+const TOKEN_CHUNK_LEN: usize = 1 << TOKEN_CHUNK_SHIFT;
+const TOKEN_CHUNK_MASK: usize = TOKEN_CHUNK_LEN - 1;
 
-#[derive(Debug)]
-pub(crate) struct LiveBlock {
+#[derive(Clone, Debug)]
+pub(crate) struct SlotBlock {
     pub hash: i64,
     parent: i64,
     pub order: u64,
-    pub tokens: Box<[u32]>,
     pub tail: Arc<StoredTail>,
     extras: Option<Box<LiveBlockExtras>>,
     /// The tier it is live on (a `KvCacheTier` value).
@@ -94,14 +143,15 @@ pub(crate) struct LiveBlock {
     /// group of another kind.
     pub lane: u32,
     pub block_size: i32,
-    pub wire_len: u32,
     cache_level: i32,
+    token_slot: u32,
     flags: u8,
+    copies: u8,
 }
 
-const _: () = assert!(size_of::<LiveBlock>() <= 80);
+const _: () = assert!(size_of::<Option<SlotBlock>>() <= 64);
 
-impl LiveBlock {
+impl SlotBlock {
     #[inline]
     fn parent(&self) -> Option<i64> {
         (self.flags & FLAG_HAS_PARENT != 0).then_some(self.parent)
@@ -111,9 +161,47 @@ impl LiveBlock {
     fn cache_level(&self) -> Option<i32> {
         (self.flags & FLAG_HAS_CACHE_LEVEL != 0).then_some(self.cache_level)
     }
+}
 
+#[derive(Debug)]
+pub(crate) struct LiveBlock {
+    slot: SlotBlock,
+    pub tokens: Box<[u32]>,
+}
+
+impl Deref for LiveBlock {
+    type Target = SlotBlock;
+
+    fn deref(&self) -> &Self::Target {
+        &self.slot
+    }
+}
+
+impl LiveBlock {
     fn entry_len(&self) -> usize {
-        let len = self.wire_len as usize;
+        let mut len = 0usize;
+        if self.hash != 0 {
+            len += 1 + varint_len(self.hash.cast_unsigned());
+        }
+        if !self.tokens.is_empty() {
+            let body: usize = self.tokens.iter().map(|&t| varint_len(u64::from(t))).sum();
+            len += 1 + varint_len(body as u64) + body;
+        }
+        if self.block_size != 0 {
+            len += 1 + varint_len(i64::from(self.block_size).cast_unsigned());
+        }
+        if let Some(extras) = &self.extras {
+            if let Some(lora_id) = extras.lora_id {
+                len += 1 + varint_len(lora_id.cast_unsigned());
+            }
+            for key in &extras.extra_keys {
+                let key_len = key.encoded_len();
+                len += 1 + varint_len(key_len as u64) + key_len;
+            }
+        }
+        if let Some(cache_level) = self.cache_level() {
+            len += 1 + varint_len(i64::from(cache_level).cast_unsigned());
+        }
         1 + varint_len(len as u64) + len
     }
 }
@@ -122,10 +210,74 @@ fn varint_len(value: u64) -> usize {
     ((70 - u64::leading_zeros(value | 1)) / 7) as usize
 }
 
-#[derive(Clone)]
-struct Entry {
-    block: Arc<LiveBlock>,
-    copies: u32,
+#[derive(Default)]
+struct TokenSlab {
+    stride: usize,
+    chunks: Vec<Vec<u32>>,
+    free: Vec<u32>,
+    overflow: Vec<Option<Box<[u32]>>>,
+    overflow_free: Vec<u32>,
+}
+
+impl TokenSlab {
+    fn insert(&mut self, tokens: &[u32]) -> (u32, u8) {
+        if tokens.is_empty() {
+            return (0, 0);
+        }
+        if self.stride == 0 {
+            self.stride = tokens.len();
+        }
+        if tokens.len() == self.stride {
+            let slot = if let Some(slot) = self.free.pop() {
+                let s = slot as usize;
+                let start = (s & TOKEN_CHUNK_MASK) * self.stride;
+                self.chunks[s >> TOKEN_CHUNK_SHIFT][start..start + self.stride]
+                    .copy_from_slice(tokens);
+                slot
+            } else {
+                let cap = TOKEN_CHUNK_LEN * self.stride;
+                if self.chunks.last().is_none_or(|chunk| chunk.len() == cap) {
+                    self.chunks.push(Vec::with_capacity(cap));
+                }
+                let idx = self.chunks.len() - 1;
+                let chunk = &mut self.chunks[idx];
+                let slot = (idx << TOKEN_CHUNK_SHIFT) + (chunk.len() / self.stride);
+                chunk.extend_from_slice(tokens);
+                u32::try_from(slot).unwrap_or(u32::MAX)
+            };
+            return (slot, FLAG_TOKEN_FIXED);
+        }
+        let boxed: Box<[u32]> = tokens.into();
+        let slot = if let Some(slot) = self.overflow_free.pop() {
+            self.overflow[slot as usize] = Some(boxed);
+            slot
+        } else {
+            self.overflow.push(Some(boxed));
+            u32::try_from(self.overflow.len() - 1).unwrap_or(u32::MAX)
+        };
+        (slot, FLAG_TOKEN_OVERFLOW)
+    }
+
+    fn get(&self, slot: u32, flags: u8) -> &[u32] {
+        if flags & FLAG_TOKEN_FIXED != 0 {
+            let s = slot as usize;
+            let start = (s & TOKEN_CHUNK_MASK) * self.stride;
+            &self.chunks[s >> TOKEN_CHUNK_SHIFT][start..start + self.stride]
+        } else if flags & FLAG_TOKEN_OVERFLOW != 0 {
+            self.overflow[slot as usize].as_deref().unwrap_or(&[])
+        } else {
+            &[]
+        }
+    }
+
+    fn remove(&mut self, slot: u32, flags: u8) {
+        if flags & FLAG_TOKEN_FIXED != 0 {
+            self.free.push(slot);
+        } else if flags & FLAG_TOKEN_OVERFLOW != 0 {
+            self.overflow[slot as usize] = None;
+            self.overflow_free.push(slot);
+        }
+    }
 }
 
 type BlockKey = (i32, u32, i64);
@@ -134,9 +286,10 @@ const MAIN_LANE: u32 = 0;
 
 #[derive(Default)]
 struct RankBlocks {
-    slots: Vec<Option<Entry>>,
-    index: HashMap<BlockKey, u32>,
+    slots: Vec<Option<SlotBlock>>,
+    index: FxHashMap<BlockKey, u32>,
     free: Vec<u32>,
+    tokens: TokenSlab,
     live: usize,
     copying: Vec<CopyLog>,
 }
@@ -145,7 +298,28 @@ struct CopyLog {
     id: u64,
     next: usize,
     len: usize,
-    saved: HashMap<u32, Option<Entry>>,
+    saved: FxHashMap<u32, Option<SnapshotEntry>>,
+}
+
+fn snapshot_of(block: &SlotBlock, tokens: &TokenSlab) -> SnapshotEntry {
+    SnapshotEntry {
+        block: Arc::new(LiveBlock {
+            slot: block.clone(),
+            tokens: tokens.get(block.token_slot, block.flags).into(),
+        }),
+        copies: u32::from(block.copies),
+    }
+}
+
+fn keep_slot(copying: &mut [CopyLog], slots: &[Option<SlotBlock>], tokens: &TokenSlab, slot: u32) {
+    let at = slot as usize;
+    for log in copying {
+        if (log.next..log.len).contains(&at) {
+            log.saved
+                .entry(slot)
+                .or_insert_with(|| slots[at].as_ref().map(|block| snapshot_of(block, tokens)));
+        }
+    }
 }
 
 impl RankBlocks {
@@ -157,62 +331,93 @@ impl RankBlocks {
         self.live == 0
     }
 
-    fn get(&self, key: BlockKey) -> Option<&Entry> {
+    fn get(&self, key: BlockKey) -> Option<&SlotBlock> {
         let slot = *self.index.get(&key)?;
         self.slots[slot as usize].as_ref()
-    }
-
-    fn get_mut(&mut self, key: BlockKey) -> Option<&mut Entry> {
-        let slot = *self.index.get(&key)?;
-        self.keep_for_copies(slot);
-        self.slots[slot as usize].as_mut()
-    }
-
-    /// Call before any change to `slot`, so a stepped copy that has not reached it reads its value
-    /// at the cut.
-    fn keep_for_copies(&mut self, slot: u32) {
-        let at = slot as usize;
-        for log in &mut self.copying {
-            if (log.next..log.len).contains(&at) {
-                log.saved
-                    .entry(slot)
-                    .or_insert_with(|| self.slots[at].clone());
-            }
-        }
     }
 
     fn has_copy(&self, id: u64) -> bool {
         self.copying.iter().any(|log| log.id == id)
     }
 
-    fn insert(&mut self, key: BlockKey, entry: Entry) {
-        let slot = match self.free.pop() {
-            Some(slot) => {
-                self.keep_for_copies(slot);
-                self.slots[slot as usize] = Some(entry);
-                slot
+    fn store_or_inc(
+        &mut self,
+        key: BlockKey,
+        tokens: &[u32],
+        build: impl FnOnce() -> SlotBlock,
+    ) -> bool {
+        match self.index.entry(key) {
+            hash_map::Entry::Occupied(occupied) => {
+                let slot = *occupied.get();
+                let at = slot as usize;
+                let can_inc = self.slots[at]
+                    .as_ref()
+                    .is_some_and(|block| u32::from(block.copies) < COPIES_CAP);
+                if !can_inc {
+                    return false;
+                }
+                keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
+                if let Some(block) = self.slots[at].as_mut() {
+                    block.copies += 1;
+                }
+                true
             }
-            None => {
-                self.slots.push(Some(entry));
-                u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+            hash_map::Entry::Vacant(vacant) => {
+                let mut block = build();
+                (block.token_slot, block.flags) = {
+                    let (ts, tf) = self.tokens.insert(tokens);
+                    (ts, block.flags | tf)
+                };
+                let slot = match self.free.pop() {
+                    Some(slot) => {
+                        keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
+                        self.slots[slot as usize] = Some(block);
+                        slot
+                    }
+                    None => {
+                        self.slots.push(Some(block));
+                        u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+                    }
+                };
+                vacant.insert(slot);
+                self.live += 1;
+                true
             }
-        };
-        self.index.insert(key, slot);
-        self.live += 1;
-    }
-
-    fn remove(&mut self, key: BlockKey) -> Option<Entry> {
-        let slot = self.index.remove(&key)?;
-        self.keep_for_copies(slot);
-        let entry = self.slots[slot as usize].take();
-        if entry.is_some() {
-            self.free.push(slot);
-            self.live -= 1;
         }
-        entry
     }
 
-    fn iter(&self) -> impl Iterator<Item = &Entry> {
+    fn remove_copy(&mut self, key: BlockKey) -> bool {
+        let hash_map::Entry::Occupied(occupied) = self.index.entry(key) else {
+            return false;
+        };
+        let slot = *occupied.get();
+        let at = slot as usize;
+        keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
+        let Some(block) = self.slots[at].as_mut() else {
+            return false;
+        };
+        if block.copies > 1 {
+            block.copies -= 1;
+        } else {
+            occupied.remove();
+            if let Some(removed) = self.slots[at].take() {
+                self.tokens.remove(removed.token_slot, removed.flags);
+                self.free.push(slot);
+                self.live -= 1;
+            }
+        }
+        true
+    }
+
+    fn copy_parts(&mut self) -> (&[Option<SlotBlock>], &mut Vec<CopyLog>, &TokenSlab) {
+        (&self.slots, &mut self.copying, &self.tokens)
+    }
+
+    fn snapshot_entry(&self, block: &SlotBlock) -> SnapshotEntry {
+        snapshot_of(block, &self.tokens)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SlotBlock> {
         self.slots.iter().flatten()
     }
 }
@@ -232,7 +437,7 @@ pub struct LiveState {
     ranks: BTreeMap<Option<i32>, RankBlocks>,
     /// Learned from the stores (which name the kind) for the removals (which do not); kept when a
     /// rank is cleared because the groups describe the model.
-    groups: HashMap<(Option<i32>, u32), bool>,
+    groups: FxHashMap<(Option<i32>, u32), bool>,
     last_tail: Option<Arc<StoredTail>>,
     order: u64,
     blocks: u64,
@@ -320,14 +525,7 @@ impl LiveState {
         let mut parent = stored.parent_block_hash;
         for block in &stored.blocks {
             let key = (tier, lane, block.block_hash);
-            if let Some(entry) = blocks.get_mut(key) {
-                if entry.copies < COPIES_CAP {
-                    entry.copies += 1;
-                    self.blocks += 1;
-                } else {
-                    self.counts.capped += 1;
-                }
-            } else {
+            let added = blocks.store_or_inc(key, &block.token_ids, || {
                 self.order += 1;
                 let mut flags = 0u8;
                 if parent.is_some() {
@@ -344,27 +542,25 @@ impl LiveState {
                 } else {
                     None
                 };
-                blocks.insert(
-                    key,
-                    Entry {
-                        block: Arc::new(LiveBlock {
-                            hash: block.block_hash,
-                            parent: parent.unwrap_or(0),
-                            order: self.order,
-                            tokens: block.token_ids.clone().into_boxed_slice(),
-                            tail: Arc::clone(&tail),
-                            extras,
-                            tier,
-                            lane,
-                            block_size: block.block_size,
-                            wire_len: u32::try_from(block.encoded_len()).unwrap_or(u32::MAX),
-                            cache_level: block.cache_level.unwrap_or(0),
-                            flags,
-                        }),
-                        copies: 1,
-                    },
-                );
+                SlotBlock {
+                    hash: block.block_hash,
+                    parent: parent.unwrap_or(0),
+                    order: self.order,
+                    tail: Arc::clone(&tail),
+                    extras,
+                    tier,
+                    lane,
+                    block_size: block.block_size,
+                    cache_level: block.cache_level.unwrap_or(0),
+                    token_slot: 0,
+                    flags,
+                    copies: 1,
+                }
+            });
+            if added {
                 self.blocks += 1;
+            } else {
+                self.counts.capped += 1;
             }
             self.counts.stored += 1;
             parent = Some(block.block_hash);
@@ -379,16 +575,11 @@ impl LiveState {
             return;
         };
         for &hash in &removed.block_hashes {
-            let key = (tier, lane, hash);
-            let Some(entry) = blocks.get_mut(key) else {
+            if blocks.remove_copy((tier, lane, hash)) {
+                self.blocks -= 1;
+                self.counts.removed += 1;
+            } else {
                 self.counts.removed_unknown += 1;
-                continue;
-            };
-            entry.copies -= 1;
-            self.blocks -= 1;
-            self.counts.removed += 1;
-            if entry.copies == 0 {
-                blocks.remove(key);
             }
         }
     }
@@ -442,7 +633,7 @@ impl LiveState {
         self.ranks
             .get(&rank)
             .and_then(|blocks| blocks.get((tier as i32, MAIN_LANE, hash)))
-            .map_or(0, |entry| entry.copies)
+            .map_or(0, |entry| u32::from(entry.copies))
     }
 
     /// 0 for a main-attention group, whose blocks are on the main lane.
@@ -453,10 +644,10 @@ impl LiveState {
         self.ranks
             .get(&rank)
             .and_then(|blocks| blocks.get((tier as i32, group + 1, hash)))
-            .map_or(0, |entry| entry.copies)
+            .map_or(0, |entry| u32::from(entry.copies))
     }
 
-    /// The live set as it stands: the per-block records shared, nothing copied.
+    /// The live set as it stands, copied into snapshot records.
     pub fn snapshot(&self) -> Snapshot {
         let ranks = self
             .ranks
@@ -464,10 +655,7 @@ impl LiveState {
             .filter(|(_, blocks)| !blocks.is_empty())
             .map(|(rank, blocks)| {
                 let mut entries = Vec::with_capacity(blocks.len());
-                entries.extend(blocks.iter().map(|entry| SnapshotEntry {
-                    block: Arc::clone(&entry.block),
-                    copies: entry.copies,
-                }));
+                entries.extend(blocks.iter().map(|entry| blocks.snapshot_entry(entry)));
                 (*rank, entries)
             })
             .collect();
@@ -489,7 +677,7 @@ impl LiveState {
                 id,
                 next: 0,
                 len: blocks.slots.len(),
-                saved: HashMap::new(),
+                saved: FxHashMap::default(),
             });
             ranks.push((*rank, Vec::with_capacity(blocks.len())));
         }
@@ -528,10 +716,11 @@ impl LiveState {
                     .find(|(detached, blocks)| *detached == rank && blocks.has_copy(copy.id))
                     .map(|(_, blocks)| blocks)
             };
-            let Some(RankBlocks { slots, copying, .. }) = blocks else {
+            let Some(blocks) = blocks else {
                 copy.at += 1;
                 continue;
             };
+            let (slots, copying, tokens) = blocks.copy_parts();
             let Some(index) = copying.iter().position(|log| log.id == copy.id) else {
                 copy.at += 1;
                 continue;
@@ -546,13 +735,10 @@ impl LiveState {
                 };
                 let entry = match saved {
                     Some(at_cut) => at_cut,
-                    None => slot.clone(),
+                    None => slot.as_ref().map(|block| snapshot_of(block, tokens)),
                 };
                 if let Some(entry) = entry {
-                    out.push(SnapshotEntry {
-                        block: entry.block,
-                        copies: entry.copies,
-                    });
+                    out.push(entry);
                 }
             }
             budget -= end - log.next;
@@ -865,7 +1051,8 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
     grouped.sort_unstable_by_key(|entry| entry.block.order);
     // Prepending in reverse preserves ascending `entries` order.
     assert!(entries.len() < NO_NEXT as usize);
-    let mut head: HashMap<i64, u32> = HashMap::with_capacity(entries.len());
+    let mut head: FxHashMap<i64, u32> =
+        FxHashMap::with_capacity_and_hasher(entries.len(), BuildHasherDefault::default());
     let mut next: Vec<u32> = vec![NO_NEXT; entries.len()];
     for index in (0..entries.len()).rev() {
         let idx = index as u32;

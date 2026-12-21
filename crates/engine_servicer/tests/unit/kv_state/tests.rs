@@ -731,7 +731,7 @@ fn a_snapshot_of_a_large_state_is_one_brief_pass() {
     );
 }
 
-type SnapshotView = BTreeMap<Option<i32>, Vec<(i32, u32, i64, u32)>>;
+type SnapshotView = BTreeMap<Option<i32>, Vec<(i32, u32, i64, u32, Vec<u32>)>>;
 
 fn snapshot_view(snapshot: Snapshot) -> (SnapshotView, u64) {
     let ranks = snapshot
@@ -742,7 +742,13 @@ fn snapshot_view(snapshot: Snapshot) -> (SnapshotView, u64) {
                 .iter()
                 .map(|entry| {
                     let block = &entry.block;
-                    (block.tier, block.lane, block.hash, entry.copies)
+                    (
+                        block.tier,
+                        block.lane,
+                        block.hash,
+                        entry.copies,
+                        block.tokens.to_vec(),
+                    )
                 })
                 .collect();
             view.sort_unstable();
@@ -893,4 +899,184 @@ fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
     assert_eq!(snapshot_view(second.finish()), second_cut);
     assert_eq!(state.copies_in_flight(), 0);
     assert!(state.detached.is_empty());
+}
+
+#[test]
+fn token_slab_handles_empty_fixed_chunk_rollover_and_overflow_reuse() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let custom = |hash: i64, token_ids: Vec<u32>| KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks: vec![KvBlock {
+                block_hash: hash,
+                block_size: token_ids.len() as i32,
+                token_ids,
+                ..Default::default()
+            }],
+            parent_block_hash: None,
+            tier: Some(device as i32),
+            medium: Some("GPU".to_string()),
+            ..Default::default()
+        })),
+    };
+    state.apply(&batch(1, Some(0), vec![custom(1, vec![])]));
+    for i in 0..=(TOKEN_CHUNK_LEN as i64 + 1) {
+        let h = 10 + i;
+        let base = (h as u32) * 8;
+        state.apply(&batch(
+            2 + i as u64,
+            Some(0),
+            vec![custom(h, vec![base, base + 1, base + 2, base + 3])],
+        ));
+    }
+    state.apply(&batch(
+        2_000,
+        Some(0),
+        vec![custom(4_000, vec![30, 31, 32, 33, 34, 35])],
+    ));
+    state.apply(&batch(2_001, Some(0), vec![custom(4_001, vec![40, 41])]));
+
+    let at_cut = snapshot_view(state.snapshot());
+    let mut copy = state.begin_snapshot();
+    assert!(!state.copy_snapshot(&mut copy, 1).0);
+
+    let last_fixed = 10 + TOKEN_CHUNK_LEN as i64 + 1;
+    state.apply(&batch(
+        2_002,
+        Some(0),
+        vec![removed(&[10, last_fixed, 4_000, 4_001], device)],
+    ));
+    state.apply(&batch(
+        2_003,
+        Some(0),
+        vec![custom(5_000, vec![50, 51, 52, 53])],
+    ));
+    state.apply(&batch(
+        2_004,
+        Some(0),
+        vec![custom(5_001, vec![54, 55, 56, 57])],
+    ));
+    state.apply(&batch(
+        2_005,
+        Some(0),
+        vec![custom(5_002, vec![60, 61, 62])],
+    ));
+    assert!(state.copy_snapshot(&mut copy, 2_000).0);
+    assert_eq!(snapshot_view(copy.finish()), at_cut);
+
+    let rank = &state.ranks[&Some(0)];
+    assert_eq!(rank.tokens.stride, 4);
+    assert_eq!(rank.tokens.chunks.len(), 2);
+    assert_eq!(rank.tokens.chunks[0].len(), TOKEN_CHUNK_LEN * 4);
+    assert_eq!(rank.tokens.chunks[1].len(), 8);
+    assert_eq!(rank.tokens.overflow.len(), 2);
+    assert!(rank.tokens.overflow[0].is_none());
+    assert_eq!(rank.slots[0].as_ref().unwrap().token_slot, 0);
+    assert_eq!(rank.slots[0].as_ref().unwrap().parent(), None);
+
+    let after = snapshot_view(state.snapshot());
+    let live: HashMap<i64, Vec<u32>> = after.0[&Some(0)]
+        .iter()
+        .map(|(_, _, hash, _, tokens)| (*hash, tokens.clone()))
+        .collect();
+    assert_eq!(live[&1], Vec::<u32>::new());
+    assert_eq!(
+        live[&(10 + TOKEN_CHUNK_LEN as i64)],
+        vec![
+            ((10 + TOKEN_CHUNK_LEN) as u32) * 8,
+            ((10 + TOKEN_CHUNK_LEN) as u32) * 8 + 1,
+            ((10 + TOKEN_CHUNK_LEN) as u32) * 8 + 2,
+            ((10 + TOKEN_CHUNK_LEN) as u32) * 8 + 3,
+        ]
+    );
+    assert_eq!(live[&5_000], vec![50, 51, 52, 53]);
+    assert_eq!(live[&5_001], vec![54, 55, 56, 57]);
+    assert_eq!(live[&5_002], vec![60, 61, 62]);
+}
+
+#[test]
+fn entry_len_matches_protobuf_encoded_len_for_every_field() {
+    let cases = [
+        KvBlock::default(),
+        KvBlock {
+            block_hash: 0,
+            token_ids: vec![0, 127, 128, 16_384, u32::MAX],
+            block_size: 0,
+            lora_id: Some(0),
+            cache_level: Some(0),
+            extra_keys: Vec::new(),
+        },
+        KvBlock {
+            block_hash: -1,
+            token_ids: vec![42],
+            block_size: -16,
+            lora_id: Some(-7),
+            cache_level: Some(-2),
+            extra_keys: vec![
+                common::KvBlockExtraKey {
+                    key: Some(common::kv_block_extra_key::Key::Text("salt".to_string())),
+                },
+                common::KvBlockExtraKey {
+                    key: Some(common::kv_block_extra_key::Key::Number(99)),
+                },
+            ],
+        },
+    ];
+    let tail = Arc::new(StoredTail::default());
+    for proto in &cases {
+        let mut flags = 0u8;
+        if proto.cache_level.is_some() {
+            flags |= FLAG_HAS_CACHE_LEVEL;
+        }
+        let extras = if proto.lora_id.is_some() || !proto.extra_keys.is_empty() {
+            Some(Box::new(LiveBlockExtras {
+                lora_id: proto.lora_id,
+                extra_keys: proto.extra_keys.clone().into_boxed_slice(),
+            }))
+        } else {
+            None
+        };
+        let block = LiveBlock {
+            slot: SlotBlock {
+                hash: proto.block_hash,
+                parent: 0,
+                order: 1,
+                tail: Arc::clone(&tail),
+                extras,
+                tier: KvCacheTier::Device as i32,
+                lane: MAIN_LANE,
+                block_size: proto.block_size,
+                cache_level: proto.cache_level.unwrap_or(0),
+                token_slot: 0,
+                flags,
+                copies: 1,
+            },
+            tokens: proto.token_ids.clone().into_boxed_slice(),
+        };
+        let raw = proto.encoded_len();
+        let expected = 1 + varint_len(raw as u64) + raw;
+        assert_eq!(block.entry_len(), expected);
+    }
+}
+
+#[test]
+fn fx_hasher_mixes_bytes_and_integer_keys() {
+    let mut h = FxHasher::default();
+    h.write(&[1, 2, 3]);
+    let expected_bytes = ((1u64.wrapping_mul(FX_K)).wrapping_add(2).wrapping_mul(FX_K))
+        .wrapping_add(3)
+        .wrapping_mul(FX_K);
+    assert_eq!(h.finish(), expected_bytes ^ (expected_bytes >> 32));
+
+    let mut h2 = FxHasher::default();
+    h2.write_i32(-3);
+    h2.write_u32(7);
+    h2.write_i64(-11);
+    let expected_ints = ((u64::from((-3i32).cast_unsigned()).wrapping_mul(FX_K))
+        .wrapping_add(7)
+        .wrapping_mul(FX_K))
+    .wrapping_add((-11i64).cast_unsigned())
+    .wrapping_mul(FX_K);
+    assert_eq!(h2.finish(), expected_ints ^ (expected_ints >> 32));
 }
