@@ -116,6 +116,14 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    /// `each` must not read the holder: the objects stay read-locked across every call.
+    #[cfg(feature = "controller")]
+    pub(crate) fn each_object(&self, mut each: impl FnMut(WorkerId, &dyn Worker)) {
+        for (&id, (_, laid)) in &self.held.read().objects {
+            each(id, laid.object.as_ref());
+        }
+    }
+
     /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows
     /// (under each canonical key of `endpoints`, ranks included) after dropping `held`.
     /// Neither `visit` nor `after` may call the holder: both run inside its turn.

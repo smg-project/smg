@@ -395,7 +395,7 @@ impl Loaded<'_, '_> {
         (gateway, lease): (GatewayId, u64),
         said: &Said,
         went: impl FnOnce() -> Target,
-        sent: impl FnOnce(Dispatch) -> (Side, Option<(u32, u32)>),
+        sent: impl FnOnce(Dispatch) -> (Side, Option<(u32, u32)>, bool),
     ) {
         let Some(admitted) = self.document.spec.engine().admitted() else {
             return;
@@ -420,7 +420,7 @@ impl Loaded<'_, '_> {
                     if let Some(ended) = ended {
                         room.sent_listed(listed, ended, None);
                     }
-                    let (side, held) = sent(*dispatch);
+                    let (side, held, _) = sent(*dispatch);
                     room.sent_listed(listed, side, held);
                 };
                 let listed = admitted.list_named(&room, (part, pools, band), &placed, waker, first);
@@ -430,8 +430,14 @@ impl Loaded<'_, '_> {
             }
             (OfLease::Offered { .. }, _) => {}
             (OfLease::Listed { room, listed }, Said::Dispatched(dispatch, _)) => {
-                let (side, counted) = sent(*dispatch);
-                room.sent_listed(&listed, side, counted);
+                let (side, counted, rebind) = sent(*dispatch);
+                match (side, counted, rebind) {
+                    (Side::Decode, Some((tokens, _)), true) => {
+                        let placed = went();
+                        listed.set_decode(Some(admitted), &room, &placed, tokens);
+                    }
+                    _ => room.sent_listed(&listed, side, counted),
+                }
                 admitted.keep_out(lease, OfLease::Listed { room, listed });
             }
             (OfLease::Listed { room, listed }, _) => {

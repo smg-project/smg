@@ -408,10 +408,6 @@ impl Engine {
     /// Profile send counts that track ended requests, paired with this generation's report delay
     /// in microseconds ([`Self::sent_settings`]).
     #[cfg(feature = "controller")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by controller load teller and lease words")
-    )]
     pub(crate) fn counting_ended(&self) -> impl Iterator<Item = (&DispatchCredit, u64)> {
         self.sent_credits
             .iter()
