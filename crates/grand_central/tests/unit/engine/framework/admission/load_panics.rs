@@ -991,75 +991,86 @@ fn a_later_unbound_running_window_panic_in_restate_closes_earlier_finite_in_flig
 
 #[test]
 fn a_later_unbound_running_window_panic_keeps_banded_limit_closed_without_waking_waiters() {
-    let entry = BandTerms {
-        bands: (-100, -11),
-        limit_percent: 80,
-        ..BandTerms::default()
-    };
-    let hold = Hold {
-        entries: BandEntries::of([entry]),
-        ..COUNT_ONLY
-    };
-    let worker = without_runtime_state(ready_worker("http://worker-0:8000", MODEL));
-    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
-    let (room, start) = room_with(
-        hold,
-        vec![live(0, 2.0), unbound_running_window(1)],
-        workers,
-        &[(0, 0)],
-    );
-    let member = room
-        .admitted
-        .member_of(&room.load_limits, 0, (room.ids[0], 0))
-        .expect("a load limit counts the worker");
-    let g1 = Placed::from(Arc::clone(&worker)).guard(None);
-    let g2 = Placed::from(Arc::clone(&worker)).guard(None);
-    room.admitted
-        .swept(&room.clock, start + Duration::from_secs(1));
-    let both = over_bit(0, 0) | over_bit(0, 1);
-    assert_eq!(member.load.over.load(SeqCst) & both, both);
-    assert!(!room.load_limits.open_at(0) && !room.load_limits.open_at(1));
-    drop((g1, g2));
-    assert_eq!(
-        member.load.over.load(SeqCst) & both,
-        both,
-        "unobservable worker stays marked overloaded until restate"
-    );
-    room.load_limits.waits(true);
-
-    let armed = Arc::new(AtomicBool::new(true));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let armed_cb = Arc::clone(&armed);
-    let calls_cb = Arc::clone(&calls);
-    let _hook = on_worker_load(move |_| {
-        let n = calls_cb.fetch_add(1, SeqCst);
-        if armed_cb.load(SeqCst) && n == 1 {
-            panic_any("later unbound rule panics while earlier rule clears");
-        }
-    });
-    let target = Target {
-        id: room.ids[0],
-        ..Target::default()
-    };
-    let woke =
+    let cases = [(80, true, 1), (50, false, 4)];
+    for (limit_percent, drop_both, panic_call) in cases {
+        let entry = BandTerms {
+            bands: (-100, -11),
+            limit_percent,
+            ..BandTerms::default()
+        };
+        let hold = Hold {
+            entries: BandEntries::of([entry]),
+            ..COUNT_ONLY
+        };
+        let worker = without_runtime_state(ready_worker("http://worker-0:8000", MODEL));
+        let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let (room, start) = room_with(
+            hold,
+            vec![live(0, 2.0), unbound_running_window(1)],
+            workers,
+            &[(0, 0)],
+        );
+        let member = room
+            .admitted
+            .member_of(&room.load_limits, 0, (room.ids[0], 0))
+            .expect("a load limit counts the worker");
+        let g1 = Placed::from(Arc::clone(&worker)).guard(None);
+        let g2 = Placed::from(Arc::clone(&worker)).guard(None);
         room.admitted
-            .restated_of_added(&target, &room.clock, start + Duration::from_secs(2));
-    assert!(!woke, "panicking restate must not spuriously wake waiters");
-    let word = member.load.over.load(SeqCst);
-    assert_eq!(word & both, both, "all band levels of rule 0 stay closed");
-    assert_eq!(word & (over_bit(1, 0) | over_bit(1, 1)), 0);
-    room.load_limits.waits(false);
-    assert!(!room.load_limits.open_at(0) && !room.load_limits.open_at(1));
+            .swept(&room.clock, start + Duration::from_secs(1));
+        let both = over_bit(0, 0) | over_bit(0, 1);
+        assert_eq!(member.load.over.load(SeqCst) & both, both);
+        assert!(!room.load_limits.open_at(0) && !room.load_limits.open_at(1));
+        drop(g1);
+        let kept = if drop_both {
+            drop(g2);
+            None
+        } else {
+            Some(g2)
+        };
+        assert_eq!(
+            member.load.over.load(SeqCst) & both,
+            both,
+            "unobservable worker stays marked overloaded until restate"
+        );
+        room.load_limits.waits(true);
 
-    room.load_limits.waits(true);
-    armed.store(false, SeqCst);
-    let reopened =
-        room.admitted
-            .restated_of_added(&target, &room.clock, start + Duration::from_secs(3));
-    assert!(reopened, "healthy restate reopens and wakes waiters");
-    assert_eq!(member.load.over.load(SeqCst), 0);
-    room.load_limits.waits(false);
-    assert!(room.load_limits.open_at(0) && room.load_limits.open_at(1));
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            let n = calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) && n == panic_call {
+                panic_any("later unbound rule panics while earlier rule clears");
+            }
+        });
+        let target = Target {
+            id: room.ids[0],
+            ..Target::default()
+        };
+        let woke =
+            room.admitted
+                .restated_of_added(&target, &room.clock, start + Duration::from_secs(2));
+        assert_eq!(calls.load(SeqCst), panic_call + 1);
+        assert!(!woke, "panicking restate must not spuriously wake waiters");
+        let word = member.load.over.load(SeqCst);
+        assert_eq!(word & both, both, "all band levels of rule 0 stay closed");
+        assert_eq!(word & (over_bit(1, 0) | over_bit(1, 1)), 0);
+        room.load_limits.waits(false);
+        assert!(!room.load_limits.open_at(0) && !room.load_limits.open_at(1));
+
+        drop(kept);
+        room.load_limits.waits(true);
+        armed.store(false, SeqCst);
+        let reopened =
+            room.admitted
+                .restated_of_added(&target, &room.clock, start + Duration::from_secs(3));
+        assert!(reopened, "healthy restate reopens and wakes waiters");
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        room.load_limits.waits(false);
+        assert!(room.load_limits.open_at(0) && room.load_limits.open_at(1));
+    }
 }
 
 #[test]
@@ -1111,4 +1122,156 @@ fn a_later_unbound_running_window_panic_on_sized_pool_does_not_wake_waiters() {
     assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
     room.load_limits.waits(false);
     assert!(!room.load_limits.open());
+    drop(_hook);
+
+    let settings = SentSettings {
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    };
+    let tally = Arc::new(DispatchCredit::new(settings));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
+    let (room, member, start) = single(
+        measure::sizing(COUNT_ONLY),
+        vec![tokens, live(1, 10.0), unbound_running_window(2)],
+        0,
+    );
+    let guard = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+    let part = Part {
+        tokens: 4,
+        uncached: 0,
+    };
+    assert!(room.pick(1, 0, part));
+    let dispatch_at = start + Duration::from_secs(1);
+    let lease = Lease {
+        issued_micros: room.clock.micros(dispatch_at),
+        tokens: 4,
+        ..Lease::default()
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    tally.dispatched(&lease, &target, Side::Single, 0, || true);
+    room.admitted.sent_booked(
+        (0, Key::Seed(1)),
+        (FIRST, false),
+        (room.ids[0], 0),
+        (part, None),
+    );
+    room.admitted.swept(&room.clock, dispatch_at);
+    drop(guard);
+    room.load_limits.waits(true);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let armed_cb = Arc::clone(&armed);
+    let calls_cb = Arc::clone(&calls);
+    let _hook = on_worker_load(move |_| {
+        let n = calls_cb.fetch_add(1, SeqCst);
+        if armed_cb.load(SeqCst) && n >= 2 {
+            panic_any("later unbound rule panics on takes-ends sized pool");
+        }
+    });
+    let woke =
+        room.admitted
+            .restated_of_added(&target, &room.clock, dispatch_at + Duration::from_secs(1));
+    assert!(
+        !woke,
+        "takes-ends sized pool must not wake waiters when only panic-forced mark triggers revalidation"
+    );
+    assert_ne!(member.load.over.load(SeqCst) & over_bit(1, 0), 0);
+    assert_eq!(
+        member.load.over.load(SeqCst) & (over_bit(0, 0) | over_bit(2, 0)),
+        0
+    );
+    room.load_limits.waits(false);
+    assert!(!room.load_limits.open());
+
+    room.load_limits.waits(true);
+    let woke_again =
+        room.admitted
+            .restated_of_added(&target, &room.clock, dispatch_at + Duration::from_secs(2));
+    assert!(
+        !woke_again,
+        "persistent panic on takes-ends sized pool must not wake waiters"
+    );
+    room.load_limits.waits(false);
+    assert!(!room.load_limits.open());
+
+    room.load_limits.waits(true);
+    armed.store(false, SeqCst);
+    let reopened =
+        room.admitted
+            .restated_of_added(&target, &room.clock, dispatch_at + Duration::from_secs(3));
+    assert!(
+        reopened,
+        "healthy restate on takes-ends sized pool reopens and wakes waiters"
+    );
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    room.load_limits.waits(false);
+    assert!(room.load_limits.open());
+}
+
+#[test]
+fn a_later_unbound_running_window_panic_in_deferred_recheck_closes_earlier_finite_in_flight_limit()
+{
+    for (hold, panic_call) in [
+        (COUNT_ONLY, 3),
+        (measure::sizing(COUNT_ONLY), 2),
+        (measure::sizing(COUNT_ONLY), 4),
+    ] {
+        let (room, member, start) = single(hold, vec![live(0, 10.0), unbound_running_window(1)], 0);
+        let guard = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        room.load_limits.waits(true);
+
+        let mut guard = Some(guard);
+        look::on_the_look_step(move || drop(guard.take()));
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            let n = calls_cb.fetch_add(1, SeqCst);
+            if armed_cb.load(SeqCst) && n == panic_call {
+                panic_any("unbound running-window rule panics in deferred recheck");
+            }
+        });
+        let target = Target {
+            id: room.ids[0],
+            ..Target::default()
+        };
+        let woke =
+            room.admitted
+                .restated_of_added(&target, &room.clock, start + Duration::from_secs(2));
+        assert_eq!(calls.load(SeqCst), panic_call + 1);
+        assert!(!woke, "deferred-recheck panic must not wake waiters");
+        assert!(member.load.load_panicked.load(SeqCst));
+        let word = member.load.over.load(SeqCst);
+        assert_ne!(
+            word & over_bit(0, 0),
+            0,
+            "earlier finite sent.in_flight rule must close when deferred recheck panics"
+        );
+        assert_eq!(word & over_bit(1, 0), 0);
+        assert!(room.overloaded(0));
+        room.load_limits.waits(false);
+        assert!(!room.load_limits.open());
+
+        room.load_limits.waits(true);
+        armed.store(false, SeqCst);
+        let reopened =
+            room.admitted
+                .restated_of_added(&target, &room.clock, start + Duration::from_secs(3));
+        assert!(
+            reopened,
+            "healthy restate after deferred-recheck panic reopens and wakes waiters"
+        );
+        assert_eq!(member.load.over.load(SeqCst), 0);
+        assert!(!member.load.load_panicked.load(SeqCst));
+        room.load_limits.waits(false);
+        assert!(room.load_limits.open());
+    }
 }

@@ -1789,21 +1789,26 @@ impl Held {
                     }
                 }
             }
-            // A later rule's load panic leaves earlier finite sent.in_flight rules clear in `is`.
-            let live_panicked = load.live_worker.is_some() && load.load_panicked.load(SeqCst);
-            if live_panicked {
-                member.last_in_flight = i64::MAX;
+            let finite_in_flight = |rule: &LoadLimitRule, part: &Option<(f64, f64, f64)>| {
+                rule.terms.in_flight != 0.0 && part.is_some_and(|(_, cap, _)| cap.is_finite())
+            };
+            let record_panicked = |last: &mut i64| {
+                *last = i64::MAX;
                 if since.unobservable {
                     since.last_unobservable_in_flight.store(i64::MAX, SeqCst);
                 }
+            };
+            // A later rule's load panic leaves earlier finite sent.in_flight rules clear in `is`.
+            let live_panicked = load.live_worker.is_some() && load.load_panicked.load(SeqCst);
+            let mut reads_full = false;
+            if live_panicked {
+                record_panicked(&mut member.last_in_flight);
                 for (at, ((rule, _), part)) in
                     load_limits.readings(load).zip(&member.parts).enumerate()
                 {
-                    if rule.terms.in_flight != 0.0
-                        && part.is_some_and(|(_, cap, _)| cap.is_finite())
-                    {
+                    if finite_in_flight(rule, part) {
                         is |= entries.every_level() * over_bit(at, 0);
-                        freed_sized_room = false;
+                        reads_full = true;
                     }
                 }
             }
@@ -1817,28 +1822,21 @@ impl Held {
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
-                cleared |= since.rejudged();
-            } else if !live_panicked
-                && load.live_worker.is_some()
-                && load.load_panicked.load(SeqCst)
-            {
-                member.last_in_flight = i64::MAX;
-                if since.unobservable {
-                    since.last_unobservable_in_flight.store(i64::MAX, SeqCst);
-                }
-                cleared |= since.stabilize(false);
-                if load_limits
+                cleared |= since.stabilize(!recheck && !reads_full);
+            }
+            // Reconcile if load_panicked latched after the check above (in restated or recheck).
+            if !live_panicked && load.live_worker.is_some() && load.load_panicked.load(SeqCst) {
+                record_panicked(&mut member.last_in_flight);
+                let late_cleared = since.stabilize(false);
+                cleared = late_cleared
+                    || (cleared && was & !load.over.load(SeqCst) & !(UNCOUNTED | UNREPORTED) != 0);
+                reads_full = load_limits
                     .readings(load)
                     .zip(&member.parts)
-                    .any(|((rule, _), part)| {
-                        rule.terms.in_flight != 0.0
-                            && part.is_some_and(|(_, cap, _)| cap.is_finite())
-                    })
-                {
-                    freed_sized_room = false;
-                }
+                    .any(|((rule, _), part)| finite_in_flight(rule, part));
             }
-            if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
+            if (cleared
+                || (sized_pool && !reads_full && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
