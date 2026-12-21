@@ -294,8 +294,8 @@ fn named_tenant_overrides_bind_the_fixed_budget_digest() {
         make(60, 1.0, 30, &[(7, amounts(300))]).fixed_budget_digest(),
         named
     );
-    let forward = make(60, 1.0, 60, &[(7, amounts(300)), (9, amounts(120))]).fixed_budget_digest();
-    let reverse = make(60, 1.0, 60, &[(9, amounts(120)), (7, amounts(300))]).fixed_budget_digest();
+    let forward = make(60, 1.0, 60, &[(7, amounts(300)), (11, amounts(120))]).fixed_budget_digest();
+    let reverse = make(60, 1.0, 60, &[(11, amounts(120)), (7, amounts(300))]).fixed_budget_digest();
     assert_eq!(forward, reverse);
 
     let by_kind = |output| {

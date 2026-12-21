@@ -40,7 +40,9 @@ fn row_refilled_to(budget: &Budget, old: &[f64], elapsed: u64, new: &[f64], roun
 }
 
 impl Limit {
-    /// What every build agrees on about the budget: each field of its amounts, not the document.
+    /// What every build agrees on about the budget: each field of its amounts, and of each named
+    /// tenant's that differs, not the document. Cached on `Named`: only a limit that does not follow
+    /// has a digest, and its budgets never move.
     pub(crate) fn fixed_budget_digest(&self) -> Option<String> {
         if self.follows() {
             return None;
