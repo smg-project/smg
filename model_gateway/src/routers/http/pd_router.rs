@@ -6397,7 +6397,9 @@ mod tests {
             }))
             .expect("valid count_tokens request")
         };
-        for (kind, policies) in [("classic", classic), ("engine", engine)] {
+        for (kind, policies, count_reads_text) in
+            [("classic", classic, false), ("engine", engine, true)]
+        {
             for side in [Side::Prefill, Side::Decode] {
                 policies.set_side_policy(side, &PolicyConfig::RoundRobin);
             }
@@ -6405,9 +6407,17 @@ mod tests {
                 policy_registry: Arc::new(policies),
                 ..create_test_pd_router()
             };
-            let reads = router.policies_need_request_text();
+            assert!(
+                !router.policies_need_request_text(),
+                "{kind}: the two sides read no text"
+            );
+            let reads = router.count_tokens_needs_request_text();
             let (text, _) = PDRouter::count_tokens_routing_text(body(), reads);
-            assert!(text.is_none(), "{kind}: the two sides read no text");
+            assert_eq!(
+                text.is_some(),
+                count_reads_text,
+                "{kind}: count_tokens text rendering matches single cache-aware prompt_size need"
+            );
 
             let (busy_url, busy_seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
             let (idle_url, idle_seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
