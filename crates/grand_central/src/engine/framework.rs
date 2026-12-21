@@ -861,6 +861,12 @@ impl Drop for Opened<'_> {
 
 thread_local! {
     static SHADOW_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLOSED_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) fn note_closed_failure() {
+    CLOSED_FAILURE.set(true);
 }
 
 /// The mark stands from ahead of the opens until every scope is closed, on the one thread the

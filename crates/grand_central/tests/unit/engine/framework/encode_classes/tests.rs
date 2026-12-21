@@ -432,3 +432,161 @@ fn an_encoders_facts_are_its_class_and_what_its_offer_states() {
     let unclassed = stated.map(|fact| EncoderFacts { class: 0, ..fact });
     assert_eq!(facts, unclassed);
 }
+
+#[test]
+fn read_tracks_reachable_overload_only_classes_in_one_pass_without_extra_reads() {
+    use std::cell::Cell;
+
+    use crate::engine::view::{Candidate, Role, WorkerId};
+
+    let encoder = |at: u32, overloaded: bool| {
+        let mut row = Candidate::ready(at, WorkerId(u64::from(at) + 1), Role::Encode);
+        row.health.overloaded = overloaded;
+        row
+    };
+    let fact = |class: u32| EncoderFacts {
+        class,
+        handoff: EncodeHandoff::Push,
+        references: false,
+    };
+
+    let mut classes = EncoderClasses::default();
+    let encoders = [
+        encoder(0, false),
+        encoder(1, true),
+        encoder(2, false),
+        encoder(3, true),
+    ];
+    let facts = [fact(1), fact(2), fact(3), fact(4)];
+    let open_asks = Cell::new(0u32);
+    let any = classes.read(
+        &encoders,
+        &facts,
+        Some(&[0]),
+        |_, _, _| true,
+        |row| {
+            open_asks.set(open_asks.get() + 1);
+            !row.health.overloaded
+        },
+        true,
+    );
+    assert!(any);
+    assert_eq!(
+        open_asks.get(),
+        1,
+        "only the reached encoder at place 0 is filtered on the fast path"
+    );
+    assert_eq!(classes.opened(), [0]);
+    assert!(classes.overloaded().is_empty());
+    assert!(!classes.can_widen());
+    assert!(
+        classes.over.words.is_empty(),
+        "overloaded bitset is untouched when no reached encoder is overloaded"
+    );
+    for class in 1..=4 {
+        assert!(
+            classes.serves(class),
+            "membership still records class {class}"
+        );
+    }
+
+    let encoders = [
+        encoder(0, false),
+        encoder(1, true),
+        encoder(2, false),
+        encoder(3, true),
+    ];
+    let facts = [fact(1), fact(1), fact(2), fact(2)];
+    open_asks.set(0);
+    classes.read(
+        &encoders,
+        &facts,
+        Some(&[1, 3]),
+        |_, _, _| true,
+        |row| {
+            open_asks.set(open_asks.get() + 1);
+            !row.health.overloaded
+        },
+        true,
+    );
+    assert_eq!(open_asks.get(), 2);
+    assert!(classes.opened().is_empty());
+    assert_eq!(classes.overloaded(), [1, 3]);
+    assert!(
+        classes.can_widen(),
+        "unreached open encoders must not mask reached overload-only classes"
+    );
+
+    let encoders = [encoder(0, true), encoder(1, false), encoder(2, true)];
+    let facts = [fact(1), fact(1), fact(1)];
+    open_asks.set(0);
+    classes.read(
+        &encoders,
+        &facts,
+        Some(&[0, 1, 2]),
+        |_, _, _| true,
+        |row| {
+            open_asks.set(open_asks.get() + 1);
+            !row.health.overloaded
+        },
+        true,
+    );
+    assert_eq!(open_asks.get(), 3);
+    assert_eq!(classes.opened(), [1]);
+    assert_eq!(classes.overloaded(), [0, 2]);
+    assert!(
+        !classes.can_widen(),
+        "overloaded class seen before an open encoder of the same class cannot widen"
+    );
+
+    let big_encoders: Vec<_> = (0u32..130).map(|at| encoder(at, at > 0)).collect();
+    let big_facts: Vec<_> = (0..130).map(|_| fact(1)).collect();
+    open_asks.set(0);
+    classes.read(
+        &big_encoders,
+        &big_facts,
+        Some(&[0, 1]),
+        |_, _, _| true,
+        |row| {
+            open_asks.set(open_asks.get() + 1);
+            !row.health.overloaded
+        },
+        true,
+    );
+    assert_eq!(open_asks.get(), 2);
+    assert_eq!(classes.opened(), [0]);
+    assert_eq!(classes.overloaded(), [1]);
+    assert!(!classes.can_widen());
+
+    let far_encoders = [encoder(0, true), encoder(1, false)];
+    classes.read(
+        &far_encoders,
+        &[fact(u32::MAX), fact(u32::MAX)],
+        None,
+        |_, _, _| true,
+        |row| !row.health.overloaded,
+        true,
+    );
+    assert!(!classes.can_widen());
+    classes.read(
+        &far_encoders,
+        &[fact(u32::MAX - 1), fact(u32::MAX)],
+        None,
+        |_, _, _| true,
+        |row| !row.health.overloaded,
+        true,
+    );
+    assert!(classes.can_widen());
+    classes.read(
+        &[encoder(0, false)],
+        &[fact(1)],
+        None,
+        |_, _, _| true,
+        |row| !row.health.overloaded,
+        true,
+    );
+    assert!(
+        !classes.can_widen(),
+        "stale far_over must not survive next read"
+    );
+}

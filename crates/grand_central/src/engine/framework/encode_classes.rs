@@ -241,7 +241,7 @@ pub(super) struct EncoderClasses {
     far_over: Vec<u32>,
     opened: Vec<u32>,
     overloaded: Vec<u32>,
-    reached: Vec<u32>,
+    widens: bool,
 }
 
 impl EncoderClasses {
@@ -262,37 +262,58 @@ impl EncoderClasses {
         self.member.reset(width);
         self.far_open.clear();
         self.far_member.clear();
+        self.far_over.clear();
         let mut any_member = false;
         self.opened.clear();
         self.overloaded.clear();
+        let mut over_only = 0u32;
+        let mut allowed = places.inspect(|p| super::places::debug_assert_ascending(p));
         for (at, (row, of)) in (0u32..).zip(encoders.iter().zip(facts)) {
+            let reached = allowed.as_mut().is_none_or(|rest| {
+                let mut hit = false;
+                while let Some((&p, tail)) = rest.split_first().filter(|(&p, _)| p <= at) {
+                    *rest = tail;
+                    hit = p == at;
+                }
+                hit
+            });
             if of.class != 0 && takes(at as usize, row, *of) {
                 any_member = true;
                 if !self.member.insert(of.class) {
                     self.far_member.push(of.class);
                 }
+                if !reached {
+                    continue;
+                }
+                let was_open = self.open.has(of.class);
                 if open(row) {
                     self.opened.push(at);
                     if !self.open.insert(of.class) {
                         self.far_open.push(of.class);
+                    } else if !was_open && !self.overloaded.is_empty() && self.over.has(of.class) {
+                        over_only -= 1;
                     }
                 } else if record_overloaded && row.health.overloaded {
                     if self.overloaded.is_empty() {
                         self.over.reset(width);
-                        self.far_over.clear();
                     }
                     self.overloaded.push(at);
+                    let was_over = self.over.has(of.class);
                     if !self.over.insert(of.class) {
                         self.far_over.push(of.class);
+                    } else if !was_over && !was_open {
+                        over_only += 1;
                     }
                 }
             }
         }
-        if let Some(places) = places {
-            self.hold(facts, width, places);
-        }
         self.far_open.sort_unstable();
         self.far_member.sort_unstable();
+        self.widens = over_only > 0
+            || self
+                .far_over
+                .iter()
+                .any(|c| self.far_open.binary_search(c).is_err());
         any_member
     }
 
@@ -305,6 +326,7 @@ impl EncoderClasses {
         facts: &[EncoderFacts],
         open: impl Fn(&Candidate) -> bool,
     ) -> bool {
+        self.widens = false;
         for at in self.overloaded.drain(..) {
             if encoders.get(at as usize).is_some_and(&open) {
                 self.opened.push(at);
@@ -318,47 +340,6 @@ impl EncoderClasses {
         self.any_open()
     }
 
-    #[cold]
-    #[inline(never)]
-    fn hold(&mut self, facts: &[EncoderFacts], width: usize, places: &[u32]) {
-        super::places::debug_assert_ascending(places);
-        self.reached.clear();
-        number(&self.opened, places, &mut self.reached);
-        // Both lists ascend, so a kept encoder moves to a slot at or before its own.
-        let mut kept = 0;
-        for &from in &self.reached {
-            self.opened[kept] = self.opened[from as usize];
-            kept += 1;
-        }
-        self.opened.truncate(kept);
-        if !self.overloaded.is_empty() {
-            self.reached.clear();
-            number(&self.overloaded, places, &mut self.reached);
-            for (kept, &from) in self.reached.iter().enumerate() {
-                self.overloaded[kept] = self.overloaded[from as usize];
-            }
-            self.overloaded.truncate(self.reached.len());
-            if !self.overloaded.is_empty() {
-                self.over.reset(width);
-                self.far_over.clear();
-                for &at in &self.overloaded {
-                    let class = facts.get(at as usize).map_or(0, |of| of.class);
-                    if !self.over.insert(class) {
-                        self.far_over.push(class);
-                    }
-                }
-            }
-        }
-        self.open.reset(width);
-        self.far_open.clear();
-        for &at in &self.opened {
-            let class = facts.get(at as usize).map_or(0, |of| of.class);
-            if !self.open.insert(class) {
-                self.far_open.push(class);
-            }
-        }
-    }
-
     /// Evaluates lifted hard filters once over overloaded encoders outside `open()`; leaves
     /// `open()` and `opened()` intact.
     #[cold]
@@ -369,6 +350,7 @@ impl EncoderClasses {
         facts: &[EncoderFacts],
         open: impl Fn(&Candidate) -> bool,
     ) -> bool {
+        self.widens = false;
         let (open_words, far_open) = (self.open.words(), &self.far_open);
         let (over, far_over) = (&mut self.over, &mut self.far_over);
         let mut any = false;
@@ -388,29 +370,13 @@ impl EncoderClasses {
             }
             keep
         });
-        if any {
-            far_over.sort_unstable();
-        }
+        far_over.sort_unstable();
         any
     }
 
     #[inline(always)]
     pub(super) fn can_widen(&self) -> bool {
-        !self.overloaded.is_empty() && self.over_has_unopened()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn over_has_unopened(&self) -> bool {
-        self.over
-            .words()
-            .iter()
-            .zip(self.open.words())
-            .any(|(&over, &open)| (over & !open) != 0)
-            || self
-                .far_over
-                .iter()
-                .any(|&class| !holds_in(self.open.words(), &self.far_open, class))
+        self.widens
     }
 
     #[inline(always)]

@@ -287,33 +287,32 @@ impl Admitted {
 }
 
 #[derive(Debug, Default)]
-struct SavedBufs {
-    classes: Vec<u32>,
-    firsts: Vec<u32>,
-    places: Vec<u32>,
-}
+struct SavedBufs(Vec<u32>, Vec<u32>, Vec<u32>);
 
 impl SavedBufs {
     fn swap(&mut self, scratch: &mut Scratch, places: &mut Vec<u32>) {
-        std::mem::swap(&mut self.classes, &mut scratch.classes);
-        std::mem::swap(&mut self.firsts, &mut scratch.firsts);
-        std::mem::swap(&mut self.places, places);
+        std::mem::swap(&mut self.0, &mut scratch.classes);
+        std::mem::swap(&mut self.1, &mut scratch.firsts);
+        std::mem::swap(&mut self.2, places);
     }
 }
 
-fn retriable_shed(refused: &Shed, liveness_full: bool) -> bool {
-    refused.reason != ShedReason::PolicyDeclined
-        && refused.emptied_by != TARGET_WORKER
-        && (refused.emptied_by != HasCapacity.name() || liveness_full)
+fn is_terminal_shed(refused: &Shed, liveness_full: bool, closed: bool) -> bool {
+    closed
+        || refused.reason == ShedReason::PolicyDeclined
+        || refused.emptied_by == TARGET_WORKER
+        || (refused.emptied_by == HasCapacity.name() && !liveness_full)
 }
 
-fn has_claim(pick: &Pick) -> bool {
-    let decode = pick.targets.first().and_then(|t| t.pair);
-    matches!(pick.session_verdict, SessionVerdict::Claimed(_))
-        || matches!(
-            decode.map(|p| p.decode_verdict.on(p.decode_id)),
-            Some(SessionVerdict::Claimed(_))
-        )
+/// First-pass trigger: whether a narrow-pass shed starts the overloaded-encoder retry.
+fn starts_retry(refused: &Shed, liveness_full: bool, closed: bool) -> bool {
+    !is_terminal_shed(refused, liveness_full, closed)
+}
+
+/// Widened-pass restore: whether a widened shed restores the first pass's stalled result;
+/// declines, target misses, fail-closed plugin failures and healthy capacity waits stand.
+fn restores_first(refused: &Shed, liveness_full: bool, closed: bool) -> bool {
+    !is_terminal_shed(refused, liveness_full, closed)
 }
 
 #[derive(Debug, Default)]
@@ -922,10 +921,8 @@ impl Engine {
                 prefill_narrowed = narrowed;
             }
             if prefill_narrowed {
-                prefill_held = Constraints {
-                    places: Some(&side.prefill_places),
-                    ..*cx
-                };
+                let places = Some(side.prefill_places.as_slice());
+                prefill_held = Constraints { places, ..*cx };
                 cx = &prefill_held;
             }
         }
@@ -955,28 +952,26 @@ impl Engine {
         side.pair_under = Some([prefill_narrowed, !every_decode]);
         let may_widen = lift && !widened && side.encoders.can_widen();
         scratch.want_overload_pair = may_widen;
+        if may_widen {
+            super::CLOSED_FAILURE.set(false);
+        }
         self.decide_pair_into(facts, pool, pools, cx, decode_cx, scratch, room);
         scratch.want_overload_pair = false;
+        let closed = may_widen && super::CLOSED_FAILURE.replace(false);
         // A `has-capacity` shed waits for a slot unless it came from the liveness tier
         // (`Scratch::liveness_full`): a stalled pair is not worth the wait.
         let retries = may_widen
             && !scratch.overload_pair
             && match &*room {
                 Decision::Pick(pick) => pick.trace.lifted == LiftedVeto::Liveness,
-                Decision::Shed(refused) => retriable_shed(refused, scratch.liveness_full),
+                Decision::Shed(r) => starts_retry(r, scratch.liveness_full, closed),
                 Decision::Queue(_) => false,
             };
         if retries && widen(&mut side.encoders) {
             std::hint::cold_path();
             let first = *room;
             let keep_first = matches!(first, Decision::Pick(_)) || scratch.liveness_full;
-            let first_claimed = match &first {
-                Decision::Pick(pick) if has_claim(pick) => {
-                    self.withdraw(facts, pick);
-                    true
-                }
-                _ => false,
-            };
+            let first_claimed = matches!(&first, Decision::Pick(p) if self.withdraw(facts, p));
             #[cfg(feature = "in-process")]
             let turns = (keep_first && !first_claimed).then(|| scratch.pair_turns());
             #[cfg(debug_assertions)]
@@ -994,24 +989,30 @@ impl Engine {
             if keep_first && !first_claimed {
                 side.saved.swap(scratch, &mut side.prefill_places);
             }
-            if let Some(narrowed) = admit_widened(&side.encoders, &mut side.prefill_places) {
-                widened = true;
-                let places = narrowed.then_some(side.prefill_places.as_slice());
-                let retry_cx = Constraints {
-                    places: places.or(oc.places),
-                    ..*oc
+            let widened_closed =
+                if let Some(narrowed) = admit_widened(&side.encoders, &mut side.prefill_places) {
+                    widened = true;
+                    let places = narrowed
+                        .then_some(side.prefill_places.as_slice())
+                        .or(oc.places);
+                    let retry_cx = Constraints { places, ..*oc };
+                    side.pair_under = Some([narrowed, !every_decode]);
+                    super::CLOSED_FAILURE.set(false);
+                    self.decide_pair_into(facts, pool, pools, &retry_cx, decode_cx, scratch, room);
+                    super::CLOSED_FAILURE.replace(false)
+                } else {
+                    scratch.shed_over = None;
+                    scratch.liveness_full = false;
+                    side.pair_under = None;
+                    *room = gap(PLACES);
+                    false
                 };
-                side.pair_under = Some([narrowed, !every_decode]);
-                self.decide_pair_into(facts, pool, pools, &retry_cx, decode_cx, scratch, room);
-            } else {
-                scratch.shed_over = None;
-                scratch.liveness_full = false;
-                side.pair_under = None;
-                *room = gap(PLACES);
-            }
-            let restore = keep_first
-                && matches!(&*room, Decision::Shed(r) if retriable_shed(r, scratch.liveness_full));
-            if restore {
+            if keep_first
+                && matches!(
+                    &*room,
+                    Decision::Shed(r) if restores_first(r, scratch.liveness_full, widened_closed)
+                )
+            {
                 widened = false;
                 if first_claimed {
                     let holds = |at: u32| side.encoders.open().holds(class_of(at as usize));
@@ -1054,10 +1055,8 @@ impl Engine {
         let class = chosen.map_or(0, class_of);
         let fallback_steered;
         let candidates = if widened && !side.encoders.open().holds(class) {
-            fallback_steered = Constraints {
-                places: None,
-                ..lifted
-            };
+            let places = None;
+            fallback_steered = Constraints { places, ..lifted };
             key_cx = &fallback_steered;
             side.encoders.overloaded()
         } else {
@@ -1221,7 +1220,7 @@ impl Engine {
                     }
                     // The pair's own queue keeps the prefill's claim for the pair it waits on; an
                     // item's names no pair to wait on.
-                    self.withdraw(facts, pick);
+                    let _ = self.withdraw(facts, pick);
                     *room = match of_key {
                         Decision::Pick(_) => gap(ENCODERS),
                         answered => answered,
@@ -1244,21 +1243,25 @@ impl Engine {
     }
 
     /// Only a claim of this decision still unconfirmed goes; a verdict that is no claim writes
-    /// nothing, so a pin the decision followed stands.
+    /// nothing, so a pin the decision followed stands. Says whether a claim went.
     #[cold]
     #[inline(never)]
-    fn withdraw(&self, facts: &RequestFacts<'_>, pick: &Pick) {
+    fn withdraw(&self, facts: &RequestFacts<'_>, pick: &Pick) -> bool {
         let session = |phase| RequestFacts { phase, ..*facts }.session();
         let at = facts.now_micros;
+        let mut went = false;
         if let SessionVerdict::Claimed(claimed) = pick.session_verdict {
             self.sessions
                 .move_claim(session(Phase::Prefill), claimed, WorkerId(0), at);
+            went = true;
         }
         let decode = pick.targets.first().and_then(|target| target.pair);
         let decode = decode.map(|pair| pair.decode_verdict.on(pair.decode_id));
         if let Some(SessionVerdict::Claimed(claimed)) = decode {
             self.sessions
                 .move_claim(session(Phase::Decode), claimed, WorkerId(0), at);
+            went = true;
         }
+        went
     }
 }

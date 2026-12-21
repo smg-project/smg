@@ -1237,3 +1237,237 @@ fn restoring_first_pick_reuses_scratch_without_rerunning_pair_decision() {
     #[cfg(not(feature = "in-process"))]
     let _ = shadowed;
 }
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn widened_retry_does_not_override_fail_closed_hard_prefill_plugin() {
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            decision::Target,
+            framework::{DecisionScope, TieBand},
+            view::PoolFacts,
+        },
+        plugins::shared::{BoundPlugin, Failure, Fallback, PluginFilter},
+        stages::registry::StageRegistry,
+        tracking::lease::{EventSet, Membership, Outcome, ReleaseReason, Signal},
+    };
+
+    #[derive(Debug)]
+    struct FailsFromScope {
+        fail_from: AtomicU32,
+        opens: AtomicU32,
+    }
+
+    impl FailsFromScope {
+        fn new(fail_from: u32) -> Arc<Self> {
+            Arc::new(Self {
+                fail_from: AtomicU32::new(fail_from),
+                opens: AtomicU32::new(0),
+            })
+        }
+
+        fn failed(&self) -> bool {
+            self.opens.load(Ordering::Relaxed) >= self.fail_from.load(Ordering::Relaxed)
+        }
+    }
+
+    impl DecisionScope for FailsFromScope {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn close(&self) {}
+    }
+
+    impl BoundPlugin for FailsFromScope {
+        fn name(&self) -> &'static str {
+            "fails-closed"
+        }
+
+        fn failure(&self) -> Failure {
+            Failure::Closed
+        }
+
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+
+        fn observes(&self) -> EventSet {
+            EventSet::NONE
+        }
+
+        fn take_observer(&self) -> bool {
+            false
+        }
+
+        fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
+            if self.failed() {
+                Err(Fallback)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
+            if self.failed() {
+                Err(Fallback)
+            } else {
+                Ok(true)
+            }
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[u32],
+            _: &mut [f32],
+        ) -> Result<TieBand, Fallback> {
+            Err(Fallback)
+        }
+
+        fn pick(&self, _: &RequestFacts<'_>, _: &[u32], _: &[f32]) -> Result<u32, Fallback> {
+            Err(Fallback)
+        }
+
+        fn observe_issued(&self, _: &Lease, _: &Decision) {}
+
+        fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
+
+        fn observe_completed(&self, _: &Lease, _: &Outcome) {}
+
+        fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
+
+        fn observe_membership(&self, _: &Membership<'_>) {}
+
+        fn observe_signal(&self, _: &Signal<'_>) {}
+    }
+
+    let plugin = FailsFromScope::new(2);
+    let mut registry = StageRegistry::builtin();
+    let bound = Arc::clone(&plugin);
+    registry
+        .filter("fails-closed", move || {
+            Box::new(PluginFilter::new(Arc::clone(&bound), None).failing(Failure::Closed))
+        })
+        .expect("register fail-closed plugin filter");
+    let mut spec = document();
+    spec.profiles
+        .get_mut("prefill")
+        .expect("prefill")
+        .filter
+        .push("fails-closed".into());
+    let steering = spec.validate_in(&registry, &[]).expect("valid");
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    let mut stalled_prefill = row(0, Role::Prefill, 1, 0);
+    stalled_prefill.health.stalled = true;
+    bed.prefills = vec![stalled_prefill, row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    let mut stalled_decode = row(1, Role::Decode, 2, 0);
+    stalled_decode.health.stalled = true;
+    bed.decodes = vec![row(0, Role::Decode, 1, 0), stalled_decode];
+
+    let (decision, placed) = bed.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed"),
+        "fail-closed timeout on widened scope must not restore first-pass cached pick"
+    );
+    assert!(
+        placed.encoders().is_empty(),
+        "no encoder returned on closed failure"
+    );
+    assert_eq!(plugin.opens.load(Ordering::Relaxed), 2);
+
+    plugin.opens.store(0, Ordering::Relaxed);
+    bed.decodes[1].health.stalled = false;
+    let (decision, placed) = bed.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    assert!(placed.encoders().is_empty());
+    assert_eq!(plugin.opens.load(Ordering::Relaxed), 2);
+
+    plugin.opens.store(0, Ordering::Relaxed);
+    plugin.fail_from.store(1, Ordering::Relaxed);
+    let (decision, placed) = bed.decide_with(&steering);
+    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, "healthy"));
+    assert!(placed.encoders().is_empty());
+    assert_eq!(
+        plugin.opens.load(Ordering::Relaxed),
+        1,
+        "fail-closed failure during first-pass liveness check is terminal without widening"
+    );
+
+    plugin.opens.store(0, Ordering::Relaxed);
+    bed.prefills[0].health.stalled = false;
+    let (decision, placed) = bed.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    assert!(placed.encoders().is_empty());
+    assert_eq!(
+        plugin.opens.load(Ordering::Relaxed),
+        1,
+        "fail-closed failure on healthy first pass is terminal without widening"
+    );
+
+    plugin.opens.store(0, Ordering::Relaxed);
+    plugin.fail_from.store(u32::MAX, Ordering::Relaxed);
+    bed.prefills[0].health.stalled = true;
+    bed.decodes[1].health.stalled = true;
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision
+        .pick()
+        .expect("healthy plugin on both scopes still restores stalled first pick");
+    assert_eq!(pair_of(&decision), (0, 0));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+    assert_eq!(plugin.opens.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn fast_path_widening_gate_reads_only_reached_encoders() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let mut steering = engine();
+    let encode = encode_profile(&steering).expect("encode profile") as usize;
+    own(&mut steering.profiles[encode])
+        .filters
+        .insert(0, Box::new(CountsItsAsks(Arc::clone(&asked))));
+    refold(&mut steering);
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+        row(2, Role::Encode, 0, 0),
+        overloaded(row(3, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(1), pushing(2), pushing(3)];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0), row(1, Role::Decode, 2, 0)];
+    let (facts, _) = bed.asked();
+    let open = Constraints::default();
+    let held = Constraints {
+        places: Some(&[0, 1]),
+        ..Constraints::default()
+    };
+    let (decision, placed) =
+        decide_under(&bed, &steering, &facts, bed.pools(), [&open, &open, &held]);
+    assert_eq!(pair_of(&decision), (0, 0));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        3,
+        "2 reached encoders in read + 1 open encoder in run_profile; unreached places skipped"
+    );
+}
