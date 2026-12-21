@@ -114,14 +114,6 @@ impl InteractionsField {
         "previous_interaction_id",
     ];
 
-    const fn bit(self) -> u16 {
-        1u16 << (self as u8)
-    }
-
-    const fn name(self) -> &'static str {
-        Self::NAMES[self as usize]
-    }
-
     #[inline]
     fn from_str(key: &str) -> Option<Self> {
         match key {
@@ -174,8 +166,7 @@ fn read_optional_interactions_field<'de, A: de::MapAccess<'de>>(
     req: &mut InteractionsRequest,
 ) -> Result<(), A::Error> {
     match field {
-        InteractionsField::Model => req.model = map.next_value()?,
-        InteractionsField::Input => req.input = map.next_value()?,
+        InteractionsField::Model | InteractionsField::Input => {}
         InteractionsField::Agent => req.agent = map.next_value()?,
         InteractionsField::SystemInstruction => req.system_instruction = map.next_value()?,
         InteractionsField::Tools => req.tools = map.next_value()?,
@@ -270,36 +261,34 @@ impl<'de> Deserialize<'de> for InteractionsRequest {
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut req = InteractionsRequest::default();
                 let mut seen: u16 = 0;
-                {
-                    let mut unknown_key: Option<String> = None;
-                    while let Some(field) =
-                        map.next_key_seed(InteractionsKeySeed(&mut unknown_key))?
-                    {
-                        match field {
-                            Some(known) => {
-                                let bit = known.bit();
-                                if seen & bit != 0 {
-                                    return Err(de::Error::duplicate_field(known.name()));
-                                }
-                                seen |= bit;
-                                match known {
-                                    InteractionsField::Model => req.model = map.next_value()?,
-                                    InteractionsField::Input => req.input = map.next_value()?,
-                                    optional => read_optional_interactions_field(
-                                        optional, &mut map, &mut req,
-                                    )?,
+                let mut unknown_key: Option<String> = None;
+                while let Some(field) = map.next_key_seed(InteractionsKeySeed(&mut unknown_key))? {
+                    match field {
+                        Some(known) => {
+                            let bit = 1u16 << (known as u8);
+                            if seen & bit != 0 {
+                                return Err(de::Error::duplicate_field(
+                                    InteractionsField::NAMES[known as usize],
+                                ));
+                            }
+                            seen |= bit;
+                            match known {
+                                InteractionsField::Model => req.model = map.next_value()?,
+                                InteractionsField::Input => req.input = map.next_value()?,
+                                optional => {
+                                    read_optional_interactions_field(optional, &mut map, &mut req)?;
                                 }
                             }
-                            None => insert_unknown_interactions_field(
-                                &mut req.other,
-                                &mut unknown_key,
-                                &mut map,
-                            )?,
                         }
+                        None => insert_unknown_interactions_field(
+                            &mut req.other,
+                            &mut unknown_key,
+                            &mut map,
+                        )?,
                     }
                 }
-                if seen & InteractionsField::Input.bit() == 0 {
-                    return Err(de::Error::missing_field(InteractionsField::Input.name()));
+                if seen & (1u16 << (InteractionsField::Input as u8)) == 0 {
+                    return Err(de::Error::missing_field("input"));
                 }
                 Ok(req)
             }
@@ -818,39 +807,44 @@ const INTERACTIONS_INPUT_MISMATCH: &str =
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum InteractionsInputMap {
-    Content(Content),
-    Other(de::IgnoredAny),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum InteractionsInputSeq {
+enum InteractionsInputNonText {
     Content(Content),
     Contents(Vec<Content>),
     Turns(Vec<Turn>),
     Other(de::IgnoredAny),
 }
 
-#[inline(never)]
-fn deserialize_interactions_input_map<'de, A: de::MapAccess<'de>>(
-    map: A,
-) -> Result<Option<InteractionsInput>, A::Error> {
-    match InteractionsInputMap::deserialize(de::value::MapAccessDeserializer::new(map))? {
-        InteractionsInputMap::Content(content) => Ok(Some(InteractionsInput::Content(content))),
-        InteractionsInputMap::Other(_) => Ok(None),
+// Isolates ContentVisitor::visit_map monomorphization so hot callers keep it inlined.
+struct ColdMapAccess<A>(A);
+
+impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for ColdMapAccess<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        self.0.next_key_seed(seed)
+    }
+
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.next_value_seed(seed)
     }
 }
 
+#[cold]
 #[inline(never)]
-fn deserialize_interactions_input_seq<'de, A: de::SeqAccess<'de>>(
-    seq: A,
-) -> Result<Option<InteractionsInput>, A::Error> {
-    match InteractionsInputSeq::deserialize(de::value::SeqAccessDeserializer::new(seq))? {
-        InteractionsInputSeq::Content(content) => Ok(Some(InteractionsInput::Content(content))),
-        InteractionsInputSeq::Contents(contents) => Ok(Some(InteractionsInput::Contents(contents))),
-        InteractionsInputSeq::Turns(turns) => Ok(Some(InteractionsInput::Turns(turns))),
-        InteractionsInputSeq::Other(_) => Ok(None),
+fn deserialize_interactions_input_non_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<InteractionsInput>, D::Error> {
+    match InteractionsInputNonText::deserialize(deserializer)? {
+        InteractionsInputNonText::Content(c) => Ok(Some(InteractionsInput::Content(c))),
+        InteractionsInputNonText::Contents(c) => Ok(Some(InteractionsInput::Contents(c))),
+        InteractionsInputNonText::Turns(t) => Ok(Some(InteractionsInput::Turns(t))),
+        InteractionsInputNonText::Other(_) => Ok(None),
     }
 }
 
@@ -875,12 +869,16 @@ impl<'de> Deserialize<'de> for InteractionsInput {
                 Ok(Some(InteractionsInput::Text(value)))
             }
 
+            #[cold]
             fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                deserialize_interactions_input_map(map)
+                deserialize_interactions_input_non_text(de::value::MapAccessDeserializer::new(
+                    ColdMapAccess(map),
+                ))
             }
 
+            #[cold]
             fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-                deserialize_interactions_input_seq(seq)
+                deserialize_interactions_input_non_text(de::value::SeqAccessDeserializer::new(seq))
             }
 
             fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
