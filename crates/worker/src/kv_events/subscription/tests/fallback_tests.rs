@@ -943,6 +943,7 @@ fn relay_failure_purge_retains_departing_sibling_through_removed_count() {
                 "relay-failure purge must retain unregistered sibling until removed_count returns"
             );
 
+            let _ = leave_tx.send(());
             release_tx.send(()).expect("release removed_count gate");
             let released = tokio::time::timeout(Duration::from_secs(5), freed_rx)
                 .await
@@ -968,7 +969,6 @@ fn relay_failure_purge_retains_departing_sibling_through_removed_count() {
                 "relay-failure purge must not recreate retired unregistered sibling series"
             );
 
-            let _ = leave_tx.send(());
             let reopen = tokio::time::timeout(Duration::from_secs(5), task)
                 .await
                 .expect("subscription loop stops on shutdown")
