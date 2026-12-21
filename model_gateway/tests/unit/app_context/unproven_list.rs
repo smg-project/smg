@@ -2366,6 +2366,8 @@ async fn same_session_removal_before_reask_without_reconnect_stays_404() {
 
 #[tokio::test]
 async fn reconnect_after_removal_during_reask_answers_503() {
+    // To `lost_pool_after_wait` this looks like a relist after a restart (the same evidence as
+    // `AfterReconnect`), so this same-session removal errs to the retryable 503.
     let failure = single_queued_reask_shed(RemovalPoint::DuringReask, true).await;
     assert!(
         matches!(failure, PlacementFailure::ShedUnder(_)),
