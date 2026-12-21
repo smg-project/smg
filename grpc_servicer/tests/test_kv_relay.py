@@ -783,6 +783,221 @@ def test_a_non_batch_payload_is_an_error():
         kv_relay.decode_batch(msgspec.msgpack.encode({"not": "a batch"}))
 
 
+def test_dropped_parent_drops_narrow_descendants_transitively():
+    wide_parent = _store([10, 11], [1, 2, 3, 1 << 40, 5, 6, 7, 8])
+    child = _store([12], [101, 102, 103, 104], parent_block_hash=11)
+    grandchild = _store([13], [201, 202, 203, 204], parent_block_hash=12)
+    sibling = _store([14], [301, 302, 303, 304], parent_block_hash=10)
+    batches, counts = _normalize([_batch([wide_parent, child]), _batch([grandchild, sibling])])
+    assert [len(batch.events) for batch in batches] == [0, 0]
+    assert counts.forwarded_stored == 0
+    assert counts.dropped == {"malformed": 1, "dropped_parent": 3}
+
+
+def test_dropped_unaligned_placeholder_self_referencing_and_malformed_size_drop_children():
+    events = [
+        _store([20], [1, 2, 3]),
+        _store([21], []),
+        _store([22], [1, 2, 3, 4], parent_block_hash=22),
+        _store([23], [1, 2, 3, 4], block_size="bad"),
+        _store([30], [11, 12, 13, 14], parent_block_hash=20),
+        _store([31], [21, 22, 23, 24], parent_block_hash=21),
+        _store([32], [31, 32, 33, 34], parent_block_hash=22),
+        _store([33], [41, 42, 43, 44], parent_block_hash=23),
+    ]
+    batches, counts = _normalize([_batch(events)])
+    assert batches[0].events == []
+    assert counts.forwarded_stored == 0
+    assert counts.dropped == {
+        "unaligned_blocks": 1,
+        "placeholder": 1,
+        "self_referencing_hashes": 1,
+        "malformed": 1,
+        "dropped_parent": 4,
+    }
+
+
+def test_cold_start_and_valid_restore_preserve_valid_chains():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([50], [1, 2, 3, 4], parent_block_hash=999),
+                    _store([70], [1, 2, 3, 1 << 40]),
+                    _store([71], [5, 6, 7, 8], parent_block_hash=70),
+                ]
+            ),
+            _batch(
+                [
+                    _store([70], [9, 10, 11, 12]),
+                    _store([72], [13, 14, 15, 16], parent_block_hash=70),
+                    _store([73], [17, 18, 19, 20], parent_block_hash=71),
+                ]
+            ),
+        ]
+    )
+    assert [
+        [b.block_hash for b in event.stored.blocks] for batch in batches for event in batch.events
+    ] == [[50], [70], [72]]
+    assert counts.forwarded_stored == 3
+    assert counts.dropped == {"malformed": 1, "dropped_parent": 2}
+
+
+def test_live_non_local_foreign_non_main_other_tier_and_other_rank_do_not_poison_omitted():
+    normalizer = kv_relay.Normalizer()
+    b0 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([80], [1, 2, 3, 4]),
+                    _store([80, 81], [1, 2, 3, 1 << 40, 5, 6, 7, 8]),
+                    _store([82], [1, 2, 3, 1 << 40], locality="REMOTE"),
+                    _store([83], [1, 2, 3, 1 << 40], ownership="kvcr"),
+                    _store([84], [1, 2, 3, 1 << 40], medium="MARS"),
+                    _store(
+                        [85],
+                        [1, 2, 3, 1 << 40],
+                        group_idx=1,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                    _store([86], [], block_size=0, medium="CPU"),
+                    _store([87], [1, 2, 3, 1 << 40]),
+                ],
+                rank=0,
+            )
+        ),
+        0,
+    )
+    assert len(b0.events) == 1
+    b1 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([180], [5, 6, 7, 8], parent_block_hash=80),
+                    _store([181], [9, 10, 11, 12], parent_block_hash=81),
+                    _store([182], [13, 14, 15, 16], parent_block_hash=82),
+                    _store([183], [17, 18, 19, 20], parent_block_hash=83),
+                    _store([184], [21, 22, 23, 24], parent_block_hash=84),
+                    _store([185], [25, 26, 27, 28], parent_block_hash=85),
+                    _store([186], [29, 30, 31, 32], parent_block_hash=86),
+                ],
+                rank=0,
+            )
+        ),
+        1,
+    )
+    assert [e.stored.blocks[0].block_hash for e in b1.events] == [180, 182, 183, 184, 185, 186]
+    rank1 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([_store([187], [33, 34, 35, 36], parent_block_hash=87)], rank=1)
+        ),
+        2,
+    )
+    assert [e.stored.blocks[0].block_hash for e in rank1.events] == [187]
+    assert normalizer.counts.dropped["dropped_parent"] == 1
+
+
+def test_all_blocks_cleared_resets_omitted_per_rank_and_block_removed_keeps_it():
+    normalizer = kv_relay.Normalizer()
+    b0 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([90], [1, 2, 3, 1 << 40]),
+                    {"type": "BlockRemoved", "block_hashes": [90], "medium": "GPU"},
+                    _store([91], [1, 2, 3, 4], parent_block_hash=90),
+                ],
+                rank=0,
+            )
+        ),
+        0,
+    )
+    assert [e.WhichOneof("data") for e in b0.events] == ["removed"]
+    b1 = normalizer.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([90], [1, 2, 3, 1 << 40])], rank=1)),
+        1,
+    )
+    assert list(b1.events) == []
+    b2 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    {"type": "AllBlocksCleared"},
+                    _store([92], [5, 6, 7, 8], parent_block_hash=90),
+                ],
+                rank=0,
+            )
+        ),
+        2,
+    )
+    assert [e.WhichOneof("data") for e in b2.events] == ["cleared", "stored"]
+    b3 = normalizer.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    {"type": "AllBlocksCleared", "ownership": "kvcr"},
+                    _store([93], [9, 10, 11, 12], parent_block_hash=90),
+                ],
+                rank=1,
+            )
+        ),
+        3,
+    )
+    assert list(b3.events) == []
+    assert normalizer.counts.dropped["dropped_parent"] == 2
+
+
+def test_omitted_blocks_eviction_is_lru_and_strictly_bounded_past_cap():
+    small = kv_relay.Normalizer(omitted_cap=3)
+    b0 = small.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([1, 2, 3], "bad"),
+                    _store([10], [1, 2, 3, 4], parent_block_hash=1),
+                ]
+            )
+        ),
+        0,
+    )
+    assert list(b0.events) == []
+    # Touching 1 moved it to MRU and inserting child 10 evicted LRU 2.
+    b1 = small.normalize_batch(
+        kv_relay.decode_batch(
+            _batch(
+                [
+                    _store([11], [1, 2, 3, 4], parent_block_hash=2),
+                    _store([12], [5, 6, 7, 8], parent_block_hash=1),
+                ]
+            )
+        ),
+        1,
+    )
+    assert [e.stored.blocks[0].block_hash for e in b1.events] == [11]
+
+    bounded = kv_relay.Normalizer()
+    cap = kv_relay.OMITTED_BLOCKS_CAP
+    over_cap = list(range(1, cap + 65))
+    bounded.normalize_batch(
+        kv_relay.decode_batch(_batch([_store(over_cap, "bad")])),
+        0,
+    )
+    omitted = bounded.ranks[0].omitted[common_pb2.KV_CACHE_TIER_DEVICE]
+    assert len(omitted) == cap
+    b_evicted = bounded.normalize_batch(
+        kv_relay.decode_batch(_batch([_store([999_999], [1, 2, 3, 4], parent_block_hash=1)])),
+        1,
+    )
+    assert len(b_evicted.events) == 1
+    b_retained = bounded.normalize_batch(
+        kv_relay.decode_batch(
+            _batch([_store([999_998], [5, 6, 7, 8], parent_block_hash=cap + 64)])
+        ),
+        2,
+    )
+    assert list(b_retained.events) == []
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

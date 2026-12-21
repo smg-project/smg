@@ -2100,6 +2100,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "smg-grpc-client",
+ "smg-worker",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

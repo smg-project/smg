@@ -1,3 +1,4 @@
+mod omitted;
 mod shapes;
 
 use serde_json::{json, Value};
