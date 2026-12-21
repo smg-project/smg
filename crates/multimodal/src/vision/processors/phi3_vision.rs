@@ -221,8 +221,8 @@ impl Phi3VisionProcessor {
             let padded = self.padding_336(new_w, new_h, |rows| {
                 transforms::resize_bilinear_pil_pooled_into(&img, new_w, new_h, rows);
             });
-            if let Cow::Owned(DynamicImage::ImageLuma8(grey)) = img {
-                buffer_pool::recycle(grey.into_raw());
+            if let Cow::Owned(owned) = img {
+                buffer_pool::recycle_image(owned);
             }
             padded
         };

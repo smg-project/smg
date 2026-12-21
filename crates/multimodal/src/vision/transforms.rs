@@ -6992,23 +6992,33 @@ pub(crate) fn crop_rgb(image: &RgbImage, x: u32, y: u32, width: u32, height: u32
 
 const TRANSPOSE_BLOCK: usize = 32;
 
-pub(crate) fn transpose_rgb(image: &RgbImage) -> RgbImage {
-    let (width, height) = (image.width() as usize, image.height() as usize);
-    // A zero-sized image has no rows; a chunk size of 0 would panic.
-    let (stride, out_stride) = ((width * 3).max(1), (height * 3).max(1));
-    let mut data = Vec::with_capacity(width * height * 3);
-    let mut block = vec![0_u8; TRANSPOSE_BLOCK.min(width) * height * 3];
-    for first in (0..width).step_by(TRANSPOSE_BLOCK) {
+/// Writes every byte of a `buffer_pool::take_kept_plain` (`>= SMALLEST` capacity, meant to be
+/// recycled) buffer; keep plain rather than `take_kept`/`take_zeroed` to avoid cold zeroed faults.
+fn transpose_pixels<const C: usize>(src: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    let len = width.checked_mul(height).and_then(|n| n.checked_mul(C))?;
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let (stride, out_stride) = (width * C, height * C);
+    let mut data = buffer_pool::take_kept_plain(len);
+    for (first, band) in (0..width)
+        .step_by(TRANSPOSE_BLOCK)
+        .zip(data.chunks_mut(TRANSPOSE_BLOCK * out_stride))
+    {
         let columns = TRANSPOSE_BLOCK.min(width - first);
-        let block = &mut block[..columns * height * 3];
-        for (y, row) in rgb_pixels(image).chunks_exact(stride).enumerate() {
-            let (pixels, _) = row[first * 3..(first + columns) * 3].as_chunks::<3>();
-            for (out_row, pixel) in block.chunks_exact_mut(out_stride).zip(pixels) {
-                out_row[y * 3..y * 3 + 3].copy_from_slice(pixel);
+        for (y, row) in src[..len].chunks_exact(stride).enumerate() {
+            let (pixels, _) = row[first * C..(first + columns) * C].as_chunks::<C>();
+            for (out_row, pixel) in band.chunks_exact_mut(out_stride).zip(pixels) {
+                out_row[y * C..y * C + C].copy_from_slice(pixel);
             }
         }
-        data.extend_from_slice(block);
     }
+    Some(data)
+}
+
+pub(crate) fn transpose_rgb(image: &RgbImage) -> RgbImage {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let data = transpose_pixels::<3>(rgb_pixels(image), width, height).unwrap_or_default();
     #[expect(
         clippy::expect_used,
         reason = "data holds exactly height * width * 3 bytes by construction"
@@ -7018,19 +7028,7 @@ pub(crate) fn transpose_rgb(image: &RgbImage) -> RgbImage {
 
 pub(crate) fn transpose_luma(image: &image::GrayImage) -> image::GrayImage {
     let (width, height) = (image.width() as usize, image.height() as usize);
-    let len = width * height;
-    let mut data = buffer_pool::take_kept(len);
-    if len > 0 {
-        let src = &image.as_raw()[..len];
-        for first in (0..width).step_by(TRANSPOSE_BLOCK) {
-            let columns = TRANSPOSE_BLOCK.min(width - first);
-            for (y, row) in src.chunks_exact(width).enumerate() {
-                for (dx, &level) in row[first..first + columns].iter().enumerate() {
-                    data[(first + dx) * height + y] = level;
-                }
-            }
-        }
-    }
+    let data = transpose_pixels::<1>(image.as_raw(), width, height).unwrap_or_default();
     #[expect(
         clippy::expect_used,
         reason = "data holds exactly height * width bytes by construction"
@@ -12157,7 +12155,142 @@ mod tests {
             let transposed = transpose_rgb(&RgbImage::new(width, height));
             assert_eq!(transposed.dimensions(), (height, width), "{width}x{height}");
             assert!(transposed.as_raw().is_empty(), "{width}x{height}");
+            assert_eq!(transposed.into_raw().capacity(), 0, "{width}x{height}");
+            let grey = transpose_luma(&image::GrayImage::new(width, height));
+            assert_eq!(grey.dimensions(), (height, width), "luma {width}x{height}");
+            assert!(grey.as_raw().is_empty(), "luma {width}x{height}");
+            assert_eq!(grey.into_raw().capacity(), 0, "luma {width}x{height}");
         }
+    }
+
+    #[test]
+    fn transpose_pixels_refuses_overflowing_dimensions_without_touching_pool() {
+        static OVERFLOW_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&OVERFLOW_POOL, || {
+            let _ = OVERFLOW_POOL.trim_if_quiet() + OVERFLOW_POOL.trim_if_quiet();
+            buffer_pool::recycle(vec![0xA5_u8; buffer_pool::SMALLEST]);
+            let held_before = OVERFLOW_POOL.held();
+            assert_eq!(held_before, buffer_pool::SMALLEST);
+
+            for (w, h) in [(usize::MAX, 2), (usize::MAX / 3 + 1, 1)] {
+                assert!(
+                    transpose_pixels::<3>(&[], w, h).is_none(),
+                    "rgb {w}x{h} must return None on size overflow"
+                );
+                assert_eq!(OVERFLOW_POOL.held(), held_before, "rgb {w}x{h} pool held");
+            }
+            for (w, h) in [
+                (usize::MAX, 2),
+                (1_usize << (usize::BITS / 2), 1_usize << (usize::BITS / 2)),
+            ] {
+                assert!(
+                    transpose_pixels::<1>(&[], w, h).is_none(),
+                    "luma {w}x{h} must return None on size overflow"
+                );
+                assert_eq!(OVERFLOW_POOL.held(), held_before, "luma {w}x{h} pool held");
+            }
+            let _ = OVERFLOW_POOL.trim_if_quiet() + OVERFLOW_POOL.trim_if_quiet();
+            assert_eq!(OVERFLOW_POOL.held(), 0);
+        });
+    }
+
+    #[test]
+    fn transpose_rgb_and_luma_overwrite_dirty_pool_across_block_boundaries() {
+        static TRANSPOSE_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let ref_rgb = |img: &RgbImage| -> Vec<u8> {
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let src = img.as_raw();
+            let mut out = vec![0_u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let s = (y * w + x) * 3;
+                    let d = (x * h + y) * 3;
+                    out[d..d + 3].copy_from_slice(&src[s..s + 3]);
+                }
+            }
+            out
+        };
+        let ref_luma = |img: &image::GrayImage| -> Vec<u8> {
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let src = img.as_raw();
+            let mut out = vec![0_u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    out[x * h + y] = src[y * w + x];
+                }
+            }
+            out
+        };
+        let avoid_poison = |byte: u8| if byte == 0xA5 { 0xA6 } else { byte };
+
+        buffer_pool::with_pool(&TRANSPOSE_POOL, || {
+            let _ = TRANSPOSE_POOL.trim_if_quiet() + TRANSPOSE_POOL.trim_if_quiet();
+            for (w, h) in [
+                (1_u32, 1),
+                (1, 35),
+                (35, 1),
+                (31, 33),
+                (32, 32),
+                (33, 31),
+                (63, 65),
+                (64, 64),
+                (65, 63),
+                (336, 337),
+                (513, 515),
+            ] {
+                let mut rgb_bytes = lcg_rgb_image(w, h, 29).to_rgb8().into_raw();
+                for byte in &mut rgb_bytes {
+                    *byte = avoid_poison(*byte);
+                }
+                let rgb = RgbImage::from_raw(w, h, rgb_bytes).expect("rgb");
+                let expected_rgb = ref_rgb(&rgb);
+                assert!(!expected_rgb.contains(&0xA5), "rgb {w}x{h} input sentinel");
+                let cls =
+                    buffer_pool::SMALLEST.max((w as usize * h as usize * 3).next_power_of_two());
+                let poison = vec![0xA5_u8; cls];
+                let poison_ptr = poison.as_ptr() as usize;
+                buffer_pool::recycle(poison);
+                let got_rgb = transpose_rgb(&rgb);
+                assert_eq!(got_rgb.dimensions(), (h, w), "rgb {w}x{h} dims");
+                assert_eq!(
+                    got_rgb.as_raw().as_ptr() as usize,
+                    poison_ptr,
+                    "rgb {w}x{h} must reuse pooled buffer"
+                );
+                assert_eq!(got_rgb.as_raw(), &expected_rgb, "rgb {w}x{h} bytes");
+                buffer_pool::recycle(got_rgb.into_raw());
+                let _ = TRANSPOSE_POOL.trim_if_quiet() + TRANSPOSE_POOL.trim_if_quiet();
+
+                let grey = image::GrayImage::from_raw(
+                    w,
+                    h,
+                    (0..w as usize * h as usize)
+                        .map(|i| avoid_poison(((i * 53 + 7) % 251) as u8))
+                        .collect(),
+                )
+                .expect("grey");
+                let expected_luma = ref_luma(&grey);
+                assert!(
+                    !expected_luma.contains(&0xA5),
+                    "luma {w}x{h} input sentinel"
+                );
+                let lcls = buffer_pool::SMALLEST.max((w as usize * h as usize).next_power_of_two());
+                let lpoison = vec![0xA5_u8; lcls];
+                let lpoison_ptr = lpoison.as_ptr() as usize;
+                buffer_pool::recycle(lpoison);
+                let got_luma = transpose_luma(&grey);
+                assert_eq!(got_luma.dimensions(), (h, w), "luma {w}x{h} dims");
+                assert_eq!(
+                    got_luma.as_raw().as_ptr() as usize,
+                    lpoison_ptr,
+                    "luma {w}x{h} must reuse pooled buffer"
+                );
+                assert_eq!(got_luma.as_raw(), &expected_luma, "luma {w}x{h} bytes");
+                buffer_pool::recycle(got_luma.into_raw());
+                let _ = TRANSPOSE_POOL.trim_if_quiet() + TRANSPOSE_POOL.trim_if_quiet();
+            }
+            assert_eq!(TRANSPOSE_POOL.held(), 0);
+        });
     }
 
     #[test]
