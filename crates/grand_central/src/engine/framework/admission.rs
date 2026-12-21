@@ -2284,6 +2284,7 @@ struct Admission {
     hold: Hold,
     part: AtomicU64,
     counts: ArcSwap<Counts>,
+    /// Rooms by model, read without a lock; written only under `Admitted::kept`.
     rooms: ArcSwap<KnownRooms>,
 }
 

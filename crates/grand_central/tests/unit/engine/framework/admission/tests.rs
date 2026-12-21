@@ -3296,13 +3296,15 @@ fn load_limits_indexes_models_past_inline_scan_threshold() {
     let now = Instant::now();
     let mut created = Vec::new();
     for adm in 0..2 {
-        for m in 0..6 {
+        for m in 0..=super::SMALL_ROOMS {
             let model = format!("indexed-model-{adm}-{m}");
             let lim = admitted.load_limits(adm, &model).expect("load limits");
             created.push((adm, model, lim));
         }
+        let rooms = admitted.admissions[adm].rooms.load();
+        assert!(matches!(&**rooms, super::KnownRooms::Map(_)));
     }
-    assert_eq!(created.len(), 12);
+    assert_eq!(created.len(), 2 * (super::SMALL_ROOMS + 1));
 
     let mut lists = Vec::new();
     for (i, (adm, model, lim)) in created.iter().enumerate() {
@@ -3322,7 +3324,7 @@ fn load_limits_indexes_models_past_inline_scan_threshold() {
     }
     {
         let kept = admitted.kept.lock();
-        assert_eq!(kept.known_by_number.len(), 12);
+        assert_eq!(kept.known_by_number.len(), created.len());
         for (adm, model, lim) in &created {
             let idx = kept.known_by_number[&lim.number()];
             assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
@@ -3995,6 +3997,15 @@ fn ticket_give_up_under_tickets_file_does_not_block_on_admitted_kept() {
         other => panic!("expected held ticket, got {other:?}"),
     };
 
+    let room = Arc::clone(
+        admitted.admissions[0]
+            .rooms
+            .load()
+            .get(MODEL)
+            .expect("existing room"),
+    );
+    assert!(room.has_waiters());
+
     let (tx, rx) = mpsc::channel();
     let kept = admitted.kept.lock();
     let handle = thread::spawn(move || {
@@ -4005,6 +4016,7 @@ fn ticket_give_up_under_tickets_file_does_not_block_on_admitted_kept() {
     drop(kept);
     handle.join().expect("give_up thread joins");
     outcome.expect("ticket give_up under Tickets::file must not block on Admitted::kept");
+    assert!(!room.has_waiters());
     drop(first);
     let mut client_ends = 0;
     admitted.tickets(|row| {
