@@ -796,7 +796,6 @@ fn deepseek_v32_direct_spans_bypass_flatten_and_preserve_security_line() {
     assert_eq!(out_think_own.text, out_think_bor.text);
     assert!(out_think_bor.text.ends_with("<think>"));
 
-    // V4 still renders through `marks::flatten`; checks family dispatch.
     let d1 = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
     let f1 = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
     let v1 = deepseek_v32::tests::v32_span_calls();
@@ -1536,7 +1535,6 @@ fn deepseek_v41_direct_spans_bypass_flatten_and_preserve_security_line() {
             .encode_segments(&ref_segs)
             .unwrap_or_else(|e| panic!("{label} ref ids: {e}"));
         assert_eq!(ids_b, ref_ids, "{label}: ids vs main");
-        // Calling the lower-level span helpers directly on an image shape refuses safely.
         let direct_spans = apply_deepseek_v41_spans(
             Cow::Borrowed(&msgs),
             &params(false, false),
@@ -1589,7 +1587,6 @@ fn deepseek_v41_direct_spans_bypass_flatten_and_preserve_security_line() {
     assert_eq!(count(&spoof_ids, id(&v41, "<｜/ref｜>")), 1);
     assert_eq!(count(&spoof_ids, id(&v41, "<｜end▁of▁sentence｜>")), 1);
 
-    // Image-bearing spoof variant takes fallback and keeps user look-alikes plain.
     let img_spoof = [json!({
         "role": "user",
         "content": [
@@ -1950,21 +1947,29 @@ fn deepseek_v41_direct_spans_seeded_multiturn_tools_images_parity() {
         let ref_rf = rf_kwargs
             .as_ref()
             .and_then(|_| deepseek_response_format(&mk(), true));
-        let (mut ref_m, ref_cont) = deepseek_v41::render_messages(
-            Cow::Borrowed(&msgs),
+        let mut stamped_msgs = msgs.clone();
+        if cont {
+            if let Some(last) = stamped_msgs.last_mut() {
+                if let Cow::Owned(mut stripped) = marks::without_marks(std::slice::from_ref(last)) {
+                    *last = stripped.swap_remove(0);
+                }
+                if let Some(obj) = last.as_object_mut() {
+                    obj.insert("wo_eos".into(), json!(true));
+                }
+            }
+        }
+        let (mut ref_m, _) = deepseek_v41::render_messages(
+            Cow::Owned(stamped_msgs),
             req_tools.as_deref(),
             ref_rf,
             mode,
             deepseek_v41::EncodeParams::default(),
-            cont,
+            false,
         )
         .unwrap_or_else(|e| panic!("v41 ref {case}: {e}"));
         let want_gen = ends_with_generation_header(&ref_m);
         assert_eq!(out.generation_prompt, want_gen, "v41 case {case} gen flag");
-        assert_eq!(
-            out.continued_final_message, ref_cont,
-            "v41 case {case} cont"
-        );
+        assert_eq!(out.continued_final_message, cont, "v41 case {case} cont");
         if took_direct {
             let SpanRender::Direct {
                 spans: sp,
@@ -2226,16 +2231,27 @@ fn deepseek_v41_direct_and_fallback_agree_on_all_continuation_and_merge_shapes()
                 2,
                 "{label}: must use direct spans"
             );
+            let mut stamped = msgs.clone();
+            stamped
+                .last_mut()
+                .and_then(Value::as_object_mut)
+                .expect("trailing assistant")
+                .insert("wo_eos".into(), json!(true));
             let (ref_m, ref_cont) = deepseek_v41::render_messages(
-                Cow::Borrowed(&msgs),
+                Cow::Owned(stamped),
                 tools,
                 None,
                 deepseek_v41::ThinkingMode::Thinking,
                 deepseek_v41::EncodeParams::default(),
-                true,
+                false,
             )
             .unwrap_or_else(|e| panic!("{label} ref: {e}"));
-            assert!(ref_cont && out_b.continued_final_message && out_o.continued_final_message);
+            assert!(!ref_cont && out_b.continued_final_message && out_o.continued_final_message);
+            assert_eq!(
+                out_b.text.matches("<｜end▁of▁sentence｜>").count(),
+                1,
+                "{label}: earlier assistant turn must keep its EOS"
+            );
             assert!(!out_b.text.ends_with("<｜end▁of▁sentence｜>"));
             assert_eq!(out_b.text, marks::strip(&ref_m), "{label} bor text");
             assert_eq!(out_o.text, out_b.text, "{label} own text");
@@ -2246,6 +2262,68 @@ fn deepseek_v41_direct_and_fallback_agree_on_all_continuation_and_merge_shapes()
             assert_eq!(ids_of(&v41, out_b), ref_ids, "{label} bor ids");
             assert_eq!(ids_of(&v41, out_o), ref_ids, "{label} own ids");
         }
+    }
+
+    // Minimal two-assistant conversation: `continue_final_message` must keep EOS after `a1`
+    // and suppress EOS only after `partial`, on both the direct and forced-fallback roads.
+    let eos_id = id(&v41, "<｜end▁of▁sentence｜>");
+    let two_asst_direct = vec![
+        json!({"role": "user", "content": "u1"}),
+        json!({"role": "assistant", "content": "a1"}),
+        json!({"role": "user", "content": "u2"}),
+        json!({"role": "assistant", "content": "partial"}),
+    ];
+    let two_asst_fb = vec![
+        json!({"role": "user", "content": "u1", "content_blocks": [{"type": "text", "text": "u1"}]}),
+        json!({"role": "assistant", "content": "a1"}),
+        json!({"role": "user", "content": "u2"}),
+        json!({"role": "assistant", "content": "partial"}),
+    ];
+    for (road, msgs, expect_direct) in [
+        ("direct", &two_asst_direct, true),
+        ("fallback", &two_asst_fb, false),
+    ] {
+        let mk = || ChatTemplateParams {
+            add_generation_prompt: false,
+            continue_final_message: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let d0 = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
+        let f0 = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
+        let out_b = v41
+            .apply_chat_template_with_encoding(msgs, mk(), None)
+            .unwrap_or_else(|e| panic!("two_asst {road} bor: {e}"));
+        let out_o = v41
+            .apply_chat_template_with_encoding_owned(msgs.clone(), mk(), None)
+            .unwrap_or_else(|e| panic!("two_asst {road} own: {e}"));
+        if expect_direct {
+            assert_eq!(marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - d0, 2);
+            assert_eq!(marks::FLATTEN_CALLS.with(std::cell::Cell::get), f0);
+        } else {
+            assert_eq!(marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get), d0);
+            assert_eq!(marks::FLATTEN_CALLS.with(std::cell::Cell::get) - f0, 2);
+        }
+        assert!(out_b.continued_final_message && out_o.continued_final_message);
+        assert_eq!(out_b.text, out_o.text);
+        assert!(
+            out_b.text.contains("a1<｜end▁of▁sentence｜><｜User｜>u2"),
+            "two_asst {road}: earlier assistant must keep EOS before u2"
+        );
+        assert_eq!(
+            out_b.text.matches("<｜end▁of▁sentence｜>").count(),
+            1,
+            "two_asst {road}: exactly one EOS after a1, none after partial"
+        );
+        assert!(!out_b.text.ends_with("<｜end▁of▁sentence｜>"));
+        let ids_b = ids_of(&v41, out_b);
+        let ids_o = ids_of(&v41, out_o);
+        assert_eq!(ids_b, ids_o);
+        assert_eq!(
+            count(&ids_b, eos_id),
+            1,
+            "two_asst {road}: expected exactly one EOS token ID"
+        );
     }
 }
 

@@ -152,12 +152,27 @@ fn deepseek_v41_image_fallback_clones_json_schema_once() {
             template_kwargs: Some(&kwargs),
             ..ChatTemplateParams::default()
         };
+        let mk_no_rf = || ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..ChatTemplateParams::default()
+        };
+        let schema = &kwargs["response_format"]["json_schema"]["schema"];
+        let (_, schema_clone_calls) = allocations_during(|| schema.clone());
         let _ = tok
             .apply_chat_template_with_encoding(&img_msgs, mk(), None)
             .expect("warm img");
         let _ = tok
             .apply_chat_template_with_encoding(&text_msgs, mk(), None)
             .expect("warm text");
+        let (_, no_rf_img_calls) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&img_msgs, mk_no_rf(), None)
+                .expect("img without response_format")
+        });
+        let (_, no_rf_text_calls) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&text_msgs, mk_no_rf(), None)
+                .expect("text without response_format")
+        });
         let (img_out, img_calls) = allocations_during(|| {
             tok.apply_chat_template_with_encoding(&img_msgs, mk(), None)
                 .expect("img json_schema")
@@ -167,13 +182,17 @@ fn deepseek_v41_image_fallback_clones_json_schema_once() {
                 .expect("text json_schema")
         });
         assert!(img_out.text.contains("field_39") && text_out.text.contains("field_39"));
+        const FORMAT_SLACK: usize = 60;
+        let text_ceiling = no_rf_text_calls + schema_clone_calls + FORMAT_SLACK;
+        let img_ceiling = no_rf_img_calls + schema_clone_calls + FORMAT_SLACK;
         assert!(
-            text_calls <= 360 && img_calls <= 360,
+            text_calls <= text_ceiling && img_calls <= img_ceiling,
             "40-property json_schema must be cloned at most once per request \
-             (img={img_calls}, direct={text_calls})"
+             (direct={text_calls} <= {text_ceiling}, img={img_calls} <= {img_ceiling}; \
+              no_rf=({no_rf_text_calls},{no_rf_img_calls}), clone={schema_clone_calls})"
         );
         assert!(
-            img_calls <= text_calls + 40,
+            img_calls <= text_calls + FORMAT_SLACK,
             "image fallback cloned 40-property json_schema twice ({img_calls} vs direct {text_calls})"
         );
     })

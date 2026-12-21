@@ -925,7 +925,8 @@ pub fn encode_messages(
 }
 
 /// Shared V4.1 renderer for both marked-string and direct-span sinks.
-/// Request strings lose any mark a client wrote into them first.
+/// Carrier lookup and `response_format` insertion inspect raw `messages` first
+/// (matching `main`); all request strings lose client marks before rendering.
 fn render_into<S: PromptSink>(
     mut messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
@@ -938,15 +939,10 @@ fn render_into<S: PromptSink>(
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
-    // The carrier keeps its rank among the system turns: no step below drops
-    // or moves a system turn while tools are defined, and a turn that reads
-    // as a system turn only once its marks (in a key or a value) are stripped
-    // stands ahead of it. The request's response format goes on the same
-    // message, as the message's own `response_format`, which the turn writes
-    // after the tools (DeepSeek's API writes it there); without tools it goes
-    // on a system message at the very start, an empty one put first when the
-    // conversation does not open with one (DeepSeek's API's rule). System
-    // turns survive the thinking drop, so it stays with them.
+    // Carrier lookup and `response_format` attachment inspect the raw messages
+    // before mark stripping (preserving `main`'s behavior), so a turn whose
+    // stripped keys overwrite `"role"` or `"response_format"` forfeits the
+    // carried block; otherwise the carrier keeps its rank among system turns.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
     let request_response_format = request_response_format.filter(truthy);
     let mut carrier_rank = 0;
@@ -1097,7 +1093,9 @@ fn base_span_capacity(
 }
 
 /// [`encode_messages`] with the renderer's own control tokens marked (see `marks`).
-/// Request strings lose any mark a client wrote into them first.
+/// Returns `(marked, continued_final_message)`, where the flag reports whether
+/// `continue_final_message` suppressed EOS on a rendered trailing assistant turn.
+/// Request strings lose client marks before rendering.
 pub(crate) fn render_messages(
     messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
@@ -1234,14 +1232,40 @@ pub(crate) mod tests {
         let (marked, marked_continued) = render_messages(
             Cow::Borrowed(msgs),
             tools,
-            response_format,
+            response_format.clone(),
             mode,
             p,
             continue_final_message,
         )
         .unwrap_or_else(|e| panic!("{label}: render_messages failed: {e}"));
         assert_eq!(continued, marked_continued, "{label}: continued mismatch");
-        let (flat_text, flat_controls) = marks::flatten(&marked).expect(label);
+        let stamped_ref = if want_continued {
+            let mut owned = msgs.to_vec();
+            if let Some(last) = owned.last_mut() {
+                if let Cow::Owned(mut stripped) = marks::without_marks(std::slice::from_ref(last)) {
+                    *last = stripped.swap_remove(0);
+                }
+                if let Some(obj) = last.as_object_mut() {
+                    obj.insert("wo_eos".into(), json!(true));
+                }
+            }
+            let (ref_marked, ref_cont) =
+                render_messages(Cow::Owned(owned), tools, response_format, mode, p, false)
+                    .unwrap_or_else(|e| panic!("{label}: stamped ref failed: {e}"));
+            assert!(!ref_cont);
+            ref_marked
+        } else {
+            let (ref_marked, ref_cont) =
+                render_messages(Cow::Borrowed(msgs), tools, response_format, mode, p, false)
+                    .unwrap_or_else(|e| panic!("{label}: unstamped ref failed: {e}"));
+            assert!(!ref_cont);
+            ref_marked
+        };
+        assert_eq!(
+            &*marked, &*stamped_ref,
+            "{label}: marked road disagreed with independent wo_eos reference"
+        );
+        let (flat_text, flat_controls) = marks::flatten(&stamped_ref).expect(label);
         assert_eq!(spans.text(), flat_text, "{label}: text mismatch");
         assert_eq!(
             spans.controls(),
@@ -1716,42 +1740,43 @@ pub(crate) mod tests {
 
     #[test]
     fn text_part_type_lists_stay_in_sync_across_guard_and_flatten() {
-        let src = include_str!("deepseek_v41.rs");
-        let prod = src
-            .split("\n#[cfg(test)]\npub(crate) mod tests")
-            .next()
-            .expect("product section");
-        let extract_literals = |fn_name: &str| -> Vec<String> {
-            let body = prod
-                .split(&format!("fn {fn_name}"))
-                .nth(1)
-                .unwrap_or_else(|| panic!("missing fn {fn_name}"));
-            let region = body.split("\nfn ").next().unwrap_or(body);
-            let needle = "\"text\" |";
-            let pos = region
-                .find(needle)
-                .unwrap_or_else(|| panic!("missing text list in {fn_name}"));
-            let tail = &region[pos..];
-            let end = tail
-                .find([')', '='])
-                .unwrap_or_else(|| panic!("unterminated list in {fn_name}"));
-            let mut names: Vec<String> = tail[..end]
-                .split('|')
-                .map(|s| s.trim().trim_matches('"').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            names.sort();
-            names
-        };
-        let guard_names = extract_literals("may_carry_image");
-        let owned_names = extract_literals("flatten_content_parts_owned");
-        let flat_names = extract_literals("flatten_content_parts(");
-        assert_eq!(guard_names, owned_names, "may_carry_image vs flatten_owned");
-        assert_eq!(guard_names, flat_names, "may_carry_image vs flatten");
-        assert_eq!(guard_names, vec!["input_text", "output_text", "text"]);
-        for ty in &guard_names {
-            let msg = [json!({"role": "user", "content": [{"type": ty, "text": "ok"}]})];
-            assert!(!may_carry_image(&msg), "{ty} must take direct spans");
+        let candidates = [
+            "text",
+            "input_text",
+            "output_text",
+            "image",
+            "image_url",
+            "input_image",
+            "image_pil",
+            "audio",
+            "video",
+            "Text",
+            "INPUT_TEXT",
+            "",
+            "future_type",
+        ];
+        for ty in candidates {
+            let want_text = matches!(ty, "text" | "input_text" | "output_text");
+            let guard_is_text = !may_carry_image(&[
+                json!({"role": "user", "content": [{"type": ty, "text": "ok"}]}),
+            ]);
+            let mut single = [json!({"type": ty, "text": "ok"})];
+            let owned_is_text =
+                flatten_content_parts_owned(&mut single).is_ok_and(|v| v.as_str() == Some("ok"));
+            let flat_is_text = flatten_content_parts(&[
+                json!({"type": ty, "text": "ok"}),
+                json!({"type": "text", "text": "tail"}),
+            ])
+            .is_ok_and(|s| s == "ok\n\ntail");
+            assert_eq!(guard_is_text, want_text, "may_carry_image on type={ty:?}");
+            assert_eq!(
+                owned_is_text, guard_is_text,
+                "flatten_content_parts_owned disagreed with may_carry_image on type={ty:?}"
+            );
+            assert_eq!(
+                flat_is_text, guard_is_text,
+                "flatten_content_parts disagreed with may_carry_image on type={ty:?}"
+            );
         }
     }
 

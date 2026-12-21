@@ -431,7 +431,7 @@ pub(crate) fn tool_results_in_call_order(turns: &[ToolTurn<'_>]) -> Option<Vec<u
 }
 
 #[cfg(test)]
-mod generation_header_span_tests {
+mod tests {
     use super::*;
 
     #[test]
