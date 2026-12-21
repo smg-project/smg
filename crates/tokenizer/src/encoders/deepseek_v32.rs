@@ -970,14 +970,22 @@ pub(crate) mod tests {
         let mut spans =
             render_spans(&msgs, ThinkingMode::Chat, &EncodeParams::default(), 32).unwrap();
         let rendered_len = spans.text().len();
+        let ptr_before = spans.text().as_ptr();
+        let cap_before = spans.text_capacity();
         let prefix = "p".repeat(32);
         spans.push_str(&prefix);
+        let ptr_after = spans.text().as_ptr();
+        let cap_after = spans.text_capacity();
         let text = spans.into_text();
         assert_eq!(text.len(), rendered_len + 32);
+        assert_eq!(ptr_after, ptr_before, "assistant_prefix append reallocated");
         assert_eq!(
-            text.capacity(),
-            rendered_len + 32,
-            "assistant_prefix append must fit inside prefix_reserve without realloc"
+            cap_after, cap_before,
+            "assistant_prefix append grew capacity"
+        );
+        assert!(
+            cap_after >= rendered_len + 32,
+            "capacity {cap_after} must cover rendered text plus prefix_reserve"
         );
     }
 
@@ -994,10 +1002,10 @@ pub(crate) mod tests {
         let spans = render_spans(&msgs, ThinkingMode::Chat, &default_p, 0).unwrap();
         let text = spans.into_text();
         assert_eq!(text.len(), expected_len);
-        assert_eq!(
-            text.capacity(),
-            expected_len,
-            "1-turn render must allocate exact base capacity, not grow from zero"
+        // No-growth from zero (2 allocs) is pinned by `tests/allocation_pins.rs:2541`.
+        assert!(
+            text.capacity() >= expected_len,
+            "1-turn render capacity must be at least expected_len"
         );
 
         let hostile_reserve = usize::MAX - 1;

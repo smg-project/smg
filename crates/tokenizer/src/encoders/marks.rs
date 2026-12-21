@@ -945,6 +945,12 @@ mod tests {
         assert_eq!(flatten("plain").unwrap(), ("plain".to_owned(), vec![]));
     }
 
+    impl SpanPrompt {
+        pub(crate) fn text_capacity(&self) -> usize {
+            self.text.capacity()
+        }
+    }
+
     #[test]
     fn span_prompt_and_segments_from_spans_match_flatten_and_segments() {
         let before_direct = DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
@@ -960,8 +966,8 @@ mod tests {
         // Offset-0, adjacent, look-alike plain text, push_marked after prior bytes, and trailing control.
         let before_flatten = FLATTEN_CALLS.with(std::cell::Cell::get);
         let mut spans = SpanPrompt::with_capacity(128, 8);
-        assert_eq!(spans.text.capacity(), 128);
-        assert_eq!(spans.controls.capacity(), 8);
+        assert!(spans.text.capacity() >= 128);
+        assert!(spans.controls.capacity() >= 8);
         spans.push_control(control!("<bos>"));
         spans.push_control(control!("<usr>"));
         spans.push_str("plain</think>text");
