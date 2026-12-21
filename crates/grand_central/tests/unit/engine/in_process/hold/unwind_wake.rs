@@ -1633,6 +1633,8 @@ async fn pre_unbook_end_turn_panic_wakes_arrival_queued_before_rollback() {
     assert_eq!(turn2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
 
     let late_arrival = arm_rollback_arrival(engine, Arc::clone(&workers));
+    // The 3rd recheck is end_turn's pre-unbook one: the turn is still on the Booking, so only
+    // drop_turn can record it. Later rechecks record through UnbookHoldGuard instead.
     arm_nth_recheck_panic(3);
 
     assert_eq!(
