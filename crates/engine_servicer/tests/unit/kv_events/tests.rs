@@ -5437,8 +5437,8 @@ async fn content_hashes_only_live_replay_and_snapshot_match_legacy_chain_index()
     drop(fast_snap_stream);
     drop(fast);
     let shared = lock(&lab.relay.shared);
-    assert_eq!(shared.fast_subscribers, 0);
-    assert_eq!(shared.legacy_subscribers, 0);
+    assert_eq!(shared.subscribers.count(true), 0);
+    assert_eq!(shared.subscribers.count(false), 0);
     assert_eq!(lab.relay.live.receiver_count(), 0);
 }
 
@@ -5636,17 +5636,113 @@ async fn subscriber_guard_decrements_counts_on_unwind() {
     let lab = start_lab(2, false).await;
     let shared_arc = Arc::clone(&lab.relay.shared);
     for content_hashes_only in [true, false] {
-        let arc = Arc::clone(&shared_arc);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = {
-                let mut shared = lock(&arc);
-                SubscriberGuard::register(Arc::clone(&arc), &mut shared, content_hashes_only)
-            };
-            panic!("simulated panic before subscriber construction");
-        }));
-        assert!(result.is_err());
-        let shared = lock(&shared_arc);
-        assert_eq!(shared.fast_subscribers, 0);
-        assert_eq!(shared.legacy_subscribers, 0);
+        for hold_lock_on_panic in [false, true] {
+            let arc = Arc::clone(&shared_arc);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                if hold_lock_on_panic {
+                    let shared = lock(&arc);
+                    let _guard =
+                        SubscriberGuard::register(&shared.subscribers, content_hashes_only);
+                    panic!("simulated panic while holding relay lock");
+                } else {
+                    let _guard = {
+                        let shared = lock(&arc);
+                        SubscriberGuard::register(&shared.subscribers, content_hashes_only)
+                    };
+                    panic!("simulated panic before subscriber construction");
+                }
+            }));
+            assert!(result.is_err());
+            let shared = lock(&shared_arc);
+            assert_eq!(shared.subscribers.count(true), 0);
+            assert_eq!(shared.subscribers.count(false), 0);
+        }
     }
+}
+
+#[tokio::test]
+async fn legacy_resume_after_gap_and_flat_batch_matches_gateway_gap_policy() {
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let p_a = namespaced_store_payload(1.0, &[10], None, &[1, 2, 3, 4], None, None);
+    let p_b = namespaced_store_payload(2.0, &[20], None, &[5, 6, 7, 8], None, None);
+
+    let mut lab = start_lab(2_048, false).await;
+    lab.prime().await;
+    lab.publish(1, &p_a).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    let mut fast = lab.relay.subscribe(fast_req).expect("fast sub");
+    let _ = read(&mut fast).await;
+    let _ = read(&mut fast).await;
+
+    let after_large_gap = 1 + GAP_CLEAR_THRESHOLD + 2;
+    lab.publish(after_large_gap, &p_b).await;
+    wait_relayed(&lab.relay, 3).await;
+    let flat_b = read(&mut fast).await;
+    assert_eq!(flat_b.sequence_number, after_large_gap);
+
+    let err = refused(lab.subscribe(1));
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+    assert!(err.message().contains("without token IDs"));
+
+    let mut retry = lab.subscribe(0).expect("legacy fallback snapshot");
+    let snap = read(&mut retry).await;
+    assert_eq!(snap.sequence_number, after_large_gap);
+    assert!(is_cleared(&snap.events[0]));
+    assert_eq!(
+        snap.snapshot.as_ref().map(|c| c.unknown_before),
+        Some(after_large_gap),
+        "large mid-stream gap marks fallback snapshot partial"
+    );
+    assert_eq!(
+        stored_hashes(&snap),
+        vec![(None, vec![20])],
+        "pre-gap block A must not be restored after a large unrecovered gap"
+    );
+    assert!(snap.events.iter().any(|e| matches!(
+        &e.data,
+        Some(kv_cache_event::Data::Stored(s))
+            if !s.blocks.is_empty() && s.content_hashes.is_empty()
+    )));
+
+    drop(retry);
+    drop(fast);
+    lab.publish(after_large_gap + 1, &cleared_payload()).await;
+    wait_relayed(&lab.relay, 4).await;
+    let mut after_clear = lab.subscribe(0).expect("snapshot after clear");
+    let clean_snap = read(&mut after_clear).await;
+    assert_eq!(
+        clean_snap.snapshot.as_ref().map(|c| c.unknown_before),
+        Some(0),
+        "subsequent AllBlocksCleared ends the partial stretch"
+    );
+
+    let mut small = start_lab(100, false).await;
+    small.prime().await;
+    small.publish(1, &p_a).await;
+    wait_relayed(&small.relay, 2).await;
+    let mut small_fast = small.relay.subscribe(fast_req).expect("fast sub");
+    let _ = read(&mut small_fast).await;
+    let _ = read(&mut small_fast).await;
+    small.publish(4, &p_b).await;
+    wait_relayed(&small.relay, 3).await;
+    let _ = read(&mut small_fast).await;
+
+    let small_err = refused(small.subscribe(1));
+    assert_eq!(small_err.code(), tonic::Code::OutOfRange);
+    let mut small_retry = small.subscribe(0).expect("small-gap snapshot");
+    let small_snap = read(&mut small_retry).await;
+    assert_eq!(
+        small_snap.snapshot.as_ref().map(|c| c.unknown_before),
+        Some(2),
+        "small mid-stream gap marks fallback snapshot partial"
+    );
+    let mut hashes = stored_hashes(&small_snap);
+    hashes.sort_by_key(|(_, h)| h[0]);
+    assert_eq!(hashes, vec![(None, vec![10]), (None, vec![20])]);
 }

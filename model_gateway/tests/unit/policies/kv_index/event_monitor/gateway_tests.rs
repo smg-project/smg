@@ -110,7 +110,7 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
 
 #[test]
 fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
-    use smg_worker::kv_events::batch_facts;
+    use smg_worker::kv_events::{batch_facts, port::BatchOutcome};
 
     let main_flat = |seq: u64, hash: i64| KvEventBatch {
         sequence_number: seq,
@@ -189,7 +189,10 @@ fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
         .expect("worker opens")
         .into_feed();
     for batch in [main_flat(1, 1), mamba_flat(2, 1), mamba_tokenful.clone()] {
-        feed.admit(row_id, 0, batch_facts(&batch), &batch);
+        assert_eq!(
+            feed.admit(row_id, 0, batch_facts(&batch), &batch),
+            BatchOutcome::Applied
+        );
     }
     assert_eq!(sink.block_size("m"), Some(16));
     let worker_id = index.worker_id("grpc://w1:9000").expect("worker interned");
@@ -201,9 +204,17 @@ fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
         .open(Arc::clone(&index), "m", "grpc://w2:9000", Some(1), None)
         .expect("rank-1 worker opens")
         .into_feed();
-    for mut batch in [main_flat(1, 1), mamba_tokenful, kindless_grouped] {
+    for mut batch in [
+        main_flat(1, 1),
+        mamba_flat(2, 1),
+        mamba_tokenful,
+        kindless_grouped,
+    ] {
         batch.dp_rank = Some(0);
-        other_feed.admit(other_row, 0, batch_facts(&batch), &batch);
+        assert_eq!(
+            other_feed.admit(other_row, 0, batch_facts(&batch), &batch),
+            BatchOutcome::Applied
+        );
     }
     assert_eq!(other_rank_sink.block_size("m"), Some(16));
 
@@ -230,7 +241,10 @@ fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
         }],
         ..Default::default()
     };
-    window_feed.admit(window_row, 0, batch_facts(&window_only), &window_only);
+    assert_eq!(
+        window_feed.admit(window_row, 0, batch_facts(&window_only), &window_only),
+        BatchOutcome::Applied
+    );
     assert_eq!(window_sink.block_size("m"), Some(32));
 }
 

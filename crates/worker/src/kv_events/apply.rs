@@ -276,14 +276,11 @@ fn apply_stored<I: BlockIndex>(
         worker_blocks.counters.untracked_tier += 1;
         return;
     };
-    let flat = !stored.content_hashes.is_empty();
-    if (!flat && stored.blocks.is_empty() && !stored.block_hashes.is_empty())
-        || (!flat && stored.blocks.iter().any(|block| block.token_ids.is_empty()))
-    {
-        worker_blocks.counters.tokenless_stores += 1;
+    if stored.blocks.is_empty() && stored.block_hashes.is_empty() {
         return;
     }
-    if stored.blocks.is_empty() && stored.block_hashes.is_empty() {
+    if !tokenful(stored) {
+        worker_blocks.counters.tokenless_stores += 1;
         return;
     }
     if worker_blocks.sub_block(worker_id, stored) {
@@ -292,14 +289,7 @@ fn apply_stored<I: BlockIndex>(
 
     let mut blocks = std::mem::take(&mut worker_blocks.scratch_stored);
     blocks.clear();
-    if flat {
-        blocks.extend(stored.block_hashes.iter().zip(&stored.content_hashes).map(
-            |(&seq_hash, &content_hash)| StoredBlock {
-                seq_hash: SequenceHash::from(seq_hash),
-                content_hash: ContentHash(content_hash),
-            },
-        ));
-    } else {
+    if stored.content_hashes.is_empty() {
         let seed = namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
         blocks.extend(
             stored
@@ -307,6 +297,13 @@ fn apply_stored<I: BlockIndex>(
                 .iter()
                 .map(|block| convert_kv_block(block, seed)),
         );
+    } else {
+        blocks.extend(stored.block_hashes.iter().zip(&stored.content_hashes).map(
+            |(&seq_hash, &content_hash)| StoredBlock {
+                seq_hash: SequenceHash::from(seq_hash),
+                content_hash: ContentHash(content_hash),
+            },
+        ));
     }
     worker_blocks.note_stored(&blocks, tier);
 
@@ -385,23 +382,20 @@ fn note_malformed_store<H: HeldBlocks>(
     reason: MalformedStore,
     stored: &KvBlocksStored,
 ) {
-    let seen = match reason {
-        MalformedStore::MixedEncoding => {
-            worker_blocks.counters.mixed_encoding_stores += 1;
-            worker_blocks.counters.mixed_encoding_stores
-        }
-        MalformedStore::HashLengthMismatch => {
-            worker_blocks.counters.mismatched_hash_stores += 1;
-            worker_blocks.counters.mismatched_hash_stores
-        }
+    worker_blocks.shown.note_rejected_group(stored);
+    let counter = match reason {
+        MalformedStore::MixedEncoding => &mut worker_blocks.counters.mixed_encoding_stores,
+        MalformedStore::HashLengthMismatch => &mut worker_blocks.counters.mismatched_hash_stores,
     };
-    if seen == 1 {
+    *counter += 1;
+    if *counter == 1 {
         warn!(
             worker_id,
             ?reason,
             blocks = stored.blocks.len(),
             block_hashes = stored.block_hashes.len(),
             content_hashes = stored.content_hashes.len(),
+            block_size = stored.block_size,
             "KV index rejected a malformed store; further stores with this reason for this worker \
              are counted, not logged"
         );
@@ -605,7 +599,9 @@ enum MalformedStore {
 #[inline]
 fn malformed_store(stored: &KvBlocksStored) -> Option<MalformedStore> {
     if !stored.blocks.is_empty()
-        && (!stored.block_hashes.is_empty() || !stored.content_hashes.is_empty())
+        && (!stored.block_hashes.is_empty()
+            || !stored.content_hashes.is_empty()
+            || stored.block_size != 0)
     {
         return Some(MalformedStore::MixedEncoding);
     }
@@ -630,12 +626,9 @@ pub fn stored_tier(stored: &KvBlocksStored) -> Option<IndexedTier> {
 #[inline]
 fn stored_len(stored: &KvBlocksStored) -> usize {
     if malformed_store(stored).is_some() {
-        return 0;
-    }
-    if stored.blocks.is_empty() {
-        stored.block_hashes.len()
+        0
     } else {
-        stored.blocks.len()
+        stored.blocks.len().max(stored.block_hashes.len())
     }
 }
 
@@ -827,6 +820,7 @@ pub struct GroupsShown {
     /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
     main_signal_groups: Vec<u32>,
+    rejected_groups: Vec<u32>,
 }
 
 impl GroupsShown {
@@ -852,6 +846,7 @@ impl GroupsShown {
                 self.main_shown = true;
                 if let Some(group) = group {
                     self.non_main_groups.retain(|&known| known != group);
+                    self.rejected_groups.retain(|&known| known != group);
                 }
                 Admission::Main
             }
@@ -875,12 +870,26 @@ impl GroupsShown {
     }
 
     fn knows_group(&self, group: u32) -> bool {
-        self.non_main_groups.contains(&group)
+        self.non_main_groups.contains(&group) || self.rejected_groups.contains(&group)
     }
 
     fn show_group(&mut self, group: u32) {
+        self.rejected_groups.retain(|&known| known != group);
         if !self.non_main_groups.contains(&group) {
             self.non_main_groups.push(group);
+        }
+    }
+
+    fn note_rejected_group(&mut self, stored: &KvBlocksStored) {
+        if let (Some(kind), Some(group)) = (stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
+        {
+            if !foreign(stored)
+                && !MAIN_ATTENTION_KINDS.contains(&kind)
+                && !self.is_main_signal(group)
+                && !self.knows_group(group)
+            {
+                self.rejected_groups.push(group);
+            }
         }
     }
 
@@ -889,6 +898,7 @@ impl GroupsShown {
     }
 
     fn main_signal(&mut self, group: u32) {
+        self.rejected_groups.retain(|&known| known != group);
         if !self.main_signal_groups.contains(&group) {
             self.main_signal_groups.push(group);
         }
@@ -957,8 +967,20 @@ impl GroupsShown {
         }
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) || malformed_store(stored).is_some() {
+                if foreign(stored) {
                     continue;
+                }
+                if malformed_store(stored).is_some() {
+                    self.note_rejected_group(stored);
+                    continue;
+                }
+                if let (None, Some(group)) =
+                    (stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
+                {
+                    if self.rejected_groups.contains(&group) {
+                        self.show_group(group);
+                        hybrid = true;
+                    }
                 }
                 if let (Some(kind), Some(group)) =
                     (stored.kv_cache_spec_kind.as_deref(), stored.group_idx)

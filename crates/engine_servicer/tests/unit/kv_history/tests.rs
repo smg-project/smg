@@ -215,7 +215,7 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
     assert_eq!(replayed_fast[1], flat_batch);
 
     let mut prepared = PreparedFlat::prepare(&legacy_batch);
-    let (prepared_flat, prepared_entry) = prepared.apply_in_place(legacy_batch.clone());
+    let (prepared_flat, prepared_entry) = prepared.apply(legacy_batch.clone());
     assert_eq!(*prepared_flat, replayed_fast[0]);
     assert!(!prepared_entry.legacy_safe());
 
@@ -283,7 +283,7 @@ fn prepared_flat_byte_estimate_evicts_large_flat_batches() {
 
     let b0 = make_large_batch(0);
     let mut prep0 = PreparedFlat::prepare(&b0);
-    let (_, entry0) = prep0.apply_in_place(b0);
+    let (_, entry0) = prep0.apply(b0);
     let min_expected = n_blocks * (size_of::<i64>() + size_of::<u64>()) + 1_024;
     let est = entry0.len();
     assert!(
@@ -304,4 +304,40 @@ fn prepared_flat_byte_estimate_evicts_large_flat_batches() {
     );
     assert_eq!(history.oldest(), Some(1));
     assert_eq!(history.newest(), Some(1));
+}
+
+#[test]
+fn evicting_and_clearing_shared_flat_batches_return_retired_arcs() {
+    let make_flat = |seq: u64| {
+        let b = batch(seq, 1);
+        let mut prep = PreparedFlat::prepare(&b);
+        prep.apply(b)
+    };
+    let mut history = History::new(2, usize::MAX);
+    let (arc0, entry0) = make_flat(0);
+    let (arc1, entry1) = make_flat(1);
+    let (arc2, entry2) = make_flat(2);
+    assert!(history.push_entry(0, entry0).is_empty());
+    assert!(history.push_entry(1, entry1).is_empty());
+
+    let retired = history.push_entry(2, entry2);
+    assert_eq!(retired.len(), 1);
+    assert!(Arc::ptr_eq(&retired[0], &arc0));
+    drop(retired);
+
+    let retired = history.push_entry(3, HistoryBatch::Encoded(EncodedBatch::new(&batch(3, 1))));
+    assert_eq!(retired.len(), 1);
+    assert!(Arc::ptr_eq(&retired[0], &arc1));
+    drop(retired);
+
+    let retired = history.push_lost_range(4, 5);
+    assert_eq!(retired.len(), 1);
+    assert!(Arc::ptr_eq(&retired[0], &arc2));
+    drop(retired);
+
+    let (arc6, entry6) = make_flat(6);
+    assert!(history.push_entry(6, entry6).is_empty());
+    let cleared = history.clear();
+    assert_eq!(cleared.len(), 1);
+    assert!(Arc::ptr_eq(&cleared[0], &arc6));
 }
