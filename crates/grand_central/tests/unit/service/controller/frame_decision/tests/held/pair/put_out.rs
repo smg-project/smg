@@ -404,7 +404,7 @@ fn call_decode_away(
     let mut idle = one_rank_load(0, 0.1, 10.0);
     idle.loads[0].dp_rank = i32::from(idle_row.dp_rank);
     let loads = LoadSnapshot::from_loads_for_test(
-        [(busy_row.engine, busy), (idle_row.engine, idle)]
+        [(busy_row.key, busy), (idle_row.key, idle)]
             .into_iter()
             .collect(),
     );
@@ -764,4 +764,97 @@ fn a_moved_controller_decode_updates_worker_and_token_credit_together() {
             );
         }
     }
+}
+
+#[test]
+fn a_replayed_deferred_decode_after_relabel_can_be_evicted() {
+    use crate::{
+        store::{LeaseState, MembershipChange, Registrant},
+        tracking::lease::ReleaseReason,
+    };
+
+    let document = PolicySpec::pair_presets(TURNS, "least_load").expect("the pair");
+    let limits = serde_json::json!({
+        "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+    });
+    let bed = pair_bed(granting(document, limits, true));
+    let (store, objects) = &bed;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+
+    let (moved, _) = pair_of(&bed, 1, true);
+    let sides = store.sides(GATEWAY, moved.id).expect("pair on file");
+    let decode = sides.decode.expect("decode side");
+    let (d0, _) = decode.target_at(0).expect("first decode");
+    let (d1, _) = decode.target_at(1).expect("second decode");
+    assert_ne!(d0, d1, "two distinct decode workers");
+
+    send(&bed, &hand, &moved, proto::Side::Prefill);
+    let current = call_decode_away(&bed, moved.id, 128, (d0, d1));
+    assert_eq!(current, d1, "deferred call moved decode to d1");
+    pass(store);
+
+    let sides = store.sides(GATEWAY, moved.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    let ended = store.expire(after_ttl);
+    assert_eq!(
+        ended.len(),
+        1,
+        "deferred decode expires while prefill stays live"
+    );
+    let sides = store
+        .sides(GATEWAY, moved.id)
+        .expect("prefill keeps pair on file");
+    assert!(
+        matches!(sides.record.state, LeaseState::Dispatched { .. }),
+        "prefill remains live"
+    );
+    assert_eq!(
+        sides.decode.expect("decode side").state,
+        LeaseState::Released(ReleaseReason::Abandoned),
+        "expired deferred decode stands abandoned"
+    );
+    pass(store);
+
+    let mut relabelled = objects.read_row(d1).expect("d1 row").facts;
+    relabelled.zone = Some("relabelled".to_owned());
+    let change = objects.upsert(store, relabelled, Registrant::Control);
+    assert_eq!(change, Some(MembershipChange::Relabelled { id: d1 }));
+    stand(objects, store, d0, WorkerStatus::NotReady);
+    pass(store);
+
+    let (probe, probe_decode) = filed_pair_frame(&bed, arrival(2));
+    assert_eq!(
+        probe_decode.expect("issued decode").booked,
+        d1,
+        "decision after relabel joins the replacement worker load"
+    );
+    let drop_probe = a_released(probe.id.0);
+    lifecycle::released(store, &hand, &drop_probe).expect("the frame reads");
+    pass(store);
+
+    let late = sent(&moved, proto::Side::Decode, 0);
+    lifecycle::dispatched(store, &hand, &late, after_ttl).expect("the frame reads");
+    completed(store, &hand, &prefill_ended(&moved)).expect("the prefill ends");
+    pass(store);
+
+    let ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    assert_eq!(
+        session.take_named(),
+        [moved.id.0],
+        "blocked arrival evicts the freshly charged decode after expiry replay and relabel"
+    );
+    let last = given_up(&moved, proto::Side::Decode, d1);
+    completed(store, &hand, &last).expect("the frame reads");
+    assert_eq!(
+        counted_out(store),
+        Some(1),
+        "replayed decode eviction counted once"
+    );
+    assert_eq!(
+        turned(store, GATEWAY),
+        [ticket],
+        "ending the replayed decode reopens d1 for the waiting ticket"
+    );
 }

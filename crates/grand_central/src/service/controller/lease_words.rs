@@ -422,6 +422,14 @@ fn issued_again(
             };
             let counts = world.spec().engine();
             counts.decode_issued(&issued, &target, || listed(target.id, target.dp_rank));
+            if again.record.picked.booked() && counts.puts_out() {
+                if let (Some(admitted), Some(first)) = (
+                    counts.admitted(),
+                    decision.pick().and_then(|pick| pick.targets.first()),
+                ) {
+                    admitted.counted_decode(issued.id.0, first, issued.tokens);
+                }
+            }
         }
     });
     if let Some(engine) = engine {
