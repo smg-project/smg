@@ -154,6 +154,22 @@ def closure(members: dict[str, dict], names: list[str]) -> set[str]:
     return seen
 
 
+def feature_closure(manifest: dict, seeds: list[str]) -> set[str]:
+    features = manifest.get("features", {})
+    todo, on = list(seeds), set()
+    while todo:
+        feature = todo.pop()
+        if feature in on:
+            continue
+        on.add(feature)
+        todo.extend(
+            name
+            for name in features.get(feature, [])
+            if not name.startswith("dep:") and "/" not in name
+        )
+    return on
+
+
 class ShardTableTests(unittest.TestCase):
     def test_every_package_is_tested_by_exactly_one_shard(self):
         members = workspace()
@@ -333,18 +349,7 @@ class ShardTableTests(unittest.TestCase):
             for feature in re.search(r"--features ([^\s\"]+)", line).group(1).split(",")
             if feature.startswith(f"{package}/")
         ]
-        features = manifest.get("features", {})
-        on = set()
-        while todo:
-            feature = todo.pop()
-            if feature in on:
-                continue
-            on.add(feature)
-            todo.extend(
-                name
-                for name in features.get(feature, [])
-                if not name.startswith("dep:") and "/" not in name
-            )
+        on = feature_closure(manifest, todo)
         for target in manifest.get("test", []):
             for need in target.get("required-features", []):
                 self.assertIn(need, on, f"the kv shard would skip tests/{target['name']}.rs")
@@ -751,23 +756,6 @@ class RunModeTests(unittest.TestCase):
 class LintModeTests(unittest.TestCase):
     """`lint default-build` checks `smg-grand-central` under the gateway's feature set."""
 
-    @staticmethod
-    def _feature_closure(manifest: dict, seeds: list[str]) -> set[str]:
-        features = manifest.get("features", {})
-        todo = list(seeds)
-        on: set[str] = set()
-        while todo:
-            feature = todo.pop()
-            if feature in on:
-                continue
-            on.add(feature)
-            todo.extend(
-                name
-                for name in features.get(feature, [])
-                if not name.startswith("dep:") and "/" not in name
-            )
-        return on
-
     def _run_lint_default_build(self) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             stubs = Path(tmp) / "bin"
@@ -795,15 +783,21 @@ class LintModeTests(unittest.TestCase):
     def test_default_build_lints_grand_central_under_the_gateways_feature_set(self):
         root = tomllib.loads((REPO / "Cargo.toml").read_text())
         ws_dep = root["workspace"]["dependencies"]["smg-grand-central"]
-        gw_dep = tomllib.loads((REPO / "model_gateway/Cargo.toml").read_text())["dependencies"][
-            "smg-grand-central"
-        ]
+        gw_manifest = tomllib.loads((REPO / "model_gateway/Cargo.toml").read_text())
+        gw_dep = gw_manifest["dependencies"]["smg-grand-central"]
         gc_manifest = tomllib.loads((REPO / "crates/grand_central/Cargo.toml").read_text())
 
         use_defaults = gw_dep.get("default-features", ws_dep.get("default-features", True))
         self.assertFalse(use_defaults, "gateway disables smg-grand-central default features")
-        gw_seeds = list(ws_dep.get("features", [])) + list(gw_dep.get("features", []))
-        gw_closure = self._feature_closure(gc_manifest, gw_seeds)
+        # A gateway default feature can name the crate's features too (`smg-grand-central/<f>`).
+        forwarded = [
+            entry.split("/", 1)[1]
+            for feature in feature_closure(gw_manifest, ["default"])
+            for entry in gw_manifest.get("features", {}).get(feature, [])
+            if entry.split("/", 1)[0].rstrip("?") == "smg-grand-central"
+        ]
+        gw_seeds = list(ws_dep.get("features", [])) + list(gw_dep.get("features", [])) + forwarded
+        gw_closure = feature_closure(gc_manifest, gw_seeds)
         self.assertNotIn("controller", gw_closure)
 
         calls = self._run_lint_default_build()
@@ -819,7 +813,7 @@ class LintModeTests(unittest.TestCase):
         matched = []
         for call in calls:
             m = re.fullmatch(pattern, call)
-            if m and self._feature_closure(gc_manifest, m.group(1).split(",")) == gw_closure:
+            if m and feature_closure(gc_manifest, m.group(1).split(",")) == gw_closure:
                 matched.append(call)
         self.assertTrue(
             matched,
