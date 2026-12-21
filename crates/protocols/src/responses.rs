@@ -5182,6 +5182,22 @@ pub enum ResponseInput {
 /// refusal under its index, each item read by its shape (see `InputItem`).
 impl<'de> Deserialize<'de> for ResponseInput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PushInputItem<'a>(&'a mut Vec<ResponseInputOutputItem>);
+
+        impl<'de> serde::de::DeserializeSeed<'de> for PushInputItem<'_> {
+            type Value = ();
+
+            #[inline(always)]
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<(), D::Error> {
+                let InputItem(item) = InputItem::deserialize(deserializer)?;
+                self.0.push(item);
+                Ok(())
+            }
+        }
+
         struct InputVisitor;
 
         impl<'de> serde::de::Visitor<'de> for InputVisitor {
@@ -5191,10 +5207,20 @@ impl<'de> Deserialize<'de> for ResponseInput {
                 formatter.write_str("a string or an array of input items")
             }
 
+            #[inline(always)]
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                text: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(ResponseInput::Text(text.to_owned()))
+            }
+
+            #[inline(always)]
             fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
                 Ok(ResponseInput::Text(text.to_owned()))
             }
 
+            #[inline(always)]
             fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
                 Ok(ResponseInput::Text(text))
             }
@@ -5204,9 +5230,7 @@ impl<'de> Deserialize<'de> for ResponseInput {
                 mut items: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut read = Vec::new();
-                while let Some(InputItem(item)) = items.next_element()? {
-                    read.push(item);
-                }
+                while items.next_element_seed(PushInputItem(&mut read))?.is_some() {}
                 Ok(ResponseInput::Items(read))
             }
         }
