@@ -110,7 +110,7 @@ fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
 }
 
 #[tokio::test]
-async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
+async fn candidate_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
     let load_limits = json!({
         "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
     });
@@ -164,7 +164,7 @@ async fn sent_in_flight_survives_load_reports_and_reopens_on_guard_drop() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() {
+async fn candidate_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() {
     let load_limits = json!({
         "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
     });
@@ -204,7 +204,7 @@ async fn sent_in_flight_counts_mixed_classic_and_engine_guards_on_same_worker() 
 }
 
 #[tokio::test]
-async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
+async fn candidate_in_flight_persists_across_policy_reload_and_shared_pools() {
     let doc_for = |generation: u64, limit: u32| -> PolicySpec {
         serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
@@ -297,7 +297,7 @@ async fn sent_in_flight_persists_across_policy_reload_and_shared_pools() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_works_with_load_max_running() {
+async fn candidate_in_flight_works_with_load_max_running() {
     let load_limits = json!({
         "single": [{ "limit": "load.max_running", "metrics": [{ "name": "candidate.in_flight" }] }]
     });
@@ -339,7 +339,7 @@ async fn sent_in_flight_works_with_load_max_running() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_requests() {
+async fn candidate_in_flight_preemption_works_with_sent_ttl_and_combined_sent_requests() {
     let mut doc_ttl: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -459,7 +459,7 @@ async fn sent_in_flight_preemption_works_with_sent_ttl_and_combined_sent_request
 }
 
 #[tokio::test]
-async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
+async fn candidate_in_flight_counts_extra_guards_on_same_placed_immediately() {
     let load_limits = json!({
         "single": [{ "limit": 2, "metrics": [{ "name": "candidate.in_flight" }] }]
     });
@@ -558,7 +558,7 @@ async fn sent_in_flight_counts_extra_guards_on_same_placed_immediately() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_caps_cleared_send_credit_at_reported() {
+async fn candidate_in_flight_preemption_caps_cleared_send_credit_at_reported() {
     let spec = holding(
         stock("round_robin"),
         1,
@@ -611,7 +611,7 @@ async fn sent_in_flight_preemption_caps_cleared_send_credit_at_reported() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
+async fn candidate_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
     let build = |reopen: u8| {
         let doc: PolicySpec = serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
@@ -747,7 +747,7 @@ async fn sent_in_flight_preemption_reopens_mixed_rule_under_finite_sent_ttl() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
+async fn candidate_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
     let build = || {
         let spec = random_spec(
             1,
@@ -827,7 +827,7 @@ async fn sent_in_flight_preemption_evicts_two_item_batch_under_tight_reopen() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
+async fn candidate_in_flight_preemption_caps_report_credit_by_fractional_share() {
     let build = |reopen: u8| {
         let mut spec = holding(
             stock("round_robin"),
@@ -933,7 +933,7 @@ async fn sent_in_flight_preemption_caps_report_credit_by_fractional_share() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl() {
+async fn candidate_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl() {
     let doc: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -999,7 +999,7 @@ async fn sent_in_flight_preemption_evicts_unsent_booking_under_finite_sent_ttl()
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retained() {
+async fn candidate_in_flight_preemption_tracks_primary_guard_when_request_end_retained() {
     let mut cx = Context::from_waker(Waker::noop());
 
     let spec = random_spec(
@@ -1087,7 +1087,7 @@ async fn sent_in_flight_preemption_tracks_primary_guard_when_request_end_retaine
 }
 
 #[tokio::test]
-async fn sent_in_flight_evicted_batch_with_retained_request_end_hands_room_once() {
+async fn candidate_in_flight_evicted_batch_with_retained_request_end_hands_room_once() {
     let spec = random_spec(
         1,
         json!({
@@ -1255,7 +1255,7 @@ async fn auto_share_preemption_weights_reported_credit_by_one() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload() {
+async fn candidate_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload() {
     let spec_for = |generation: u64, limit: u32, reopen: u8| {
         putting_out(random_spec(
             generation,
@@ -1323,7 +1323,7 @@ async fn sent_in_flight_evicted_batch_wakes_new_generation_ticket_after_reload()
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_refreshes_load_on_partial_batch_guard_drop() {
+async fn candidate_in_flight_preemption_refreshes_load_on_partial_batch_guard_drop() {
     let spec = random_spec(
         1,
         json!({
@@ -1387,7 +1387,7 @@ async fn sent_in_flight_preemption_refreshes_load_on_partial_batch_guard_drop() 
 }
 
 #[tokio::test]
-async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_guard() {
+async fn candidate_in_flight_preemption_works_via_direct_placement_sent_and_external_guard() {
     let build = || {
         let spec = random_spec(
             1,
@@ -1475,7 +1475,7 @@ async fn sent_in_flight_preemption_works_via_direct_placement_sent_and_external_
 }
 
 #[tokio::test]
-async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_report() {
+async fn candidate_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_report() {
     let spec = random_spec(
         1,
         json!({
@@ -1572,7 +1572,7 @@ async fn sent_in_flight_normal_guard_drop_wakes_equal_priority_ticket_without_re
 }
 
 #[tokio::test]
-async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
+async fn candidate_in_flight_guard_composition_and_placement_guard_ahead() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec2 = random_spec(
@@ -1713,7 +1713,7 @@ async fn sent_in_flight_guard_composition_and_placement_guard_ahead() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
+async fn candidate_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     for after_restate in [false, true] {
@@ -1939,7 +1939,7 @@ async fn sent_in_flight_placement_guard_tracks_two_distinct_batch_guards() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_first_fit() {
+async fn candidate_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_first_fit() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -2225,7 +2225,8 @@ async fn sent_in_flight_placement_guard_reconciles_refresh_reloads_and_combined_
 }
 
 #[tokio::test]
-async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_placement_reuse() {
+async fn candidate_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_placement_reuse()
+{
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -2467,7 +2468,7 @@ async fn sent_in_flight_reconciles_ahead_primary_guard_with_booking_and_cross_pl
 }
 
 #[tokio::test]
-async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_sized_wake() {
+async fn candidate_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_sized_wake() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     for drop_ahead_first in [true, false] {
@@ -2682,7 +2683,8 @@ async fn sent_in_flight_ahead_guard_preemption_sink_sweep_live_transfer_and_size
 }
 
 #[tokio::test]
-async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_reload_eviction() {
+async fn candidate_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_reload_eviction()
+{
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -3065,7 +3067,7 @@ async fn sent_in_flight_ahead_cancel_requests_shared_admission_reconcile_and_rel
 }
 
 #[tokio::test]
-async fn sent_in_flight_live_count_survives_cancel_and_wakes_sibling_after_eviction() {
+async fn candidate_in_flight_live_count_survives_cancel_and_wakes_sibling_after_eviction() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -3258,7 +3260,7 @@ fn two_in_flight_admissions(
 }
 
 #[tokio::test]
-async fn sent_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_siblings() {
+async fn candidate_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_siblings() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -3497,7 +3499,7 @@ async fn sent_in_flight_live_read_is_one_snapshot_and_every_release_rechecks_sib
 }
 
 #[tokio::test]
-async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() {
+async fn candidate_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() {
     let mut noop_cx = Context::from_waker(Waker::noop());
 
     let spec1 = random_spec(
@@ -3835,7 +3837,7 @@ async fn sent_in_flight_ahead_races_unleased_guards_and_deferred_restate_wake() 
 }
 
 #[tokio::test]
-async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
+async fn candidate_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
     let noop_waker = Waker::noop();
     let mut noop_cx = Context::from_waker(noop_waker);
 
@@ -4043,7 +4045,7 @@ async fn sent_in_flight_unleased_sibling_and_unsent_multi_ahead_preemption() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiters() {
+async fn candidate_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiters() {
     let gen1_no_admission: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
@@ -4241,7 +4243,7 @@ async fn sent_in_flight_pre_reload_alone_placements_notify_limit_and_wake_waiter
 }
 
 #[tokio::test]
-async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers() {
+async fn candidate_in_flight_observer_deadlock_freedom_races_and_unobservable_workers() {
     let two_model_spec = |limit_a: u64, limit_b: u64| -> PolicySpec {
         serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
@@ -9593,7 +9595,7 @@ async fn unlocked_unobservable_refresh_preserves_pending_wakes_without_stealing(
 }
 
 #[tokio::test]
-async fn sent_in_flight_synchronous_waker_dropping_guard_does_not_deadlock() {
+async fn candidate_in_flight_synchronous_waker_dropping_guard_does_not_deadlock() {
     use tokio::runtime::Handle;
 
     struct DropGuardOnWake {
@@ -9672,7 +9674,7 @@ async fn sent_in_flight_synchronous_waker_dropping_guard_does_not_deadlock() {
 }
 
 #[tokio::test]
-async fn sent_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_apply() {
+async fn candidate_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_and_apply() {
     use tokio::runtime::Handle;
 
     use crate::tracking::lease::DISPATCH_TTL;

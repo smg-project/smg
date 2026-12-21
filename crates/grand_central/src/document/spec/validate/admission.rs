@@ -469,17 +469,24 @@ fn check_hold(
         return Ok(());
     };
     if let Some(role) = missing_send_role {
-        return Err(at.sub("load_limits").bad(
-            role,
-            "no `sent.` or `candidate.in_flight` metric",
-            "valid with a scheduler: each listed non-`encode` role needs a `sent.` metric or `candidate.in_flight`",
-        ));
+        let (value, reason) = if SIDES[..2].contains(&role) {
+            (
+                "no `sent.` or `candidate.in_flight` metric",
+                "valid with a scheduler: a `single` or `prefill` role needs a `sent.` metric or `candidate.in_flight`",
+            )
+        } else {
+            (
+                "no `sent.` metric",
+                "valid with a scheduler: a `decode` role needs a `sent.` metric",
+            )
+        };
+        return Err(at.sub("load_limits").bad(role, value, reason));
     }
     if !any_counts_sends {
         return Err(at.bad(
             "load_limits",
             "no `sent.` or `candidate.in_flight` metric",
-            "a scheduler needs a load limit with a `sent.` metric or `candidate.in_flight`",
+            "a scheduler needs a load limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`",
         ));
     }
     let at = at.sub("scheduler");

@@ -254,7 +254,7 @@ mod kept_send {
         spec
     }
 
-    fn sent_in_flight_limit_spec(generation: u64, limit: u32) -> PolicySpec {
+    fn candidate_in_flight_limit_spec(generation: u64, limit: u32) -> PolicySpec {
         serde_json::from_value(json!({
             "apiVersion": "smg.policy/v1",
             "generation": generation,
@@ -317,7 +317,7 @@ mod kept_send {
     }
 
     #[tokio::test]
-    async fn a_kept_send_extra_guard_wakes_sent_in_flight_waiters_after_reload() {
+    async fn a_kept_send_extra_guard_wakes_candidate_in_flight_waiters_after_reload() {
         let engine = hosted(&power_of_two_spec());
         let raw = ready_worker("http://w-extra:8000", MODEL);
         let custom = without_runtime_state(raw);
@@ -330,7 +330,7 @@ mod kept_send {
         assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
 
         engine
-            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .apply(validated(&candidate_in_flight_limit_spec(2, 1)))
             .expect("gen2 candidate.in_flight applies");
 
         let g1 = placed.guard(None);
@@ -365,7 +365,7 @@ mod kept_send {
     }
 
     #[tokio::test]
-    async fn a_kept_send_ahead_guard_wakes_sent_in_flight_waiters_after_reload() {
+    async fn a_kept_send_ahead_guard_wakes_candidate_in_flight_waiters_after_reload() {
         let engine = hosted(&power_of_two_spec());
         let raw = ready_worker("http://w-ahead:8000", MODEL);
         let custom = without_runtime_state(raw);
@@ -378,7 +378,7 @@ mod kept_send {
         assert!(matches!(placed.engine.as_deref(), Some(Kept::Send(_))));
 
         engine
-            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .apply(validated(&candidate_in_flight_limit_spec(2, 1)))
             .expect("gen2 candidate.in_flight applies");
 
         let ahead = placed.ahead(None);
@@ -429,7 +429,7 @@ mod kept_send {
         assert!(placed.issued_session().is_some());
 
         engine
-            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .apply(validated(&candidate_in_flight_limit_spec(2, 1)))
             .expect("gen2 candidate.in_flight applies");
 
         let g2 = placed.guard(None);
@@ -463,7 +463,7 @@ mod kept_send {
     }
 
     #[tokio::test]
-    async fn issuing_after_sending_a_kept_send_wakes_sent_in_flight_waiter_when_first_guard_drops_last(
+    async fn issuing_after_sending_a_kept_send_wakes_candidate_in_flight_waiter_when_first_guard_drops_last(
     ) {
         let engine = hosted(&power_of_two_spec());
         let raw = ready_worker("http://w-issued-g1-last:8000", MODEL);
@@ -488,7 +488,7 @@ mod kept_send {
         assert!(placed.issued_session().is_some());
 
         engine
-            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .apply(validated(&candidate_in_flight_limit_spec(2, 1)))
             .expect("gen2 candidate.in_flight applies");
 
         let g2 = placed.guard(None);
@@ -522,7 +522,7 @@ mod kept_send {
     }
 
     #[tokio::test]
-    async fn a_kept_send_first_guard_before_reload_wakes_sent_in_flight_waiter() {
+    async fn a_kept_send_first_guard_before_reload_wakes_candidate_in_flight_waiter() {
         let engine = hosted(&power_of_two_spec());
         let custom = without_runtime_state(ready_worker("http://w-pre-g1:8000", MODEL));
         let members = single_pool(vec![Arc::clone(&custom)]);
@@ -534,7 +534,7 @@ mod kept_send {
         assert_eq!(custom.load(), 1);
 
         engine
-            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .apply(validated(&candidate_in_flight_limit_spec(2, 1)))
             .expect("gen2 candidate.in_flight applies");
 
         let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
@@ -571,7 +571,7 @@ mod kept_send {
         let g_obs = placed_obs.guard(None);
         assert!(g_obs.kept().is_none(), "BasicWorker keeps a bare guard");
         engine_obs
-            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .apply(validated(&candidate_in_flight_limit_spec(2, 1)))
             .expect("gen2 applies");
         let Err(Unplaced::Held(obs_ticket)) = engine_obs.place(&req(MODEL, &obs_members, None))
         else {
@@ -593,7 +593,7 @@ mod kept_send {
     }
 
     #[tokio::test]
-    async fn a_kept_send_extra_guard_before_reload_wakes_sent_in_flight_waiter() {
+    async fn a_kept_send_extra_guard_before_reload_wakes_candidate_in_flight_waiter() {
         let engine = hosted(&power_of_two_spec());
         let custom = without_runtime_state(ready_worker("http://w-pre-extra:8000", MODEL));
         let members = single_pool(vec![Arc::clone(&custom)]);
@@ -606,7 +606,7 @@ mod kept_send {
         assert_eq!(custom.load(), 2);
 
         engine
-            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .apply(validated(&candidate_in_flight_limit_spec(2, 1)))
             .expect("gen2 candidate.in_flight applies");
 
         let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
@@ -637,7 +637,7 @@ mod kept_send {
     }
 
     #[tokio::test]
-    async fn a_kept_send_ahead_guard_before_reload_wakes_sent_in_flight_waiter() {
+    async fn a_kept_send_ahead_guard_before_reload_wakes_candidate_in_flight_waiter() {
         let engine = hosted(&power_of_two_spec());
         let custom = without_runtime_state(ready_worker("http://w-pre-ahead:8000", MODEL));
         let members = single_pool(vec![Arc::clone(&custom)]);
@@ -649,7 +649,7 @@ mod kept_send {
         assert_eq!(custom.load(), 1);
 
         engine
-            .apply(validated(&sent_in_flight_limit_spec(2, 1)))
+            .apply(validated(&candidate_in_flight_limit_spec(2, 1)))
             .expect("gen2 candidate.in_flight applies");
 
         let Err(Unplaced::Held(ticket)) = engine.place(&req(MODEL, &members, None)) else {
@@ -1031,7 +1031,7 @@ mod kept_send {
             .expect("unleased power_of_two");
         assert!(p_if.held.guard().is_none() && p_if.decode.is_none() && p_if.routing_key.is_none());
         reload_engine
-            .apply(validated(&sent_in_flight_limit_spec(2, 4)))
+            .apply(validated(&candidate_in_flight_limit_spec(2, 4)))
             .expect("gen2 candidate.in_flight applies");
         let placed_if = Placed::try_from(p_if).expect("single");
         assert!(matches!(placed_if.engine.as_deref(), Some(Kept::Engine(_))));

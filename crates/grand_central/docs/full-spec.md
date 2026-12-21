@@ -1,7 +1,7 @@
 # The full policy spec in one file
 
 **Main reads this target spec but for the keys and names below; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits`, `has-capacity.refusal`, and the load-limit names `request.prompt_tokens` and `request.max_output_tokens`.**
+**Unread on main: `has-capacity.limits`, `has-capacity.refusal`, the load-limit names `request.prompt_tokens` and `request.max_output_tokens`, and `candidate.in_flight` in a `decode` load limit.**
 
 The page shows every key of the target spec at once, as one annotated file.
 Each key is shown with its default, and a comment says what the key is for.

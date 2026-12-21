@@ -98,7 +98,7 @@ fn sent_requests_without_scheduler_tracks_sends_and_steers_has_capacity() {
 }
 
 #[test]
-fn sent_in_flight_without_scheduler_tracks_worker_load_and_reopens_on_guard_drop() {
+fn candidate_in_flight_without_scheduler_tracks_worker_load_and_reopens_on_guard_drop() {
     let doc = cap_spec(json!({
         "load_limits": {
             "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
