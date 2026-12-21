@@ -5568,6 +5568,7 @@ impl ClipResizeScratch {
             return Ok(false);
         };
         if slot_idx >= self.slots.len() {
+            self.slots.try_reserve(slot_idx + 1 - self.slots.len())?;
             self.slots.resize_with(slot_idx + 1, Vec::new);
         }
         let slot = &mut self.slots[slot_idx];
@@ -14215,6 +14216,27 @@ mod tests {
         scratch.drop_slots_from(0);
         assert!(scratch.slots.is_empty());
         assert_eq!(scratch.mid.capacity(), 0);
+    }
+
+    #[test]
+    fn clip_resize_scratch_outer_slot_reserve_refusal_keeps_scratch_intact() {
+        let kernels = ClipBicubic::pil(2, (32, 24), (16, 16)).expect("pil");
+        let good = vec![9_u8; 32 * 24 * 3];
+        let fresh = kernels.resize(32, 24, &good).expect("fresh");
+        let mut scratch = ClipResizeScratch::default();
+        assert!(scratch.resize_slot(&kernels, 32, 24, &good, 0).unwrap());
+        assert_eq!(scratch.slots.len(), 1);
+        assert!(
+            scratch
+                .resize_slot(&kernels, 32, 24, &good, usize::MAX / 2)
+                .is_err(),
+            "unmet outer slot reservation must return Err"
+        );
+        assert_eq!(scratch.slots.len(), 1);
+        assert_eq!(scratch.slot(0), fresh.as_slice());
+        assert!(scratch.resize_slot(&kernels, 32, 24, &good, 1).unwrap());
+        assert_eq!(scratch.slots.len(), 2);
+        assert_eq!(scratch.slot(1), fresh.as_slice());
     }
 
     #[test]
