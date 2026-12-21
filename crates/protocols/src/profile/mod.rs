@@ -621,6 +621,71 @@ impl ProviderProfile {
             ProviderProfile::OpenAi => validate_openai_chat(req),
         }
     }
+
+    #[cfg(feature = "axum")]
+    #[inline(never)]
+    pub(crate) fn normalize_non_generic_chat(self, req: &mut ChatCompletionRequest) {
+        match self {
+            ProviderProfile::Generic | ProviderProfile::OpenAi => {
+                strip_foreign_chat_extensions(req, self);
+            }
+            ProviderProfile::Kimi => normalize_kimi_chat(req),
+            ProviderProfile::DeepSeek => normalize_deepseek_chat(req),
+            ProviderProfile::Minimax => normalize_minimax_chat(req),
+            ProviderProfile::Zai => normalize_zai_chat(req),
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn is_valid_non_generic_chat(self, req: &ChatCompletionRequest) -> bool {
+        match self {
+            ProviderProfile::Generic => reject_root(req).is_ok(),
+            ProviderProfile::Kimi => validate_kimi_chat(req).is_ok(),
+            ProviderProfile::Minimax => validate_minimax_chat(req).is_ok(),
+            ProviderProfile::Zai => validate_zai_chat(req).is_ok(),
+            ProviderProfile::DeepSeek => validate_deepseek_chat(req).is_ok(),
+            ProviderProfile::OpenAi => validate_openai_chat(req).is_ok(),
+        }
+    }
+}
+
+/// Single-pass `Generic` normalization and `root`-role check: strips any foreign
+/// message extensions and reports whether any message uses the MiniMax-only `root` role.
+#[cfg(feature = "axum")]
+#[inline]
+pub(crate) fn normalize_generic_chat_and_check_root(req: &mut ChatCompletionRequest) -> bool {
+    let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
+    let mut has_root = false;
+    let mut tail = req.messages.as_mut_slice();
+    while let Some((first, rest)) = tail.split_first_mut() {
+        let populated = if let ChatMessage::User { ext, .. } = first {
+            !ext.is_empty()
+        } else if let ChatMessage::System { ext, .. } = first {
+            !ext.is_empty()
+        } else {
+            match first {
+                ChatMessage::Assistant { ext, .. } => !ext.is_empty(),
+                ChatMessage::Developer { ext, .. } => !ext.is_empty(),
+                ChatMessage::Root { .. } => {
+                    has_root = true;
+                    false
+                }
+                ChatMessage::Tool { .. }
+                | ChatMessage::Function { .. }
+                | ChatMessage::User { .. }
+                | ChatMessage::System { .. } => false,
+            }
+        };
+        if populated {
+            drop_foreign_chat_extensions(&req.model, ProviderProfile::Generic, first, rest);
+            if !has_root {
+                has_root = rest.iter().any(|m| matches!(m, ChatMessage::Root { .. }));
+            }
+            return has_root;
+        }
+        tail = rest;
+    }
+    has_root
 }
 
 const ALL_CHAT_EXTENSIONS_ARE_KIMI: () = {

@@ -2462,3 +2462,158 @@ fn chat_cross_parameter_rules_ordering_tool_choice_and_profiles() {
         "invalid_thinking_override"
     );
 }
+
+#[cfg(feature = "axum")]
+#[test]
+fn chat_normalize_and_validate_single_pass_generic_and_field_parity() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use openai_protocol::validated::ValidatedJson;
+    use tokio::runtime::Builder;
+
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let extract = |body: &Value| {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            req,
+            &(),
+        ))
+    };
+
+    // Populated valid optional fields (including 18-entry logit_bias exercising HashSet branch).
+    let mut big_bias = serde_json::Map::new();
+    for i in 0..18 {
+        big_bias.insert(i.to_string(), json!(0.5));
+    }
+    let populated = json!({
+        "model": "m",
+        "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+        "frequency_penalty": -1.5,
+        "presence_penalty": 1.5,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": -1,
+        "min_p": 0.05,
+        "repetition_penalty": 1.1,
+        "max_tokens": 64,
+        "max_completion_tokens": 128,
+        "min_tokens": 4,
+        "n": 2,
+        "logprobs": true,
+        "top_logprobs": 5,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "verbosity": "medium",
+        "stop": ["END", "STOP"],
+        "logit_bias": Value::Object(big_bias)
+    });
+    assert!(extract(&populated).is_ok());
+
+    // Foreign extension beside root message under Generic: extension stripped, root still refused.
+    let tool =
+        json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    for msgs in [
+        json!([{"role": "system", "content": "s", "tools": tool}, {"role": "root", "content": "r"}]),
+        json!([{"role": "root", "content": "r"}, {"role": "system", "content": "s", "tools": tool}]),
+    ] {
+        let body = json!({"model": "m", "messages": msgs});
+        assert!(extract(&body).is_err());
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.normalize();
+        assert_eq!(
+            req.validate().unwrap_err().field_errors()["__all__"][0].code,
+            "invalid_role"
+        );
+    }
+
+    // Foreign extension alone under Generic is stripped and accepted.
+    let stripped = extract(&json!({
+        "model": "m",
+        "messages": [{"role": "system", "content": "s", "tools": tool}, {"role": "user", "content": "hi"}]
+    }))
+    .expect("foreign extension stripped on Generic")
+    .0;
+    assert_eq!(
+        serde_json::to_value(&stripped.messages[0])
+            .unwrap()
+            .get("tools"),
+        None
+    );
+
+    // Invalid field error takes precedence over root-role cross-parameter error.
+    let both = json!({
+        "model": "m",
+        "messages": [{"role": "root", "content": "r"}],
+        "temperature": 99.0
+    });
+    assert!(extract(&both).is_err());
+    let mut both_req: ChatCompletionRequest = serde_json::from_value(both).unwrap();
+    both_req.normalize();
+    let errs = both_req.validate().unwrap_err();
+    assert!(errs.field_errors().contains_key("temperature"));
+    assert!(!errs.field_errors().contains_key("__all__"));
+
+    // Spot-check invalid scalar & custom fields hit the exact cold error collector.
+    for (field, patch) in [
+        ("frequency_penalty", json!({"frequency_penalty": 3.0})),
+        ("presence_penalty", json!({"presence_penalty": -3.0})),
+        ("temperature", json!({"temperature": -0.1})),
+        ("top_p", json!({"top_p": 0.0})),
+        ("top_k", json!({"top_k": 0})),
+        ("min_p", json!({"min_p": 1.5})),
+        ("repetition_penalty", json!({"repetition_penalty": 2.5})),
+        ("max_tokens", json!({"max_tokens": 0})),
+        ("max_completion_tokens", json!({"max_completion_tokens": 0})),
+        ("n", json!({"n": 0})),
+        (
+            "top_logprobs",
+            json!({"logprobs": true, "top_logprobs": 21}),
+        ),
+        ("verbosity", json!({"verbosity": "loud"})),
+        ("stop", json!({"stop": ""})),
+        ("logit_bias", json!({"logit_bias": {"01": 1.0, "1": 2.0}})),
+        ("logit_bias", json!({"logit_bias": {"abc": 1.0}})),
+        ("logit_bias", json!({"logit_bias": {"1": 101.0}})),
+    ] {
+        let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        for (k, v) in patch.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        assert!(extract(&body).is_err(), "ValidatedJson must refuse {field}");
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        req.normalize();
+        assert!(
+            req.validate()
+                .unwrap_err()
+                .field_errors()
+                .contains_key(field),
+            "validate must name {field}"
+        );
+    }
+
+    // All five vendor profiles accept valid requests through normalize_and_validate.
+    for (model, msgs) in [
+        ("gpt-4o", json!([{"role": "user", "content": "hi"}])),
+        (
+            "kimi-k3",
+            json!([{"role": "system", "content": "", "tools": tool}, {"role": "user", "content": "hi"}]),
+        ),
+        (
+            "MiniMax-M3",
+            json!([{"role": "root", "content": "r"}, {"role": "user", "content": "hi"}]),
+        ),
+        ("glm-5.3-flash", json!([{"role": "user", "content": "hi"}])),
+        (
+            "deepseek-v4-pro",
+            json!([{"role": "user", "content": "hi"}]),
+        ),
+    ] {
+        assert!(
+            extract(&json!({"model": model, "messages": msgs})).is_ok(),
+            "vendor profile {model} must accept valid request"
+        );
+    }
+}
