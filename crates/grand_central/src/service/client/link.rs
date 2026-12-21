@@ -1,6 +1,11 @@
 use std::{
+    any::Any,
     collections::{hash_map::Entry, BTreeSet, VecDeque},
+    iter::once,
+    mem,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::Arc,
+    thread::panicking,
     time::Duration,
 };
 
@@ -23,7 +28,7 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::admission::put_out::Mark,
+        framework::{admission::put_out::Mark, contained},
         in_process::{overlap::ToldBlockSizes, DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
@@ -204,6 +209,12 @@ impl Link {
         self.shared.stands()
     }
 
+    /// The open session's non-zero sequence number, incremented on each dial; `None` while no
+    /// session stands.
+    pub fn session(&self) -> Option<u64> {
+        self.shared.standing_session().map(|(session, _)| session)
+    }
+
     /// Why the last session ended: the first cause, with its whole status (a clean end is an `OK`
     /// status naming the stream).
     pub fn ended(&self) -> Option<Arc<Error>> {
@@ -287,7 +298,9 @@ impl Link {
         request: DecideRequest,
         budget: Duration,
     ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
-        self.ask_cut(request, 0, budget, &mut false).await
+        self.ask_cut(request, 0, budget, &mut false)
+            .await
+            .map(|(decision, encode, _)| (decision, encode))
     }
 
     pub(crate) async fn ask_cut(
@@ -296,7 +309,7 @@ impl Link {
         left_out: usize,
         budget: Duration,
         queued: &mut bool,
-    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+    ) -> Result<(Decision, Option<EncodePlaced>, u64), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
             Err(_) if !self.stands() => return Err(DecisionUnavailable::Ended),
@@ -304,12 +317,13 @@ impl Link {
         };
         let deadline = Instant::now().checked_add(budget);
         let pending = self.shared.begin(request, deadline, cut + left_out)?;
+        let session = pending.session;
         *queued = true;
         if budget.is_zero() {
             return Err(DecisionUnavailable::Late);
         }
         match pending.wait().await? {
-            Answer::Decision(decision, encode) => Ok((decision, encode)),
+            Answer::Decision(decision, encode) => Ok((decision, encode, session)),
             Answer::Busy(busy) => Err(DecisionUnavailable::Busy(busy)),
         }
     }
@@ -321,7 +335,7 @@ impl Link {
         (budget, keep): (Duration, Duration),
         kept: &mut Option<Kept>,
         queued: &mut bool,
-    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+    ) -> Result<(Decision, Option<EncodePlaced>, u64), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
             Err(_) if !self.stands() => return Err(DecisionUnavailable::Ended),
@@ -330,10 +344,11 @@ impl Link {
         let now = Instant::now();
         let (registered, cut) = (now.checked_add(keep), cut + left_out);
         let mut pending = self.shared.begin_kept(request, registered, cut)?;
+        let session = pending.session;
         *queued = true;
         let answer = pending.answered_by(now.checked_add(budget)).await;
         match answer {
-            Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode)),
+            Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode, session)),
             Ok(Ok(Answer::Busy(busy))) => Err(DecisionUnavailable::Busy(busy)),
             Ok(Err(_)) => Err(DecisionUnavailable::Ended),
             Err(_) => {
@@ -509,6 +524,75 @@ struct State {
     roomless: BTreeSet<u64>,
 }
 
+/// Waiters marked under `Shared::state`, notified on drop or [`Self::flush`]: made before the
+/// guard, so the lock is released first.
+#[derive(Debug, Default)]
+pub(super) struct Wakes {
+    one: Option<Arc<Waiter>>,
+    many: Vec<Arc<Waiter>>,
+}
+
+impl Wakes {
+    fn mark(&mut self, waiter: &Arc<Waiter>) -> bool {
+        if !waiter.mark_turned() {
+            return false;
+        }
+        let waiter = Arc::clone(waiter);
+        if self.one.is_none() {
+            self.one = Some(waiter);
+        } else {
+            self.many.push(waiter);
+        }
+        true
+    }
+
+    pub(super) fn notify_if(turned: bool, waiter: &Waiter) {
+        if turned {
+            if panicking() {
+                contained(|| waiter.notify());
+            } else {
+                waiter.notify();
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn flush(&mut self) -> Option<Box<dyn Any + Send>> {
+        if self.one.is_some() {
+            self.flush_cold()
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    fn flush_cold(&mut self) -> Option<Box<dyn Any + Send>> {
+        let one = self.one.take()?;
+        let many = mem::take(&mut self.many);
+        let mut first = None;
+        for waiter in once(one).chain(many) {
+            catching(&mut first, || waiter.notify());
+        }
+        first
+    }
+
+    #[cold]
+    fn notify_cold(&mut self) {
+        if let Some(panic) = self.flush_cold() {
+            resume_unwind(panic);
+        }
+    }
+}
+
+impl Drop for Wakes {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.one.is_some() {
+            self.notify_cold();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Filed {
     waiter: Arc<Waiter>,
@@ -542,9 +626,9 @@ impl State {
     }
 
     /// Returns `false` where [`TURNS`] are kept already: the reader then ends the session.
-    fn turn(&mut self, id: u64, now: Instant) -> bool {
+    fn turn(&mut self, id: u64, now: Instant, wakes: &mut Wakes) -> bool {
         if let Some(filed) = self.tickets.get_mut(&id) {
-            filed.turned |= !filed.waiter.turned();
+            filed.turned |= !wakes.mark(&filed.waiter);
             return true;
         }
         if self.gone.contains(&id) {
@@ -561,16 +645,16 @@ impl State {
     }
 
     /// Lowest ticket first, as a new leader holds no ticket until asked.
-    fn asks_again(&mut self) {
+    fn asks_again(&mut self, wakes: &mut Wakes) {
         let mut tickets: Vec<_> = self.tickets.iter_mut().collect();
         tickets.sort_unstable_by_key(|(id, _)| **id);
         for (_, filed) in tickets {
-            filed.turned |= !filed.waiter.turned();
+            filed.turned |= !wakes.mark(&filed.waiter);
         }
         self.roomless.clear();
     }
 
-    fn files(&mut self, id: u64, waiter: &Arc<Waiter>) {
+    fn files(&mut self, id: u64, waiter: &Arc<Waiter>) -> bool {
         let early = self.turned.iter().position(|(turn, _)| *turn == id);
         if let Some(early) = early {
             self.turned.swap_remove(early);
@@ -580,19 +664,17 @@ impl State {
             turned: false,
         };
         let before = self.tickets.insert(id, filed);
-        if early.is_some() || before.is_some_and(|before| before.turned) {
-            waiter.turned();
-        }
+        (early.is_some() || before.is_some_and(|before| before.turned)) && waiter.mark_turned()
     }
 
-    fn has_room(&mut self) {
+    fn has_room(&mut self, wakes: &mut Wakes) {
         let mut room = self.open.as_ref().map_or(0, |open| open.credit);
         while room > 0 {
             let Some(id) = self.roomless.pop_first() else {
                 return;
             };
-            let notify = |filed: &Filed| filed.waiter.turned();
-            room -= u32::from(self.tickets.get(&id).is_some_and(notify));
+            let mark = |filed: &Filed| wakes.mark(&filed.waiter);
+            room -= u32::from(self.tickets.get(&id).is_some_and(mark));
         }
     }
 
@@ -797,6 +879,44 @@ struct Open {
     _stop: watch::Sender<()>,
 }
 
+impl Open {
+    /// Drops each waking handle under its own catch, containing secondary or unwinding panics and
+    /// resuming the first. A waker panic still stops Tokio from waking later slots on the same
+    /// `watch`, so containment prevents an abort rather than waking every waiter.
+    pub(super) fn drop_contained(self) {
+        let Self {
+            stub,
+            reports,
+            unread,
+            requests,
+            credit: _,
+            pending,
+            _stop: stop,
+        } = self;
+        let mut first = None;
+        catching(&mut first, move || drop(stub));
+        catching(&mut first, move || drop(reports));
+        catching(&mut first, move || drop(unread));
+        catching(&mut first, move || drop(requests));
+        for (_, waiting) in pending {
+            catching(&mut first, move || drop(waiting));
+        }
+        catching(&mut first, move || drop(stop));
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
+    }
+}
+
+/// Keeps the first panic of `f` in `first`; contains the rest, and every panic while unwinding.
+fn catching(first: &mut Option<Box<dyn Any + Send>>, f: impl FnOnce()) {
+    if panicking() || first.is_some() {
+        contained(f);
+    } else {
+        *first = catch_unwind(AssertUnwindSafe(f)).err();
+    }
+}
+
 #[derive(Debug)]
 struct Waiting {
     deadline: Option<Instant>,
@@ -830,9 +950,10 @@ impl Kept {
 
     pub(crate) async fn wait(
         self,
-    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+    ) -> Result<(Decision, Option<EncodePlaced>, u64), DecisionUnavailable> {
+        let session = self.0.session;
         match self.0.wait().await? {
-            Answer::Decision(decision, encode) => Ok((decision, encode)),
+            Answer::Decision(decision, encode) => Ok((decision, encode, session)),
             Answer::Busy(busy) => Err(DecisionUnavailable::Busy(busy)),
         }
     }

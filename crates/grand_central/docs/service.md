@@ -1093,10 +1093,10 @@ The call takes no principal.
   Every catalog takes `match.priority`.
 
 - No frame states a request's estimated uncached tokens.
-  The controller takes the estimate itself, where it decides a single request's frame.
-  It is the frame's prompt less the blocks that the deepest holder of its own list holds, by its own index of cache events.
+  The controller estimates them when deciding a single, pair or encode frame.
+  It subtracts the deepest cached prefix in its cache-event index (for pairs and `epd`, over the prefill list).
 
-- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on a `single` binding, and refuses it on a `pd-pair` or an `epd` binding by the field's path.
+- So the controller takes a [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) on `single`, `pd-pair` and `epd` bindings, and still refuses `override: allowed` beside it.
   The same section says what else it refuses there, and what a gateway that decides by itself estimates.
 
 - The controller pushes such a spec too.
