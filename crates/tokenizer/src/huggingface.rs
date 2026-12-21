@@ -49,9 +49,10 @@ use crate::{
     decode_activity::note_prefix_mismatch,
     encode_path::{self, EncodePath},
     encoders::{
-        deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header,
-        ends_with_generation_header_spans, glm53, inkling2, marks, tool_results_in_call_order,
-        truthy, PromptSegment, RendererProfile, TemplateAnswers,
+        deepseek_v32, deepseek_v4,
+        deepseek_v41::{self, SpanRender},
+        ends_with_generation_header, ends_with_generation_header_spans, glm53, inkling2, marks,
+        tool_results_in_call_order, truthy, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
@@ -4242,8 +4243,11 @@ impl HuggingFaceTokenizer {
             effort_table,
             assistant_prefix.map_or(0, str::len),
         )? {
-            Ok(rendered) => rendered,
-            Err(messages) => {
+            SpanRender::Direct {
+                spans,
+                continued_final_message,
+            } => (spans, continued_final_message),
+            SpanRender::Fallback(messages) => {
                 return self.apply_marked_with_encoding(messages, params, assistant_prefix, &[])
             }
         };
@@ -4506,8 +4510,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             }
             Renderer::DeepseekV41(table) => {
                 match apply_deepseek_v41_spans(Cow::Borrowed(messages), &params, table, 0)? {
-                    Ok((spans, _)) => Ok(spans.into_text()),
-                    Err(msgs) => self
+                    SpanRender::Direct { spans, .. } => Ok(spans.into_text()),
+                    SpanRender::Fallback(msgs) => self
                         .render_marked(msgs, params)
                         .map(|(marked, _)| marks::strip(&marked).into_owned()),
                 }
@@ -5065,15 +5069,16 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
     }
 }
 
-/// Whether the conversation ends on an assistant message: the one shape the
-/// native encoders write no generation header for (closed with EOS, or
-/// continued).
+/// Whether the conversation ends on an assistant message after stripping client
+/// marks: the one shape the native encoders write no generation header for
+/// (closed with EOS, or continued).
 fn final_message_is_assistant(messages: &[serde_json::Value]) -> bool {
-    messages
-        .last()
-        .and_then(|m| m.get("role"))
-        .and_then(|r| r.as_str())
-        == Some("assistant")
+    messages.last().is_some_and(|last| {
+        marks::without_marks(std::slice::from_ref(last))[0]
+            .get("role")
+            .and_then(|r| r.as_str())
+            == Some("assistant")
+    })
 }
 
 /// Whether a render continues its final message natively: asked to, and the
@@ -5086,11 +5091,10 @@ fn continues_final_assistant_message(
     params.continue_final_message && final_message_is_assistant(messages)
 }
 
-/// Resolves DeepSeek V4.1 request parameters (`response_format`,
-/// `reasoning_effort`, thinking mode, and `drop_thinking`). Non-image requests
-/// take `apply_deepseek_v41_spans` (`render_spans` applies
-/// `continue_final_message` directly without mutating messages); image and
-/// `content_blocks` requests fall back to `apply_deepseek_v41`.
+/// Resolves DeepSeek V4.1 request parameters (`reasoning_effort`, thinking
+/// mode, and `drop_thinking`) without cloning `response_format`. Non-image
+/// requests take `apply_deepseek_v41_spans`; image and `content_blocks`
+/// requests fall back to `apply_deepseek_v41`.
 ///
 /// `continue_final_message` with a trailing assistant message is the
 /// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
@@ -5135,11 +5139,7 @@ fn continues_final_assistant_message(
 fn resolve_deepseek_v41_request(
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
-) -> Result<(
-    Option<serde_json::Value>,
-    deepseek_v32::ThinkingMode,
-    deepseek_v41::EncodeParams,
-)> {
+) -> Result<(deepseek_v32::ThinkingMode, deepseek_v41::EncodeParams)> {
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path, see `apply_deepseek_v4`); the request's tools
@@ -5149,7 +5149,6 @@ fn resolve_deepseek_v41_request(
     // tools on that same message, or, without tools, on a system message at
     // the very start, as DeepSeek's API renders it; the output constraint
     // still enforces it.
-    let response_format = deepseek_response_format(params, true);
 
     let effort_kwarg = params
         .template_kwargs
@@ -5201,7 +5200,7 @@ fn resolve_deepseek_v41_request(
         reasoning_effort,
         effort_table,
     };
-    Ok((response_format, thinking_mode, encode_params))
+    Ok((thinking_mode, encode_params))
 }
 
 fn apply_deepseek_v41(
@@ -5209,23 +5208,23 @@ fn apply_deepseek_v41(
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
 ) -> Result<crate::encoders::PromptScratchHold> {
-    let (response_format, thinking_mode, encode_params) =
-        resolve_deepseek_v41_request(params, effort_table)?;
+    let (thinking_mode, encode_params) = resolve_deepseek_v41_request(params, effort_table)?;
     if continues_final_assistant_message(&messages, params) {
-        if let Some(obj) = messages
-            .to_mut()
-            .last_mut()
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            obj.insert("wo_eos".into(), serde_json::Value::Bool(true));
+        if let Some(last) = messages.to_mut().last_mut() {
+            if let Cow::Owned(mut stripped) = marks::without_marks(std::slice::from_ref(last)) {
+                *last = stripped.swap_remove(0);
+            }
+            if let Some(obj) = last.as_object_mut() {
+                obj.insert("wo_eos".into(), serde_json::Value::Bool(true));
+            }
         }
     }
     deepseek_v41::render_messages(
         messages,
         params.tools,
-        response_format,
+        deepseek_response_format(params, true),
         thinking_mode,
-        &encode_params,
+        encode_params,
     )
     .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }
@@ -5235,15 +5234,14 @@ fn apply_deepseek_v41_spans<'a>(
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
     prefix_reserve: usize,
-) -> Result<deepseek_v41::SpanRender<'a>> {
-    let (response_format, thinking_mode, encode_params) =
-        resolve_deepseek_v41_request(params, effort_table)?;
+) -> Result<SpanRender<'a>> {
+    let (thinking_mode, encode_params) = resolve_deepseek_v41_request(params, effort_table)?;
     deepseek_v41::render_spans(
         messages,
         params.tools,
-        response_format,
+        || deepseek_response_format(params, true),
         thinking_mode,
-        &encode_params,
+        encode_params,
         params.continue_final_message,
         prefix_reserve,
     )

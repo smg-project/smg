@@ -49,8 +49,8 @@ use super::{
 // every `use` in this block; the version's own constants follow the imports).
 use super::{
     deepseek_common::{
-        mark_grounding_tokens, PromptScratchHold, ASSISTANT, ASSISTANT_SP_TOKEN, BOS, DSML, EOS,
-        LATEST_REMINDER, THINKING_END, THINKING_START, USER, USER_SP_TOKEN,
+        mark_grounding_tokens, PromptScratchHold, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER,
+        THINKING_END, THINKING_START, USER,
     },
     marks::{self, control, PromptSink, SpanPrompt},
 };
@@ -72,7 +72,6 @@ pub const IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
 /// token of its own (the spelling typed in text is refused, see
 /// `validate_no_image_sp_tokens`).
 const IMAGE: &str = control!("<｜deepseek_image｜>");
-const SYSTEM_SP_TOKEN: &str = "<｜System｜>";
 const SYSTEM: &str = control!("<｜System｜>");
 /// V4.1's DSML dialect: a leading space on the block name and on both tags
 /// (V4 uses bare `tool_calls`/`invoke`/`parameter`).
@@ -285,11 +284,6 @@ fn push_grounding_text<S: PromptSink>(prompt: &mut S, text: &str) {
     }
 }
 
-#[inline]
-fn is_text_part_type(ty: &str) -> bool {
-    matches!(ty, "text" | "input_text" | "output_text")
-}
-
 /// Conservative pre-render guard: true for any message carrying `content_blocks`,
 /// a non-text `content` array part, or a marked array key/part key that could
 /// yield an `IMAGE` token after mark-stripping and `process_image_messages`.
@@ -307,7 +301,8 @@ fn may_carry_image(messages: &[Value]) -> bool {
                             return true;
                         }
                         if pk == "type" {
-                            is_text = pv.as_str().is_some_and(is_text_part_type);
+                            is_text =
+                                matches!(pv.as_str(), Some("text" | "input_text" | "output_text"));
                         }
                     }
                     !is_text
@@ -464,7 +459,12 @@ fn flatten_content_parts_owned(parts: &mut [Value]) -> Result<Value, DsEncodingE
     if parts.is_empty() {
         return Ok(Value::String(String::new()));
     }
-    if parts.len() == 1 && is_text_part_type(text(&parts[0], "type")) {
+    if parts.len() == 1
+        && matches!(
+            text(&parts[0], "type"),
+            "text" | "input_text" | "output_text"
+        )
+    {
         if contains_image_placeholder(text(&parts[0], "text")) {
             return Err(DsEncodingError::PlaceholderInText);
         }
@@ -568,7 +568,7 @@ fn flatten_content_parts(parts: &[Value]) -> Result<String, DsEncodingError> {
     let mut texts: Vec<&str> = Vec::with_capacity(parts.len());
     for part in parts {
         match text(part, "type") {
-            ty if is_text_part_type(ty) => {
+            "text" | "input_text" | "output_text" => {
                 let s = text(part, "text");
                 if contains_image_placeholder(s) {
                     return Err(DsEncodingError::PlaceholderInText);
@@ -801,9 +801,13 @@ fn render_assistant<S: PromptSink>(
     }
     push_grounding_text(prompt, turn.content);
     if let Some(tool_calls) = &turn.tool_calls {
-        let mut hold = PromptScratchHold::take();
-        push_tool_calls_block(hold.buf(), tool_calls);
-        prompt.push_marked(&hold);
+        if let Some(buf) = prompt.marked_buf() {
+            push_tool_calls_block(buf, tool_calls);
+        } else {
+            let mut hold = PromptScratchHold::take();
+            push_tool_calls_block(hold.buf(), tool_calls);
+            prompt.push_marked(&hold);
+        }
     }
     if !turn.wo_eos() && !suppress_eos {
         prompt.push_control(EOS);
@@ -915,10 +919,12 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(Cow::Borrowed(messages), None, None, thinking_mode, params)
+    render_messages(Cow::Borrowed(messages), None, None, thinking_mode, *params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
+/// Shared V4.1 renderer for both marked-string and direct-span sinks.
+/// Request strings lose any mark a client wrote into them first.
 fn render_into<S: PromptSink>(
     mut messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
@@ -1069,17 +1075,19 @@ fn base_span_capacity(
     prefix_reserve: usize,
 ) -> (usize, usize) {
     const TURN_CONTROLS: usize = 3;
-    const TURN_BYTES: usize =
-        USER_SP_TOKEN.len() + ASSISTANT_SP_TOKEN.len() + THINKING_END_TOKEN.len();
+    let turn_bytes =
+        marks::unmark(USER).len() + marks::unmark(ASSISTANT).len() + THINKING_END_TOKEN.len();
     let effort_prefix =
         usize::from(!messages.is_empty() && thinking_mode == ThinkingMode::Thinking);
     let content_bytes = messages.iter().fold(0usize, |acc, m| {
         acc.saturating_add(text(m, "content").len())
-            .saturating_add(TURN_BYTES)
+            .saturating_add(turn_bytes)
     });
     let bytes = prefix_reserve
         .saturating_add(usize::from(add_bos) * BOS_TOKEN.len())
-        .saturating_add(effort_prefix * (SYSTEM_SP_TOKEN.len() + REASONING_EFFORT_TEMPLATE.len()))
+        .saturating_add(
+            effort_prefix * (marks::unmark(SYSTEM).len() + REASONING_EFFORT_TEMPLATE.len()),
+        )
         .saturating_add(content_bytes);
     let controls = usize::from(add_bos)
         .saturating_add(effort_prefix)
@@ -1087,19 +1095,14 @@ fn base_span_capacity(
     (bytes, controls)
 }
 
-/// [`encode_messages`] with the renderer's own control tokens marked (see
-/// `marks`), used by [`encode_messages`], the image/`content_blocks` fallback,
-/// and scratch-buffer tests.
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "borrows `params` as `encode_messages` does"
-)]
+/// [`encode_messages`] with the renderer's own control tokens marked (see `marks`).
+/// Request strings lose any mark a client wrote into them first.
 pub(crate) fn render_messages(
     messages: Cow<'_, [Value]>,
     request_tools: Option<&[Value]>,
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
-    params: &EncodeParams,
+    params: EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
     let mut scratch = PromptScratchHold::take();
     render_into(
@@ -1107,58 +1110,63 @@ pub(crate) fn render_messages(
         request_tools,
         request_response_format,
         thinking_mode,
-        *params,
+        params,
         false,
         |_| scratch.buf(),
     )?;
     Ok(scratch)
 }
 
-/// Outcome of [`render_spans`]: direct `(SpanPrompt, continued_final_message)`,
+/// Outcome of [`render_spans`]: direct spans with `continued_final_message`,
 /// or the unconsumed `messages` handed back for the marked fallback.
-pub(crate) type SpanRender<'a> = Result<(SpanPrompt, bool), Cow<'a, [Value]>>;
+pub(crate) enum SpanRender<'a> {
+    Direct {
+        spans: SpanPrompt,
+        continued_final_message: bool,
+    },
+    Fallback(Cow<'a, [Value]>),
+}
 
-/// Direct-span counterpart of [`render_messages`]: returns `Ok(Err(messages))`
-/// when `may_carry_image` requires the marked fallback, otherwise emits plain
-/// prompt text, control-token byte ranges, and `continued_final_message` in one
-/// pass without `marks::flatten`.
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "borrows `params` as `encode_messages` does"
-)]
+/// Direct-span counterpart of [`render_messages`]: returns [`SpanRender::Fallback`]
+/// when `may_carry_image` requires the marked fallback (without invoking
+/// `request_response_format`), otherwise emits plain prompt text, control-token
+/// byte ranges, and `continued_final_message` in one pass without `marks::flatten`.
 pub(crate) fn render_spans<'a>(
     messages: Cow<'a, [Value]>,
     request_tools: Option<&[Value]>,
-    request_response_format: Option<Value>,
+    request_response_format: impl FnOnce() -> Option<Value>,
     thinking_mode: ThinkingMode,
-    params: &EncodeParams,
+    params: EncodeParams,
     continue_final_message: bool,
     prefix_reserve: usize,
 ) -> Result<SpanRender<'a>, DsEncodingError> {
     if may_carry_image(&messages) {
-        return Ok(Err(messages));
+        return Ok(SpanRender::Fallback(messages));
     }
     #[cfg(test)]
     tests::V41_SPAN_CALLS.with(|c| c.set(c.get() + 1));
-    let (spans, continued) = render_into(
+    let (spans, continued_final_message) = render_into(
         messages,
         request_tools,
-        request_response_format,
+        request_response_format(),
         thinking_mode,
-        *params,
+        params,
         continue_final_message,
         |full| {
-            let (bytes, ctrls) = base_span_capacity(
+            let (b, c) = base_span_capacity(
                 full,
                 thinking_mode,
                 params.add_default_bos_token,
                 prefix_reserve,
             );
-            SpanPrompt::with_capacity(bytes, ctrls)
+            SpanPrompt::with_capacity(b, c)
         },
     )?;
     debug_assert!(!marks::has_marks(spans.text()));
-    Ok(Ok((spans, continued)))
+    Ok(SpanRender::Direct {
+        spans,
+        continued_final_message,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,23 +1194,33 @@ pub(crate) mod tests {
         response_format: Option<Value>,
         mode: ThinkingMode,
         p: EncodeParams,
+        continue_final_message: bool,
         prefix_reserve: usize,
     ) -> SpanPrompt {
         let v_before = v41_span_calls();
         let d_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
         let f_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
-        let (spans, continued) = render_spans(
+        let SpanRender::Direct {
+            spans,
+            continued_final_message: continued,
+        } = render_spans(
             Cow::Borrowed(msgs),
             tools,
-            response_format.clone(),
+            || response_format.clone(),
             mode,
-            &p,
-            false,
+            p,
+            continue_final_message,
             prefix_reserve,
         )
         .unwrap_or_else(|e| panic!("{label}: render_spans failed: {e}"))
-        .unwrap_or_else(|_| panic!("{label}: render_spans unexpectedly fell back"));
-        assert!(!continued, "{label}: continue_final_message was false");
+        else {
+            panic!("{label}: render_spans unexpectedly fell back");
+        };
+        let want_continued = continue_final_message
+            && marks::without_marks(msgs)
+                .last()
+                .is_some_and(|m| text(m, "role") == "assistant");
+        assert_eq!(continued, want_continued, "{label}: continued mismatch");
         assert_eq!(v41_span_calls() - v_before, 1, "{label}: V41_SPAN_CALLS");
         assert_eq!(
             marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - d_before,
@@ -1215,7 +1233,16 @@ pub(crate) mod tests {
             "{label}: render_spans must not call flatten"
         );
 
-        let marked = render_messages(Cow::Borrowed(msgs), tools, response_format, mode, &p)
+        let ref_msgs = if want_continued {
+            let mut stripped = marks::without_marks(msgs).into_owned();
+            if let Some(obj) = stripped.last_mut().and_then(Value::as_object_mut) {
+                obj.insert("wo_eos".into(), json!(true));
+            }
+            Cow::Owned(stripped)
+        } else {
+            Cow::Borrowed(msgs)
+        };
+        let marked = render_messages(ref_msgs, tools, response_format, mode, p)
             .unwrap_or_else(|e| panic!("{label}: render_messages failed: {e}"));
         let (flat_text, flat_controls) = marks::flatten(&marked).expect(label);
         assert_eq!(spans.text(), flat_text, "{label}: text mismatch");
@@ -1256,6 +1283,7 @@ pub(crate) mod tests {
             None,
             ThinkingMode::Chat,
             p_def,
+            false,
             0,
         );
         assert_eq!(
@@ -1269,6 +1297,7 @@ pub(crate) mod tests {
             None,
             ThinkingMode::Chat,
             p_no_bos,
+            false,
             0,
         );
         assert!(s_none.text().is_empty() && s_none.controls().is_empty());
@@ -1286,6 +1315,7 @@ pub(crate) mod tests {
                 None,
                 ThinkingMode::Thinking,
                 p_def,
+                false,
                 0,
             );
         }
@@ -1304,6 +1334,7 @@ pub(crate) mod tests {
             None,
             ThinkingMode::Chat,
             p_def,
+            false,
             0,
         );
         for (lbl, fallback_msgs) in [
@@ -1359,17 +1390,28 @@ pub(crate) mod tests {
             ),
         ] {
             assert!(may_carry_image(&fallback_msgs), "{lbl} must fall back");
+            let mut rf_called = false;
             let direct = render_spans(
                 Cow::Borrowed(&fallback_msgs),
                 None,
-                None,
+                || {
+                    rf_called = true;
+                    None
+                },
                 ThinkingMode::Chat,
-                &p_def,
+                p_def,
                 false,
                 0,
             )
             .unwrap_or_else(|e| panic!("{lbl}: {e}"));
-            assert!(direct.is_err(), "{lbl}: render_spans must decline");
+            assert!(
+                matches!(direct, SpanRender::Fallback(_)),
+                "{lbl}: render_spans must decline"
+            );
+            assert!(
+                !rf_called,
+                "{lbl}: fallback must not resolve response_format"
+            );
         }
 
         let look = "<｜User｜>\u{FDD0}</think>\u{FDD1}<｜ref｜>a<｜/ref｜>";
@@ -1387,7 +1429,7 @@ pub(crate) mod tests {
             json!({
                 "role": "assistant",
                 "reasoning_content": format!("plan <｜box｜>1<｜/box｜> {look}"),
-                "content": format!("ans <｜ref｜>x<｜/ref｜> {look}"),
+                "content": format!("reply <｜ref｜>x<｜/ref｜> {look}"),
                 "tool_calls": [{
                     "id": "c1",
                     "type": "function",
@@ -1419,17 +1461,25 @@ pub(crate) mod tests {
                     Some(rf.clone()),
                     mode,
                     ep,
+                    false,
                     32,
                 );
                 let act_lbl = format!("action_tail mode={mode:?} drop={drop_thinking}");
                 let s_act = assert_v41_spans_match_flatten(
                     &act_lbl,
-                    &rich[..5],
+                    &rich[4..5],
                     Some(&tools),
                     None,
                     mode,
                     ep,
+                    false,
                     0,
+                );
+                let last_span = s_act.controls().last().expect("action tail control");
+                assert_eq!(
+                    &s_act.text()[last_span.clone()],
+                    "<｜action｜>",
+                    "{act_lbl}: final control must spell action token"
                 );
                 assert!(
                     super::super::ends_with_generation_header_spans(s_act.text(), s_act.controls()),
@@ -1445,6 +1495,7 @@ pub(crate) mod tests {
             None,
             ThinkingMode::Chat,
             p_def,
+            false,
             usize::MAX - 1,
         );
         assert!(sat.text().ends_with("</think>"));
@@ -1454,17 +1505,18 @@ pub(crate) mod tests {
     fn render_spans_base_capacity_honours_prefix_and_saturates() {
         let p_def = params(None);
         let msgs = [user("Hello")];
-        let (mut spans, _) = render_spans(
+        let SpanRender::Direct { mut spans, .. } = render_spans(
             Cow::Borrowed(&msgs),
             None,
-            None,
+            || None,
             ThinkingMode::Chat,
-            &p_def,
+            p_def,
             false,
             32,
         )
-        .unwrap()
-        .unwrap();
+        .unwrap() else {
+            panic!("plain user turn must take direct spans");
+        };
         let ptr_before = spans.text().as_ptr();
         let cap_before = spans.text_capacity();
         spans.push_str(&"p".repeat(32));
@@ -1480,11 +1532,11 @@ pub(crate) mod tests {
         );
         let (think_b, think_c) = base_span_capacity(&msgs, ThinkingMode::Thinking, true, 0);
         let expected_think_b = BOS_TOKEN.len()
-            + SYSTEM_SP_TOKEN.len()
+            + marks::unmark(SYSTEM).len()
             + REASONING_EFFORT_TEMPLATE.len()
             + "Hello".len()
-            + USER_SP_TOKEN.len()
-            + ASSISTANT_SP_TOKEN.len()
+            + marks::unmark(USER).len()
+            + marks::unmark(ASSISTANT).len()
             + THINKING_END_TOKEN.len();
         assert_eq!((think_b, think_c), (expected_think_b, 5));
 
@@ -1492,17 +1544,21 @@ pub(crate) mod tests {
             reasoning_effort: Some(ReasoningEffort::Max),
             ..p_def
         };
-        let (mut s_think, _) = render_spans(
+        let SpanRender::Direct {
+            spans: mut s_think, ..
+        } = render_spans(
             Cow::Borrowed(&msgs),
             None,
-            None,
+            || None,
             ThinkingMode::Thinking,
-            &p_max,
+            p_max,
             false,
             32,
         )
         .unwrap()
-        .unwrap();
+        else {
+            panic!("plain thinking user turn must take direct spans");
+        };
         let tp0 = s_think.text().as_ptr();
         let tc0 = s_think.text_capacity();
         s_think.push_str(&"p".repeat(32));
@@ -1538,6 +1594,7 @@ pub(crate) mod tests {
         let v_before = v41_span_calls();
         let (mut c_dev, mut c_tool, mut c_rem, mut c_task, mut c_rf, mut c_req_t, mut c_msg_t) =
             (0usize, 0, 0, 0, 0, 0, 0);
+        let mut c_cont_after_tool = 0usize;
         let mut c_part = [0usize; 3];
         for case in 0..500usize {
             let mut msgs = Vec::new();
@@ -1596,6 +1653,9 @@ pub(crate) mod tests {
                     msgs.push(
                         json!({"role": "tool", "tool_call_id": "c1", "content": pick(&mut rng)}),
                     );
+                    if case % 6 == 0 {
+                        msgs.push(json!({"role": "assistant", "content": pick(&mut rng)}));
+                    }
                 }
             }
             if case % 9 == 0 {
@@ -1621,7 +1681,14 @@ pub(crate) mod tests {
                 reasoning_effort: None,
                 effort_table: EffortTable::Rescaled,
             };
-            let lbl = format!("gen case={case} mode={mode:?}");
+            let cont = case % 5 == 0;
+            if cont
+                && msgs.iter().any(|m| text(m, "role") == "tool")
+                && msgs.last().is_some_and(|m| text(m, "role") == "assistant")
+            {
+                c_cont_after_tool += 1;
+            }
+            let lbl = format!("gen case={case} mode={mode:?} cont={cont}");
             assert_v41_spans_match_flatten(
                 &lbl,
                 &msgs,
@@ -1629,6 +1696,7 @@ pub(crate) mod tests {
                 rf,
                 mode,
                 ep,
+                cont,
                 (case % 5) * 16,
             );
         }
@@ -1636,6 +1704,7 @@ pub(crate) mod tests {
         assert!(
             c_dev > 0
                 && c_tool > 0
+                && c_cont_after_tool > 0
                 && c_rem > 0
                 && c_task > 0
                 && c_rf > 0
@@ -2732,7 +2801,7 @@ pub(crate) mod tests {
             tools,
             None,
             ThinkingMode::Chat,
-            &params(None),
+            params(None),
         )
         .unwrap()
         .to_owned()

@@ -3,12 +3,7 @@
 //! form of a prompt such a renderer hands its backend: control tokens the
 //! renderer wrote, and plain text in which the same spellings stay text.
 
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    fmt,
-    ops::{Deref, Range},
-};
+use std::{borrow::Cow, collections::HashMap, fmt, ops::Deref};
 
 use serde_json::Value;
 
@@ -369,24 +364,22 @@ pub(crate) fn ends_with_generation_header(marked: &str) -> bool {
 /// Span counterpart of [`ends_with_generation_header`]: checks that the last
 /// contiguous control spans at `text.len()` are `ASSISTANT` + think opener/closer
 /// (optionally followed by the `"action"` task token).
-pub(crate) fn ends_with_generation_header_spans(text: &str, controls: &[Range<usize>]) -> bool {
-    let Some(last) = controls.last() else {
+pub(crate) fn ends_with_generation_header_spans(
+    text: &str,
+    controls: &[std::ops::Range<usize>],
+) -> bool {
+    let Some(last) = controls.last().filter(|span| span.end == text.len()) else {
         return false;
     };
-    if last.end != text.len() {
-        return false;
-    }
     let action = deepseek_common::task_sp_token("action").map(marks::unmark);
     let (rest_end, rest) = if action.is_some_and(|a| &text[last.clone()] == a) {
         (last.start, &controls[..controls.len() - 1])
     } else {
         (text.len(), controls)
     };
-    if rest.len() < 2 {
+    let [.., prev, think] = rest else {
         return false;
-    }
-    let prev = &rest[rest.len() - 2];
-    let think = &rest[rest.len() - 1];
+    };
     think.end == rest_end
         && prev.end == think.start
         && &text[prev.clone()] == deepseek_common::ASSISTANT_SP_TOKEN
