@@ -411,7 +411,7 @@ impl Engine {
         let mut firsts = pools
             .first
             .open(&pools.table, &scratch.marks, &mut scratch.firsts);
-        let prefill_fold = || self.row_tests[usize::from(prefill_index)];
+        let prefill_fold = || self.fold_at(usize::from(prefill_index));
         let placed = self.places_side(entry, prefill_index, PairSide::Prefill, &prefill_facts);
         let mut prefill_full = false;
         let mut prefill = if placed {
@@ -715,7 +715,7 @@ impl Engine {
                 // the prefill side carries its own. The side's pick
                 // stands under the prefill's trace below, so it names
                 // no best row of its own.
-                let fold = self.row_tests[usize::from(decode_index)];
+                let fold = self.fold_at(usize::from(decode_index));
                 run_profile_joined(
                     decode_profile,
                     decode_index,
@@ -1164,7 +1164,7 @@ impl Engine {
             undecided()
         };
         if !placed {
-            let fold = self.row_tests[usize::from(index)];
+            let fold = self.fold_at(usize::from(index));
             run_side::<false, true>(
                 profile,
                 index,

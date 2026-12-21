@@ -1,10 +1,12 @@
-use std::{ops::Deref, slice::Iter};
+use std::{ops::Deref, slice::Iter, sync::atomic::Ordering};
 
-use super::{Engine, Filter, Profile};
+use super::{Arc, AtomicBool, Engine, Filter, Profile, RowTests};
 
-/// Per-profile stage metadata: `(hard_count, filter_count, interleaved_indices, non_unit_shares)`.
+type Fences = Box<[Arc<AtomicBool>]>;
+
+/// Per-profile stage metadata: `(hard_count, filter_count, interleaved_indices, non_unit_shares, fences)`.
 #[derive(Debug)]
-pub(super) struct StagePlan(u32, u32, Option<Box<[u32]>>, Option<Box<[f32]>>);
+pub(super) struct StagePlan(u32, u32, Option<Box<[u32]>>, Option<Box<[f32]>>, Fences);
 
 impl StagePlan {
     pub(super) fn of(profile: &Profile) -> Self {
@@ -36,7 +38,11 @@ impl StagePlan {
             let n = if t > 0.0 { 1.0 / t } else { 1.0 };
             s.iter().map(|w| w.weight * n).collect()
         });
-        Self(hard as u32, len as u32, split, shares)
+        let fences: Fences = s
+            .iter()
+            .filter_map(|w| w.scorer.retirement_flag())
+            .collect();
+        Self(hard as u32, len as u32, split, shares, fences)
     }
 
     #[cfg(feature = "in-process")]
@@ -44,8 +50,19 @@ impl StagePlan {
         let a = self.3.as_deref().unwrap_or(&[]);
         let b = o.3.as_deref().unwrap_or(&[]);
         (self.0, self.1, &self.2, self.3.is_some()) == (o.0, o.1, &o.2, o.3.is_some())
+            && self.4.len() == o.4.len()
             && a.len() == b.len()
             && a.iter().zip(b).all(|(&x, &y)| x.to_bits() == y.to_bits())
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(super) fn share_fences(&mut self, other: &Self) {
+        self.4.clone_from(&other.4);
+    }
+
+    #[inline(always)]
+    pub(super) fn has_retired(&self) -> bool {
+        self.4.iter().any(|flag| flag.load(Ordering::Acquire))
     }
 }
 
@@ -77,6 +94,10 @@ impl<'a> Planned<'a> {
     /// True when no scorer exists or a sole scorer has unit share (`combine` handles empty first).
     pub(super) const fn sole_unit(self) -> bool {
         self.1 .3.is_none()
+    }
+    #[inline(always)]
+    pub(super) fn has_retired(self) -> bool {
+        self.1.has_retired()
     }
     #[inline(always)]
     pub(super) fn filter_parts(self) -> FilterParts<'a> {
@@ -134,5 +155,10 @@ impl Engine {
             .get(at)
             .unwrap_or_else(|| plan_at(&self.plans, at));
         Planned::new(&self.profiles[at], plan)
+    }
+    #[inline(always)]
+    pub(super) fn fold_at(&self, at: usize) -> Option<RowTests> {
+        let rows = self.row_tests[at]?;
+        (!self.plans[at].has_retired()).then_some(rows)
     }
 }

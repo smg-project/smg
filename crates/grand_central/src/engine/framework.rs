@@ -7,7 +7,10 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     ops::{Deref, Range},
-    sync::{atomic::AtomicU64, Arc},
+    sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Arc,
+    },
 };
 
 use rustc_hash::FxHashMap;
@@ -408,6 +411,14 @@ pub trait Scorer: Lifecycle + Debug {
     fn reads_session_pins(&self) -> bool {
         false
     }
+
+    /// Shared flag set while a retirement fence stands on this scorer; read once at build.
+    fn retirement_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    /// Drop rows fenced as retired from `kept` in place, allocating nothing.
+    fn retain_unretired(&self, _candidates: &[Candidate], _kept: &mut Vec<u32>) {}
 }
 
 /// Two counts over the survivors a picker's narrowing reordered, not a list
@@ -2491,6 +2502,19 @@ fn only(classes: &[u32]) -> Option<u32> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn retain_unretired(
+    profile: Planned<'_>,
+    candidates: &[Candidate],
+    buf: &mut Buffers,
+) -> Option<&'static str> {
+    profile.scorers.iter().find_map(|w| {
+        w.scorer.retain_unretired(candidates, &mut buf.kept);
+        buf.is_empty().then(|| w.scorer.name())
+    })
+}
+
 fn filter(
     profile: Planned<'_>,
     facts: &RequestFacts<'_>,
@@ -2569,6 +2593,11 @@ fn filter(
         buf.retain(|i| vision_fits(facts, &candidates[i as usize]));
         if buf.is_empty() {
             return Some(VISION);
+        }
+    }
+    if profile.has_retired() {
+        if let Some(stage) = retain_unretired(profile, candidates, buf) {
+            return Some(vetoed::emptied(stage, profile, facts, cx, buf, set));
         }
     }
     let (hard, soft) = match profile.filter_parts() {
@@ -3752,7 +3781,7 @@ fn whole_pass(
     by_rank: bool,
 ) -> Decision {
     let at = usize::from(index);
-    let (profile, rows) = (|| engine.planned_at(index), engine.row_tests[at]);
+    let (profile, rows) = (|| engine.planned_at(index), engine.fold_at(at));
     set.fold = rows;
     let candidates = set.candidates;
     let led = match rows {
@@ -7376,6 +7405,7 @@ impl Engine {
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
+            self.plans[at].share_fences(&standing.plans[stood]);
             self.born[at] = standing.born[stood];
         }
     }
@@ -10048,7 +10078,7 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         let candidates = set.candidates;
-        let set = set.folded(self.row_tests[usize::from(index)]);
+        let set = set.folded(self.fold_at(usize::from(index)));
         let buf = &mut scratch.single;
         let mut all_vetoed = false;
         let planned = self.planned_at(index);
@@ -10261,7 +10291,7 @@ impl Engine {
         debug_assert!(!WHOLE || set.plain(), "a side's set is not the whole pool");
         let buf = &mut scratch.single;
         let candidates = set.candidates;
-        let fold = self.row_tests[usize::from(index)];
+        let fold = self.fold_at(usize::from(index));
         let folded = if WHOLE {
             fold.and_then(|tests| leads(tests, facts, candidates, cx, buf))
                 .is_some_and(|tests| {

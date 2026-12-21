@@ -3,9 +3,13 @@ use std::sync::atomic::{self, AtomicU32};
 pub(crate) use super::lent_ring::tests::InOrder;
 use super::*;
 use crate::{
+    document::spec::{AppliedSpec, PolicySpec},
     engine::{
+        decision::{Decision, LiftedVeto},
+        framework::PoolRows,
         view,
-        view::{fold_block, Health, Identity},
+        view::{fold_block, Constraints, Health, Identity},
+        Engine, Scratch,
     },
     stages::retired_workers::RETIRED_WORKER_TTL,
     tracking::prefix_predictor,
@@ -1612,4 +1616,301 @@ fn ordered_pool_beside_shared_pools_walks_past_draw_bound_foreign_misses() {
     expected.sort_by(|a, b| b.0.total_cmp(&a.0));
     let expected: Vec<u32> = expected.into_iter().map(|(_, i)| i).collect();
     assert_eq!(kept, expected);
+}
+
+fn preset_applied(name: &str) -> AppliedSpec {
+    let mut document = PolicySpec::preset(name).expect("a preset of this build");
+    document.generation = 1;
+    AppliedSpec::validate(&document).expect("the preset validates")
+}
+
+fn target_ids(decision: &Decision) -> Vec<WorkerId> {
+    decision
+        .pick()
+        .map(|pick| pick.targets.iter().map(|t| t.id).collect())
+        .unwrap_or_default()
+}
+
+fn decide_pool(
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    rows: &[Candidate],
+    engines: view::Engines<'_>,
+    epoch: u64,
+) -> Decision {
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        membership_epoch: epoch,
+        engines,
+        ..PoolFacts::default()
+    };
+    engine.decide(
+        facts,
+        &pool,
+        rows,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    )
+}
+
+struct SliceRows<'a>(&'a [Candidate]);
+
+impl PoolRows for SliceRows<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn read(&self, place: u32) -> Option<Candidate> {
+        self.0.get(place as usize).copied()
+    }
+
+    fn place_of(&self, id: WorkerId) -> Option<u32> {
+        self.0
+            .iter()
+            .position(|row| row.id == id)
+            .map(|at| at as u32)
+    }
+
+    fn generation(&self) -> u64 {
+        1
+    }
+}
+
+#[test]
+fn a_retired_worker_in_a_stale_list_is_never_returned_as_primary_or_alternate() {
+    let applied = preset_applied("consistent_hashing");
+    let engine = applied.engine();
+    let rows: Vec<Candidate> = (0..2).map(|i| candidate(i, 0)).collect();
+    let initial = decide_pool(engine, &keyed(7), &rows, view::Engines::default(), 1);
+    let initial_ids = target_ids(&initial);
+    assert_eq!(initial_ids.len(), 2);
+    let retired = initial_ids[0];
+    let live = initial_ids[1];
+
+    engine.on_membership(&Membership::Removed(retired));
+    for key in 1..=32u64 {
+        let decision = decide_pool(engine, &keyed(key), &rows, view::Engines::default(), 1);
+        assert_eq!(
+            target_ids(&decision),
+            [live],
+            "key {key}: retired {retired:?} must not appear as primary or alternate"
+        );
+    }
+
+    let mut overloaded = rows.clone();
+    let live_at = overloaded
+        .iter()
+        .position(|row| row.id == live)
+        .expect("live worker");
+    overloaded[live_at].health.overloaded = true;
+    let keyless = RequestFacts {
+        model: "m",
+        seed: 3,
+        ..RequestFacts::default()
+    };
+    let steered = decide_pool(engine, &keyless, &overloaded, view::Engines::default(), 1);
+    let pick = steered.pick().expect("live worker survives overload lift");
+    assert_eq!(target_ids(&steered), [live]);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+    let keyed_over = decide_pool(engine, &keyed(7), &overloaded, view::Engines::default(), 1);
+    let keyed_pick = keyed_over.pick().expect("keyed request picks live worker");
+    assert_eq!(target_ids(&keyed_over), [live]);
+    assert_eq!(keyed_pick.trace.lifted, LiftedVeto::Overload);
+
+    engine.on_membership(&Membership::Removed(live));
+    for slice in [&rows[..], &rows[..1]] {
+        let shed = decide_pool(engine, &keyed(7), slice, view::Engines::default(), 1);
+        assert!(
+            shed.pick().is_none(),
+            "all-retired stale list must shed, got {:?}",
+            target_ids(&shed)
+        );
+    }
+
+    engine.on_membership(&Membership::Added(retired));
+    engine.on_membership(&Membership::Added(live));
+    let restored = decide_pool(engine, &keyed(7), &rows, view::Engines::default(), 1);
+    assert_eq!(target_ids(&restored), initial_ids);
+
+    engine.on_membership(&Membership::Snapshot(&[live]));
+    let after_snapshot = decide_pool(engine, &keyed(7), &rows, view::Engines::default(), 1);
+    assert_eq!(target_ids(&after_snapshot), [live]);
+
+    engine.on_membership(&Membership::Added(retired));
+    engine.on_membership(&Membership::Replaced {
+        old: retired,
+        new: WorkerId(9_999),
+    });
+    let after_replace = decide_pool(engine, &keyed(7), &rows, view::Engines::default(), 1);
+    assert_eq!(target_ids(&after_replace), [live]);
+
+    let prefixed = preset_applied("prefix_hash");
+    let hashes = [11u64, 22, 33, 44];
+    let before = decide_pool(
+        prefixed.engine(),
+        &hashed(&hashes),
+        &rows,
+        view::Engines::default(),
+        1,
+    );
+    let prefix_retired = target_ids(&before)[0];
+    let prefix_live = target_ids(&before)[1];
+    prefixed
+        .engine()
+        .on_membership(&Membership::Removed(prefix_retired));
+    let after_prefix = decide_pool(
+        prefixed.engine(),
+        &hashed(&hashes),
+        &rows,
+        view::Engines::default(),
+        1,
+    );
+    assert_eq!(target_ids(&after_prefix), [prefix_live]);
+}
+
+#[test]
+fn a_retired_worker_is_excluded_across_pool_scoped_and_shared_ring_paths() {
+    let applied = preset_applied("consistent_hashing");
+    let engine = applied.engine();
+    let pool_a: Vec<Candidate> = (0..2).map(|i| candidate(i, 0)).collect();
+    let pool_b: Vec<Candidate> = (0..2)
+        .map(|i| Candidate {
+            position: i,
+            id: WorkerId(2_000 + u64::from(i)),
+            key: 2_000 + i,
+            ..candidate(i, 0)
+        })
+        .collect();
+    let places = [0u32, 1];
+    let ends = [1u32, 2];
+    let eng_a = view::Engines::new(0, &places, &ends);
+    let eng_b = view::Engines::new(1, &places, &ends);
+    let eng_c = view::Engines::new(2, &places, &ends);
+
+    let owner_a = target_ids(&decide_pool(engine, &keyed(11), &pool_a, eng_a, 1))[0];
+    let live_a = pool_a
+        .iter()
+        .find(|row| row.id != owner_a)
+        .expect("live in pool A")
+        .id;
+    let owner_row = pool_a
+        .iter()
+        .copied()
+        .find(|row| row.id == owner_a)
+        .expect("owner in pool A");
+    let overlap_c = vec![
+        Candidate {
+            position: 0,
+            ..owner_row
+        },
+        Candidate {
+            position: 1,
+            id: WorkerId(3_000),
+            key: 3_000,
+            ..candidate(1, 0)
+        },
+    ];
+    let _ = decide_pool(engine, &keyed(11), &pool_b, eng_b, 1);
+    let _ = decide_pool(engine, &keyed(11), &overlap_c, eng_c, 1);
+
+    engine.on_membership(&Membership::Removed(owner_a));
+
+    for key in 1..=32u64 {
+        let scoped = decide_pool(engine, &keyed(key), &pool_a, eng_a, 1);
+        let fallback = decide_pool(engine, &keyed(key), &pool_a, view::Engines::default(), 1);
+        assert_eq!(target_ids(&scoped), [live_a], "pool-scoped key {key}");
+        assert_eq!(target_ids(&fallback), [live_a], "fallback key {key}");
+
+        let disjoint = decide_pool(engine, &keyed(key), &pool_b, eng_b, 1);
+        let disjoint_ids = target_ids(&disjoint);
+        assert_eq!(disjoint_ids.len(), 2, "pool B key {key}");
+        assert!(disjoint_ids
+            .iter()
+            .all(|id| pool_b.iter().any(|row| row.id == *id)));
+    }
+
+    let shared = decide_pool(engine, &keyed(11), &overlap_c, eng_c, 1);
+    assert_eq!(target_ids(&shared), [overlap_c[1].id]);
+    let three: Vec<Candidate> = (0..3).map(|i| candidate(i, 0)).collect();
+    let (p3, e3) = ([0u32, 1, 2], [1u32, 2, 3]);
+    let eng3 = view::Engines::new(3, &p3, &e3);
+    let scoped3 = decide_pool(engine, &keyed(19), &three, eng3, 2);
+    let fallback3 = decide_pool(engine, &keyed(19), &three, view::Engines::default(), 2);
+    let ids3 = target_ids(&scoped3);
+    assert_eq!(ids3, target_ids(&fallback3));
+    assert_eq!(ids3.len(), 2);
+    assert!(!ids3.contains(&owner_a));
+}
+
+#[test]
+fn a_retired_worker_is_excluded_on_lent_ring_and_keyed_paths() {
+    let applied = preset_applied("consistent_hashing");
+    let engine = applied.engine();
+    let rows = addressed(2);
+    let full_ring = reaches(&[0, 1]);
+    let shrunk_ring = reaches(&[1]);
+    let empty_ring = reaches(&[]);
+    let retired = rows[0].id;
+    let live = rows[1].id;
+
+    engine.on_membership(&Membership::Removed(retired));
+    let slice = SliceRows(&rows);
+    for ring in [&full_ring, &shrunk_ring, &empty_ring] {
+        for pos in [0u64, 1, 7] {
+            let at = [pos];
+            let facts = lent(ring, &at);
+            if let Some(keyed_decision) =
+                engine.decide_keyed(&facts, &slice, &Constraints::default())
+            {
+                assert_eq!(target_ids(&keyed_decision), [live]);
+            }
+            let decision = decide_pool(engine, &facts, &rows, view::Engines::default(), 1);
+            assert_eq!(
+                target_ids(&decision),
+                [live],
+                "{ring:?} at {pos}: retired {retired:?} must not be returned"
+            );
+        }
+    }
+}
+
+#[test]
+fn retired_fence_has_live_trims_admitted_back_and_clears_fenced_after_ttl() {
+    let t0 = Instant::now();
+    let mut fence = RetiredWorkers::default();
+    assert!(!fence.has_live(t0));
+    fence.retire(WorkerId(1), t0);
+    fence.retire(WorkerId(2), t0 + RETIRED_WORKER_TTL / 2);
+    assert!(fence.has_live(t0 + RETIRED_WORKER_TTL));
+    fence.admit(WorkerId(2));
+    assert!(
+        !fence.has_live(t0 + RETIRED_WORKER_TTL),
+        "admitting the newer entry exposes the expired older entry"
+    );
+    assert!(fence.has_live(t0 + RETIRED_WORKER_TTL / 2));
+    fence.admit(WorkerId(1));
+    assert!(!fence.has_live(t0));
+
+    let scorer = ConsistentHash::new(None);
+    let rows: Vec<Candidate> = (0..2).map(|i| candidate(i, 0)).collect();
+    scorer.on_membership(&Membership::Removed(rows[0].id));
+    assert!(scorer.fenced.load(atomic::Ordering::Acquire));
+    let mut kept = vec![0u32, 1];
+    scorer.retain_unretired(&rows, &mut kept);
+    assert_eq!(kept, [1]);
+
+    let expired = Instant::now().checked_sub(RETIRED_WORKER_TTL * 2);
+    if let Some(past) = expired {
+        let mut ring = scorer.ring.write();
+        ring.fence = RetiredWorkers::default();
+        ring.fence.retire(rows[0].id, past);
+        drop(ring);
+        scorer.fenced.store(true, atomic::Ordering::Release);
+        let mut kept = vec![0u32, 1];
+        scorer.retain_unretired(&rows, &mut kept);
+        assert_eq!(kept, [0, 1]);
+        assert!(!scorer.fenced.load(atomic::Ordering::Acquire));
+        assert!(!scorer.ring().fence.is_empty());
+    }
 }

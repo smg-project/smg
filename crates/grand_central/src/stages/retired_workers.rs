@@ -33,8 +33,21 @@ impl RetiredWorkers {
             .is_some_and(|&at| now.saturating_duration_since(at) < RETIRED_WORKER_TTL)
     }
 
+    pub(crate) fn has_live(&self, now: Instant) -> bool {
+        let unexpired =
+            |&(_, at): &(_, Instant)| now.saturating_duration_since(at) < RETIRED_WORKER_TTL;
+        !self.fenced.is_empty() && self.retired.back().is_some_and(unexpired)
+    }
+
     pub(crate) fn admit(&mut self, id: WorkerId) {
         self.fenced.remove(&id);
+        while self
+            .retired
+            .back()
+            .is_some_and(|(k, at)| self.fenced.get(k) != Some(at))
+        {
+            self.retired.pop_back();
+        }
     }
 
     pub(crate) fn expire(&mut self, now: Instant) {
