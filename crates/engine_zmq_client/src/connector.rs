@@ -2048,6 +2048,27 @@ impl<P: EngineProtocol> Client<P> {
         Some((load, received_at))
     }
 
+    /// Latest load and receipt time for every reported engine, read under one routing lock and
+    /// sorted by engine index.
+    pub fn engine_load_observations(&self) -> Vec<(u32, EngineLoad, std::time::Instant)> {
+        let routing = self.inner.routing.lock();
+        let mut out = Vec::with_capacity(routing.load.len());
+        for (&index, &received) in &routing.load {
+            let mut load = received.load;
+            if routing
+                .ranks
+                .get(&index)
+                .is_some_and(|r| r.idle == Idle::Confirmed)
+            {
+                load.active_kv_usage = Some(0.0);
+            }
+            out.push((index, load, received.received_at));
+        }
+        drop(routing);
+        out.sort_unstable_by_key(|(index, _, _)| *index);
+        out
+    }
+
     /// Latest reported load, receipt time, sample age, and measurement instant (`None` if cold).
     pub fn engine_load_sample(&self, index: u32, aging: IdleAging) -> Option<EngineLoadSample> {
         let routing = self.inner.routing.lock();

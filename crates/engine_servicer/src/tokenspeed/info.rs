@@ -186,7 +186,13 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         .shared
         .running_window(state.model.max_running_requests);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
-    let mut snapshot = client.get_loads_by_rank();
+    let observed = client.rank_loads_by_rank();
+    let waiting_by_rank: Vec<_> = observed
+        .loads
+        .iter()
+        .map(|row| (row.snapshot.dp_rank, row.waiting_uncached_tokens))
+        .collect();
+    let mut snapshot = observed.into_worker_load_response();
     let now = std::time::Instant::now();
     for load in &mut snapshot.loads {
         if let Some(sampled_at) = load.sampled_at {
@@ -199,9 +205,10 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         &ranks,
         dp_rank,
         |load, figures| {
-            let waiting = client
-                .engine_load_by_rank(load.dp_rank as u32)
-                .and_then(|load| load.num_waiting_uncached_tokens);
+            let waiting = waiting_by_rank
+                .iter()
+                .find_map(|&(rank, tokens)| (rank == load.dp_rank).then_some(tokens))
+                .flatten();
             reported_entry(state, load, figures, max_running_requests, waiting)
         },
         |dp_rank, max_total_num_tokens| {
