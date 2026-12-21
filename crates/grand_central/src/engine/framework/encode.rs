@@ -437,11 +437,19 @@ fn reads_entries(demands: Demands) -> bool {
     demands.runtime != 0 || demands.references != References::None
 }
 
-fn encode_gap(encode: &EncodePool<'_>, wanted: &Wanted<'_>, any_member: bool) -> &'static str {
+fn encode_gap(
+    encode: &EncodePool<'_>,
+    wanted: &Wanted<'_>,
+    any_member: bool,
+    retired: &super::ActiveFences,
+) -> &'static str {
     if any_member {
         return ENCODERS;
     }
-    let rows = || encode.encoders.iter().zip(encode.facts).enumerate();
+    let rows = || {
+        let both = encode.encoders.iter().zip(encode.facts).enumerate();
+        both.filter(|(_, (r, _))| !retired.contains(r.id))
+    };
     let but_vision = |(at, (row, of)): (usize, (&Candidate, &EncoderFacts))| {
         of.class != 0 && wanted.references(at, *of) && wanted.on_wire(at, row)
     };
@@ -453,7 +461,7 @@ fn encode_gap(encode: &EncodePool<'_>, wanted: &Wanted<'_>, any_member: bool) ->
     {
         return EC_COMPATIBLE;
     }
-    if !encode.encoders.is_empty() && wanted.names_media() {
+    if rows().next().is_some() && wanted.names_media() {
         return ENCODE_MEDIA;
     }
     ENCODERS
@@ -751,16 +759,18 @@ impl Engine {
         let mut key_cx = encode_cx;
         let mut held_off = false;
         let retired = profile.active_fences();
+        let takes =
+            |at, row: &Candidate, of| !retired.contains(row.id) && wanted.takes(at, row, of);
         let open = |cx: &Constraints<'_>, row: &Candidate| {
             let hard = profile.hard_filters();
-            !retired.contains(row.id) && hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
+            hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
         if needs {
             let any_member = side.encoders.read(
                 encode.encoders,
                 encode.facts,
                 encode_cx.places,
-                |at, row, of| wanted.takes(at, row, of),
+                takes,
                 |row| open(encode_cx, row),
             );
             if let Some(places) = encode_cx.places {
@@ -768,7 +778,7 @@ impl Engine {
                 let named = at_places.peek().is_some();
                 held_off = any_member
                     && named
-                    && !at_places.any(|(at, row, of)| of.class != 0 && wanted.takes(at, row, *of));
+                    && !at_places.any(|(at, row, of)| of.class != 0 && takes(at, row, *of));
                 unplaced = Constraints {
                     places: None,
                     ..*encode_cx
@@ -778,7 +788,7 @@ impl Engine {
             if !side.encoders.any_open() && !held_off {
                 let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted);
                 let Some(stage) = veto else {
-                    *room = gap(encode_gap(&encode, &wanted, any_member));
+                    *room = gap(encode_gap(&encode, &wanted, any_member, &retired));
                     return;
                 };
                 if vetoed != AllVetoed::Steer {
@@ -794,11 +804,11 @@ impl Engine {
                     encode.encoders,
                     encode.facts,
                     encode_cx.places,
-                    |at, row, of| wanted.takes(at, row, of),
+                    takes,
                     |row| open(&lifted, row),
                 );
                 if !opened {
-                    *room = gap(encode_gap(&encode, &wanted, any_member));
+                    *room = gap(encode_gap(&encode, &wanted, any_member, &retired));
                     return;
                 }
                 steered = Constraints {

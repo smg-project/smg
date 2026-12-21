@@ -18,10 +18,7 @@ use crate::{
         prefix_hash::{prefix_key, HeadRule, Prefix},
         standard_filters,
     },
-    stages::{
-        lifecycle::Lifecycle,
-        retired_workers::{RetiredFence, RetiredWorkers},
-    },
+    stages::{lifecycle::Lifecycle, retired_workers::RetiredFence},
     tracking::lease::Membership,
     Draw,
 };
@@ -97,7 +94,7 @@ pub struct Ring {
     /// `entries` calls `rebuild_buckets`.
     buckets: Vec<u32>,
     bucket_shift: u8,
-    fence: RetiredWorkers,
+    fence: Arc<RetiredFence>,
     shown: Vec<(u32, bool)>,
     shown_epoch: u64,
     shown_by: Vec<u32>,
@@ -255,10 +252,10 @@ impl Ring {
         now: Instant,
     ) -> usize {
         self.fence.expire(now);
-        let fence = &self.fence;
+        let live = self.fence.snap_at(now);
         let fresh: Vec<(WorkerId, u32)> = members
             .into_iter()
-            .filter(|&(id, _)| !fence.holds(id))
+            .filter(|&(id, _)| !live.as_ref().is_some_and(|l| l.contains(id)))
             .collect();
         self.add_many(fresh)
     }
@@ -350,6 +347,18 @@ impl Ring {
     /// remove it from the ring; `false` when it was not a member.
     pub fn remove(&mut self, id: WorkerId, now: Instant) -> bool {
         self.fence.retire(id, now);
+        self.drop_member(id)
+    }
+
+    fn replace(&mut self, old: WorkerId, new: WorkerId, now: Instant) {
+        self.fence.edit(true, |w| {
+            w.retire(old, now);
+            w.admit(new);
+        });
+        self.drop_member(old);
+    }
+
+    fn drop_member(&mut self, id: WorkerId) -> bool {
         self.forget_shown();
         let Some(gone) = self.index.remove(&id) else {
             return false;
@@ -534,19 +543,26 @@ pub struct ConsistentHash {
     bounded: Option<(f64, u32)>,
     prefix: Option<Prefix>,
     ring: RwLock<Ring>,
-    /// Published under the ring write lock on membership changes; cleared lock-free once expired.
     fence: Arc<RetiredFence>,
 }
 
 impl ConsistentHash {
     pub fn new(bounded: Option<&BoundedLoadParams>) -> Self {
+        let ring = Ring::new();
+        let fence = Arc::clone(&ring.fence);
         Self {
             bounded: bounded
                 .map(|rule| (rule.factor.unwrap_or(1.25), rule.abs_margin.unwrap_or(10))),
             prefix: None,
-            ring: RwLock::new(Ring::new()),
-            fence: Arc::new(RetiredFence::new()),
+            ring: RwLock::new(ring),
+            fence,
         }
+    }
+
+    pub(crate) fn with_fence(mut self, fence: Arc<RetiredFence>) -> Self {
+        self.ring.get_mut().fence = Arc::clone(&fence);
+        self.fence = fence;
+        self
     }
 
     #[cold]
@@ -853,13 +869,11 @@ impl Lifecycle for ConsistentHash {
                 ring.remove(id, now);
             }
             Membership::Replaced { old, new } => {
-                ring.remove(old, now);
-                ring.admit(new);
+                ring.replace(old, new, now);
             }
             Membership::Snapshot(ids) => ring.retain_only(ids, now),
-            Membership::Relabelled(_) | Membership::Resized(_) | Membership::Left { .. } => return,
+            Membership::Relabelled(_) | Membership::Resized(_) | Membership::Left { .. } => {}
         }
-        self.fence.publish(&mut ring.fence, now);
     }
 }
 
@@ -955,7 +969,6 @@ impl Scorer for ConsistentHash {
         let Some((ring, position, _)) = Self::lent(facts) else {
             return 0;
         };
-        let retired = self.fence.live();
         let mut met = [FREE; MAX_TARGETS + DRAW_BOUND as usize];
         let (mut asked, mut kept, mut refused) = (0usize, 0usize, 0u32);
         let (mut ended, mut decided) = (false, false);
@@ -971,7 +984,7 @@ impl Scorer for ConsistentHash {
                 *slot = place;
             }
             asked += 1;
-            if !retired.as_ref().is_some_and(|fence| fence.contains(id)) && keep(place) {
+            if keep(place) {
                 kept += 1;
             } else {
                 refused += 1;

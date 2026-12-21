@@ -368,7 +368,8 @@ fn scorer_of(
         ScoreStage::WarmupSlice(p) => built_scorer(WarmupSlice::new(p, gates)),
         ScoreStage::Bucket(p) => built_scorer(Bucket::new(p)),
         ScoreStage::ConsistentHash(p) => {
-            let ring = ConsistentHash::new(p.bounded_load.as_ref());
+            let fence = Arc::clone(from.retired.get_or_init(Arc::default));
+            let ring = ConsistentHash::new(p.bounded_load.as_ref()).with_fence(fence);
             built_scorer(match p.prefix_tokens {
                 Some(tokens) => ring.keyed_by_prefix(tokens, gates, boundaries),
                 None => ring,

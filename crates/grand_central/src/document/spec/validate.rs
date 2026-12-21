@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use self::{
@@ -39,6 +39,7 @@ use crate::{
     stages::{
         cost_terms::{signal_named, CostTerm},
         registry::{Callers, PluginHold, StageKind, StageRegistry},
+        RetiredFence,
     },
 };
 
@@ -607,6 +608,7 @@ struct StageInputs<'a> {
     catalog: &'a StageRegistry,
     signals: &'a [SignalColumn],
     plugins: &'a BTreeMap<&'a str, NamedHold>,
+    retired: &'a OnceLock<Arc<RetiredFence>>,
 }
 
 struct BindingContext<'a> {
@@ -1654,10 +1656,12 @@ impl PolicySpec {
         let mut by_assignment = Vec::new();
         let mut keyed = Vec::new();
         let mut accounted = Vec::new();
+        let retired = OnceLock::new();
         let from = StageInputs {
             catalog,
             signals: &signal_columns,
             plugins: &plugins,
+            retired: &retired,
         };
         let mut holders = Vec::new();
         let mut rings = Vec::new();

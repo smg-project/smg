@@ -357,3 +357,87 @@ fn retired_encoder_is_excluded_before_availability_overload_steering_and_load_bo
         "retired overloaded encoder must not report Saturated"
     );
 }
+
+#[test]
+fn retired_encoder_does_not_count_toward_class_membership_or_held_places() {
+    use crate::{
+        engine::decision::ShedReason, stages::Lifecycle as _, tracking::lease::Membership,
+    };
+
+    let engine = encoding_by("consistent_hashing");
+    let mut bed = Bed::new();
+    bed.encoders = addressed(2);
+    bed.facts = vec![prepared(1), prepared(2)];
+    bed.prefill_classes = vec![1];
+    bed.keys = vec![Identity::plain(TEXTS[0])];
+    engine.on_membership(&Membership::Removed(bed.encoders[0].id));
+
+    let (decision, _) = bed.decide_with(&engine);
+    let Decision::Shed(shed) = decision else {
+        panic!("retired class-A encoder with live class-B encoder must shed, got {decision:?}");
+    };
+    assert_eq!(shed.reason, ShedReason::NoEndpoints);
+    assert_eq!(
+        shed.emptied_by, "ec-compatible",
+        "retired class-A encoder must not suppress ec-compatible"
+    );
+    assert_eq!(
+        shed.side, None,
+        "ec-compatible gap must stay side-less so named prefill does not report target-worker"
+    );
+
+    let engine_held = encoding_by("consistent_hashing");
+    let mut held_bed = Bed::new();
+    held_bed.encoders = addressed(2);
+    held_bed.facts = vec![prepared(1), prepared(1)];
+    held_bed.prefill_classes = vec![1];
+    held_bed.keys = vec![Identity::plain(TEXTS[0])];
+    engine_held.on_membership(&Membership::Removed(held_bed.encoders[0].id));
+
+    let (facts, pool) = held_bed.asked();
+    let pools = held_bed.pools();
+    let encode = EncodePool {
+        encoders: &held_bed.encoders,
+        facts: &held_bed.facts,
+        prefill_classes: &held_bed.prefill_classes,
+        affinity: &[],
+        signal_cells: None,
+        demands: &[],
+        limit: None,
+    };
+    let items = EncodeItems {
+        keys: &held_bed.keys,
+        one: None,
+        references: false,
+        decode_images: false,
+        ring: None,
+    };
+    let cx = Constraints::default();
+    let places = [0u32];
+    let encode_cx = Constraints {
+        places: Some(&places),
+        ..Constraints::default()
+    };
+    let mut scratch = Scratch::new();
+    let mut placed = EncodePlaced::new();
+    let held_decision = engine_held.decide_encode_pair(
+        &facts,
+        &pool,
+        pools,
+        encode,
+        items,
+        &cx,
+        &cx,
+        &encode_cx,
+        &mut scratch,
+        &mut placed,
+    );
+    let Decision::Shed(held_shed) = held_decision else {
+        panic!("held places naming only a retired encoder must shed, got {held_decision:?}");
+    };
+    assert_eq!(
+        held_shed.emptied_by, "places",
+        "retired encoder at held place must be excluded from held-places check"
+    );
+    assert_eq!(scratch.shed_over, Some(ShedOver::Encoders));
+}

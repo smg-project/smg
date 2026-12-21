@@ -548,13 +548,14 @@ impl Engine {
                     let all = &scratch.firsts;
                     let pairs = |c: &Candidate| classed(all, c.pair_class);
                     let any_pairs = prefills.iter().any(pairs);
+                    let r = prefill_profile.active_fences();
                     let unlifted =
-                        |c: &Candidate| lifted_run.is_none() || sides[0].but_for_the_limit(c);
+                        |c: &Candidate| lifted_run.is_none() || sides[0].but_for_the_limit(&r, c);
                     let (mut routable, mut pair_stands) = (0usize, false);
                     // Routable prefills' classes overwrite the classes with an open partner, which
                     // nothing below reads.
                     scratch.classes.clear();
-                    for c in takes.places().filter(|c| takes.but_for_the_limit(c)) {
+                    for c in takes.places().filter(|c| takes.but_for_the_limit(&r, c)) {
                         routable += 1;
                         if c.pair_class != 0 {
                             scratch.classes.push(c.pair_class);

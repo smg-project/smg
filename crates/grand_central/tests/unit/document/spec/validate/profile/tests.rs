@@ -14,10 +14,12 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
     );
     let catalog = StageRegistry::builtin();
     let entry = &spec.profiles["p"].score[0];
+    let retired = std::sync::OnceLock::new();
     let from = StageInputs {
         catalog: &catalog,
         signals: &[],
         plugins: &BTreeMap::new(),
+        retired: &retired,
     };
     let Scored::Typed(stage) = scored(
         entry,
@@ -81,10 +83,12 @@ fn built_in_stages_read_reports_at_any_age() {
         headroom: 0.0,
         capacity: None,
     });
+    let retired = std::sync::OnceLock::new();
     let from = StageInputs {
         catalog: &catalog,
         signals: &[],
         plugins: &BTreeMap::new(),
+        retired: &retired,
     };
     let Scored::Typed(stage) = scored(
         &spec.profiles["p"].score[0],
@@ -129,10 +133,12 @@ fn built_in_stages_read_reports_at_any_age() {
 fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
     let spec = spec_with_score(r#"{"consistent-hash":{"prefix_tokens":512}}"#);
     let catalog = StageRegistry::builtin();
+    let retired = std::sync::OnceLock::new();
     let from = StageInputs {
         catalog: &catalog,
         signals: &[],
         plugins: &BTreeMap::new(),
+        retired: &retired,
     };
     let Scored::Typed(stage) = scored(
         &spec.profiles["p"].score[0],

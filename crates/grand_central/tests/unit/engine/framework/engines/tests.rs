@@ -1418,3 +1418,48 @@ fn a_ring_under_a_picker_that_narrows_is_its_profiles_run() {
         "{yielded} of 64 owners yield to a row with fewer"
     );
 }
+
+#[test]
+fn consistent_hash_scorers_in_one_spec_share_one_o1_retirement_fence_over_64_workers() {
+    use crate::{
+        document::spec::PolicySpec, engine::view::WorkerId, stages::Lifecycle as _,
+        tracking::lease::Membership,
+    };
+
+    let spec = PolicySpec::epd_presets(
+        "consistent_hashing",
+        "consistent_hashing",
+        "consistent_hashing",
+    )
+    .expect("epd consistent_hashing presets");
+    let engine = spec.validate().expect("epd engine validates");
+    let fences: Vec<_> = engine
+        .profiles
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .filter_map(|w| w.scorer.retirement_fence())
+        .collect();
+    assert!(
+        fences.len() >= 2,
+        "expected multiple consistent-hash scorers, got {}",
+        fences.len()
+    );
+    for fence in &fences[1..] {
+        assert!(
+            std::sync::Arc::ptr_eq(&fences[0], fence),
+            "all consistent-hash scorers in one spec must share one RetiredFence"
+        );
+    }
+
+    for i in 0..96u64 {
+        engine.on_membership(&Membership::Removed(WorkerId(10_000 + i)));
+    }
+    let live = fences[0].live().expect("shared fence is active");
+    for i in 0..96u64 {
+        assert!(live.contains(WorkerId(10_000 + i)), "worker {i} retired");
+    }
+    assert!(
+        !live.contains(WorkerId(99_999)),
+        "unretired worker stays live"
+    );
+}

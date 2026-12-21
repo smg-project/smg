@@ -585,15 +585,7 @@ impl<'a> Half<'a> {
         Self { placed, ..self }
     }
 
-    fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
-        self.stands_in(&self.profile.active_fences(), row, cx)
-    }
-    fn stands_in(
-        &self,
-        r: &super::ActiveFences<'_>,
-        row: &Candidate,
-        cx: &Constraints<'_>,
-    ) -> bool {
+    fn stands(&self, r: &super::ActiveFences, row: &Candidate, cx: &Constraints<'_>) -> bool {
         !r.contains(row.id) && self.hard().all(|f| f.keep(self.facts, row, cx))
     }
 
@@ -629,8 +621,8 @@ impl<'a> Half<'a> {
         hard.all(|f| f.row_wise() && f.scope().is_none())
     }
 
-    pub(super) fn but_for_the_limit(&self, row: &Candidate) -> bool {
-        self.limit_aside().stands(row, self.cx)
+    pub(super) fn but_for_the_limit(&self, r: &super::ActiveFences, row: &Candidate) -> bool {
+        self.limit_aside().stands(r, row, self.cx)
     }
 
     /// Mirrors the gateway's `all_overloaded` (`model_gateway/src/routers/common/overload.rs`).
@@ -693,9 +685,10 @@ impl<'a> Half<'a> {
 
     #[inline(always)]
     pub(super) fn waits_among(&self, classes: &[u32]) -> bool {
+        let r = self.profile.active_fences();
         let listed = |row: &&Candidate| classed(classes, row.pair_class);
         let mut among = self.places().filter(listed);
-        among.any(|row| self.but_for_the_limit(row))
+        among.any(|row| self.but_for_the_limit(&r, row))
     }
 
     pub(super) fn usable(&self, lifted: LiftedVeto, steers: bool, buf: &mut Buffers) {
@@ -704,7 +697,7 @@ impl<'a> Half<'a> {
         let pass = lifted_cx(self.cx, steers, doubt);
         let own = doubt && self.rows.iter().any(|row| row.health.stalled);
         buf.with_undoubted(own, self.rows, |buf, read| {
-            buf.keep_lifted(lifted, read, self.cx, |row| self.stands_in(&r, row, &pass));
+            buf.keep_lifted(lifted, read, self.cx, |row| self.stands(&r, row, &pass));
         });
     }
 
@@ -729,11 +722,6 @@ impl<'a> Half<'a> {
             tests::PARTNER_ROWS.set(tests::PARTNER_ROWS.get() + 1);
             (!retired.contains(row.id)).then_some(row.pair_class)
         })
-    }
-
-    #[inline(always)]
-    fn stands_unlifted(&self, row: &Candidate) -> bool {
-        self.stands(row, self.cx)
     }
 
     #[inline(always)]
@@ -879,12 +867,17 @@ pub(super) fn paired<const SHADOW: bool>(
     scratch: &mut Scratch,
 ) -> Option<Decision> {
     let prefill = prefill.limit_aside();
+    let pf = prefill.profile.active_fences();
     let mut standing = prefill
         .places()
-        .filter(|row| row.pair_class != 0 && prefill.stands_unlifted(row))
+        .filter(|row| row.pair_class != 0 && prefill.stands(&pf, row, prefill.cx))
         .peekable();
-    let both_open =
-        standing.peek().is_some() && decode.places().any(|row| decode.stands_unlifted(row));
+    let both_open = standing.peek().is_some() && {
+        let df = decode.profile.active_fences();
+        decode
+            .places()
+            .any(|row| decode.stands(&df, row, decode.cx))
+    };
     if both_open {
         let classes = scratch.pool_partners::<SHADOW>(table, &decode);
         if standing.any(|row| classed(classes, row.pair_class)) {
@@ -1020,11 +1013,12 @@ pub(super) fn shadow_prefill(
     }
     let back = PutBack { scratch, mark };
     let prefill = sides[0].limit_aside();
+    let pf = prefill.profile.active_fences();
     let lift = prefill.lifted(words.0 && words.1, false);
     let mut open = prefill
         .places()
         .filter(|row| classed(&back.scratch.classes, row.pair_class));
-    if open.any(|row| prefill.stands(row, &lift)) {
+    if open.any(|row| prefill.stands(&pf, row, &lift)) {
         return None;
     }
     paired::<true>(sides, table, words.0, pool, &mut *back.scratch)

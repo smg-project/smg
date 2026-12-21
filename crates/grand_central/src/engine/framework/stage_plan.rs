@@ -3,16 +3,15 @@ use std::{ops::Deref, slice::Iter};
 use super::{Arc, Buffers, Candidate, Engine, Filter, Profile, RowTests, WorkerId};
 use crate::stages::retired_workers::{LiveFence, RetiredFence};
 
-type FenceList = [(&'static str, Arc<RetiredFence>)];
-type Fences = Box<FenceList>;
+type Fences = Box<[(&'static str, Arc<RetiredFence>)]>;
 
-pub(super) struct ActiveFences<'a>(pub(super) Option<LiveFence>, &'a FenceList);
+pub(super) struct ActiveFences(pub(super) Option<LiveFence>, Vec<LiveFence>);
 
-impl ActiveFences<'_> {
+impl ActiveFences {
     #[inline(always)]
     pub(super) fn contains(&self, id: WorkerId) -> bool {
-        let Some(live) = &self.0 else { return false };
-        live.contains(id) || self.1.iter().any(|(_, f)| f.has(id))
+        let Some(l) = &self.0 else { return false };
+        l.contains(id) || self.1.iter().any(|l| l.contains(id))
     }
 }
 
@@ -50,11 +49,15 @@ impl StagePlan {
             let n = if t > 0.0 { 1.0 / t } else { 1.0 };
             s.iter().map(|w| w.weight * n).collect()
         });
-        let fences: Fences = s
-            .iter()
-            .filter_map(|w| Some((w.scorer.name(), w.scorer.retirement_fence()?)))
-            .collect();
-        Self(hard as u32, len as u32, split, shares, fences)
+        let mut fences = Vec::new();
+        for w in s {
+            if let Some(f) = w.scorer.retirement_fence() {
+                if !fences.iter().any(|(_, o)| Arc::ptr_eq(o, &f)) {
+                    fences.push((w.scorer.name(), f));
+                }
+            }
+        }
+        Self(hard as u32, len as u32, split, shares, fences.into())
     }
 
     #[cfg(feature = "in-process")]
@@ -75,16 +78,9 @@ impl StagePlan {
     pub(super) fn has_retired(&self) -> bool {
         self.4.iter().any(|(_, f)| f.is_active())
     }
-    #[inline(always)]
-    pub(super) fn active_fences(&self) -> ActiveFences<'_> {
-        let mut rest = &*self.4;
-        while let Some(((_, f), tail)) = rest.split_first() {
-            rest = tail;
-            if let Some(live) = f.live() {
-                return ActiveFences(Some(live), rest);
-            }
-        }
-        ActiveFences(None, &[])
+    pub(super) fn active_fences(&self) -> ActiveFences {
+        let mut it = self.4.iter().filter_map(|(_, f)| f.live());
+        ActiveFences(it.next(), it.collect())
     }
 }
 
@@ -117,11 +113,9 @@ impl<'a> Planned<'a> {
     pub(super) const fn sole_unit(self) -> bool {
         self.1 .3.is_none()
     }
-    #[inline(always)]
-    pub(super) fn active_fences(self) -> ActiveFences<'a> {
+    pub(super) fn active_fences(self) -> ActiveFences {
         self.1.active_fences()
     }
-    #[inline(always)]
     pub(super) fn prune(self, rows: &[Candidate], buf: &mut Buffers) -> Option<&'static str> {
         self.1 .4.iter().find_map(|&(stage, ref f)| {
             let live = f.live()?;

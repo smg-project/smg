@@ -11,7 +11,7 @@ use crate::{
         view::{fold_block, Constraints, Health, Identity},
         Engine, Scratch,
     },
-    stages::retired_workers::RETIRED_WORKER_TTL,
+    stages::retired_workers::{RetiredWorkers, RETIRED_WORKER_TTL},
     tracking::{
         lease::{Lease, Side},
         prefix_predictor,
@@ -1881,22 +1881,22 @@ fn a_retired_worker_is_excluded_on_lent_ring_and_keyed_paths() {
 #[test]
 fn retired_fence_live_entries_and_lock_free_expiry_clear_after_ttl() {
     let t0 = Instant::now();
-    let mut fence = RetiredWorkers::default();
-    let view = RetiredFence::new();
-    view.publish(&mut fence, t0);
+    let view = RetiredFence::default();
     assert!(!view.is_active());
-    fence.retire(WorkerId(1), t0);
-    fence.retire(WorkerId(2), t0 + RETIRED_WORKER_TTL / 2);
-    view.publish(&mut fence, t0 + RETIRED_WORKER_TTL);
+    view.edit(true, |w| {
+        w.retire(WorkerId(1), t0);
+        w.retire(WorkerId(2), t0 + RETIRED_WORKER_TTL / 2);
+    });
+    view.edit(false, |w| w.expire(t0 + RETIRED_WORKER_TTL));
     assert!(view.is_active());
     let live = view.load_live().expect("newer entry live");
     assert!(!live.contains(WorkerId(1)));
     assert!(live.contains(WorkerId(2)));
-    fence.admit(WorkerId(2));
-    view.publish(&mut fence, t0 + RETIRED_WORKER_TTL);
+    view.edit(false, |w| w.admit(WorkerId(2)));
     assert!(!view.is_active());
 
     let scorer = ConsistentHash::new(None);
+    assert!(Arc::ptr_eq(&scorer.fence, &scorer.ring().fence));
     let rows: Vec<Candidate> = (0..2).map(|i| candidate(i, 0)).collect();
     scorer.on_membership(&Membership::Removed(rows[0].id));
     assert!(scorer.fence.is_active());
@@ -1906,16 +1906,59 @@ fn retired_fence_live_entries_and_lock_free_expiry_clear_after_ttl() {
 
     let expired = Instant::now().checked_sub(RETIRED_WORKER_TTL * 2);
     if let Some(past) = expired {
-        let mut ring = scorer.ring.write();
-        ring.fence = RetiredWorkers::default();
-        ring.fence.retire(rows[0].id, past);
-        scorer.fence.publish(&mut ring.fence, past);
-        drop(ring);
-        assert!(scorer.fence.is_active());
-        assert!(scorer.fence.load_live().is_none());
-        assert!(!scorer.fence.is_active());
-        assert!(!scorer.ring().fence.is_empty());
+        let fresh = RetiredFence::default();
+        fresh.edit(true, |w| w.retire(rows[0].id, past));
+        assert!(fresh.is_active());
+        assert!(fresh.load_live().is_none());
+        assert!(!fresh.is_active());
     }
+}
+
+#[test]
+fn retired_fence_renewal_across_expiry_never_drops_continuously_retired_worker() {
+    use std::{cell::Cell, time::Duration};
+
+    let t0 = Instant::now();
+    let w = WorkerId(42);
+
+    // Case 1: renewal arrives between snapshot load and expiry CAS at the original deadline.
+    let fence = RetiredFence::default();
+    fence.edit(true, |r| r.retire(w, t0));
+    let renewed = Cell::new(false);
+    let live = fence
+        .load_live_with(
+            || {
+                if !renewed.replace(true) {
+                    fence.edit(true, |r| r.retire(w, t0 + RETIRED_WORKER_TTL / 2));
+                }
+            },
+            || t0 + RETIRED_WORKER_TTL,
+        )
+        .expect("renewed fence must not return None when generation changes");
+    assert!(renewed.get());
+    assert!(
+        live.contains(w),
+        "continuously retired worker must remain fenced across renewal"
+    );
+
+    // Case 2: clock is sampled before snapshot load, so time advancing after load cannot drop W.
+    let fence2 = RetiredFence::default();
+    fence2.edit(true, |r| r.retire(w, t0));
+    let clock_now = Cell::new(t0 + RETIRED_WORKER_TTL - Duration::from_millis(1));
+    let stepped = Cell::new(false);
+    let live2 = fence2
+        .load_live_with(
+            || {
+                if !stepped.replace(true) {
+                    fence2.edit(true, |r| r.retire(w, t0 + RETIRED_WORKER_TTL / 2));
+                    clock_now.set(t0 + RETIRED_WORKER_TTL + Duration::from_secs(1));
+                }
+            },
+            || clock_now.get(),
+        )
+        .expect("clock sampled before load keeps original snapshot live");
+    assert!(stepped.get());
+    assert!(live2.contains(w));
 }
 
 #[cfg(feature = "in-process")]
@@ -2085,4 +2128,96 @@ fn keyed_session_shortcut_excludes_retired_pinned_owner() {
         .decide_keyed(&later_b, &SliceRows(&pool_b), &cx)
         .expect("live pin on disjoint pool still follows shortcut");
     assert_eq!(target_ids(&followed_b), [owner_b]);
+}
+
+#[test]
+fn keyed_walk_uses_single_retirement_snapshot_across_mid_walk_replacement() {
+    use std::cell::Cell;
+
+    struct RacingRows<'a> {
+        engine: &'a Engine,
+        rows: &'a [Candidate],
+        old: WorkerId,
+        new: WorkerId,
+        fired: Cell<bool>,
+    }
+
+    impl PoolRows for RacingRows<'_> {
+        fn len(&self) -> usize {
+            if !self.fired.replace(true) {
+                self.engine.on_membership(&Membership::Replaced {
+                    old: self.old,
+                    new: self.new,
+                });
+            }
+            self.rows.len()
+        }
+
+        fn read(&self, place: u32) -> Option<Candidate> {
+            self.rows.get(place as usize).copied()
+        }
+
+        fn place_of(&self, id: WorkerId) -> Option<u32> {
+            self.rows
+                .iter()
+                .position(|row| row.id == id)
+                .map(|at| at as u32)
+        }
+
+        fn generation(&self) -> u64 {
+            1
+        }
+    }
+
+    let applied = preset_applied("consistent_hashing");
+    let engine = applied.engine();
+    let rows = addressed(3);
+    let (a, b, c) = (rows[0].id, rows[1].id, rows[2].id);
+    let ring = reaches(&[0, 1, 2]);
+    let at = [0u64];
+    engine.on_membership(&Membership::Removed(a));
+
+    let racing = RacingRows {
+        engine,
+        rows: &rows,
+        old: b,
+        new: a,
+        fired: Cell::new(false),
+    };
+    let decision = engine
+        .decide_keyed(&lent(&ring, &at), &racing, &Constraints::default())
+        .expect("keyed walk decides under one snapshot");
+    assert!(racing.fired.get(), "replacement fired mid-walk");
+    let ids = target_ids(&decision);
+    assert_eq!(
+        ids[0], b,
+        "walk must keep pre-replacement owner B instead of skipping both A and B to pick C ({c:?}), got {ids:?}"
+    );
+    assert!(!ids.contains(&a), "pre-replacement snapshot excludes A");
+
+    let applied_first = preset_applied("consistent_hashing");
+    let engine_first = applied_first.engine();
+    let mut over = addressed(3);
+    over[1].health.overloaded = true;
+    over[2].health.overloaded = true;
+    engine_first.on_membership(&Membership::Removed(over[0].id));
+    let racing_first = RacingRows {
+        engine: engine_first,
+        rows: &over,
+        old: over[1].id,
+        new: over[0].id,
+        fired: Cell::new(false),
+    };
+    let first_only = engine_first.decide_keyed_among(
+        &lent(&ring, &at),
+        &racing_first,
+        &Constraints::default(),
+        true,
+        || true,
+    );
+    assert!(racing_first.fired.get(), "replacement fired on first walk");
+    assert!(
+        first_only.is_none(),
+        "retired neighbor A must stay excluded across BESIDE probes under the same snapshot, got {first_only:?}"
+    );
 }

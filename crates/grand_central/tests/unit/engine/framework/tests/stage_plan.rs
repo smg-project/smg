@@ -1056,7 +1056,8 @@ fn half_hard_skips_overload_name_scan_when_not_reaching_has_capacity() {
     let cx = Constraints::default();
 
     name_calls.store(0, Relaxed);
-    assert!(!Half::new(planned, 0, &facts, &rows, &cx).but_for_the_limit(&rows[0]));
+    let fences = planned.active_fences();
+    assert!(!Half::new(planned, 0, &facts, &rows, &cx).but_for_the_limit(&fences, &rows[0]));
     assert_eq!(
         name_calls.load(Relaxed),
         0,
