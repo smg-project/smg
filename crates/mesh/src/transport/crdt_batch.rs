@@ -55,21 +55,27 @@ pub fn build_crdt_batches(ops: &[Operation], max_bytes: usize) -> Vec<CrdtBatch>
     let mut current: Vec<CrdtOp> = Vec::new();
     let mut current_bytes = 0usize;
     for op in ops {
-        // A pre-upgrade peer drops the marker but acks the whole batch before merging, so the
-        // marker's logical `Remove` must share its batch or that peer never applies the delete.
+        // A pre-upgrade peer drops the marker but acks the batch before merging, so keep its
+        // logical `Remove` in the same batch when the pair fits, or emit `Remove` first so
+        // backpressure in `send_round` never delivers the marker ahead of the delete.
         let companion = relayed_tombstone_remove(op).map(|remove| op_to_proto(&remove));
         let proto = op_to_proto(op);
         let size = estimated_op_size(&proto) + companion.as_ref().map_or(0, estimated_op_size);
-        if !current.is_empty() && current_bytes + size > max_bytes {
+        if !current.is_empty() && current_bytes.saturating_add(size) > max_bytes {
             out.push(CrdtBatch {
                 ops: std::mem::take(&mut current),
             });
             current_bytes = 0;
         }
-        current_bytes += size;
         if let Some(remove) = companion {
+            if size > max_bytes {
+                out.push(CrdtBatch { ops: vec![remove] });
+                out.push(CrdtBatch { ops: vec![proto] });
+                continue;
+            }
             current.push(remove);
         }
+        current_bytes += size;
         current.push(proto);
     }
     if !current.is_empty() {

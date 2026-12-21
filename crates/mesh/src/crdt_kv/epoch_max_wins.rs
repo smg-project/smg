@@ -6,7 +6,6 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use super::{operation::Operation, replica::ReplicaId};
-use crate::transport::limits::MAX_STREAM_CHUNK_BYTES;
 
 /// Fixed application payload size: 8-byte epoch + 8-byte count.
 pub const EPOCH_MAX_WINS_ENCODED_LEN: usize = 16;
@@ -94,11 +93,6 @@ const MAX_SHARD_BYTES: u64 = 64 * 1024;
 /// peers drop the marker while applying its paired `Remove`.
 const TOMBSTONE_MARKER_MAGIC: [u8; 16] = *b"\xffSMG_EMW_TOMB_V1";
 const TOMBSTONE_MARKER_LEN: usize = 16 + 8 + 16;
-
-/// Caps `EpochMaxWins` keys so a relayed tombstone marker and its companion `Remove` fit in one
-/// `MAX_STREAM_CHUNK_BYTES` `CrdtBatch` (160 B non-key estimated overhead across both `CrdtOp`s).
-pub(crate) const MAX_EPOCH_MAX_WINS_KEY_BYTES: usize =
-    (MAX_STREAM_CHUNK_BYTES - (TOMBSTONE_MARKER_LEN + 2 * (36 + 24))) / 2;
 
 fn encode_tombstone_marker(version: RateLimitVersion) -> Vec<u8> {
     let mut buf = Vec::with_capacity(TOMBSTONE_MARKER_LEN);
@@ -328,8 +322,7 @@ pub(crate) fn relayed_tombstone_remove(op: &Operation) -> Option<Operation> {
     };
     let logical = decode_tombstone_marker(value)?;
     let wire = RateLimitVersion::new(*timestamp, *replica_id);
-    (key.len() <= MAX_EPOCH_MAX_WINS_KEY_BYTES && logical < wire)
-        .then(|| Operation::remove(key.clone(), logical.timestamp, logical.replica_id))
+    (logical < wire).then(|| Operation::remove(key.clone(), logical.timestamp, logical.replica_id))
 }
 
 pub(super) fn op_exceeds_tombstone(op: &Operation, tombstone: RateLimitVersion) -> bool {

@@ -183,22 +183,8 @@ fn tombstone_version_of(state: &RateLimitState) -> Option<RateLimitVersion> {
     }
 }
 
-fn accept_key(key: &str) -> bool {
-    if key.len() <= ratelimit::MAX_EPOCH_MAX_WINS_KEY_BYTES {
-        return true;
-    }
-    tracing::warn!(
-        key_len = key.len(),
-        "RateLimitEngine rejecting oversized key"
-    );
-    false
-}
-
 impl NamespaceCrdtEngine for RateLimitEngine {
     fn put_local(&self, key: &str, value: Vec<u8>) -> Option<Vec<u8>> {
-        if !accept_key(key) {
-            return None;
-        }
         let mut log = self.log.write();
         let timestamp = self.clock.tick();
         let version = RateLimitVersion::new(timestamp, self.replica_id);
@@ -228,9 +214,6 @@ impl NamespaceCrdtEngine for RateLimitEngine {
     }
 
     fn delete_local(&self, key: &str) -> Option<Vec<u8>> {
-        if !accept_key(key) {
-            return None;
-        }
         let mut log = self.log.write();
         let timestamp = self.clock.tick();
         let version = RateLimitVersion::new(timestamp, self.replica_id);
@@ -296,7 +279,6 @@ impl NamespaceCrdtEngine for RateLimitEngine {
     }
 
     fn apply_remote_ops(&self, mut ops: Vec<Operation>) -> Vec<CrdtChange> {
-        ops.retain(|op| accept_key(op.key()));
         if ops.is_empty() {
             return Vec::new();
         }
@@ -320,9 +302,9 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             })
             .collect();
 
-        // Advance only the wire op version when a lower-version remote op changes the canonical
-        // shard or tombstone state (or recreates a key below the post-GC wire floor) so relays
-        // forward past peer watermarks without altering logical point or tombstone timestamps.
+        // Bump the outer wire version (never logical timestamps) past what peers acked when a
+        // remote op changes the canonical state or recreates a key below the post-GC floor.
+        // Compare timestamps alone: a legacy ack `(ts, ReplicaId::MAX)` hides every op at `ts`.
         let gc_floor = self.gc_wire_floor.load(Ordering::Acquire);
         self.log.merge_batch_locked(&mut log, &ops, |key_ops| {
             let key = key_ops.first()?.key();
