@@ -40,6 +40,7 @@ use crate::{
     metrics_labels,
     model_card::ModelCard,
     registry::event::{WorkerEvent, WorkerSignal},
+    runtime::WorkerRuntime,
     settings::RetryConfig,
     worker::{ProviderType, WorkerGroupKey, WorkerStatus},
     UNKNOWN_MODEL_ID,
@@ -768,6 +769,7 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.is_overloaded() == overloaded {
             return false;
         }
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let empty = {
             let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
@@ -1300,6 +1302,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let mut cb_open_count = 0;
         let mut cb_half_open_count = 0;
 
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         for entry in self.workers.iter() {
             let worker = entry.value();
             if worker.is_healthy() {
@@ -1587,6 +1590,7 @@ impl<G: Generation> WorkerRegistry<G> {
         import: Option<ImportRecord>,
         status_policy: ReplacementStatus,
     ) -> bool {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -1884,6 +1888,7 @@ impl<G: Generation> WorkerRegistry<G> {
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         let worker_id = self.url_to_id.get(worker.url()).map(|id| id.clone())?;
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -1936,6 +1941,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
 
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let _guard = lock.lock();
 
         let Some(worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
@@ -2259,6 +2265,7 @@ impl<G: Generation> WorkerRegistry<G> {
         condition: Option<RemovalCondition<'_>>,
         keep_reservation: bool,
     ) -> Option<Arc<dyn Worker>> {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -2499,6 +2506,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Acquire the per-worker mutation lock BEFORE making the worker visible in `workers`;
         // concurrent registrations for the same URL serialize here.
+        let _defer = WorkerRuntime::defer_readiness_notifications();
         let lock = self
             .worker_mutation_locks
             .entry(worker_id.clone())
@@ -2526,6 +2534,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(update);
             drop(edge);
             drop(_guard);
+            drop(_defer);
             self.forget_lock_of_missing(&worker_id, lock);
             return self.register_inner(worker, origin, use_reservation);
         }
