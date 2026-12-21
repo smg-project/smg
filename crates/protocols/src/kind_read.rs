@@ -147,6 +147,7 @@ where
 pub(crate) trait Sink<T> {
     type Target: Sink<T>;
 
+    /// Call after the item's last fallible step with the list's `fit`, then push with `false`.
     fn ensure_vec(&mut self, fit: bool) -> &mut Self::Target;
     fn push(&mut self, value: T, fit: bool);
 }
@@ -551,8 +552,8 @@ enum FirstKeyMatch<'de> {
     Other(Cow<'de, str>),
 }
 
-/// Checks whether an item's first key is `T::KEY` without allocating or leaving
-/// a `Cow` live across the tag-first body.
+/// Checks whether an item's first key is `T::KEY` without leaving a `Cow` live
+/// across the tag-first body.
 struct FirstKey<const ROLE: bool>(&'static str);
 
 impl<'de, const ROLE: bool> DeserializeSeed<'de> for FirstKey<ROLE> {
