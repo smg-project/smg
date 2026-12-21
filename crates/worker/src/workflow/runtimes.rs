@@ -33,6 +33,7 @@ pub(super) struct HttpRuntime {
     pub(super) runtime: RuntimeType,
     pub(super) owners: &'static [&'static str],
     pub(super) path: &'static str,
+    pub(super) legacy_path: Option<&'static str>,
     pub(super) metadata: MetadataRead,
     pub(super) reports_dp: bool,
 }
@@ -52,6 +53,7 @@ pub(super) const HTTP_RUNTIMES: [HttpRuntime; 2] = [
         runtime: RuntimeType::Vllm,
         owners: &["vllm"],
         path: "/version",
+        legacy_path: None,
         metadata: MetadataRead::ModelListAndPath,
         reports_dp: false,
     },
@@ -59,6 +61,7 @@ pub(super) const HTTP_RUNTIMES: [HttpRuntime; 2] = [
         runtime: RuntimeType::Sglang,
         owners: &["sglang", "nvidia"],
         path: "/server_info",
+        legacy_path: Some("/get_server_info"),
         metadata: MetadataRead::InfoRoutes,
         reports_dp: true,
     },

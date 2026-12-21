@@ -95,8 +95,8 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
 #[test]
 fn the_measure_reads_the_bands_own_mark() {
     let entry = BandTerms {
-        bands: (-10, -1),
-        reserved_share: 0.5,
+        bands: (-100, -11),
+        limit_percent: 50,
         queue_order: QueueOrder::FirstFit,
         ..BandTerms::default()
     };
@@ -108,7 +108,7 @@ fn the_measure_reads_the_bands_own_mark() {
     let load_limits = &room.load_limits;
     assert!(room.pick(1, 0, of(200)));
     let level = load_limits.hold().entries.level_of(-100);
-    assert_eq!(level, 1, "one reserve lies over the band");
+    assert_eq!(level, 1, "one lowered ceiling at the band");
     assert_eq!(load_limits.measure(0).room, 800.0);
     assert_eq!(load_limits.measure(level).room, 300.0);
 }
