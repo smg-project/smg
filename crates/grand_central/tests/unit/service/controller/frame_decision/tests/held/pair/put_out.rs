@@ -373,3 +373,74 @@ fn a_pair_put_out_frees_its_decodes_room_at_its_last_word() {
         "the decode's worker is restated at its own word"
     );
 }
+
+fn kept_outs(store: &MemoryStore) -> usize {
+    use crate::engine::framework::admission::booked::tests::outs;
+
+    store.with_snapshot(|world| {
+        let admitted = world.spec().engine().admitted().expect("admission is on");
+        outs(admitted)
+    })
+}
+
+#[test]
+fn a_pair_whose_both_issued_sides_expire_together_drops_its_preemption_offer() {
+    let mut leaked = [0usize; 2];
+    for (at, via_asked_again) in [false, true].into_iter().enumerate() {
+        let bed = full_at_two_pairs();
+        let store = &bed.0;
+        let _hand = open(store, GATEWAY);
+        let (lease, decode) = pair_of(&bed, 1, false);
+        assert!(decode.is_some(), "both sides stand issued");
+        assert_eq!(kept_outs(store), 1, "offer kept after filing");
+
+        let sides = store.sides(GATEWAY, lease.id).expect("pair on file");
+        if via_asked_again {
+            assert!(store.asked_again(GATEWAY, sides.record.request));
+        } else {
+            let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+            assert_eq!(store.expire(after_ttl).len(), 1);
+        }
+        leaked[at] = kept_outs(store);
+    }
+    assert_eq!(leaked, [0, 0], "both expiry and asked_again drop the offer");
+}
+
+#[test]
+fn a_duplicate_single_side_release_keeps_an_issued_pairs_preemption_offer_alive() {
+    let bed = full_at_two_decodes();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+
+    let (older, _) = pair_of(&bed, 1, false);
+    send(&bed, &hand, &older, proto::Side::Prefill);
+    send(&bed, &hand, &older, proto::Side::Decode);
+    let (newer, decode) = pair_of(&bed, 2, false);
+    assert!(decode.is_some(), "both sides stand issued");
+    assert_eq!(kept_outs(store), 2, "older listed and newer offered");
+
+    let prefill = proto::Released {
+        reason: Reason::Abandoned.into(),
+        ..released_side(&newer, proto::Side::Prefill)
+    };
+    lifecycle::released(store, &hand, &prefill).expect("first release reads");
+    lifecycle::released(store, &hand, &prefill).expect("duplicate release reads");
+    assert_eq!(kept_outs(store), 2, "duplicate prefill release keeps offer");
+
+    send(&bed, &hand, &newer, proto::Side::Decode);
+    pass(store);
+    let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+    assert_eq!(
+        session.take_named(),
+        [newer.id.0],
+        "surviving offer lists and preempts the live decode side"
+    );
+
+    let last = proto::Released {
+        reason: Reason::Abandoned.into(),
+        ..released_side(&newer, proto::Side::Decode)
+    };
+    lifecycle::released(store, &hand, &last).expect("decode release reads");
+    assert_eq!(kept_outs(store), 1, "ending the live decode drops listing");
+}

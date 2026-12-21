@@ -188,6 +188,13 @@ fn a_validated_spec_leaves_its_booking_table_unallocated() {
 }
 
 #[cfg(feature = "controller")]
+pub(crate) fn outs(admitted: &Admitted) -> usize {
+    admitted.bookings.get().map_or(0, |bookings| {
+        bookings.0.iter().map(|kept| kept.lock().outs.len()).sum()
+    })
+}
+
+#[cfg(feature = "controller")]
 impl Admitted {
     pub(crate) fn out_was_put_out(&self, lease: u64) -> bool {
         use super::{Key, OfLease};
@@ -197,5 +204,80 @@ impl Admitted {
             standing.outs.get(&lease),
             Some(OfLease::Listed { listed, .. }) if listed.was_put_out()
         )
+    }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_kept_pair_offer_leaves_when_both_distinct_sides_end_and_stays_on_duplicate_side() {
+    use serde_json::json;
+
+    use super::{OfLease, DECODES, FIRST};
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        stages::registry::StageRegistry,
+        tracking::lease::Side,
+    };
+
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("a preset");
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+                { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+            ],
+        },
+    }))
+    .expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let admitted = spec.engine().admitted().expect("an admission");
+    let room = admitted.load_limits(0, "m").expect("load limits");
+
+    admitted.counted_side(99, Side::Prefill, None);
+    assert_eq!(outs(admitted), 0, "miss on an empty shard inserts nothing");
+
+    for (lease, first, second) in [
+        (1, Side::Prefill, Side::Decode),
+        (2, Side::Decode, Side::Prefill),
+    ] {
+        admitted.keep_out(
+            lease,
+            OfLease::Offered {
+                room: Arc::clone(&room),
+                part: Part::default(),
+                pools: FIRST | DECODES,
+                band: -100,
+                ended: None,
+            },
+        );
+        assert_eq!(outs(admitted), 1, "{first:?}: offer kept");
+        admitted.counted_side(lease, Side::Encode, None);
+        assert_eq!(
+            outs(admitted),
+            1,
+            "{first:?}: encode before first keeps offer"
+        );
+        admitted.counted_side(lease, first, None);
+        assert_eq!(outs(admitted), 1, "{first:?}: first side leaves offer live");
+        admitted.counted_side(lease, first, None);
+        assert_eq!(outs(admitted), 1, "{first:?}: duplicate side keeps offer");
+        admitted.counted_side(lease, Side::Encode, None);
+        admitted.counted_side(lease, Side::Single, None);
+        assert_eq!(outs(admitted), 1, "{first:?}: non-pair sides keep offer");
+        admitted.counted_side(lease, second, None);
+        assert_eq!(
+            outs(admitted),
+            0,
+            "{first:?} then {second:?}: both distinct sides remove offer"
+        );
     }
 }

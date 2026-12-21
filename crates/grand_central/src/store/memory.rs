@@ -2859,10 +2859,13 @@ impl MemoryStore {
             let (record, decode) = (left(found.record), None);
             return self.tell(at, world, &Sides { record, decode }, abandoned(None));
         }
-        for side in [Side::Prefill, Side::Decode] {
-            if waits(found, side) {
-                self.tell(at, world, found, abandoned(Some(side)));
-            }
+        let mut told = *found;
+        if waits(&told, Side::Prefill) {
+            self.tell(at, world, &told, abandoned(Some(Side::Prefill)));
+            told.record = left(told.record);
+        }
+        if waits(&told, Side::Decode) {
+            self.tell(at, world, &told, abandoned(Some(Side::Decode)));
         }
     }
 }

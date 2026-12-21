@@ -888,11 +888,25 @@ impl Admitted {
     #[cfg(feature = "controller")]
     pub(crate) fn counted_side(&self, lease: u64, side: Side, tokens: Option<(u32, u32)>) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
-        match (standing.outs.get_mut(&lease), tokens) {
-            (Some(OfLease::Listed { room, listed }), count) => {
+        if standing.outs.is_empty() {
+            return;
+        }
+        let Entry::Occupied(mut entry) = standing.outs.entry(lease) else {
+            return;
+        };
+        match (entry.get_mut(), tokens) {
+            (OfLease::Listed { room, listed }, count) => {
                 room.sent_listed(listed, side, count);
             }
-            (Some(OfLease::Offered { ended, .. }), None) => *ended = Some(side),
+            (OfLease::Offered { ended, .. }, None)
+                if matches!(side, Side::Prefill | Side::Decode) =>
+            {
+                if ended.is_some_and(|first| first != side) {
+                    entry.remove();
+                } else {
+                    *ended = Some(side);
+                }
+            }
             _ => {}
         }
     }
