@@ -16,13 +16,14 @@ use crate::engine::{
         hold::Step,
         made::AskFlags,
         overlap,
+        overlap::Column,
         pair::{
             count_sides, issued, not_decided, undecided, NoStep, PairStep, Room, SidesSaid, StepBy,
         },
         single, Loaded, PoolMembers,
     },
     records::with_shadow::Lends,
-    view::{AffinityFacts, Constraints, RequestFacts, SessionCountedUnder},
+    view::{Constraints, RequestFacts, SessionCountedUnder},
 };
 
 #[inline]
@@ -212,6 +213,38 @@ pub(super) fn asked_sizing<'m>(
 ) -> Step<'m> {
     let room = Some(sized);
     asked_or_sized(own, lists, request, asked, loads, late, None, now, room)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn sized_unleased<'m>(
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'m>,
+    (request, items): (&Request<'_>, &EncodeItems<'_>),
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<SizedRoad<'m>> {
+    let pair = lists.asked(own);
+    if left_to_its_pair(&request.constraints) || declined_ahead(own, lists, pair, request, items) {
+        return None;
+    }
+    let gated = own.document.load_limits_encoders && pair.0.may_gate_encoders();
+    let item = !items.keys.is_empty();
+    let encoders = gated.then_some(lists.encoders);
+    let third = item && encoders.is_some_and(|e| own.members_kept(e).is_none_or(|m| m.may_size(2)));
+    if !(pair.0.may_size(0) || pair.1.may_size(1) || third) {
+        return None;
+    }
+    let sides = [pair.0, pair.1];
+    let booked_on = FIRST | DECODES | if gated && item { ENCODERS } else { 0 };
+    sized_over(
+        own,
+        &request.facts,
+        ((&sides[..], encoders), booked_on),
+        None,
+        loads,
+        now,
+    )
 }
 
 #[inline(always)]
@@ -726,9 +759,9 @@ fn decided_sizing<'p>(
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &Column, _: &Constraints<'_>| {
             super::super::hold::once(&mut taken, || {
-                let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills);
                 super::super::hold::sized_step(own, load_limits, facts, road, late, now, left)
             })
         },

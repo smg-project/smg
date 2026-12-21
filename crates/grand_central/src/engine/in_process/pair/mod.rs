@@ -534,9 +534,9 @@ impl<'a> PairLists<'a> {
     ) {
         let mut taken = load_limits.hold().enforce.then_some(Step::Go);
         let stepped = StepBy(
-            |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+            |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
                 hold::once(&mut taken, || {
-                    let left = hold::pair_estimate(engine, load_limits, facts, prefills, cx);
+                    let left = hold::pair_estimate(engine, load_limits, facts, prefills);
                     hold::pair_step(engine, load_limits, facts, None, now, left)
                 })
             },
@@ -944,12 +944,16 @@ impl<'a> PairLists<'a> {
                 classes: Some(self.classes),
                 ..PairPools::default()
             };
+            let p = stated
+                .map_or(cx.places, |s| s[0].places)
+                .filter(|_| stepped.sizes());
+            let places = overlap::Eligible::from_places(p, prefill_records);
             let over_columns = |scratch: &mut Scratch,
-                                prefill_column: &[AffinityFacts],
+                                prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
                                 room: &mut Decision| {
                 let pools = PairPools {
-                    prefill_affinity: prefill_column,
+                    prefill_affinity: prefill_column.rows(),
                     decode_affinity: decode_column,
                     table: self.classes.table(),
                     first: self.classes.first(),
@@ -1024,7 +1028,7 @@ impl<'a> PairLists<'a> {
                     facts,
                     first,
                     || listed(decode, decode_records),
-                    &mut buffers.columns,
+                    (&mut buffers.columns, places),
                     scratch,
                     token_key,
                     hashed,
@@ -1040,7 +1044,7 @@ impl<'a> PairLists<'a> {
                 facts,
                 first,
                 || listed(decode, decode_records),
-                &mut buffers.columns,
+                (&mut buffers.columns, places),
                 scratch,
                 token_key,
                 &sends_to,
@@ -1072,7 +1076,7 @@ pub(super) trait PairStep {
     fn take(
         &mut self,
         facts: &RequestFacts<'_>,
-        prefills: &[AffinityFacts],
+        prefills: &overlap::Column,
         cx: &Constraints<'_>,
     ) -> Option<Decision>;
 
@@ -1089,7 +1093,7 @@ impl PairStep for NoStep {
     fn take(
         &mut self,
         _: &RequestFacts<'_>,
-        _: &[AffinityFacts],
+        _: &overlap::Column,
         _: &Constraints<'_>,
     ) -> Option<Decision> {
         None
@@ -1100,13 +1104,13 @@ pub(super) struct StepBy<F>(pub(super) F);
 
 impl<F> PairStep for StepBy<F>
 where
-    F: FnMut(&RequestFacts<'_>, &[AffinityFacts], &Constraints<'_>) -> Option<Decision>,
+    F: FnMut(&RequestFacts<'_>, &overlap::Column, &Constraints<'_>) -> Option<Decision>,
 {
     #[inline(always)]
     fn take(
         &mut self,
         facts: &RequestFacts<'_>,
-        prefills: &[AffinityFacts],
+        prefills: &overlap::Column,
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
         (self.0)(facts, prefills, cx)
@@ -1209,16 +1213,23 @@ fn restore_pair_turns(turns: PairTurns) {
     });
 }
 
+struct PairTurnsGuard(Option<PairTurns>);
+
+impl Drop for PairTurnsGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(turns) = self.0 {
+            restore_pair_turns(turns);
+        }
+    }
+}
+
 /// A host callback or a synchronous `Waker` in `run` can place another request on this thread,
 /// and that decision resets the turns the placing call reads once `run` returns.
 #[inline(always)]
 pub(super) fn keeping_turns<T>(engine: &Engine, run: impl FnOnce() -> T) -> T {
-    let saved = engine.some_take_turns().then(pair_turns).flatten();
-    let out = run();
-    if let Some(saved) = saved {
-        restore_pair_turns(saved);
-    }
-    out
+    let _saved = PairTurnsGuard(engine.some_take_turns().then(pair_turns).flatten());
+    run()
 }
 
 /// Missing classes default to zero, which pairs with nobody.
@@ -1657,7 +1668,7 @@ pub(super) fn unanswered() -> DecideOutcome {
     clippy::too_many_arguments,
     reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word, its controller's word and its own room"
 )]
-fn decide_with<'p, 'h>(
+pub(super) fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
@@ -2037,9 +2048,9 @@ fn decided_sizing<'p, 'h>(
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &overlap::Column, _: &Constraints<'_>| {
             hold::once(&mut taken, || {
-                let left = hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                let left = hold::pair_estimate(own, load_limits, facts, prefills);
                 hold::pair_step(own, load_limits, facts, late, now, left)
             })
         },

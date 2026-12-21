@@ -287,7 +287,7 @@ impl<'d> Loaded<'_, 'd> {
         let admitted = engine.admitted()?;
         let &first = pools.first()?;
         let adm = engine.admission_for(place.0, place.1);
-        let reads_enc = adm.is_some_and(|(a, _, _)| admitted.admission_reads_encoders(a));
+        let reads_enc = adm.is_some_and(|(a, _, _, _)| admitted.admission_reads_encoders(a));
         let mut all = [first; admission::POOLS];
         let mut n = pools.len().min(LoadLimits::ENCODERS);
         all[..n].copy_from_slice(&pools[..n]);
@@ -302,7 +302,7 @@ impl<'d> Loaded<'_, 'd> {
             }
         }
         let batch = &all[..n];
-        let Some((admission, every, labels)) = adm else {
+        let Some((admission, every, catches, labels)) = adm else {
             for (pool, &m) in batch.iter().enumerate() {
                 if m.load_limits[pool].get().is_none() {
                     if !m.workers.is_empty() {
@@ -332,7 +332,7 @@ impl<'d> Loaded<'_, 'd> {
             let mut wake = StaffWake(self, now, admission::DeferredDrops::default());
             let check = |p: usize| batch[p].load_limits[p].get().is_none();
             let commit = |p: usize| {
-                let word = Some((Arc::clone(&load_limits), every));
+                let word = Some((Arc::clone(&load_limits), every && catches));
                 if !batch[p].workers.is_empty() {
                     batch[p].keep_encoders_load_limit(&word);
                 }
@@ -806,7 +806,7 @@ pub(super) fn pair_unleased_keeping(
 }
 
 #[inline(always)]
-fn pair_sides<'m>(
+pub(super) fn pair_sides<'m>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'m>,
     wires: WireModes,
