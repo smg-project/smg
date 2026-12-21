@@ -57,6 +57,16 @@ impl Drop for ListCell {
 
 impl ListCell {
     /// The engine reads `summary` in place of asking each worker of the list, so it must be the
+    /// summary of that list's workers. A cell built from `None` carries no decode membership.
+    #[must_use]
+    pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
+        let decode_members = summary
+            .as_deref()
+            .map_or_default(PoolRoutingSummary::decode_members);
+        Self::with_members(summary, decode_members)
+    }
+
+    /// The engine reads `summary` in place of asking each worker of the list, so it must be the
     /// summary of `workers`.
     #[must_use]
     pub(crate) fn for_published(

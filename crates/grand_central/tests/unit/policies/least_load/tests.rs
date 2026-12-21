@@ -2780,4 +2780,59 @@ fn scoped_walk_repricing_matches_owed_row_and_absorbs_transfer_excess() {
         expected_wait.to_bits(),
         "walk repricing must match wait_of(owed_row) to the bit"
     );
+
+    // Concurrent dispatch arriving after the first credit read must never be re-read or leave the
+    // 35k waiter at its provisional floor price (36,024 < 40,000).
+    use crate::tracking::rank_credit::RankCredit;
+    struct RacingSends {
+        calls: [Cell<u32>; 3],
+    }
+    impl ReportedSends for RacingSends {
+        fn reported(&self, row: &Candidate) -> SentCredit {
+            let slot = &self.calls[row.position as usize];
+            let seen = slot.get() + 1;
+            slot.set(seen);
+            if row.position == 1 && seen > 1 {
+                SentCredit {
+                    requests: 1,
+                    tokens: 10_000,
+                    unsized_requests: 0,
+                }
+            } else {
+                SentCredit::default()
+            }
+        }
+
+        fn entry(&self, _row: &Candidate) -> Option<(&RankCredit, u64)> {
+            None
+        }
+    }
+    let racing = RacingSends {
+        calls: [Cell::new(0), Cell::new(0), Cell::new(0)],
+    };
+    let mut raced_waits = [0.0f32; 3];
+    let mut raced_walked = Walked::default();
+    ll.walk::<true, true>(
+        &facts,
+        &candidates,
+        &[0, 1, 2],
+        &mut raced_waits,
+        |c| c.load.as_ref(),
+        &racing,
+        &mut raced_walked,
+    );
+    assert_eq!(
+        racing.calls.each_ref().map(Cell::get),
+        [1, 1, 1],
+        "each candidate's dispatch credits must be observed once per walk"
+    );
+    assert_eq!(
+        raced_waits[1].to_bits(),
+        expected_wait.to_bits(),
+        "concurrent credit arrival must not leave provisional floor price on the 35k waiter"
+    );
+    assert!(
+        raced_waits[0] < raced_waits[1] && raced_waits[1] < raced_waits[2],
+        "d0 (40k) must still beat d1 (45k) under concurrent dispatch: {raced_waits:?}"
+    );
 }
