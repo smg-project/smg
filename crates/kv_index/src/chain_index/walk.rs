@@ -132,7 +132,8 @@ impl ChainIndex {
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
                 }
-                (version & HOT_DIRECT != 0).then(|| self.or_hot(version, &mut held[..words]));
+                (version & HOT_DIRECT != 0)
+                    .then(|| self.or_hot(run_id, version, &mut held[..words]));
                 // A worker moving from a prefix to the whole run gains its bit before it loses its
                 // entry, so the coverage word is read again after the partial table and a bit seen
                 // either time counts.
@@ -155,7 +156,8 @@ impl ChainIndex {
                     for (index, word) in held[..words].iter_mut().enumerate() {
                         *word |= coverage.word(index);
                     }
-                    (version & HOT_DIRECT != 0).then(|| self.or_hot(version, &mut held[..words]));
+                    (version & HOT_DIRECT != 0)
+                        .then(|| self.or_hot(run_id, version, &mut held[..words]));
                 }
                 let next = if position + matched < content_hashes.len() {
                     self.arena.table_find(

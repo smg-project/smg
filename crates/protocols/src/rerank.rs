@@ -714,7 +714,10 @@ impl Serialize for RerankResponse {
         let mut state = serializer.serialize_struct("RerankResponse", 6)?;
         state.serialize_field("results", &SerSlot::<0, [RerankResult]>(results.as_slice()))?;
         state.serialize_field("model", &SerSlot::<1, str>(model.as_str()))?;
-        state.serialize_field("usage", &SerSlot::<2, _>(usage))?;
+        state.serialize_field(
+            "usage",
+            &crate::common::OptUsageInfoSlot::<12>(usage.as_ref()),
+        )?;
         state.serialize_field("object", &SerSlot::<3, str>(object.as_str()))?;
         state.serialize_field("id", &SerSlot::<4, _>(id))?;
         state.serialize_field("created", &SerSlot::<5, _>(created))?;

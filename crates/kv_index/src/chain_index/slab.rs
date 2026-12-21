@@ -1,7 +1,7 @@
 use super::*;
 
 /// Incremented when any run's 24-bit seqlock wraps to 0, widening optimistic revisions beyond 2^23.
-pub(super) static SEQLOCK_WRAPS: AtomicU64 = AtomicU64::new(0);
+pub(super) static SEQLOCK_WRAPS: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
 
 #[derive(Default)]
 pub(super) struct RunMeta {

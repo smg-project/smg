@@ -11,15 +11,16 @@ use super::*;
 
 pub(super) const HOT_DIRECT: u64 = 0x0100_0000;
 pub(super) const HOT_MASK: u64 = 0x7F << 25;
+pub(super) const HINT_BIT: u64 = 1 << 31;
 pub(super) const SEQ_MASK: u64 = 0x00FF_FFFF;
 pub(super) const PROMOTE_MISSES: u64 = 4;
-
-type MetaGuard<'a> = parking_lot::MutexGuard<'a, RunMeta>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Flip {
     Join,
     Leave,
+    Sync,
+    Hint,
 }
 
 pub(super) const fn hot_slot(v: u64) -> Option<usize> {
@@ -28,8 +29,8 @@ pub(super) const fn hot_slot(v: u64) -> Option<usize> {
 
 pub(super) struct HotCoverage {
     stripes: [CachePadded<AtomicU64>; 64],
-    // (anchor witness worker id, reader hint requesting combined mode).
-    pub(super) witness: CachePadded<(AtomicU32, AtomicBool)>,
+    // (anchor witness worker id, owner tag (gen << 32 | id) + HINT_BIT requesting combined mode).
+    pub(super) witness: CachePadded<(AtomicU32, AtomicU64)>,
     // Flat-combiner sequence counters: [started, want, done].
     seq: [CachePadded<AtomicU64>; 3],
     combining: CachePadded<AtomicBool>,
@@ -38,6 +39,10 @@ pub(super) struct HotCoverage {
 impl HotCoverage {
     pub(super) fn has(&self, w: u32) -> bool {
         self.stripes[(w & 63) as usize].load(Relaxed) & (1u64 << (w >> 6)) != 0
+    }
+
+    pub(super) fn hinted(&self) -> bool {
+        self.witness.1.load(Relaxed) & HINT_BIT != 0
     }
 
     fn any_holder(&self) -> u32 {
@@ -61,6 +66,7 @@ impl HotCoverage {
         let words = slab.live_words.load(Acquire).min(slab.words);
         let mut vals = [0u64; MAX_WORDS];
         self.read_words(&mut vals[..words], n.load(Acquire));
+        fence(Acquire);
         for (i, &v) in vals[..words].iter().enumerate() {
             if let Some(c) = (v != 0).then(|| to.cell_or_make(i)).or_else(|| to.cell(i)) {
                 (c.load(Relaxed) != v).then(|| c.store(v, Release));
@@ -80,16 +86,13 @@ impl HotCoverage {
                 if self.combining.load(Relaxed) {
                     std::hint::spin_loop();
                 } else if !self.combining.swap(true, Acquire) {
-                    let mut cur = self.seq[0].load(Relaxed);
-                    for _ in 0..8 {
-                        if self.seq[1].load(SeqCst) == cur {
-                            break;
-                        }
-                        cur += 1;
-                        self.seq[0].store(cur, Release);
+                    let s = &self.seq;
+                    for _ in (0..8).take_while(|_| s[1].load(SeqCst) != s[0].load(Relaxed)) {
+                        let cur = s[0].load(Relaxed) + 1;
+                        s[0].store(cur, Release);
                         fence(SeqCst);
                         self.copy_into(cov, slab, n);
-                        self.seq[2].store(cur, Release);
+                        s[2].store(cur, Release);
                     }
                     self.combining.store(false, SeqCst);
                 }
@@ -102,8 +105,10 @@ pub(super) struct HotPool(pub(super) [OnceLock<Box<HotCoverage>>; 64], AtomicU64
 
 impl ChainIndex {
     #[inline(always)]
-    pub(super) fn has_cov(&self, cov: Coverage<'_>, v: u64, w: u32) -> bool {
-        Option::map_or_else(self.slab.hot_get(v), || has(cov, w), |h| h.has(w))
+    pub(super) fn has_cov(&self, id: u32, w: u32) -> bool {
+        let (r, c) = self.slab.run_and_coverage(id);
+        let h = self.slab.hot_get(r.version.load(Relaxed));
+        Option::map_or_else(h, || has(c, w), |h| h.has(w))
     }
 
     pub(super) fn is_empty_cov(&self, cov: Coverage<'_>, v: u64) -> bool {
@@ -112,15 +117,10 @@ impl ChainIndex {
         h.map_or_else(empty, |h| h.witness.0.load(Acquire) == GONE)
     }
 
-    pub(super) fn set_full(&self, id: u32, cov: Coverage<'_>, v: u64, w: u32, op: Flip) {
-        let hot = (v & HOT_MASK != 0).then(|| self.hot_write_locked(id, w, op));
-        hot.unwrap_or_else(|| (if op == Flip::Join { set } else { clear })(cov, w));
-    }
-
     #[cold]
-    pub(super) fn lock_slow<'a>(&self, id: u32, w: &'a RunWriter, exp: u32) -> MetaGuard<'a> {
-        let (meta, (run, cov)) = (w.meta.lock(), self.slab.run_and_coverage(id));
-        let v = run.version.load(Relaxed);
+    pub(super) fn lock_slow(&self, id: u32, exp: u32) -> parking_lot::MutexGuard<'_, RunMeta> {
+        let (run, w, cov) = self.slab.run_writer_and_coverage(id);
+        let (meta, v) = (w.meta.lock(), run.version.load(Relaxed));
         if !meta.dead && !is_root(id) && v & HOT_MASK == 0 && (v >> 32) as u32 == exp {
             let tag = (u64::from(exp) << 36) + (u64::from(id) << 4);
             let cur = self.hot_misses[id as usize & 63].load(Relaxed);
@@ -135,11 +135,12 @@ impl ChainIndex {
                 let hot = p.0[slot].get_or_init(|| {
                     Box::new(HotCoverage {
                         stripes: [const { CachePadded::new(AtomicU64::new(0)) }; 64],
-                        witness: CachePadded::new((AtomicU32::new(GONE), AtomicBool::new(false))),
+                        witness: CachePadded::new((AtomicU32::new(GONE), AtomicU64::new(0))),
                         seq: [const { CachePadded::new(AtomicU64::new(0)) }; 3],
                         combining: CachePadded::new(AtomicBool::new(false)),
                     })
                 });
+                hot.witness.1.store((v >> 32 << 32) + id as u64, Relaxed);
                 run.begin_update();
                 for i in 0..self.coverage_words() {
                     let mut val = cov.cell(i).map_or(0, |c| c.swap(0, Relaxed));
@@ -156,22 +157,21 @@ impl ChainIndex {
     }
 
     #[cold]
-    pub(super) fn or_hot(&self, v: u64, dst: &mut [u64]) {
+    pub(super) fn or_hot(&self, id: u32, v: u64, dst: &mut [u64]) {
         if let Some(h) = self.slab.hot_get(v) {
-            (!h.witness.1.load(Relaxed)).then(|| h.witness.1.store(true, Relaxed));
+            let (t, c) = ((v >> 32 << 32) + id as u64, &h.witness.1);
+            (c.load(Relaxed) == t).then(|| c.compare_exchange(t, t + HINT_BIT, Relaxed, Relaxed));
             h.read_words(dst, self.interned_workers.load(Acquire));
         }
     }
 
-    pub(super) fn switch_hot_to_combined(&self, id: u32) {
-        let (run, wr, cov) = self.slab.run_writer_and_coverage(id);
-        let (m, v) = (wr.meta.lock(), run.version.load(Relaxed));
-        if let Some(h) = Option::filter(self.slab.hot_get(v), |_| !m.dead && v & HOT_DIRECT != 0) {
-            run.begin_update();
-            self.drain_hot(id, v);
-            h.copy_into(cov, &self.slab, &self.interned_workers);
-            run.end_update_flags(HOT_DIRECT, 0);
-        }
+    pub(super) fn direct_hinted(&self, v: u64) -> bool {
+        v & HOT_DIRECT != 0 && self.slab.hot_get(v).is_some_and(HotCoverage::hinted)
+    }
+
+    pub(super) fn switch_hot(&self, id: u32) {
+        let m = self.slab.writer(id).meta.lock();
+        (!m.dead).then(|| self.set_full(id, self.slab.coverage(id), 0, Flip::Sync));
     }
 
     pub(super) fn drain_hot(&self, id: u32, v: u64) {
@@ -193,33 +193,36 @@ impl ChainIndex {
             h.stripes.iter().for_each(|s| s.store(0, Relaxed));
             (0..self.words).for_each(|i| _ = cov.cell(i).map(|c| c.store(0, Relaxed)));
             h.witness.0.store(GONE, Relaxed);
-            h.witness.1.store(false, Relaxed);
+            h.witness.1.store(0, Relaxed);
         }
         run.end_update_flags(HOT_MASK + HOT_DIRECT, 0);
         p.1.fetch_or(1u64 << slot, Release);
     }
 
-    pub(super) fn hot_write_locked(&self, id: u32, w: u32, op: Flip) {
-        let (run, cov) = self.slab.run_and_coverage(id);
+    pub(super) fn set_full(&self, id: u32, cov: Coverage<'_>, w: u32, op: Flip) {
+        let run = self.slab.run(id);
         let v = run.version.load(Relaxed);
+        let flip = matches!(op, Flip::Join | Flip::Leave);
         if let Some(h) = self.slab.hot_get(v) {
             let (wit, even) = (h.witness.0.load(Relaxed), v & 1 == 0);
             let handoff = op == Flip::Leave && wit == w;
-            let switch = even && v & HOT_DIRECT != 0 && h.witness.1.load(Relaxed);
+            let switch = even && v & HOT_DIRECT != 0 && (op == Flip::Sync || h.hinted());
             let top = switch || (handoff && even);
             top.then(|| run.begin_update());
             (handoff || switch).then(|| self.drain_hot(id, v));
-            h.flip(cov, &self.slab, &self.interned_workers, w, op, v);
+            flip.then(|| h.flip(cov, &self.slab, &self.interned_workers, w, op, v));
             (op == Flip::Join && wit == GONE).then(|| h.witness.0.store(w, Release));
             handoff.then(|| h.witness.0.store(h.any_holder(), Release));
             switch.then(|| h.copy_into(cov, &self.slab, &self.interned_workers));
             top.then(|| run.end_update_flags(if switch { HOT_DIRECT } else { 0 }, 0));
+        } else if flip {
+            (if op == Flip::Join { set } else { clear })(cov, w);
         }
     }
 
     #[inline(never)]
     pub(super) fn try_hot_flip(&self, w: u32, id: u32, r: (u64, u64), n: usize, op: Flip) -> bool {
-        let ok = |h: &&HotCoverage| r.0 & HOT_DIRECT == 0 || !h.witness.1.load(Relaxed);
+        let ok = |h: &&HotCoverage| r.0 & HOT_DIRECT == 0 || !h.hinted();
         self.slab.hot_get(r.0).filter(ok).is_some_and(|h| {
             let ((run, wr, cov), j) = (self.slab.run_writer_and_coverage(id), op == Flip::Join);
             self.active_runs[w as usize].store(id, SeqCst);

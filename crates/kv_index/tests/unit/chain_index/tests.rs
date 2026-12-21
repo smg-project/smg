@@ -3473,10 +3473,12 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
 }
 
+static WRAP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn promote(index: &ChainIndex, run_id: u32) {
     let gen = index.slab.run(run_id).generation();
     for _ in 0..PROMOTE_MISSES {
-        drop(index.lock_slow(run_id, index.slab.writer(run_id), gen));
+        drop(index.lock_slow(run_id, gen));
     }
 }
 
@@ -3542,9 +3544,7 @@ fn hot_run_join_leave_mode_switch_witness_handoff_and_unlink() {
         .slab
         .hot_get(index.slab.run(run_id).version.load(Ordering::Relaxed))
         .expect("hot")
-        .witness
-        .1
-        .load(Ordering::Acquire));
+        .hinted());
 
     index.apply_stored(w2, &blocks, None, &mut m2).expect("s2");
     assert!(index.slab.run(run_id).version.load(Ordering::Relaxed) & HOT_DIRECT == 0);
@@ -3896,6 +3896,7 @@ fn hot_run_concurrent_join_leave_splits_clears_and_readers() {
 
 #[test]
 fn hot_run_lock_slow_guards_and_version_wrapping() {
+    let _wrap_lock = WRAP_TEST_LOCK.lock();
     let index = ChainIndex::with_max_workers(64);
     let w0 = index.intern_worker("w0").expect("w0");
     let chain: Vec<ContentHash> = (0..6).map(|p| content(801, p)).collect();
@@ -3907,12 +3908,12 @@ fn hot_run_lock_slow_guards_and_version_wrapping() {
     let gen0 = index.slab.run(run_id).generation();
 
     for _ in 0..PROMOTE_MISSES {
-        drop(index.lock_slow(0, index.slab.writer(0), 0));
+        drop(index.lock_slow(0, 0));
     }
     assert!(hot_slot(index.slab.run(0).version.load(Ordering::Relaxed)).is_none());
 
     for _ in 0..PROMOTE_MISSES {
-        drop(index.lock_slow(run_id, index.slab.writer(run_id), gen0 + 1));
+        drop(index.lock_slow(run_id, gen0 + 1));
     }
     assert!(hot_slot(index.slab.run(run_id).version.load(Ordering::Relaxed)).is_none());
     assert!(index.slab.hot.get().is_none());
@@ -3933,20 +3934,20 @@ fn hot_run_lock_slow_guards_and_version_wrapping() {
     let alias = alias_id.expect("bucket alias");
     let alias_gen = index.slab.run(alias).generation();
     for _ in 0..(PROMOTE_MISSES - 2) {
-        drop(index.lock_slow(run_id, index.slab.writer(run_id), gen0));
+        drop(index.lock_slow(run_id, gen0));
     }
     for _ in 0..(PROMOTE_MISSES - 2) {
-        drop(index.lock_slow(alias, index.slab.writer(alias), alias_gen));
+        drop(index.lock_slow(alias, alias_gen));
     }
     assert!(hot_slot(index.slab.run(alias).version.load(Ordering::Relaxed)).is_none());
     assert!(index.slab.hot.get().is_none());
 
     for _ in 0..(PROMOTE_MISSES - 1) {
-        drop(index.lock_slow(run_id, index.slab.writer(run_id), gen0));
+        drop(index.lock_slow(run_id, gen0));
         assert!(hot_slot(index.slab.run(run_id).version.load(Ordering::Relaxed)).is_none());
         assert!(index.slab.hot.get().is_none());
     }
-    drop(index.lock_slow(run_id, index.slab.writer(run_id), gen0));
+    drop(index.lock_slow(run_id, gen0));
     let v1 = index.slab.run(run_id).version.load(Ordering::Relaxed);
     let slot1 = hot_slot(v1).expect("promoted");
     assert_eq!(v1 & HOT_DIRECT, HOT_DIRECT);
@@ -4044,7 +4045,7 @@ fn hot_run_lock_slow_guards_and_version_wrapping() {
         }
     }
     assert_eq!(wrun.version.load(Ordering::Relaxed), rev0.0);
-    assert_eq!(wrap_idx.held_in(wrid, &win0, rev0.0, wp), 4);
+    assert_eq!(wrap_idx.held_in(wrid, &win0, wp), 4);
     assert!(!wrun.confirm(rev0));
     assert!(!wrap_idx.try_hot_flip(wx, wrid, rev0, 2, Flip::Join));
     wrap_idx
@@ -4089,7 +4090,7 @@ fn hot_run_lock_slow_guards_and_version_wrapping() {
     assert!(hot_slot(run.version.load(Ordering::Relaxed)).is_none());
     promote(&index, run_id);
     assert!(hot_slot(run.version.load(Ordering::Relaxed)).is_none());
-    index.switch_hot_to_combined(run_id);
+    index.switch_hot(run_id);
     assert!(hot_slot(run.version.load(Ordering::Relaxed)).is_none());
 
     let recycled_ch: Vec<ContentHash> = (0..4).map(|p| content(899, p)).collect();
@@ -4101,7 +4102,7 @@ fn hot_run_lock_slow_guards_and_version_wrapping() {
     let rec_id = mr.get(recycled_bl[0].seq_hash).expect("rec").run;
     assert_eq!(rec_id, run_id);
     let rec_gen = run.generation();
-    drop(index.lock_slow(rec_id, index.slab.writer(rec_id), rec_gen));
+    drop(index.lock_slow(rec_id, rec_gen));
     assert!(hot_slot(run.version.load(Ordering::Relaxed)).is_none());
     let rec_sq: Vec<SequenceHash> = recycled_bl.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(w0, &rec_sq, &mut mr);
@@ -4180,14 +4181,8 @@ fn hot_run_drain_hot_blocks_and_debug_sync_direct() {
     );
     let v_after = index.slab.run(run_id).version.load(Ordering::Relaxed);
     assert_eq!(scores(&index, &chain), vec![(w0, 6), (w1, 6)]);
-    assert!(!index
-        .slab
-        .hot_get(v_after)
-        .expect("hot")
-        .witness
-        .1
-        .load(Ordering::Acquire));
-    index.switch_hot_to_combined(run_id);
+    assert!(!index.slab.hot_get(v_after).expect("hot").hinted());
+    index.switch_hot(run_id);
     assert_eq!(
         index.slab.run(run_id).version.load(Ordering::Relaxed),
         v_after
@@ -4202,9 +4197,7 @@ fn hot_run_drain_hot_blocks_and_debug_sync_direct() {
         .slab
         .hot_get(index.slab.run(run_id).version.load(Ordering::Relaxed))
         .expect("hot")
-        .witness
-        .1
-        .load(Ordering::Acquire));
+        .hinted());
 
     let chain_ext: Vec<ContentHash> = (0..8).map(|p| content(803, p)).collect();
     let bl_ext = blocks_of(&chain_ext);
@@ -4345,12 +4338,13 @@ fn hot_run_witness_handoff_partial_downgrade_and_high_worker() {
     let r2 = mu0.get(bl2[0].seq_hash).expect("r2").run;
     promote(&idx2, r2);
     assert_eq!(scores(&idx2, &ch2), vec![(u0, 4)]);
-    idx2.switch_hot_to_combined(r2);
+    idx2.switch_hot(r2);
     assert!(idx2.slab.coverage(r2).cell(1).is_none());
 }
 
 #[test]
 fn hot_run_try_hot_flip_and_try_leave_hot_rejections() {
+    let _wrap_lock = WRAP_TEST_LOCK.lock();
     let index = ChainIndex::with_max_workers(64);
     let w0 = index.intern_worker("w0").expect("w0");
     let w1 = index.intern_worker("w1").expect("w1");
@@ -4441,6 +4435,7 @@ fn walk_match_prefix_even_odd_and_mismatch_positions() {
 #[test]
 fn hot_run_lock_free_paths_bypass_writer_mutex() {
     use std::{sync::mpsc, time::Duration};
+    let _wrap_lock = WRAP_TEST_LOCK.lock();
     let index = ChainIndex::with_max_workers(64);
     let w0 = index.intern_worker("w0").expect("w0");
     let w1 = index.intern_worker("w1").expect("w1");
@@ -4499,23 +4494,11 @@ fn hot_run_lock_free_paths_bypass_writer_mutex() {
         |w, sc| stale_seen.push((w, sc)),
     );
     assert!(stale_seen.is_empty());
-    assert!(!index
-        .slab
-        .hot_get(v_direct)
-        .expect("hot")
-        .witness
-        .1
-        .load(Ordering::Acquire));
+    assert!(!index.slab.hot_get(v_direct).expect("hot").hinted());
     assert!(run_while_locked(run_id, &|| {
         assert_eq!(scores(&index, &chain), vec![(w0, 8)]);
     }));
-    assert!(index
-        .slab
-        .hot_get(v_direct)
-        .expect("hot")
-        .witness
-        .1
-        .load(Ordering::Acquire));
+    assert!(index.slab.hot_get(v_direct).expect("hot").hinted());
     let mut m_switch = ChainBlockMap::default();
     index
         .apply_stored(w1, &blocks, None, &mut m_switch)
@@ -4558,13 +4541,13 @@ fn hot_run_write_locked_version_witness_and_clear_all() {
     let v_dir = run.version.load(Ordering::Relaxed);
     assert_ne!(v_dir & HOT_DIRECT, 0);
     let hot = index.slab.hot_get(v_dir).expect("hot");
-    assert!(hot.witness.1.load(Ordering::Acquire));
+    assert!(hot.hinted());
 
     {
         let _meta = index.slab.writer(run_id).meta.lock();
         run.begin_update();
         let v_odd_dir = run.version.load(Ordering::Relaxed);
-        index.hot_write_locked(run_id, w1, Flip::Join);
+        index.set_full(run_id, cov, w1, Flip::Join);
         assert_eq!(run.version.load(Ordering::Relaxed), v_odd_dir);
         assert_ne!(run.version.load(Ordering::Relaxed) & HOT_DIRECT, 0);
         run.end_update();
@@ -4575,7 +4558,7 @@ fn hot_run_write_locked_version_witness_and_clear_all() {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 entered.store(true, Ordering::Release);
-                index.hot_write_locked(run_id, w1, Flip::Leave);
+                index.set_full(run_id, cov, w1, Flip::Leave);
                 done.store(true, Ordering::Release);
             });
             while !entered.load(Ordering::Acquire) {
@@ -4593,24 +4576,24 @@ fn hot_run_write_locked_version_witness_and_clear_all() {
         assert_ne!(cov.word(0), 0);
 
         let v0 = run.version.load(Ordering::Relaxed);
-        index.hot_write_locked(run_id, w1, Flip::Join);
+        index.set_full(run_id, cov, w1, Flip::Join);
         assert_eq!(hot.witness.0.load(Ordering::Acquire), w0);
         assert_eq!(run.version.load(Ordering::Relaxed), v0);
 
-        index.hot_write_locked(run_id, w1, Flip::Leave);
+        index.set_full(run_id, cov, w1, Flip::Leave);
         assert_eq!(hot.witness.0.load(Ordering::Acquire), w0);
         assert_eq!(run.version.load(Ordering::Relaxed), v0);
 
-        index.hot_write_locked(run_id, w1, Flip::Join);
-        index.hot_write_locked(run_id, w0, Flip::Leave);
+        index.set_full(run_id, cov, w1, Flip::Join);
+        index.set_full(run_id, cov, w0, Flip::Leave);
         assert_eq!(hot.witness.0.load(Ordering::Acquire), w1);
         assert_eq!(run.version.load(Ordering::Relaxed), v0 + 2);
 
-        index.hot_write_locked(run_id, w0, Flip::Join);
+        index.set_full(run_id, cov, w0, Flip::Join);
         run.begin_update();
         let v_odd = run.version.load(Ordering::Relaxed);
         assert_eq!(v_odd & 1, 1);
-        index.hot_write_locked(run_id, w1, Flip::Leave);
+        index.set_full(run_id, cov, w1, Flip::Leave);
         assert_eq!(hot.witness.0.load(Ordering::Acquire), w0);
         assert_eq!(run.version.load(Ordering::Relaxed), v_odd);
         run.end_update();
@@ -4623,7 +4606,8 @@ fn hot_run_write_locked_version_witness_and_clear_all() {
         assert!(!hot.has(w0));
         assert_eq!(cov.word(0), 0);
         assert_eq!(hot.witness.0.load(Ordering::Acquire), GONE);
-        assert!(!hot.witness.1.load(Ordering::Acquire));
+        assert!(!hot.hinted());
+        assert_eq!(hot.witness.1.load(Ordering::Acquire), 0);
     }
 }
 
@@ -4756,7 +4740,7 @@ fn hot_run_recycled_resets_miss_counter_and_read_words_bounds() {
     let r0 = m0.get(blocks[0].seq_hash).expect("r0").run;
     let gen0 = index.slab.run(r0).generation();
     for _ in 0..(PROMOTE_MISSES - 1) {
-        drop(index.lock_slow(r0, index.slab.writer(r0), gen0));
+        drop(index.lock_slow(r0, gen0));
         assert!(hot_slot(index.slab.run(r0).version.load(Ordering::Relaxed)).is_none());
         assert!(index.slab.hot.get().is_none());
     }
@@ -4772,11 +4756,11 @@ fn hot_run_recycled_resets_miss_counter_and_read_words_bounds() {
     let gen1 = index.slab.run(r1).generation();
     assert_eq!(gen1, gen0 + 1);
     for _ in 0..(PROMOTE_MISSES - 1) {
-        drop(index.lock_slow(r1, index.slab.writer(r1), gen1));
+        drop(index.lock_slow(r1, gen1));
         assert!(hot_slot(index.slab.run(r1).version.load(Ordering::Relaxed)).is_none());
         assert!(index.slab.hot.get().is_none());
     }
-    drop(index.lock_slow(r1, index.slab.writer(r1), gen1));
+    drop(index.lock_slow(r1, gen1));
     let v = index.slab.run(r1).version.load(Ordering::Relaxed);
     assert!(hot_slot(v).is_some());
     assert_ne!(v & HOT_DIRECT, 0);
@@ -4804,7 +4788,7 @@ fn hot_run_recycled_resets_miss_counter_and_read_words_bounds() {
     assert_eq!(all_words, [(1u64 << w3) | (1u64 << w10), 1u64]);
 
     assert_eq!(scores(&index, &chain2), vec![(w3, 6), (w10, 6), (w64, 6)]);
-    assert!(hot.witness.1.load(Ordering::Acquire));
+    assert!(hot.hinted());
     let mut m0_b = ChainBlockMap::default();
     index
         .apply_stored(w0, &blocks2, None, &mut m0_b)
@@ -4821,6 +4805,7 @@ fn hot_run_recycled_resets_miss_counter_and_read_words_bounds() {
 
 #[test]
 fn hot_run_seqlock_wrap_revalidates_window_before_flip() {
+    let _wrap_lock = WRAP_TEST_LOCK.lock();
     let index = ChainIndex::with_max_workers(64);
     let w0 = index.intern_worker("w0").expect("w0");
     let w1 = index.intern_worker("w1").expect("w1");
@@ -5040,20 +5025,38 @@ fn hot_run_child_insertion_succeeds_under_witness_churn() {
     idx_dead.discard_run(c_dead, dw);
 
     let index = ChainIndex::with_max_workers(64);
-    let w_anchor = index.intern_worker("anchor").expect("anchor");
     let w_a = index.intern_worker("wa").expect("wa");
     let w_b = index.intern_worker("wb").expect("wb");
+    let w_anchor = index.intern_worker("anchor").expect("anchor");
     let w_ins = index.intern_worker("ins").expect("ins");
     let prefix: Vec<ContentHash> = (0..8).map(|p| content(1400, p)).collect();
     let prefix_bl = blocks_of(&prefix);
     let prefix_sq: Vec<SequenceHash> = prefix_bl.iter().map(|b| b.seq_hash).collect();
+    let mut ma = ChainBlockMap::default();
+    let mut mb = ChainBlockMap::default();
     let mut m_anchor = ChainBlockMap::default();
     let mut m_ins = ChainBlockMap::default();
     index
+        .apply_stored(w_a, &prefix_bl, None, &mut ma)
+        .expect("a0");
+    let hot_id = ma.get(prefix_bl[0].seq_hash).expect("hot_id").run;
+    promote(&index, hot_id);
+    assert_eq!(
+        index
+            .slab
+            .hot_get(index.slab.run(hot_id).version.load(Ordering::Acquire))
+            .expect("hot")
+            .witness
+            .0
+            .load(Ordering::Acquire),
+        w_a
+    );
+    index
+        .apply_stored(w_b, &prefix_bl, None, &mut mb)
+        .expect("b0");
+    index
         .apply_stored(w_anchor, &prefix_bl, None, &mut m_anchor)
         .expect("anchor");
-    let hot_id = m_anchor.get(prefix_bl[0].seq_hash).expect("hot_id").run;
-    promote(&index, hot_id);
     index
         .apply_stored(w_ins, &prefix_bl, None, &mut m_ins)
         .expect("ins_prefix");
@@ -5069,16 +5072,8 @@ fn hot_run_child_insertion_succeeds_under_witness_churn() {
         NONE
     );
 
-    let mut ma = ChainBlockMap::default();
-    let mut mb = ChainBlockMap::default();
-    index
-        .apply_stored(w_a, &prefix_bl, None, &mut ma)
-        .expect("a0");
-    index
-        .apply_stored(w_b, &prefix_bl, None, &mut mb)
-        .expect("b0");
     let stop = AtomicBool::new(false);
-    let bumps = AtomicUsize::new(0);
+    let handoffs = AtomicUsize::new(0);
     let gate = Barrier::new(2);
     let suffixes: Vec<(Vec<ContentHash>, Vec<StoredBlock>)> = (0..80u64)
         .map(|k| {
@@ -5095,26 +5090,45 @@ fn hot_run_child_insertion_succeeds_under_witness_churn() {
         }
     }
 
+    let mut start_handoffs = 0usize;
     std::thread::scope(|s| {
-        let (index, prefix_bl, prefix_sq, stop, bumps, gate) =
-            (&index, &prefix_bl, &prefix_sq, &stop, &bumps, &gate);
+        let (index, prefix_bl, prefix_sq, stop, handoffs, gate) =
+            (&index, &prefix_bl, &prefix_sq, &stop, &handoffs, &gate);
         s.spawn(move || {
+            let _stop = StopGuard(stop);
             gate.wait();
             while !stop.load(Ordering::Acquire) {
-                let run = index.slab.run(hot_id);
-                let _meta = index.slab.writer(hot_id).meta.lock();
-                run.begin_update();
-                run.end_update();
-                bumps.fetch_add(1, Ordering::Relaxed);
-                drop(_meta);
                 index.apply_removed(w_a, prefix_sq, &mut ma);
+                let v1 = index.slab.run(hot_id).version.load(Ordering::Acquire);
+                assert_eq!(
+                    index
+                        .slab
+                        .hot_get(v1)
+                        .expect("hot")
+                        .witness
+                        .0
+                        .load(Ordering::Acquire),
+                    w_b
+                );
                 index
                     .apply_stored(w_a, prefix_bl, None, &mut ma)
                     .expect("a_re");
                 index.apply_removed(w_b, prefix_sq, &mut mb);
+                let v2 = index.slab.run(hot_id).version.load(Ordering::Acquire);
+                assert_eq!(
+                    index
+                        .slab
+                        .hot_get(v2)
+                        .expect("hot")
+                        .witness
+                        .0
+                        .load(Ordering::Acquire),
+                    w_a
+                );
                 index
                     .apply_stored(w_b, prefix_bl, None, &mut mb)
                     .expect("b_re");
+                handoffs.fetch_add(1, Ordering::Release);
             }
             index.apply_removed(w_a, prefix_sq, &mut ma);
             index.apply_removed(w_b, prefix_sq, &mut mb);
@@ -5122,14 +5136,22 @@ fn hot_run_child_insertion_succeeds_under_witness_churn() {
 
         let _stop = StopGuard(stop);
         gate.wait();
+        while handoffs.load(Ordering::Acquire) == 0 && !stop.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        start_handoffs = handoffs.load(Ordering::Acquire);
         for (_, bl) in &suffixes {
             index
                 .apply_stored(w_ins, &bl[8..], Some(prefix_sq[7]), &mut m_ins)
                 .expect("child_ins");
         }
+        while handoffs.load(Ordering::Acquire) <= start_handoffs && !stop.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
     });
 
-    assert!(bumps.load(Ordering::Acquire) > 0);
+    assert!(start_handoffs > 0);
+    assert!(handoffs.load(Ordering::Acquire) > start_handoffs);
     for (full, _) in &suffixes {
         assert_eq!(scores(&index, full), vec![(w_anchor, 8), (w_ins, 32)]);
     }
@@ -5326,4 +5348,217 @@ fn hot_run_randomized_differential_against_reference() {
     assert_eq!(index.current_size(), 0);
     assert_eq!(index.entry_count(), 0);
     assert_eq!(index.stats().runs_live, 0);
+}
+
+#[test]
+fn hot_run_switches_to_combined_on_extension_tail_trim_and_split() {
+    let index = ChainIndex::with_max_workers(64);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+
+    let base_a: Vec<ContentHash> = (0..8).map(|p| content(4100, p)).collect();
+    let mut ext_a = base_a.clone();
+    ext_a.extend((0..4).map(|p| content(4101, p)));
+    let bl_a = blocks_of(&ext_a);
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    index
+        .apply_stored(w0, &bl_a[..8], None, &mut m0)
+        .expect("a0");
+    let run_a = m0.get(bl_a[0].seq_hash).expect("run_a").run;
+    promote(&index, run_a);
+    index
+        .apply_stored(w1, &bl_a[..8], None, &mut m1)
+        .expect("a1");
+    assert_ne!(
+        index.slab.run(run_a).version.load(Ordering::Relaxed) & HOT_DIRECT,
+        0
+    );
+    assert!(!index.direct_hinted(index.slab.run(run_a).version.load(Ordering::Relaxed)));
+    assert_eq!(scores(&index, &base_a), vec![(w0, 8), (w1, 8)]);
+    let (_, rev_a) = index.slab.run(run_a).snapshot();
+    assert_ne!(rev_a.0 & HOT_DIRECT, 0);
+    assert!(index.direct_hinted(rev_a.0));
+    assert!(!index.try_hot_flip(w2, run_a, rev_a, 8, Flip::Join));
+    assert!(!index.try_hot_flip(w1, run_a, rev_a, 8, Flip::Leave));
+    index
+        .apply_stored(w0, &bl_a[8..], Some(bl_a[7].seq_hash), &mut m0)
+        .expect("ext_a");
+    let v_a_after = index.slab.run(run_a).version.load(Ordering::Relaxed);
+    assert_eq!(v_a_after & HOT_DIRECT, 0);
+    assert!(!index.direct_hinted(v_a_after));
+    assert_eq!(scores(&index, &ext_a), vec![(w0, 12), (w1, 8)]);
+
+    let base_b: Vec<ContentHash> = (0..8).map(|p| content(4110, p)).collect();
+    let mut ext_b1 = base_b.clone();
+    ext_b1.extend((0..3).map(|p| content(4111, p)));
+    let mut ext_b2 = ext_b1.clone();
+    ext_b2.extend((0..3).map(|p| content(4112, p)));
+    let bl_b = blocks_of(&ext_b2);
+    let (mut mb0, mut mb1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    index
+        .apply_stored(w0, &bl_b[..8], None, &mut mb0)
+        .expect("b0");
+    let run_b = mb0.get(bl_b[0].seq_hash).expect("run_b").run;
+    index
+        .apply_stored(w0, &bl_b[8..11], Some(bl_b[7].seq_hash), &mut mb0)
+        .expect("b_child");
+    promote(&index, run_b);
+    index
+        .apply_stored(w1, &bl_b[..8], None, &mut mb1)
+        .expect("b1");
+    assert_eq!(scores(&index, &base_b), vec![(w0, 8), (w1, 8)]);
+    assert_ne!(
+        index.slab.run(run_b).version.load(Ordering::Relaxed) & HOT_DIRECT,
+        0
+    );
+    index
+        .apply_stored(w0, &bl_b, None, &mut mb0)
+        .expect("b_desc");
+    assert_eq!(
+        index.slab.run(run_b).version.load(Ordering::Relaxed) & HOT_DIRECT,
+        0
+    );
+    assert_eq!(scores(&index, &ext_b2), vec![(w0, 14), (w1, 8)]);
+
+    let base_c: Vec<ContentHash> = (0..8).map(|p| content(4120, p)).collect();
+    let bl_c = blocks_of(&base_c);
+    let sq_c: Vec<SequenceHash> = bl_c.iter().map(|b| b.seq_hash).collect();
+    let (mut mc0, mut mc1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    index.apply_stored(w0, &bl_c, None, &mut mc0).expect("c0");
+    let run_c = mc0.get(bl_c[0].seq_hash).expect("run_c").run;
+    promote(&index, run_c);
+    index.apply_stored(w1, &bl_c, None, &mut mc1).expect("c1");
+    assert_eq!(scores(&index, &base_c), vec![(w0, 8), (w1, 8)]);
+    assert_ne!(
+        index.slab.run(run_c).version.load(Ordering::Relaxed) & HOT_DIRECT,
+        0
+    );
+    index.apply_removed(w1, &sq_c[5..], &mut mc1);
+    assert_eq!(
+        index.slab.run(run_c).version.load(Ordering::Relaxed) & HOT_DIRECT,
+        0
+    );
+    assert_eq!(scores(&index, &base_c), vec![(w0, 8), (w1, 5)]);
+
+    let base_d: Vec<ContentHash> = (0..8).map(|p| content(4130, p)).collect();
+    let bl_d = blocks_of(&base_d);
+    let (mut md0, mut md1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    index.apply_stored(w0, &bl_d, None, &mut md0).expect("d0");
+    let run_d = md0.get(bl_d[0].seq_hash).expect("run_d").run;
+    promote(&index, run_d);
+    index.apply_stored(w1, &bl_d, None, &mut md1).expect("d1");
+    assert_eq!(scores(&index, &base_d), vec![(w0, 8), (w1, 8)]);
+    assert_ne!(
+        index.slab.run(run_d).version.load(Ordering::Relaxed) & HOT_DIRECT,
+        0
+    );
+    {
+        let mut meta = index.slab.writer(run_d).meta.lock();
+        let suf = index
+            .split_locked(run_d, &mut meta, 4)
+            .ok()
+            .expect("split_d");
+        assert_ne!(suf, GONE);
+    }
+    assert_eq!(
+        index.slab.run(run_d).version.load(Ordering::Relaxed) & HOT_DIRECT,
+        0
+    );
+    assert_eq!(scores(&index, &base_d), vec![(w0, 8), (w1, 8)]);
+
+    let cold_ch: Vec<ContentHash> = (0..4).map(|p| content(4140, p)).collect();
+    let cold_bl = blocks_of(&cold_ch);
+    let mut mcold = ChainBlockMap::default();
+    index
+        .apply_stored(w0, &cold_bl, None, &mut mcold)
+        .expect("cold");
+    let cold_id = mcold.get(cold_bl[0].seq_hash).expect("cold_id").run;
+    assert!(!index.direct_hinted(index.slab.run(cold_id).version.load(Ordering::Relaxed)));
+    index.switch_hot(cold_id);
+    {
+        let _meta = index.slab.writer(cold_id).meta.lock();
+        index.set_full(cold_id, index.slab.coverage(cold_id), w0, Flip::Hint);
+    }
+    assert_eq!(scores(&index, &cold_ch), vec![(w0, 4)]);
+}
+
+#[test]
+fn hot_run_stale_lookup_does_not_hint_replacement_owner() {
+    const { assert!(RUN_DIR * RUN_CHUNK <= (1 << 31)) };
+    let index = ChainIndex::with_max_workers(64);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+
+    let ch_seed: Vec<ContentHash> = (0..4).map(|p| content(4200, p)).collect();
+    let bl_seed = blocks_of(&ch_seed);
+    let sq_seed: Vec<SequenceHash> = bl_seed.iter().map(|b| b.seq_hash).collect();
+    index
+        .apply_stored(w0, &bl_seed, None, &mut m0)
+        .expect("seed");
+    let id_a = m0.get(bl_seed[0].seq_hash).expect("id_a").run;
+    index.apply_removed(w0, &sq_seed, &mut m0);
+
+    let ch_a: Vec<ContentHash> = (0..6).map(|p| content(4201, p)).collect();
+    let bl_a = blocks_of(&ch_a);
+    let sq_a: Vec<SequenceHash> = bl_a.iter().map(|b| b.seq_hash).collect();
+    index.apply_stored(w0, &bl_a, None, &mut m0).expect("a0");
+    assert_eq!(m0.get(bl_a[0].seq_hash).expect("a").run, id_a);
+    let gen_a = index.slab.run(id_a).generation();
+    assert!(gen_a >= 1);
+    promote(&index, id_a);
+    let v_a = index.slab.run(id_a).version.load(Ordering::Relaxed);
+    let slot_a = hot_slot(v_a).expect("slot_a");
+    let hot = index.slab.hot_get(v_a).expect("hot");
+
+    let mut scratch = [0u64; 1];
+    let wrong_gen_v = ((u64::from(gen_a + 1)) << 32) | (v_a & 0xFFFF_FFFF);
+    index.or_hot(id_a, wrong_gen_v, &mut scratch);
+    assert!(!hot.hinted());
+    index.or_hot(id_a + 1, v_a, &mut scratch);
+    assert!(!hot.hinted());
+
+    index.apply_removed(w0, &sq_a, &mut m0);
+    index.or_hot(id_a, v_a, &mut scratch);
+    assert!(!hot.hinted());
+
+    let ch_keep: Vec<ContentHash> = (0..4).map(|p| content(4202, p)).collect();
+    let bl_keep = blocks_of(&ch_keep);
+    index
+        .apply_stored(w0, &bl_keep, None, &mut m0)
+        .expect("keep");
+    assert_eq!(m0.get(bl_keep[0].seq_hash).expect("keep").run, id_a);
+
+    let ch_b: Vec<ContentHash> = (0..6).map(|p| content(4203, p)).collect();
+    let bl_b = blocks_of(&ch_b);
+    let sq_b: Vec<SequenceHash> = bl_b.iter().map(|b| b.seq_hash).collect();
+    index.apply_stored(w0, &bl_b, None, &mut m0).expect("b0");
+    let id_b = m0.get(bl_b[0].seq_hash).expect("id_b").run;
+    assert_ne!(id_b, id_a);
+    promote(&index, id_b);
+    let v_b = index.slab.run(id_b).version.load(Ordering::Relaxed);
+    assert_eq!(hot_slot(v_b), Some(slot_a));
+    assert!(!hot.hinted());
+
+    index.or_hot(id_a, v_a, &mut scratch);
+    assert!(!hot.hinted());
+    index.apply_stored(w1, &bl_b, None, &mut m1).expect("b1");
+    assert_ne!(
+        index.slab.run(id_b).version.load(Ordering::Relaxed) & HOT_DIRECT,
+        0
+    );
+
+    index.apply_removed(w1, &sq_b, &mut m1);
+    index.apply_removed(w0, &sq_b, &mut m0);
+
+    promote(&index, id_a);
+    let v_a2 = index.slab.run(id_a).version.load(Ordering::Relaxed);
+    assert_eq!(hot_slot(v_a2), Some(slot_a));
+    assert_eq!(index.slab.run(id_a).generation(), gen_a + 1);
+    assert!(!hot.hinted());
+    index.or_hot(id_a, v_a, &mut scratch);
+    assert!(!hot.hinted());
+    assert_eq!(scores(&index, &ch_keep), vec![(w0, 4)]);
+    assert!(hot.hinted());
 }

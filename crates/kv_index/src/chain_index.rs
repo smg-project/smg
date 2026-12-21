@@ -870,8 +870,7 @@ impl ChainIndex {
     }
 
     fn holding(&self, run_id: u32, worker: u32) -> Holding {
-        let (run, coverage) = self.slab.run_and_coverage(run_id);
-        if self.has_cov(coverage, run.version.load(Ordering::Relaxed), worker) {
+        if self.has_cov(run_id, worker) {
             return Holding::Full;
         }
         let table = self.slab.run(run_id).partials.load(Ordering::Relaxed);
@@ -927,9 +926,8 @@ impl ChainIndex {
     /// no partial entry fits: the bit goes anyway, so the worker then holds nothing of the run.
     fn set_holding(&self, run_id: u32, worker: u32, cutoff: usize) -> bool {
         let (run, coverage) = self.slab.run_and_coverage(run_id);
-        let v = run.version.load(Ordering::Relaxed);
         let len = run.len();
-        let was_full = self.has_cov(coverage, v, worker);
+        let was_full = self.has_cov(run_id, worker);
         let table = run.partials.load(Ordering::Relaxed);
         let entry = if was_full {
             None
@@ -938,7 +936,7 @@ impl ChainIndex {
         };
         if cutoff >= len {
             if !was_full {
-                self.set_full(run_id, coverage, v, worker, Flip::Join);
+                self.set_full(run_id, coverage, worker, Flip::Join);
             }
             if let Some((slot, _)) = entry {
                 self.drop_partial(run, table, slot);
@@ -946,7 +944,7 @@ impl ChainIndex {
             true
         } else if cutoff == 0 {
             if was_full {
-                self.set_full(run_id, coverage, v, worker, Flip::Leave);
+                self.set_full(run_id, coverage, worker, Flip::Leave);
             }
             if let Some((slot, _)) = entry {
                 self.drop_partial(run, table, slot);
@@ -965,7 +963,7 @@ impl ChainIndex {
                     // worker that holds a prefix: keep the two writes inside one version step.
                     run.begin_update();
                     let placed = self.add_partial(run, table, worker, cutoff as u32);
-                    self.set_full(run_id, coverage, v, worker, Flip::Leave);
+                    self.set_full(run_id, coverage, worker, Flip::Leave);
                     run.end_update();
                     placed
                 }
@@ -1134,6 +1132,7 @@ impl ChainIndex {
             self.arena.free_table(children);
             suffix_id
         };
+        self.set_full(run_id, coverage, 0, Flip::Hint);
         // Done after the truncation so no reader sees a bit for the whole old run.
         for (worker, cutoff) in partials {
             if cutoff as usize >= at {
@@ -1361,7 +1360,7 @@ impl ChainIndex {
                 force_lock = false;
                 Plan::Lock
             } else if offset < len {
-                let held = self.held_in(run_id, &window, version, worker);
+                let held = self.held_in(run_id, &window, worker);
                 if held < offset {
                     Plan::Lock
                 } else {
@@ -1387,6 +1386,7 @@ impl ChainIndex {
             if !run.confirm(rev) {
                 continue;
             }
+            bool::then(self.direct_hinted(version), || self.switch_hot(run_id));
             match plan {
                 Plan::InsertAt(at) => {
                     if !self.arena.array_fits(capacity_for(remaining.len())) {
@@ -1475,10 +1475,8 @@ impl ChainIndex {
                     offset = 0;
                 }
                 Plan::Lock => {
-                    let mut meta = writer
-                        .meta
-                        .try_lock()
-                        .unwrap_or_else(|| self.lock_slow(run_id, writer, expected));
+                    let meta = writer.meta.try_lock();
+                    let mut meta = meta.unwrap_or_else(|| self.lock_slow(run_id, expected));
                     if meta.dead || run.generation() != expected || offset > run.len() {
                         return Walk::Restart;
                     }
@@ -1587,8 +1585,8 @@ impl ChainIndex {
     }
 
     #[inline]
-    fn held_in(&self, run_id: u32, window: &Window, version: u64, worker: u32) -> usize {
-        if self.has_cov(self.slab.coverage(run_id), version, worker) {
+    fn held_in(&self, run_id: u32, window: &Window, worker: u32) -> usize {
+        if self.has_cov(run_id, worker) {
             window.len as usize
         } else {
             self.arena
@@ -1924,6 +1922,7 @@ impl ChainIndex {
         if !self.has_holders(run_id) && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(run_id, &mut meta, freed);
         }
+        self.set_full(run_id, self.slab.coverage(run_id), 0, Flip::Hint);
         forgot
     }
 
@@ -2048,7 +2047,7 @@ impl ChainIndex {
             }
         }
         while let Some((run_id, mut prefix)) = stack.pop() {
-            self.switch_hot_to_combined(run_id);
+            self.switch_hot(run_id);
             let run = self.slab.run(run_id);
             let (window, _) = run.snapshot();
             let start = run.start();
@@ -2111,8 +2110,8 @@ impl ChainIndex {
                 .map(|(_, child, _)| child)
                 .collect();
             if let [only] = children[..] {
-                self.switch_hot_to_combined(run_id);
-                self.switch_hot_to_combined(only);
+                self.switch_hot(run_id);
+                self.switch_hot(only);
                 let (child_window, _) = self.slab.run(only).snapshot();
                 let parent_words = self.slab.coverage(run_id).to_words();
                 let child_words = self.slab.coverage(only).to_words();
