@@ -1247,6 +1247,32 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
+    /// Withdraws `worker`'s pushed load report, queued pushes, receipts, and push marker when its
+    /// stream is intentionally retired, without disturbing any successor at the same URL.
+    pub fn retire_pushed_loads(&self, worker: &Arc<dyn Worker>) {
+        let url = worker.url();
+        let mut reports = self.pushed_reports.lock();
+        if !self.worker_registry.is_current_handle(worker) {
+            return;
+        }
+        if let Some(state) = worker.runtime_state() {
+            state.forget_load_records();
+        }
+        let had_pushed = reports.get(url).is_some_and(|file| file.pushed_by(worker));
+        if let Some(file) = had_pushed.then(|| reports.remove(url)).flatten() {
+            self.unqueue(&file);
+        }
+        let withdraw = self.load_state.snapshot().sample_for(worker).is_some()
+            && (had_pushed || !self.loads_wanted(std::slice::from_ref(worker)));
+        if had_pushed || (withdraw && reports.get(url).is_none_or(|file| file.pushed_by(worker))) {
+            self.sink.forget(worker);
+        }
+        if withdraw {
+            self.load_state
+                .publish(vec![(Arc::clone(worker), LoadOutcome::Empty)]);
+        }
+    }
+
     /// Whether the group of `workers` needs live load state: never when the host polls none of
     /// them, and under `--disable-load-monitoring` only when routing, metrics or overload needs it.
     pub fn loads_wanted(&self, workers: &[Arc<dyn Worker>]) -> bool {

@@ -84,6 +84,13 @@ impl PushedLoadSink for PushedRecords {
             self.monitor.reset_pushed_verification(worker);
         }
     }
+
+    fn stream_retired(&self, worker: &Arc<dyn Worker>) {
+        let runs = self.runs.read();
+        if *runs {
+            self.monitor.retire_pushed_loads(worker);
+        }
+    }
 }
 
 impl LoadMonitor {

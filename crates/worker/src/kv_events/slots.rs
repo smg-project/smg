@@ -147,19 +147,13 @@ impl<T> Slots<T> {
             .is_some_and(|member| std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)))
     }
 
-    pub(super) fn holds_kind(
+    pub(super) fn member_kind(
         &self,
         key: &str,
         worker: &Arc<dyn Worker>,
-        kind: SubscriptionKind,
-    ) -> bool {
-        self.engines
-            .get(key)
-            .and_then(|slot| slot.members.get(worker.url()))
-            .is_some_and(|member| {
-                member.kind == kind
-                    && std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker))
-            })
+    ) -> Option<SubscriptionKind> {
+        let member = self.engines.get(key)?.members.get(worker.url())?;
+        std::ptr::addr_eq(member.worker.as_ptr(), Arc::as_ptr(worker)).then_some(member.kind)
     }
 
     pub(super) fn urls(&self) -> Vec<String> {

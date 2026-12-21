@@ -15,29 +15,7 @@ use crate::{
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
 
-pub(crate) fn desired_kv_stream(
-    app_context: &AppContext,
-    worker: &Arc<dyn Worker>,
-) -> Option<SubscriptionKind> {
-    if *worker.connection_mode() == ConnectionMode::Http {
-        return None;
-    }
-    if *worker.connection_mode() == ConnectionMode::Grpc
-        && app_context
-            .policy_registry
-            .worker_needs_kv_events(worker.as_ref())
-    {
-        return Some(SubscriptionKind::Events);
-    }
-    app_context
-        .worker_monitor
-        .as_ref()
-        .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
-        .then_some(SubscriptionKind::Loads)
-}
-
-/// Reconciles `worker`'s KV-event or load stream on the KV event monitor against the current
-/// policy and load-monitoring state, restarting or retiring it when the worker or kind changes.
+/// Reconciles `worker`'s KV-event or load stream against [`desired_kv_stream`].
 pub(crate) async fn reconcile_kv_stream(app_context: &AppContext, worker: &Arc<dyn Worker>) {
     if app_context.follows_controller() {
         return;
@@ -48,6 +26,31 @@ pub(crate) async fn reconcile_kv_stream(app_context: &AppContext, worker: &Arc<d
     monitor
         .reconcile_worker(worker, |w| desired_kv_stream(app_context, w))
         .await;
+}
+
+/// Picks the stream `worker` needs from the policy that places it (the role's policy for a
+/// prefill, decode or encode worker, not the model's): KV events into the model's index when that
+/// policy reads it, load records alone otherwise while the monitor wants loads. gRPC streams
+/// events; direct ZMQ streams load records only; HTTP streams nothing.
+pub(crate) fn desired_kv_stream(
+    app_context: &AppContext,
+    worker: &Arc<dyn Worker>,
+) -> Option<SubscriptionKind> {
+    if *worker.connection_mode() == ConnectionMode::Grpc
+        && app_context
+            .policy_registry
+            .worker_needs_kv_events(worker.as_ref())
+    {
+        Some(SubscriptionKind::Events)
+    } else if *worker.connection_mode() != ConnectionMode::Http {
+        app_context
+            .worker_monitor
+            .as_ref()
+            .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
+            .then_some(SubscriptionKind::Loads)
+    } else {
+        None
+    }
 }
 
 /// Adds each registered worker to its model's policy in the policy registry and starts its stream

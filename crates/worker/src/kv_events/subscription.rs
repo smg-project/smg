@@ -59,6 +59,10 @@ pub trait PushedLoadSink: Send + Sync {
     /// A sink that forwards records to a monitor must forward this too, to clear prior width
     /// attestations when the load stream connects; one that drops them does nothing.
     fn stream_connected(&self, worker: &Arc<dyn Worker>);
+
+    /// The worker's pushed-load stream was intentionally retired while the worker stays
+    /// registered; a sink that forwards records to a monitor withdraws its pushed loads here.
+    fn stream_retired(&self, _worker: &Arc<dyn Worker>) {}
 }
 
 impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
@@ -74,6 +78,10 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
 
     fn stream_connected(&self, worker: &Arc<dyn Worker>) {
         self.reset_pushed_verification(worker);
+    }
+
+    fn stream_retired(&self, worker: &Arc<dyn Worker>) {
+        self.retire_pushed_loads(worker);
     }
 }
 

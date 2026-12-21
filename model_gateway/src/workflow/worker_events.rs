@@ -2,14 +2,14 @@
 //! events for a worker with no workflow here: one imported from a mesh peer,
 //! or one a controller's worker list told (`--grand-central-address`).
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use smg_worker::{
     identity::basic::Worker,
     registry::{event::WorkerEvent, WorkerId, WorkerOrigin},
 };
 use tokio::{
-    sync::{broadcast::error::RecvError, watch::error::RecvError as WatchRecvError},
+    sync::broadcast::error::RecvError,
     task::{JoinError, JoinSet},
 };
 
@@ -20,16 +20,23 @@ use super::steps::{
     },
     shared::reconcile_kv_stream,
 };
-use crate::app_context::AppContext;
+use crate::{app_context::AppContext, policies::kv_index::event_monitor::KvEventMonitor};
 
-/// Spawns the tasks that follow the registry's events: tokenizer/pool cleanup and, on standalone
-/// gateways, KV/load stream reconciliation across worker events and policy reloads.
+/// Spawns the task that follows the registry's events. With tokenizer
+/// autoload on it also walks the registry at its start and after a lag, when
+/// an event had no reader; with autoload off it walks nothing.
+/// On standalone gateways, also reconciles KV/load streams on worker events and policy reloads.
 pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
+    if !app_context.follows_controller() {
+        if let Some(monitor) = app_context.kv_event_monitor.clone() {
+            spawn_kv_stream_reconciler(app_context, monitor);
+        }
+    }
     // With autoload off the gateway manages no tokenizer: the task then
     // follows the removals alone.
     let manages_tokenizers = !app_context.router_config.disable_tokenizer_autoload;
     let mut events = app_context.worker_registry.subscribe_events();
-    let weak_context = Arc::downgrade(app_context);
+    let app_context = Arc::downgrade(app_context);
     #[expect(
         clippy::disallowed_methods,
         reason = "the task ends with the registry; nothing waits at shutdown for a job it has not submitted"
@@ -37,7 +44,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
     tokio::spawn(async move {
         let mut event = None;
         loop {
-            let Some(context) = weak_context.upgrade() else {
+            let Some(context) = app_context.upgrade() else {
                 break;
             };
             // A peer's tombstone skips the removal workflow. Use its cleanup
@@ -86,18 +93,9 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
             };
         }
     });
-
-    if !app_context.follows_controller() && app_context.kv_event_monitor.is_some() {
-        spawn_kv_stream_reconciler(app_context);
-    }
 }
 
-enum KvReconcileTrigger {
-    Event(Result<WorkerEvent, RecvError>),
-    PolicyChanged(Result<(), WatchRecvError>),
-}
-
-fn spawn_kv_stream_reconciler(app_context: &Arc<AppContext>) {
+fn spawn_kv_stream_reconciler(app_context: &Arc<AppContext>, monitor: Arc<KvEventMonitor>) {
     let mut events = app_context.worker_registry.subscribe_events();
     let mut policy_changes = app_context.policy_registry.subscribe_policy_changes();
     let weak_context = Arc::downgrade(app_context);
@@ -107,45 +105,54 @@ fn spawn_kv_stream_reconciler(app_context: &Arc<AppContext>) {
     )]
     tokio::spawn(async move {
         let mut removals = JoinSet::new();
-        if let Some(context) = weak_context.upgrade() {
-            reconcile_all_kv_streams(&context, &mut removals).await;
-        } else {
-            return;
-        }
-        loop {
-            let trigger = tokio::select! {
-                event = events.recv() => KvReconcileTrigger::Event(event),
-                changed = policy_changes.changed() => KvReconcileTrigger::PolicyChanged(changed),
-                Some(ended) = removals.join_next(), if !removals.is_empty() => {
-                    reap_removal(ended);
-                    continue;
-                }
-            };
+        let mut event = None;
+        'reconcile: loop {
             let Some(context) = weak_context.upgrade() else {
                 break;
             };
-            match trigger {
-                KvReconcileTrigger::Event(Ok(WorkerEvent::Registered { worker, .. })) => {
+            match event {
+                None => reconcile_all_kv_streams(&context, &monitor, &mut removals).await,
+                Some(WorkerEvent::Registered { worker_id, worker })
+                    if registered_by_no_workflow(&context, &worker_id) =>
+                {
                     reconcile_kv_stream(&context, &worker).await;
                 }
-                KvReconcileTrigger::Event(Ok(WorkerEvent::Replaced { old, new, .. })) => {
+                Some(WorkerEvent::Replaced {
+                    worker_id,
+                    old,
+                    new,
+                }) => {
                     if old.url() != new.url() {
-                        leave_kv_stream(&context, old.url(), &mut removals);
+                        let url = old.url().to_owned();
+                        leave_kv_stream(&monitor, url, Some(old), &mut removals);
                     }
-                    reconcile_kv_stream(&context, &new).await;
+                    if registered_by_no_workflow(&context, &worker_id) {
+                        reconcile_kv_stream(&context, &new).await;
+                    }
                 }
-                KvReconcileTrigger::Event(Ok(WorkerEvent::Removed { worker, .. })) => {
-                    leave_kv_stream(&context, worker.url(), &mut removals);
+                Some(WorkerEvent::Removed { worker, .. }) => {
+                    let url = worker.url().to_owned();
+                    leave_kv_stream(&monitor, url, Some(worker), &mut removals);
                 }
-                KvReconcileTrigger::Event(Ok(WorkerEvent::StatusChanged { .. })) => {}
-                KvReconcileTrigger::Event(Err(RecvError::Lagged(_)))
-                | KvReconcileTrigger::PolicyChanged(Ok(())) => {
-                    reconcile_all_kv_streams(&context, &mut removals).await;
-                }
-                KvReconcileTrigger::Event(Err(RecvError::Closed))
-                | KvReconcileTrigger::PolicyChanged(Err(_)) => break,
+                Some(_) => {}
             }
             drop(context);
+            event = loop {
+                tokio::select! {
+                    next = events.recv() => match next {
+                        Ok(ev) => break Some(ev),
+                        Err(RecvError::Lagged(_)) => break None,
+                        Err(RecvError::Closed) => break 'reconcile,
+                    },
+                    changed = policy_changes.changed() => match changed {
+                        Ok(()) => break None,
+                        Err(_) => break 'reconcile,
+                    },
+                    Some(ended) = removals.join_next(), if !removals.is_empty() => {
+                        reap_removal(ended);
+                    }
+                }
+            };
         }
         while let Some(ended) = removals.join_next().await {
             reap_removal(ended);
@@ -153,38 +160,39 @@ fn spawn_kv_stream_reconciler(app_context: &Arc<AppContext>) {
     });
 }
 
-async fn reconcile_all_kv_streams(context: &AppContext, removals: &mut JoinSet<()>) {
-    let Some(monitor) = context.kv_event_monitor.as_ref() else {
-        return;
-    };
-    let mut workers = context.worker_registry.get_all_with_ids();
-    workers.sort_by_key(|(_, worker)| worker.dp_rank());
-    let mut present = HashSet::with_capacity(workers.len());
-    for (_, worker) in workers {
-        present.insert(worker.url().to_owned());
+async fn reconcile_all_kv_streams(
+    context: &AppContext,
+    monitor: &Arc<KvEventMonitor>,
+    removals: &mut JoinSet<()>,
+) {
+    let mut workers = context.worker_registry.get_all();
+    workers.sort_by_key(|worker| worker.dp_rank());
+    for worker in workers {
         reconcile_kv_stream(context, &worker).await;
     }
     for url in monitor.subscribed_urls().await {
-        if !present.contains(&url) && context.worker_registry.get_by_url(&url).is_none() {
-            leave_kv_stream(context, &url, removals);
+        if context.worker_registry.get_by_url(&url).is_none() {
+            leave_kv_stream(monitor, url, None, removals);
         }
     }
 }
 
-fn leave_kv_stream(context: &AppContext, url: &str, removals: &mut JoinSet<()>) {
-    let Some(monitor) = context.kv_event_monitor.as_ref() else {
-        return;
-    };
+fn leave_kv_stream(
+    monitor: &Arc<KvEventMonitor>,
+    url: String,
+    removed: Option<Arc<dyn Worker>>,
+    removals: &mut JoinSet<()>,
+) {
     let monitor = Arc::clone(monitor);
-    let url = url.to_owned();
     removals.spawn(async move {
         monitor.on_worker_removed(&url).await;
+        drop(removed);
     });
 }
 
 fn reap_removal(ended: Result<(), JoinError>) {
-    if let Some(panic) = ended.err().and_then(|error| error.try_into_panic().ok()) {
-        std::panic::resume_unwind(panic);
+    if let Err(error) = ended {
+        tracing::error!(%error, "KV stream removal task failed");
     }
 }
 

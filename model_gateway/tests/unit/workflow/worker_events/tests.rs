@@ -246,11 +246,59 @@ async fn standalone_app(
     )
 }
 
+async fn spawn_and_await_reconciler_ready(app: &Arc<AppContext>) {
+    let (addr, _seen, server) = serve_scheduler(Vec::new()).await;
+    let barrier_id = "peer-startup-barrier";
+    let barrier_url = format!("grpc://{addr}");
+    let mut spec = WorkerSpec::new(&barrier_url);
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.runtime_type = RuntimeType::TokenSpeed;
+    spec.models = WorkerModels::Single(Box::new(ModelCard::new("barrier-model")));
+    spec.health.disable_health_check = Some(true);
+    app.worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: barrier_id.to_owned(),
+            model_id: "barrier-model".to_owned(),
+            url: barrier_url.clone(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&spec).expect("barrier spec encodes"),
+        });
+
+    spawn_worker_event_reactions(app);
+
+    let monitor = app.kv_event_monitor.as_ref().expect("kv monitor");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !monitor
+        .subscribed_urls()
+        .await
+        .iter()
+        .any(|u| u == &barrier_url)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for startup barrier subscribe"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    app.worker_registry
+        .remove_remote(&WorkerId::from_string(barrier_id.to_owned()))
+        .expect("barrier worker removed");
+    while !monitor.subscribed_urls().await.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for startup barrier cleanup"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn a_mesh_imported_grpc_worker_opens_kv_events_stream_and_retires_on_removal() {
     let (addr, seen, server) = serve_scheduler(Vec::new()).await;
     let app = standalone_app(PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096), true, true).await;
-    spawn_worker_event_reactions(&app);
+    spawn_and_await_reconciler_ready(&app).await;
 
     app.worker_registry
         .on_remote_worker_state(&remote_grpc_state("peer-kv", addr, 1));
@@ -282,7 +330,7 @@ async fn a_mesh_imported_grpc_worker_opens_loads_stream_and_restarts_on_replacem
     let (addr, seen, server) =
         serve_scheduler_script(vec![vec![Ok(load_batch(5))], vec![Ok(load_batch(11))]]).await;
     let app = standalone_app(PolicyConfig::RoundRobin, false, true).await;
-    spawn_worker_event_reactions(&app);
+    spawn_and_await_reconciler_ready(&app).await;
 
     let worker_url = format!("grpc://{addr}");
     let mut loads = app
@@ -424,6 +472,19 @@ async fn put_pushed_hot_reload_reconciles_streams_under_disable_load_monitoring(
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
+    assert!(
+        !worker.runtime_state().unwrap().pushes_load_records(),
+        "retiring stream on reload clears pushed-load marker"
+    );
+    assert!(
+        app.worker_monitor
+            .as_ref()
+            .unwrap()
+            .load_snapshot()
+            .get(&worker_url)
+            .is_none(),
+        "retiring stream on reload withdraws published load report"
+    );
     monitor.stop().await;
     server.abort();
 }
@@ -572,4 +633,50 @@ async fn gateway_under_controller_opens_no_kv_stream_on_events_or_put_pushed() {
 
     app.kv_event_monitor.as_ref().unwrap().stop().await;
     server.abort();
+}
+
+#[tokio::test]
+async fn local_registration_skips_reconciler_until_policy_step_applies_hint() {
+    let (addr, seen, server) = serve_scheduler(Vec::new()).await;
+    let app = standalone_app(
+        PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096),
+        false,
+        true,
+    )
+    .await;
+    spawn_and_await_reconciler_ready(&app).await;
+
+    let worker = local_grpc_worker(addr);
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("local worker registers");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let monitor = app.kv_event_monitor.as_ref().expect("kv monitor");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "local registration must wait for UpdatePoliciesStep instead of opening default-policy stream"
+    );
+    assert!(monitor.get_indexer(MODEL).is_none());
+
+    UpdatePoliciesStep::register(&app, std::slice::from_ref(&worker), Some("round_robin")).await;
+    wait_until("policy step opens loads-only stream", || {
+        !seen.lock().unwrap().is_empty()
+    })
+    .await;
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].loads_only, "{requests:?}");
+    assert!(monitor.get_indexer(MODEL).is_none());
+
+    monitor.stop().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn reap_removal_logs_panic_without_unwinding_reconciler() {
+    let mut set = tokio::task::JoinSet::new();
+    set.spawn(async { panic!("boom") });
+    let ended = set.join_next().await.expect("task joins");
+    super::reap_removal(ended);
 }
