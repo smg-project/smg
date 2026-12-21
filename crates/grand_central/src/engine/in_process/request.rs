@@ -295,6 +295,7 @@ pub struct PlaceRequest<'a> {
     pub ticket: Option<Ticket>,
     pub(crate) unjudged: bool,
     pub lifted_veto_kept: Option<&'a Cell<LiftedVeto>>,
+    /// Cleared at placement entry; set only on an accepted classified first-target pick.
     pub selection_kept: Option<&'a Cell<Option<SelectionClass>>>,
     pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
     pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
@@ -378,7 +379,15 @@ impl<'a> PlaceRequest<'a> {
     }
 
     #[inline]
+    pub(super) fn clear_selection(&self) {
+        if let Some(kept) = self.selection_kept {
+            kept.set(None);
+        }
+    }
+
+    #[inline]
     pub(super) fn note_selection(&self, overlap_of: u16, decision: &Decision) {
+        // Only a placement on the pick's first target states its overlap: an alternate takes no class.
         if overlap_of != 0 {
             if let Some(kept) = self.selection_kept {
                 kept.set(decision.pick().and_then(Pick::selection));

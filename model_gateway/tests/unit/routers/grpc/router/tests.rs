@@ -2750,27 +2750,44 @@ async fn a_streamed_answer_under_grand_central_files_its_first_token_under_engin
     }
     let rendered = handle.render();
     drop(guard);
-    for expected in [
-        r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
-        r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
-        r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
-        r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
-    ] {
-        assert!(
-            rendered.lines().any(|line| line == expected),
-            "missing `{expected}` in:\n{rendered}"
-        );
-    }
-    for outcome in ["miss", "deepest_holder"] {
-        let expected = format!(
-            "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
-             selection=\"engine\",outcome=\"{outcome}\"}} 1"
-        );
-        assert!(
-            rendered.lines().any(|line| line == expected),
-            "missing `{expected}` in:\n{rendered}"
-        );
-    }
+    let lines_of = |prefix: &str| -> Vec<&str> {
+        let mut lines: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(
+        lines_of("smg_cache_aware_policy_branch_total"),
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
+        ],
+        "{rendered}"
+    );
+    assert_eq!(
+        lines_of("smg_selection_decisions_total"),
+        [
+            r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+            r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+        ],
+        "{rendered}"
+    );
+    assert_eq!(
+        lines_of("smg_selection_time_to_first_token_seconds_count"),
+        [
+            format!(
+                "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
+                 selection=\"engine\",outcome=\"deepest_holder\"}} 1"
+            ),
+            format!(
+                "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
+                 selection=\"engine\",outcome=\"miss\"}} 1"
+            ),
+        ],
+        "{rendered}"
+    );
 }
 
 #[tokio::test]

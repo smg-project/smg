@@ -783,6 +783,7 @@ impl InProcess {
     /// Places one request: decides it, and answers the worker it goes to as a [`Placement`] its
     /// caller keeps with the request.
     pub fn place<'a>(&'static self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
+        request.clear_selection();
         let placed = self.placed(request);
         #[cfg(feature = "follower")]
         let placed = self.marked(request.without_controller, placed);

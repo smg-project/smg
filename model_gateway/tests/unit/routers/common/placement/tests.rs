@@ -6581,11 +6581,13 @@ fn a_request_the_engine_places_records_selection_branch_and_outcome() {
     const DECISION: &str = "smg_selection_decisions_total";
 
     let lines_of = |rendered: &str, prefix: &str| -> Vec<String> {
-        rendered
+        let mut lines: Vec<String> = rendered
             .lines()
             .filter(|line| line.starts_with(prefix))
             .map(str::to_owned)
-            .collect()
+            .collect();
+        lines.sort_unstable();
+        lines
     };
 
     let text = "the words of one prompt, said twice. ".repeat(8);
@@ -6619,17 +6621,22 @@ fn a_request_the_engine_places_records_selection_branch_and_outcome() {
         });
         assert!(went_back);
         let rendered = handle.render();
-        for expected in [
-            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
-            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
-            r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
-            r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
-        ] {
-            assert!(
-                rendered.lines().any(|line| line == expected),
-                "missing `{expected}` in:\n{rendered}"
-            );
-        }
+        assert_eq!(
+            lines_of(&rendered, BRANCH),
+            [
+                r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
+                r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
+            ],
+            "{rendered}"
+        );
+        assert_eq!(
+            lines_of(&rendered, DECISION),
+            [
+                r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+                r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+            ],
+            "{rendered}"
+        );
     }
 
     let event_recorder = PrometheusBuilder::new().build_recorder();
@@ -6683,17 +6690,22 @@ fn a_request_the_engine_places_records_selection_branch_and_outcome() {
         );
     });
     let event_rendered = event_handle.render();
-    for expected in [
-        r#"smg_cache_aware_policy_branch_total{selection="engine",branch="event_hit"} 1"#,
-        r#"smg_cache_aware_policy_branch_total{selection="engine",branch="event_miss"} 1"#,
-        r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
-        r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
-    ] {
-        assert!(
-            event_rendered.lines().any(|line| line == expected),
-            "missing `{expected}` in:\n{event_rendered}"
-        );
-    }
+    assert_eq!(
+        lines_of(&event_rendered, BRANCH),
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="event_hit"} 1"#,
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="event_miss"} 1"#,
+        ],
+        "{event_rendered}"
+    );
+    assert_eq!(
+        lines_of(&event_rendered, DECISION),
+        [
+            r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+            r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+        ],
+        "{event_rendered}"
+    );
 
     let p2_recorder = PrometheusBuilder::new().build_recorder();
     let p2_handle = p2_recorder.handle();

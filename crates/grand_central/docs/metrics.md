@@ -506,6 +506,9 @@ Under the engine single named-holder cache-aware picks emit `smg_cache_aware_pol
 - Under a remote controller the controller exports `smg_cache_aware_policy_branch_total` and `smg_selection_decisions_total` on its `/metrics`.
   The gateway records only the requests it places itself.
 
+- The controller counts at the decider's answer, so a pick the gateway gives up still counts there: late, past its dispatch deadline, dropped, or `no-target-held`.
+  Such a request, counted in `smg_policy_placed_without_controller_total`, can count on both pages.
+
 - Profiles that read no prefix affinity, such as `power_of_two` and `round_robin`, emit none of the three series.
 
 - Pair and encode prefill picks, warm-up branches, and remote-mode first-token attribution are not classified yet.

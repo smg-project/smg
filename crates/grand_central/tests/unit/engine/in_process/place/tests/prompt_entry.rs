@@ -1278,20 +1278,62 @@ fn place_request_selection_cell_reports_miss_hit_and_none_for_non_affinity_or_sh
 
     let shed_cell = Cell::new(None);
     let shed_entry = Entry::of(&tokens);
-    let denies = |_: &dyn Worker| false;
+    let shed_calls = Cell::new(0);
+    let denies = |_: &dyn Worker| {
+        shed_calls.set(shed_calls.get() + 1);
+        shed_calls.get() <= 4
+    };
     let shed_req = PlaceRequest {
         selection_kept: Some(&shed_cell),
         ..stating(&members, &shed_entry, Some(&denies))
     };
     assert!(engine.place(&shed_req).is_err());
+    assert_eq!(shed_entry.asked.get(), 1);
     assert_eq!(shed_req.selection(), None);
 
+    let alt_cell = Cell::new(None);
+    let alt_entry = Entry::of(&tokens);
+    let alt_calls = Cell::new(0);
+    let holder = first.id();
+    let turns = |worker: &dyn Worker| {
+        alt_calls.set(alt_calls.get() + 1);
+        alt_calls.get() <= 4 || worker_id(worker) != holder
+    };
+    let alt_req = PlaceRequest {
+        selection_kept: Some(&alt_cell),
+        ..stating(&members, &alt_entry, Some(&turns))
+    };
+    let alt = engine.place(&alt_req).expect("alternate target placement");
+    assert_eq!(alt_entry.asked.get(), 1);
+    assert_ne!(alt.id(), holder);
+    assert_eq!(alt.overlap, Overlap::NONE);
+    assert_eq!(alt_req.selection(), None);
+
+    // Reusing a cell holding an earlier class clears it on an alternate target with Overlap::NONE.
+    let reused_alt_entry = Entry::of(&tokens);
+    let reused_alt_calls = Cell::new(0);
+    let alt_id = alt.id();
+    let turns_both = |worker: &dyn Worker| {
+        reused_alt_calls.set(reused_alt_calls.get() + 1);
+        reused_alt_calls.get() <= 4 || (worker_id(worker) != holder && worker_id(worker) != alt_id)
+    };
+    let reused_alt_req = PlaceRequest {
+        selection_kept: Some(&first_cell),
+        ..stating(&members, &reused_alt_entry, Some(&turns_both))
+    };
+    let reused_alt = engine
+        .place(&reused_alt_req)
+        .expect("reused-cell alternate placement");
+    assert_eq!(reused_alt_entry.asked.get(), 1);
+    assert_eq!(reused_alt.overlap, Overlap::NONE);
+    assert_eq!(reused_alt_req.selection(), None);
+
+    // Reusing a classified cell on a non-affinity fast path clears the earlier class.
     let (p2_engine, _) = lent("power_of_two", Also::Nothing);
     let p2_engine = hosted(p2_engine);
-    let p2_cell = Cell::new(None);
     let p2_entry = Entry::of(&tokens);
     let p2_req = PlaceRequest {
-        selection_kept: Some(&p2_cell),
+        selection_kept: Some(&second_cell),
         ..stating(&members, &p2_entry, None)
     };
     let _ = p2_engine.place(&p2_req).expect("power_of_two placement");
