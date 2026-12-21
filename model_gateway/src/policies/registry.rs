@@ -600,16 +600,6 @@ impl PolicyRegistry {
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
         cache_trace::begin_selection(workers);
-        let with_model;
-        let info = if info.model_id.is_some() {
-            info
-        } else {
-            with_model = SelectWorkerInfo {
-                model_id: Some(model_id),
-                ..info.clone()
-            };
-            &with_model
-        };
         if let Some((sticky, key, source)) = self.sticky_for(policy.as_ref(), info) {
             return Self::select_sticky(sticky, policy, model_id, workers, info, key, source);
         }

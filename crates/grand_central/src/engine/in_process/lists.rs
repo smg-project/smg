@@ -57,24 +57,8 @@ impl Drop for ListCell {
 
 impl ListCell {
     /// The engine reads `summary` in place of asking each worker of the list, so it must be the
-    /// summary of that list's workers.
+    /// summary of `workers`.
     #[must_use]
-    pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
-        let meta = summary.map(|summary| {
-            let decode_members = summary.decode_members();
-            Box::new(ListMeta {
-                summary: Some(summary),
-                decode_members,
-            })
-        });
-        Self(
-            OnceLock::new(),
-            meta,
-            #[cfg(feature = "follower")]
-            OnceLock::new(),
-        )
-    }
-
     pub(crate) fn for_published(
         workers: &[Arc<dyn Worker>],
         summary: Option<Arc<PoolRoutingSummary>>,
@@ -83,6 +67,14 @@ impl ListCell {
             || DecodeMembers::from_workers(workers),
             |s| s.decode_members(),
         );
+        Self::with_members(summary, decode_members)
+    }
+
+    #[must_use]
+    pub(crate) fn with_members(
+        summary: Option<Arc<PoolRoutingSummary>>,
+        decode_members: DecodeMembers,
+    ) -> Self {
         let meta = (summary.is_some() || decode_members.count() > 0).then(|| {
             Box::new(ListMeta {
                 summary,

@@ -570,5 +570,37 @@ mod tests {
             Some(1),
             "power_of_two must avoid decode worker with 450k reported plus 2 unaccounted (300k)"
         );
+
+        // Narrowed pair [A, B] must exclude off-pair C (600k) from the active-KV mean:
+        // A=(0, 0, 2), B=(4, 40k, 4), C=(4, 600k, 4) => compared mean is 10k, so A (20k) beats B (40k).
+        let trio = ["http://da:1", "http://db:2", "http://dc:3"]
+            .map(|url| worker_of(url, WorkerType::Decode));
+        for _ in 0..2 {
+            trio[0].increment_load();
+        }
+        for _ in 0..4 {
+            trio[1].increment_load();
+            trio[2].increment_load();
+        }
+        let trio_policy = PowerOfTwoPolicy::new();
+        let trio_feed = TestFeed::attached_to(|rx| trio_policy.set_load_receiver(rx));
+        trio_feed.publish_with_workers(
+            &trio,
+            &HashMap::from([
+                (trio[0].url().to_owned(), decode_load(0, 0.0)),
+                (trio[1].url().to_owned(), decode_load(4, 0.04)),
+                (trio[2].url().to_owned(), decode_load(4, 0.60)),
+            ]),
+        );
+        assert_eq!(
+            trio_policy.scorer.select_min_expected_wait(
+                &trio,
+                &[0, 1],
+                &SelectWorkerInfo::default(),
+                "power_of_two"
+            ),
+            Some(0),
+            "undrawn peer C must not inflate compared [A, B] mean from 10k to 80k"
+        );
     }
 }

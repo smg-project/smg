@@ -12,8 +12,7 @@ use rand::{rngs::StdRng, RngExt};
 use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{Worker, WorkerType},
-    load::state::{LoadReceiver, LoadSnapshot},
-    UNKNOWN_MODEL_ID,
+    load::state::{DecodeActiveKvMean, DecodeSlot, LoadReceiver, LoadSnapshot},
 };
 use tracing::debug;
 
@@ -161,6 +160,7 @@ thread_local! {
 struct Candidate {
     idx: usize,
     report: Option<ReportFacts>,
+    decode_slot: Option<DecodeSlot>,
     since_poll_tokens: u64,
     since_poll_requests: u64,
     sampled_at: Option<Instant>,
@@ -319,8 +319,9 @@ impl LeastLoadPolicy {
         expected_wait: bool,
     ) -> Candidate {
         let url = worker.url();
-        let report = snapshot.and_then(|snapshot| snapshot.report_for_worker(worker));
+        let report = snapshot.and_then(|snapshot| snapshot.live_report_with_decode_slot(worker));
         let sampled_at = report.map(|(_, sampled_at, _)| sampled_at);
+        let decode_slot = report.and_then(|(_, _, slot)| slot);
         let (since_poll_tokens, since_poll_requests, release) = read_credit(url, sampled_at);
         Candidate {
             idx,
@@ -329,6 +330,7 @@ impl LeastLoadPolicy {
             report: report.and_then(|(load, sampled_at, _)| {
                 self.report_facts(worker, load, expected_wait, sampled_at)
             }),
+            decode_slot,
             since_poll_tokens,
             since_poll_requests,
             sampled_at,
@@ -510,41 +512,19 @@ impl LeastLoadPolicy {
         }
     }
 
-    #[cfg(test)]
     fn score_inputs(&self, workers: &[Arc<dyn Worker>], candidates: &[Candidate]) -> ScoreInputs {
-        let snapshot = self.snapshot();
-        self.score_inputs_with_snapshot(workers, candidates, snapshot.as_deref(), None)
-    }
-
-    fn score_inputs_with_snapshot(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        candidates: &[Candidate],
-        snapshot: Option<&LoadSnapshot>,
-        model_id: Option<&str>,
-    ) -> ScoreInputs {
         let (mut tp_sum, mut tp_count) = (0.0, 0u32);
         let mut reporting = 0;
         let mut use_kv = true;
-        let mut decode_model: Option<&str> = None;
+        let mut decode_mean = DecodeActiveKvMean::default();
         for candidate in candidates {
             let Some(report) = candidate.report else {
                 continue;
             };
             reporting += 1;
             use_kv &= report.decode_kv_tokens.is_some();
-            let worker = &workers[candidate.idx];
-            if worker.worker_type() == &WorkerType::Decode && report.decode_kv_tokens.is_some() {
-                if let Some(requested) = model_id {
-                    decode_model = Some(requested);
-                } else {
-                    let model = worker.model_id();
-                    decode_model = match decode_model {
-                        None => Some(model),
-                        Some(prev) if prev == model => Some(prev),
-                        Some(_) => Some(UNKNOWN_MODEL_ID),
-                    };
-                }
+            if let Some(slot) = candidate.decode_slot {
+                decode_mean.record_slot(slot);
             }
             if let Some(rate) = report.live_rate {
                 tp_sum += rate;
@@ -553,9 +533,7 @@ impl LeastLoadPolicy {
         }
         let mean_prefill = f64::from(self.mean_prefill_tokens);
         let pool_mean = if use_kv {
-            decode_model.map_or(0, |model| {
-                snapshot.map_or(0, |s| s.decode_active_kv_mean(model))
-            })
+            decode_mean.mean_active_tokens()
         } else {
             0
         };
@@ -819,7 +797,7 @@ impl LeastLoadPolicy {
 
         let (first, rest) = resolved.split_first()?;
 
-        let inputs = self.score_inputs_with_snapshot(workers, resolved, snapshot, info.model_id);
+        let inputs = self.score_inputs(workers, resolved);
         let resident = match objective {
             Objective::ExpectedWait => None,
             Objective::ResidentWork { request_tokens } => {
@@ -1944,14 +1922,10 @@ mod tests {
             ]),
         );
         let b_pool = [Arc::clone(&b_only), Arc::clone(&ab)];
-        let b_info = SelectWorkerInfo {
-            model_id: Some("model-b"),
-            ..Default::default()
-        };
         assert_eq!(
-            policy.select_worker(&b_pool, &b_info),
+            policy.select_worker(&b_pool, &SelectWorkerInfo::default()),
             Some(0),
-            "model-b request reads model-b's 150k mean (not fleet 80k) so 600k beats 5*150k"
+            "compared model-b pool folds only its own 150k mean (isolated from model-c) so 600k beats 5*150k"
         );
     }
 

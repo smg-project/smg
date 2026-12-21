@@ -3894,7 +3894,6 @@ fn assign_prepared_encode_workers(
             role: WorkerRole::Single,
             overload_lifted,
             named: None,
-            model_id: Some(model_id),
         };
         let Some(worker_idx) =
             selection_tag::kept(|| policy.select_worker_bounded(&candidates, &info))
@@ -3959,7 +3958,6 @@ fn assign_encode_workers(
                 role: WorkerRole::Single,
                 overload_lifted,
                 named: None,
-                model_id: Some(model_id),
             };
             // An encoder never answers the prompt: its pick is never the request's selection tag.
             let worker_idx = selection_tag::kept(|| {

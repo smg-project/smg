@@ -525,6 +525,12 @@ struct DecodeCounts {
 }
 
 impl DecodeCounts {
+    #[inline]
+    fn get(&self, slot: NonZeroU32) -> Option<DecodeSlot> {
+        let i = (slot.get() - 1) as usize;
+        self.pages.get(i / 256).map(|page| page[i % 256])
+    }
+
     fn cell(&mut self, slot: NonZeroU32) -> &mut DecodeSlot {
         let i = (slot.get() - 1) as usize;
         let pages = Arc::make_mut(&mut self.pages);
@@ -773,6 +779,21 @@ impl LoadSnapshot {
         ))
     }
 
+    /// Live report of `worker` with its sample instant and decode slot (if measured as a decoder),
+    /// verified against `worker`'s incarnation.
+    #[inline]
+    pub fn live_report_with_decode_slot(
+        &self,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<(&WorkerLoadResponse, Instant, Option<DecodeSlot>)> {
+        let entry = self.entries.get(worker.url())?;
+        let sample = entry
+            .live()
+            .filter(|_| entry.matches_worker(worker.as_ref()))?;
+        let slot = sample.decode_slot.and_then(|s| self.counts.get(s));
+        Some((sample.load.as_ref(), sample.sampled_at, slot))
+    }
+
     /// After a failed poll, only a report with running or waiting work remains eligible, until an
     /// answer, departure, rebuild or a poll finding it 30 seconds old.
     pub fn report_or_kept(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
@@ -833,8 +854,7 @@ impl LoadSnapshot {
     fn decode_active_kv_mean_for_slots(&self, slots: impl IntoIterator<Item = NonZeroU32>) -> u32 {
         let mut mean = DecodeActiveKvMean::default();
         for slot in slots {
-            let i = (slot.get() - 1) as usize;
-            let Some(cell) = self.counts.pages.get(i / 256).map(|p| p[i % 256]) else {
+            let Some(cell) = self.counts.get(slot) else {
                 continue;
             };
             mean.record_slot(cell);

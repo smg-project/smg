@@ -246,22 +246,27 @@ pub struct DecodeMembers {
 }
 
 impl DecodeMembers {
+    /// Add one worker handle's incarnation tag without reading worker fields or taking any lock.
+    #[inline]
+    pub fn add_worker(&mut self, worker: &dyn Worker) {
+        let tag = decode_member_tag(worker);
+        self.count = self.count.saturating_add(1);
+        self.xor ^= tag;
+        self.sum = self.sum.wrapping_add(tag);
+    }
+
     /// Compute the membership signature from worker handle addresses without reading worker fields
     /// or taking any lock.
     #[must_use]
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Self {
-        let mut xor = 0u64;
-        let mut sum = 0u64;
+        let mut members = Self::default();
         for worker in workers {
-            let tag = decode_member_tag(worker.as_ref());
-            xor ^= tag;
-            sum = sum.wrapping_add(tag);
+            members.add_worker(worker.as_ref());
         }
-        Self {
-            count: u32::try_from(workers.len()).unwrap_or(0),
-            xor,
-            sum,
+        if usize::try_from(members.count).ok() != Some(workers.len()) {
+            members.count = 0;
         }
+        members
     }
 
     /// Member count, XOR, and wrapping sum of handle incarnation tags.

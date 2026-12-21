@@ -1248,8 +1248,6 @@ fn select_pass(
     let accepted = accepted_by(candidates, inputs.candidate_filter);
     let candidates = accepted.as_deref().unwrap_or(candidates);
 
-    let resolved_model = registry.resolve_model_alias(model_id);
-    let routing_model = resolved_model.as_deref().unwrap_or(model_id);
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,
@@ -1263,7 +1261,6 @@ fn select_pass(
         role: WorkerRole::Single,
         overload_lifted: false,
         named: None,
-        model_id: Some(routing_model),
     };
     info.overload_lifted = !registry.overload_shed_enabled()
         && policy.routes_by_session_key(&info)
@@ -3678,8 +3675,6 @@ fn pair_pass(
         || policy_reads_hash_ring(decode_policy.as_ref()))
     .then(|| policies.hash_ring(registry, model_id))
     .flatten();
-    let resolved_model = registry.resolve_model_alias(model_id);
-    let routing_model = resolved_model.as_deref().unwrap_or(model_id);
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,
@@ -3691,7 +3686,6 @@ fn pair_pass(
         role: WorkerRole::Prefill,
         overload_lifted: lift_prefill,
         named: Some(prefill.named()),
-        model_id: Some(routing_model),
     };
     let declined = |role: WorkerRole, policy: &'static str| {
         fail(role, PlacementFailure::PolicyDeclined(policy))
