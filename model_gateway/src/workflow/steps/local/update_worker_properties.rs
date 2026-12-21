@@ -18,7 +18,10 @@ use super::check_local_worker::{validate_parser_overrides, warn_on_conflicting_p
 use crate::{
     admin::worker_service::MAX_WORKER_LABELS,
     routers::grpc::backend_client::BasicWorkerBuilder,
-    workflow::data::{require_app_context, WorkerUpdateWorkflowData},
+    workflow::{
+        data::{require_app_context, WorkerUpdateWorkflowData},
+        steps::shared::retire_unstarted_stalls,
+    },
 };
 
 pub struct UpdateWorkerPropertiesStep;
@@ -259,6 +262,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                             );
                             continue;
                         }
+                        retire_unstarted_stalls(&app_context, &updated_workers);
                         return Err(WorkflowError::StepFailed {
                             step_id: StepId::new("update_worker_properties"),
                             message: format!(
@@ -301,6 +305,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     continue;
                 }
                 _ => {
+                    retire_unstarted_stalls(&app_context, &updated_workers);
                     return Err(WorkflowError::StepFailed {
                         step_id: StepId::new("update_worker_properties"),
                         message: format!(
@@ -332,6 +337,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 let published = app_context
                     .worker_registry
                     .expand_connected_zmq_ranks(id, revision, source)
+                    .inspect_err(|_| retire_unstarted_stalls(&app_context, &updated_workers))
                     .map_err(|message| WorkflowError::StepFailed {
                         step_id: StepId::new("update_worker_properties"),
                         message,

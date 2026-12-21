@@ -30,7 +30,7 @@ use self::{
 };
 use crate::{
     connection::engine::EngineConnector,
-    health::circuit_breaker::CircuitState,
+    health::{circuit_breaker::CircuitState, liveness},
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
         endpoint::Endpoint,
@@ -1709,7 +1709,17 @@ impl<G: Generation> WorkerRegistry<G> {
 
         new_worker.publish_series();
 
-        old_worker.abort_background_tasks();
+        if !Arc::ptr_eq(&old_worker, &new_worker) {
+            old_worker.abort_background_tasks();
+        }
+        if *new_worker.connection_mode() == ConnectionMode::Http
+            || matches!(status_policy, ReplacementStatus::StartAnew { .. })
+            || new_worker.connection_mode() != old_worker.connection_mode()
+            || new_worker.metadata().spec.runtime_type != old_worker.metadata().spec.runtime_type
+            || new_worker.metadata().base_url() != old_worker.metadata().base_url()
+        {
+            liveness::retire_engine_stall(&new_worker, "worker replaced");
+        }
 
         let old_models: HashSet<String> = self.models_left_by(&old_worker).into_iter().collect();
 
