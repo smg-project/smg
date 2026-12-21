@@ -416,7 +416,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 |---|---|
 | Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
 | Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding, and beside `override: allowed`. It takes the field on a `single` binding whose `override` is `locked`. |
-| Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
