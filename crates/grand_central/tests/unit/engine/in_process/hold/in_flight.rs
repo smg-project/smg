@@ -31,7 +31,7 @@ use crate::{
         framework::admission::{
             at_the_ahead_join, at_the_ahead_release, at_the_in_flight_read, at_the_put_out_look,
             at_the_unobservable_recheck, booked::tests::charged as kept_charged_words,
-            on_worker_load,
+            on_worker_load, Part,
         },
         in_process::{
             single::tests::lending,
@@ -7808,10 +7808,14 @@ async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_pa
             panic_any("worker load panics during sizing");
         }
     });
+    let fitting_facts = RequestFacts {
+        prompt_tokens: 10,
+        ..facts
+    };
     let Step::Answer(Decision::Queue(q2)) = step(
         engine.under(&doc),
         &room,
-        &facts,
+        &fitting_facts,
         FIRST,
         None,
         None,
@@ -7861,5 +7865,573 @@ async fn completion_does_not_grant_starved_first_fit_ticket_while_worker_load_pa
         place(&tokens20, Some(t)).expect("t places after healthy restate"),
         g1,
         p1,
+    ));
+}
+
+#[test]
+fn sized_queue_measure_does_not_scan_pool_members() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::engine::in_process::tickets::Rooms;
+
+    let tokens79 = [7_u32; 79];
+    let tokens50 = [7_u32; 50];
+
+    for order in ["first-fit", "best-fit"] {
+        for workers in [8_usize, 64, 512] {
+            let load_limits = json!({
+                "single": [{
+                    "limit": 100,
+                    "reopen_at_percent": 50,
+                    "metrics": [
+                        { "name": "sent.tokens", "multiplier": 1.0 },
+                        { "name": "sent.in_flight", "multiplier": 1.0 }
+                    ]
+                }]
+            });
+            let queues = json!([{
+                "priority": -1,
+                "size": 8,
+                "timeout_ms": 600_000,
+                "starvation_threshold_ms": 599_999,
+                "order": order,
+            }]);
+            let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+            let engine = counting_hosted(&spec);
+            let list = pool(workers);
+            let members = PublishedList::new(Arc::clone(&list));
+            let place = |tokens: &[u32]| {
+                engine
+                    .place(&PlaceRequest {
+                        prompt: Prompt {
+                            tokens: Some(tokens),
+                            ..Prompt::NONE
+                        },
+                        ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                    })
+                    .map(Placement::kept)
+            };
+
+            // Bring every worker to 80/100 (free with 20 room).
+            let mut base = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                base.push(place(&tokens79).expect("base 80/100 fits"));
+            }
+            let room = engine
+                .document
+                .load()
+                .room("batch", MODEL, FIRST)
+                .expect("sized pool room");
+            assert_eq!(
+                room.measure(0).room,
+                20.0,
+                "{order} w={workers}: initial room"
+            );
+
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reads_cb = Arc::clone(&reads);
+            let _hook = on_worker_load(move |_| {
+                reads_cb.fetch_add(1, Ordering::SeqCst);
+            });
+
+            // Clean measure scans zero workers.
+            let clean = room.measure(0);
+            let clean_reads = reads.swap(0, Ordering::SeqCst);
+            assert_eq!(clean.room, 20.0, "{order} w={workers}: clean room");
+            assert_eq!(
+                clean_reads, 0,
+                "{order} w={workers}: clean measure scanned {clean_reads} worker loads (expected 0)"
+            );
+
+            // Failed fits on a clean index reads zero workers; fitting hint reads O(1).
+            assert!(
+                !room.fits(
+                    Part {
+                        tokens: 20,
+                        uncached: 0
+                    },
+                    FIRST
+                ),
+                "{order} w={workers}: 21-unit ticket must not fit 20 room"
+            );
+            let failed_fit_reads = reads.swap(0, Ordering::SeqCst);
+            assert_eq!(
+                failed_fit_reads, 0,
+                "{order} w={workers}: failed fit scanned {failed_fit_reads} worker loads (expected 0)"
+            );
+            assert!(
+                !room.fits(
+                    Part {
+                        tokens: 1000,
+                        uncached: 0
+                    },
+                    FIRST
+                ),
+                "{order} w={workers}: oversized ticket above reopen mark must not fit"
+            );
+            let oversized_reads = reads.swap(0, Ordering::SeqCst);
+            assert_eq!(
+                oversized_reads, 0,
+                "{order} w={workers}: failed oversized fit scanned {oversized_reads} worker loads (expected 0)"
+            );
+            assert!(
+                room.fits(
+                    Part {
+                        tokens: 19,
+                        uncached: 0
+                    },
+                    FIRST
+                ),
+                "{order} w={workers}: 20-unit ticket must fit 20 room"
+            );
+            let ok_fit_reads = reads.swap(0, Ordering::SeqCst);
+            assert!(
+                ok_fit_reads <= 1,
+                "{order} w={workers}: fitting probe scanned {ok_fit_reads} worker loads (expected <= 1)"
+            );
+
+            // Releasing one worker marks only that slot dirty: measure reads O(1) workers.
+            drop(base.remove(0));
+            let _ = reads.swap(0, Ordering::SeqCst);
+            let freed = room.measure(0);
+            let freed_reads = reads.swap(0, Ordering::SeqCst);
+            assert_eq!(freed.room, 100.0, "{order} w={workers}: freed room");
+            assert!(
+                freed_reads <= 2,
+                "{order} w={workers}: post-release measure scanned {freed_reads} worker loads (expected O(1) <= 2)"
+            );
+            assert!(
+                room.fits(
+                    Part {
+                        tokens: 1000,
+                        uncached: 0
+                    },
+                    FIRST
+                ),
+                "{order} w={workers}: oversized ticket fits once one worker is at reopen mark"
+            );
+            assert!(
+                reads.swap(0, Ordering::SeqCst) <= 1,
+                "{order} w={workers}: fitting oversized probe must scan <= 1 worker load"
+            );
+
+            // Picking one worker marks only that slot dirty: measure reads O(1) workers.
+            let picked = place(&tokens50).expect("51-unit arrival fits in 100 room");
+            let _ = reads.swap(0, Ordering::SeqCst);
+            let after_pick = room.measure(0);
+            let pick_reads = reads.swap(0, Ordering::SeqCst);
+            assert_eq!(
+                after_pick.room, 49.0,
+                "{order} w={workers}: room after pick"
+            );
+            assert!(
+                pick_reads <= 2,
+                "{order} w={workers}: post-pick measure scanned {pick_reads} worker loads (expected O(1) <= 2)"
+            );
+
+            drop((picked, base));
+        }
+    }
+}
+
+#[test]
+fn sized_queue_multi_rule_failed_fit_reads_zero_worker_loads() {
+    use std::sync::atomic::AtomicUsize;
+
+    let load_limits = json!({
+        "single": [
+            { "limit": 3.5, "metrics": [{ "name": "sent.in_flight", "multiplier": 1.0 }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens", "multiplier": 1.0 }] }
+        ]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let workers = 64_usize;
+    let list = pool(workers);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens600 = [7_u32; 600];
+    let place = |tokens: &[u32]| {
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    // One worker gets 600 tokens (400 token room, 2.5 req room); the other 63 get 3 guards (0.5 req room).
+    let w63 = place(&tokens600).expect("one worker gets 600 tokens");
+    let w63_url = w63.worker.url().to_owned();
+    let mut guards = Vec::new();
+    for worker in list.iter() {
+        if worker.url() != w63_url {
+            for _ in 0..3 {
+                guards.push(Placed::from(Arc::clone(worker)).guard(None));
+            }
+        }
+    }
+    engine.sweep(Instant::now());
+
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    let _ = room.measure(0);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let _hook = on_worker_load(move |_| {
+        reads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    assert!(
+        !room.fits(
+            Part {
+                tokens: 401,
+                uncached: 0
+            },
+            FIRST
+        ),
+        "no single worker fits both 1 request and 401 tokens"
+    );
+    assert_eq!(
+        reads.swap(0, Ordering::SeqCst),
+        0,
+        "joint-rule failed fit must read 0 worker loads on a clean index"
+    );
+    assert!(
+        room.fits(
+            Part {
+                tokens: 400,
+                uncached: 0
+            },
+            FIRST
+        ),
+        "worker 63 fits 1 request and 400 tokens"
+    );
+    assert!(
+        reads.swap(0, Ordering::SeqCst) <= 1,
+        "joint-rule fitting probe must read at most 1 worker load"
+    );
+    drop((w63, guards));
+}
+
+#[test]
+fn sized_queue_sweep_keeps_first_query_worker_reads_bounded() {
+    use std::sync::atomic::AtomicUsize;
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "sent.in_flight", "multiplier": 1.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "best-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let workers = 64_usize;
+    let list = pool(workers);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens79 = [7_u32; 79];
+    let mut base = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        base.push(
+            engine
+                .place(&PlaceRequest {
+                    prompt: Prompt {
+                        tokens: Some(&tokens79),
+                        ..Prompt::NONE
+                    },
+                    ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .map(Placement::kept)
+                .expect("base 80/100 fits"),
+        );
+    }
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    assert_eq!(room.measure(0).room, 20.0);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let _hook = on_worker_load(move |_| {
+        reads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    engine.sweep(Instant::now());
+    let _ = reads.swap(0, Ordering::SeqCst);
+    assert_eq!(room.measure(0).room, 20.0);
+    let after_unchanged = reads.swap(0, Ordering::SeqCst);
+    assert_eq!(
+        after_unchanged, 0,
+        "first measure after unchanged sweep scanned {after_unchanged} worker loads (expected 0)"
+    );
+    assert!(!room.fits(
+        Part {
+            tokens: 20,
+            uncached: 0
+        },
+        FIRST
+    ));
+    assert_eq!(
+        reads.swap(0, Ordering::SeqCst),
+        0,
+        "first failed fit after unchanged sweep must scan 0 worker loads"
+    );
+    assert!(room.fits(
+        Part {
+            tokens: 19,
+            uncached: 0
+        },
+        FIRST
+    ));
+    assert!(
+        reads.swap(0, Ordering::SeqCst) <= 1,
+        "first fitting probe after unchanged sweep must scan <= 1 worker load"
+    );
+    drop(base);
+}
+
+#[test]
+fn sized_queue_above_4096_slots_updates_only_changed_worker() {
+    use std::sync::atomic::AtomicUsize;
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "sent.in_flight", "multiplier": 1.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let workers = 4200_usize;
+    let list = pool(workers);
+    let members = PublishedList::new(Arc::clone(&list));
+    let seed = engine
+        .place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+        .map(Placement::kept)
+        .expect("staffs 4200 workers");
+    drop(seed);
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    assert_eq!(room.measure(0).room, 100.0);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let _hook = on_worker_load(move |_| {
+        reads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let guard = Placed::from(Arc::clone(&list[4100])).guard(None);
+    let _ = reads.swap(0, Ordering::SeqCst);
+    assert_eq!(room.measure(0).room, 100.0);
+    let overflow_reads = reads.swap(0, Ordering::SeqCst);
+    assert!(
+        overflow_reads <= 2,
+        "single dirty slot at 4100 scanned {overflow_reads} worker loads (expected O(1) <= 2)"
+    );
+    drop(guard);
+}
+
+#[test]
+fn sized_queue_live_fit_panic_invalidates_cached_room() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "sent.in_flight", "multiplier": 1.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "best-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens10 = [7_u32; 10];
+    let tokens60 = [7_u32; 60];
+    let p0 = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens10),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(Placement::kept)
+        .expect("worker 0 at 11/100");
+    let p1 = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens60),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(Placement::kept)
+        .expect("worker 1 at 61/100");
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    assert_eq!(room.measure(0).room, 89.0);
+
+    let p0_url = p0.worker.url().to_owned();
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == p0_url {
+            panic_any("worker 0 load panics on live fit probe");
+        }
+    });
+    assert!(!room.fits(
+        Part {
+            tokens: 50,
+            uncached: 0
+        },
+        FIRST
+    ));
+    assert_eq!(
+        room.measure(0).room,
+        39.0,
+        "panicked worker 0 must not keep its stale 89 room cached"
+    );
+    drop((p0, p1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_fit_woken_sees_unobservable_worker_capacity_gain() {
+    let raw = pool(2);
+    let unobs = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    assert!(unobs.runtime_state().is_none());
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&raw[0]), Arc::clone(&unobs)]);
+    let members = PublishedList::new(Arc::clone(&list));
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "sent.in_flight", "multiplier": 10.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let place = |tokens: &[u32], ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let tokens70 = [7_u32; 70];
+    let tokens10 = [7_u32; 10];
+    let tokens75 = [7_u32; 75];
+    let tokens50 = [7_u32; 50];
+
+    let mut ext: Vec<_> = (0..10)
+        .map(|_| Placed::from(Arc::clone(&unobs)).guard(None))
+        .collect();
+    let p0a = place(&tokens70, None).expect("worker 0 at 80/100");
+    let p0b = place(&tokens10, None).expect("worker 0 at 100/100");
+    engine.sweep(tokio::time::Instant::now().into_std());
+
+    let Err(Unplaced::Held(t1)) = place(&tokens75, None) else {
+        panic!("t1 (cost 85) must queue while both workers are full");
+    };
+    let Err(Unplaced::Held(t2)) = place(&tokens50, None) else {
+        panic!("t2 (cost 60) must queue behind t1");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut turn2 = pin!(engine.turn(t2));
+    let (woke1, waker1) = recording_waker();
+    let (woke2, waker2) = recording_waker();
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut cx2 = Context::from_waker(&waker2);
+    assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+    // Bring unobservable worker 1 to 80/100 (room 20) and warm the sizing index.
+    ext.truncate(8);
+    engine.sweep(tokio::time::Instant::now().into_std());
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    assert_eq!(room.measure(0).room, 20.0);
+    assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+
+    // Drop 6 external guards on unobservable worker 1 (room 20 -> 80) without any observer/recheck.
+    ext.truncate(2);
+    // Dropping p0b wakes via Tickets::woken (refresh=false) with worker 0 at room 20 (< t2's 60).
+    drop(p0b);
+    assert!(
+        !woke1.0.load(Ordering::SeqCst) && turn1.as_mut().poll(&mut cx1).is_pending(),
+        "t1 (cost 85) still exceeds 80 room"
+    );
+    assert!(
+        woke2.0.load(Ordering::SeqCst) && turn2.as_mut().poll(&mut cx2) == Poll::Ready(Turn::Now),
+        "t2 (cost 60) must wake from unobservable worker 1's newly freed 80 room"
+    );
+    drop((
+        place(&tokens50, Some(t2)).expect("t2 places on worker 1"),
+        p0a,
+        ext,
     ));
 }

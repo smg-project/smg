@@ -22,7 +22,7 @@ use super::put_out::OfLease;
 use super::{
     crossed_for, fits, has_room,
     limits::{self, Charged},
-    member_among, reaches,
+    member_among,
     worker::one,
     Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
     BEFORE_COUNT, REVISION, UNLISTED, WAITS,
@@ -106,10 +106,7 @@ impl LoadLimits {
         } else {
             self.latch.fetch_and(!WAITS, SeqCst)
         };
-        if self.takes_ends
-            && ((was & WAITS != 0) != any)
-            && self.pools.iter().any(|p| p.sizing.is_some())
-        {
+        if self.sized_ends && ((was & WAITS != 0) != any) {
             self.owes.1.fetch_add(if any { 1 } else { -1 }, SeqCst);
         }
     }
@@ -323,7 +320,7 @@ pub(crate) trait Booked: Copy {
 impl LoadLimits {
     /// Where `steady`, it says yes only of a worker no restate moved inside the reads: a restate
     /// under way holds its sends in neither the tally nor what it states.
-    fn takes(
+    pub(super) fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
@@ -363,33 +360,8 @@ impl LoadLimits {
     }
 
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
-        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.lock();
-        let mut whole = f64::INFINITY;
-        let mut best = None;
-        for member in members.values().filter_map(Weak::upgrade) {
-            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
-                continue;
-            }
-            let turn = member.restating.load(SeqCst);
-            let stated = member.stated.get(at)?;
-            let (held, cap) = stated.read();
-            if cap.is_infinite() {
-                return None;
-            }
-            let mark = self.hold.entries.ceiling_of(level, cap);
-            let ((used, _), added) = rule.live(&member, turn, held, stated);
-            let load = used + added;
-            let room = if reaches(load, mark, 0.0) {
-                (mark - load).min(0.0)
-            } else {
-                mark - load
-            };
-            whole = whole.min(cap);
-            if best.is_none_or(|(most, _)| room > most) {
-                best = Some((room, mark));
-            }
-        }
-        let (room, mark) = best?;
+        let sizing = self.pools.get(rule.pool)?.sizing.as_deref()?;
+        let (room, mark, whole) = sizing.measure(self, (level, at))?;
         let measure = Measure {
             room,
             whole,
@@ -429,9 +401,7 @@ impl LoadLimits {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
-        let members = sizing.lock();
-        let mut members = members.values().filter_map(Weak::upgrade);
-        members.any(|member| self.takes(&member, pool, asked, steady))
+        sizing.any_member(self, (pool, asked.0, asked.1, steady))
     }
 }
 
