@@ -340,9 +340,10 @@ A seventh old word stands outside an admission: the `capacity` of a `has-room` r
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: -1`.
 The refusal of `queue_size` says so, and `queue_timeout_ms` moves into that same queue.
 
-The reader refuses `enabled` on an admission as an unknown field.
+A queue's `reserved_share` is refused at its path like the six words above, and is listed beside them in the table below.
+Its refusal names `limit_percent`: 100 less the percent that the queues above it reserved.
 
-A queue's `reserved_share` is refused the same way, and its refusal names `limit_percent` (which is 100 less the percent that the queues above it reserved).
+The reader refuses `enabled` on an admission as an unknown field.
 
 | Old word | Type | Bounds | Written now |
 |---|---|---|---|

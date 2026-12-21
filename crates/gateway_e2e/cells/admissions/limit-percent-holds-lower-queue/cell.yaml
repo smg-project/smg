@@ -65,6 +65,19 @@ script:
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
       within_ms: 2000
+  # Both `high` and `high_waits` have ended: only the two `low` requests remain at 50% load.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 4
+  - until:
+      report_read: { worker: a, running: 2 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
   # Another interactive request still passes at 50% load past held `low_waits`.
   - send:
       as: high_over_half
