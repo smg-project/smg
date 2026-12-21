@@ -502,6 +502,8 @@ struct State {
     cut: usize,
     session: u64,
     welcome: Arc<Welcome>,
+    gateways: u32,
+    spec: Option<(u64, Arc<SpecPush>)>,
     stopped: watch::Receiver<()>,
     line: VecDeque<(Instant, gateway_frame::Frame, bool)>,
     dropped: usize,
@@ -623,6 +625,15 @@ impl State {
         }
         self.floor = term;
         Some(open)
+    }
+
+    /// Keeps the count of gateways a frame states (`ControllerFrame.gateways`), and says whether
+    /// that moved the count the link holds. A 0, or no count at all, leaves the count before
+    /// standing.
+    fn count(&mut self, gateways: Option<u32>) -> bool {
+        gateways
+            .filter(|&gateways| gateways != 0)
+            .is_some_and(|gateways| mem::replace(&mut self.gateways, gateways) != gateways)
     }
 
     /// Returns `false` where [`TURNS`] are kept already: the reader then ends the session.
