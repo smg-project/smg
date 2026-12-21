@@ -1,8 +1,13 @@
 use std::{
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        mpsc,
+    },
+    thread,
 };
 
+use parking_lot::Mutex;
 use smg_worker::{
     runtime::StallReason,
     test_support::{count_worker_reads, without_runtime_state},
@@ -14,12 +19,12 @@ use crate::{engine::decision::Pair, tracking::Placed};
 type ReadinessStep = Rc<dyn Fn(&dyn Worker)>;
 
 thread_local! {
-    static AT_THE_REJUDGE_CAS: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    static AT_THE_REJUDGE_CAS: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_READINESS: RefCell<Option<ReadinessStep>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn run_the_rejudge_cas_step() {
-    if let Some(mut step) = AT_THE_REJUDGE_CAS.with(RefCell::take) {
+    if let Some(step) = AT_THE_REJUDGE_CAS.with(RefCell::take) {
         step();
     }
 }
@@ -542,5 +547,415 @@ fn recheck_unobservable_in_flight_does_not_call_routing_state_or_health() {
         reads.load(SeqCst),
         2,
         "unobservable fallback scan must only read load (2 reads: rule + after), not published_available/routing_state"
+    );
+}
+
+#[test]
+fn stale_mixed_pool_scan_does_not_probe_draining_observable_worker() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observable = ready_worker("http://worker-0:8000", MODEL);
+    let unobservable = count_worker_reads(
+        without_runtime_state(ready_worker("http://worker-1:8000", MODEL)),
+        Arc::clone(&reads),
+    );
+    let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&observable), unobservable]);
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 2.0, None)
+    };
+    let hold = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission is on");
+    let ids: Vec<_> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let empty = LoadSnapshot::default();
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&workers, &ids, None),
+        Some(&empty),
+        &clock,
+        start,
+    );
+
+    observable.set_status(WorkerStatus::Draining);
+    let _ = admitted.restated_status(
+        Some(observable.url()),
+        &clock,
+        start + Duration::from_millis(5),
+    );
+    load_limits.mark_unobservable_stale();
+
+    let readiness_probes = Arc::new(AtomicUsize::new(0));
+    let probes_cb = Arc::clone(&readiness_probes);
+    let _hook = on_readiness(move |_| {
+        probes_cb.fetch_add(1, SeqCst);
+    });
+    reads.store(0, SeqCst);
+
+    let _ = admitted.recheck_unobservable_in_flight(&load_limits);
+    assert_eq!(
+        readiness_probes.load(SeqCst),
+        0,
+        "stale mixed-pool scan must not probe previously NOT_READY observable workers"
+    );
+    assert_eq!(reads.load(SeqCst), 2);
+}
+
+#[test]
+fn recheck_unobservable_does_not_reopen_draining_worker_before_status_event() {
+    let survivor = ready_worker("http://worker-0:8000", MODEL);
+    let unobservable = without_runtime_state(ready_worker("http://worker-1:8000", MODEL));
+    let workers: Arc<[Arc<dyn Worker>]> =
+        Arc::from([Arc::clone(&survivor), Arc::clone(&unobservable)]);
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)
+    };
+    let hold = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
+    let load_limits = admitted.load_limits(0, MODEL).expect("admission is on");
+    let ids: Vec<_> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let empty = LoadSnapshot::default();
+    admitted.staffed(
+        &load_limits,
+        0,
+        (&workers, &ids, None),
+        Some(&empty),
+        &clock,
+        start,
+    );
+
+    let g0 = Placed::from(Arc::clone(&survivor)).guard(None);
+    let g1 = Placed::from(Arc::clone(&unobservable)).guard(None);
+    let _ = admitted.recheck_unobservable_in_flight(&load_limits);
+    assert!(!load_limits.open(), "both workers saturated");
+
+    let readiness_probes = Arc::new(AtomicUsize::new(0));
+    let probes_cb = Arc::clone(&readiness_probes);
+    let _hook = on_readiness(move |_| {
+        probes_cb.fetch_add(1, SeqCst);
+    });
+    let _ = admitted.recheck_unobservable_in_flight(&load_limits);
+    assert_eq!(
+        readiness_probes.load(SeqCst),
+        0,
+        "steady-state saturated fallback scan must not probe readiness"
+    );
+
+    // Worker 1 starts draining and drops its classic guard before StatusChanged is consumed.
+    unobservable.set_status(WorkerStatus::Draining);
+    drop(g1);
+    assert!(
+        !admitted.recheck_unobservable_in_flight(&load_limits),
+        "draining unobservable worker dropping its guard must not report reopen"
+    );
+    assert!(
+        !load_limits.open(),
+        "draining unobservable worker must not reopen admission before StatusChanged"
+    );
+    let mut usage = None;
+    admitted.uses(|u| {
+        usage = usage.or(Some((u.used, u.ceiling, u.workers)));
+    });
+    assert_eq!(
+        usage,
+        Some((1.0, 1.0, 1)),
+        "draining unobservable worker must be marked NOT_READY and excluded from usage"
+    );
+
+    readiness_probes.store(0, SeqCst);
+    let _ = admitted.recheck_unobservable_in_flight(&load_limits);
+    assert_eq!(
+        readiness_probes.load(SeqCst),
+        0,
+        "subsequent fallback scans on NOT_READY unobservable worker must stay load-only"
+    );
+    drop(g0);
+}
+
+#[test]
+fn rejudged_raced_readiness_clear_keeps_draining_worker_closed_while_restate_runs() {
+    let rule = LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 2.0, None)
+    };
+    let hold = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(hold, |_| vec![rule], 1);
+    let room: &'static Room = Box::leak(Box::new(room));
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+
+    let g1 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+    let g2 = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+    assert!(room.workers[0].set_stall(Some(StallReason::Wedged)));
+    drop(g1);
+    assert!(!room.load_limits.open());
+    assert_eq!(room.first(), (0.0, 0.0, 0));
+
+    // Recover from stall so rejudged attempts to clear NOT_READY, then start a Draining
+    // restate right before the CAS and hold it mid-turn (odd restating generation).
+    assert!(room.workers[0].set_stall(None));
+    let (odd_tx, odd_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let handle_cb = Arc::clone(&handle_slot);
+    let t1 = start + Duration::from_millis(5);
+    AT_THE_REJUDGE_CAS.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            room.workers[0].set_status(WorkerStatus::Draining);
+            let h = thread::spawn(move || {
+                look::at_the_look(move || {
+                    odd_tx.send(()).expect("signal odd generation");
+                    resume_rx.recv().expect("resume drain restate");
+                });
+                let _ = room
+                    .admitted
+                    .restated_status(Some(room.workers[0].url()), &room.clock, t1);
+            });
+            *handle_cb.lock() = Some(h);
+            odd_rx.recv().expect("drain restate holds odd turn");
+        }));
+    });
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("worker 0 member");
+    assert!(!member.rejudged());
+    assert!(
+        !room.load_limits.open(),
+        "raced readiness clear must not open PoolRoom::free while drain restate is still running"
+    );
+    assert_eq!(
+        room.load_limits.pools[0].free[0].load(SeqCst),
+        0,
+        "PoolRoom::free must stay 0 while drain restate is still running"
+    );
+    assert_eq!(
+        room.load_limits.counted[0].load(SeqCst),
+        0,
+        "draining worker must stay uncounted while drain restate is still running"
+    );
+
+    resume_tx.send(()).expect("release drain restate");
+    handle_slot
+        .lock()
+        .take()
+        .expect("restate thread")
+        .join()
+        .expect("restate joined");
+    assert!(!room.load_limits.open());
+    assert_eq!(room.first(), (0.0, 0.0, 0));
+
+    // Verify liveness: when the concurrent restate is for a Ready worker, finishing the
+    // restate reconciles and reopens capacity via the deferred rejudge handoff.
+    room.workers[0].set_status(WorkerStatus::Ready);
+    let (odd_tx, odd_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let handle_cb = Arc::clone(&handle_slot);
+    let t2 = t1 + Duration::from_millis(5);
+    AT_THE_REJUDGE_CAS.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let h = thread::spawn(move || {
+                look::at_the_look(move || {
+                    odd_tx.send(()).expect("signal odd generation");
+                    resume_rx.recv().expect("resume ready restate");
+                });
+                let _ = room
+                    .admitted
+                    .restated_status(Some(room.workers[0].url()), &room.clock, t2);
+            });
+            *handle_cb.lock() = Some(h);
+            odd_rx.recv().expect("ready restate holds odd turn");
+        }));
+    });
+    let _ = member.rejudged();
+    assert!(!room.load_limits.open());
+    resume_tx.send(()).expect("release ready restate");
+    handle_slot
+        .lock()
+        .take()
+        .expect("ready restate thread")
+        .join()
+        .expect("ready restate joined");
+    assert!(
+        room.load_limits.open(),
+        "ready worker must reopen once concurrent restate finishes its deferred rejudge"
+    );
+    assert_eq!(room.first(), (1.0, 2.0, 1));
+    drop(g2);
+}
+
+#[test]
+fn lag_recovery_is_load_free_and_isolates_worker_panics() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = || LoadLimitRule {
+        reopen: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally))
+    };
+    let hold = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(2);
+    admitted.admit("other", (i32::MIN, -1), vec![rule()], hold, [0]);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule()], hold, [1]);
+    let admitted: &'static Admitted = Box::leak(Box::new(admitted));
+    let other_limits = admitted.load_limits(0, MODEL).expect("other admission");
+    let batch_limits = admitted.load_limits(1, MODEL).expect("batch admission");
+
+    let load_reads = Arc::new(AtomicUsize::new(0));
+    let w0: Arc<dyn Worker> = without_runtime_state(count_worker_reads(
+        ready_worker("http://worker-0:8000", MODEL),
+        Arc::clone(&load_reads),
+    ));
+    let w1 = ready_worker("http://worker-1:8000", MODEL);
+    let list0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+    let ids0 = vec![worker_id(&*w0)];
+    let ids1 = vec![worker_id(&*w1)];
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let empty = LoadSnapshot::default();
+    admitted.staffed(
+        &other_limits,
+        0,
+        (&list0, &ids0, None),
+        Some(&empty),
+        &clock,
+        start,
+    );
+    admitted.staffed(
+        &batch_limits,
+        0,
+        (&list1, &ids1, None),
+        Some(&empty),
+        &clock,
+        start,
+    );
+
+    // Phase 1: lag recovery must not call Worker::load via default routing_state().
+    w1.set_status(WorkerStatus::Draining);
+    let t1 = start + Duration::from_millis(5);
+    let _ = admitted.restated_status(Some(w1.url()), &clock, t1);
+    assert!(!batch_limits.open());
+    batch_limits.waits(true);
+    w1.set_status(WorkerStatus::Ready);
+    load_reads.store(0, SeqCst);
+    let t2 = t1 + Duration::from_millis(5);
+    assert!(admitted.restated_status(None, &clock, t2));
+    batch_limits.waits(false);
+    assert_eq!(
+        load_reads.load(SeqCst),
+        0,
+        "lag recovery must use load-free readiness check rather than default routing_state()"
+    );
+    assert!(batch_limits.open());
+
+    // Phase 2: a panic inside one worker's restate must be isolated with unlocked payload
+    // drop so the other admission still reconciles and publishes its latch.
+    w0.set_status(WorkerStatus::Draining);
+    w1.set_status(WorkerStatus::Draining);
+    let t3 = t2 + Duration::from_millis(5);
+    let _ = admitted.restated_status(None, &clock, t3);
+    assert!(!other_limits.open());
+    assert!(!batch_limits.open());
+    other_limits.waits(true);
+    batch_limits.waits(true);
+    w0.set_status(WorkerStatus::Ready);
+    w1.set_status(WorkerStatus::Ready);
+
+    struct UnlockedPayload {
+        admitted: &'static Admitted,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+    impl Drop for UnlockedPayload {
+        fn drop(&mut self) {
+            assert!(
+                !self.admitted.kept.is_locked(),
+                "panic payload must drop after kept unlocks"
+            );
+            self.dropped_unlocked.store(true, SeqCst);
+        }
+    }
+
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let dropped_cb = Arc::clone(&dropped_unlocked);
+    look::at_the_look(move || {
+        panic_any(UnlockedPayload {
+            admitted,
+            dropped_unlocked: dropped_cb,
+        });
+    });
+    let t4 = t3 + Duration::from_millis(5);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        admitted.restated_status(None, &clock, t4)
+    }));
+    other_limits.waits(false);
+    batch_limits.waits(false);
+    assert!(
+        matches!(res, Ok(true)),
+        "lag recovery must isolate one worker's restate panic and finish remaining admissions"
+    );
+    assert!(
+        other_limits.open() || batch_limits.open(),
+        "the surviving admission must reconcile and publish its latch"
+    );
+    assert!(
+        dropped_unlocked.load(SeqCst),
+        "caught panic payload must drop after kept releases"
+    );
+
+    // Phase 3: a panic inside one worker's readiness probe must also be isolated and
+    // allow the other admission to recover.
+    w1.set_status(WorkerStatus::Draining);
+    let t5 = t4 + Duration::from_millis(5);
+    let _ = admitted.restated_status(Some(w1.url()), &clock, t5);
+    assert!(!batch_limits.open());
+    batch_limits.waits(true);
+    w1.set_status(WorkerStatus::Ready);
+
+    let probe_dropped = Arc::new(AtomicBool::new(false));
+    let probe_cb = Arc::clone(&probe_dropped);
+    let w0_url = w0.url().to_owned();
+    let _hook = on_readiness(move |worker| {
+        if worker.url() == w0_url {
+            panic_any(UnlockedPayload {
+                admitted,
+                dropped_unlocked: Arc::clone(&probe_cb),
+            });
+        }
+    });
+    let t6 = t5 + Duration::from_millis(5);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        admitted.restated_status(None, &clock, t6)
+    }));
+    batch_limits.waits(false);
+    assert!(
+        matches!(res, Ok(true)),
+        "lag recovery must isolate one worker's readiness panic"
+    );
+    assert!(
+        batch_limits.open(),
+        "batch admission must reopen and publish latch despite unrelated worker readiness panic"
+    );
+    assert!(
+        probe_dropped.load(SeqCst),
+        "readiness panic payload must drop after kept unlocks"
     );
 }

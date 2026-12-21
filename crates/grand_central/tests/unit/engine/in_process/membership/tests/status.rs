@@ -6,22 +6,26 @@ use std::{
 };
 
 use serde_json::json;
+use smg_worker::test_support::without_runtime_state;
 
 use super::*;
 use crate::{
     document::spec::Admission,
-    engine::{in_process::WorkerLists, PlaceRequest, Turn, Unplaced},
+    engine::{
+        in_process::{tickets::tests::at_the_file, WorkerLists},
+        PlaceRequest, Turn, Unplaced,
+    },
     stages::registry::StageRegistry,
 };
 
-fn enforced_engine_with(queues: serde_json::Value) -> &'static InProcess {
+fn enforced_engine_for(metric: &str, queues: serde_json::Value) -> &'static InProcess {
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.generation = 2;
     let written = json!({
         "load_limits": {
             "single": [{
                 "limit": 1,
-                "metrics": [{ "name": "sent.requests" }],
+                "metrics": [{ "name": metric }],
                 "reopen_at_percent": 100
             }]
         },
@@ -34,9 +38,15 @@ fn enforced_engine_with(queues: serde_json::Value) -> &'static InProcess {
     let admission: Admission = serde_json::from_value(written).expect("valid admission");
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin().holding_requests();
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
     Box::leak(Box::new(InProcess::new(spec)))
+}
+
+fn enforced_engine_with(queues: serde_json::Value) -> &'static InProcess {
+    enforced_engine_for("sent.requests", queues)
 }
 
 fn enforced_engine() -> &'static InProcess {
@@ -196,9 +206,10 @@ async fn lagged_status_recovery_wakes_ticket_after_dropped_ready_event() {
 
     // Restore idle worker to Ready, then flood the broadcast channel on the busy worker so the
     // Ready StatusChanged event is dropped and `drain` hits `RecvError::Lagged`.
+    let mut witness = reg.subscribe_events();
     let moved = reg.apply_if_revision(&idle_id, idle_rev, |_| ((), Some(WorkerStatus::Ready)));
     assert!(moved.and_then(|((), m)| m).is_some());
-    for turn in 0..1_100 {
+    for turn in 0..4 * 1024 {
         let status = if turn % 2 == 0 {
             WorkerStatus::NotReady
         } else {
@@ -206,6 +217,10 @@ async fn lagged_status_recovery_wakes_ticket_after_dropped_ready_event() {
         };
         assert!(reg.transition_status(&busy_id, status).is_some());
     }
+    assert!(
+        matches!(witness.try_recv(), Err(TryRecvError::Lagged(_))),
+        "broadcast channel must drop the Ready event before draining"
+    );
     drain(engine, &mut follow);
 
     assert_eq!(
@@ -213,5 +228,74 @@ async fn lagged_status_recovery_wakes_ticket_after_dropped_ready_event() {
         Poll::Ready(Turn::Now),
         "lag recovery must reconcile admitted readiness and wake waiting tickets"
     );
+    drop(placed);
+}
+
+#[tokio::test]
+async fn lagged_status_recovery_refreshes_unobservable_worker_under_ticket_lock() {
+    let reg = Arc::new(Registry::new());
+    for at in 0..2 {
+        let worker = without_runtime_state(ready_worker(&url(at), MODEL));
+        reg.register(worker).expect("free address");
+    }
+    let engine = enforced_engine_for(
+        "sent.in_flight",
+        json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]),
+    );
+    engine.set_registry(handed(&reg));
+    let mut follow = started(engine).expect("follows registry");
+
+    let list = PublishedList::new(reg.get_all().into());
+    let mut first_req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    first_req.priority = -100;
+    let placed = engine.place(&first_req).expect("first worker is free");
+    let busy_url = placed.worker.url().to_owned();
+    let idle_worker = reg
+        .get_all()
+        .into_iter()
+        .find(|w| w.url() != busy_url)
+        .expect("second worker");
+    let busy_id = reg.get_id_by_url(&busy_url).expect("busy id");
+    let idle_id = reg.get_id_by_url(idle_worker.url()).expect("idle id");
+    let idle_rev = idle_worker.revision();
+
+    let moved = reg.apply_if_revision(&idle_id, idle_rev, |_| ((), Some(WorkerStatus::Draining)));
+    assert!(moved.and_then(|((), m)| m).is_some());
+    drain(engine, &mut follow);
+
+    let mut second_req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    second_req.priority = -100;
+    let Err(Unplaced::Held(ticket)) = engine.place(&second_req) else {
+        panic!("expected Held after draining idle worker");
+    };
+    let mut wait = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+
+    let mut witness = reg.subscribe_events();
+    let moved = reg.apply_if_revision(&idle_id, idle_rev, |_| ((), Some(WorkerStatus::Ready)));
+    assert!(moved.and_then(|((), m)| m).is_some());
+    for turn in 0..4 * 1024 {
+        let status = if turn % 2 == 0 {
+            WorkerStatus::NotReady
+        } else {
+            WorkerStatus::Ready
+        };
+        assert!(reg.transition_status(&busy_id, status).is_some());
+    }
+    assert!(matches!(witness.try_recv(), Err(TryRecvError::Lagged(_))));
+
+    let fill = Arc::clone(&idle_worker);
+    at_the_file(move || {
+        fill.increment_load();
+    });
+    drain(engine, &mut follow);
+
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Pending,
+        "lag recovery must refresh unobservable workers under the ticket lock before granting a turn"
+    );
+    idle_worker.decrement_load();
     drop(placed);
 }

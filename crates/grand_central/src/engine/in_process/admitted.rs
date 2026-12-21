@@ -947,7 +947,7 @@ impl InProcess {
         let document = self.document.load();
         if let Some(admitted) = document.spec.engine().admitted() {
             if admitted.restated_status(url, &self.clock, now) {
-                self.tickets.woken(&**document, now);
+                self.tickets.reported(&**document, now);
             }
         }
     }

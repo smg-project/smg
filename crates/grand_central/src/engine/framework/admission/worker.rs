@@ -681,7 +681,14 @@ impl Since {
         if cleared {
             return true;
         }
-        if after < prev && self.load.over.load(Relaxed) & (NOT_READY | RETIRED) == 0 {
+        if after < prev
+            && self.load_limits.sized_pool(self.pool)
+            && self.load.over.load(Relaxed) & (NOT_READY | RETIRED) == 0
+        {
+            if !self.routable(true) {
+                let _ = self.stabilize(false, true);
+                return false;
+            }
             return self.load_limits.resized(self.pool);
         }
         false
@@ -692,22 +699,22 @@ impl Since {
     /// marks (revalidated on live `sent.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool, check_ready: bool) -> bool {
+    pub(super) fn stabilize(&self, notify_resized: bool, mut check_ready: bool) -> bool {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step((notify, check_ready), &mut pending);
+            let step = self.rejudged_step((notify, check_ready, net_cleared != 0), &mut pending);
             notify = false;
-            if step.deferred {
-                break;
-            }
             net_cleared = if step.not_ready {
                 0
             } else {
                 (net_cleared | step.cleared) & !step.added
             };
+            if step.deferred {
+                break;
+            }
             let mut recrossed = 0u64;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
@@ -718,6 +725,7 @@ impl Since {
             if !step.raced && (!live || (recrossed == 0 && step.added == 0)) {
                 break;
             }
+            check_ready |= step.raced;
         }
         let flushed = pending.flush();
         if flushed || net_cleared != 0 {
@@ -752,9 +760,7 @@ impl Since {
                 return true;
             }
             self.ready_word.store(0, Release);
-            worker.is_healthy()
-                && worker.circuit_breaker_can_execute()
-                && worker.stall_reason().is_none()
+            worker_routable(&*worker)
         };
         catch_unwind(AssertUnwindSafe(check)).unwrap_or_else(|panic| {
             self.ready_word.store(0, Release);
@@ -770,21 +776,29 @@ impl Since {
 
     fn rejudged_step(
         &self,
-        (notify, check_ready): (bool, bool),
+        (notify, mut check_ready, mut had_clear): (bool, bool, bool),
         pending: &mut PendingFree<'_>,
     ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
+        let mut reclosed = false;
         loop {
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
+                if (pending.any && pending.deltas.iter().any(|&d| d > 0)) || had_clear {
+                    let cur = self.load.over.fetch_or(NOT_READY, SeqCst);
+                    if cur & NOT_READY == 0 && pending.apply_closing(cur, cur | NOT_READY) {
+                        load_limits.close(self.pool);
+                    }
+                    (had_clear, reclosed, check_ready) = (false, true, true);
+                }
                 if self.leave_to_restate(turn) {
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
-                        not_ready: false,
+                        not_ready: reclosed,
                         raced: false,
                         deferred: true,
                     };
@@ -793,7 +807,9 @@ impl Since {
                 continue;
             }
             let mut next = was;
+            let mut checked_ready = false;
             if check_ready && was & RETIRED == 0 {
+                checked_ready = true;
                 if !self.routable(was & NOT_READY == 0) {
                     next |= NOT_READY;
                 } else if turn != 0 {
@@ -821,6 +837,12 @@ impl Since {
                     } else {
                         next &= !bit;
                     }
+                }
+            }
+            if !checked_ready && was & !next & OVER_MASK != 0 && was & (NOT_READY | RETIRED) == 0 {
+                checked_ready = true;
+                if !self.routable(true) {
+                    next |= NOT_READY;
                 }
             }
             if self.load.restating.load(SeqCst) != turn {
@@ -873,9 +895,9 @@ impl Since {
                     // ordered against racing `SeqCst` increments and decrements.
                     fence(SeqCst);
                     let not_ready = next & NOT_READY != 0;
-                    let raced = check_ready
+                    let raced = checked_ready
                         && (self.load.restating.load(SeqCst) != turn
-                            || (cleared & NOT_READY != 0 && !self.routable(true))
+                            || (!not_ready && cleared != 0 && !self.routable(true))
                             || (added & NOT_READY != 0 && self.routable(false)));
                     return RecheckStep {
                         cleared: if not_ready { 0 } else { cleared },
@@ -938,6 +960,16 @@ impl Since {
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
+}
+
+fn worker_routable(worker: &dyn Worker) -> bool {
+    worker.is_healthy() && worker.circuit_breaker_can_execute() && worker.stall_reason().is_none()
+}
+
+pub(super) fn read_worker_routable(worker: &dyn Worker) -> bool {
+    #[cfg(test)]
+    super::tests::run_the_readiness_step(worker);
+    worker.published_available() || worker_routable(worker)
 }
 
 impl LoadLimitRule {

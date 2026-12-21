@@ -1,6 +1,7 @@
 //! Placement reads all load limits; only limits that read sends can hold a queue.
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
@@ -24,11 +25,12 @@ use smg_worker::{
     load::state::{LoadCursor, LoadSnapshot},
     runtime::{LoadObserverGuard, WorkerLoadObserver},
 };
+use tracing::warn;
 
 use super::{
     contained,
     limits::{self, Limit, SLACK},
-    Engine, ADMISSIONS, PUTS_OUT,
+    release, Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
@@ -1540,6 +1542,21 @@ fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
 }
 
+type CaughtPanic = (Box<dyn Any + Send>, Option<Arc<dyn Worker>>);
+
+struct DeferredPanics(Vec<CaughtPanic>);
+
+impl Drop for DeferredPanics {
+    fn drop(&mut self) {
+        for (panic, worker) in self.0.drain(..) {
+            release(panic);
+            if let Some(w) = worker {
+                contained(|| warn!(worker = %w.redacted_url(), "worker readiness read panicked"));
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Held {
     worker: Arc<dyn Worker>,
@@ -1626,9 +1643,13 @@ impl Held {
     /// and the part read can count twice until the next restate, but cannot slip between them.
     /// Workers unroutable before the overload veto have no room. For missing inputs see
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
-    fn restate(&mut self, (id, first): Key, now_micros: u64, wake_sized: bool) -> bool {
+    fn restate(&mut self, key: Key, now_micros: u64, wake_sized: bool) -> bool {
+        let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
+        self.restate_as(key, now_micros, wake_sized, ready)
+    }
+
+    fn restate_as(&mut self, (id, first): Key, now_micros: u64, wake: bool, ready: bool) -> bool {
         let worker = &self.worker;
-        let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
@@ -1798,7 +1819,7 @@ impl Held {
             {
                 cleared |= since.rejudged();
             }
-            if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
+            if (cleared || (sized_pool && (wake || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
@@ -1820,6 +1841,32 @@ impl Held {
         self.of
             .iter()
             .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
+    }
+
+    fn restate_status(
+        &mut self,
+        key: Key,
+        now: u64,
+        only_changed: bool,
+        panics: &mut DeferredPanics,
+    ) -> bool {
+        let ready = catch_unwind(AssertUnwindSafe(|| {
+            worker::read_worker_routable(&*self.worker)
+        }))
+        .unwrap_or_else(|p| {
+            panics.0.push((p, Some(Arc::clone(&self.worker))));
+            false
+        });
+        let differs = |m: &Member| (m.since.load.over.load(Relaxed) & NOT_READY == 0) != ready;
+        if only_changed && !self.of.iter().any(differs) {
+            return false;
+        }
+        catch_unwind(AssertUnwindSafe(|| self.restate_as(key, now, false, ready))).unwrap_or_else(
+            |p| {
+                panics.0.push((p, None));
+                false
+            },
+        )
     }
 
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -2629,7 +2676,7 @@ impl Admitted {
                 if since.unobservable {
                     reopened |= since.recheck_unobservable();
                 } else if stale_gen != 0 {
-                    reopened |= since.rejudged();
+                    reopened |= since.stabilize(true, false);
                 }
             }
         }
@@ -3057,6 +3104,7 @@ impl Admitted {
             return false;
         }
         let now_micros = clock.micros(now);
+        let mut panics = DeferredPanics(Vec::new());
         let mut guard = self.kept.lock();
         let kept = &mut *guard;
         let mut reopened = false;
@@ -3066,18 +3114,17 @@ impl Admitted {
             };
             for &key in keys {
                 if let Some(held) = kept.workers.get_mut(&key) {
-                    reopened |= held.restate(key, now_micros, false);
+                    reopened |= held.restate_status(key, now_micros, false, &mut panics);
                 }
             }
         } else {
             for (&key, held) in &mut kept.workers {
-                if held.readiness_changed() {
-                    reopened |= held.restate(key, now_micros, false);
-                }
+                reopened |= held.restate_status(key, now_micros, true, &mut panics);
             }
         }
         self.latched(&mut kept.known);
         drop(guard);
+        drop(panics);
         reopened | self.takes_owed()
     }
 
