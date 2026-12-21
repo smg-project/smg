@@ -1326,8 +1326,9 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for MapOnly<V> {
 
 /// Wraps an internally tagged enum (`#[serde(tag = "...")]`, optional `rename_all`) for named or
 /// single-field tuple variants. Field attributes may not stand behind `cfg_attr` or come from
-/// another macro; `Self` in a field type means the per-variant struct. `#[kind_read(via = <fn>)]`
-/// (at most one) dispatches [`ByKind::of_kind`] to `<fn>(MapOnly(rest))` (map form only).
+/// another macro, since either could hide a serde attribute; `Self` in a field type means the
+/// per-variant struct. A variant's `#[kind_read(via = <fn>)]` (at most one) skips the generated
+/// struct for `<fn>(MapOnly(rest))` (map form only), leaving field parity and [`fitted`] to `<fn>`.
 macro_rules! by_kind {
     (@key #[serde(tag = $key:literal $(, rename_all = $rename_all:literal)?)] $($more:tt)*) => { $key };
     (@key #[$($other:tt)*] $($more:tt)*) => { $crate::kind_read::by_kind!(@key $($more)*) };
@@ -1795,6 +1796,10 @@ mod tests {
             r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":["code_execution_20250825","t1"]}"#,
             r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":[1,"x",{"a":2}]}"#,
             r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error","unavailable"]}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{"unavailable":null}}}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error",{"unavailable":null}]}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":null}}}"#,
+            r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":{"type":"future_caller","a":1,"a":2,"a":3}}"#,
         ];
         let bad = [
             r#"{"type":"unknown","text":"x"}"#,
@@ -1833,6 +1838,18 @@ mod tests {
             r#"["unknown","x"]"#,
             r#"["text"]"#,
             r#"["text","hello",null]"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{"unavailable":{}}}}"#,
+            r#"{"content":{"error_code":{"unavailable":{}},"type":"web_search_tool_result_error"},"tool_use_id":"s1","type":"web_search_tool_result"}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error",{"unavailable":{}}]}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error","unavailable","extra"]}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{"unavailable":null,"extra":null}}}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{}}}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":0}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":{}}}}"#,
+            r#"{"content":{"error_code":{"unavailable":{}},"type":"tool_search_tool_result_error"},"tool_use_id":"s2","type":"tool_search_tool_result"}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":null,"extra":null}}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{}}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":0}}"#,
         ];
         let read = |block: &str, direct_road: bool| {
             let body = format!(
@@ -1948,6 +1965,8 @@ mod tests {
             r#"{"type":"text","text":"x","zz":"\udc00"}"#,
             r#"{"type":"tool_reference","tool_name":"get_weather"}"#,
             r#"{"type":"document","source":{"type":"content","content":[{"type":"bogus"}]}}"#,
+            r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":{"type":"web_search_tool_result_error","error_code":{"unavailable":{}}}}"#,
+            r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":{}}}}"#,
             r"7",
             r#"{"type":"text","text":"unterminated""#,
         ];

@@ -837,6 +837,7 @@ pub enum InputContent {
 macro_rules! direct_de {
     (@run $d:expr, $v:expr,) => { $d.deserialize_any($v) };
     (@run $d:expr, $v:expr, $tag:literal) => { $d.deserialize_newtype_struct($tag, $v) };
+    (@unit_enum $ty:ty, $h:expr) => { match $h { crate::kind_read::Held::Str(s) => <$ty>::deserialize(de::value::StrDeserializer::new(&s)), crate::kind_read::Held::Map(m) if m.len() == 1 && matches!(m[0].1, crate::kind_read::Held::Null) => <$ty>::deserialize(de::value::StrDeserializer::new(&m[0].0)), _ => Err(de::Error::custom("expected unit enum")) } };
     (@sb $ty:ident, $list:ident) => { impl<'de> Deserialize<'de> for $ty { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { struct V; impl<'de> Visitor<'de> for V { type Value = $ty; fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("a string or an array of content blocks") } fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> { Ok($ty::String(s.to_owned())) } fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> { Ok($ty::String(s)) } fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> { crate::kind_read::$list(SeqAccessDeserializer::new(seq)).map($ty::Blocks) } } d.deserialize_any(V) } } };
     ($($tag:literal,)? $ty:ident, $name:literal, $expect:literal, $(#[$sa:meta])* $kind:ident { $($body:tt)* }, { $($methods:tt)* }) => {
         impl<'de> Deserialize<'de> for $ty { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -1655,11 +1656,15 @@ direct_de!(
             }
             match seq.next_element_seed(Fv)? {
                 None => Ok(WebSearchToolResultContent::Results(Vec::new())),
-                Some(First::S(error_type)) => Ok(WebSearchToolResultContent::Error(WebSearchToolResultError { error_type, error_code: seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))? })),
+                Some(First::S(error_type)) => { let h = seq.next_element_seed(crate::kind_read::Hold)?.ok_or_else(|| de::Error::invalid_length(1, &self))?; let error_code = direct_de!(@unit_enum WebSearchToolResultErrorCode, h)?; if seq.next_element_seed(crate::kind_read::Checked)?.is_some() { return Err(de::Error::invalid_length(3, &self)); } Ok(WebSearchToolResultContent::Error(WebSearchToolResultError { error_type, error_code })) }
                 Some(First::B(b)) => { let mut items = Vec::with_capacity(seq.size_hint().map_or(1, |n| n.saturating_add(1).min(1024 * 1024 / size_of::<WebSearchResultBlock>().max(1)))); items.push(b); while let Some(item) = seq.next_element()? { items.push(item); } items.shrink_to_fit(); Ok(WebSearchToolResultContent::Results(items)) }
             }
         }
-        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> { WebSearchToolResultError::deserialize(de::value::MapAccessDeserializer::new(map)).map(WebSearchToolResultContent::Error) }
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            fn code<'de, D: Deserializer<'de>>(d: D) -> Result<WebSearchToolResultErrorCode, D::Error> { let h = de::DeserializeSeed::deserialize(crate::kind_read::Hold, d)?; direct_de!(@unit_enum WebSearchToolResultErrorCode, h) }
+            #[derive(Deserialize)] struct ErrFields { #[serde(rename = "type")] error_type: String, #[serde(deserialize_with = "code")] error_code: WebSearchToolResultErrorCode }
+            ErrFields::deserialize(de::value::MapAccessDeserializer::new(map)).map(|e| WebSearchToolResultContent::Error(WebSearchToolResultError { error_type: e.error_type, error_code: e.error_code }))
+        }
     }
 );
 
@@ -2352,7 +2357,7 @@ direct_de!(
         }
         fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
             use de::IntoDeserializer; use crate::kind_read::{Held, Hold, Key}; let (mut inline, mut spill, mut n, mut kind, mut dup_type, mut id_idx, mut dup_id) = ([None, None, None], Vec::new(), 0usize, None::<u8>, false, None::<usize>, false); while let Some(k) = m.next_key_seed(Key)? { let v = m.next_value_seed(Hold)?; match k.as_ref() { "type" if kind.is_some() => dup_type = true, "type" => kind = Some(match &v { Held::U64(0) => 0, Held::U64(1) => 1, Held::Str(s) if s == "direct" => 0, Held::Str(s) if s == "code_execution_20250825" => 1, _ => 2 }), "tool_id" if id_idx.is_some() => dup_id = true, "tool_id" => id_idx = Some(n), _ => {} } if n < inline.len() { inline[n] = Some((k, v)); } else { if n == inline.len() { spill.extend(inline.iter_mut().filter_map(Option::take)); } spill.push((k, v)); } n += 1; } if !dup_type && kind == Some(0) { return Ok(ToolUseCaller::Direct); }
-            if !dup_type && kind == Some(1) && !dup_id { if let Some(Held::Str(s)) = id_idx.and_then(|i| if n > inline.len() { spill.get_mut(i) } else { inline[i].as_mut() }).map(|(_, v)| v) { return Ok(ToolUseCaller::CodeExecution20250825 { tool_id: std::mem::take(s).into_owned() }); } } let mut out = Map::with_capacity(n); for (k, v) in inline.into_iter().flatten().chain(spill) { out.insert(k.into_owned(), Value::deserialize(v.into_deserializer())?); } Ok(ToolUseCaller::Other(Value::Object(out)))
+            if !dup_type && kind == Some(1) && !dup_id { if let Some(Held::Str(s)) = id_idx.and_then(|i| if n > inline.len() { spill.get_mut(i) } else { inline[i].as_mut() }).map(|(_, v)| v) { return Ok(ToolUseCaller::CodeExecution20250825 { tool_id: std::mem::take(s).into_owned() }); } } let mut out = Map::new(); for (k, v) in inline.into_iter().flatten().chain(spill) { out.insert(k.into_owned(), Value::deserialize(v.into_deserializer())?); } Ok(ToolUseCaller::Other(Value::Object(out)))
         }
     }
 );
@@ -3624,7 +3629,7 @@ direct_de!(
     {
         fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> { Derive::deserialize(SeqAccessDeserializer::new(seq)) }
         fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
-            use de::IntoDeserializer; use crate::kind_read::{Checked, Held, Hold, Key}; use ToolSearchToolResultContent as C;
+            use crate::kind_read::{Checked, Held, Hold, Key}; use ToolSearchToolResultContent as C;
             none_seed!(OptCc -> Option<CacheControl>, Some(None), {
                 fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let ok = match s.next_element_seed(Hold)? { Some(Held::U64(0)) => true, Some(Held::Str(st)) => st == "ephemeral", _ => false }; let extra = s.next_element_seed(Checked)?.is_some(); if extra { while s.next_element_seed(Checked)?.is_some() {} } Ok((ok && !extra).then_some(Some(CacheControl::Ephemeral))) }
                 fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { let (mut ok, mut seen) = (false, false); while let Some(k) = m.next_key_seed(Key)? { if k == "type" { if seen { m.next_value::<de::IgnoredAny>()?; ok = false; } else { seen = true; let v = m.next_value_seed(Hold)?; ok = matches!(&v, Held::U64(0)) || matches!(&v, Held::Str(st) if st == "ephemeral"); } } else { m.next_value::<de::IgnoredAny>()?; } } Ok(ok.then_some(Some(CacheControl::Ephemeral))) }
@@ -3654,7 +3659,7 @@ direct_de!(
             while let Some(k) = m.next_key_seed(Key)? { match k.as_ref() { "type" if kind.is_none() => kind = Some(m.next_value()?), "type" => return Err(de::Error::duplicate_field("type")), "tool_references" => if refs.is_some() { m.next_value::<de::IgnoredAny>()?; refs = Some(None); } else { refs = Some(m.next_value_seed(MaybeRefs)?); }, "error_code" => hold_once(&mut m, &mut code)?, "error_message" => hold_once(&mut m, &mut msg)?, _ => { m.next_value::<de::IgnoredAny>()?; } } }
             let kind = kind.ok_or_else(|| de::Error::missing_field("type"))?;
             if let Some(Some(tool_references)) = refs { Ok(C::Results(ToolSearchResultContent { block_type: kind, tool_references })) }
-            else if let Some(Some(h)) = code { let error_code = ToolSearchToolResultErrorCode::deserialize(h.into_deserializer())?; let error_message = match msg { None | Some(Some(Held::Null)) => None, Some(Some(Held::Str(s))) => Some(s.into_owned()), _ => return Err(de::Error::custom("invalid error_message")) }; Ok(C::Error(ToolSearchToolResultError { error_type: kind, error_code, error_message })) }
+            else if let Some(Some(h)) = code { let error_code = direct_de!(@unit_enum ToolSearchToolResultErrorCode, h)?; let error_message = match msg { None | Some(Some(Held::Null)) => None, Some(Some(Held::Str(s))) => Some(s.into_owned()), _ => return Err(de::Error::custom("invalid error_message")) }; Ok(C::Error(ToolSearchToolResultError { error_type: kind, error_code, error_message })) }
             else { Err(de::Error::custom("unmatched ToolSearchToolResultContent")) }
         }
     }
