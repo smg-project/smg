@@ -354,6 +354,39 @@ fn a_responses_reasoning_config_keeps_its_mode_context_and_generate_summary() {
 }
 
 #[test]
+fn test_responses_reasoning_omitted_effort_deserializes_to_none() {
+    for reasoning in [json!({ "summary": "detailed" }), json!({})] {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-5.4",
+            "input": "hello",
+            "reasoning": reasoning.clone()
+        }))
+        .expect("request should deserialize");
+
+        assert_eq!(request.reasoning.as_ref().and_then(|r| r.effort), None);
+
+        let serialized = serde_json::to_value(&request).expect("request should serialize");
+        assert_eq!(serialized["reasoning"], reasoning);
+        assert!(serialized["reasoning"].get("effort").is_none());
+    }
+}
+
+#[test]
+fn test_responses_reasoning_null_effort_deserializes_to_none() {
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "hello",
+        "reasoning": { "effort": null, "summary": "detailed" }
+    }))
+    .expect("request should deserialize");
+
+    assert_eq!(request.reasoning.as_ref().and_then(|r| r.effort), None);
+
+    let serialized = serde_json::to_value(&request).expect("request should serialize");
+    assert_eq!(serialized["reasoning"], json!({ "summary": "detailed" }));
+}
+
+#[test]
 fn test_responses_request_omitted_top_p_deserializes_to_none() {
     let request: ResponsesRequest = serde_json::from_value(json!({
         "model": "gpt-5.4",

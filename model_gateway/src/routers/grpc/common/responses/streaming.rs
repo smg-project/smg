@@ -13,9 +13,9 @@ use openai_protocol::{
         ResponseEvent,
     },
     responses::{
-        IncludeField, IncompleteDetails, ResponseOutputItem, ResponseReasoningParam,
-        ResponseStatus, ResponseTool, ResponseUsage, ResponsesRequest, ResponsesResponse,
-        ResponsesToolChoice, ResponsesUsage, Truncation,
+        IncludeField, IncompleteDetails, ReasoningInfo, ResponseOutputItem, ResponseStatus,
+        ResponseTool, ResponseUsage, ResponsesRequest, ResponsesResponse, ResponsesToolChoice,
+        ResponsesUsage, Truncation,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -234,7 +234,7 @@ struct RequestEcho<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_response_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<&'a ResponseReasoningParam>,
+    reasoning: Option<ReasoningInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -648,7 +648,7 @@ impl ResponseStreamEventEmitter {
                     max_output_tokens: req.max_output_tokens,
                     max_tool_calls: req.max_tool_calls,
                     previous_response_id: req.previous_response_id.as_deref(),
-                    reasoning: req.reasoning.as_ref(),
+                    reasoning: req.reasoning.as_ref().map(ReasoningInfo::from),
                     // The spelling of the stored record (`1e-6`): a 32-bit
                     // field would write `0.000001`.
                     temperature: req.temperature.map(super::utils::exact_f32),

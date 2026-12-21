@@ -508,6 +508,36 @@ async fn the_terminal_event_echoes_the_request_numbers_as_written() {
     );
 }
 
+#[tokio::test]
+async fn the_terminal_event_echoes_empty_reasoning_with_null_effort_and_summary() {
+    let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
+    emitter.set_original_request(Arc::new(
+        serde_json::from_value(json!({
+            "model": "test-model",
+            "input": "hi",
+            "reasoning": {}
+        }))
+        .unwrap(),
+    ));
+    let (tx, mut rx) = sse_channel();
+    emitter.emit_terminal(None, None, &tx).await.unwrap();
+    let frame = rx
+        .recv()
+        .await
+        .expect("the terminal frame")
+        .expect("a frame");
+    let text = String::from_utf8(frame.to_vec()).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(text.split("data: ").nth(1).unwrap().trim()).unwrap();
+    let stored = serde_json::to_value(emitter.finalize(None)).unwrap();
+    assert_eq!(
+        payload["response"]["reasoning"],
+        json!({"effort": null, "summary": null}),
+        "{payload}"
+    );
+    assert_eq!(payload["response"]["reasoning"], stored["reasoning"]);
+}
+
 #[test]
 fn finalized_streaming_response_serializes_responses_api_usage() {
     let emitter =

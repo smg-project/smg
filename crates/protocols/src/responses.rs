@@ -1702,7 +1702,6 @@ pub enum ComputerCallOutputContent {
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ResponseReasoningParam {
-    #[serde(default = "default_reasoning_effort")]
     pub effort: Option<ReasoningEffort>,
     pub summary: Option<ReasoningSummary>,
     /// The reasoning execution mode (`ReasoningModeEnum`: `standard`, `pro`,
@@ -1737,16 +1736,8 @@ impl ReasoningContext {
     }
 }
 
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "serde default function must match field type Option<T>"
-)]
-fn default_reasoning_effort() -> Option<ReasoningEffort> {
-    Some(ReasoningEffort::Medium)
-}
-
 /// OpenAI `reasoning.effort` tiers, lowest to highest. `none` turns reasoning
-/// off; it is distinct from an absent field, which defaults to `medium`.
+/// off; an absent field leaves the backend or model default untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -8558,8 +8549,8 @@ mod tests {
         assert_eq!(ReasoningEffort::parse("bogus"), None);
     }
 
-    /// Every OpenAI tier deserializes inside `reasoning`; an absent effort
-    /// still defaults to medium.
+    /// Every OpenAI tier deserializes inside `reasoning`; an absent effort stays
+    /// `None` and is not synthesized on re-serialization.
     #[test]
     fn reasoning_param_accepts_every_openai_tier() {
         for tier in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
@@ -8568,7 +8559,20 @@ mod tests {
             assert_eq!(param.effort.map(ReasoningEffort::as_str), Some(tier));
         }
         let param: ResponseReasoningParam = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert_eq!(param.effort, Some(ReasoningEffort::Medium));
+        assert_eq!(param.effort, None);
+        assert_eq!(serde_json::to_value(&param).unwrap(), serde_json::json!({}));
+
+        let summary_only: ResponseReasoningParam =
+            serde_json::from_value(serde_json::json!({ "summary": "detailed" })).unwrap();
+        assert_eq!(summary_only.effort, None);
+        assert_eq!(
+            summary_only.summary.map(ReasoningSummary::as_str),
+            Some("detailed")
+        );
+        assert_eq!(
+            serde_json::to_value(&summary_only).unwrap(),
+            serde_json::json!({ "summary": "detailed" })
+        );
     }
 
     /// The routing text of a Responses request: a text input as is; the
