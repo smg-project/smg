@@ -1,8 +1,11 @@
 use axum::http::header::RETRY_AFTER;
 use futures::future::{select, Either};
+use openai_protocol::model_card::ModelCard;
 
 use super::*;
-use crate::app_context::worker_follower_tests::{front_address, lease_dir, replica_over};
+use crate::app_context::worker_follower_tests::{
+    front_address, lease_dir, replica_over, unproven_list::scripted::ScriptedController,
+};
 
 const MODEL_A: &str = "model-a";
 const MODEL_B: &str = "model-b";
@@ -292,6 +295,155 @@ async fn a_held_grpc_epd_request_whose_model_is_absent_once_proven_answers_503()
     Box::pin(held_grpc_missing_model_after_restart(
         WorkerSelectionMode::EncodePrefillDecode,
         [8521, 8524],
+    ))
+    .await;
+}
+
+fn unheld_regular_spec() -> PolicySpec {
+    serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("unheld regular spec")
+}
+
+fn register_grpc_mode_workers(
+    app: &AppContext,
+    mode: WorkerSelectionMode,
+    model: &str,
+    base_port: u16,
+) -> Vec<String> {
+    match mode {
+        WorkerSelectionMode::Regular => {
+            let url = format!("grpc://127.0.0.1:{base_port}");
+            let worker = grpc_worker(&url, model, RuntimeType::Sglang, &[]);
+            app.worker_registry.register(worker);
+            vec![url]
+        }
+        WorkerSelectionMode::PrefillDecode => {
+            let prefill = format!("grpc://127.0.0.1:{base_port}");
+            let decode = format!("grpc://127.0.0.1:{}", base_port + 1);
+            for (url, role) in [
+                (&prefill, WorkerType::Prefill),
+                (&decode, WorkerType::Decode),
+            ] {
+                let worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .model(ModelCard::new(model))
+                        .worker_type(role)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::Sglang)
+                        .build(),
+                );
+                worker.set_status(WorkerStatus::Ready);
+                app.worker_registry.register(worker);
+            }
+            vec![prefill, decode]
+        }
+        WorkerSelectionMode::EncodePrefillDecode => {
+            let fleet = ec_registry(
+                model,
+                &[
+                    (base_port, WorkerType::Encode, "ECCPUConnector"),
+                    (base_port + 1, WorkerType::Prefill, "ECCPUConnector"),
+                    (base_port + 2, WorkerType::Decode, "ECCPUConnector"),
+                ],
+            );
+            let mut urls = Vec::new();
+            for worker in fleet.get_all() {
+                urls.push(worker.url().to_owned());
+                app.worker_registry.register(worker);
+            }
+            urls
+        }
+    }
+}
+
+async fn check_initial_busy_relist_and_late(
+    mode: WorkerSelectionMode,
+    spec_doc: PolicySpec,
+    base_port: u16,
+) {
+    let epd = matches!(mode, WorkerSelectionMode::EncodePrefillDecode);
+    let pushed = spec_doc.digest().expect("spec digest");
+    let spec_json = serde_json::to_string(&spec_doc).expect("spec json");
+    let mut ctrl = ScriptedController::start(4, Some(&spec_json)).await;
+    let settings = if epd {
+        encode_config(None)
+    } else {
+        RouterConfig::default()
+    };
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(ctrl.address.to_string()),
+        ..settings
+    };
+    let app = AppContext::from_config(config, 60, None, None)
+        .await
+        .expect("gateway starts");
+    until("session open", || stands(&app)).await;
+    let engine = app.policy_registry.engine().expect("engine runs");
+    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&app.worker_registry),
+        Arc::clone(&app.policy_registry),
+        mode,
+        None,
+    );
+
+    let urls = register_grpc_mode_workers(&app, mode, MODEL_B, base_port);
+    placement::controller_answers_within(WITHIN, async {
+        let mut ctx_busy = ctx_for(&app, MODEL_B, epd);
+        let mut exec_busy = Box::pin(stage.execute(&mut ctx_busy));
+        let req = while_pending(&mut exec_busy, ctrl.next_request()).await;
+        for url in &urls {
+            app.worker_registry.remove_by_url(url);
+        }
+        ctrl.send_busy(&req, 2);
+        let refusal = tokio::time::timeout(WITHIN, exec_busy)
+            .await
+            .expect("busy request finishes")
+            .expect_err("relisted pool refuses");
+        assert_503_with_retry_after(&refusal, "initial Busy before relist answers 503");
+    })
+    .await;
+
+    let urls = register_grpc_mode_workers(&app, mode, MODEL_B, base_port);
+    placement::controller_answers_within(Duration::from_millis(30), async {
+        let mut ctx_late = ctx_for(&app, MODEL_B, epd);
+        let mut exec_late = Box::pin(stage.execute(&mut ctx_late));
+        let _req = while_pending(&mut exec_late, ctrl.next_request()).await;
+        for url in &urls {
+            app.worker_registry.remove_by_url(url);
+        }
+        let refusal = tokio::time::timeout(WITHIN, exec_late)
+            .await
+            .expect("late request finishes")
+            .expect_err("emptied pool refuses");
+        assert_404_not_found(&refusal, "unheld Late timeout over emptied pool stays 404");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn initial_busy_before_relist_answers_503_while_unheld_late_stays_404() {
+    Box::pin(check_initial_busy_relist_and_late(
+        WorkerSelectionMode::PrefillDecode,
+        holding_spec_wide(WorkerSelectionMode::PrefillDecode),
+        8531,
+    ))
+    .await;
+    Box::pin(check_initial_busy_relist_and_late(
+        WorkerSelectionMode::EncodePrefillDecode,
+        holding_spec_wide(WorkerSelectionMode::EncodePrefillDecode),
+        8541,
+    ))
+    .await;
+    Box::pin(check_initial_busy_relist_and_late(
+        WorkerSelectionMode::Regular,
+        unheld_regular_spec(),
+        8551,
     ))
     .await;
 }

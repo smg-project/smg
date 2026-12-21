@@ -1147,11 +1147,11 @@ async fn a_scoped_http_request_held_across_restart_keeps_inference_pool_unavaila
     served1.expect("the first run stops clean");
 }
 
-mod scripted {
+pub(crate) mod scripted {
     use std::{
         pin::Pin,
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
             Arc, Mutex,
         },
     };
@@ -1171,14 +1171,19 @@ mod scripted {
     use crate::routers::grpc::test_engine::serve_on_loopback;
 
     type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+    type SessionRx =
+        Arc<Mutex<Option<mpsc::UnboundedReceiver<Result<proto::ControllerFrame, Status>>>>>;
+    type DecideAnsRx =
+        Arc<Mutex<Option<mpsc::UnboundedReceiver<Result<proto::DecideAnswer, Status>>>>>;
 
     struct Service {
         decide_window: u32,
         spec_push: Option<proto::SpecPush>,
         closed: Arc<AtomicBool>,
-        session_rx: Mutex<Option<mpsc::UnboundedReceiver<Result<proto::ControllerFrame, Status>>>>,
+        term: Arc<AtomicU64>,
+        session_rx: SessionRx,
         decide_req_tx: mpsc::UnboundedSender<proto::DecideRequest>,
-        decide_ans_rx: Mutex<Option<mpsc::UnboundedReceiver<Result<proto::DecideAnswer, Status>>>>,
+        decide_ans_rx: DecideAnsRx,
     }
 
     #[tonic::async_trait]
@@ -1221,16 +1226,17 @@ mod scripted {
             body.dispatch_ttl_ms = 5_000;
             body.grace_period_ms = 10_000;
             body.leader_poll_ms = 1_000;
+            let term = self.term.load(Ordering::SeqCst);
             let mut welcome = proto::ControllerFrame::default();
             welcome.seq = 1;
-            welcome.term = 1;
+            welcome.term = term;
             welcome.gateways = Some(1);
             welcome.frame = Some(proto::controller_frame::Frame::Welcome(body));
             let mut first = vec![Ok(welcome)];
             if let Some(push) = self.spec_push.clone() {
                 let mut frame = proto::ControllerFrame::default();
                 frame.seq = 2;
-                frame.term = 1;
+                frame.term = term;
                 frame.gateways = Some(1);
                 frame.frame = Some(proto::controller_frame::Frame::Spec(push));
                 first.push(Ok(frame));
@@ -1338,7 +1344,7 @@ mod scripted {
             }
             let mut info = proto::LeaderInfo::default();
             info.controller_id = "scripted".to_owned();
-            info.term = 1;
+            info.term = self.term.load(Ordering::SeqCst);
             info.is_leader = true;
             info.protocol_min = 1;
             info.protocol_max = 3;
@@ -1367,17 +1373,20 @@ mod scripted {
         }
     }
 
-    pub(super) struct ScriptedController {
-        pub(super) address: std::net::SocketAddr,
+    pub(crate) struct ScriptedController {
+        pub(crate) address: std::net::SocketAddr,
         closed: Arc<AtomicBool>,
+        term: Arc<AtomicU64>,
+        session_rx: SessionRx,
+        decide_ans_rx: DecideAnsRx,
         session_tx: Option<mpsc::UnboundedSender<Result<proto::ControllerFrame, Status>>>,
-        pub(super) decide_req_rx: mpsc::UnboundedReceiver<proto::DecideRequest>,
+        pub(crate) decide_req_rx: mpsc::UnboundedReceiver<proto::DecideRequest>,
         decide_ans_tx: Option<mpsc::UnboundedSender<Result<proto::DecideAnswer, Status>>>,
         server: tokio::task::JoinHandle<()>,
     }
 
     impl ScriptedController {
-        pub(super) async fn start(decide_window: u32, spec_json: Option<&str>) -> Self {
+        pub(crate) async fn start(decide_window: u32, spec_json: Option<&str>) -> Self {
             let spec_push = spec_json.map(|doc| {
                 let spec: PolicySpec = serde_json::from_str(doc).expect("valid policy spec");
                 let digest = spec.digest().expect("spec digest");
@@ -1392,19 +1401,26 @@ mod scripted {
             let (decide_req_tx, decide_req_rx) = mpsc::unbounded_channel();
             let (decide_ans_tx, decide_ans_rx) = mpsc::unbounded_channel();
             let closed = Arc::new(AtomicBool::new(false));
+            let term = Arc::new(AtomicU64::new(1));
+            let session_rx = Arc::new(Mutex::new(Some(session_rx)));
+            let decide_ans_rx = Arc::new(Mutex::new(Some(decide_ans_rx)));
             let svc = Service {
                 decide_window,
                 spec_push,
                 closed: Arc::clone(&closed),
-                session_rx: Mutex::new(Some(session_rx)),
+                term: Arc::clone(&term),
+                session_rx: Arc::clone(&session_rx),
                 decide_req_tx,
-                decide_ans_rx: Mutex::new(Some(decide_ans_rx)),
+                decide_ans_rx: Arc::clone(&decide_ans_rx),
             };
             let router = Server::builder().add_service(GrandCentralServer::new(svc));
             let (address, server) = serve_on_loopback(router).await;
             Self {
                 address,
                 closed,
+                term,
+                session_rx,
+                decide_ans_rx,
                 session_tx: Some(session_tx),
                 decide_req_rx,
                 decide_ans_tx: Some(decide_ans_tx),
@@ -1412,14 +1428,14 @@ mod scripted {
             }
         }
 
-        pub(super) async fn next_request(&mut self) -> proto::DecideRequest {
+        pub(crate) async fn next_request(&mut self) -> proto::DecideRequest {
             tokio::time::timeout(super::WITHIN, self.decide_req_rx.recv())
                 .await
                 .expect("decide request arrives")
                 .expect("decide stream open")
         }
 
-        pub(super) fn send_shed(&self, req: &proto::DecideRequest, term: u64) {
+        pub(crate) fn send_shed(&self, req: &proto::DecideRequest, term: u64) {
             let mut shed = proto::Shed::default();
             shed.reason = proto::ShedReason::NoEndpoints.into();
             shed.emptied_by = "healthy".to_owned();
@@ -1436,7 +1452,19 @@ mod scripted {
                 .expect("send shed");
         }
 
-        pub(super) fn send_queue(&self, req: &proto::DecideRequest, ticket: u64, term: u64) {
+        pub(crate) fn send_busy(&self, req: &proto::DecideRequest, term: u64) {
+            let mut answer = proto::DecideAnswer::default();
+            answer.request_id = req.request_id.clone();
+            answer.term = term;
+            answer.answer = Some(proto::decide_answer::Answer::Busy(proto::Busy::default()));
+            self.decide_ans_tx
+                .as_ref()
+                .expect("decide stream open")
+                .send(Ok(answer))
+                .expect("send busy");
+        }
+
+        pub(crate) fn send_queue(&self, req: &proto::DecideRequest, ticket: u64, term: u64) {
             let mut queue = proto::Queue::default();
             queue.ticket = ticket;
             queue.max_wait_micros = 30_000_000;
@@ -1453,7 +1481,7 @@ mod scripted {
                 .expect("send queue");
         }
 
-        pub(super) fn send_credit(&self, window: u32, term: u64) {
+        pub(crate) fn send_credit(&self, window: u32, term: u64) {
             let mut credit = proto::Credit::default();
             credit.window = window;
             let mut answer = proto::DecideAnswer::default();
@@ -1466,7 +1494,7 @@ mod scripted {
                 .expect("send credit");
         }
 
-        pub(super) fn send_turn(&self, ticket: u64, term: u64) {
+        pub(crate) fn send_turn(&self, ticket: u64, term: u64) {
             let mut turns = proto::Turns::default();
             turns.tickets = vec![ticket];
             let mut frame = proto::ControllerFrame::default();
@@ -1481,10 +1509,21 @@ mod scripted {
                 .expect("send turn");
         }
 
-        pub(super) fn close_streams(&mut self) {
+        pub(crate) fn close_streams(&mut self) {
             self.closed.store(true, Ordering::SeqCst);
             self.decide_ans_tx.take();
             self.session_tx.take();
+        }
+
+        pub(crate) fn reopen_session(&mut self, term: u64) {
+            let (session_tx, session_rx) = mpsc::unbounded_channel();
+            let (decide_ans_tx, decide_ans_rx) = mpsc::unbounded_channel();
+            self.term.store(term, Ordering::SeqCst);
+            *self.session_rx.lock().expect("session lock") = Some(session_rx);
+            *self.decide_ans_rx.lock().expect("decide lock") = Some(decide_ans_rx);
+            self.session_tx = Some(session_tx);
+            self.decide_ans_tx = Some(decide_ans_tx);
+            self.closed.store(false, Ordering::SeqCst);
         }
     }
 
@@ -1621,6 +1660,62 @@ async fn a_pd_pair_shed_by_controller_before_link_close_does_not_dispatch_locall
     .await;
 }
 
+async fn streamed_body_as(
+    router: &Router,
+    tenant: &str,
+    body: String,
+) -> Result<Response, Request<Body>> {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/generate")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len())
+        .body(Body::from(body))
+        .expect("a request");
+    request
+        .extensions_mut()
+        .insert(RouteRequestMeta::new(TenantKey::new(tenant)));
+    router
+        .route_streaming_request(request, "/generate", false)
+        .await
+}
+
+async fn route_handed_back(
+    router: &Router,
+    ctrl: &mut scripted::ScriptedController,
+    handed: Request<Body>,
+    term: u64,
+) -> (Response, usize) {
+    let (parts, body) = handed.into_parts();
+    let caller = parts
+        .extensions
+        .get::<RouteRequestMeta>()
+        .expect("caller meta preserved");
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .expect("read handed-back body");
+    let request: GenerateRequest =
+        serde_json::from_slice(&bytes).expect("deserialize handed-back generate request");
+    let model = request.model.clone();
+    let mut buffered =
+        Box::pin(router.route_typed_request(None, Some(caller), request, "/generate", &model));
+    let mut asked_again = 0usize;
+    let answer = tokio::time::timeout(WITHIN, async {
+        loop {
+            let extra = match select(&mut buffered, Box::pin(ctrl.decide_req_rx.recv())).await {
+                Either::Left((resp, _)) => break resp,
+                Either::Right((Some(extra), _)) => extra,
+                Either::Right((None, _)) => panic!("decide stream closed"),
+            };
+            asked_again += 1;
+            ctrl.send_shed(&extra, term + asked_again as u64);
+        }
+    })
+    .await
+    .expect("buffered handback finishes");
+    (answer, asked_again)
+}
+
 #[tokio::test]
 async fn a_streamed_http_relist_during_the_first_ask_preserves_503_refusal() {
     let mut ctrl = scripted::ScriptedController::start(4, Some(HOLDS_LONG)).await;
@@ -1647,7 +1742,8 @@ async fn a_streamed_http_relist_during_the_first_ask_preserves_503_refusal() {
     let router = Router::new(&app).await.expect("http router");
 
     placement::controller_answers_within(WITHIN, async {
-        let mut streamed = Box::pin(streamed_answer_as(&router, "test-tenant"));
+        let named_body = serde_json::json!({ "text": "hello", "model": MODEL_B }).to_string();
+        let mut streamed = Box::pin(streamed_body_as(&router, "test-tenant", named_body));
         let req = while_it_waits(&mut streamed, ctrl.next_request()).await;
         app.worker_registry.remove_by_url(&url_b);
         ctrl.send_shed(&req, 2);
@@ -1656,66 +1752,52 @@ async fn a_streamed_http_relist_during_the_first_ask_preserves_503_refusal() {
             .await
             .expect("streamed request finishes")
             .expect_err("first-pass LostPoolShed hands back OfModel for body check");
-        let caller = handed
-            .extensions()
-            .get::<RouteRequestMeta>()
-            .expect("caller meta preserved");
-        let request: GenerateRequest =
-            serde_json::from_value(serde_json::json!({ "text": "hello", "model": MODEL_B }))
-                .expect("generate request");
-        let mut buffered =
-            Box::pin(router.route_typed_request(None, Some(caller), request, "/generate", MODEL_B));
-        let answer = loop {
-            let extra = match select(&mut buffered, Box::pin(ctrl.decide_req_rx.recv())).await {
-                Either::Left((resp, _)) => break resp,
-                Either::Right((Some(extra), _)) => extra,
-                Either::Right((None, _)) => panic!("decide stream closed"),
-            };
-            ctrl.send_shed(&extra, 3);
-        };
+        let (answer, asked_again) = route_handed_back(&router, &mut ctrl, handed, 3).await;
+        assert_eq!(
+            asked_again, 0,
+            "carried OfModel refusal must not re-ask controller"
+        );
         assert_unavailable_with_retry_after(
             &answer,
             "streamed first-pass relist during ask preserves 503",
         );
-        assert!(
-            ctrl.decide_req_rx.try_recv().is_err(),
-            "carried OfModel refusal must not re-ask controller"
-        );
         assert_eq!(sent_b.load(Ordering::SeqCst), 0);
 
         register_http_worker(&app, &url_b, MODEL_B);
-        let mut streamed_other = Box::pin(streamed_answer_as(&router, "test-tenant"));
+        let ghost_body = serde_json::json!({ "text": "hello", "model": GHOST }).to_string();
+        let mut streamed_other = Box::pin(streamed_body_as(&router, "test-tenant", ghost_body));
         let req2 = while_it_waits(&mut streamed_other, ctrl.next_request()).await;
         app.worker_registry.remove_by_url(&url_b);
-        ctrl.send_shed(&req2, 4);
+        ctrl.send_shed(&req2, 5);
         let handed_other = tokio::time::timeout(WITHIN, streamed_other)
             .await
             .expect("second streamed finishes")
             .expect_err("hands back OfModel");
-        let caller_other = handed_other
-            .extensions()
-            .get::<RouteRequestMeta>()
-            .expect("caller meta");
-        let ghost_req: GenerateRequest =
-            serde_json::from_value(serde_json::json!({ "text": "hello", "model": GHOST }))
-                .expect("ghost request");
-        let mut buffered_ghost = Box::pin(router.route_typed_request(
-            None,
-            Some(caller_other),
-            ghost_req,
-            "/generate",
-            GHOST,
-        ));
-        let ghost_resp = loop {
-            let extra = match select(&mut buffered_ghost, Box::pin(ctrl.decide_req_rx.recv())).await
-            {
-                Either::Left((resp, _)) => break resp,
-                Either::Right((Some(extra), _)) => extra,
-                Either::Right((None, _)) => panic!("decide stream closed"),
-            };
-            ctrl.send_shed(&extra, 5);
-        };
+        let (ghost_resp, asked_ghost) =
+            route_handed_back(&router, &mut ctrl, handed_other, 6).await;
+        assert_eq!(asked_ghost, 0, "mismatched body must not re-ask controller");
         assert_model_not_found(&ghost_resp, "different body model gets 404 after handback");
+
+        register_http_worker(&app, &url_b, MODEL_B);
+        let omitted_body = serde_json::json!({ "text": "hello" }).to_string();
+        let mut streamed_omitted = Box::pin(streamed_body_as(&router, "test-tenant", omitted_body));
+        let req3 = while_it_waits(&mut streamed_omitted, ctrl.next_request()).await;
+        app.worker_registry.remove_by_url(&url_b);
+        ctrl.send_shed(&req3, 8);
+        let handed_omitted = tokio::time::timeout(WITHIN, streamed_omitted)
+            .await
+            .expect("omitted-model streamed finishes")
+            .expect_err("hands back OfModel");
+        let (omitted_resp, asked_omitted) =
+            route_handed_back(&router, &mut ctrl, handed_omitted, 9).await;
+        assert_eq!(
+            asked_omitted, 0,
+            "omitted-model handback must not re-ask controller"
+        );
+        assert_model_not_found(
+            &omitted_resp,
+            "omitted model resolves to unknown and gets 404 after last worker disappears",
+        );
     })
     .await;
 }
@@ -2082,6 +2164,255 @@ async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
         assert!(
             matches!(failure.verdict, PlacementFailure::NoCandidates),
             "pair same-session removal during re-ask must stay 404, got {:?}",
+            failure.verdict
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_newer_session_relist_after_a_same_session_shed_answers_503() {
+    let mut ctrl = scripted::ScriptedController::start(4, Some(HOLDS_ONE)).await;
+    let pushed = serde_json::from_str::<PolicySpec>(HOLDS_ONE)
+        .expect("spec")
+        .digest()
+        .expect("digest");
+    let config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(ctrl.address.to_string()),
+        ..RouterConfig::default()
+    };
+    let app = Arc::new(
+        AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("gateway starts"),
+    );
+    until("session A open", || link(&app).stands()).await;
+    let engine = app.policy_registry.engine().expect("engine");
+    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
+    let session_a = link(&app).session().expect("session A id");
+    let (url_b, _) = counting_worker().await;
+    register_http_worker(&app, &url_b, MODEL_B);
+
+    let own = placement::OwnPlacer(app.policy_registry.engine());
+    let placement::Decider::Controller(asking) = own.decider(&app.policy_registry) else {
+        panic!("gateway is under controller");
+    };
+
+    placement::controller_answers_within(WITHIN, async {
+        let hold = placement::RequestHold::default();
+        let inputs = PlacementInputs {
+            hold: Some(&hold),
+            ..PlacementInputs::default()
+        };
+        let mut ask1 = Box::pin(asking.ask(
+            &app.worker_registry,
+            MODEL_B,
+            RoutingPool::HttpRegular,
+            None,
+            &inputs,
+            Stated::nothing(),
+        ));
+        let req1 = while_ask_waits(&mut ask1, ctrl.next_request()).await;
+        ctrl.send_queue(&req1, 21, 2);
+        let asked1 = ask1.await;
+        let snap = app.worker_registry.get_routing_snapshot(MODEL_B);
+        let _ = asking.placer().select_single_of(
+            &app.worker_registry,
+            &app.policy_registry,
+            MODEL_B,
+            &snap,
+            RoutingPool::HttpRegular,
+            None,
+            inputs,
+            Stated::nothing,
+            Some(asked1),
+        );
+        let turn1 = placement::turn(hold, &app.policy_registry).expect("queued single holds");
+        ctrl.send_turn(21, 3);
+        let hold = tokio::time::timeout(WITHIN, turn1)
+            .await
+            .expect("single turn arrives")
+            .expect("hold continues");
+
+        let inputs2 = PlacementInputs {
+            hold: Some(&hold),
+            ..PlacementInputs::default()
+        };
+        let mut ask2 = Box::pin(asking.ask(
+            &app.worker_registry,
+            MODEL_B,
+            RoutingPool::HttpRegular,
+            None,
+            &inputs2,
+            Stated::nothing(),
+        ));
+        let req2 = while_ask_waits(&mut ask2, ctrl.next_request()).await;
+        ctrl.send_shed(&req2, 4);
+        let asked2 = ask2.await;
+
+        ctrl.close_streams();
+        until("session A closed", || !link(&app).stands()).await;
+        ctrl.reopen_session(5);
+        until("session B open", || {
+            link(&app).session().is_some_and(|s| s > session_a)
+        })
+        .await;
+        app.worker_registry.remove_by_url(&url_b);
+
+        let empty = app.worker_registry.get_routing_snapshot(MODEL_B);
+        let miss = asking
+            .placer()
+            .select_single_of(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL_B,
+                &empty,
+                RoutingPool::HttpRegular,
+                None,
+                inputs2,
+                Stated::nothing,
+                Some(asked2),
+            )
+            .expect_err("shed before newer session relist");
+        assert!(!hold.waits(), "single refusal leaves no wait");
+        let failure = placement::miss_failure(miss, &[], MODEL_B, false);
+        assert!(
+            matches!(failure, PlacementFailure::ShedUnder(_)),
+            "newer live session after same-session shed must answer 503, got {failure:?}"
+        );
+    })
+    .await;
+
+    let mut pd_ctrl = scripted::ScriptedController::start(4, Some(HOLDS_PD_ONE)).await;
+    let pd_pushed = serde_json::from_str::<PolicySpec>(HOLDS_PD_ONE)
+        .expect("pd spec")
+        .digest()
+        .expect("digest");
+    let pd_config = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(pd_ctrl.address.to_string()),
+        ..RouterConfig::default()
+    };
+    let pd_app = Arc::new(
+        AppContext::from_config(pd_config, 60, None, None)
+            .await
+            .expect("pd gateway starts"),
+    );
+    until("pd session A open", || link(&pd_app).stands()).await;
+    let pd_engine = pd_app.policy_registry.engine().expect("pd engine");
+    until("pd spec applied", || {
+        pd_engine.spec().digest() == Some(pd_pushed)
+    })
+    .await;
+    let pd_session_a = link(&pd_app).session().expect("pd session A id");
+    let (p_url, d_url) = ("grpc://127.0.0.1:41021", "grpc://127.0.0.1:41022");
+    register_grpc_pair(&pd_app, p_url, d_url, MODEL_B);
+
+    let pd_own = placement::OwnPlacer(pd_app.policy_registry.engine());
+    let placement::Decider::Controller(pd_asking) = pd_own.decider(&pd_app.policy_registry) else {
+        panic!("pd gateway is under controller");
+    };
+    let pairs = pd_app
+        .worker_registry
+        .get_routing_snapshot(MODEL_B)
+        .pd_pairs(PdWire::Grpc, pd_app.policy_registry.pd_pairing_mode());
+    assert!(pairs.can_pair(), "pd pair ready");
+
+    placement::controller_answers_within(WITHIN, async {
+        let hold = placement::RequestHold::default();
+        let inputs = PlacementInputs {
+            hold: Some(&hold),
+            ..PlacementInputs::default()
+        };
+        let mut ask1 = Box::pin(
+            pd_asking
+                .ask_pair(
+                    &pd_app.worker_registry,
+                    &pd_app.policy_registry,
+                    MODEL_B,
+                    &pairs,
+                    None,
+                    inputs,
+                    Stated::nothing(),
+                    None::<placement::NoEncode>,
+                )
+                .expect("pair ask1"),
+        );
+        let req1 = while_ask_waits(&mut ask1, pd_ctrl.next_request()).await;
+        pd_ctrl.send_queue(&req1, 23, 2);
+        let asked1 = ask1.await;
+        let _ = select_pair(
+            &pd_app.worker_registry,
+            &pd_app.policy_registry,
+            MODEL_B,
+            &pairs,
+            None,
+            None,
+            inputs,
+            Stated::nothing,
+            Some(asked1),
+        );
+        let turn1 = placement::turn(hold, &pd_app.policy_registry).expect("queued pair holds");
+        pd_ctrl.send_turn(23, 3);
+        let hold = tokio::time::timeout(WITHIN, turn1)
+            .await
+            .expect("pair turn arrives")
+            .expect("hold continues");
+
+        let inputs2 = PlacementInputs {
+            hold: Some(&hold),
+            ..PlacementInputs::default()
+        };
+        let mut ask2 = Box::pin(
+            pd_asking
+                .ask_pair(
+                    &pd_app.worker_registry,
+                    &pd_app.policy_registry,
+                    MODEL_B,
+                    &pairs,
+                    None,
+                    inputs2,
+                    Stated::nothing(),
+                    None::<placement::NoEncode>,
+                )
+                .expect("pair ask2"),
+        );
+        let req2 = while_ask_waits(&mut ask2, pd_ctrl.next_request()).await;
+        pd_ctrl.send_shed(&req2, 4);
+        let asked2 = ask2.await;
+
+        pd_ctrl.close_streams();
+        until("pd session A closed", || !link(&pd_app).stands()).await;
+        pd_ctrl.reopen_session(5);
+        until("pd session B open", || {
+            link(&pd_app).session().is_some_and(|s| s > pd_session_a)
+        })
+        .await;
+        pd_app.worker_registry.remove_by_url(p_url);
+        pd_app.worker_registry.remove_by_url(d_url);
+
+        let empty_pairs = pd_app
+            .worker_registry
+            .get_routing_snapshot(MODEL_B)
+            .pd_pairs(PdWire::Grpc, pd_app.policy_registry.pd_pairing_mode());
+        let Err(failure) = select_pair(
+            &pd_app.worker_registry,
+            &pd_app.policy_registry,
+            MODEL_B,
+            &empty_pairs,
+            None,
+            None,
+            inputs2,
+            Stated::nothing,
+            Some(asked2),
+        ) else {
+            panic!("pair shed before newer session relist fails");
+        };
+        assert!(!hold.waits(), "pair refusal leaves no wait");
+        assert!(
+            matches!(failure.verdict, PlacementFailure::Unavailable),
+            "pair newer live session after same-session shed must answer 503, got {:?}",
             failure.verdict
         );
     })

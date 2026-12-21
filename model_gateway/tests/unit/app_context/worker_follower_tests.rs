@@ -80,7 +80,7 @@ mod heard_cache_events;
 mod limit_count_only;
 mod limit_trued_up;
 mod pd_admission_window;
-mod unproven_list;
+pub(crate) mod unproven_list;
 
 pub(crate) const MODEL: &str = "sample-model";
 pub(crate) const ANSWER_WAIT_MS: i64 = 50;

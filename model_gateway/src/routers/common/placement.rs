@@ -1927,6 +1927,7 @@ const WAIT_UNAVAILABLE: u64 = u64::MAX;
 #[derive(Clone, Copy)]
 pub(crate) struct AskEvidence {
     had: bool,
+    busy_or_ended: bool,
     shed_no_endpoints: bool,
     session: Option<u64>,
 }
@@ -1935,6 +1936,7 @@ impl AskEvidence {
     fn of<G: smg_worker::registry::Generation>(asked: &Asked<'_, G>, had: bool) -> Self {
         Self {
             had,
+            busy_or_ended: matches!(asked.by_host(), Some(ByHost::Busy | ByHost::NoSession)),
             shed_no_endpoints: asked.shed_no_endpoints(),
             session: asked.session(),
         }
@@ -1946,19 +1948,21 @@ pub(crate) fn lost_pool_after_wait(
     ask: Option<AskEvidence>,
     current: Option<u64>,
 ) -> bool {
-    let s = ask
-        .filter(|a| a.shed_no_endpoints)
-        .and_then(|a| a.session)
-        .or(current);
     match hold
         .and_then(|h| h.held.get())
         .map_or(0, |h| h.wait.load(Ordering::Relaxed))
     {
         0 => ask.is_some_and(|a| {
-            a.had && (a.shed_no_endpoints || a.session.is_some_and(|x| current != Some(x)))
+            a.had
+                && (a.busy_or_ended
+                    || a.shed_no_endpoints
+                    || a.session.is_some_and(|x| current != Some(x)))
         }),
         WAIT_UNAVAILABLE => true,
-        w => s != Some(w),
+        w => match current {
+            Some(c) => c != w || ask.and_then(|a| a.session).is_some_and(|s| s != w),
+            None => !ask.is_some_and(|a| a.shed_no_endpoints && a.session == Some(w)),
+        },
     }
 }
 
