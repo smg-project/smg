@@ -563,6 +563,9 @@ impl HistogramFn for TimedSamples {
 
 const STRIPES: usize = 8;
 
+/// A sample over the ninth of more than nine ascending bounds halves the rest instead of scanning.
+const SCANNED_BOUNDS: usize = 9;
+
 const LINE_WORDS: usize = 8;
 
 #[derive(Debug, Default)]
@@ -592,6 +595,7 @@ fn thread_number() -> usize {
 #[derive(Debug)]
 struct BucketCells {
     bounds: Box<[f64]>,
+    halve_above: f64,
     /// The first word of a stripe is the sum of its samples, as the bits of an `f64`; behind it
     /// stand one count a bound and one for samples over every bound.
     lines: Box<[Line]>,
@@ -602,10 +606,15 @@ struct BucketCells {
 impl BucketCells {
     fn new(bounds: impl Iterator<Item = f64>, stripes: usize) -> Self {
         let bounds: Box<[f64]> = bounds.collect();
+        let halve_above = match bounds.get(SCANNED_BOUNDS - 1) {
+            Some(&ninth) if bounds.len() > SCANNED_BOUNDS && bounds.is_sorted() => ninth,
+            _ => f64::INFINITY,
+        };
         let stripes = stripes.max(1).next_power_of_two();
         let stripe_lines = (bounds.len() + 2).div_ceil(LINE_WORDS);
         Self {
             bounds,
+            halve_above,
             lines: (0..stripes * stripe_lines)
                 .map(|_| Line::default())
                 .collect(),
@@ -638,11 +647,14 @@ impl BucketCells {
 
 impl HistogramFn for BucketCells {
     fn record(&self, value: f64) {
-        let cell = self
-            .bounds
-            .iter()
-            .position(|bound| value <= *bound)
-            .unwrap_or(self.bounds.len());
+        let cell = if value > self.halve_above {
+            SCANNED_BOUNDS + self.bounds[SCANNED_BOUNDS..].partition_point(|bound| *bound < value)
+        } else {
+            self.bounds
+                .iter()
+                .position(|bound| value <= *bound)
+                .unwrap_or(self.bounds.len())
+        };
         let stripe = thread_number() & self.last_stripe;
         if let Some(count) = self.word(stripe, 1 + cell) {
             count.fetch_add(1, Ordering::Relaxed);
@@ -1308,6 +1320,31 @@ mod tests {
         );
         let count = format!("apply_seconds_count{{model=\"m\"}} {}", 3 * threads);
         assert!(stored.lines().any(|line| line == count), "{stored}");
+    }
+
+    /// Halving or scanning, each sample counts in the cell a scan of the bounds in order gives.
+    #[test]
+    fn each_sample_counts_at_the_first_bound_it_is_no_greater_than() {
+        let mut shuffled = DURATION_BOUNDS;
+        shuffled.swap(10, 20);
+        for bounds in [
+            &DURATION_BOUNDS[..],
+            &shuffled,
+            &DURATION_BOUNDS[..10],
+            &[0.001, 0.01],
+        ] {
+            let samples = bounds
+                .iter()
+                .flat_map(|bound| [bound.next_down(), *bound, bound.next_up()])
+                .chain([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, 1e9]);
+            for sample in samples {
+                let cells = BucketCells::new(bounds.iter().copied(), 1);
+                cells.record(sample);
+                let first = bounds.iter().position(|bound| sample <= *bound);
+                let cell = first.unwrap_or(bounds.len());
+                assert_eq!(cells.count(cell), 1, "{sample} in {bounds:?}");
+            }
+        }
     }
 
     /// The cells read as the exporter writes at the default duration bounds. Under callgrind in the
