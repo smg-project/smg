@@ -583,8 +583,7 @@ fn named_places<'m>(
         return made;
     }
     if base.matches_by_estimate()
-        && base.binding_position(model, phase).is_none()
-        && base.may_ignore_name(model, phase)
+        && base.estimates_binding(&again.matched_whole(&document.spec), phase)
         && base.head_rule_of(profiles).is_some()
     {
         return made;
@@ -867,22 +866,27 @@ impl<G: Generation> Asked<'_, G> {
         }
         let document = engine.in_force();
         let spec = &engine.under(&document).document.spec;
-        let keys = Made::new(engine, request, &[]).keys(spec, |_, _| None);
+        let made = Made::new(engine, request, &[]);
+        let keys = made.keys(spec, |_, _| None);
         placement.routing_key = keys.session.and_then(|derived| derived.key.plain);
         if !named.is_empty() && placement.decode.is_some() {
             // Keep even the binding's own profile number. The controller's binding may
             // name a different default at decode time.
+            let phase = request.phase();
             let engine_ref = spec.engine();
-            placement.named = match engine_ref.binding_position(request.model, request.phase()) {
+            let est = engine_ref
+                .matches_by_estimate()
+                .then(|| made.matched_whole(spec))
+                .filter(|w| engine_ref.estimates_binding(w, phase));
+            placement.named = match engine_ref.binding_position(request.model, phase) {
                 Some(binding) => document
                     .named(binding, &named)
                     .ok()
                     .flatten()
                     .and_then(|(_, number)| number),
-                None if engine_ref.matches_by_estimate() => document.number_for(
-                    engine_ref.taker_places(request.model, request.phase()),
-                    &named,
-                ),
+                None if est.is_some() => est.as_ref().and_then(|w| {
+                    document.number_for(engine_ref.estimate_takers(w, phase), &named)
+                }),
                 None => {
                     let binding = engine.naming_binding(&document, request).ok();
                     let binding = binding.and_then(|(binding, _)| binding);

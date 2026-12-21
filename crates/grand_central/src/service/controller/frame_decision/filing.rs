@@ -238,6 +238,7 @@ pub(crate) fn issue_pair(
         tokens,
         prefill_row,
         held_tokens,
+        named: named_profile,
     } = booked;
     let named = decision.pick().and_then(|pick| {
         let first = pick.targets.first()?;
@@ -325,6 +326,7 @@ pub(crate) fn issue_pair(
         chosen.decode_placing.under_canary(),
         prefill_row,
         held_tokens,
+        named_profile,
     );
     let filed = both.and_then(|()| store.issue_decided_pair(record, side, words, told));
     if filed.is_err() && keeps() {

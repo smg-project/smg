@@ -891,7 +891,7 @@ fn a_named_pairs_deferred_decode_reuses_its_first_estimate() {
         let mut frames = FrameBuffers::default();
         let named_dec = cold_bed
             .0
-            .deciding(|world| names_decode(world, &cold_bed.1, &taken, 4096, &mut frames));
+            .deciding(|world| names_decode(world, &cold_bed.1, &taken, (4096, true), &mut frames));
         assert!(named_dec, "{plan}: names_decode honors override under est");
 
         let mut bad_ring = pair_prompt(6, 512, false, false);
@@ -901,8 +901,16 @@ fn a_named_pairs_deferred_decode_reuses_its_first_estimate() {
         let taken = taken_at(&checked, GATEWAY, (now, now), None);
         let bad_dec = cold_bed
             .0
-            .deciding(|world| names_decode(world, &cold_bed.1, &taken, 4096, &mut frames));
+            .deciding(|world| names_decode(world, &cold_bed.1, &taken, (4096, true), &mut frames));
         assert!(!bad_dec, "{plan}: unknown name declines names_decode");
+
+        let ignored_dec = cold_bed
+            .0
+            .deciding(|world| names_decode(world, &cold_bed.1, &taken, (4096, false), &mut frames));
+        assert!(
+            ignored_dec,
+            "{plan}: names_decode ignores frame profile when prefill did not accept one"
+        );
 
         let _ = prefill;
     }
@@ -1126,4 +1134,173 @@ fn a_locked_warm_binding_uses_the_gateway_prefix_ring_when_ignoring_a_profile_he
         expected,
         "matching prefix_tokens override uses gateway ring"
     );
+}
+
+#[test]
+fn a_named_prefix_override_on_a_prompt_tokens_model_lends_its_ring_beside_another_models_estimate()
+{
+    use crate::policies::consistent_hashing::LentRing;
+
+    let text = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "view": {{ "max_block_hashes": 512 }},
+          "profiles": {{
+            "p256": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 256 }} }}], "pick": "best" }},
+            "p512": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 512 }} }}], "pick": "best" }}
+          }},
+          "bindings": [
+            {{ "match": {{ "model": "{BOOKED}", "prompt_tokens": {{ "min": 1000 }} }},
+              "profile": "p256", "override": "allowed" }},
+            {{ "match": {{ "model": "{BOOKED}" }}, "profile": "p256" }},
+            {{ "match": {{ "model": "other-model", "uncached_tokens": {{ "min": 64 }} }},
+              "profile": "p256", "override": "allowed" }},
+            {{ "match": {{ "model": "other-model" }}, "profile": "p256" }}
+          ]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("spec");
+    let served_cat = Controller::served_catalog(StageRegistry::builtin());
+    let spec = AppliedSpec::validate_in(&document, &served_cat, &[]).expect("validates");
+    let (bed, _) = holding_a_head(spec);
+    for extra in 1..4 {
+        let key = format!("http://events-{extra}:8000");
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(&bed.0, &bed.1, facts);
+    }
+    let generation = generation_of(&bed.1, BOOKED).expect("generation");
+    let ring = bed.1.ring(&generation, BOOKED);
+    let owner = |place: u64| {
+        let mut first_url = String::new();
+        ring.walk(place, &mut |url| {
+            first_url = url.to_owned();
+            true
+        });
+        first_url
+    };
+    let pos_a = 1_u64;
+    let owner_a = owner(pos_a);
+    let pos_b = (1_u64..10_000)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .find(|&p| owner(p) != owner_a)
+        .expect("two distinct ring owners");
+    let pick_for = |id: u8, place: u64| {
+        let mut frame = keyed(prompt_of(id, 128), 17);
+        frame.named_profile = b"p512".to_vec();
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.prompt_tokens = 2_048;
+        facts.ring_positions = vec![place];
+        first(&answered(&bed, frame)).expect("named 512 pick")
+    };
+    assert_ne!(
+        pick_for(1, pos_a),
+        pick_for(2, pos_b),
+        "controller must lend the gateway ring for a 512-token override on a prompt_tokens model"
+    );
+}
+
+#[test]
+fn a_deferred_decode_does_not_resurrect_a_profile_ignored_at_prefill_after_reload() {
+    const COLD: u16 = 0;
+    const DWARM: u16 = 2;
+    const TURNS: u16 = 4;
+
+    let build = |plan: &str, generation: u64, cold_min: u32| {
+        let encode = if plan == "epd" {
+            r#", "encode": "enc""#
+        } else {
+            ""
+        };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": {generation},
+              "plans": {{ "pd-pair": {{ "decode": "after-prefill" }} }},
+              "view": {{ "max_block_hashes": 512 }},
+              "profiles": {{
+                "cold": {{ "pick": "random" }},
+                "dcold": {{ "pick": "random" }},
+                "dwarm": {{ "pick": "random" }},
+                "enc": {{ "pick": "random" }},
+                "turns": {{ "pick": "random" }},
+                "warm": {{ "pick": "random" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ "min": {cold_min} }} }},
+                  "plan": "{plan}", "profile": {{ "prefill": "cold", "decode": "dcold"{encode} }} }},
+                {{ "match": {{ "model": "{BOOKED}" }},
+                  "plan": "{plan}", "profile": {{ "prefill": "warm", "decode": "dwarm"{encode} }},
+                  "override": "allowed" }}
+              ]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("spec");
+        let served_cat = Controller::served_catalog(StageRegistry::builtin()).holding_requests();
+        AppliedSpec::validate_in(&document, &served_cat, &[]).expect("validates")
+    };
+
+    for (plan, encode) in [("pd-pair", false), ("epd", true)] {
+        let (bed, _, _) = pair_bed_with_head(build(plan, 1, 64), encode);
+        let hand = open(&bed.0, GATEWAY);
+
+        let mut cold_frame = pair_prompt(1, 8, true, encode);
+        cold_frame.facts.as_mut().expect("facts").block_hashes = (9_001..=9_008).collect();
+        cold_frame.named_profile = b"turns".to_vec();
+        let (cold_first, cold_lease) = pair_filed(&bed, cold_frame, encode);
+        assert_eq!(
+            cold_first.trace().made_under(),
+            Some(COLD),
+            "{plan}: locked cold prefill ignores turns"
+        );
+        let cold_lease = cold_lease.expect("cold pair lease");
+        let dispatched = sent(&cold_lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(&bed.0, &hand, &dispatched, Instant::now()).expect("dispatched");
+
+        let mut warm_frame = pair_prompt(2, 8, true, encode);
+        warm_frame.named_profile = b"turns".to_vec();
+        let (warm_first, warm_lease) = pair_filed(&bed, warm_frame, encode);
+        assert_eq!(
+            warm_first.trace().made_under(),
+            Some(TURNS),
+            "{plan}: allowed warm prefill accepts turns"
+        );
+        let warm_lease = warm_lease.expect("warm pair lease");
+        let dispatched = sent(&warm_lease, proto::Side::Prefill, 0);
+        lifecycle::dispatched(&bed.0, &hand, &dispatched, Instant::now()).expect("dispatched");
+
+        bed.0.apply(build(plan, 2, 256)).expect("reloaded");
+
+        let mut cold_decode = pair_prompt(1, 8, false, false);
+        cold_decode.facts.as_mut().expect("facts").block_hashes = (9_001..=9_008).collect();
+        cold_decode.named_profile = b"turns".to_vec();
+        let cold_second = decode_again_under(&bed, cold_lease.id, cold_decode);
+        assert_eq!(
+            cold_second.trace().made_under(),
+            Some(DWARM),
+            "{plan}: deferred decode must not resurrect turns after reload raises threshold"
+        );
+
+        let mut warm_decode = pair_prompt(2, 8, false, false);
+        warm_decode.named_profile = b"turns".to_vec();
+        let warm_second = decode_again_under(&bed, warm_lease.id, warm_decode);
+        assert_eq!(
+            warm_second.trace().made_under(),
+            Some(TURNS),
+            "{plan}: accepted override still applies to deferred decode after reload"
+        );
+    }
 }
