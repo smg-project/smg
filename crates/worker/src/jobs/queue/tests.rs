@@ -779,3 +779,105 @@ async fn a_dropped_queue_ends_its_status_cleanup() {
         "the status cleanup of a dropped queue keeps its statuses"
     );
 }
+
+#[tokio::test]
+async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation() {
+    use crate::test_support::WorkerRegistry;
+
+    struct ReservationHost {
+        registry: Arc<WorkerRegistry>,
+        retry_id: Mutex<Option<WorkerId>>,
+        seen: Mutex<Vec<Option<WorkerId>>>,
+    }
+
+    #[async_trait]
+    impl JobHost for ReservationHost {
+        type Job = Work;
+        const NAME: &'static str = "ReservationHost";
+
+        fn mark_id(&self, job: &Work) -> Option<WorkerId> {
+            self.registry.get_id_by_url_or_reservation(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            self.registry.release_reservation(job.key());
+            let retry = self.registry.reserve_id_for_url(job.key());
+            *self.retry_id.lock().unwrap() = Some(retry);
+            Err("create failed after removal".to_string())
+        }
+
+        fn failed_with_id(&self, job: &Work, own_id: Option<&WorkerId>) {
+            self.seen.lock().unwrap().push(own_id.cloned());
+            if let Some(id) = own_id {
+                self.registry.release_reservation_if_id(job.key(), id);
+            }
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(ReservationHost {
+        registry: Arc::clone(&registry),
+        retry_id: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    let url = Work::Other("first").key();
+    let old_id = registry.reserve_id_for_url(url);
+
+    let outcome = queue
+        .submit_and_wait(Work::Other("first"), Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed(
+            "create failed after removal".to_string()
+        ))
+    );
+
+    let retry_id = host
+        .retry_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("execute reserved retry id");
+    assert_ne!(retry_id, old_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(retry_id.clone()),
+        "failed_with_id must pass the start mark_id so the retry reservation survives"
+    );
+
+    let kept = DashMap::new();
+    let mut slot = Kept::default();
+    slot.place(Work::Other("kept"), true);
+    kept.insert(url.to_string(), slot);
+    JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &kept,
+        &queue.cancelled_before_start,
+    )
+    .await;
+    let kept_retry = host
+        .retry_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("run_kept reserved next retry id");
+    assert_ne!(kept_retry, retry_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(kept_retry),
+        "run_kept must also pass the start mark_id to failed_with_id"
+    );
+    assert_eq!(
+        *host.seen.lock().unwrap(),
+        vec![Some(old_id), Some(retry_id)],
+        "both process_job and run_kept must forward the start mark_id to failed_with_id"
+    );
+}

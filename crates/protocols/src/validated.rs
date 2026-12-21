@@ -514,11 +514,19 @@ fn length_code(error: &ValidationError) -> String {
 /// A strict subset of what axum's extractor accepts; anything else is left to that extractor.
 #[cfg(feature = "axum")]
 fn has_plain_json_content_type(req: &Request) -> bool {
-    let Some(value) = req
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-    else {
+    let Some(value) = req.headers().get(CONTENT_TYPE) else {
+        return false;
+    };
+    if value.as_bytes() == b"application/json" {
+        return true;
+    }
+    has_plain_json_content_type_slow(value)
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn has_plain_json_content_type_slow(value: &HeaderValue) -> bool {
+    let Ok(value) = value.to_str() else {
         return false;
     };
     let mut parts = value.split(';');
@@ -550,16 +558,24 @@ fn is_mime_parameter(part: &str) -> bool {
 /// body under `gzip` alone through [`gunzipped`].
 #[cfg(feature = "axum")]
 pub fn undecodable_content_encoding(req: &Request) -> Option<String> {
-    req.headers()
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .flat_map(|value| {
-            String::from_utf8_lossy(value.as_bytes())
-                .split(',')
-                .map(|coding| coding.trim().to_string())
-                .collect::<Vec<_>>()
-        })
-        .find(|encoding| !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity"))
+    if !req.headers().contains_key(CONTENT_ENCODING) {
+        return None;
+    }
+    undecodable_content_encoding_present(req)
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+fn undecodable_content_encoding_present(req: &Request) -> Option<String> {
+    for value in req.headers().get_all(CONTENT_ENCODING) {
+        for coding in String::from_utf8_lossy(value.as_bytes()).split(',') {
+            let coding = coding.trim();
+            if !coding.is_empty() && !coding.eq_ignore_ascii_case("identity") {
+                return Some(coding.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(feature = "axum")]
@@ -891,9 +907,7 @@ where
         if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
             return read_on_pool(bytes, stock::<T>).await;
         }
-        let parsed = stock::<T>(&bytes);
-        drop(bytes);
-        checked(parsed?)
+        stock(bytes)
     }))
 }
 
@@ -902,12 +916,12 @@ where
 #[inline(never)]
 fn cold_read_on_pool<T>(
     bytes: Bytes,
-    parse: fn(&[u8]) -> Result<T, Response>,
+    read: fn(Bytes) -> Result<ValidatedJson<T>, Response>,
 ) -> BoxedExtractFuture<T>
 where
-    T: Validate + Normalizable + Send + 'static,
+    T: Send + 'static,
 {
-    Box::pin(read_on_pool(bytes, parse))
+    Box::pin(read_on_pool(bytes, read))
 }
 
 #[cfg(feature = "axum")]
@@ -939,9 +953,7 @@ where
                     if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
                         return cold_read_on_pool(bytes, typed::<T>).await;
                     }
-                    let parsed = typed::<T>(&bytes);
-                    drop(bytes);
-                    checked(parsed?)
+                    typed(bytes)
                 }
                 ExtractStart::Cold(fut) => fut.await,
             }
@@ -977,57 +989,358 @@ async fn body_error_rejection(err: axum::Error) -> Result<Bytes, JsonRejection> 
         .map_err(JsonRejection::from)
 }
 
-/// Callers convert with `axum::RequestExt::into_limited_body` before awaiting, so the extractor
-/// future holds no second `Request`.
 #[cfg(feature = "axum")]
-async fn read_body_bytes(mut body: Body) -> Result<Bytes, JsonRejection> {
-    let mut first: Option<Bytes> = None;
-    let mut rest: Vec<Bytes> = Vec::new();
-    let mut total: usize = 0;
+type BodyErrorRejectionFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Bytes, JsonRejection>> + Send>>;
 
-    let read = std::future::poll_fn(|cx| loop {
-        match std::task::ready!(http_body::Body::poll_frame(
-            std::pin::Pin::new(&mut body),
-            cx
-        )) {
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    total = total.saturating_add(data.len());
-                    if first.is_none() {
-                        first = Some(data);
-                    } else {
-                        rest.push(data);
-                    }
-                }
-            }
-            Some(Err(err)) => return std::task::Poll::Ready(Err(err)),
-            None => return std::task::Poll::Ready(Ok(())),
+#[cfg(feature = "axum")]
+#[cold]
+fn poll_rejection(
+    this: &mut ReadBodyBytes,
+    err: axum::Error,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, JsonRejection>> {
+    this.body = None;
+    let mut fut: BodyErrorRejectionFuture = Box::pin(body_error_rejection(err));
+    match std::future::Future::poll(fut.as_mut(), cx) {
+        std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+        std::task::Poll::Pending => {
+            this.state = ReadState::Rejecting(fut);
+            std::task::Poll::Pending
         }
-    })
-    .await;
-    // Dropped where axum's `collect` dropped it: the gateway counts upload
-    // wait until the body is dropped, and the copy below is its own work.
-    drop(body);
-
-    if let Err(err) = read {
-        return Box::pin(body_error_rejection(err)).await;
     }
+}
 
-    if rest.is_empty() {
-        return Ok(first.unwrap_or_default());
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn coalesce_chunks(
+    first: Option<Bytes>,
+    second: Option<Bytes>,
+    third: Option<Bytes>,
+    fourth: Option<Bytes>,
+    rest: Vec<Bytes>,
+    total: usize,
+) -> Bytes {
+    let Some(first) = first else {
+        return Bytes::new();
+    };
+    if second.is_none() && rest.is_empty() {
+        return first;
     }
-
     let mut buf = bytes::BytesMut::with_capacity(total);
-    if let Some(chunk) = first {
+    buf.extend_from_slice(&first);
+    if let Some(chunk) = second {
+        buf.extend_from_slice(&chunk);
+    }
+    if let Some(chunk) = third {
+        buf.extend_from_slice(&chunk);
+    }
+    if let Some(chunk) = fourth {
         buf.extend_from_slice(&chunk);
     }
     for chunk in rest {
         buf.extend_from_slice(&chunk);
     }
-    Ok(buf.freeze())
+    buf.freeze()
+}
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn flatten_pending(
+    second: &mut Option<Bytes>,
+    third: &mut Option<Bytes>,
+    fourth: &mut Option<Bytes>,
+    rest: &mut Vec<Bytes>,
+) {
+    if !rest.is_empty() {
+        if let (Some(s), Some(t)) = (second.take(), third.take()) {
+            if let Some(u) = fourth.take() {
+                rest.splice(0..0, [s, t, u]);
+            } else {
+                rest.splice(0..0, [s, t]);
+            }
+        }
+    } else if let Some(t) = third.take() {
+        *rest = Vec::with_capacity(4);
+        if let Some(s) = second.take() {
+            rest.push(s);
+        }
+        rest.push(t);
+        if let Some(u) = fourth.take() {
+            rest.push(u);
+        }
+    }
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn continue_after_first(
+    this: &mut ReadBodyBytes,
+    frame: http_body::Frame<Bytes>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, JsonRejection>> {
+    let Some(body) = this.body.as_mut() else {
+        return std::task::Poll::Ready(Ok(Bytes::new()));
+    };
+    let mut first = frame.into_data().ok().filter(|data| !data.is_empty());
+    let (mut second, mut third, mut fourth, mut rest) = (None, None, None, Vec::new());
+    let mut total = first.as_ref().map_or(0, Bytes::len);
+
+    loop {
+        match http_body::Body::poll_frame(std::pin::Pin::new(&mut *body), cx) {
+            std::task::Poll::Pending => {
+                if third.is_some() {
+                    flatten_pending(&mut second, &mut third, &mut fourth, &mut rest);
+                }
+                this.state = match (first, second) {
+                    (Some(a), Some(b)) if rest.is_empty() => ReadState::Two(a, b),
+                    (first, _) => ReadState::More { first, rest, total },
+                };
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Some(Ok(next))) => {
+                let done = http_body::Body::is_end_stream(&*body);
+                if let Ok(data) = next.into_data() {
+                    if !data.is_empty() {
+                        total = total.saturating_add(data.len());
+                        if first.is_none() {
+                            first = Some(data);
+                        } else if second.is_none() {
+                            second = Some(data);
+                        } else if third.is_none() {
+                            third = Some(data);
+                        } else if fourth.is_none() {
+                            fourth = Some(data);
+                        } else {
+                            if rest.is_empty() {
+                                rest = Vec::with_capacity(4);
+                            }
+                            rest.push(data);
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            std::task::Poll::Ready(Some(Err(err))) => return poll_rejection(this, err, cx),
+            std::task::Poll::Ready(None) => break,
+        }
+    }
+
+    // Dropped where axum's `collect` dropped it: the gateway counts upload
+    // wait until the body is dropped, and the copy below is its own work.
+    this.body = None;
+    std::task::Poll::Ready(Ok(coalesce_chunks(
+        first, second, third, fourth, rest, total,
+    )))
+}
+
+#[cfg(feature = "axum")]
+#[inline(never)]
+fn poll_resumed(
+    this: &mut ReadBodyBytes,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<Result<Bytes, JsonRejection>> {
+    let (first, second, third, rest, total) = match &mut this.state {
+        ReadState::Two(_, _) => {
+            let Some(body) = this.body.as_mut() else {
+                return std::task::Poll::Ready(Ok(Bytes::new()));
+            };
+            let (mut third, mut rest, mut extra) = (None, Vec::new(), 0usize);
+            loop {
+                match http_body::Body::poll_frame(std::pin::Pin::new(&mut *body), cx) {
+                    std::task::Poll::Pending => {
+                        if let Some(t) = third {
+                            if let ReadState::Two(first, second) =
+                                std::mem::replace(&mut this.state, ReadState::First)
+                            {
+                                let total = first
+                                    .len()
+                                    .saturating_add(second.len())
+                                    .saturating_add(extra);
+                                if rest.is_empty() {
+                                    rest = Vec::with_capacity(4);
+                                    rest.extend([second, t]);
+                                } else {
+                                    rest.splice(0..0, [second, t]);
+                                }
+                                this.state = ReadState::More {
+                                    first: Some(first),
+                                    rest,
+                                    total,
+                                };
+                            }
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                    std::task::Poll::Ready(Some(Ok(frame))) => {
+                        let done = http_body::Body::is_end_stream(&*body);
+                        if let Ok(data) = frame.into_data() {
+                            if !data.is_empty() {
+                                extra = extra.saturating_add(data.len());
+                                if third.is_none() {
+                                    third = Some(data);
+                                } else {
+                                    if rest.is_empty() {
+                                        rest = Vec::with_capacity(4);
+                                    }
+                                    rest.push(data);
+                                }
+                            }
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                    std::task::Poll::Ready(Some(Err(err))) => {
+                        this.state = ReadState::First;
+                        return poll_rejection(this, err, cx);
+                    }
+                    std::task::Poll::Ready(None) => break,
+                }
+            }
+            let ReadState::Two(first, second) =
+                std::mem::replace(&mut this.state, ReadState::First)
+            else {
+                return std::task::Poll::Ready(Ok(Bytes::new()));
+            };
+            let total = first
+                .len()
+                .saturating_add(second.len())
+                .saturating_add(extra);
+            (Some(first), Some(second), third, rest, total)
+        }
+        ReadState::More { first, rest, total } => {
+            let Some(body) = this.body.as_mut() else {
+                return std::task::Poll::Ready(Ok(Bytes::new()));
+            };
+            let (mut second, mut third) = (None, None);
+            loop {
+                match http_body::Body::poll_frame(std::pin::Pin::new(&mut *body), cx) {
+                    std::task::Poll::Pending => {
+                        if third.is_some() {
+                            flatten_pending(&mut second, &mut third, &mut None, rest);
+                        }
+                        if let Some(b) = second.filter(|_| rest.is_empty()) {
+                            if let Some(a) = first.take() {
+                                this.state = ReadState::Two(a, b);
+                            }
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                    std::task::Poll::Ready(Some(Ok(frame))) => {
+                        let done = http_body::Body::is_end_stream(&*body);
+                        if let Ok(data) = frame.into_data() {
+                            if !data.is_empty() {
+                                *total = total.saturating_add(data.len());
+                                if first.is_none() {
+                                    *first = Some(data);
+                                } else if !rest.is_empty() {
+                                    rest.push(data);
+                                } else if second.is_none() {
+                                    second = Some(data);
+                                } else if third.is_none() {
+                                    third = Some(data);
+                                } else {
+                                    *rest = Vec::with_capacity(4);
+                                    rest.push(data);
+                                }
+                            }
+                        }
+                        if done {
+                            break;
+                        }
+                    }
+                    std::task::Poll::Ready(Some(Err(err))) => {
+                        this.state = ReadState::First;
+                        return poll_rejection(this, err, cx);
+                    }
+                    std::task::Poll::Ready(None) => break,
+                }
+            }
+            let ReadState::More { first, rest, total } =
+                std::mem::replace(&mut this.state, ReadState::First)
+            else {
+                return std::task::Poll::Ready(Ok(Bytes::new()));
+            };
+            (first, second, third, rest, total)
+        }
+        ReadState::Rejecting(fut) => match std::future::Future::poll(fut.as_mut(), cx) {
+            std::task::Poll::Ready(res) => {
+                this.state = ReadState::First;
+                return std::task::Poll::Ready(res);
+            }
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        },
+        ReadState::First => return std::task::Poll::Ready(Ok(Bytes::new())),
+    };
+    this.body = None;
+    std::task::Poll::Ready(Ok(coalesce_chunks(first, second, third, None, rest, total)))
+}
+
+#[cfg(feature = "axum")]
+enum ReadState {
+    First,
+    Two(Bytes, Bytes),
+    More {
+        first: Option<Bytes>,
+        rest: Vec<Bytes>,
+        total: usize,
+    },
+    Rejecting(BodyErrorRejectionFuture),
+}
+
+/// Hand-written future behind [`read_body_bytes`].
+#[cfg(feature = "axum")]
+struct ReadBodyBytes {
+    body: Option<Body>,
+    state: ReadState,
+}
+
+#[cfg(feature = "axum")]
+impl std::future::Future for ReadBodyBytes {
+    type Output = Result<Bytes, JsonRejection>;
+
+    #[inline(always)]
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        if !matches!(this.state, ReadState::First) {
+            return poll_resumed(this, cx);
+        }
+        let Some(body) = this.body.as_mut() else {
+            return std::task::Poll::Ready(Ok(Bytes::new()));
+        };
+        match http_body::Body::poll_frame(std::pin::Pin::new(body), cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if http_body::Body::is_end_stream(body) {
+                    this.body = None;
+                    return std::task::Poll::Ready(Ok(frame.into_data().unwrap_or_default()));
+                }
+                continue_after_first(this, frame, cx)
+            }
+            std::task::Poll::Ready(Some(Err(err))) => poll_rejection(this, err, cx),
+            std::task::Poll::Ready(None) => {
+                this.body = None;
+                std::task::Poll::Ready(Ok(Bytes::new()))
+            }
+        }
+    }
+}
+
+/// Callers convert with `axum::RequestExt::into_limited_body` before awaiting, so the extractor
+/// future holds no second `Request`.
+#[cfg(feature = "axum")]
+#[inline]
+fn read_body_bytes(body: Body) -> ReadBodyBytes {
+    ReadBodyBytes {
+        body: Some(body),
+        state: ReadState::First,
+    }
 }
 
 #[cfg(feature = "axum")]
@@ -1044,17 +1357,45 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
     })
 }
 
+/// Plain-JSON body parsed, normalized, and validated in place (`#[inline(always)]`,
+/// `&mut parsed`, and `check(&mut T)` keep `T` in one stack slot).
 #[cfg(feature = "axum")]
-fn typed<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, Response> {
-    let direct = std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|text| crate::kind_read::direct::<T, _>(|| serde_json::from_str::<T>(text)).ok());
-    match direct {
-        Some(data) => Ok(data),
-        None => Json::<T>::from_bytes(bytes)
-            .map(|Json(data)| data)
-            .map_err(json_rejection),
+#[inline(always)]
+fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> Result<ValidatedJson<T>, Response> {
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let mut de = serde_json::Deserializer::from_str(text);
+        let guard = crate::kind_read::enter_direct::<T>();
+        let mut parsed = T::deserialize(&mut de);
+        drop(guard);
+        if let Ok(data) = &mut parsed {
+            if de.end().is_ok() {
+                // Drop de's scratch and this reader's Bytes handle before check.
+                drop(de);
+                drop(bytes);
+                check(data)?;
+                return match parsed {
+                    Ok(data) => Ok(ValidatedJson(data)),
+                    Err(err) => Err(json_parse_rejection(&err)),
+                };
+            }
+        }
     }
+    stock(bytes)
+}
+
+/// Serves only the `Err` arm in `typed`, which never runs: `check` only
+/// borrows the payload. Shares the `"JSON syntax error: "` prefix with `json_rejection`.
+#[cfg(feature = "axum")]
+#[cold]
+fn json_parse_rejection(err: &serde_json::Error) -> Response {
+    rejection(
+        StatusCode::BAD_REQUEST,
+        "invalid_json",
+        None,
+        format!("JSON syntax error: {err}"),
+    )
 }
 
 /// Axum's extractor decides by this header alone before it reads a body, so the probe needs no
@@ -1072,27 +1413,41 @@ async fn json_type_taken(content_type: Option<HeaderValue>) -> Result<(), JsonRe
 }
 
 #[cfg(feature = "axum")]
-fn stock<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Response> {
-    Json::<T>::from_bytes(bytes)
+fn stock<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> Result<ValidatedJson<T>, Response> {
+    let mut data = Json::<T>::from_bytes(&bytes)
         .map(|Json(data)| data)
-        .map_err(json_rejection)
+        .map_err(json_rejection)?;
+    drop(bytes);
+    check(&mut data)?;
+    Ok(ValidatedJson(data))
 }
 
 #[cfg(feature = "axum")]
-fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, Response> {
-    data.normalize();
+#[cold]
+fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
+    let (param, code) = first_violation(validation_errors);
+    rejection(
+        StatusCode::BAD_REQUEST,
+        &code,
+        param,
+        message_of(validation_errors),
+    )
+}
 
-    data.validate().map_err(|validation_errors| {
-        let (param, code) = first_violation(&validation_errors);
-        rejection(
-            StatusCode::BAD_REQUEST,
-            &code,
-            param,
-            message_of(&validation_errors),
-        )
-    })?;
+#[cfg(feature = "axum")]
+fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
+    let validated = if let Some(chat) =
+        (data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
+    {
+        chat.normalize_and_validate()
+    } else {
+        data.normalize();
+        data.validate()
+    };
 
-    Ok(ValidatedJson(data))
+    validated.map_err(|validation_errors| validation_rejection(&validation_errors))
 }
 
 /// The permit rides in the job, so a dropped request still counts its running parse; a job the pool
@@ -1100,10 +1455,10 @@ fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, 
 #[cfg(feature = "axum")]
 async fn read_on_pool<T>(
     bytes: Bytes,
-    parse: fn(&[u8]) -> Result<T, Response>,
+    read: fn(Bytes) -> Result<ValidatedJson<T>, Response>,
 ) -> Result<ValidatedJson<T>, Response>
 where
-    T: Validate + Normalizable + Send + 'static,
+    T: Send + 'static,
 {
     // The semaphore is never closed, so a permit is always handed.
     let permit = parse_permits().acquire().await.ok();
@@ -1112,13 +1467,13 @@ where
     let job = tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
         let _permit = permit;
-        parse(&shared).and_then(checked)
+        read(shared)
     });
     match job.await {
-        Ok(read) => read,
+        Ok(answer) => answer,
         Err(failed) => match failed.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => parse(&bytes).and_then(checked),
+            Err(_) => read(bytes),
         },
     }
 }
@@ -1446,6 +1801,221 @@ mod tests {
                 "a byte that is not UTF-8 inside a string the type skips does not refuse the body: {content_type}"
             );
         }
+    }
+
+    /// Refuses trailing bytes (400 `invalid_json`, `param: null`), accepts
+    /// trailing whitespace, and validates non-UTF-8 fallback bodies.
+    #[tokio::test]
+    async fn typed_refuses_trailing_bytes_and_validates_utf8_fallback() {
+        for trailing in [
+            r#"{"value":0.5,"name":"x"} {}"#,
+            r#"{"value":0.5,"name":"x"} x"#,
+        ] {
+            let (status, body) = extract("application/json", trailing)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{trailing}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_json", "{trailing}: {body}");
+            assert_eq!(
+                body["error"].get("param"),
+                Some(&Value::Null),
+                "{trailing}: {body}"
+            );
+            assert!(
+                body["error"]["message"].as_str().is_some_and(|msg| {
+                    msg.starts_with("JSON syntax error: ") && msg.contains("trailing characters")
+                }),
+                "{trailing}: {body}"
+            );
+        }
+        assert!(
+            extract("application/json", "{\"value\":0.5,\"name\":\"x\"} \n\t")
+                .await
+                .is_ok()
+        );
+
+        let chat_trailing = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]} {}"#;
+        let (status, body) = rejected::<ChatCompletionRequest>(chat_trailing).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_json", "{body}");
+        assert_eq!(body["error"].get("param"), Some(&Value::Null), "{body}");
+        assert!(
+            body["error"]["message"].as_str().is_some_and(|msg| {
+                msg.starts_with("JSON syntax error: ") && msg.contains("trailing characters")
+            }),
+            "{body}"
+        );
+
+        let chat_whitespace =
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]} \n\t";
+        let (status, body) = rejected::<ChatCompletionRequest>(chat_whitespace).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let utf8_invalid = b"{\"value\":1.5,\"name\":\"x\",\"extra\":\"\xff\"}";
+        for content_type in ["application/json", "application/vnd.api+json"] {
+            let (status, body) = extract(content_type, utf8_invalid)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{content_type}: {body}");
+            assert_eq!(
+                body["error"]["code"], "decimal_above_max_value",
+                "{content_type}: {body}"
+            );
+        }
+    }
+
+    /// Plain JSON content-type detection handles the exact lowercase fast path,
+    /// mixed case, well-formed parameters, malformed or non-UTF-8 headers, and
+    /// duplicate headers (first value wins, matching axum's extractor).
+    #[tokio::test]
+    async fn has_plain_json_content_type_matches_fast_and_fallback_header_cases() {
+        for (headers, expect_plain) in [
+            (&[][..], false),
+            (&[b"application/json".as_slice()][..], true),
+            (&[b"Application/JSON".as_slice()][..], true),
+            (&[b"APPLICATION/JSON".as_slice()][..], true),
+            (&[b"application/json; charset=utf-8".as_slice()][..], true),
+            (&[b"application/json;charset=utf-8".as_slice()][..], true),
+            (
+                &[b"Application/JSON; charset=\"utf-8\"".as_slice()][..],
+                true,
+            ),
+            (&[b"application/json ".as_slice()][..], false),
+            (&[b"application/json; charset".as_slice()][..], false),
+            (&[b"application/vnd.api+json".as_slice()][..], false),
+            (&[b"text/plain".as_slice()][..], false),
+            (&[b"application/json\xff".as_slice()][..], false),
+            (
+                &[b"application/json".as_slice(), b"text/plain".as_slice()][..],
+                true,
+            ),
+            (
+                &[b"text/plain".as_slice(), b"application/json".as_slice()][..],
+                false,
+            ),
+        ] {
+            let mut request = Request::builder().method("POST").uri("/");
+            for raw in headers {
+                let Ok(value) = HeaderValue::from_bytes(raw) else {
+                    panic!("test header bytes must build a HeaderValue: {raw:?}");
+                };
+                request = request.header(CONTENT_TYPE, value);
+            }
+            let request = request.body(Body::empty()).unwrap_or_default();
+            assert_eq!(
+                has_plain_json_content_type(&request),
+                expect_plain,
+                "{headers:?}"
+            );
+        }
+
+        let good = r#"{"value":0.5,"name":"x"}"#;
+        let dup_json_first = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, "text/plain")
+            .body(Body::from(good))
+            .unwrap_or_default();
+        assert!(extracted(dup_json_first).await.is_ok());
+
+        let dup_plain_first = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "text/plain")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(good))
+            .unwrap_or_default();
+        let (status, body) = extracted(dup_plain_first).await.err().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("Missing Content-Type"), "{body}");
+
+        let Ok(non_utf8) = HeaderValue::from_bytes(b"application/json\xff") else {
+            panic!("obs-text byte is valid in HeaderValue");
+        };
+        let bad_utf8 = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, non_utf8)
+            .body(Body::from(good))
+            .unwrap_or_default();
+        let (status, body) = extracted(bad_utf8).await.err().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("Missing Content-Type"), "{body}");
+    }
+
+    /// `undecodable_content_encoding` returns `None` when absent, empty, or
+    /// `identity`-only, and returns the first non-identity coding across
+    /// comma-separated lists, repeated headers, and non-UTF-8 obs-text bytes.
+    #[tokio::test]
+    async fn undecodable_content_encoding_reads_absent_identity_multi_header_and_obs_text() {
+        for (headers, expected) in [
+            (&[][..], None),
+            (&[b"".as_slice()][..], None),
+            (&[b" , \t , ".as_slice()][..], None),
+            (&[b"identity".as_slice()][..], None),
+            (&[b"Identity , identity".as_slice()][..], None),
+            (&[b"identity".as_slice(), b"IDENTITY".as_slice()][..], None),
+            (&[b"gzip".as_slice()][..], Some("gzip")),
+            (&[b"identity".as_slice(), b"br".as_slice()][..], Some("br")),
+            (&[b"identity, br".as_slice()][..], Some("br")),
+            (
+                &[b"x-gzip".as_slice(), b"deflate, br".as_slice()][..],
+                Some("x-gzip"),
+            ),
+            (
+                &[b" , identity , deflate , br".as_slice()][..],
+                Some("deflate"),
+            ),
+            (&[b"\xff".as_slice()][..], Some("\u{FFFD}")),
+            (&[b"identity, \x80br".as_slice()][..], Some("\u{FFFD}br")),
+        ] {
+            let mut request = Request::builder().method("POST").uri("/");
+            for raw in headers {
+                let Ok(value) = HeaderValue::from_bytes(raw) else {
+                    panic!("test encoding bytes must build a HeaderValue: {raw:?}");
+                };
+                request = request.header(CONTENT_ENCODING, value);
+            }
+            let request = request.body(Body::empty()).unwrap_or_default();
+            assert_eq!(
+                undecodable_content_encoding(&request).as_deref(),
+                expected,
+                "{headers:?}"
+            );
+        }
+
+        let Ok(obs_text) = HeaderValue::from_bytes(b"identity, \x80br") else {
+            panic!("obs-text byte is valid in HeaderValue");
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_ENCODING, obs_text)
+            .body(Body::from(r#"{"value":0.5,"name":"x"}"#))
+            .unwrap_or_default();
+        let Err(response) = ValidatedJson::<BodyRequest>::from_request(req, &()).await else {
+            panic!("obs-text content-encoding must be refused with 415");
+        };
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            response
+                .headers()
+                .get(ACCEPT_ENCODING)
+                .map(HeaderValue::as_bytes),
+            Some(&b"identity"[..])
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(
+            body["error"]["message"].as_str(),
+            Some("Content-Encoding `\u{FFFD}br` is not decoded: send the JSON body unencoded")
+        );
     }
 
     #[tokio::test]
@@ -3562,6 +4132,209 @@ mod tests {
         let actual = rejection_status_and_body(refused).await;
         assert_eq!(actual.0, StatusCode::BAD_REQUEST);
         assert_eq!(actual, expected);
+    }
+
+    /// A body reporting `is_end_stream() == true` after yielding its final
+    /// frame stops without a trailing EOF `poll_frame` call on both single- and
+    /// multi-frame streams, drops the body immediately, and handles empty or
+    /// trailer frames at end of stream cleanly.
+    #[tokio::test]
+    async fn read_body_bytes_stops_on_is_end_stream_without_trailing_poll() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct EndStreamBody {
+            frames: std::collections::VecDeque<ScriptedStep>,
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for EndStreamBody {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl http_body::Body for EndStreamBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                match self.frames.pop_front() {
+                    Some(ScriptedStep::Pending) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Some(ScriptedStep::Data(data)) => {
+                        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(data))))
+                    }
+                    Some(ScriptedStep::Trailers(headers)) => {
+                        std::task::Poll::Ready(Some(Ok(http_body::Frame::trailers(headers))))
+                    }
+                    Some(ScriptedStep::Error(err)) => std::task::Poll::Ready(Some(Err(err))),
+                    None => std::task::Poll::Ready(None),
+                }
+            }
+
+            fn is_end_stream(&self) -> bool {
+                self.frames.is_empty()
+            }
+        }
+
+        // Single-frame body reporting `is_end_stream() == true` after frame 1:
+        // polled once (no trailing EOF poll), dropped immediately, zero-copy.
+        let payload = Bytes::from_static(br#"{"value":0.5,"name":"end-stream"}"#);
+        let expected_ptr = payload.as_ptr();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let body = Body::new(EndStreamBody {
+            frames: [ScriptedStep::Data(payload.clone())].into(),
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+        });
+        let Ok(read) = read_body_bytes(body).await else {
+            panic!("single-frame end-stream body reads");
+        };
+        assert_eq!(read, payload);
+        assert_eq!(read.as_ptr(), expected_ptr);
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // Multi-frame body reporting `is_end_stream() == true` on its last frame:
+        // polled exactly twice, coalesced in order, dropped before return.
+        let polls2 = Arc::new(AtomicUsize::new(0));
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        let body2 = Body::new(EndStreamBody {
+            frames: [
+                ScriptedStep::Data(Bytes::from_static(br#"{"value":0.5,"#)),
+                ScriptedStep::Data(Bytes::from_static(br#""name":"two"}"#)),
+            ]
+            .into(),
+            polls: Arc::clone(&polls2),
+            dropped: Arc::clone(&dropped2),
+        });
+        let Ok(read2) = read_body_bytes(body2).await else {
+            panic!("two-frame end-stream body reads");
+        };
+        assert_eq!(read2.as_ref(), br#"{"value":0.5,"name":"two"}"#);
+        assert_eq!(polls2.load(Ordering::SeqCst), 2);
+        assert!(dropped2.load(Ordering::SeqCst));
+
+        // Empty data frame and trailer frame at end of stream each complete in 1 poll.
+        for step in [
+            ScriptedStep::Data(Bytes::new()),
+            ScriptedStep::Trailers(axum::http::HeaderMap::new()),
+        ] {
+            let polls3 = Arc::new(AtomicUsize::new(0));
+            let dropped3 = Arc::new(AtomicBool::new(false));
+            let body3 = Body::new(EndStreamBody {
+                frames: [step].into(),
+                polls: Arc::clone(&polls3),
+                dropped: Arc::clone(&dropped3),
+            });
+            let Ok(read3) = read_body_bytes(body3).await else {
+                panic!("empty/trailer end-stream body reads");
+            };
+            assert!(read3.is_empty());
+            assert_eq!(polls3.load(Ordering::SeqCst), 1);
+            assert!(dropped3.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_bytes_coalesces_four_plus_frames_and_pending_resumes() {
+        type Case = (&'static [Option<&'static [u8]>], &'static [u8]);
+        let cases: &[Case] = &[
+            (&[Some(b"a"), Some(b"b"), Some(b"c"), Some(b"d")], b"abcd"),
+            (
+                &[
+                    Some(b"a"),
+                    Some(b"b"),
+                    Some(b"c"),
+                    Some(b"d"),
+                    Some(b"e"),
+                    Some(b"f"),
+                ],
+                b"abcdef",
+            ),
+            (&[Some(b"a"), None, Some(b"b"), None, Some(b"c")], b"abc"),
+            (
+                &[Some(b"a"), Some(b"b"), None, Some(b"c"), Some(b"d")],
+                b"abcd",
+            ),
+            (
+                &[
+                    Some(b"a"),
+                    Some(b"b"),
+                    None,
+                    Some(b"c"),
+                    Some(b"d"),
+                    None,
+                    Some(b"e"),
+                ],
+                b"abcde",
+            ),
+            (
+                &[Some(b"a"), Some(b"b"), Some(b"c"), None, Some(b"d")],
+                b"abcd",
+            ),
+            (
+                &[
+                    Some(b"a"),
+                    Some(b"b"),
+                    Some(b"c"),
+                    Some(b"d"),
+                    None,
+                    Some(b"e"),
+                ],
+                b"abcde",
+            ),
+            (
+                &[
+                    Some(b"a"),
+                    Some(b"b"),
+                    Some(b"c"),
+                    Some(b"d"),
+                    Some(b"e"),
+                    None,
+                    Some(b"f"),
+                ],
+                b"abcdef",
+            ),
+            (
+                &[
+                    Some(b"a"),
+                    None,
+                    Some(b"b"),
+                    Some(b"c"),
+                    Some(b"d"),
+                    None,
+                    Some(b"e"),
+                ],
+                b"abcde",
+            ),
+        ];
+
+        for (steps, expected) in cases {
+            let frames = steps
+                .iter()
+                .map(|step| match step {
+                    Some(bytes) => ScriptedStep::Data(Bytes::from_static(bytes)),
+                    None => ScriptedStep::Pending,
+                })
+                .collect();
+            let Ok(read) = read_body_bytes(Body::new(ScriptedBody(frames))).await else {
+                panic!("scripted streaming body reads");
+            };
+            assert_eq!(read.as_ref(), *expected);
+        }
     }
 }
 

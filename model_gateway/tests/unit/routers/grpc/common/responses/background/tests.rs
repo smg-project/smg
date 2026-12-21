@@ -1983,3 +1983,60 @@ async fn finish_unstored_schedules_remaining_expiry_after_commit_then_timeout() 
         "external close must not reschedule store expiry"
     );
 }
+
+#[tokio::test]
+async fn error_object_and_close_before_stream_preserve_gateway_error_code_without_json_body() {
+    let mut response = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .body(Body::from("worker pool unavailable"))
+        .unwrap();
+    error::attach_gateway_error_code(&mut response, "no_available_workers");
+    let obj = error_object(response).await;
+    assert_eq!(obj["code"], "no_available_workers", "{obj}");
+    assert_eq!(
+        obj["message"], "The response failed with HTTP 503 Service Unavailable",
+        "{obj}"
+    );
+
+    let storage = storage();
+    store_queued(&storage, "resp_ext_code").await;
+    let mut response = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .body(Body::from("worker pool unavailable"))
+        .unwrap();
+    error::attach_gateway_error_code(&mut response, "no_available_workers");
+    let answer = close_before_stream(&storage, None, "resp_ext_code", response).await;
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        "no_available_workers"
+    );
+    let raw = stored_raw(&storage, "resp_ext_code").await;
+    assert_eq!(raw["status"], "failed", "{raw}");
+    assert_eq!(raw["error"]["code"], "no_available_workers", "{raw}");
+}
+
+#[tokio::test]
+async fn split_error_rebuilds_response_preserving_gateway_code_and_body() {
+    let mut response = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("x-test-header", "kept")
+        .body(Body::from("worker pool unavailable"))
+        .unwrap();
+    error::attach_gateway_error_code(&mut response, "no_available_workers");
+
+    let (err, rebuilt) = split_error(response).await;
+    assert_eq!(err["code"], "no_available_workers", "{err}");
+    assert_eq!(
+        err["message"], "The response failed with HTTP 503 Service Unavailable",
+        "{err}"
+    );
+    assert_eq!(rebuilt.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rebuilt.headers()["x-test-header"], "kept");
+    assert_eq!(
+        error::extract_error_code_from_response(&rebuilt),
+        "no_available_workers"
+    );
+    let body = to_bytes(rebuilt.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(body.as_ref(), b"worker pool unavailable");
+}
