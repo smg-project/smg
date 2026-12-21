@@ -13,10 +13,7 @@ use kv_index::{
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use smg_worker::{
-    common_proto::{
-        kv_cache_event::Data, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared,
-        KvCacheEvent, KvEventBatch, KvSnapshotChunk, SubscribeKvEventsRequest,
-    },
+    common_proto::{kv_cache_event::Data, KvEventBatch, KvSnapshotChunk, SubscribeKvEventsRequest},
     connection::engine::{
         AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
     },
@@ -40,20 +37,31 @@ use tonic::{
 };
 use tonic_prost::ProstCodec;
 
-use super::KvFeed;
+use super::{
+    assert_lane_state, content_hash, kv_block, live_batch, removed_event, snapshot_batch,
+    stored_event, wait_applied, KvFeed, BLOCK_SIZE,
+};
 use crate::{
     engine::{
         view::{WireModes, WorkerId},
         CacheIndexes as _,
     },
     store::{MemoryStore, Registrant, Signals, WorkerFacts},
-    worker_host::{kv_tables::KvSummary, EventIndexes, KvTables, Members, Objects, SentTrees},
+    worker_host::{EventIndexes, KvTables, Members, Objects, SentTrees},
 };
 
 const MODEL: &str = "m";
 const WORKER_URL: &str = "grpc://127.0.0.1:41001";
-const BLOCK_SIZE: u32 = 4;
-const MAX_BACKOFF_WITH_JITTER: Duration = Duration::from_millis(7_500);
+const RECONNECT_FLOOR: Duration = Duration::from_millis(100);
+const RECONNECT_CAP: Duration = Duration::from_secs(5);
+const EXPECTED_DOUBLING_GAPS: [Duration; 6] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1_600),
+    Duration::from_millis(3_200),
+];
 const WAIT_BOUND: Duration = Duration::from_secs(120);
 
 type BatchTx = mpsc::UnboundedSender<Result<KvEventBatch, Status>>;
@@ -300,21 +308,7 @@ impl PartitionBed {
     }
 
     async fn wait_applied(&self, expected_seq: u64) {
-        for _ in 0..1_024 {
-            if self
-                .tables
-                .cursor(self.row, 0)
-                .is_some_and(|cursor| cursor.applied == expected_seq)
-            {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            self.tables.cursor(self.row, 0).map(|cursor| cursor.applied),
-            Some(expected_seq),
-            "cursor did not reach sequence {expected_seq}"
-        );
+        wait_applied(&self.tables, self.row, expected_seq).await;
     }
 
     fn routing_depth(&self, hashes: &[u64]) -> u32 {
@@ -345,7 +339,7 @@ impl PartitionBed {
         );
         for probe in probes {
             let content_hashes: Vec<ContentHash> =
-                probe.iter().map(|&id| content_hash_for(id)).collect();
+                probe.iter().map(|&id| content_hash(id)).collect();
             let raw_hashes: Vec<u64> = content_hashes.iter().map(|hash| hash.0).collect();
             let expected_depth = reference
                 .find_matches(&content_hashes)
@@ -371,106 +365,7 @@ impl PartitionBed {
     }
 
     fn assert_lane_state(&self, applied: u64, blocks: usize, degraded: bool) {
-        let (live, resyncing) = if degraded { (0, 1) } else { (1, 0) };
-        let expected_blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
-        assert_eq!(
-            self.tables.cursor(self.row, 0),
-            Some(KvCursor {
-                applied,
-                replay_pending: false,
-                degraded,
-            })
-        );
-        assert_eq!(
-            self.tables.summary(&[]),
-            KvSummary {
-                blocks: expected_blocks,
-                lanes: 1,
-                live,
-                resyncing,
-                indexes: 1,
-            }
-        );
-        assert_eq!(
-            self.tables.lane_metrics().get(&self.row),
-            Some(&(blocks, degraded))
-        );
-    }
-}
-
-fn tokens_for(id: u32) -> [u32; BLOCK_SIZE as usize] {
-    [id * 10, id * 10 + 1, id * 10 + 2, id * 10 + 3]
-}
-
-fn content_hash_for(id: u32) -> ContentHash {
-    content_hash_with_seed(&tokens_for(id), namespace_seed(None, None))
-}
-
-fn kv_block(block_hash: i64, id: u32) -> KvBlock {
-    KvBlock {
-        block_hash,
-        block_size: BLOCK_SIZE as i32,
-        token_ids: tokens_for(id).to_vec(),
-        ..KvBlock::default()
-    }
-}
-
-fn stored_event(parent: Option<i64>, blocks: Vec<KvBlock>) -> KvCacheEvent {
-    KvCacheEvent {
-        data: Some(Data::Stored(KvBlocksStored {
-            parent_block_hash: parent,
-            blocks,
-            ..KvBlocksStored::default()
-        })),
-        ..KvCacheEvent::default()
-    }
-}
-
-fn removed_event(block_hashes: &[i64]) -> KvCacheEvent {
-    KvCacheEvent {
-        data: Some(Data::Removed(KvBlocksRemoved {
-            block_hashes: block_hashes.to_vec(),
-            ..KvBlocksRemoved::default()
-        })),
-        ..KvCacheEvent::default()
-    }
-}
-
-fn cleared_event() -> KvCacheEvent {
-    KvCacheEvent {
-        data: Some(Data::Cleared(KvCacheCleared::default())),
-        ..KvCacheEvent::default()
-    }
-}
-
-fn live_batch(sequence_number: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
-    KvEventBatch {
-        sequence_number,
-        dp_rank: Some(0),
-        events,
-        ..KvEventBatch::default()
-    }
-}
-
-fn snapshot_batch(
-    sequence_number: u64,
-    index: u32,
-    count: u32,
-    blocks: u64,
-    unknown_before: u64,
-    events: Vec<KvCacheEvent>,
-) -> KvEventBatch {
-    KvEventBatch {
-        sequence_number,
-        dp_rank: Some(0),
-        events,
-        snapshot: Some(KvSnapshotChunk {
-            index,
-            count,
-            blocks,
-            unknown_before,
-        }),
-        ..KvEventBatch::default()
+        assert_lane_state(&self.tables, self.row, applied, blocks, degraded);
     }
 }
 
@@ -587,16 +482,24 @@ async fn five_second_partition_recovers_replayed_blocks_without_phantoms_or_degr
         .expect("send batch 3");
         bed.wait_applied(3).await;
         bed.assert_matches_reference(&reference, probes);
+        assert_eq!(metric_value(&series, "smg_kv_index_blocks", &[]), Some(3.0));
 
         let partition_start = Instant::now();
         let partition_end = partition_start + Duration::from_secs(5);
         tx1.send(Err(Status::unavailable("stream broken during partition")))
             .expect("inject stream cut");
 
+        let mut prev = partition_start;
         let mut reconnects = Vec::new();
         let tx2 = loop {
             let call = bed.next_subscribe().await.expect("reconnect subscribe");
             let now = Instant::now();
+            assert!(
+                now.duration_since(prev) >= RECONNECT_FLOOR,
+                "reconnect attempt violated 100ms backoff floor: {:?}",
+                now.duration_since(prev)
+            );
+            prev = now;
             reconnects.push(SubscribeCall {
                 start_seq: call.start_seq,
                 at: now,
@@ -608,32 +511,9 @@ async fn five_second_partition_recovers_replayed_blocks_without_phantoms_or_degr
             }
         };
 
-        assert!(
-            reconnects.len() >= 4,
-            "expected repeated reconnect attempts across 5s partition, got {reconnects:?}"
-        );
         assert!(reconnects.iter().all(|call| call.start_seq == 3));
         let gaps = backoff_gaps(partition_start, &reconnects);
-        let max_gap = gaps.iter().copied().max().unwrap_or_default();
-        assert!(
-            gaps[0] < Duration::from_secs(1),
-            "initial gap too large: {gaps:?}"
-        );
-        assert!(
-            max_gap >= Duration::from_secs(1),
-            "expected backoff growth during 5s partition, got {gaps:?}"
-        );
-        assert!(
-            gaps.iter().all(|&gap| gap <= MAX_BACKOFF_WITH_JITTER),
-            "backoff exceeded cap headroom: {gaps:?}"
-        );
-        let healed_after = reconnects
-            .last()
-            .expect("healed call")
-            .at
-            .duration_since(partition_start);
-        assert!(healed_after >= Duration::from_secs(5));
-        assert!(healed_after < Duration::from_secs(12));
+        assert_eq!(gaps, EXPECTED_DOUBLING_GAPS);
 
         send_and_mirror(
             &tx2,
@@ -726,16 +606,24 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
         .expect("send batch 3");
         bed.wait_applied(3).await;
         bed.assert_matches_reference(&reference, probes);
+        assert_eq!(metric_value(&series, "smg_kv_index_blocks", &[]), Some(4.0));
 
         let partition_start = Instant::now();
         let partition_end = partition_start + Duration::from_secs(60);
         tx1.send(Err(Status::unavailable("stream lost during partition")))
             .expect("inject stream cut");
 
+        let mut prev = partition_start;
         let mut partition_attempts = Vec::new();
-        loop {
+        let first_rejected_at = loop {
             let call = bed.next_subscribe().await.expect("partition subscribe");
             let now = Instant::now();
+            assert!(
+                now.duration_since(prev) >= RECONNECT_FLOOR,
+                "partition reconnect violated 100ms backoff floor: {:?}",
+                now.duration_since(prev)
+            );
+            prev = now;
             partition_attempts.push(SubscribeCall {
                 start_seq: call.start_seq,
                 at: now,
@@ -744,40 +632,22 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
                 call.refuse(Status::unavailable("network partition"));
             } else {
                 call.refuse(Status::out_of_range("replay cursor expired"));
-                break;
+                break now;
             }
-        }
+        };
 
         let zero_call = bed.next_subscribe().await.expect("zero-cursor subscribe");
+        let first_zero_cursor_at = Instant::now();
         assert_eq!(zero_call.start_seq, 0);
+        assert_eq!(
+            first_zero_cursor_at, first_rejected_at,
+            "OutOfRange must resubscribe from cursor 0 immediately without backoff"
+        );
         assert!(partition_attempts.iter().all(|call| call.start_seq == 3));
-        assert!(
-            partition_attempts.len() >= 12,
-            "expected continuous retries across 60s partition, got {partition_attempts:?}"
-        );
         let gaps = backoff_gaps(partition_start, &partition_attempts);
-        assert!(
-            gaps[0] < Duration::from_secs(1),
-            "initial gap too large: {gaps:?}"
-        );
-        assert!(
-            gaps.iter().all(|&gap| gap <= MAX_BACKOFF_WITH_JITTER),
-            "backoff exceeded cap headroom: {gaps:?}"
-        );
-        assert!(
-            gaps.iter()
-                .filter(|&&gap| gap >= Duration::from_secs(2))
-                .count()
-                >= 6,
-            "expected steady capped backoff intervals across 60s partition, got {gaps:?}"
-        );
-        let healed_after = partition_attempts
-            .last()
-            .expect("healed call")
-            .at
-            .duration_since(partition_start);
-        assert!(healed_after >= Duration::from_secs(60));
-        assert!(healed_after < Duration::from_secs(70));
+        let mut expected_gaps = EXPECTED_DOUBLING_GAPS.to_vec();
+        expected_gaps.extend([RECONNECT_CAP; 11]);
+        assert_eq!(gaps, expected_gaps);
 
         // OutOfRange resync clears pre-partition blocks synchronously before the zero-cursor stream opens.
         reference.apply_cleared(0);
@@ -799,14 +669,13 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
             &mut reference,
             snapshot_batch(
                 499,
-                0,
-                2,
-                3,
-                12,
-                vec![
-                    cleared_event(),
-                    stored_event(None, vec![kv_block(201, 3), kv_block(203, 5)]),
-                ],
+                KvSnapshotChunk {
+                    index: 0,
+                    count: 2,
+                    blocks: 2,
+                    unknown_before: 12,
+                },
+                vec![stored_event(None, vec![kv_block(201, 3)])],
             ),
         )
         .expect("send partial snapshot chunk 0");
@@ -815,14 +684,21 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
             &mut reference,
             snapshot_batch(
                 500,
-                1,
-                2,
-                3,
-                12,
+                KvSnapshotChunk {
+                    index: 1,
+                    count: 2,
+                    blocks: 2,
+                    unknown_before: 12,
+                },
                 vec![stored_event(None, vec![kv_block(301, 6)])],
             ),
         )
         .expect("send partial snapshot chunk 1");
+        bed.wait_applied(500).await;
+        bed.assert_matches_reference(&reference, probes);
+        bed.assert_lane_state(500, 2, true);
+        assert_eq!(metric_value(&series, "smg_kv_index_blocks", &[]), Some(2.0));
+
         send_and_mirror(
             &tx2,
             &mut reference,
@@ -832,9 +708,9 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
         bed.wait_applied(501).await;
 
         bed.assert_matches_reference(&reference, probes);
-        bed.assert_lane_state(501, 4, true);
+        bed.assert_lane_state(501, 3, true);
         assert_eq!(bed.tables.resyncs(ResyncReason::Snapshot), 1);
-        assert_eq!(metric_value(&series, "smg_kv_index_blocks", &[]), Some(4.0));
+        assert_eq!(metric_value(&series, "smg_kv_index_blocks", &[]), Some(3.0));
         assert_eq!(
             metric_value(
                 &series,
@@ -856,13 +732,19 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
             .expect("trigger second resync");
         let expired_call = bed.next_subscribe().await.expect("second reconnect");
         assert_eq!(expired_call.start_seq, 501);
+        let second_rejected_at = Instant::now();
         expired_call.refuse(Status::out_of_range("fresh snapshot required"));
 
         let clean_zero = bed
             .next_subscribe()
             .await
             .expect("clean zero-cursor subscribe");
+        let second_zero_cursor_at = Instant::now();
         assert_eq!(clean_zero.start_seq, 0);
+        assert_eq!(
+            second_zero_cursor_at, second_rejected_at,
+            "second OutOfRange must resubscribe from cursor 0 immediately without backoff"
+        );
         reference.apply_cleared(0);
         bed.assert_matches_reference(&reference, probes);
         assert_eq!(bed.tables.resyncs(ResyncReason::OutOfRange), 2);
@@ -873,15 +755,13 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
             &mut reference,
             snapshot_batch(
                 899,
-                0,
-                2,
-                3,
-                0,
-                vec![
-                    cleared_event(),
-                    stored_event(None, vec![kv_block(301, 6)]),
-                    stored_event(None, vec![kv_block(401, 8)]),
-                ],
+                KvSnapshotChunk {
+                    index: 0,
+                    count: 2,
+                    blocks: 2,
+                    unknown_before: 0,
+                },
+                vec![stored_event(None, vec![kv_block(301, 6)])],
             ),
         )
         .expect("send complete snapshot chunk 0");
@@ -890,18 +770,31 @@ async fn sixty_second_partition_resyncs_expired_cursor_from_degraded_partial_to_
             &mut reference,
             snapshot_batch(
                 900,
-                1,
-                2,
-                3,
-                0,
-                vec![stored_event(Some(401), vec![kv_block(402, 9)])],
+                KvSnapshotChunk {
+                    index: 1,
+                    count: 2,
+                    blocks: 2,
+                    unknown_before: 0,
+                },
+                vec![stored_event(None, vec![kv_block(401, 8)])],
             ),
         )
         .expect("send complete snapshot chunk 1");
+        bed.wait_applied(900).await;
+        bed.assert_matches_reference(&reference, probes);
+        bed.assert_lane_state(900, 2, false);
+        assert_eq!(metric_value(&series, "smg_kv_index_blocks", &[]), Some(2.0));
+
         send_and_mirror(
             &tx3,
             &mut reference,
-            live_batch(901, vec![stored_event(Some(402), vec![kv_block(403, 10)])]),
+            live_batch(
+                901,
+                vec![stored_event(
+                    Some(401),
+                    vec![kv_block(402, 9), kv_block(403, 10)],
+                )],
+            ),
         )
         .expect("send post-complete live batch");
         bed.wait_applied(901).await;

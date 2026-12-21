@@ -1,6 +1,10 @@
 use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
-use serde::{de, Deserialize, Deserializer, Serialize};
+use serde::{
+    de,
+    ser::{SerializeMap, SerializeSeq},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 use serde_json::{Map, Value};
 use validator::{Validate, ValidateArgs, ValidateRange, ValidationErrors};
 
@@ -432,6 +436,29 @@ pub enum MessageContent {
     Parts(Vec<ContentPart>),
 }
 
+#[cold]
+#[inline(never)]
+fn duplicate_field_reason_at<E: de::Error>(index: usize, error: E) -> E {
+    let reason = error.to_string();
+    if reason.starts_with("duplicate field `") {
+        de::Error::custom(format!("{reason}, in `content[{index}]`"))
+    } else {
+        error
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn part_error_at<E: de::Error>(index: usize, error: &serde_json::Error) -> E {
+    de::Error::custom(part_reason_at(index, error))
+}
+
+#[cold]
+#[inline(never)]
+fn non_object_part<E: de::Error>(index: usize, value: Value) -> Result<ContentPart, E> {
+    serde_json::from_value(value).map_err(|error| part_error_at(index, &error))
+}
+
 /// A string is the text, a list is the parts. A part's refusal is kept as
 /// the refusal, under the part's place in the list (`content[1]`): a derived
 /// untagged read would replace it with its own generic words, and serde's
@@ -449,10 +476,17 @@ impl<'de> Deserialize<'de> for MessageContent {
                 formatter.write_str("a string or a list of content parts")
             }
 
+            #[inline(always)]
+            fn visit_borrowed_str<E: de::Error>(self, text: &'de str) -> Result<Self::Value, E> {
+                Ok(MessageContent::Text(text.to_owned()))
+            }
+
+            #[inline(always)]
             fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
                 Ok(MessageContent::Text(text.to_owned()))
             }
 
+            #[inline(always)]
             fn visit_string<E: de::Error>(self, text: String) -> Result<Self::Value, E> {
                 Ok(MessageContent::Text(text))
             }
@@ -460,25 +494,15 @@ impl<'de> Deserialize<'de> for MessageContent {
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut parts = Vec::new();
                 loop {
-                    // Only a repeated key's refusal takes the part's place (any other error is
-                    // the deserializer's own), and as it is: the key is the client's and may
-                    // hold the separator `part_reason_at` splits on.
-                    let next = seq.next_element_seed(StrictValue).map_err(|error| {
-                        let reason = error.to_string();
-                        if reason.starts_with("duplicate field `") {
-                            de::Error::custom(format!("{reason}, in `content[{}]`", parts.len()))
-                        } else {
-                            error
-                        }
-                    })?;
+                    let next = seq
+                        .next_element_seed(StrictValue)
+                        .map_err(|error| duplicate_field_reason_at(parts.len(), error))?;
                     let Some(value) = next else { break };
                     let part = match value {
-                        Value::Object(fields) => ContentPart::from_fields(fields),
-                        other => serde_json::from_value(other),
-                    }
-                    .map_err(|error| {
-                        <A::Error as de::Error>::custom(part_reason_at(parts.len(), &error))
-                    })?;
+                        Value::Object(fields) => ContentPart::from_fields(fields)
+                            .map_err(|error| part_error_at(parts.len(), &error))?,
+                        other => non_object_part(parts.len(), other)?,
+                    };
                     parts.push(part);
                 }
                 Ok(MessageContent::Parts(parts))
@@ -495,6 +519,8 @@ impl<'de> Deserialize<'de> for MessageContent {
 /// `missing field `content[1].image_url.url``, `..., in `image_url`` is
 /// `..., in `content[1].image_url``, a reason naming no body ends
 /// `, in `content[1]``.
+#[cold]
+#[inline(never)]
 fn part_reason_at(index: usize, error: &serde_json::Error) -> String {
     let reason = error.to_string();
     if let Some(field) = reason.strip_prefix("missing field `") {
@@ -2219,7 +2245,7 @@ fn part_digest(part: &ContentPart) -> u64 {
 /// The complete (non-streamed) answer of the chat completions route, object
 /// `chat.completion`: the choices with their messages, and the usage.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatCompletionResponse {
     pub id: String,
     pub object: String, // "chat.completion"
@@ -2263,7 +2289,7 @@ impl ChatCompletionResponse {
 }
 
 /// Response message structure for ChatCompletionResponse (different from request ChatMessage)
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatCompletionMessage {
     pub role: String, // Always "assistant" for responses
     /// Always present, `null` on a tool-call turn (as the OpenAI API sends it).
@@ -2285,7 +2311,7 @@ pub struct ChatCompletionMessage {
 /// One generated alternative of a chat completion: its index, the assistant
 /// message, the log probabilities (`null` unless requested) and the reason
 /// generation stopped.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatChoice {
     pub index: u32,
     pub message: ChatCompletionMessage,
@@ -2305,7 +2331,7 @@ pub struct ChatChoice {
 /// choices' deltas and, when requested, the usage (on the last chunk, or the
 /// running usage on every chunk with `continuous_usage_stats`).
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatCompletionStreamResponse {
     pub id: String,
     pub object: String, // "chat.completion.chunk"
@@ -2332,7 +2358,7 @@ impl ChatCompletionStreamResponse {
 }
 
 /// Delta structure for streaming chat completion responses
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatMessageDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -2347,7 +2373,7 @@ pub struct ChatMessageDelta {
 /// One alternative's part of a streamed chunk: its index, the delta since the
 /// previous chunk, the log probabilities when requested, and the finish reason
 /// once it stops.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ChatStreamChoice {
     pub index: u32,
     pub delta: ChatMessageDelta,
@@ -2355,6 +2381,256 @@ pub struct ChatStreamChoice {
     pub finish_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_stop: Option<Value>,
+}
+
+struct SerializeNone;
+
+impl Serialize for SerializeNone {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_none()
+    }
+}
+
+struct EmptySeq;
+
+impl Serialize for EmptySeq {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_seq(Some(0))?.end()
+    }
+}
+
+#[inline(always)]
+fn write_entry<M: SerializeMap, T: Serialize + ?Sized>(
+    map: &mut M,
+    key: &'static str,
+    value: &T,
+) -> Result<(), M::Error> {
+    map.serialize_key(key)?;
+    map.serialize_value(value)
+}
+
+#[cold]
+#[inline(never)]
+fn write_cold_entry<M: SerializeMap, T: Serialize + ?Sized>(
+    map: &mut M,
+    key: &'static str,
+    value: &T,
+) -> Result<(), M::Error> {
+    map.serialize_key(key)?;
+    map.serialize_value(value)
+}
+
+#[inline(always)]
+fn write_nullable_str<M: SerializeMap>(
+    map: &mut M,
+    key: &'static str,
+    value: Option<&str>,
+) -> Result<(), M::Error> {
+    map.serialize_key(key)?;
+    match value {
+        Some(s) => map.serialize_value(s),
+        None => map.serialize_value(&SerializeNone),
+    }
+}
+
+impl Serialize for ChatCompletionResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            object,
+            created,
+            model,
+            choices,
+            usage,
+            system_fingerprint,
+            service_tier,
+            prompt_text,
+        } = self;
+        let len = 6
+            + usize::from(usage.is_some())
+            + usize::from(system_fingerprint.is_some())
+            + usize::from(prompt_text.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "id", id.as_str())?;
+        write_entry(&mut map, "object", object.as_str())?;
+        write_entry(&mut map, "created", created)?;
+        write_entry(&mut map, "model", model.as_str())?;
+        if choices.is_empty() {
+            write_entry(&mut map, "choices", &EmptySeq)?;
+        } else {
+            write_entry(&mut map, "choices", choices.as_slice())?;
+        }
+        if usage.is_some() {
+            write_entry(&mut map, "usage", usage)?;
+        }
+        if let Some(fp) = system_fingerprint {
+            write_cold_entry(&mut map, "system_fingerprint", fp.as_str())?;
+        }
+        write_entry(&mut map, "service_tier", service_tier.as_str())?;
+        if let Some(prompt_text) = prompt_text {
+            write_cold_entry(&mut map, "prompt_text", prompt_text.as_str())?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ChatCompletionMessage {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            role,
+            content,
+            refusal,
+            annotations,
+            tool_calls,
+            reasoning_content,
+        } = self;
+        let len = 5 + usize::from(tool_calls.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "role", role.as_str())?;
+        write_nullable_str(&mut map, "content", content.as_deref())?;
+        match refusal {
+            Some(refusal) => write_cold_entry(&mut map, "refusal", refusal.as_str())?,
+            None => write_entry(&mut map, "refusal", &SerializeNone)?,
+        }
+        if annotations.is_empty() {
+            write_entry(&mut map, "annotations", &EmptySeq)?;
+        } else {
+            write_cold_entry(&mut map, "annotations", annotations.as_slice())?;
+        }
+        if let Some(tool_calls) = tool_calls {
+            write_entry(&mut map, "tool_calls", tool_calls.as_slice())?;
+        }
+        write_nullable_str(&mut map, "reasoning_content", reasoning_content.as_deref())?;
+        map.end()
+    }
+}
+
+impl Serialize for ChatChoice {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            index,
+            message,
+            logprobs,
+            finish_reason,
+            matched_stop,
+            hidden_states,
+        } = self;
+        let len = 4 + usize::from(matched_stop.is_some()) + usize::from(hidden_states.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "index", index)?;
+        write_entry(&mut map, "message", message)?;
+        match logprobs {
+            Some(logprobs) => write_cold_entry(&mut map, "logprobs", logprobs)?,
+            None => write_entry(&mut map, "logprobs", &SerializeNone)?,
+        }
+        write_nullable_str(&mut map, "finish_reason", finish_reason.as_deref())?;
+        if let Some(matched_stop) = matched_stop {
+            write_cold_entry(&mut map, "matched_stop", matched_stop)?;
+        }
+        if let Some(hidden_states) = hidden_states {
+            write_entry(&mut map, "hidden_states", hidden_states)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ChatCompletionStreamResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            id,
+            object,
+            created,
+            model,
+            system_fingerprint,
+            prompt_text,
+            choices,
+            usage,
+        } = self;
+        let len = 5
+            + usize::from(system_fingerprint.is_some())
+            + usize::from(prompt_text.is_some())
+            + usize::from(usage.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "id", id.as_str())?;
+        write_entry(&mut map, "object", object.as_str())?;
+        write_entry(&mut map, "created", created)?;
+        write_entry(&mut map, "model", model.as_str())?;
+        if let Some(fp) = system_fingerprint {
+            write_cold_entry(&mut map, "system_fingerprint", fp.as_str())?;
+        }
+        if let Some(prompt_text) = prompt_text {
+            write_cold_entry(&mut map, "prompt_text", prompt_text.as_str())?;
+        }
+        if choices.is_empty() {
+            write_entry(&mut map, "choices", &EmptySeq)?;
+        } else {
+            write_entry(&mut map, "choices", choices.as_slice())?;
+        }
+        if usage.is_some() {
+            write_entry(&mut map, "usage", usage)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ChatMessageDelta {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            role,
+            content,
+            tool_calls,
+            reasoning_content,
+        } = self;
+        let len = usize::from(role.is_some())
+            + usize::from(content.is_some())
+            + usize::from(tool_calls.is_some())
+            + usize::from(reasoning_content.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        if let Some(role) = role {
+            write_entry(&mut map, "role", role.as_str())?;
+        }
+        if let Some(content) = content {
+            write_entry(&mut map, "content", content.as_str())?;
+        }
+        if let Some(tool_calls) = tool_calls {
+            write_entry(&mut map, "tool_calls", tool_calls.as_slice())?;
+        }
+        if let Some(reasoning_content) = reasoning_content {
+            write_entry(&mut map, "reasoning_content", reasoning_content.as_str())?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for ChatStreamChoice {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            index,
+            delta,
+            logprobs,
+            finish_reason,
+            matched_stop,
+        } = self;
+        let len = 4 + usize::from(matched_stop.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        write_entry(&mut map, "index", index)?;
+        write_entry(&mut map, "delta", delta)?;
+        match logprobs {
+            Some(logprobs) => write_cold_entry(&mut map, "logprobs", logprobs)?,
+            None => write_entry(&mut map, "logprobs", &SerializeNone)?,
+        }
+        write_nullable_str(&mut map, "finish_reason", finish_reason.as_deref())?;
+        if let Some(matched_stop) = matched_stop {
+            write_cold_entry(&mut map, "matched_stop", matched_stop)?;
+        }
+        map.end()
+    }
 }
 
 /// [`ChatMessageDelta`] over text it may borrow: the same fields, attributes
