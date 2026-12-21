@@ -175,6 +175,7 @@ impl RowWords {
 #[cfg(test)]
 thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
+    pub(crate) static AVAILABILITY_PROBED: Cell<u32> = const { Cell::new(0) };
 }
 
 impl<'a> Live<'a> {
@@ -261,21 +262,17 @@ impl<'a> Live<'a> {
         self.verdicts.is_none() && stands()
     }
 
-    /// The word is read here, before any list asks its workers under it and before any record is
-    /// written. `stand` must say every list of the decision stands under it and no veto is stated
-    /// beside the rows: rows at rest are written ready.
+    /// Read after any host admission answers are stamped and before live worker state is written
+    /// ([`PoolRecords::finish_kept`] or [`PoolRecords::write`]), so a state published during
+    /// admission is read by this decision. `stand` must say every list of the decision stands
+    /// under the word and no veto is stated beside the rows: rows at rest are written ready.
     #[must_use]
+    #[inline(always)]
     pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce(u64) -> bool) -> Self {
         Self {
             rest: stands && self.can_rest(|| stand(published_word())),
             ..self
         }
-    }
-
-    #[cfg(feature = "in-process")]
-    #[inline(always)]
-    pub(crate) fn rest_where(&mut self, stands: bool, stand: impl FnOnce(u64) -> bool) {
-        self.rest = stands && self.can_rest(|| stand(published_word()));
     }
 
     pub(crate) const fn rests(&self) -> bool {
@@ -786,6 +783,20 @@ impl PoolRecords {
             .then_some(&*self.states)
     }
 
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn states_for(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        probed: bool,
+    ) -> Option<&[Arc<WorkerRuntime>]> {
+        if probed {
+            (!self.states.is_empty() && self.stood(published_word())).then_some(&*self.states)
+        } else {
+            self.counted(workers)
+        }
+    }
+
     /// The claim is never waited for: a decision that finds it taken is answered no and reads its
     /// workers' objects.
     #[inline]
@@ -819,7 +830,11 @@ impl PoolRecords {
         let Some(_claim) = self.asking.try_lock() else {
             return false;
         };
-        let available = workers.iter().all(|worker| worker.published_available());
+        let available = workers.iter().all(|worker| {
+            #[cfg(test)]
+            AVAILABILITY_PROBED.with(|probed| probed.set(probed.get() + 1));
+            worker.published_available()
+        });
         self.standing
             .store(word << 1 | u64::from(available), Ordering::Release);
         available
@@ -1157,11 +1172,11 @@ impl PoolRecords {
         &self,
         (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
         (kept, keyed, keep): (&mut KeptRows, bool, bool),
-    ) -> (bool, bool) {
+    ) -> KeptPrep {
         if live.loads.is_none() && keep && kept.rows.len() == workers.len() {
             let s = kept.stands;
             if (s.source, s.keyed, s.sessions) == (Some(self.serial), keyed, live.row.sessions()) {
-                return (self.fixed.is_empty(), false);
+                return KeptPrep::Standing(self.fixed.is_empty());
             }
         }
         self.prepare_kept_slow((workers, live), (kept, keyed, keep))
@@ -1173,7 +1188,7 @@ impl PoolRecords {
         &self,
         (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
         (kept, keyed, keep): (&mut KeptRows, bool, bool),
-    ) -> (bool, bool) {
+    ) -> KeptPrep {
         debug_assert_eq!(workers.len(), self.fixed.len());
         let (held, converted);
         let (source, serial, reported) = match live.loads {
@@ -1184,15 +1199,10 @@ impl PoolRecords {
                 } else {
                     converted = self.convert(workers, loads, live, &held, self.fixed.len() as u32);
                     let Some(r) = converted.as_deref() else {
-                        let (rows, mut all) = (kept.taken(), true);
+                        let rows = kept.taken();
                         rows.clear();
-                        for (fixed, w) in self.fixed.iter().zip(workers) {
-                            let mut row = *fixed;
-                            all &= report_into(w, loads, live.clock, &mut row);
-                            live.stamp(&mut row);
-                            rows.push(row);
-                        }
-                        return (all, true);
+                        rows.extend_from_slice(&self.fixed);
+                        return KeptPrep::Unreported;
                     };
                     r
                 };
@@ -1206,13 +1216,13 @@ impl PoolRecords {
             sessions: live.row.sessions(),
         };
         if keep && kept.stands == of && kept.rows.len() == workers.len() {
-            return (reported, false);
+            return KeptPrep::Standing(reported);
         }
         let rows = kept.taken();
         rows.clear();
         rows.extend_from_slice(source);
         kept.stands = if keep { of } else { Standing::default() };
-        (reported, true)
+        KeptPrep::Copied(reported)
     }
 
     /// Writes live health, counts, and age over [`Self::prepare_kept`] rows, keeping stamped fields.
@@ -1221,12 +1231,16 @@ impl PoolRecords {
     pub(crate) fn finish_kept<'a>(
         &self,
         (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
-        (kept, copied): (&'a mut KeptRows, bool),
-    ) -> &'a mut [Candidate] {
-        if live.rest && kept.rested && !copied && (live.loads.is_none() || !live.stamps()) {
-            return kept.rows.as_mut_slice();
+        kept: &'a mut KeptRows,
+        prep: KeptPrep,
+        probed: bool,
+    ) -> (&'a mut [Candidate], bool) {
+        if let KeptPrep::Standing(reported) = prep {
+            if live.rest && kept.rested && (live.loads.is_none() || !live.stamps()) {
+                return (kept.rows.as_mut_slice(), reported);
+            }
         }
-        self.finish_kept_slow((workers, live), (kept, copied))
+        self.finish_kept_slow((workers, live), kept, prep, probed)
     }
 
     #[cfg(feature = "in-process")]
@@ -1234,9 +1248,30 @@ impl PoolRecords {
     fn finish_kept_slow<'a>(
         &self,
         (workers, live): (&[Arc<dyn Worker>], &Live<'_>),
-        (kept, copied): (&'a mut KeptRows, bool),
-    ) -> &'a mut [Candidate] {
+        kept: &'a mut KeptRows,
+        prep: KeptPrep,
+        probed: bool,
+    ) -> (&'a mut [Candidate], bool) {
         let (aged, rows) = (live.loads.is_some() && live.stamps(), &mut kept.rows);
+        let (copied, reported) = match prep {
+            KeptPrep::Standing(reported) => (false, reported),
+            KeptPrep::Copied(reported) => (true, reported),
+            KeptPrep::Unreported => {
+                kept.rested = false;
+                let s = (!live.rest)
+                    .then(|| self.states_for(workers, probed))
+                    .flatten();
+                let mut all = true;
+                for (at, (r, w)) in rows.iter_mut().zip(workers).enumerate() {
+                    all &= match s.and_then(|s| s.get(at)) {
+                        Some(st) => live.write_counted(st.as_ref(), w, r),
+                        None if live.rest => live.write::<true>(w, r),
+                        None => live.write::<false>(w, r),
+                    };
+                }
+                return (rows.as_mut_slice(), all);
+            }
+        };
         if live.rest {
             if !kept.rested || copied {
                 kept.rested = false;
@@ -1251,7 +1286,7 @@ impl PoolRecords {
             }
         } else {
             kept.rested = false;
-            match (self.counted(workers), aged) {
+            match (self.states_for(workers, probed), aged) {
                 (Some(s), true) => live.states_over::<true>(rows, workers, s),
                 (Some(s), false) => live.states_over::<false>(rows, workers, s),
                 (None, _) => rows.iter_mut().zip(workers).for_each(|(r, w)| {
@@ -1260,7 +1295,7 @@ impl PoolRecords {
                 }),
             }
         }
-        rows.as_mut_slice()
+        (rows.as_mut_slice(), reported)
     }
 
     /// [`Self::write`] into `rows`, where `stands` says which rows they
@@ -1873,6 +1908,14 @@ struct Standing {
     /// handed zero in both, which only the copy puts back.
     keyed: bool,
     sessions: bool,
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy)]
+pub(crate) enum KeptPrep {
+    Standing(bool),
+    Copied(bool),
+    Unreported,
 }
 
 #[cfg(feature = "in-process")]

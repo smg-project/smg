@@ -392,8 +392,9 @@ impl EncodeLists<'_> {
             });
             let facts = measured.as_ref().unwrap_or(facts);
             let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
-            let p_st = prefill_records.prepare_kept((workers, &live), (prefills, pk, true));
-            let d_st = decode_records.prepare_kept((decode_workers, &live), (decodes, dk, true));
+            let prefill_prep = prefill_records.prepare_kept((workers, &live), (prefills, pk, true));
+            let decode_prep =
+                decode_records.prepare_kept((decode_workers, &live), (decodes, dk, true));
             let (p, d) = (prefills.stamp_rows(), decodes.stamp_rows());
             stamp(p, d, pair.classes, pair.admission);
             // Rows skip the worker objects only without a spread (several items, a prepared-input
@@ -418,10 +419,15 @@ impl EncodeLists<'_> {
                 } else {
                     [&live; 2]
                 };
-            let prefills = prefill_records.finish_kept((workers, &live), (prefills, p_st.1));
-            let pool = prefill_records.facts(&live, p_st.0);
-            let decodes =
-                decode_records.finish_kept((decode_workers, decode_live), (decodes, d_st.1));
+            let (prefills, prefill_reported) =
+                prefill_records.finish_kept((workers, &live), prefills, prefill_prep, false);
+            let pool = prefill_records.facts(&live, prefill_reported);
+            let (decodes, _) = decode_records.finish_kept(
+                (decode_workers, decode_live),
+                decodes,
+                decode_prep,
+                false,
+            );
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
             let limit = |at: usize| {
                 let stated = encode_workers

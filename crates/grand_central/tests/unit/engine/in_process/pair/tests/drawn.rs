@@ -2366,6 +2366,20 @@ fn a_resting_pair_breaking_rest_into_liveness_fallback_uses_live_counts_on_both_
             (0, 0),
             "summed={summed}: counted decode decrement must apply once when breaking rest"
         );
+        host.decodes[0].increment_load();
+        let counted_two_gates = stall_decodes();
+        let counted_two = host.decide_vetoed(
+            &counted_two_gates,
+            (2, Some(&held)),
+            cx,
+            [None, None],
+            UNMASKED,
+        );
+        assert_eq!(
+            host.picked(&counted_two),
+            (0, 1),
+            "summed={summed}: [2, 1] with one decrement ties and picks decode 1, not 0"
+        );
     }
 }
 
@@ -2401,7 +2415,7 @@ fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan()
 
     use smg_worker::test_support::{count_worker_reads, ready_worker};
 
-    use crate::engine::records::RECORDS_WRITTEN;
+    use crate::engine::records::{AVAILABILITY_PROBED, RECORDS_WRITTEN};
 
     let reads = Arc::new(AtomicUsize::new(0));
     let mut host = Host::under((presets("least_load", "least_load"), Arc::default()), 8, 8);
@@ -2442,11 +2456,42 @@ fn an_unrelated_pools_publication_during_admission_causes_no_extra_worker_scan()
     let gates = RevalidationGates::new(8, 8, false, || {
         unrelated.set_status(WorkerStatus::NotReady);
     });
+    AVAILABILITY_PROBED.with(|probed| probed.set(0));
     RECORDS_WRITTEN.with(|written| written.set(0));
     assert!(rested.decide(&gates, 1, None).pick().is_some());
+    assert_eq!(
+        AVAILABILITY_PROBED.with(Cell::get),
+        0,
+        "resting summed pair must probe no worker availability when an unrelated pool publishes"
+    );
     assert_eq!(
         RECORDS_WRITTEN.with(Cell::get),
         0,
         "resting summed pair must keep standing in O(1) when an unrelated pool publishes"
+    );
+
+    let mut drawn = Host::under(
+        (presets("power_of_two", "power_of_two"), Arc::default()),
+        8,
+        8,
+    );
+    with_optional_summary(&mut drawn, false);
+    drawn.decodes[7].set_status(WorkerStatus::Draining);
+    let unrelated = ready_worker("http://unrelated-c:8000", "other");
+    let gates = RevalidationGates::new(8, 8, false, || {
+        unrelated.set_status(WorkerStatus::NotReady);
+    });
+    AVAILABILITY_PROBED.with(|probed| probed.set(0));
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    assert!(drawn.decide(&gates, 0, None).pick().is_some());
+    assert_eq!(
+        AVAILABILITY_PROBED.with(Cell::get),
+        16,
+        "unsummarized power_of_two draw fallback must not repeat availability scans after admission"
+    );
+    assert_eq!(
+        RECORDS_WRITTEN.with(Cell::get),
+        16,
+        "unsummarized power_of_two draw fallback must write each worker once"
     );
 }

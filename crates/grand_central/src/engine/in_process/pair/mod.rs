@@ -640,9 +640,10 @@ impl<'a> PairLists<'a> {
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
             let mut live = live;
-            let stands = spec.engine().pair_rows_stand(facts)
+            let mut stands = spec.engine().pair_rows_stand(facts)
                 && self.prefill_stalled.is_empty()
                 && self.decode_stalled.is_empty();
+            let mut probed = false;
             let mut read = None;
             let apart;
             let came = facts.seed;
@@ -655,10 +656,14 @@ impl<'a> PairLists<'a> {
             if spec.engine().pairs_drawn()
                 && held.is_none()
                 && {
-                    live.rest_where(stands, |w| {
-                        prefill_records.stands(workers, w)
-                            && decode_records.stands(decode_workers, w)
-                    });
+                    if stands {
+                        live = live.rested_where(true, |w| {
+                            probed = true;
+                            prefill_records.stands(workers, w)
+                                && decode_records.stands(decode_workers, w)
+                        });
+                        stands = live.rests();
+                    }
                     true
                 }
                 && PoolRecords::pair_drawn_now(
@@ -687,6 +692,7 @@ impl<'a> PairLists<'a> {
                 && !spec.engine().needs_for_phase(Phase::Prefill).affinity
                 && !spec.engine().needs_for_phase(Phase::Decode).affinity
             {
+                probed = true;
                 let decode_live = live.for_side(Role::Decode, decode_key);
                 let (classes, admission) = (self.classes, self.admission);
                 let GatesRead {
@@ -742,23 +748,25 @@ impl<'a> PairLists<'a> {
             let counted = held.filter(|_| cx.counted_on_decode).and_then(|h| h.pair);
             let keep = counted.is_none();
             let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
-            let d_st = decode_records.prepare_kept((decode_workers, &live), (decodes, dk, keep));
-            let p_st = if let Some(h) = held {
-                let rows = prefills.taken();
-                rows.clear();
-                if let Some(i) = prefill_records.held_place(h.id, h.position) {
-                    rows.extend(prefill_records.fixed().get(i as usize));
+            let decode_prep =
+                decode_records.prepare_kept((decode_workers, &live), (decodes, dk, keep));
+            let prefill_prep = match held {
+                Some(h) => {
+                    let rows = prefills.taken();
+                    rows.clear();
+                    if let Some(i) = prefill_records.held_place(h.id, h.position) {
+                        rows.extend(prefill_records.fixed().get(i as usize));
+                    }
+                    None
                 }
-                (false, true)
-            } else {
-                prefill_records.prepare_kept((workers, &live), (prefills, pk, true))
+                None => Some(prefill_records.prepare_kept((workers, &live), (prefills, pk, true))),
             };
             let (p, d) = (prefills.stamp_rows(), decodes.stamp_rows());
             match read {
                 Some(read) => read.stamp(p, d, self.classes, self.admission),
                 None => stamp(p, d, self.classes, self.admission),
             }
-            live.rest_where(stands, |w| {
+            live = live.rested_where(stands, |w| {
                 let (pr, dr) = (prefill_records, decode_records);
                 let ok = held.map_or_else(|| pr.stands(workers, w), |_| pr.stood(w));
                 ok && dr.stands(decode_workers, w)
@@ -772,24 +780,29 @@ impl<'a> PairLists<'a> {
             };
             // Never reuse a single held row or the adjusted decode rows below for another decision.
             let turns = spec.engine().turns_a_set();
-            let prefills = match held {
-                Some(_) => held_prefill(prefill_records, workers, &live, prefills.taken()),
-                None => {
-                    let written = prefill_records.finish_kept((workers, &live), (prefills, p_st.1));
+            let (prefills, prefill_reported) = match prefill_prep {
+                None => (
+                    held_prefill(prefill_records, workers, &live, prefills.taken()),
+                    false,
+                ),
+                Some(prep) => {
+                    let (written, reported) =
+                        prefill_records.finish_kept((workers, &live), prefills, prep, probed);
                     if turns {
                         let scratch = &mut buffers.scratch;
                         prefill_records.say_whole_side(PairSide::Prefill, written, scratch);
                     }
-                    written
+                    (written, reported)
                 }
             };
-            let decodes = decode_records.finish_kept((decode_workers, d_live), (decodes, d_st.1));
+            let (decodes, decode_reported) =
+                decode_records.finish_kept((decode_workers, d_live), decodes, decode_prep, probed);
             if keep && turns {
                 decode_records.say_whole_side(PairSide::Decode, decodes, &mut buffers.scratch);
             }
             let pool = match held {
-                None => prefill_records.facts(&live, p_st.0),
-                Some(_) => decode_records.facts(d_live, d_st.0),
+                None => prefill_records.facts(&live, prefill_reported),
+                Some(_) => decode_records.facts(d_live, decode_reported),
             };
             // The counted decode's worker may have moved within the list.
             if let Some(first) = counted {
