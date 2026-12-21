@@ -1670,6 +1670,9 @@ impl PolicySpec {
         let mut plain = Vec::new();
         let reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
+        // Override variants displace a binding's profile after the base document checked its
+        // sent timing.
+        let overriding = matches!(purpose, BuildFor::Override);
         for (name, profile) in &self.profiles {
             let (built, by_key, asked) = check_profile(
                 name,
@@ -1677,7 +1680,7 @@ impl PolicySpec {
                 &self.view,
                 from,
                 &mut depth,
-                load_limit_reads_sent(self, name),
+                overriding || load_limit_reads_sent(self, name),
                 |settings| build.sent_under(settings),
             )?;
             let within = accounting_of(profile);
