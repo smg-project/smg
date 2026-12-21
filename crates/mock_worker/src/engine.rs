@@ -4786,6 +4786,33 @@ mod tests {
     }
 
     #[test]
+    fn default_mode_waiting_and_requeued_fully_cached_prompts_count_last_block() {
+        let p = step_params(None);
+        let full: Vec<u32> = (0..16).collect();
+        let mut st = warm_cache(&p, full.clone());
+        let (r, _rx) = req("queued-full", full, 1);
+        st.enqueue(r, &p);
+        assert_eq!(
+            st.snapshot(&p).num_waiting_uncached_tokens,
+            4,
+            "fully locally cached waiting prompt still recomputes its last block"
+        );
+        assert_eq!(st.step(&p).admitted[0].cached_tokens, 12);
+
+        let (rp, _rxp) = req("preempt-full", (1_000..1_015).collect(), 4);
+        st.enqueue(rp, &p);
+        deliver_step(&st.step(&p));
+        st.preempt_last(&p);
+        assert_eq!(
+            st.snapshot(&p).num_waiting_uncached_tokens,
+            4,
+            "fully locally cached requeued sequence still recomputes its last block"
+        );
+        let readmit = st.step(&p);
+        assert_pass_ms(&readmit, p.timing.prefill_pass_ms(4, 4), "requeued");
+    }
+
+    #[test]
     fn prefix_hit_step_governs_resumed_recompute_while_keeping_reported_cached_tokens() {
         let p = step_params(Some(16));
         let mut st = warm_cache(&p, (0..24).collect());
