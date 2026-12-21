@@ -1010,6 +1010,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                             let live = tokio::select! {
                                 biased;
                                 _ = &mut shutdown_rx => false,
+                                got = &mut place => {
+                                    opened = Some(got);
+                                    true
+                                }
                                 mut h = slots.lock() => match h.get_mut(key) {
                                     Some(Slot::Active(s)) if s.id == id => {
                                         s.streamless = true;
@@ -1023,6 +1027,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                             if !live {
                                 return;
                             }
+                        }
+                        if opened.is_none() && !shutdown_rx.is_terminated() {
                             opened = tokio::select! {
                                 biased;
                                 _ = &mut shutdown_rx => None,

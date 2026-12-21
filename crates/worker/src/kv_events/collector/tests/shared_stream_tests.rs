@@ -3615,3 +3615,366 @@ async fn a_replacement_joining_streamless_loads_only_wait_retires_inherited_wedg
     assert!(new1_v2.runtime_state().unwrap().engine_stalled());
     collector.stop().await;
 }
+
+#[derive(Clone, Debug)]
+struct GatedLoadsEngine {
+    inner: ScriptedEngine,
+    entered: Arc<parking_lot::Mutex<Option<oneshot::Sender<()>>>>,
+    release: Arc<parking_lot::Mutex<Option<oneshot::Receiver<()>>>>,
+}
+
+impl GatedLoadsEngine {
+    fn new() -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let engine = Self {
+            inner: ScriptedEngine::new(Script::Open),
+            entered: Arc::new(parking_lot::Mutex::new(Some(entered_tx))),
+            release: Arc::new(parking_lot::Mutex::new(Some(release_rx))),
+        };
+        (engine, entered_rx, release_tx)
+    }
+
+    fn rank(&self, base: &str, rank: usize) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connector(Arc::new(self.clone()))
+                .dp_config(rank, 4)
+                .build(),
+        )
+    }
+}
+
+#[async_trait]
+impl EngineConnection for GatedLoadsEngine {
+    fn carries_admin_calls(&self) -> bool {
+        false
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+        unserved()
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+        unserved()
+    }
+
+    async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+        unserved()
+    }
+
+    async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+        unserved()
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+        unserved()
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, Status> {
+        unserved()
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
+        unserved()
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        start_seq: u64,
+    ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+        self.inner.subscribe_kv_events(start_seq).await
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+        if let Some(tx) = self.entered.lock().take() {
+            let _ = tx.send(());
+        }
+        let rx = self.release.lock().take();
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+        Err(Status::unimplemented("no loads fallback"))
+    }
+}
+
+#[async_trait]
+impl EngineConnector for GatedLoadsEngine {
+    async fn connect_grpc(
+        &self,
+        _: &str,
+        _: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        Ok(Arc::new(self.clone()))
+    }
+
+    async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        Ok(Arc::new(self.clone()))
+    }
+
+    async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct CountingNullSink(Arc<AtomicUsize>);
+
+impl KvEventSink for CountingNullSink {
+    type Batch = KvEventBatch;
+    type Id = ();
+
+    fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+        BatchOutcome::Skipped
+    }
+
+    fn reconnected(&self, (): ()) {}
+
+    fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+
+    fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+        None
+    }
+
+    fn removed(&self, (): ()) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+
+    fn block_size(&self, _: &str) -> Option<u32> {
+        None
+    }
+
+    fn set_block_size(&self, _: &str, _: u32) {}
+}
+
+struct ToggleOpenHost {
+    loads_only: AtomicBool,
+    opens: AtomicUsize,
+    removed: Arc<AtomicUsize>,
+}
+
+impl ToggleOpenHost {
+    fn new(loads_only: bool) -> Self {
+        Self {
+            loads_only: AtomicBool::new(loads_only),
+            opens: AtomicUsize::new(0),
+            removed: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl KvEventHost for ToggleOpenHost {
+    type Sink = CountingNullSink;
+    type Ticket = ();
+
+    fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+    fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<CountingNullSink>> {
+        Some((Arc::new(CountingNullSink(Arc::clone(&self.removed))), ()))
+    }
+
+    fn open_stream(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> KvEventOpen<CountingNullSink> {
+        if self.loads_only.load(Ordering::Acquire) {
+            KvEventOpen::LoadsOnly
+        } else {
+            self.opens.fetch_add(1, Ordering::Release);
+            KvEventOpen::Feed((Arc::new(CountingNullSink(Arc::clone(&self.removed))), ()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn queued_place_colliding_with_loads_only_unimplemented_opens_early_and_stops() {
+    let base = "grpc://queued-place-early-open:9000";
+    let (engine, entered_rx, release_tx) = GatedLoadsEngine::new();
+    let host = Arc::new(ToggleOpenHost::new(true));
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let registry = Arc::new(WorkerRegistry::new());
+    collector.set_worker_registry(&registry);
+
+    let rank0 = engine.rank(base, 0);
+    registry.register(Arc::clone(&rank0)).expect("rank0");
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("loads-only fallback started")
+        .expect("entered sender alive");
+
+    let slot_guard = collector.worker_handles.lock().await;
+    let _ = collector
+        .freed_places
+        .send((Arc::from(UNKNOWN_MODEL_ID), Arc::default()));
+    wait_until("place future queued on slots lock", || {
+        Arc::strong_count(&collector.worker_handles) == 2
+    })
+    .await;
+
+    let _ = release_tx.send(());
+    wait_until("streamless transition queued behind place", || {
+        Arc::strong_count(&collector.worker_handles) == 3
+    })
+    .await;
+
+    host.loads_only.store(false, Ordering::Release);
+    drop(slot_guard);
+
+    tokio::time::timeout(Duration::from_secs(2), engine.inner.wait_calls(1))
+        .await
+        .expect(
+            "queued place must open live Feed during streamless transition without deadlocking",
+        );
+    assert_eq!(host.opens.load(Ordering::Acquire), 1);
+
+    tokio::time::timeout(Duration::from_secs(2), collector.stop())
+        .await
+        .expect("stop must not deadlock after early open");
+}
+
+#[tokio::test]
+async fn queued_place_still_refused_during_loads_only_unimplemented_enters_streamless_and_stops() {
+    use crate::health::liveness;
+
+    let base = "grpc://queued-place-still-refused:9000";
+    let (engine, entered_rx, release_tx) = GatedLoadsEngine::new();
+    let host = Arc::new(ToggleOpenHost::new(true));
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let registry = Arc::new(WorkerRegistry::new());
+    collector.set_worker_registry(&registry);
+
+    let rank0 = engine.rank(base, 0);
+    let old1 = engine.rank(base, 1);
+    registry.register(Arc::clone(&rank0)).expect("rank0");
+    registry.register(Arc::clone(&old1)).expect("old1");
+
+    let rt1 = old1.runtime_state().expect("old1 runtime");
+    liveness::on_load_report(
+        &old1,
+        Some(rt1.as_ref()),
+        0,
+        Some(Duration::from_secs(5)),
+        true,
+        None,
+    );
+    assert_eq!(old1.stall_reason(), Some(StallReason::Wedged));
+
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    collector
+        .on_worker_added(&old1, SubscriptionKind::Events)
+        .await;
+
+    let new1 = engine.rank(base, 1);
+    registry.register_or_replace(Arc::clone(&new1));
+    let new1_rt = new1.runtime_state().expect("new1 runtime");
+    assert_eq!(new1.stall_reason(), Some(StallReason::Wedged));
+    assert!(new1_rt.engine_stalled());
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("loads-only fallback started")
+        .expect("entered sender alive");
+
+    let slot_guard = collector.worker_handles.lock().await;
+    let _ = collector
+        .freed_places
+        .send((Arc::from(UNKNOWN_MODEL_ID), Arc::default()));
+    wait_until("place future queued on slots lock", || {
+        Arc::strong_count(&collector.worker_handles) == 2
+    })
+    .await;
+
+    let _ = release_tx.send(());
+    wait_until("streamless transition queued behind place", || {
+        Arc::strong_count(&collector.worker_handles) == 3
+    })
+    .await;
+
+    drop(slot_guard);
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        collector.on_worker_added(&new1, SubscriptionKind::Events),
+    )
+    .await
+    .expect("replacement join must not deadlock behind queued place");
+    liveness::on_load_poll(&new1, Some(new1_rt.as_ref()), 0);
+    assert_eq!(
+        new1.stall_reason(),
+        None,
+        "streamless transition after still-refused place must retire replacement wedge"
+    );
+    assert!(!new1_rt.engine_stalled());
+    assert_eq!(host.opens.load(Ordering::Acquire), 0);
+
+    tokio::time::timeout(Duration::from_secs(2), collector.stop())
+        .await
+        .expect("stop must not deadlock in streamless wait");
+}
+
+#[tokio::test]
+async fn stop_queued_behind_colliding_place_and_streamless_transition_cleans_up_early_open() {
+    use std::{future::Future, task::Context};
+
+    let base = "grpc://queued-place-stop-race:9000";
+    let (engine, entered_rx, release_tx) = GatedLoadsEngine::new();
+    let host = Arc::new(ToggleOpenHost::new(true));
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let registry = Arc::new(WorkerRegistry::new());
+    collector.set_worker_registry(&registry);
+
+    let rank0 = engine.rank(base, 0);
+    registry.register(Arc::clone(&rank0)).expect("rank0");
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("loads-only fallback started")
+        .expect("entered sender alive");
+
+    let slot_guard = collector.worker_handles.lock().await;
+    let _ = collector
+        .freed_places
+        .send((Arc::from(UNKNOWN_MODEL_ID), Arc::default()));
+    wait_until("place future queued on slots lock", || {
+        Arc::strong_count(&collector.worker_handles) == 2
+    })
+    .await;
+
+    let _ = release_tx.send(());
+    wait_until("streamless transition queued behind place", || {
+        Arc::strong_count(&collector.worker_handles) == 3
+    })
+    .await;
+
+    let mut stop = std::pin::pin!(collector.stop());
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    assert!(
+        Future::poll(stop.as_mut(), &mut cx).is_pending(),
+        "stop queues behind place and the streamless transition"
+    );
+
+    host.loads_only.store(false, Ordering::Release);
+    drop(slot_guard);
+
+    tokio::time::timeout(Duration::from_secs(2), stop)
+        .await
+        .expect("queued stop must not deadlock behind colliding place");
+    assert_eq!(
+        host.removed.load(Ordering::Acquire),
+        host.opens.load(Ordering::Acquire),
+        "early-opened Feed must be removed cleanly on stop"
+    );
+    assert_eq!(host.opens.load(Ordering::Acquire), 1);
+}
