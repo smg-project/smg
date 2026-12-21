@@ -2056,6 +2056,109 @@ async fn a_removed_worker_retires_its_owed_mark_after_b_fails_and_disappears_whi
 }
 
 #[tokio::test(start_paused = true)]
+async fn removal_completion_retires_only_the_removed_endpoint_and_keeps_unrelated_marks_for_discovery_passes(
+) {
+    use std::collections::{BTreeMap, HashMap};
+
+    use smg_service_discovery::DISCOVERY_ID_LABEL;
+    use smg_worker::identity::endpoint::Endpoint;
+
+    use crate::worker_host::DISCOVERY;
+
+    let (store, jobs, queue) = queue(true);
+    let url = "http://worker-a:8000";
+    let bare = "worker-a:8000";
+    let other = "http://other-worker:8000";
+    let maker = Registrant::provider(DISCOVERY, url).expect("discovery registrant");
+    let rank = |rank: u16| WorkerFacts {
+        key: rank_url(url, rank as usize),
+        engine: url.to_owned(),
+        models: vec!["served".to_owned()],
+        dp_rank: rank,
+        dp_size: 2,
+        drain_settle_secs: Some(0),
+        labels: BTreeMap::from([(DISCOVERY_ID_LABEL.to_owned(), "pod-a".to_owned())]),
+        ..WorkerFacts::default()
+    };
+    let row0 = jobs
+        .objects
+        .upsert(&store, rank(0), maker.clone())
+        .expect("rank 0");
+    let row1 = jobs.objects.upsert(&store, rank(1), maker).expect("rank 1");
+
+    assert!(jobs.owed.owe(url, Some("pod-a")));
+    assert!(jobs.owed.owe(other, Some("pod-other")));
+
+    let key_a = Endpoint::parse_with_rank(url).expect("url").0.key();
+    let key_other = Endpoint::parse_with_rank(other).expect("other").0.key();
+
+    let id0 = jobs.objects.object(row0.id()).expect("rank 0 object");
+    let rev0 = jobs.registry.get(&id0).expect("rank 0 worker").revision();
+    queue
+        .submit_and_wait(
+            WorkerJob::Remove {
+                url: bare.to_owned(),
+                expected_revisions: Some(HashMap::from([(id0.as_str().to_owned(), Some(rev0))])),
+                asker: WorkerJobAsker::Discovery,
+            },
+            WAIT,
+        )
+        .await
+        .expect("remove rank 0");
+
+    assert!(jobs.objects.object(row0.id()).is_none());
+    assert!(jobs.objects.object(row1.id()).is_some());
+    assert!(
+        jobs.owed.take_free(|_| true).is_empty(),
+        "held probe must not drop marks"
+    );
+    let remaining_after_rank0 = jobs.owed.take_free(|_| false);
+    assert!(
+        remaining_after_rank0.contains(&key_a),
+        "partial rank removal must preserve owed mark while rank 1 still stands"
+    );
+    assert!(
+        remaining_after_rank0.contains(&key_other),
+        "completion-time cleanup must not sweep unrelated endpoints during partial removal"
+    );
+
+    assert!(jobs.owed.owe(url, Some("pod-a")));
+    assert!(jobs.owed.owe(other, Some("pod-other")));
+
+    let id1 = jobs.objects.object(row1.id()).expect("rank 1 object");
+    let rev1 = jobs.registry.get(&id1).expect("rank 1 worker").revision();
+    queue
+        .submit_and_wait(
+            WorkerJob::Remove {
+                url: bare.to_owned(),
+                expected_revisions: Some(HashMap::from([(id1.as_str().to_owned(), Some(rev1))])),
+                asker: WorkerJobAsker::Discovery,
+            },
+            WAIT,
+        )
+        .await
+        .expect("remove rank 1");
+
+    assert!(jobs.objects.object(row1.id()).is_none());
+    let remaining_after_rank1 = jobs.owed.take_free(|_| false);
+    assert!(
+        !remaining_after_rank1.contains(&key_a),
+        "removing the last rank must retire the removed endpoint's mark on completion"
+    );
+    assert!(
+        remaining_after_rank1.contains(&key_other),
+        "completion-time cleanup must not sweep unrelated endpoints; full sweeps belong to passes"
+    );
+
+    assert!(jobs.owed.owe(other, Some("pod-other")));
+    jobs.owed.retain_standing(&jobs.objects);
+    assert!(
+        jobs.owed.take_free(|_| false).is_empty(),
+        "discovery pass full sweep must retire the unrelated stale mark"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cancelled_recovery_does_not_rearm_owed_when_the_stored_row_id_changes_mid_flight() {
     use std::sync::atomic::Ordering;
 

@@ -77,30 +77,59 @@ impl Owed {
         same
     }
 
-    /// Drops marks whose worker has no matching standing discovery row left in `objects`.
+    /// Drops marks with no matching discovery row, confirmed under the holder's turn.
     pub(super) fn retain_standing(&self, objects: &Objects<Members>) {
-        let mut marks = self.0.lock();
-        if marks.owed.is_empty() {
+        self.retain_in_scope(objects, None);
+    }
+
+    /// Drops `url`'s mark if no matching discovery row stands at its endpoint or ranks.
+    pub(super) fn retain_standing_for(&self, objects: &Objects<Members>, url: &str) {
+        self.retain_in_scope(objects, Some(url));
+    }
+
+    fn retain_in_scope(&self, objects: &Objects<Members>, only: Option<&str>) {
+        let (wanted, engines) = match only {
+            None => (self.0.lock().owed.keys().cloned().collect(), None),
+            Some(url) => {
+                let Ok((ep, rank)) = Endpoint::parse_with_rank(url) else {
+                    return;
+                };
+                let key = ep.key();
+                if !self.0.lock().owed.contains_key(&key) {
+                    return;
+                }
+                let s = url.trim();
+                let raw = rank.and_then(|_| s.rsplit_once('@')).map_or(s, |(b, _)| b);
+                let mut addrs: Vec<String> = if ep.is_ipc() {
+                    vec![ep.lookup_form(), raw.to_owned(), s.to_owned()]
+                } else {
+                    ["http://", "https://", "grpc://", "grpcs://", "tcp://", ""]
+                        .into_iter()
+                        .map(|p| format!("{p}{}", key.as_str()))
+                        .chain([raw.to_owned()])
+                        .collect()
+                };
+                addrs.sort_unstable();
+                addrs.dedup();
+                (HashSet::from([key]), Some(addrs))
+            }
+        };
+        if wanted.is_empty() {
             return;
         }
-        let mut live: HashMap<EndpointKey, Vec<Option<String>>> = HashMap::new();
-        for (id, worker) in objects.registry().get_all_with_ids() {
-            let Ok((endpoint, _)) = Endpoint::parse_with_rank(worker.url()) else {
-                continue;
-            };
-            let key = endpoint.key();
-            if marks.owed.contains_key(&key)
-                && objects.remainder(&id).is_some_and(|row| {
-                    matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
-                })
-            {
-                let found = worker.metadata().spec.labels.get(DISCOVERY_ID_LABEL);
-                live.entry(key).or_default().push(found.cloned());
+        let visit = |live: &mut HashMap<EndpointKey, Vec<Option<String>>>, w: &dyn Worker| {
+            if let Ok((ep, _)) = Endpoint::parse_with_rank(w.url()) {
+                let key = ep.key();
+                if wanted.contains(&key) {
+                    let id = w.metadata().spec.labels.get(DISCOVERY_ID_LABEL).cloned();
+                    live.entry(key).or_default().push(id);
+                }
             }
-        }
-        marks.owed.retain(|key, (_, owed)| {
-            live.get(key)
-                .is_some_and(|ids| owed.is_none() || ids.contains(owed))
+        };
+        objects.with_discovery_workers(engines.as_deref(), HashMap::new(), visit, |live| {
+            self.0.lock().owed.retain(|k, (_, o)| {
+                !wanted.contains(k) || live.get(k).is_some_and(|i| o.is_none() || i.contains(o))
+            });
         });
     }
 

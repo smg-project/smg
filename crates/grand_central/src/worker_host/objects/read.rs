@@ -112,6 +112,36 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows
+    /// (`None`: all; `Some`: those under `engines` and their ranks) after dropping `held`.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn with_discovery_workers<T>(
+        &self,
+        engines: Option<&[String]>,
+        mut acc: T,
+        mut visit: impl FnMut(&mut T, &dyn Worker),
+        after: impl FnOnce(T),
+    ) {
+        let _turn = self.turn.lock();
+        let held = self.held.read();
+        let mut emit = |l: &Laid| {
+            use crate::store::Registrant::Provider;
+            if matches!(&l.remainder.maker, Provider(b) if b.provider() == super::DISCOVERY) {
+                visit(&mut acc, l.object.as_ref());
+            }
+        };
+        match engines {
+            None => held.rows.values().for_each(emit),
+            Some(addrs) => addrs
+                .iter()
+                .flat_map(|a| held.ranks.get(a).into_iter().flatten())
+                .filter_map(|&(_, r)| held.objects.get(&r))
+                .for_each(|(_, l)| emit(l)),
+        }
+        drop(held);
+        after(acc);
+    }
+
     /// `read` runs under the entries' lock and in no turn: it must not ask the holder. It is handed
     /// the instant only where the object stands in the status last dated ([`Self::date_status`]);
     /// the object can move behind this read, so `read` tells the instant only beside what that

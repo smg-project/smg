@@ -175,19 +175,19 @@ fn an_owed_mark_is_retired_once_its_last_matching_row_is_gone_and_kept_while_dra
     };
 
     let rev0 = rev_of(row0.id());
-    assert!(objects.drain_row(&store, row0.id(), rev0));
-    let _ = host.workers();
-    assert!(
-        host.owed().0.lock().owed.contains_key(&key),
-        "mark must stay while removal is pending (draining)"
-    );
-
-    let rev0 = rev_of(row0.id());
     assert!(objects.remove(&store, row0.id(), rev0).is_some());
     let _ = host.workers();
     assert!(
         host.owed().0.lock().owed.contains_key(&key),
         "mark must stay while another rank of the same instance still stands"
+    );
+
+    let rev1 = rev_of(row1.id());
+    assert!(objects.drain_row(&store, row1.id(), rev1));
+    let _ = host.workers();
+    assert!(
+        host.owed().0.lock().owed.contains_key(&key),
+        "mark must stay while sole remaining rank is draining"
     );
 
     let rev1 = rev_of(row1.id());
@@ -215,4 +215,86 @@ fn an_owed_mark_is_retired_once_its_last_matching_row_is_gone_and_kept_while_dra
     );
     let rev_b = rev_of(row_b.id());
     assert!(objects.remove(&store, row_b.id(), rev_b).is_some());
+}
+
+#[test]
+fn retain_standing_waits_for_in_flight_replacement_before_pruning_mark() {
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use crate::store::MembershipChange;
+
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    let objects = workers.holder();
+    let maker = Registrant::provider(DISCOVERY, URL).expect("discovery registrant");
+    let facts = |incarnation: u64, model: &str| WorkerFacts {
+        key: URL.to_owned(),
+        engine: URL.to_owned(),
+        incarnation,
+        models: vec![model.to_owned()],
+        dp_size: 1,
+        labels: BTreeMap::from([(DISCOVERY_ID_LABEL.to_owned(), "pod-a".to_owned())]),
+        ..WorkerFacts::default()
+    };
+    let initial = objects
+        .upsert(&store, facts(0, "m1"), maker.clone())
+        .expect("initial row");
+    let reg_id = objects.object(initial.id()).expect("initial object");
+    let host = Host::new(Arc::clone(&objects), None);
+    let key = Endpoint::parse_with_rank(URL).expect("valid url").0.key();
+    assert!(host.owed().owe(URL, Some("pod-a")));
+
+    let staged = objects.lock_staged_for_test();
+    let store_rep = Arc::clone(&store);
+    let objects_rep = Arc::clone(&objects);
+    let maker_rep = maker;
+    let replace = thread::spawn(move || objects_rep.upsert(&store_rep, facts(1, "m2"), maker_rep));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while objects.remainder(&reg_id).is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "replacement did not enter the held.leave..replace window"
+        );
+        thread::yield_now();
+    }
+    assert!(
+        objects.registry().get(&reg_id).is_some(),
+        "old registry entry still stands during replacement hand-off"
+    );
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let owed_sweep = host.owed();
+    let objects_sweep = Arc::clone(&objects);
+    let sweep = thread::spawn(move || {
+        let _ = started_tx.send(());
+        owed_sweep.retain_standing(&objects_sweep);
+        let _ = done_tx.send(());
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sweep thread must start");
+    let finished_mid_replacement = done_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+
+    drop(staged);
+    let replaced = replace.join().expect("replacement thread");
+    assert!(
+        matches!(replaced, Some(MembershipChange::Replaced { .. })),
+        "expected Replaced write, got {replaced:?}"
+    );
+    sweep.join().expect("sweep thread");
+
+    assert!(
+        host.owed().0.lock().owed.contains_key(&key),
+        "in-flight model replacement preserving discovery id must not lose owed refresh mark"
+    );
+    assert!(
+        !finished_mid_replacement,
+        "retain_standing must wait for the holder's mutation lock during replacement"
+    );
 }

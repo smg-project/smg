@@ -473,7 +473,7 @@ impl JobHost for Jobs {
                 self.removal
                     .wait_for_completion(run, &label, self.removal_wait)
                     .await
-                    .inspect(|_| self.owed.retain_standing(&self.objects))
+                    .inspect(|_| self.owed.retain_standing_for(&self.objects, url))
             }
             WorkerJob::RefreshLabels { url, .. } => {
                 let mut ids = self.found_here_ids(url);
