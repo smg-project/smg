@@ -404,6 +404,7 @@ pub struct EngineParams {
     pub kv_capacity_tokens: u64,
     pub decode_reference_tokens: Option<u64>,
     pub block_size: u32,
+    pub prefix_hit_step: Option<u32>,
     pub prefix_cache: bool,
     pub prefill_first: bool,
     pub prefill_plan_ahead: bool,
@@ -476,6 +477,7 @@ impl Default for EngineParams {
             kv_capacity_tokens: 524_288,
             decode_reference_tokens: None,
             block_size: 16,
+            prefix_hit_step: None,
             prefix_cache: true,
             prefill_first: false,
             prefill_plan_ahead: false,
@@ -553,6 +555,7 @@ struct EngineShared {
     kv_replay: Mutex<VecDeque<Arc<common::KvEventBatch>>>,
     prefix_cache: bool,
     block_size: u32,
+    prefix_hit_step: Option<u32>,
     kv_cache_groups: Vec<KvCacheGroup>,
     global_l3: bool,
     name: String,
@@ -841,24 +844,43 @@ fn apply_mirror(mirror: &mut KeyMap<u8>, cleared: bool, evicted: &[u64], inserte
     mirror.extend(inserted.iter().copied());
 }
 
-fn restorable_blocks(
-    keys: &[u64],
-    cached_blocks: usize,
+fn hit_step_blocks(block_size: u32, prefix_hit_step: Option<u32>) -> usize {
+    let bs = block_size.max(1);
+    prefix_hit_step.map_or(1, |step| (step / bs).max(1) as usize)
+}
+
+fn align_hit_blocks(blocks: usize, block_size: u32, prefix_hit_step: Option<u32>) -> usize {
+    let step = hit_step_blocks(block_size, prefix_hit_step);
+    (blocks / step) * step
+}
+
+fn reuse_blocks(
+    local: usize,
+    restorable: usize,
     prompt_len: u32,
-    p: &EngineParams,
-) -> usize {
+    block_size: u32,
+    prefix_hit_step: Option<u32>,
+) -> (usize, usize) {
+    let bs = block_size.max(1);
+    let total = local + restorable;
+    let usable = if total > 0 && (total as u64) * u64::from(bs) >= u64::from(prompt_len) {
+        total - 1
+    } else {
+        total
+    };
+    let reused = align_hit_blocks(usable, bs, prefix_hit_step);
+    let cached = local.min(reused);
+    (cached, reused - cached)
+}
+
+fn l3_match_prefix(keys: &[u64], local: usize, p: &EngineParams) -> usize {
     if !(p.prefix_cache && p.global_l3_blocks > 0) {
         return 0;
     }
-    let held = global_l3()
+    global_l3()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .match_prefix(&keys[cached_blocks..]);
-    if held > 0 && (cached_blocks + held) as u32 * p.block_size.max(1) >= prompt_len {
-        held - 1
-    } else {
-        held
-    }
+        .match_prefix(&keys[local..])
 }
 
 pub(crate) fn fleet_engines() -> Vec<Engine> {
@@ -956,6 +978,7 @@ impl Engine {
             kv_replay: Mutex::new(VecDeque::new()),
             prefix_cache: params.prefix_cache,
             block_size: params.block_size,
+            prefix_hit_step: params.prefix_hit_step,
             kv_cache_groups: params.kv_cache_groups.clone(),
             global_l3: params.prefix_cache && params.global_l3_blocks > 0,
             name,
@@ -1287,19 +1310,22 @@ impl Engine {
         let bs = self.shared.block_size.max(1);
         let keys = prompt_blocks(token_ids, bs as usize).0;
         let local = self.match_prefix(&keys);
-        let mut matched = local as u32;
-        let mut restored = if self.shared.global_l3 {
-            let l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
-            l3.match_prefix(&keys[local..]) as u32
+        let restorable = if self.shared.global_l3 {
+            global_l3()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .match_prefix(&keys[local..])
         } else {
             0
         };
-        let prompt_len = token_ids.len() as u32;
-        if restored > 0 && (matched + restored) * bs >= prompt_len {
-            restored -= 1;
-        } else if matched > 0 && matched * bs >= prompt_len {
-            matched -= 1;
-        }
+        let (matched, restored) = reuse_blocks(
+            local,
+            restorable,
+            token_ids.len() as u32,
+            bs,
+            self.shared.prefix_hit_step,
+        );
+        let (matched, restored) = (matched as u32, restored as u32);
         CacheTruth {
             cached_tokens: (matched + restored) * bs,
             cached_blocks: matched + restored,
@@ -1736,12 +1762,8 @@ fn handle_msg(
                     )
                 };
                 let best_hit = fleet_best.max(own_best);
-                let best = if params.global_l3_blocks > 0 {
-                    let l3 = global_l3().lock().unwrap_or_else(|p| p.into_inner());
-                    best_hit + l3.match_prefix(&keys[best_hit..])
-                } else {
-                    best_hit
-                };
+                let best = best_hit + l3_match_prefix(&keys, best_hit, params);
+                let best = align_hit_blocks(best, params.block_size, params.prefix_hit_step);
                 (best as u32 * params.block_size).min(req.prompt_token_ids.len() as u32)
             } else {
                 0
@@ -2201,6 +2223,21 @@ impl SchedulerState {
         self.enqueue_with_oracle(req, None, (keys, rolling_hash), p, oracle_tokens);
     }
 
+    fn match_reusable(&self, keys: &[u64], prompt_len: u32, p: &EngineParams) -> (usize, usize) {
+        if !p.prefix_cache {
+            return (0, 0);
+        }
+        let local = self.pool.match_prefix(keys, p);
+        let restorable = l3_match_prefix(keys, local, p);
+        reuse_blocks(
+            local,
+            restorable,
+            prompt_len,
+            p.block_size,
+            p.prefix_hit_step,
+        )
+    }
+
     fn enqueue_with_oracle(
         &mut self,
         req: NewRequest,
@@ -2211,12 +2248,7 @@ impl SchedulerState {
     ) {
         let prompt_tokens = req.prompt_token_ids.len() as u32;
         let (keys, rolling_hash) = blocks;
-        let cached_blocks = if p.prefix_cache {
-            self.pool.match_prefix(&keys, p)
-        } else {
-            0
-        };
-        let restored_blocks = restorable_blocks(&keys, cached_blocks, prompt_tokens, p);
+        let (cached_blocks, restored_blocks) = self.match_reusable(&keys, prompt_tokens, p);
         let cached = ((cached_blocks + restored_blocks) as u32 * p.block_size).min(prompt_tokens);
         *self
             .held_ids
@@ -2408,25 +2440,7 @@ impl SchedulerState {
                 break;
             }
             let prompt_len = front.req.prompt_token_ids.len() as u32;
-            let mut cached_blocks = if p.prefix_cache {
-                self.pool.match_prefix(&front.keys, p)
-            } else {
-                0
-            };
-            let mut restored_blocks = if p.prefix_cache && p.global_l3_blocks > 0 {
-                global_l3()
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .match_prefix(&front.keys[cached_blocks..])
-            } else {
-                0
-            };
-            // A fully cached prompt still recomputes its last block.
-            if restored_blocks > 0 && (cached_blocks + restored_blocks) as u32 * bs >= prompt_len {
-                restored_blocks -= 1;
-            } else if cached_blocks > 0 && cached_blocks as u32 * bs >= prompt_len {
-                cached_blocks -= 1;
-            }
+            let (cached_blocks, restored_blocks) = self.match_reusable(&front.keys, prompt_len, p);
             let cached = cached_blocks as u32 * bs;
             let restored = restored_blocks as u32 * bs;
             let remaining = prompt_len - cached;
@@ -2741,12 +2755,7 @@ impl SchedulerState {
             p.block_size.max(1) as usize,
         );
         let len = seq.len() as u32;
-        let cached_blocks = if p.prefix_cache {
-            self.pool.match_prefix(&keys, p)
-        } else {
-            0
-        };
-        let restored_blocks = restorable_blocks(&keys, cached_blocks, len, p);
+        let (cached_blocks, restored_blocks) = self.match_reusable(&keys, len, p);
         let cached = ((cached_blocks + restored_blocks) as u32 * p.block_size).min(len);
         self.waiting.push_front(WaitingReq {
             req: NewRequest {
@@ -4629,6 +4638,236 @@ mod tests {
             }
         }
         assert!(saw_cached, "second request should report cached tokens");
+    }
+
+    fn step_params(step: Option<u32>) -> EngineParams {
+        EngineParams {
+            block_size: 4,
+            prefix_hit_step: step,
+            ..Default::default()
+        }
+    }
+
+    fn deliver_step(step: &Step) {
+        for (tx, ev) in &step.sends {
+            let _ = tx.send(ev.clone());
+        }
+    }
+
+    fn warm_cache(p: &EngineParams, prompt: Vec<u32>) -> SchedulerState {
+        let mut st = SchedulerState::new();
+        let (r, _rx) = req("warm", prompt, 1);
+        st.enqueue(r, p);
+        while !st.is_idle() {
+            deliver_step(&st.step(p));
+        }
+        st
+    }
+
+    fn assert_pass_ms(step: &Step, want_ms: f64, label: &str) {
+        let got = step.duration.as_secs_f64() * 1000.0;
+        assert!((got - want_ms).abs() < 1e-3, "{label}: {got} vs {want_ms}");
+    }
+
+    #[test]
+    fn prefix_hit_step_rounds_reused_prefix_prefill_and_waiting_work() {
+        let base: Vec<u32> = (0..32).collect();
+        let p = step_params(Some(16));
+        let mut st = warm_cache(&p, base.clone());
+        let sub: Vec<u32> = (0..12).chain(1_000..1_008).collect();
+        let six: Vec<u32> = (0..24).chain(2_000..2_008).collect();
+        for (id, prompt, want_c, want_u) in [("sub", sub, 0, 20), ("six", six.clone(), 16, 16)] {
+            let (r, mut rx) = req(id, prompt, 1);
+            st.enqueue(r, &p);
+            assert_eq!(st.snapshot(&p).num_waiting_uncached_tokens, want_u as i32);
+            let s = st.step(&p);
+            assert_eq!(s.admitted[0].cached_tokens, want_c, "{id}");
+            assert_pass_ms(&s, p.timing.prefill_pass_ms(want_u, want_u), id);
+            deliver_step(&s);
+            let ev = rx.try_recv().unwrap();
+            assert!(matches!(ev, GenEvent::Token { cached_tokens, .. } if cached_tokens == want_c));
+        }
+        for opt in [None, Some(4)] {
+            let pe = step_params(opt);
+            let mut ste = warm_cache(&pe, base.clone());
+            let (rq, _rx) = req("q", six.clone(), 1);
+            ste.enqueue(rq, &pe);
+            assert_eq!(ste.snapshot(&pe).num_waiting_uncached_tokens, 8);
+            assert_eq!(ste.step(&pe).admitted[0].cached_tokens, 24, "step={opt:?}");
+        }
+    }
+
+    #[test]
+    fn prefix_hit_step_recomputes_tail_without_duplicate_events_or_pool_double_count() {
+        let p = step_params(Some(16));
+        let (mut st, mut evs, mut mir) = (SchedulerState::new(), BTreeSet::new(), BTreeSet::new());
+        let (r1, _rx1) = req("first", (0..32).collect(), 1);
+        st.enqueue(r1, &p);
+        apply_step_cache(&st.step(&p), &mut evs, &mut mir);
+        let second: Vec<u32> = (0..24).chain(3_000..3_008).collect();
+        let keys2 = prompt_blocks(&second, 4).0;
+        let (r2, _rx2) = req("second", second, 2);
+        st.enqueue(r2, &p);
+        let s2 = st.step(&p);
+        assert_eq!(s2.admitted[0].cached_tokens, 16);
+        let stored = stored_events(s2.batch.as_ref().expect("tail stored"));
+        assert_eq!(stored.len(), 1);
+        let hashes: Vec<u64> = stored[0]
+            .blocks
+            .iter()
+            .map(|b| b.block_hash as u64)
+            .collect();
+        assert_eq!(hashes, vec![keys2[6], keys2[7]]);
+        assert_eq!(stored[0].parent_block_hash, Some(keys2[5] as i64));
+        assert!(stored[0].blocks.iter().all(|b| b.block_size == 4));
+        assert_eq!(st.running[0].held, keys2);
+        assert_eq!((st.pool.refs[&keys2[4]], st.pool.refs[&keys2[5]]), (1, 1));
+        apply_step_cache(&s2, &mut evs, &mut mir);
+        verify_pool(&st, &p, "running");
+        assert_cache_views_match(&st, &evs, &mir, "running");
+        apply_step_cache(&st.step(&p), &mut evs, &mut mir);
+        assert!(st.is_idle());
+        verify_pool(&st, &p, "done");
+        assert_cache_views_match(&st, &evs, &mir, "done");
+    }
+
+    #[test]
+    fn prefix_hit_step_applies_to_combined_local_and_shared_tier_prefix() {
+        let mut p = step_params(Some(16));
+        (p.global_l3_blocks, p.global_l3_ms_per_token) = (1024, 0.01);
+        let local = step_params(Some(16));
+        let seed_l3 = |tokens: Vec<u32>| {
+            let mut s = SchedulerState::new();
+            let (r, _rx) = req("l3", tokens, 1);
+            s.enqueue(r, &p);
+            let step = s.step(&p);
+            publish_to_global_l3(&p, &step.inserted, step.restored_tokens);
+        };
+        let full: Vec<u32> = (97_001..97_041).collect();
+        seed_l3(full[..24].to_vec());
+        let mut st = warm_cache(&local, full[..8].to_vec());
+        let (r1, _rx1) = req("combine", full.clone(), 1);
+        st.enqueue(r1, &p);
+        assert_eq!(st.snapshot(&p).num_waiting_uncached_tokens, 24);
+        let s1 = st.step(&p);
+        let a1 = &s1.admitted[0];
+        assert_eq!(
+            (a1.cached_tokens, a1.restored_tokens, s1.restored_tokens),
+            (16, 8, 8)
+        );
+        assert_pass_ms(&s1, p.timing.prefill_pass_ms(24, 24) + 0.08, "combine");
+
+        let mut st5 = warm_cache(&local, full[..20].to_vec());
+        let (r2, _rx2) = req("no-waste", full, 1);
+        st5.enqueue(r2, &p);
+        let a2 = &st5.step(&p).admitted[0];
+        assert_eq!((a2.cached_tokens, a2.restored_tokens), (16, 0));
+
+        let short: Vec<u32> = (97_101..97_133).collect();
+        seed_l3(short[..12].to_vec());
+        let mut st0 = SchedulerState::new();
+        let (r3, _rx3) = req("sub-l3", short, 1);
+        st0.enqueue(r3, &p);
+        let a3 = &st0.step(&p).admitted[0];
+        assert_eq!((a3.cached_tokens, a3.restored_tokens), (0, 0));
+    }
+
+    #[test]
+    fn prefix_hit_step_combines_with_the_last_block_rule() {
+        let p = step_params(Some(16));
+        let base: Vec<u32> = (0..32).collect();
+        let mut st = warm_cache(&p, base.clone());
+        for (len, want_c, want_u) in [(16, 0, 16), (17, 16, 1), (28, 16, 12), (32, 16, 16)] {
+            let (r, _rx) = req("probe", base[..len].to_vec(), 1);
+            st.enqueue(r, &p);
+            assert_eq!(st.snapshot(&p).num_waiting_uncached_tokens, want_u);
+            assert_eq!(st.step(&p).admitted[0].cached_tokens, want_c, "len={len}");
+        }
+    }
+
+    #[test]
+    fn prefix_hit_step_governs_resumed_recompute_while_keeping_reported_cached_tokens() {
+        let p = step_params(Some(16));
+        let mut st = warm_cache(&p, (0..24).collect());
+        let hit: Vec<u32> = (0..24).chain(4_000..4_004).collect();
+        for (id, prompt, pre, want_u, want_c) in [
+            ("hit", hit, 1, 13, 16),
+            ("cold", (5_000..5_024).collect(), 2, 10, 0),
+        ] {
+            let (r, mut rx) = req(id, prompt, 4);
+            st.enqueue(r, &p);
+            for _ in 0..pre {
+                deliver_step(&st.step(&p));
+            }
+            st.preempt_last(&p);
+            assert_eq!(st.snapshot(&p).num_waiting_uncached_tokens, want_u as i32);
+            let readmit = st.step(&p);
+            assert!(readmit.admitted.is_empty(), "{id}");
+            assert_pass_ms(&readmit, p.timing.prefill_pass_ms(want_u, want_u), id);
+            deliver_step(&readmit);
+            while !st.is_idle() {
+                deliver_step(&st.step(&p));
+            }
+            let (mut toks, mut done) = (0u32, None);
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    GenEvent::Token { cached_tokens, .. } => {
+                        assert_eq!(cached_tokens, want_c, "{id}");
+                        toks += 1;
+                    }
+                    GenEvent::Done {
+                        cached_tokens,
+                        completion_tokens,
+                        ..
+                    } => {
+                        assert_eq!(completion_tokens, 4, "{id}");
+                        done = Some(cached_tokens);
+                    }
+                }
+            }
+            assert_eq!((toks, done), (4, Some(want_c)), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prefix_hit_step_aligns_cache_truth_and_arrival_oracle() {
+        let engine = Engine::spawn(step_params(Some(16)));
+        let run_one = |id: &'static str, prompt: Vec<u32>| {
+            let mut rx = submit(&engine, id, prompt);
+            async move {
+                while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                {
+                    if matches!(ev, GenEvent::Done { .. }) {
+                        break;
+                    }
+                }
+            }
+        };
+        let base: Vec<u32> = (98_001..98_025).collect();
+        run_one("step-oracle-warm", base.clone()).await;
+        let six: Vec<u32> = base.iter().copied().chain(98_100..98_104).collect();
+        let three: Vec<u32> = base[..12].iter().copied().chain(98_200..98_204).collect();
+        for (prompt, want_t, want_b) in [(&six[..], 16, 4), (&base[..16], 0, 0), (&three[..], 0, 0)]
+        {
+            let t = engine.cached_tokens_for(prompt);
+            assert_eq!(
+                (t.cached_tokens, t.cached_blocks, t.block_size),
+                (want_t, want_b, 4)
+            );
+        }
+        for (id, prompt, want) in [
+            ("step-oracle-six", six, 16),
+            ("step-oracle-three", three, 0),
+        ] {
+            run_one(id, prompt).await;
+            let rec = records_since(0, usize::MAX)
+                .into_iter()
+                .find(|r| r.request_id == id)
+                .unwrap();
+            assert_eq!((rec.cached_tokens, rec.oracle_tokens), (want, want), "{id}");
+        }
     }
 
     #[test]
@@ -8651,8 +8890,9 @@ mod tests {
                         (prompt_tokens, cached_tokens)
                     }
                 };
+                let step = p.prefix_hit_step.unwrap_or(bs);
                 let lim = if p.prefix_cache && pt > 0 {
-                    ((pt - 1) / bs) * bs
+                    ((pt - 1) / step) * step
                 } else {
                     0
                 };
@@ -8663,8 +8903,8 @@ mod tests {
                     self.id
                 );
                 assert!(
-                    ct % bs == 0 && ct <= lim,
-                    "{ctx}: cached_tokens {ct} out of range (bs={bs}, max={lim}) for {}",
+                    ct % step == 0 && ct <= lim,
+                    "{ctx}: cached_tokens {ct} out of range (step={step}, max={lim}) for {}",
                     self.id
                 );
                 assert!(
@@ -9375,6 +9615,50 @@ mod tests {
                 assert_eq!(a, b, "{name} seed={seed}: non-deterministic trace");
             }
         }
+    }
+
+    #[test]
+    fn scheduler_invariants_hold_with_prefix_hit_step() {
+        let check = |name, p: &EngineParams, shape, want| {
+            let cov = (0..200u64).fold(0u16, |c, s| c | run_prop(name, s, p, shape).1);
+            assert_eq!(cov & want, want, "{name}: {cov:#b} missing {want:#b}");
+        };
+        let mut roomy = base_params(4, 512, 64, 8);
+        roomy.prefix_hit_step = Some(16);
+        check("step_roomy", &roomy, (32, 10, 600), COV_CACHED);
+
+        let mut tiny = base_params(4, 20, 5, 4);
+        tiny.prefix_hit_step = Some(8);
+        let (pr, sh) = (COV_CACHED | COV_PREEMPT | COV_REMOVED, (16, 10, 600));
+        for (name, pf, isl) in [
+            ("step_tiny", false, true),
+            ("step_pf", true, true),
+            ("step_no_isl", false, false),
+        ] {
+            let mut p = tiny.clone();
+            (p.prefill_first, p.reserve_full_isl) = (pf, isl);
+            check(name, &p, sh, pr);
+        }
+        let mut hybrid = tiny.clone();
+        hybrid.kv_capacity_tokens = 24;
+        let grp = |k: &str, w| KvCacheGroup {
+            kind: k.into(),
+            sliding_window: w,
+        };
+        hybrid.kv_cache_groups = vec![
+            grp("sliding_window", 8),
+            KvCacheGroup::full_attention(),
+            grp("mamba", 0),
+        ];
+        check(
+            "step_hybrid",
+            &hybrid,
+            (16, 8, 600),
+            COV_CACHED | COV_REMOVED,
+        );
+        tiny.kv_capacity_tokens = 8;
+        let over = COV_OVER_CAP | COV_PREEMPT | COV_CACHED;
+        check("step_oversized", &tiny, (24, 10, 800), over);
     }
 
     #[tokio::test(start_paused = true)]
