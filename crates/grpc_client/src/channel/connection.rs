@@ -13,7 +13,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -69,9 +69,11 @@ pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 pub(super) const KV_EVENT_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 pub(super) const KV_EVENT_CONNECTION_WINDOW: u32 = 1536 * 1024 * 1024;
 pub(super) const KV_MIN_FRAME_BYTES: usize = 5;
+pub(super) const KV_WINDOWS: (u32, u32) = (KV_EVENT_STREAM_WINDOW, KV_EVENT_CONNECTION_WINDOW);
 
 /// It sizes h2's small-DATA-frame budget, which is half of this window.
 pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
+pub(super) const STD_WINDOWS: (u32, u32) = (STREAM_WINDOW, CONNECTION_WINDOW);
 
 // A stream window of 1-byte DATA frames costs `STREAM_WINDOW * 255` budget units; room for four
 // keeps a few stalled streams from tearing down the connection.
@@ -104,9 +106,19 @@ pub(super) struct Connection {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
+    pub(super) last_rx: Mutex<Option<Instant>>,
+    retire: tokio::sync::Notify,
 }
 
 impl End {
+    pub(super) fn note_rx(&self) {
+        *super::unpoison(&self.last_rx) = Some(Instant::now());
+    }
+
+    pub(super) fn retire(&self) {
+        self.keep_alive_timed_out.store(true, Ordering::Release);
+        self.retire.notify_one();
+    }
     /// The error a call reports for `error`, an h2 fault on this connection.
     /// A fault with a frame reason (a GOAWAY, a stream reset, a protocol
     /// error) is h2's own error, so tonic picks the gRPC code from the
@@ -209,6 +221,16 @@ impl DialFailure {
         })
     }
 
+    pub(super) fn replay_of(error: &(dyn std::error::Error + 'static)) -> Self {
+        Self::of(error).cloned().unwrap_or_else(|| {
+            let text = error.to_string();
+            Self {
+                with_peer: text.clone(),
+                without_peer: text,
+            }
+        })
+    }
+
     pub(super) fn without_peer(&self) -> &str {
         &self.without_peer
     }
@@ -228,8 +250,7 @@ pub(super) async fn connect(
     origin: &Uri,
     dial_deadline: crate::RequestDeadline,
     tls: Option<&TlsDial>,
-    stream_window: u32,
-    connection_window: u32,
+    windows: (u32, u32),
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -258,18 +279,11 @@ pub(super) async fn connect(
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(
-                stream,
-                peer,
-                Some(deadline),
-                stream_window,
-                connection_window,
-            )
-            .await
+            connect_io(stream, peer, Some(deadline), windows).await
         })
         .await;
     }
-    connect_io(socket, peer, None, stream_window, connection_window).await
+    connect_io(socket, peer, None, windows).await
 }
 
 async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
@@ -315,13 +329,12 @@ pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
     verify_by: Option<Instant>,
-    stream_window: u32,
-    connection_window: u32,
+    windows: (u32, u32),
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (requests, mut driver) = open(io, stream_window, connection_window).await?;
+    let (requests, mut driver) = open(io, windows.0, windows.1).await?;
     let mut pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
@@ -343,6 +356,7 @@ where
         }
     }
     let end = Arc::new(End::default());
+    end.note_rx();
     let ended = Arc::clone(&end);
     #[expect(
         clippy::disallowed_methods,
@@ -427,11 +441,15 @@ where
 {
     let mut connection = pin!(connection);
     let mut clock = pin!(sleep(interval));
+    let mut retired = pin!(end.retire.notified());
     loop {
         // A timer takes its waker again at every poll, so the clock is asked under its own waker
         // and again only once that waker was woken.
         let mut armed: Option<Arc<ClockWaker>> = None;
         let ended = poll_fn(|cx| {
+            if retired.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Some(Ok(())));
+            }
             if armed
                 .as_ref()
                 .is_some_and(|waker| !waker.task.will_wake(cx.waker()))
@@ -460,13 +478,17 @@ where
         })
         .await;
         if let Some(ended) = ended {
+            if end.keep_alive_timed_out.load(Ordering::Acquire) {
+                return Err("connection retired".into());
+            }
             return ended.map_err(Into::into);
         }
         pings.send_ping(Ping::opaque())?;
         clock.as_mut().reset(Instant::now() + timeout);
         tokio::select! {
+            () = &mut retired => return Err("connection retired".into()),
             ended = &mut connection => return ended.map_err(Into::into),
-            pong = poll_fn(|cx| pings.poll_pong(cx)) => { pong?; }
+            pong = poll_fn(|cx| pings.poll_pong(cx)) => { pong?; end.note_rx(); }
             () = &mut clock => {
                 end.keep_alive_timed_out.store(true, Ordering::Release);
                 return Err(format!("no pong within {timeout:?}").into());

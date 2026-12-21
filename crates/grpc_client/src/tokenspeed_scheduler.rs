@@ -91,9 +91,7 @@ impl TokenSpeedSchedulerClient {
 
     crate::impl_get_tokenizer!();
     crate::impl_admin_ops!();
-    crate::impl_subscribe_kv_events!(
-        tokenspeed_proto::token_speed_scheduler_client::TokenSpeedSchedulerClient<Channel>
-    );
+    crate::impl_subscribe_kv_events!();
 
     pub fn build_generate_request_from_chat(
         request_id: String,

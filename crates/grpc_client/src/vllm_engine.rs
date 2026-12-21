@@ -81,7 +81,7 @@ impl VllmEngineClient {
 
     crate::impl_admin_ops!();
     crate::impl_get_tokenizer!();
-    crate::impl_subscribe_kv_events!(proto::vllm_engine_client::VllmEngineClient<Channel>);
+    crate::impl_subscribe_kv_events!();
 
     /// Get load metrics from the vLLM engine.
     pub async fn get_loads(

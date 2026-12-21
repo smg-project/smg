@@ -16,9 +16,9 @@ use smg_grpc_client::{
     common_proto::{self as common, kv_cache_event},
     vllm_proto as proto, VllmEngineClient,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-use tonic::{transport::Server, Request, Response, Status};
+use tonic::{codegen::http, transport::Server, Request, Response, Status};
 
 const CHUNK_BLOCKS: usize = 2_048;
 const BLOCK_SIZE: usize = 1_152;
@@ -389,4 +389,95 @@ async fn subscribe_kv_events_falls_back_to_primary_on_sibling_refused_stream() {
     assert_eq!(health.len(), 1);
     assert_eq!(kv.len(), 1);
     assert_eq!(kv[0], health[0]);
+}
+
+#[tokio::test]
+async fn subscribe_kv_events_fails_over_to_primary_from_applied_cursor_after_sibling_drop() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (primary_tx, primary_rx) =
+        mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(2);
+    let engine = SnapshotEngine {
+        chunk: Arc::new(common::KvEventBatch {
+            sequence_number: 11,
+            ..Default::default()
+        }),
+        seen: Arc::default(),
+        health_peers: Arc::default(),
+        kv_peers: Arc::default(),
+    };
+    let seen = Arc::clone(&engine.seen);
+    let health_peers = Arc::clone(&engine.health_peers);
+    let kv_peers = Arc::clone(&engine.kv_peers);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "mock server for one test; lives until the test process exits"
+    )]
+    tokio::spawn(
+        Server::builder()
+            .add_service(proto::vllm_engine_server::VllmEngineServer::new(engine))
+            .serve_with_incoming(ReceiverStream::new(primary_rx)),
+    );
+    let (got_first_tx, got_first_rx) = oneshot::channel::<()>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "mock listener for one test; lives until the test process exits"
+    )]
+    tokio::spawn(async move {
+        let (primary_io, _) = listener.accept().await.unwrap();
+        let _ = primary_tx.send(Ok(primary_io)).await;
+        let (sibling_io, _) = listener.accept().await.unwrap();
+        let mut conn = h2::server::handshake(sibling_io).await.unwrap();
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let mut send = respond.send_response(resp, false).unwrap();
+        let batch = common::KvEventBatch {
+            sequence_number: 10,
+            ..Default::default()
+        };
+        let mut payload = Vec::new();
+        batch.encode(&mut payload).unwrap();
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.push(0);
+        frame.extend_from_slice(&(u32::try_from(payload.len()).unwrap()).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        send.send_data(frame.into(), false).unwrap();
+        tokio::select! {
+            _ = conn.accept() => {}
+            _ = got_first_rx => {}
+        }
+        drop(send);
+        drop(conn);
+    });
+
+    let client = VllmEngineClient::connect(&endpoint).await.unwrap();
+    assert!(client.health_check().await.unwrap().healthy);
+
+    let mut stream = client.subscribe_kv_events(0).await.unwrap();
+    let first = stream.message().await.unwrap().unwrap();
+    assert_eq!(first.sequence_number, 10);
+    let _ = got_first_tx.send(());
+    let end = stream.message().await.expect(
+        "sibling-only drop with healthy primary must not surface connection error to worker liveness",
+    );
+    assert!(end.is_none());
+
+    let mut resumed = client
+        .subscribe_kv_events(first.sequence_number)
+        .await
+        .unwrap();
+    let second = resumed.message().await.unwrap().unwrap();
+    assert_eq!(second.sequence_number, 11);
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].start_sequence_number, 10);
+    assert_eq!(kv_peers.lock().unwrap()[0], health_peers.lock().unwrap()[0]);
 }

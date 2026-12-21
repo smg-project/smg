@@ -97,7 +97,7 @@ impl TrtllmServiceClient {
         Ok(response.into_inner())
     }
 
-    crate::impl_subscribe_kv_events!(proto::trtllm_service_client::TrtllmServiceClient<Channel>);
+    crate::impl_subscribe_kv_events!();
 
     /// Build a TensorRT-LLM GenerateRequest from OpenAI ChatCompletionRequest.
     #[expect(

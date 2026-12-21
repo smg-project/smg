@@ -174,7 +174,7 @@ pub(crate) use impl_admin_ops;
 pub const KV_EVENT_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 macro_rules! impl_subscribe_kv_events {
-    ($proto_client:path) => {
+    () => {
         /// Subscribe to KV cache events from the backend.
         pub async fn subscribe_kv_events(
             &self,
@@ -224,13 +224,12 @@ macro_rules! impl_subscribe_kv_events {
             request: $crate::common_proto::SubscribeKvEventsRequest,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
             self.channel
-                .subscribe_kv_with_fallback(|ch| async move {
-                    let mut client = <$proto_client>::new(ch)
+                .subscribe_kv_with_fallback(Self::MODEL_INFO_PATH, |ch| async move {
+                    let mut client = Self::from_channel(ch, self.trace_injector.clone())
+                        .client
                         .max_decoding_message_size($crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
-                    Ok(client
-                        .subscribe_kv_events(tonic::Request::new(request))
-                        .await?
-                        .into_inner())
+                    let req = tonic::Request::new(request);
+                    Ok(client.subscribe_kv_events(req).await?.into_inner())
                 })
                 .await
         }
@@ -377,6 +376,8 @@ macro_rules! impl_engine_client_basics {
             }
         }
 
+        const MODEL_INFO_PATH: &'static str = concat!("/", $service, "/GetModelInfo");
+
         /// The client's own channel, the one its generated stub rides; a request sent as body
         /// frames drives it directly.
         pub fn channel(&self) -> &$crate::channel::Channel {
@@ -430,7 +431,7 @@ macro_rules! impl_engine_client_basics {
         }
 
         pub async fn get_model_info(&self) -> Result<$proto::GetModelInfoResponse, tonic::Status> {
-            tracing::debug!("Requesting model info");
+            tracing::debug!(path = Self::MODEL_INFO_PATH, "Requesting model info");
             let request = tonic::Request::new($proto::GetModelInfoRequest {});
             let mut client = self.client.clone();
             let response = client.get_model_info(request).await?;
