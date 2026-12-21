@@ -685,17 +685,21 @@ fn render_into<S: PromptSink>(
     Ok(sink)
 }
 
-/// Base capacity from message content lengths, BOS, user-turn tokens, and prefix.
+/// Charges user-turn overhead per message to cover chat history without role
+/// scans; tool schemas, reasoning, and developer headings grow on demand.
 fn base_span_capacity(messages: &[Value], add_bos: bool, prefix_reserve: usize) -> (usize, usize) {
     const USER_TURN_CONTROLS: usize = 3;
     const USER_TURN_BYTES: usize =
         USER_SP_TOKEN.len() + ASSISTANT_SP_TOKEN.len() + THINKING_END_TOKEN.len();
-    let content_bytes: usize = messages
-        .iter()
-        .map(|m| text(m, "content").len() + USER_TURN_BYTES)
-        .sum();
-    let bytes = prefix_reserve + usize::from(add_bos) * BOS_TOKEN.len() + content_bytes;
-    let controls = usize::from(add_bos) + messages.len() * USER_TURN_CONTROLS;
+    let content_bytes = messages.iter().fold(0usize, |acc, m| {
+        acc.saturating_add(text(m, "content").len())
+            .saturating_add(USER_TURN_BYTES)
+    });
+    let bytes = prefix_reserve
+        .saturating_add(usize::from(add_bos) * BOS_TOKEN.len())
+        .saturating_add(content_bytes);
+    let controls =
+        usize::from(add_bos).saturating_add(messages.len().saturating_mul(USER_TURN_CONTROLS));
     (bytes, controls)
 }
 
@@ -751,7 +755,6 @@ pub(crate) mod tests {
     use super::{
         super::deepseek_common::{
             kept_prompt_scratch_capacity, object_arguments_render_one_parameter_per_key_through,
-            ASSISTANT_SP_TOKEN, USER_SP_TOKEN,
         },
         *,
     };
@@ -949,13 +952,67 @@ pub(crate) mod tests {
                 let full_lbl = format!("rich_full mode={mode:?} drop={drop_thinking}");
                 let s = assert_spans_match_flatten(&full_lbl, &rich, mode, p, 32);
                 assert_eq!(s.controls()[0], 0..BOS_TOKEN.len(), "{full_lbl}");
-                let last = s.controls().last().expect("trailing EOS");
+                let last = s
+                    .controls()
+                    .last()
+                    .unwrap_or_else(|| panic!("{full_lbl}: trailing EOS"));
                 assert_eq!(&s.text()[last.clone()], EOS_TOKEN, "{full_lbl}");
                 assert_eq!(last.end, s.text().len(), "{full_lbl}");
                 let gen_lbl = format!("rich_gen mode={mode:?} drop={drop_thinking}");
                 assert_spans_match_flatten(&gen_lbl, &rich[..6], mode, p, 16);
             }
         }
+    }
+
+    #[test]
+    fn render_spans_reserves_prefix_capacity_without_realloc() {
+        let msgs = [user("Hello")];
+        let mut spans =
+            render_spans(&msgs, ThinkingMode::Chat, &EncodeParams::default(), 32).unwrap();
+        let rendered_len = spans.text().len();
+        let prefix = "p".repeat(32);
+        spans.push_str(&prefix);
+        let text = spans.into_text();
+        assert_eq!(text.len(), rendered_len + 32);
+        assert_eq!(
+            text.capacity(),
+            rendered_len + 32,
+            "assistant_prefix append must fit inside prefix_reserve without realloc"
+        );
+    }
+
+    #[test]
+    fn render_spans_base_capacity_is_non_zero_and_saturates_hostile_prefix() {
+        let msgs = [user("Hello")];
+        let default_p = EncodeParams::default();
+        let expected_len = BOS_TOKEN.len()
+            + USER_SP_TOKEN.len()
+            + "Hello".len()
+            + ASSISTANT_SP_TOKEN.len()
+            + THINKING_END_TOKEN.len();
+        assert_eq!(base_span_capacity(&msgs, true, 0), (expected_len, 4));
+        let spans = render_spans(&msgs, ThinkingMode::Chat, &default_p, 0).unwrap();
+        let text = spans.into_text();
+        assert_eq!(text.len(), expected_len);
+        assert_eq!(
+            text.capacity(),
+            expected_len,
+            "1-turn render must allocate exact base capacity, not grow from zero"
+        );
+
+        let hostile_reserve = usize::MAX - 1;
+        assert_eq!(
+            base_span_capacity(&msgs, true, hostile_reserve),
+            (usize::MAX, 4)
+        );
+        let saturated = assert_spans_match_flatten(
+            "hostile_prefix_reserve",
+            &msgs,
+            ThinkingMode::Chat,
+            default_p,
+            hostile_reserve,
+        );
+        assert_eq!(saturated.text().len(), expected_len);
     }
 
     #[test]
