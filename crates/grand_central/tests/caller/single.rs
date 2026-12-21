@@ -527,3 +527,44 @@ fn a_request_is_placed_over_the_generation_that_stands() {
         "the worker that joined takes its turn"
     );
 }
+
+#[test]
+fn example_host_lends_routing_summaries_for_every_role() {
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder, model_card::ModelCard,
+        test_support::no_health_check, worker::WorkerType,
+    };
+
+    let typed = |kind: WorkerType, name: &str| -> Arc<dyn Worker> {
+        let worker = Arc::new(
+            <BasicWorkerBuilder>::new(format!("http://{name}:8000"))
+                .model(ModelCard::new(MODEL))
+                .worker_type(kind)
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker
+    };
+    let fleet = [
+        typed(WorkerType::Regular, "ex-reg"),
+        typed(WorkerType::Prefill, "ex-pre"),
+        typed(WorkerType::Decode, "ex-dec"),
+        typed(WorkerType::Encode, "ex-enc"),
+    ];
+    let (program, _loads, _task) = under(PolicySettings::RoundRobin, &fleet, served);
+    assert_eq!(program.serve(&PLAIN).status, 200);
+    let counts: Vec<usize> = fleet
+        .iter()
+        .map(|w| {
+            w.runtime_state()
+                .expect("basic worker runtime")
+                .live_routing_summary_count()
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        vec![1, 1, 1, 1],
+        "each role list built by Lists::cut must carry a routing summary"
+    );
+}

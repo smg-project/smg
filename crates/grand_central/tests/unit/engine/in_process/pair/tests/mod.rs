@@ -401,7 +401,12 @@ impl Host {
         decodes: Arc<[Arc<dyn Worker>]>,
     ) -> Self {
         let engine = InProcess::new(spec);
-        let lists = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+        let lists = [&prefills, &decodes].map(|list| {
+            PublishedList::with_summary(
+                Arc::clone(list),
+                smg_worker::runtime::PoolRoutingSummary::from_workers(list),
+            )
+        });
         Self {
             engine,
             heard,
@@ -583,9 +588,15 @@ fn stating(prefills: usize, decodes: usize, stated: impl Fn(usize, usize) -> Fix
     let mut host = Host::of(prefills, decodes);
     let said = |side: usize, list: &Arc<[Arc<dyn Worker>]>| {
         let mut places = 0..;
-        PublishedList::with_facts(Arc::clone(list), |_| {
-            stated(side, places.next().expect("a place"))
-        })
+        let facts = list
+            .iter()
+            .map(|_| stated(side, places.next().expect("a place")))
+            .collect();
+        PublishedList::stating_with_summary(
+            Arc::clone(list),
+            facts,
+            smg_worker::runtime::PoolRoutingSummary::from_workers(list),
+        )
     };
     host.lists = [said(0, &host.prefills), said(1, &host.decodes)];
     host

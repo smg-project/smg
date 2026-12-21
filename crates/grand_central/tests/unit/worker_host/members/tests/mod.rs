@@ -14,7 +14,6 @@ use std::{
 use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     registry::WorkerRegistry,
-    runtime::published_word,
     test_support::{count_worker_reads, ready_worker},
 };
 
@@ -519,9 +518,7 @@ fn the_first_lend_after_a_membership_change_asks_no_worker_and_takes_no_runtime_
             let members = engine.members_of(lent);
             let records = members.records(engine.standing_spec(), engine.clock());
             let asked = Arc::new(AtomicUsize::new(0));
-            let behind = |worker| count_worker_reads(Arc::clone(worker), Arc::clone(&asked));
-            let counted: Vec<Arc<dyn Worker>> = lent.workers.iter().map(behind).collect();
-            let stands = records.stands(&counted, published_word());
+            let stands = records.stands();
             let summary = lent.summary();
             let summed = summary.map(|summary| (summary.len(), summary.all_available()));
             let said = (asked.load(Ordering::Relaxed), stands, summed);

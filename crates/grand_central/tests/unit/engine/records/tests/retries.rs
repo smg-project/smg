@@ -324,7 +324,7 @@ fn a_retry_at_rest_under_the_rotation_writes_no_record() {
     for size in [3, DRAW_FROM - 1, DRAW_FROM, 4 * DRAW_FROM] {
         let (spec, clock) = (applied("round_robin"), DecisionClock::new());
         let workers = fleet(size);
-        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let pool = pool_records(&workers, &spec, &clock);
         let (tried, cx) = ([WorkerId::from_address(&url(1))], Constraints::default());
         let retried = || {
             let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
@@ -509,7 +509,7 @@ fn under_the_draws_floor_the_turn_is_asked_under_rotations_alone() {
     for (name, spec, size, records) in cases {
         let clock = DecisionClock::new();
         let workers = fleet(size);
-        let pool = PoolRecords::new(&workers, spec, &clock);
+        let pool = pool_records(&workers, spec, &clock);
         let (tried, cx) = ([WorkerId::from_address(&url(1))], Constraints::default());
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         let mut facts = RequestFacts {
@@ -546,11 +546,11 @@ fn the_list_says_which_retries_take_the_form_for_one() {
     ];
     for (size, moved, cx, turns) in cases {
         let workers = fleet(size);
-        let pool = PoolRecords::new(&workers, &rotation, &clock);
+        let pool = pool_records(&workers, &rotation, &clock);
         if moved {
             assert!(workers[0].set_overloaded(true));
         }
-        let said = pool.turns_a_retry(rotation.engine(), &workers, cx);
+        let said = pool.turns_a_retry(rotation.engine(), cx);
         assert_eq!(said, turns, "{size} workers, a worker moved: {moved}");
     }
     let others = [
@@ -561,8 +561,8 @@ fn the_list_says_which_retries_take_the_form_for_one() {
     for other in &others {
         for size in [under, DRAW_FROM, 4 * DRAW_FROM] {
             let workers = fleet(size);
-            let pool = PoolRecords::new(&workers, other, &clock);
-            let said = pool.turns_a_retry(other.engine(), &workers, &free);
+            let pool = pool_records(&workers, other, &clock);
+            let said = pool.turns_a_retry(other.engine(), &free);
             assert!(!said, "{size} workers");
         }
     }

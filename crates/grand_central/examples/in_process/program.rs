@@ -22,6 +22,7 @@ use smg_worker::{
     identity::basic::Worker,
     load::{inflight::WorkerLoadGuard, state::LoadReceiver},
     registry::{Generation, WorkerRegistry},
+    runtime::PoolRoutingSummary,
     worker::WorkerType,
 };
 
@@ -213,15 +214,21 @@ impl Lists {
                 prefills.iter().map(|_| member),
             );
             let classed = (0..prefills.len()).map(|place| ends.prefill_class(place));
+            let with_facts = |workers: Arc<[Arc<dyn Worker>]>| {
+                let facts = workers.iter().map(facts_of).collect();
+                let summary = PoolRoutingSummary::from_workers(&workers);
+                PublishedList::stating_with_summary(workers, facts, summary)
+            };
+            let encode_summary = PoolRoutingSummary::from_workers(&encoders);
             Cut {
                 classes: PartnerClasses::number(decodes.len(), partners),
                 encoder_facts: ends.encoder_facts(encoders.iter().map(|_| &offer)),
                 prefill_classes: classed.collect(),
                 ring: Ring::of(self.members.iter().map(|worker| worker.url())),
-                single: PublishedList::with_facts(of(WorkerType::Regular), facts_of),
-                prefill: PublishedList::with_facts(prefills, facts_of),
-                decode: PublishedList::with_facts(decodes, facts_of),
-                encode: PublishedList::new(encoders),
+                single: with_facts(of(WorkerType::Regular)),
+                prefill: with_facts(prefills),
+                decode: with_facts(decodes),
+                encode: PublishedList::with_summary(encoders, encode_summary),
             }
         })
     }

@@ -707,6 +707,15 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
             .expect("first generation holds summary"),
         &summary,
     ));
+    let tracks = |members: &PoolMembers, gen: u64| {
+        let records = members.records(engine.standing_spec(), engine.clock());
+        assert!(records.stands(), "generation {gen}: every worker available");
+        assert!(workers[0].set_overloaded(true));
+        assert!(!records.stands(), "generation {gen}: a worker overloaded");
+        assert!(workers[0].set_overloaded(false));
+        assert!(records.stands(), "generation {gen}: the worker recovered");
+    };
+    tracks(first, 1);
 
     // Apply 8 reloads (past the 4 inline RoutingSummaries slots) on the unchanged list.
     for gen in 2..=9u64 {
@@ -722,6 +731,7 @@ fn repeated_spec_reloads_on_unchanged_list_reuse_one_summary_per_worker() {
                 .expect("reloaded generation reuses one summary"),
             &summary,
         ));
+        tracks(members, gen);
     }
 
     for rt in &runtimes {
@@ -749,29 +759,19 @@ fn a_list_published_with_a_summary_stands_with_no_worker_asked() {
     let engine = engine();
     let members = engine.members_of(list.lent());
     let records = members.records(engine.standing_spec(), engine.clock());
-    let (asked, counted) = counted(&workers);
-    let stands = || {
-        let word = published_word();
-        records.stands(&counted, word) && records.stood(word)
-    };
+    let (asked, _counted) = counted(&workers);
 
-    assert!(stands(), "every worker available");
+    assert!(records.stands(), "every worker available");
     assert_eq!(asked.load(Ordering::Relaxed), 0, "the first question");
 
     let (another, before) = (of_another_pool(), published_word());
     assert!(another.set_overloaded(true));
-    let moved = published_word();
-    assert!(moved > before, "the word moved");
-    assert!(records.stood(moved), "not yet asked under the moved word");
-    assert!(stands(), "a worker of another pool overloaded");
+    assert!(published_word() > before, "the word moved");
+    assert!(records.stands(), "a worker of another pool overloaded");
     assert!(workers[63].set_overloaded(true));
-    assert!(
-        !records.stood(published_word()),
-        "`stood` reads the summary too"
-    );
-    assert!(!stands(), "a worker of the list overloaded");
+    assert!(!records.stands(), "a worker of the list overloaded");
     assert!(workers[63].set_overloaded(false));
-    assert!(stands(), "the worker recovered");
+    assert!(records.stands(), "the worker recovered");
     assert_eq!(
         asked.load(Ordering::Relaxed),
         0,
@@ -780,40 +780,19 @@ fn a_list_published_with_a_summary_stands_with_no_worker_asked() {
 }
 
 #[test]
-fn a_list_published_with_no_summary_asks_every_worker_once_a_word() {
+fn a_list_published_with_no_summary_never_stands_and_asks_no_worker() {
     let workers: Arc<[Arc<dyn Worker>]> = (0..64).map(regular).collect();
     let list = PublishedList::new(Arc::clone(&workers));
     let engine = engine();
     let members = engine.members_of(list.lent());
     let records = members.records(engine.standing_spec(), engine.clock());
-    let (asked, counted) = counted(&workers);
+    let (asked, _counted) = counted(&workers);
 
-    let word = published_word();
     assert!(
-        !records.stood(word),
-        "no answer is kept before the first question"
+        !records.stands(),
+        "a nonempty list with no summary never stands"
     );
-    assert!(records.stands(&counted, word), "every worker available");
-    assert_eq!(asked.load(Ordering::Relaxed), 64, "the first question");
-    assert!(records.stands(&counted, word) && records.stood(word));
-    assert_eq!(
-        asked.load(Ordering::Relaxed),
-        64,
-        "the answer kept under the word"
-    );
-
-    assert!(of_another_pool().set_overloaded(true));
-    let moved = published_word();
-    assert!(
-        !records.stood(moved),
-        "the kept answer is of the word before"
-    );
-    assert!(records.stands(&counted, moved), "every worker available");
-    assert_eq!(
-        asked.load(Ordering::Relaxed),
-        128,
-        "a question under a moved word"
-    );
+    assert_eq!(asked.load(Ordering::Relaxed), 0, "no worker asked");
 }
 
 #[test]
@@ -838,16 +817,14 @@ fn a_summary_in_flight_answers_no_and_keeps_no_answer() {
     let members = engine.members_of(list.lent());
     let records = members.records(engine.standing_spec(), engine.clock());
 
-    let word = published_word();
-    assert!(!records.stands(&workers, word), "an attachment is pending");
-    assert!(!records.stood(word), "no answer is kept");
+    assert!(!records.stands(), "an attachment is pending");
     lands.send(()).expect("the holder waits");
     holder.join().expect("the holder ended");
-    assert!(records.stands(&workers, word), "the attachment landed");
+    assert!(records.stands(), "the attachment landed");
 }
 
 #[test]
-fn a_list_of_a_hosts_own_workers_asks_them_though_published_with_a_summary() {
+fn a_list_of_a_hosts_own_workers_never_stands_though_published_with_a_summary() {
     let inner: Vec<Arc<dyn Worker>> = (0..4).map(regular).collect();
     let states: Vec<_> = inner
         .iter()
@@ -860,14 +837,9 @@ fn a_list_of_a_hosts_own_workers_asks_them_though_published_with_a_summary() {
     let engine = engine();
     let members = engine.members_of(list.lent());
     let records = members.records(engine.standing_spec(), engine.clock());
-    let word = published_word();
     assert!(
-        !records.stands(&workers, word),
+        !records.stands(),
         "an object of the host's type publishes no state"
-    );
-    assert!(
-        !records.stood(word),
-        "nor does the answer kept under the word say so"
     );
 }
 

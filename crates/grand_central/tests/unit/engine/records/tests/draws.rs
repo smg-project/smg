@@ -257,7 +257,7 @@ fn a_draw_that_keeps_nobody_widens_to_every_record() {
 fn a_pick_of_two_draws_under_the_floor_only_over_a_list_that_stands() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
     let decided = |workers: &Vec<Arc<dyn Worker>>| {
-        let pool = PoolRecords::new(workers, &spec, &clock);
+        let pool = pool_records(workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         decide(
             spec.engine(),
@@ -295,7 +295,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     facts.now_micros = live.now_micros();
 
     let seven = fleet(7);
-    let pool = PoolRecords::new(&seven, &spec, &clock);
+    let pool = pool_records(&seven, &spec, &clock);
     let unsaid = pool.facts(&live, false);
     assert!(engine.drawn_for(&facts, &unsaid, pool.len()).is_none());
     let whole = decide(engine, &pool, &seven, &live, &mut single(), &cx);
@@ -303,7 +303,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     assert_eq!(whole.pick().expect("a pick").targets.len(), 2);
 
     let eight = fleet(8);
-    let pool = PoolRecords::new(&eight, &spec, &clock);
+    let pool = pool_records(&eight, &spec, &clock);
     let unsaid = pool.facts(&live, false);
     let drawn = engine.drawn_for(&facts, &unsaid, pool.len());
     let written = Cell::new(0);
@@ -360,7 +360,7 @@ fn a_request_that_refuses_a_row_is_the_whole_pass_under_the_floor_to_the_seed() 
         let workers = fleet(size);
         let ids: Vec<WorkerId> = (0..2).map(|at| WorkerId::from_address(&url(at))).collect();
         let decided = |spec: &AppliedSpec, facts: RequestFacts<'_>, cx: &Constraints<'_>| {
-            let pool = PoolRecords::new(&workers, spec, &clock);
+            let pool = pool_records(&workers, spec, &clock);
             let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
             let mut facts = facts;
             decide(spec.engine(), &pool, &workers, &live, &mut facts, cx)
@@ -446,7 +446,7 @@ fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() 
     let ((alone, mixed), clock) = (pair_alone_and_beside(), DecisionClock::new());
     let decided = |spec: &AppliedSpec, model: &'static str, size: usize| {
         let workers = fleet(size);
-        let pool = PoolRecords::new(&workers, spec, &clock);
+        let pool = pool_records(&workers, spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         let mut facts = RequestFacts { model, ..single() };
         let cx = Constraints::default();

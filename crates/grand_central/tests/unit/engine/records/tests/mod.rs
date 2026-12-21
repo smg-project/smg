@@ -58,6 +58,18 @@ fn fleet(workers: usize) -> Vec<Arc<dyn Worker>> {
         .collect()
 }
 
+fn pool_records(
+    workers: &[Arc<dyn Worker>],
+    spec: &AppliedSpec,
+    clock: &DecisionClock,
+) -> PoolRecords {
+    let mut records = PoolRecords::new(workers, spec, clock);
+    if let Some(summary) = PoolRoutingSummary::from_workers(workers) {
+        records.set_summary(&summary);
+    }
+    records
+}
+
 fn applied_of(mut document: PolicySpec) -> AppliedSpec {
     document.generation = 1;
     AppliedSpec::validate(&document).expect("the document validates")
@@ -234,9 +246,9 @@ fn the_manual_preset_rests_its_rows_under_a_rule_that_assigns_at_random() {
     let mut rows = Vec::new();
     let mut read = |document: PolicySpec| {
         let spec = applied_of(document);
-        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let pool = pool_records(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), || pool.stands());
         let (written, _) = pool.write(&workers, &live, &mut rows);
         written[1].in_flight
     };
@@ -263,12 +275,12 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     let clock = DecisionClock::new();
     let workers = fleet(4);
     let lists = [&workers[..], &workers[1..]];
-    let pools = lists.map(|list| PoolRecords::new(list, &spec, &clock));
+    let pools = lists.map(|list| pool_records(list, &spec, &clock));
     workers[2].increment_load();
     let mut rows = Vec::new();
     let mut read = |at: usize| {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(stands_of(&spec), |word| pools[at].stands(lists[at], word));
+            .rested_where(stands_of(&spec), || pools[at].stands());
         let (written, _) = pools[at].write(lists[at], &live, &mut rows);
         let routable = written.iter().filter(|row| row.health.routable());
         let in_flight = written.iter().map(|row| row.in_flight);
@@ -279,20 +291,17 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     assert_eq!([read(0), read(1)], [(3, 1), (2, 1)], "every object is read");
     assert!(workers[3].set_overloaded(false));
     assert_eq!([read(0), read(1)], [(4, 0), (3, 0)], "both lists stand");
-    assert!(workers[0].set_overloaded(true));
-    assert!(workers[0].set_overloaded(false));
-    let claim = pools[0].asking.lock();
-    assert_eq!(read(0), (4, 1));
-    drop(claim);
-    assert_eq!(read(0), (4, 0));
+    let unrelated = ready_worker("http://other-pool:8000", MODEL);
+    assert!(unrelated.set_overloaded(true));
+    assert_eq!([read(0), read(1)], [(4, 0), (3, 0)]);
     let unpublished = <BasicWorkerBuilder>::new(url(4))
         .health_config(no_health_check())
         .build();
     let mixed: [Arc<dyn Worker>; 2] = [Arc::clone(&workers[2]), Arc::new(unpublished)];
-    let pool = PoolRecords::new(&mixed, &spec, &clock);
+    let pool = pool_records(&mixed, &spec, &clock);
     for _ in 0..2 {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(stands_of(&spec), |word| pool.stands(&mixed, word));
+            .rested_where(stands_of(&spec), || pool.stands());
         let (written, _) = pool.write(&mixed, &live, &mut rows);
         assert_eq!(written[0].in_flight, 1);
     }
@@ -302,9 +311,9 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     }
     keyed.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinLoad;
     for spec in [applied("least_load"), applied_of(keyed)] {
-        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let pool = pool_records(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), || pool.stands());
         let (written, _) = pool.write(&workers, &live, &mut rows);
         assert_eq!(written[2].in_flight, 1);
     }
@@ -317,9 +326,9 @@ fn a_document_whose_picker_reads_no_count_rests_its_rows() {
     workers[1].increment_load();
     let mut rows = Vec::new();
     let mut read = |spec: AppliedSpec| {
-        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let pool = pool_records(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), || pool.stands());
         let (written, _) = pool.write(&workers, &live, &mut rows);
         written[1].in_flight
     };
@@ -342,9 +351,9 @@ fn the_hash_ring_with_no_load_bound_rests_its_rows() {
     workers[1].increment_load();
     let mut rows = Vec::new();
     let mut read = |spec: AppliedSpec| {
-        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let pool = pool_records(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), || pool.stands());
         let (written, _) = pool.write(&workers, &live, &mut rows);
         written[1].in_flight
     };
@@ -389,9 +398,9 @@ fn bucket_rests_its_rows() {
     workers[1].increment_load();
     let mut rows = Vec::new();
     let mut read = |spec: AppliedSpec| {
-        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let pool = pool_records(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), || pool.stands());
         let (written, _) = pool.write(&workers, &live, &mut rows);
         written[1].in_flight
     };

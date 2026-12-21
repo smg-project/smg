@@ -23,7 +23,7 @@ use crate::{
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::{ConnectionMode, Worker, WorkerMetadata},
+        basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
         error::WorkerResult,
     },
@@ -31,7 +31,7 @@ use crate::{
     model_card::ModelCard,
     registry,
     registry::Generation,
-    runtime::WorkerRuntime,
+    runtime::{StallReason, WorkerRuntime},
     worker::{
         EngineDial, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerLoadResponse,
         WorkerStatus, WorkerType,
@@ -314,6 +314,78 @@ mod tests {
             let stub = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a stub");
             let port = stub.local_addr().expect("the stub's address").port();
             assert!(!ports.contains(&port), "a stub drew the held port {port}");
+        }
+    }
+
+    #[test]
+    fn wrapped_worker_forwards_overload_and_stall_vetoes_in_all_modes() {
+        use std::sync::{atomic::AtomicUsize, Arc};
+
+        use super::{count_worker_reads, counting_url_reads, ready_worker, without_runtime_state};
+        use crate::runtime::StallReason;
+
+        let make = |mode: &str| {
+            let inner = ready_worker("http://wrap-veto:8000", "m");
+            let wrapped = match mode {
+                "without_runtime_state" => without_runtime_state(Arc::clone(&inner)),
+                "counting_url_reads" => {
+                    counting_url_reads(Arc::clone(&inner), Arc::new(AtomicUsize::new(0)))
+                }
+                "count_worker_reads" => {
+                    count_worker_reads(Arc::clone(&inner), Arc::new(AtomicUsize::new(0)))
+                }
+                other => panic!("unexpected mode {other}"),
+            };
+            (inner, wrapped)
+        };
+
+        for mode in [
+            "without_runtime_state",
+            "counting_url_reads",
+            "count_worker_reads",
+        ] {
+            let (inner, wrapped) = make(mode);
+            assert!(wrapped.is_available(), "{mode}: starts available");
+            assert!(!wrapped.is_overloaded(), "{mode}: starts not overloaded");
+            assert_eq!(wrapped.stall_reason(), None, "{mode}: starts with no stall");
+
+            assert!(inner.set_overloaded(true));
+            assert!(wrapped.is_overloaded(), "{mode}: sees inner overload");
+            assert!(
+                !wrapped.is_available(),
+                "{mode}: unavailable while overloaded"
+            );
+            assert!(
+                wrapped.routing_state().overloaded,
+                "{mode}: routing_state sees overload"
+            );
+            assert!(
+                wrapped.set_overloaded(false),
+                "{mode}: setter clears overload"
+            );
+            assert!(!inner.is_overloaded(), "{mode}: inner cleared");
+            assert!(
+                wrapped.is_available(),
+                "{mode}: available after clearing overload"
+            );
+
+            assert!(
+                wrapped.set_stall(Some(StallReason::Wedged)),
+                "{mode}: setter sets stall"
+            );
+            assert_eq!(inner.stall_reason(), Some(StallReason::Wedged));
+            assert_eq!(wrapped.stall_reason(), Some(StallReason::Wedged));
+            assert!(!wrapped.is_available(), "{mode}: unavailable while stalled");
+            assert!(
+                wrapped.routing_state().stalled,
+                "{mode}: routing_state sees stall"
+            );
+            assert!(inner.set_stall(None));
+            assert_eq!(wrapped.stall_reason(), None, "{mode}: stall cleared");
+            assert!(
+                wrapped.is_available(),
+                "{mode}: available after clearing stall"
+            );
         }
     }
 }
@@ -668,6 +740,10 @@ impl EngineConnector for ScriptedConnector {
     }
 }
 
+/// Test wrapper in three modes: [`without_runtime_state`] (hides `runtime_state`, field-by-field
+/// `routing_state`, `published_available` false), [`counting_url_reads`] (delegates `runtime_state`
+/// and counts `url` calls), and [`count_worker_reads`] (delegates and counts `routing_state`,
+/// `published_available`, and `load`).
 #[derive(Debug)]
 struct UnobservableWorker {
     inner: Arc<dyn Worker>,
@@ -736,11 +812,42 @@ impl Worker for UnobservableWorker {
         self.inner.set_status(status);
     }
 
+    fn is_overloaded(&self) -> bool {
+        self.inner.is_overloaded()
+    }
+
+    fn set_overloaded(&self, overloaded: bool) -> bool {
+        self.inner.set_overloaded(overloaded)
+    }
+
+    fn stall_reason(&self) -> Option<StallReason> {
+        self.inner.stall_reason()
+    }
+
+    fn set_stall(&self, reason: Option<StallReason>) -> bool {
+        self.inner.set_stall(reason)
+    }
+
     fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
         if self.hide_runtime {
             None
         } else {
             self.inner.runtime_state()
+        }
+    }
+
+    fn routing_state(&self) -> RoutingState {
+        if let Some(reads) = &self.reads {
+            reads.fetch_add(1, Ordering::Relaxed);
+            return self.inner.routing_state();
+        }
+        RoutingState {
+            healthy: self.is_healthy(),
+            can_execute: self.circuit_breaker_can_execute(),
+            load: self.load(),
+            processed: self.processed_requests(),
+            overloaded: self.is_overloaded(),
+            stalled: self.stall_reason().is_some(),
         }
     }
 
