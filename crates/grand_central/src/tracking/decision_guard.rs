@@ -614,7 +614,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// A dispatch said after the deadline ended the lease books it again only while the
     /// controller's file remembers that end (`REMEMBERED_FOR`, among its last `REMEMBERED` ends).
     pub fn dispatched(&mut self, now: Instant) {
-        self.owed = self.dispatch(self.owed, self.target.id, now);
+        if matches!(self.owed, Owed::Dispatch { .. }) {
+            self.owed = self.dispatch(self.owed, self.target.id, now);
+            if let Some(leased) = &mut self.decided.lease {
+                leased.lease.target_index = self.index;
+            }
+        }
     }
 
     /// The host sent the decode to the target it took, at `now`.
