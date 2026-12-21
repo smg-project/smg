@@ -2369,6 +2369,11 @@ impl WorkerManager {
                 row.rebase_prefill_work(from, now);
                 let elapsed_ns = now.saturating_duration_since(from).as_nanos();
                 let elapsed_ms = u32::try_from(elapsed_ns.div_ceil(1_000_000)).unwrap_or(u32::MAX);
+                for value in &mut row.values {
+                    if let Some(age) = &mut value.age_ms {
+                        *age = age.saturating_add(elapsed_ms);
+                    }
+                }
                 if let Some(age) = &mut row.kept_used_tokens_age_ms {
                     *age = age.saturating_add(elapsed_ms);
                 }

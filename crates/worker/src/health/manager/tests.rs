@@ -5533,6 +5533,20 @@ fn fleet_loads_advances_kept_token_ages_when_restamping() {
     report.loads[0].sampled_at = Some(row0_sampled_at);
     report.loads[0].kept_used_tokens_age_ms = Some(150);
     report.loads[0].kept_total_tokens_age_ms = Some(u32::MAX - 50);
+    report.loads[0].values = vec![
+        crate::worker::NamedValue {
+            name: Arc::from("kv_hit_rate"),
+            unit: Arc::from("ratio"),
+            value: 0.75,
+            age_ms: Some(30),
+        },
+        crate::worker::NamedValue {
+            name: Arc::from("queue_depth"),
+            unit: Arc::from("requests"),
+            value: 2.0,
+            age_ms: None,
+        },
+    ];
     report.loads[1].sampled_at = None;
     report.loads[1].kept_used_tokens_age_ms = None;
     report.loads[1].kept_total_tokens_age_ms = Some(25);
@@ -5564,6 +5578,15 @@ fn fleet_loads_advances_kept_token_ages_when_restamping() {
         body.loads[0].kept_total_tokens_age_ms,
         Some(u32::MAX),
         "rank 0 kept total age must saturate at u32::MAX"
+    );
+    assert_eq!(
+        body.loads[0].values[0].age_ms,
+        Some(30 + elapsed0),
+        "rank 0 named value age_ms must advance from row.sampled_at"
+    );
+    assert_eq!(
+        body.loads[0].values[1].age_ms, None,
+        "absent named value age_ms must stay None"
     );
     assert_eq!(
         body.loads[1].kept_used_tokens_age_ms, None,
