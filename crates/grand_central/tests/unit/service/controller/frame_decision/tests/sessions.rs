@@ -548,12 +548,12 @@ fn ruled_pair_plan_with(set: impl FnOnce(&mut SessionsSpec)) -> AppliedSpec {
     let document = r#"{
       "apiVersion": "smg.policy/v1",
       "generation": 1,
-      "view": { "headers": ["x-session-id"] },
+      "view": { "headers": ["x-session-id"], "routing_key": { "sources": [{ "header": "x-session-id" }] } },
       "profiles": {
         "prefills": { "filter": ["healthy"], "pick": "random" },
         "decodes": { "filter": ["healthy"], "pick": "random" }
       },
-      "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
+      "sessions": { "sticky": { "inflight_cap": 65535 } },
       "bindings": [
         { "plan": "pd-pair",
           "profile": { "prefill": "prefills", "decode": "decodes" },
@@ -893,9 +893,9 @@ fn a_controller_takes_a_rule_that_issues_a_session_id_over_any_catalog() {
     let spec: PolicySpec = serde_json::from_str(
         r#"{
           "apiVersion": "smg.policy/v1",
-          "view": { "headers": ["x-session-id"] },
+          "view": { "headers": ["x-session-id"], "routing_key": { "sources": [{ "header": "x-session-id" }] } },
           "profiles": { "live": { "pick": "random" } },
-          "sessions": { "sticky": { "sticky_header": "x-session-id", "issue_session_id": true } },
+          "sessions": { "sticky": { "issue_session_id": true } },
           "bindings": [
             { "match": { "model": "*" }, "profile": "live",
               "sessions": "sticky" }
