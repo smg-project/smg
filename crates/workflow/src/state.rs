@@ -33,7 +33,8 @@ pub trait StateStore<D: WorkflowData>: Send + Sync + Clone {
     /// there is none.
     async fn is_cancelled(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<bool>;
 
-    /// Keeps active and unsettled cancelled workflows; removes the others not updated within `ttl`.
+    /// Keeps active workflows, and Cancelled ones while a step is Running or Retrying; removes
+    /// the others not updated within `ttl`.
     async fn cleanup_old_workflows(&self, ttl: Duration) -> usize;
 
     /// A copy of the context of `instance_id` without the rest of its state; errors with `NotFound`
@@ -43,7 +44,8 @@ pub trait StateStore<D: WorkflowData>: Send + Sync + Clone {
         instance_id: WorkflowInstanceId,
     ) -> WorkflowResult<WorkflowContext<D>>;
 
-    /// Returns true if the workflow was removed, false otherwise.
+    /// Removes a Completed, Failed or Cancelled workflow and returns whether it did. Keeps a
+    /// Cancelled one while a step is Running or Retrying, since the step still reads its state.
     async fn cleanup_if_terminal(&self, instance_id: WorkflowInstanceId) -> bool;
 }
 

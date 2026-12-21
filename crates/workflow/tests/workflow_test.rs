@@ -2322,6 +2322,7 @@ async fn a_step_that_skips_in_its_attempt_reads_skipped() {
 struct CancelAfterTheStepsRead {
     inner: InMemoryStore<TestWorkflowData>,
     reads: Arc<AtomicU32>,
+    cancel_on_read: u32,
 }
 
 #[async_trait::async_trait]
@@ -2358,7 +2359,7 @@ impl StateStore<TestWorkflowData> for CancelAfterTheStepsRead {
 
     async fn is_cancelled(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<bool> {
         let read = self.inner.is_cancelled(instance_id).await?;
-        if self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+        if self.reads.fetch_add(1, Ordering::SeqCst) == self.cancel_on_read {
             self.inner
                 .update(instance_id, |state| {
                     state.status = WorkflowStatus::Cancelled;
@@ -2404,6 +2405,7 @@ async fn a_step_whose_cancel_lands_after_its_read_does_not_start() {
     let store = CancelAfterTheStepsRead {
         inner: InMemoryStore::new(),
         reads: Arc::new(AtomicU32::new(0)),
+        cancel_on_read: 1,
     };
     let engine: WorkflowEngine<TestWorkflowData, CancelAfterTheStepsRead> =
         WorkflowEngine::with_store(store.clone());
@@ -2588,6 +2590,10 @@ async fn short_waiter_timeout_on_cancelled_retrying_workflow_retains_state_and_r
         .await
         .unwrap_err();
     assert!(err.contains("timeout"), "expected short timeout, got {err}");
+    assert!(
+        !engine.state_store().cleanup_if_terminal(instance_id).await,
+        "cleanup_if_terminal must retain cancelled state while a step is Retrying"
+    );
     assert_eq!(
         engine
             .state_store()
@@ -2646,6 +2652,10 @@ async fn short_waiter_timeout_on_cancelled_retrying_workflow_retains_state_and_r
         .await
         .unwrap_err();
     assert!(err.contains("timeout"), "expected short timeout, got {err}");
+    assert!(
+        !engine.state_store().cleanup_if_terminal(running_id).await,
+        "cleanup_if_terminal must retain cancelled state while a step is Running"
+    );
     assert_eq!(
         engine
             .state_store()
@@ -2703,4 +2713,92 @@ async fn short_waiter_timeout_on_cancelled_retrying_workflow_retains_state_and_r
         .await
         .expect("on_failure still runs if state disappears during retry backoff");
     assert_eq!(deleted_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn on_failure_runs_when_cancel_lands_before_retry_begin_attempt() {
+    struct CountingRetryFailStep {
+        attempts: Arc<AtomicU32>,
+        on_failure_calls: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl StepExecutor<TestWorkflowData> for CountingRetryFailStep {
+        async fn execute(
+            &self,
+            _context: &mut WorkflowContext<TestWorkflowData>,
+        ) -> WorkflowResult<StepResult> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("retry_step"),
+                message: "transient".into(),
+            })
+        }
+
+        async fn on_failure(
+            &self,
+            _context: &WorkflowContext<TestWorkflowData>,
+            _error: &WorkflowError,
+        ) -> WorkflowResult<()> {
+            self.on_failure_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let store = CancelAfterTheStepsRead {
+        inner: InMemoryStore::new(),
+        reads: Arc::new(AtomicU32::new(0)),
+        cancel_on_read: 2,
+    };
+    let engine: WorkflowEngine<TestWorkflowData, CancelAfterTheStepsRead> =
+        WorkflowEngine::with_store(store.clone());
+    let attempts = Arc::new(AtomicU32::new(0));
+    let on_failure_calls = Arc::new(AtomicU32::new(0));
+    let workflow = WorkflowDefinition::new(
+        "cancel_before_retry_begin_attempt",
+        "Cancel Before Retry Begin Attempt",
+    )
+    .add_step(
+        StepDefinition::new(
+            "retry_step",
+            "Step cancelled between attempt 2 is_cancelled read and begin_attempt",
+            Arc::new(CountingRetryFailStep {
+                attempts: Arc::clone(&attempts),
+                on_failure_calls: Arc::clone(&on_failure_calls),
+            }),
+        )
+        .with_retry(RetryPolicy {
+            max_attempts: 3,
+            backoff: BackoffStrategy::Fixed(Duration::ZERO),
+        }),
+    );
+    let workflow_id = workflow.id.clone();
+    engine.register_workflow(workflow).unwrap();
+    let instance_id = engine
+        .start_workflow(workflow_id, TestWorkflowData::default())
+        .await
+        .unwrap();
+    let state = engine
+        .wait_for_terminal_state(
+            instance_id,
+            "cancel before retry begin_attempt",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.reads.load(Ordering::SeqCst) >= 3,
+        "retry attempt read cancellation before begin_attempt rejected it"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(state.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        state.step_states[&StepId::new("retry_step")].status,
+        StepStatus::Cancelled
+    );
+    assert_eq!(
+        on_failure_calls.load(Ordering::SeqCst),
+        1,
+        "on_failure must run when begin_attempt stops a retry after a failed attempt"
+    );
 }
