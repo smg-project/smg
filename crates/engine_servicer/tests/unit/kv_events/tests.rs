@@ -799,6 +799,125 @@ async fn rank_clock_stamp_gate_enforces_floor_change_and_max_gap() {
     clock.sent(&prefill, Some(s0), t_backed + interval);
     assert!(!clock.changed_since_sent(&prefill, Some(s0)));
     assert!(clock.changed_since_sent(&prefill, Some(s0 + Duration::from_millis(1))));
+
+    let zero_rate_prefill = common::EngineLoad {
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(1_000.0),
+        estimated_prefill_token_rate: Some(0.0),
+        ..Default::default()
+    };
+    clock.sent(&zero_rate_prefill, Some(s0), t_backed + interval);
+    assert!(!clock.changed_since_sent(&zero_rate_prefill, Some(s0 + Duration::from_millis(1))));
+
+    let zero_tokens_prefill = common::EngineLoad {
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(0.0),
+        estimated_prefill_token_rate: Some(2_000.0),
+        ..Default::default()
+    };
+    clock.sent(&zero_tokens_prefill, Some(s0), t_backed + interval);
+    assert!(!clock.changed_since_sent(&zero_tokens_prefill, Some(s0 + Duration::from_millis(1))));
+}
+
+async fn next_batch(subscriber: &mut Subscriber) -> common::KvEventBatch {
+    timeout(Duration::from_secs(10), subscriber.next())
+        .await
+        .expect("subscriber yielded in time")
+        .expect("stream open")
+        .expect("a batch")
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_overdue_refreshes_guards_missing_source_and_excluded_rank() {
+    let loads = StubLoads::new(3, 1);
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![
+            RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:1".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "tcp://127.0.0.1:2".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+        ],
+        topic: "kv".to_string(),
+        history_batches: 16,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(1),
+        replay_idle: Duration::from_millis(50),
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_secs(1),
+        heartbeat_backoff: Duration::from_secs(5),
+    });
+    let t0 = tokio::time::Instant::now();
+    let (_tx_none, rx_none) = broadcast::channel(16);
+    let mut without_source = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        pending_live: None,
+        rx: rx_none,
+        generation: 0,
+        sent: BTreeMap::from([(Some(0), 1), (Some(1), 1)]),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source: None,
+        records_before_first_batch: false,
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_secs(1),
+        heartbeat_backoff: Duration::from_secs(5),
+        clocks: vec![RankClock::new(), RankClock::new()],
+        next_tick: t0 + Duration::from_millis(100),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+    };
+    without_source.clocks[0].schedule_trailing_refresh(t0);
+    let due_at = without_source.clocks[0].trailing_refresh_at();
+    assert!(due_at.is_some());
+    tokio::time::advance(Duration::from_millis(25)).await;
+    assert!(!without_source.queue_overdue_refreshes(Some(1)));
+    assert_eq!(without_source.clocks[0].trailing_refresh_at(), due_at);
+
+    let (_tx_some, rx_some) = broadcast::channel(16);
+    let mut with_source = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        pending_live: None,
+        rx: rx_some,
+        generation: 0,
+        sent: BTreeMap::from([(Some(0), 1), (Some(1), 1)]),
+        ranks: vec![0, 1],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source: Some(Arc::clone(&loads) as Arc<dyn LoadSource>),
+        records_before_first_batch: false,
+        load_tick: Duration::from_millis(100),
+        heartbeat_interval: Duration::from_secs(1),
+        heartbeat_backoff: Duration::from_secs(5),
+        clocks: vec![RankClock::new(), RankClock::new()],
+        next_tick: t0 + Duration::from_millis(100),
+        tick_sleep: None,
+        due: VecDeque::from([(common::KvEventBatch::default(), None)]),
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+    };
+    with_source.clocks[0].schedule_trailing_refresh(t0);
+    assert!(!with_source.queue_overdue_refreshes(Some(0)));
+    assert_eq!(with_source.due.len(), 1);
+    assert_eq!(with_source.clocks[0].trailing_refresh_at(), due_at);
+
+    with_source.clocks[0] = RankClock::new();
+    assert!(!with_source.queue_overdue_refreshes(Some(0)));
+    assert_eq!(with_source.due.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -854,7 +973,7 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
     };
 
     send(1);
-    let b1 = subscriber.next().await.unwrap().unwrap();
+    let b1 = next_batch(&mut subscriber).await;
     assert_eq!(record_of(&b1).sample, 1);
     assert_eq!(record_of(&b1).running_requests, 3);
     assert_eq!(record_of(&b1).max_total_num_tokens, Some(4_096));
@@ -864,21 +983,21 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
     tokio::time::advance(Duration::from_millis(5)).await;
     loads.set(9, 4);
     send(2);
-    let b2 = subscriber.next().await.unwrap().unwrap();
+    let b2 = next_batch(&mut subscriber).await;
     assert!(b2.load.is_none());
     assert_eq!(loads.asked.load(Ordering::Relaxed), 1);
 
     tokio::time::advance(Duration::from_millis(5)).await;
     loads.set(3, 1);
     send(3);
-    let b3 = subscriber.next().await.unwrap().unwrap();
+    let b3 = next_batch(&mut subscriber).await;
     assert!(b3.load.is_none());
     assert_eq!(loads.asked.load(Ordering::Relaxed), 2);
 
     tokio::time::advance(Duration::from_millis(2)).await;
     loads.set(9, 4);
     send(4);
-    let b4 = subscriber.next().await.unwrap().unwrap();
+    let b4 = next_batch(&mut subscriber).await;
     assert_eq!(record_of(&b4).sample, 2);
     assert_eq!(record_of(&b4).running_requests, 9);
     assert_eq!(record_of(&b4).waiting_requests, 4);
@@ -886,13 +1005,13 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
 
     tokio::time::advance(Duration::from_millis(20)).await;
     send(5);
-    let b5 = subscriber.next().await.unwrap().unwrap();
+    let b5 = next_batch(&mut subscriber).await;
     assert_eq!(record_of(&b5).sample, 3);
     assert_eq!(record_of(&b5).running_requests, 9);
     assert_eq!(record_of(&b5).max_total_num_tokens, None);
 
     loads.set(12, 0);
-    let beat1 = subscriber.next().await.unwrap().unwrap();
+    let beat1 = next_batch(&mut subscriber).await;
     let t_beat1 = tokio::time::Instant::now();
     assert!(load_only_marker(&beat1));
     assert_eq!(beat1.sequence_number, 5);
@@ -900,7 +1019,7 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
     assert_eq!(record_of(&beat1).running_requests, 12);
     assert_eq!(record_of(&beat1).max_total_num_tokens, Some(4_096));
 
-    let beat2 = subscriber.next().await.unwrap().unwrap();
+    let beat2 = next_batch(&mut subscriber).await;
     let t_beat2 = tokio::time::Instant::now();
     assert!(load_only_marker(&beat2));
     assert_eq!(record_of(&beat2).sample, 5);
@@ -913,7 +1032,7 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
 
     tokio::time::advance(Duration::from_millis(105)).await;
     send(6);
-    let b6 = subscriber.next().await.unwrap().unwrap();
+    let b6 = next_batch(&mut subscriber).await;
     assert_eq!(b6.sequence_number, 6);
     assert!(!load_only_marker(&b6));
     assert_eq!(record_of(&b6).sample, 6);
@@ -921,7 +1040,7 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
 
     tokio::time::advance(Duration::from_millis(105)).await;
     send(7);
-    let b7 = subscriber.next().await.unwrap().unwrap();
+    let b7 = next_batch(&mut subscriber).await;
     assert_eq!(b7.sequence_number, 7);
     assert!(!load_only_marker(&b7));
     assert_eq!(record_of(&b7).sample, 7);
@@ -984,13 +1103,13 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
 
     // Steady 12 ms batches stamp on event batches without racing a trailing refresh.
     send(1);
-    let b1 = subscriber.next().await.unwrap().unwrap();
+    let b1 = next_batch(&mut subscriber).await;
     assert_eq!(record_of(&b1).token_usage, 0.801);
     assert_eq!(record_of(&b1).max_total_num_tokens, Some(4_096));
     tokio::time::advance(Duration::from_millis(12)).await;
     loads.set_token_usage(0.799);
     send(2);
-    let b2 = subscriber.next().await.unwrap().unwrap();
+    let b2 = next_batch(&mut subscriber).await;
     assert!(b2.load.is_none());
     assert_eq!(
         subscriber.clocks[0].trailing_refresh_at(),
@@ -998,7 +1117,7 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
     );
     tokio::time::advance(Duration::from_millis(12)).await;
     send(3);
-    let b3 = subscriber.next().await.unwrap().unwrap();
+    let b3 = next_batch(&mut subscriber).await;
     assert_eq!(b3.sequence_number, 3);
     assert!(!load_only_marker(&b3));
     assert_eq!(record_of(&b3).sample, 2);
@@ -1010,9 +1129,9 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
     tokio::time::advance(Duration::from_millis(12)).await;
     loads.set_token_usage(0.801);
     send(4);
-    let b4 = subscriber.next().await.unwrap().unwrap();
+    let b4 = next_batch(&mut subscriber).await;
     assert!(b4.load.is_none());
-    let trailing = subscriber.next().await.unwrap().unwrap();
+    let trailing = next_batch(&mut subscriber).await;
     assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(56));
     assert!(load_only_marker(&trailing));
     assert_eq!(trailing.sequence_number, 4);
@@ -1024,13 +1143,13 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
     tokio::time::advance(Duration::from_millis(5)).await;
     loads.set(7, 2);
     send(5);
-    let b5 = subscriber.next().await.unwrap().unwrap();
+    let b5 = next_batch(&mut subscriber).await;
     assert!(b5.load.is_none());
     tokio::time::advance(Duration::from_millis(3)).await;
     send(6);
-    let b6 = subscriber.next().await.unwrap().unwrap();
+    let b6 = next_batch(&mut subscriber).await;
     assert!(b6.load.is_none());
-    let trailing2 = subscriber.next().await.unwrap().unwrap();
+    let trailing2 = next_batch(&mut subscriber).await;
     assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(81));
     assert!(load_only_marker(&trailing2));
     assert_eq!(trailing2.sequence_number, 6);
@@ -1041,7 +1160,7 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
     // Newer stamped batch cancels pending trailing refresh; idle heartbeat follows at >= 1 s.
     tokio::time::advance(Duration::from_millis(5)).await;
     send(7);
-    let b7 = subscriber.next().await.unwrap().unwrap();
+    let b7 = next_batch(&mut subscriber).await;
     assert!(b7.load.is_none());
     assert_eq!(
         subscriber.clocks[0].trailing_refresh_at(),
@@ -1050,34 +1169,34 @@ async fn suppressed_final_batch_schedules_trailing_refresh_cancelled_by_newer_st
     tokio::time::advance(Duration::from_millis(7)).await;
     loads.set(11, 3);
     send(8);
-    let b8 = subscriber.next().await.unwrap().unwrap();
+    let b8 = next_batch(&mut subscriber).await;
     assert_eq!(record_of(&b8).running_requests, 11);
     assert_eq!(subscriber.clocks[0].trailing_refresh_at(), None);
 
     // A trailing refresh coinciding with `load_tick` still follows `last_telemetry_at`.
     loads.set(12, 0);
-    let tick_change = subscriber.next().await.unwrap().unwrap();
+    let tick_change = next_batch(&mut subscriber).await;
     assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(100));
     assert!(load_only_marker(&tick_change));
     assert_eq!(record_of(&tick_change).max_total_num_tokens, Some(4_096));
 
     tokio::time::advance(Duration::from_millis(75)).await;
     send(9);
-    let b9 = subscriber.next().await.unwrap().unwrap();
+    let b9 = next_batch(&mut subscriber).await;
     assert_eq!(record_of(&b9).running_requests, 12);
     tokio::time::advance(Duration::from_millis(5)).await;
     loads.set(14, 0);
     send(10);
-    let b10 = subscriber.next().await.unwrap().unwrap();
+    let b10 = next_batch(&mut subscriber).await;
     assert!(b10.load.is_none());
-    let tick_trailing = subscriber.next().await.unwrap().unwrap();
+    let tick_trailing = next_batch(&mut subscriber).await;
     assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(200));
     assert!(load_only_marker(&tick_trailing));
     assert_eq!(tick_trailing.sequence_number, 10);
     assert_eq!(record_of(&tick_trailing).running_requests, 14);
     assert_eq!(record_of(&tick_trailing).max_total_num_tokens, None);
 
-    let heartbeat = subscriber.next().await.unwrap().unwrap();
+    let heartbeat = next_batch(&mut subscriber).await;
     assert!(load_only_marker(&heartbeat));
     assert_eq!(record_of(&heartbeat).max_total_num_tokens, Some(4_096));
     assert_eq!(
@@ -1153,23 +1272,23 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
         last_telemetry_at: BTreeMap::new(),
     };
 
-    let r0_1 = replay_sub.next().await.unwrap().unwrap();
+    let r0_1 = next_batch(&mut replay_sub).await;
     assert_eq!((r0_1.dp_rank, r0_1.sequence_number), (Some(0), 1));
     assert_eq!(record_of(&r0_1).token_usage, 0.799);
 
     tokio::time::advance(Duration::from_millis(5)).await;
     loads.set_token_usage(0.801);
-    let r0_2 = replay_sub.next().await.unwrap().unwrap();
+    let r0_2 = next_batch(&mut replay_sub).await;
     assert_eq!((r0_2.dp_rank, r0_2.sequence_number), (Some(0), 2));
     assert!(r0_2.load.is_none());
 
     tokio::time::advance(Duration::from_millis(10)).await;
-    let r1_10 = replay_sub.next().await.unwrap().unwrap();
+    let r1_10 = next_batch(&mut replay_sub).await;
     assert_eq!((r1_10.dp_rank, r1_10.sequence_number), (Some(1), 10));
     assert!(!load_only_marker(&r1_10));
 
     tokio::time::advance(Duration::from_millis(10)).await;
-    let r0_refresh = replay_sub.next().await.unwrap().unwrap();
+    let r0_refresh = next_batch(&mut replay_sub).await;
     assert!(load_only_marker(&r0_refresh));
     assert_eq!(
         (r0_refresh.dp_rank, r0_refresh.sequence_number),
@@ -1178,8 +1297,8 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
     assert_eq!(record_of(&r0_refresh).token_usage, 0.801);
     assert_eq!(record_of(&r0_refresh).max_total_num_tokens, None);
 
-    let r1_11 = replay_sub.next().await.unwrap().unwrap();
-    let r1_12 = replay_sub.next().await.unwrap().unwrap();
+    let r1_11 = next_batch(&mut replay_sub).await;
+    let r1_12 = next_batch(&mut replay_sub).await;
     assert_eq!((r1_11.dp_rank, r1_11.sequence_number), (Some(1), 11));
     assert_eq!((r1_12.dp_rank, r1_12.sequence_number), (Some(1), 12));
 
@@ -1257,7 +1376,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
         last_telemetry_at: BTreeMap::new(),
     };
 
-    let c0 = snap_sub.next().await.unwrap().unwrap();
+    let c0 = next_batch(&mut snap_sub).await;
     assert_eq!((c0.dp_rank, c0.sequence_number), (Some(0), 99));
     assert_eq!(snap_sub.sent.get(&Some(0)), Some(&99));
     assert_eq!(snap_sub.sent.get(&Some(1)), None);
@@ -1265,17 +1384,17 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
 
     tokio::time::advance(Duration::from_millis(5)).await;
     loads.set_token_usage(0.801);
-    let c1 = snap_sub.next().await.unwrap().unwrap();
+    let c1 = next_batch(&mut snap_sub).await;
     assert_eq!((c1.dp_rank, c1.sequence_number), (Some(0), 100));
     assert!(c1.load.is_none());
 
     tokio::time::advance(Duration::from_millis(10)).await;
-    let c2 = snap_sub.next().await.unwrap().unwrap();
+    let c2 = next_batch(&mut snap_sub).await;
     assert_eq!((c2.dp_rank, c2.sequence_number), (Some(1), 49));
     assert!(!load_only_marker(&c2));
 
     tokio::time::advance(Duration::from_millis(10)).await;
-    let snap_refresh = snap_sub.next().await.unwrap().unwrap();
+    let snap_refresh = next_batch(&mut snap_sub).await;
     assert!(load_only_marker(&snap_refresh));
     assert_eq!(
         (snap_refresh.dp_rank, snap_refresh.sequence_number),
@@ -1284,9 +1403,9 @@ async fn overdue_trailing_refresh_preempts_another_ranks_replay_and_snapshot() {
     assert_eq!(record_of(&snap_refresh).token_usage, 0.801);
     assert_eq!(record_of(&snap_refresh).max_total_num_tokens, None);
 
-    let c3 = snap_sub.next().await.unwrap().unwrap();
+    let c3 = next_batch(&mut snap_sub).await;
     assert_eq!((c3.dp_rank, c3.sequence_number), (Some(1), 50));
-    let after_snap = snap_sub.next().await.unwrap().unwrap();
+    let after_snap = next_batch(&mut snap_sub).await;
     assert_eq!(
         (after_snap.dp_rank, after_snap.sequence_number),
         (Some(1), 51)
@@ -1363,7 +1482,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_live_batch_under_backpr
         loads.set_token_usage(0.799);
         seq0 += 1;
         send(0, seq0);
-        let stamped = subscriber.next().await.unwrap().unwrap();
+        let stamped = next_batch(&mut subscriber).await;
         assert_eq!((stamped.dp_rank, stamped.sequence_number), (Some(0), seq0));
         assert_eq!(record_of(&stamped).token_usage, 0.799);
 
@@ -1371,7 +1490,7 @@ async fn overdue_trailing_refresh_preempts_another_ranks_live_batch_under_backpr
         loads.set_token_usage(0.801);
         seq0 += 1;
         send(0, seq0);
-        let suppressed = subscriber.next().await.unwrap().unwrap();
+        let suppressed = next_batch(&mut subscriber).await;
         assert_eq!(
             (suppressed.dp_rank, suppressed.sequence_number),
             (Some(0), seq0)
@@ -1384,26 +1503,26 @@ async fn overdue_trailing_refresh_preempts_another_ranks_live_batch_under_backpr
         seq1 += 1;
         send(1, seq1);
 
-        let refresh = subscriber.next().await.unwrap().unwrap();
+        let refresh = next_batch(&mut subscriber).await;
         assert!(load_only_marker(&refresh));
         assert_eq!((refresh.dp_rank, refresh.sequence_number), (Some(0), seq0));
         assert_eq!(record_of(&refresh).token_usage, 0.801);
         assert_eq!(record_of(&refresh).max_total_num_tokens, None);
         assert_eq!(subscriber.clocks[0].trailing_refresh_at(), None);
 
-        let r1_a = subscriber.next().await.unwrap().unwrap();
+        let r1_a = next_batch(&mut subscriber).await;
         assert!(!load_only_marker(&r1_a));
         assert_eq!((r1_a.dp_rank, r1_a.sequence_number), (Some(1), seq1 - 1));
         assert!(r1_a.load.is_some());
 
-        let r1_b = subscriber.next().await.unwrap().unwrap();
+        let r1_b = next_batch(&mut subscriber).await;
         assert!(!load_only_marker(&r1_b));
         assert_eq!((r1_b.dp_rank, r1_b.sequence_number), (Some(1), seq1));
         assert!(r1_b.load.is_none());
         assert!(subscriber.pending_live.is_none());
 
         tokio::time::advance(Duration::from_millis(20)).await;
-        let r1_refresh = subscriber.next().await.unwrap().unwrap();
+        let r1_refresh = next_batch(&mut subscriber).await;
         assert!(load_only_marker(&r1_refresh));
         assert_eq!(
             (r1_refresh.dp_rank, r1_refresh.sequence_number),
@@ -1519,13 +1638,13 @@ async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
     };
 
     send(0, 1);
-    let r0_b1 = subscriber.next().await.unwrap().unwrap();
+    let r0_b1 = next_batch(&mut subscriber).await;
     assert_eq!(record_of(&r0_b1).age_ms, 32);
 
     tokio::time::advance(Duration::from_millis(12)).await;
     set_measured(tokio::time::Instant::now() - Duration::from_millis(7));
     send(0, 2);
-    let r0_b2 = subscriber.next().await.unwrap().unwrap();
+    let r0_b2 = next_batch(&mut subscriber).await;
     assert!(r0_b2.load.is_none());
 
     tokio::time::advance(Duration::from_millis(1)).await;
@@ -1535,24 +1654,24 @@ async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = s0 + Duration::from_millis(1);
     send(0, 3);
-    let r0_b3 = subscriber.next().await.unwrap().unwrap();
+    let r0_b3 = next_batch(&mut subscriber).await;
     assert_eq!(record_of(&r0_b3).age_ms, 32);
     assert_eq!(subscriber.clocks[0].trailing_refresh_at(), None);
 
     send(1, 1);
-    let r1_b1 = subscriber.next().await.unwrap().unwrap();
+    let r1_b1 = next_batch(&mut subscriber).await;
     assert_eq!(record_of(&r1_b1).age_ms, 32);
 
     tokio::time::advance(Duration::from_millis(5)).await;
     send(0, 4);
-    let r0_b4 = subscriber.next().await.unwrap().unwrap();
+    let r0_b4 = next_batch(&mut subscriber).await;
     assert!(r0_b4.load.is_none());
     send(1, 2);
-    let r1_b2 = subscriber.next().await.unwrap().unwrap();
+    let r1_b2 = next_batch(&mut subscriber).await;
     assert!(r1_b2.load.is_none());
 
     set_measured(t0 + Duration::from_millis(31));
-    let r0_trailing = subscriber.next().await.unwrap().unwrap();
+    let r0_trailing = next_batch(&mut subscriber).await;
     assert_eq!(tokio::time::Instant::now(), t0 + Duration::from_millis(38));
     assert!(load_only_marker(&r0_trailing));
     assert_eq!(
@@ -1562,7 +1681,7 @@ async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
     assert_eq!(record_of(&r0_trailing).age_ms, 32);
 
     tokio::time::advance(Duration::from_millis(15)).await;
-    let r1_trailing = subscriber.next().await.unwrap().unwrap();
+    let r1_trailing = next_batch(&mut subscriber).await;
     assert!(load_only_marker(&r1_trailing));
     assert_eq!(
         (r1_trailing.dp_rank, r1_trailing.sequence_number),
@@ -1571,7 +1690,7 @@ async fn rate_limited_stamps_and_trailing_refreshes_preserve_age_ms() {
     assert_eq!(record_of(&r1_trailing).age_ms, 47);
 
     set_measured(t0 + Duration::from_millis(1_093));
-    let heartbeat = subscriber.next().await.unwrap().unwrap();
+    let heartbeat = next_batch(&mut subscriber).await;
     assert_eq!(
         tokio::time::Instant::now(),
         t0 + Duration::from_millis(1_100)
