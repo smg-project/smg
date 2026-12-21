@@ -1513,3 +1513,38 @@ async fn a_write_that_lands_while_a_snapshot_is_handed_over_is_told_after_it() {
     };
     assert_eq!(row.id, id.0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_watch_reports_caught_up_only_when_held_with_no_pending_events() {
+    let leader = leader();
+    leader.register(0, 1, "model-a");
+    let held = leader.head();
+
+    assert!(!leader.watch(Start::Snapshot, &[]).caught_up());
+    assert!(leader.watch(Start::After(held), &[]).caught_up());
+
+    leader.feed.log.generation(None, 1);
+    assert!(
+        leader.watch(Start::After(held), &[]).caught_up(),
+        "non-worker log entries after held position keep resumed watch caught up"
+    );
+
+    leader.register(1, 1, "model-a");
+    assert!(
+        !leader.watch(Start::After(held), &[]).caught_up(),
+        "pending worker event after held position is not caught up"
+    );
+    assert!(leader.watch(Start::After(leader.head()), &[]).caught_up());
+
+    let unheld = Position {
+        term: held.term + 1,
+        ..held
+    };
+    assert!(!leader.watch(Start::After(unheld), &[]).caught_up());
+
+    let restarted = fresh(9_000);
+    assert!(
+        !restarted.watch(Start::After(held), &[]).caught_up(),
+        "restarted controller with unproven list must not report caught up"
+    );
+}

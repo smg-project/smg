@@ -1850,3 +1850,119 @@ fn pausing_followed_overload_clears_vetoes_and_a_resumed_event_restores_all_rows
     assert!(!objects.object_of(b).expect("B").is_overloaded());
     assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
 }
+
+#[test]
+fn a_resnapshot_with_a_clear_same_url_predecessor_keeps_the_replacement_pending_until_veto() {
+    let leader = Replica::new();
+    leader.upsert(facts(1, "gold"));
+    let mut clear_cut = leader.objects.checkpoint(&leader.store);
+    clear_cut.rows[0].status = WorkerStatus::Ready;
+    clear_cut.rows[0].overloaded = false;
+    let old_id = clear_cut.rows[0].id;
+
+    let watcher = Replica::new();
+    let (store, objects) = (&watcher.store, &watcher.objects);
+    assert!(objects.watch_from(store, clear_cut.clone()));
+    let before = objects.object_of(old_id).expect("initial clear worker");
+    assert_eq!(before.status(), ObjectStatus::Ready);
+    assert!(!before.is_overloaded());
+
+    let mut replaced = clear_cut;
+    replaced.at.seq += 1;
+    replaced.epoch += 1;
+    replaced.rows[0].id = crate::store::identity(A, 2);
+    replaced.rows[0].facts.incarnation = 2;
+    replaced.rows[0].status = WorkerStatus::Ready;
+    replaced.rows[0].overloaded = true;
+    let new_id = replaced.rows[0].id;
+
+    let dropped = vec![objects.row_before(old_id).expect("old row")];
+    assert!(store.watch_handed(replaced.clone(), dropped));
+    objects.reconcile(&replaced.rows, vec![old_id], OldLife::HandsOn);
+    let mid = objects.object_of(new_id).expect("replaced object");
+    assert_eq!(
+        mid.status(),
+        ObjectStatus::Pending,
+        "same-URL replacement of clear Ready worker must be Pending before copy_status_dated"
+    );
+    assert!(!mid.is_available());
+
+    objects.copy_status_dated(store, new_id, Since::anew);
+    assert_eq!(mid.status(), ObjectStatus::Ready);
+    assert!(mid.is_overloaded());
+    assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_resumed_relabel_demotes_inherited_runtime_and_leaks_no_pending_state_metric() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, || {
+        let leader = Replica::new();
+        leader.upsert(facts(1, "gold"));
+        let mut cut = leader.objects.checkpoint(&leader.store);
+        cut.rows[0].status = WorkerStatus::Ready;
+        cut.rows[0].overloaded = true;
+        let a = cut.rows[0].id;
+
+        let watcher = Replica::new();
+        let (store, objects) = (&watcher.store, &watcher.objects);
+        assert!(objects.watch_from(store, cut));
+        objects.pause_followed_overload();
+        assert_eq!(
+            objects.object_of(a).expect("A").status(),
+            ObjectStatus::Ready
+        );
+        assert!(!objects.object_of(a).expect("A").is_overloaded());
+
+        let mut relabel_a = objects.told_row(store, a).expect("row A");
+        relabel_a
+            .facts
+            .labels
+            .insert("tier".to_owned(), "iron".to_owned());
+        relabel_a.revision += 1;
+        let mut before = objects.row_before(a);
+        let next_epoch = store.epoch() + 1;
+        assert!(store.follow_landed(
+            at(1),
+            next_epoch,
+            MembershipChange::Relabelled { id: a },
+            Some(relabel_a.clone()),
+            before.as_mut(),
+        ));
+        assert!(objects.mark_followed_live());
+        let built = objects.build(&relabel_a);
+        objects.put(&relabel_a, built, OldLife::Ends);
+
+        let mid = objects.object_of(a).expect("relabelled A");
+        assert_eq!(
+            mid.status(),
+            ObjectStatus::Pending,
+            "resumed relabel must demote inherited Ready runtime before reconcile"
+        );
+        assert!(!mid.is_available());
+
+        objects.reconcile_followed_overload(store, true);
+        assert_eq!(mid.status(), ObjectStatus::Ready);
+        assert!(mid.is_overloaded());
+        assert_eq!(objects.registry().overloaded_worker_count("m"), 1);
+
+        let rendered = handle.render();
+        let state_of = |reason: &str| {
+            rendered.lines().find(|line| {
+                line.starts_with("smg_worker_state{")
+                    && line.contains(A)
+                    && line.contains(&format!("reason=\"{reason}\""))
+            })
+        };
+        assert!(
+            state_of("pending").is_none_or(|line| line.ends_with(" 0")),
+            "pending state gauge must not stay at 1 after resumed relabel:\n{rendered}"
+        );
+        assert!(
+            state_of("overloaded").is_some_and(|line| line.ends_with(" 1")),
+            "overloaded state gauge must read 1:\n{rendered}"
+        );
+    });
+}

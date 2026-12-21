@@ -228,6 +228,9 @@ impl<G: Generation> Watcher<G> {
         open: impl FnOnce(proto::WatchWorkersRequest) -> F,
     ) -> Result<WatchStream<'_, G>, client::Error> {
         let watch = open(self.request()).await?;
+        if watch.caught_up() && self.at().is_some() {
+            self.objects.resume_followed_overload(&self.store);
+        }
         Ok(WatchStream {
             watcher: self,
             watch,

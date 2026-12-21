@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use smg_grand_central::store::{Overload, WorkerPatch};
+use smg_grand_central::{
+    service::client::Client,
+    store::{Overload, WorkerPatch},
+};
 
 use super::*;
 
@@ -547,6 +550,105 @@ async fn session_loss_clears_followed_overload_so_an_outage_does_not_shed_idle_w
             StatusCode::OK
         );
         assert_eq!(sent.load(Ordering::SeqCst), 1);
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("controller stops clean");
+}
+
+#[tokio::test]
+async fn quiet_reconnect_restores_followed_overload_without_any_status_event() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), HAS_CAPACITY_SHED_SPEC).expect("spec written");
+    let mut controller = Controller::bind(fast_poll_controller())
+        .await
+        .expect("controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("gateway listener");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("controller takes spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway address");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let wait = Arc::new(AtomicU32::new(16));
+        let (url, sent) = load_reporting_worker(Arc::clone(&wait)).await;
+        tell_with_overload(&store, &holder, &url, Overload::default());
+
+        let app = gateway_with_workers(address, &[&url]).await;
+        let expected_digest = store.with_snapshot(|world| world.spec().digest());
+        until("pushed spec applied", || {
+            app.policy_registry
+                .engine()
+                .expect("engine")
+                .spec()
+                .digest()
+                == expected_digest
+        })
+        .await;
+        until("controller published overload", || {
+            controller_row_overloaded(&store, &holder, &url)
+        })
+        .await;
+        sync_watch(&store, &holder, &app, &url, "quiet-reconnect-sync").await;
+        assert!(worker_overloaded(&app, &url));
+
+        let head_before = holder.checkpoint(&store).at;
+        let gateway_id = link(&app)
+            .welcome()
+            .principal
+            .as_ref()
+            .expect("welcomed principal")
+            .subject
+            .clone();
+        let displaced = Client::connect(&format!("http://{address}"), &gateway_id)
+            .await
+            .expect("second client displaces the gateway session");
+        until("session loss cleared followed overload", || {
+            !worker_overloaded(&app, &url)
+        })
+        .await;
+        drop(displaced);
+
+        until("gateway session stands again", || link(&app).stands()).await;
+        assert_eq!(
+            holder.checkpoint(&store).at,
+            head_before,
+            "no worker or status event should occur during quiet reconnect"
+        );
+        let restored = tokio::time::timeout(Duration::from_secs(2), async {
+            while !worker_overloaded(&app, &url) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            restored.is_ok(),
+            "quiet reconnect must restore followed overload without a status event"
+        );
+        assert_eq!(app.worker_registry.overloaded_worker_count(MODEL), 1);
+
+        let router = front_door(&app, app.router_config.max_payload_size).await;
+        let status = placement::controller_answers_within(
+            Duration::ZERO,
+            generate_at_the_front_door(&router, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+
+        stop.send(()).expect("controller serves");
     };
     let (served, ()) = tokio::join!(served, gateway);
     served.expect("controller stops clean");

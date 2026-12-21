@@ -1061,11 +1061,24 @@ impl<G: Generation> Objects<G> {
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         let mut carried = false;
-        if let Some(old) = standing
-            .as_ref()
-            .or(stood.as_ref())
-            .filter(|old| self.carries_overload(&old.object, &object, row))
-        {
+        let follows = self.follows_published_overload();
+        let effective_overload =
+            follows && self.overload_from_row(row.facts.overload, row.overloaded);
+        let previous = if follows {
+            effective_overload
+                .then(|| standing.as_ref().or(stood.as_ref()))
+                .flatten()
+        } else {
+            #[cfg(feature = "controller")]
+            {
+                standing.as_ref().filter(|old| {
+                    self.judges_overload(object.as_ref()) && same_thresholds(&old.object, &object)
+                })
+            }
+            #[cfg(not(feature = "controller"))]
+            None
+        };
+        if let Some(old) = previous {
             let previous = &old.object;
             // Read under the old object's mutation lock: a verdict being written on it lands first.
             let carry = |worker: &Arc<dyn Worker>| {
@@ -1080,12 +1093,11 @@ impl<G: Generation> Objects<G> {
             self.registry
                 .apply_if_revision(&id, previous.revision(), carry);
         }
-        if !carried
-            && object.status() == ObjectStatus::Ready
-            && self.follows_published_overload()
-            && self.overload_from_row(row.facts.overload, row.overloaded)
-        {
-            object.set_status(ObjectStatus::Pending);
+        let hold_pending = !carried && effective_overload && object.status() == ObjectStatus::Ready;
+        if hold_pending {
+            if let Some(state) = object.runtime_state() {
+                state.set_status(ObjectStatus::Pending);
+            }
         }
         #[cfg(feature = "in-process")]
         let _staged = self.enter_staged(
@@ -1093,7 +1105,7 @@ impl<G: Generation> Objects<G> {
             Some((&object, stated)),
         );
         let laid_over = Arc::clone(&object);
-        if old == OldLife::HandsOnAnew {
+        if old == OldLife::HandsOnAnew || hold_pending {
             self.registry
                 .register_or_replace_starting_anew(laid_over, clear_drain);
         } else if clear_drain {
@@ -1127,22 +1139,6 @@ impl<G: Generation> Objects<G> {
             stated,
         };
         self.held.write().replace(row.id, Some((id, laid)));
-    }
-
-    #[cfg_attr(not(feature = "controller"), expect(unused_variables))]
-    fn carries_overload(
-        &self,
-        old: &Arc<dyn Worker>,
-        object: &Arc<dyn Worker>,
-        row: &WorkerRow,
-    ) -> bool {
-        if self.follows_published_overload() {
-            return self.overload_from_row(row.facts.overload, row.overloaded);
-        }
-        #[cfg(feature = "controller")]
-        return self.judges_overload(object.as_ref()) && same_thresholds(old, object);
-        #[cfg(not(feature = "controller"))]
-        false
     }
 }
 

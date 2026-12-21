@@ -133,7 +133,8 @@ The warning names the role and binding, or the profile for an implicit binding.
 A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
 Turning protection off without requesting refusal suppresses the missing-limit warning.
 
-Under standalone Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0; under a controller, followed worker vetoes count in `smg_workers_overloaded` and filter EPD `/readiness` when shedding is enabled.
+On a standalone gateway, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
+Under a controller, followed workers' vetoes count in `smg_workers_overloaded` while the link stands and, with shedding on, filter EPD `/readiness`.
 Watch `smg_policy_admission_load_limit_use_ratio` and `smg_policy_admission_load_limit_workers`.
 
 The command line refuses a replaced flag once you type it, even at its default value.

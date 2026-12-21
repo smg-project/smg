@@ -1020,7 +1020,7 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     const NAME_FILES: [&str; 2] = ["engine/decision.rs", "names.rs"];
-    const OTHER_WORDS: [(&str, &str); 15] = [
+    const OTHER_WORDS: [(&str, &str); 16] = [
         (
             "src/engine/framework.rs:",
             ": the constant UNWRITTEN spells \"unwritten\"",
@@ -1080,6 +1080,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/service/protocol.rs:",
             ": the constant PRINCIPAL_ENTRY spells \"x-smg-principal\"",
+        ),
+        (
+            "src/service/protocol.rs:",
+            ": the constant WATCH_CAUGHT_UP spells \"x-smg-watch-caught-up\"",
         ),
     ];
     const HINT: &str = "A name the engine refuses under goes in `KEPT` (src/engine/decision.rs); \

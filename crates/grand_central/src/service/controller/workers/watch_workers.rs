@@ -440,6 +440,44 @@ impl Watching {
         let floor = self.source.feed.floor();
         self.last(Ok(worker_wire::start_again(floor)))
     }
+
+    pub(crate) fn caught_up(&self) -> bool {
+        let At::Start(Start::After(place)) = self.at else {
+            return false;
+        };
+        if self.source.role.has_changed().is_err()
+            || self.source.term.is_some_and(|term| {
+                self.source.role.borrow().is_none()
+                    || self.source.fence.leader_term(Instant::now()) != Some(term)
+            })
+            || self.source.unsynced().is_some()
+            || !self.source.feed.holds(place)
+        {
+            return false;
+        }
+        let mut cursor = place;
+        let mut stamp = ReadStamp::default();
+        let mut entries = Vec::new();
+        loop {
+            if self
+                .source
+                .feed
+                .read_if_moved(&mut stamp, cursor, HELD, &mut entries)
+                .is_err()
+            {
+                return false;
+            }
+            if entries.is_empty() {
+                return true;
+            }
+            for entry in &entries {
+                cursor = entry.at;
+                if self.asked.tells(entry) && worker_wire::member(entry).is_some() {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
