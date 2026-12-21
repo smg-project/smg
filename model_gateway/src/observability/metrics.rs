@@ -66,23 +66,44 @@ mod handles {
 
     pub(super) type ByPath<H> = FxHashMap<String, H>;
     pub(super) type ByMethodAndPath<H> = FxHashMap<&'static str, ByPath<H>>;
-    /// Key by matched path, status, then error code. Keep the standard hasher for error codes
-    /// because response middleware can pass through a worker's code.
-    pub(super) type ByPathStatusAndError =
-        FxHashMap<String, FxHashMap<u16, HashMap<String, Counter>>>;
+    /// Key by matched path, status, then error code.
+    pub(super) type ByPathStatusAndError = FxHashMap<String, FxHashMap<u16, ByErrorCode>>;
+
+    /// The empty code skips hashing. Named codes keep the standard hasher because the recorder
+    /// accepts arbitrary strings from callers.
+    #[derive(Default)]
+    pub(super) struct ByErrorCode {
+        empty: Option<Counter>,
+        named: HashMap<String, Counter>,
+    }
+
+    impl ByErrorCode {
+        pub(super) fn with_counter(
+            &mut self,
+            error_code: &str,
+            build: impl FnOnce() -> Counter,
+            use_counter: impl FnOnce(&Counter),
+        ) {
+            if error_code.is_empty() {
+                use_counter(self.empty.get_or_insert_with(build));
+            } else {
+                with_handle(&mut self.named, error_code, build, use_counter);
+            }
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct StreamLabels {
-        pub(super) router_type: &'static str,
-        pub(super) backend_type: &'static str,
-        pub(super) endpoint: &'static str,
+        pub(super) router_type: *const str,
+        pub(super) backend_type: *const str,
+        pub(super) endpoint: *const str,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct SelectionLabels {
-        pub(super) worker_type: &'static str,
-        pub(super) connection_mode: &'static str,
-        pub(super) policy: &'static str,
+        pub(super) worker_type: *const str,
+        pub(super) connection_mode: *const str,
+        pub(super) policy: *const str,
     }
 
     #[derive(Default)]
@@ -267,7 +288,7 @@ mod handles {
         pub(super) static HTTP_REQUESTS: RefCell<ByMethodAndPath<Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static HTTP_DURATIONS: RefCell<ByMethodAndPath<Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static HTTP_RESPONSES: RefCell<ByPathStatusAndError> = RefCell::new(FxHashMap::default());
-        pub(super) static HTTP_RATE_LIMITS: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static HTTP_RATE_LIMITS: RefCell<FxHashMap<*const str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static HTTP_CONNECTIONS_ACTIVE: RefCell<Option<Gauge>> = const { RefCell::new(None) };
         pub(super) static STREAMS: RefCell<ByLabels<StreamLabels, StreamHandles>> = RefCell::new(FxHashMap::default());
         pub(super) static WORKER_SELECTIONS: RefCell<SelectionCache> = RefCell::new(SelectionCache::default());
@@ -283,7 +304,7 @@ mod handles {
         pub(super) static ROUTING_KEY_SOURCES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static ADMISSION_QUEUE_DEPTH: RefCell<Option<Gauge>> = const { RefCell::new(None) };
         pub(super) static ADMISSION_INFLIGHT: RefCell<Option<Gauge>> = const { RefCell::new(None) };
-        pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(*const str, *const str), Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static CONTROLLER_ASKS: RefCell<FxHashMap<(&'static str, &'static str), Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static REQUEST_BUFFERS_RELEASED_EARLY: RefCell<Option<Counter>> = const { RefCell::new(None) };
         pub(super) static TENANT_TOKENS: RefCell<TenantTokenCache> = RefCell::new(TenantTokenCache::default());
@@ -1470,14 +1491,10 @@ impl Metrics {
             return;
         }
         handles::HTTP_RESPONSES.with_borrow_mut(|by_path| {
-            handles::with_handle(
-                handles::nested(by_path, path)
-                    .entry(status_code)
-                    .or_default(),
-                error_code,
-                build,
-                |counter| counter.increment(1),
-            );
+            handles::nested(by_path, path)
+                .entry(status_code)
+                .or_default()
+                .with_counter(error_code, build, |counter| counter.increment(1));
         });
     }
 
@@ -1498,7 +1515,7 @@ impl Metrics {
     pub fn record_http_rate_limit(result: &'static str) {
         handles::with_static(
             &handles::HTTP_RATE_LIMITS,
-            result,
+            result as *const str,
             || counter!("smg_http_rate_limit_total", "result" => result),
             |count| count.increment(1),
         );
@@ -1763,7 +1780,7 @@ impl Metrics {
     pub fn record_request_body_path(path: &'static str, reason: &'static str) {
         handles::with_static(
             &handles::REQUEST_BODY_PATHS,
-            (path, reason),
+            (path as *const str, reason as *const str),
             || {
                 counter!(
                     "smg_router_request_body_path_total",

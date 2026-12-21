@@ -132,15 +132,6 @@ pub(crate) fn cautious_arc_slice_capacity<T>(
 }
 
 #[inline]
-fn arc_from_vec_no_shrink<T>(items: Vec<T>) -> Arc<[T]> {
-    if items.len() == items.capacity() {
-        Arc::from(items)
-    } else {
-        Arc::from_iter(items)
-    }
-}
-
-#[inline]
 fn deserialize_arc_slice_seq<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
     mut seq: A,
 ) -> Result<Arc<[T]>, A::Error> {
@@ -162,13 +153,13 @@ fn deserialize_arc_slice_seq<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
         while let Some(item) = seq.next_element::<T>()? {
             items.push(item);
         }
-        return Ok(arc_from_vec_no_shrink(items));
+        return Ok(Arc::from(items));
     }
 
     struct PushArcSliceItem<'a, T> {
         single: &'a mut Option<T>,
         items: &'a mut Option<Vec<T>>,
-        hint: Option<usize>,
+        remaining_after_two: Option<usize>,
     }
 
     impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for PushArcSliceItem<'_, T> {
@@ -180,7 +171,7 @@ fn deserialize_arc_slice_seq<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
             if let Some(items) = self.items.as_mut() {
                 items.push(item);
             } else if self.single.is_some() {
-                let cap = cautious_arc_slice_capacity::<T>(self.hint, 2);
+                let cap = cautious_arc_slice_capacity::<T>(self.remaining_after_two, 2);
                 let mut items = Vec::with_capacity(cap);
                 if let Some(first) = self.single.take() {
                     items.push(first);
@@ -194,18 +185,19 @@ fn deserialize_arc_slice_seq<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
         }
     }
 
+    let remaining_after_two = seq.size_hint().map(|hint| hint.saturating_sub(2));
     let mut single: Option<T> = None;
     let mut items: Option<Vec<T>> = None;
     while seq
         .next_element_seed(PushArcSliceItem {
             single: &mut single,
             items: &mut items,
-            hint: seq.size_hint(),
+            remaining_after_two,
         })?
         .is_some()
     {}
     if let Some(items) = items {
-        Ok(arc_from_vec_no_shrink(items))
+        Ok(Arc::from(items))
     } else if let Some(first) = single {
         Ok(Arc::from([first]))
     } else {
@@ -213,6 +205,10 @@ fn deserialize_arc_slice_seq<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
     }
 }
 
+/// Deserialize an `Option<Arc<[T]>>` without serde's `Vec` -> `Box<[T]>` shrink realloc.
+///
+/// Use with `#[serde(default, deserialize_with = "deserialize_optional_arc_slice")]`
+/// on derived structs; without `default`, serde rejects missing keys instead of reading `None`.
 #[inline]
 pub(crate) fn deserialize_optional_arc_slice<'de, T, D>(
     deserializer: D,
@@ -4635,8 +4631,19 @@ mod tests {
         );
         assert_eq!(cautious_arc_slice_capacity::<u32>(Some(5), 3), 8);
         assert_eq!(cautious_arc_slice_capacity::<u32>(None, 3), 4);
-        assert_eq!(cautious_arc_slice_capacity::<Tool>(Some(18), 3), 18);
-        assert_eq!(cautious_arc_slice_capacity::<Tool>(Some(usize::MAX), 3), 18);
-        assert_eq!(cautious_arc_slice_capacity::<Tool>(None, 3), 4);
+        let tool_cap = (4096 / size_of::<Tool>().max(1)).max(3);
+        assert_eq!(
+            cautious_arc_slice_capacity::<Tool>(Some(tool_cap), 3),
+            tool_cap
+        );
+        assert_eq!(
+            cautious_arc_slice_capacity::<Tool>(Some(usize::MAX), 3),
+            tool_cap
+        );
+        assert_eq!(cautious_arc_slice_capacity::<Tool>(Some(0), 2), 2);
+        assert_eq!(
+            cautious_arc_slice_capacity::<Tool>(None, 3),
+            4.min(tool_cap)
+        );
     }
 }
