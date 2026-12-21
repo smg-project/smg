@@ -1133,6 +1133,28 @@ fn a_replayed_deferred_decode_after_dp_resize_frees_surviving_rank_on_eviction()
     }
 }
 
+fn file_pair_at(bed: &Bed, n: u8, later: bool, at: Instant) -> (Lease, Option<Lease>) {
+    let (store, objects) = bed;
+    let request = Checked::new(pair_frame(n, later)).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (at, at), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    store
+        .deciding(|world| {
+            let (decision, booked) =
+                decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
+                    .expect("the engine decides");
+            issue_pair(store, world, objects, &taken, 1, &decision, booked)
+        })
+        .expect("the store files the leases")
+        .expect("a pick")
+}
+
+fn swept_booked_on(store: &MemoryStore, at: Instant) -> (Vec<f64>, usize) {
+    store.with_snapshot(|world| world.applied().sweep(at));
+    booked_on(store)
+}
+
 #[test]
 fn a_restored_chosen_decode_does_not_deduct_another_send_on_the_same_rank() {
     use crate::{
@@ -1148,28 +1170,8 @@ fn a_restored_chosen_decode_does_not_deduct_another_send_on_the_same_rank() {
         let (store, objects) = &bed;
         let hand = open(store, GATEWAY);
 
-        let file_at = |n: u8, later: bool, at: Instant| {
-            let request = Checked::new(pair_frame(n, later)).expect("a frame the record holds");
-            let taken = taken_at(&request, GATEWAY, (at, at), None);
-            let (mut frames, own) = (FrameBuffers::default(), Part::default());
-            let loads = Arc::new(LoadSnapshot::default());
-            store
-                .deciding(|world| {
-                    let (decision, booked) =
-                        decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
-                            .expect("the engine decides");
-                    issue_pair(store, world, objects, &taken, 1, &decision, booked)
-                })
-                .expect("the store files the leases")
-                .expect("a pick")
-        };
-        let swept_at = |at: Instant| {
-            store.with_snapshot(|world| world.applied().sweep(at));
-            booked_on(store)
-        };
-
         let t0 = Instant::now() + Duration::from_secs(1);
-        let (first, first_decode) = file_at(1, true, t0);
+        let (first, first_decode) = file_pair_at(&bed, 1, true, t0);
         assert!(first_decode.is_none(), "first decode starts chosen");
         let sides = store.sides(GATEWAY, first.id).expect("pair on file");
         let decode_side = sides.decode.expect("decode side");
@@ -1208,7 +1210,7 @@ fn a_restored_chosen_decode_does_not_deduct_another_send_on_the_same_rank() {
             LeaseState::Dispatched { at: t_restore }
         );
         assert_eq!(
-            swept_at(t_restore),
+            swept_booked_on(store, t_restore),
             (vec![0.0, 1.0], 0),
             "restored Chosen decode credits its rank at original issue time"
         );
@@ -1224,7 +1226,7 @@ fn a_restored_chosen_decode_does_not_deduct_another_send_on_the_same_rank() {
         );
 
         let t_second = t_restore + Duration::from_secs(1);
-        let (second, second_decode) = file_at(2, false, t_second);
+        let (second, second_decode) = file_pair_at(&bed, 2, false, t_second);
         assert_eq!(
             second_decode.expect("second decode issued").booked,
             decode_worker
@@ -1234,7 +1236,7 @@ fn a_restored_chosen_decode_does_not_deduct_another_send_on_the_same_rank() {
                 .expect("the frame reads");
         }
         assert_eq!(
-            swept_at(t_second),
+            swept_booked_on(store, t_second),
             (vec![1.0, 1.0], 0),
             "second send is counted on the same rank"
         );
@@ -1247,7 +1249,7 @@ fn a_restored_chosen_decode_does_not_deduct_another_send_on_the_same_rank() {
             completed(store, &hand, &ended).expect("the frame reads");
         }
         assert_eq!(
-            swept_at(t_second),
+            swept_booked_on(store, t_second),
             (vec![1.0, 1.0], 0),
             "by_release={by_release}: ending restored Chosen decode must not deduct another send on the same rank"
         );
@@ -1273,6 +1275,102 @@ fn a_restored_chosen_decode_does_not_deduct_another_send_on_the_same_rank() {
         assert!(
             matches!(third, Decision::Queue(_)),
             "by_release={by_release}: third request stays held while second send remains counted: {third:?}"
+        );
+    }
+}
+
+#[test]
+fn a_filed_again_issued_decode_clears_its_replayed_credit_past_an_intervening_report() {
+    use crate::store::LeaseState;
+
+    for by_release in [false, true] {
+        let bed = one_each_bed(full_document([4, 1]));
+        let (store, objects) = &bed;
+        let hand = open(store, GATEWAY);
+
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let (first, first_decode) = file_pair_at(&bed, 1, false, t0);
+        let decode_worker = first_decode.expect("first decode starts issued").booked;
+        let decode_key = objects.read_row(decode_worker).expect("row").facts.key;
+        let sides = store.sides(GATEWAY, first.id).expect("pair on file");
+        assert!(
+            sides.decode.expect("decode side").state.is_issued(),
+            "decode stands issued"
+        );
+
+        lifecycle::dispatched(store, &hand, &sent(&first, proto::Side::Prefill, 0), t0)
+            .expect("the frame reads");
+        completed(store, &hand, &prefill_ended(&first)).expect("the prefill ends");
+        let after_prefill = store.sides(GATEWAY, first.id).expect("pair stays on file");
+        assert_eq!(after_prefill.record.state, LeaseState::Completed);
+        assert!(
+            after_prefill.decode.expect("decode side").state.is_issued(),
+            "decode still waits issued after prefill ends"
+        );
+
+        let t_renew = after_prefill.record.dispatch_deadline + Duration::from_secs(1);
+        assert!(
+            store.expire(t_renew).is_empty(),
+            "unsent decode renews its deadline once after prefill completes"
+        );
+        let renewed = store
+            .sides(GATEWAY, first.id)
+            .expect("pair stays on file during renewed deadline");
+        let t_expire = renewed.record.dispatch_deadline + Duration::from_secs(1);
+        assert_eq!(
+            store.expire(t_expire).len(),
+            1,
+            "decode expires past its renewed deadline"
+        );
+        assert!(
+            store.sides(GATEWAY, first.id).is_none(),
+            "expired pair leaves the file into remembered"
+        );
+        assert_eq!(
+            swept_booked_on(store, t_expire),
+            (vec![0.0, 0.0], 0),
+            "expired pair leaves no decode credit"
+        );
+
+        let t_report = t_expire + Duration::from_secs(1);
+        let mut report = one_rank_load(0, 0.0, 0.0);
+        report.sampled_at = Some(t_report);
+        let loads = LoadSnapshot::from_loads_for_test(vec![(decode_key, report)]);
+        store.with_snapshot(|world| world.applied().reported(&loads, t_report));
+
+        let t_replay = t_report + Duration::from_secs(1);
+        lifecycle::dispatched(
+            store,
+            &hand,
+            &sent(&first, proto::Side::Decode, 0),
+            t_replay,
+        )
+        .expect("the frame reads");
+        let replayed = store
+            .sides(GATEWAY, first.id)
+            .expect("late decode dispatch files pair again");
+        assert_eq!(replayed.record.state, LeaseState::Completed);
+        assert_eq!(
+            replayed.decode.expect("decode side").state,
+            LeaseState::Dispatched { at: t_replay }
+        );
+        assert_eq!(
+            swept_booked_on(store, t_replay),
+            (vec![0.0, 1.0], 0),
+            "by_release={by_release}: replayed decode credits its rank at replay time"
+        );
+
+        if by_release {
+            let released = abandoned_decode(&first);
+            lifecycle::released(store, &hand, &released).expect("the frame reads");
+        } else {
+            let ended = given_up(&first, proto::Side::Decode, decode_worker);
+            completed(store, &hand, &ended).expect("the frame reads");
+        }
+        assert_eq!(
+            swept_booked_on(store, t_replay),
+            (vec![0.0, 0.0], 0),
+            "by_release={by_release}: ending filed-again issued decode drops decode limit used back to 0.0"
         );
     }
 }
