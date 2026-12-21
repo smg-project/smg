@@ -55,9 +55,6 @@ const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host tha
 
 const TENANT_FAIR_WITH_NO_TENANT: &str = "an order by tenant, under a host that states no tenant";
 
-const NO_SCHEDULER: &str =
-    "a scheduler with one queue or more: an admission with a `sent.` metric states one";
-
 const SCHEDULER_WITH_NO_LOAD_LIMIT: &str =
     "left out: a scheduler holds requests for a load limit, and the admission states none";
 
@@ -445,19 +442,33 @@ fn check_hold(
     at: &At,
     sizing: Sizing,
 ) -> Result<(), SpecError> {
-    let mut counts_sends = false;
-    for (role, index, load_limit) in admission.load_limits_listed() {
-        let at = At::new(format!("{}.load_limits.{role}[{index}]", at.0));
-        counts_sends |= check_load_limit(load_limit, role, spec, signals, &at, sizing)?;
+    let mut any_counts_sends = false;
+    let mut missing_send_role = None;
+    for role in SIDES {
+        let Some(listed) = admission.load_limits.get(role) else {
+            continue;
+        };
+        let mut role_counts_sends = false;
+        for (index, load_limit) in listed.iter().enumerate() {
+            let at = At::new(format!("{}.load_limits.{role}[{index}]", at.0));
+            role_counts_sends |= check_load_limit(load_limit, role, spec, signals, &at, sizing)?;
+        }
+        any_counts_sends |= role_counts_sends;
+        if role != "encode" && !role_counts_sends && missing_send_role.is_none() {
+            missing_send_role = Some(role);
+        }
     }
     let Some(scheduler) = &admission.scheduler else {
-        return if counts_sends {
-            Err(at.bad("scheduler", UNSET, NO_SCHEDULER))
-        } else {
-            Ok(())
-        };
+        return Ok(());
     };
-    if !counts_sends {
+    if let Some(role) = missing_send_role {
+        return Err(at.sub("load_limits").bad(
+            role,
+            "no `sent.` metric",
+            "valid with a scheduler: each listed non-`encode` role needs a `sent.` metric",
+        ));
+    }
+    if !any_counts_sends {
         return Err(at.bad(
             "load_limits",
             "no `sent.` metric",
@@ -824,6 +835,21 @@ pub(super) fn profile_of<'a>(binding: &'a BindingSpec, side: &str) -> Option<&'a
     binding.profile.as_ref()?.of(side)
 }
 
+fn metric_reads_sent_tally(name: &str) -> bool {
+    name == AdmissionLoadLimit::UNCACHED_TOKENS
+        || CostTerm::named(name).is_some_and(CostTerm::reads_sent)
+}
+
+pub(super) fn reads_sent_tally(admission: &Admission) -> bool {
+    admission.load_limits_listed().any(|(role, _, limit)| {
+        role != "encode"
+            && limit
+                .metrics
+                .iter()
+                .any(|metric| metric_reads_sent_tally(&metric.name))
+    })
+}
+
 pub(super) fn load_limit_reads_sent(spec: &PolicySpec, profile: &str) -> bool {
     spec.bindings.iter().any(|binding| {
         let Some(admission) = binding
@@ -839,10 +865,10 @@ pub(super) fn load_limit_reads_sent(spec: &PolicySpec, profile: &str) -> bool {
                 && profile_of(binding, side) == Some(profile)
                 && admission.load_limits.get(side).is_some_and(|limits| {
                     limits.iter().any(|limit| {
-                        limit.metrics.iter().any(|metric| {
-                            metric.name == AdmissionLoadLimit::UNCACHED_TOKENS
-                                || CostTerm::named(&metric.name).is_some_and(CostTerm::reads_sent)
-                        })
+                        limit
+                            .metrics
+                            .iter()
+                            .any(|metric| metric_reads_sent_tally(&metric.name))
                     })
                 })
         })
@@ -895,7 +921,7 @@ pub(super) fn check_admissions_alike(
                 one_plan.then_some(SECOND_ADMISSION)
             } else if held[first] != held[second] {
                 Some(OTHER_LABELS)
-            } else if admissions[name].scheduler.is_none()
+            } else if !reads_sent_tally(&admissions[name])
                 || keep_one_tally(earlier, later, profiles)
             {
                 None

@@ -134,6 +134,11 @@ impl Phase {
             Self::Encode => Role::Encode,
         }
     }
+
+    /// Whether this phase reads the KV-event index for `match.uncached_tokens`.
+    pub(crate) const fn takes_estimate(self) -> bool {
+        matches!(self, Self::Single | Self::Prefill)
+    }
 }
 
 /// What the request's block hashes were computed over.

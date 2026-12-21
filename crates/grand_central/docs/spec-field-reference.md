@@ -209,7 +209,7 @@ Without the block, write `sticky_header`: the validator says it must be `named w
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `load_limits` | map from role to list of load limits | At least one per listed role, at most six in all | Unset | Each role (`single`, `prefill`, `decode` or `encode`) must belong to every plan that uses the admission. |
-| `scheduler` | map | Required exactly when a load limit counts sends | Unset | Queues for limits with a `sent.` metric. |
+| `scheduler` | map | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric | Unset | Queues for limits with a `sent.` metric. |
 | `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of each worker's ceiling and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 

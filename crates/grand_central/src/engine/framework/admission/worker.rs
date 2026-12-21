@@ -38,6 +38,14 @@ pub(crate) struct Verdicts<'a> {
     limits: &'a Arc<LoadLimits>,
     level: usize,
     pools: u8,
+    shut: bool,
+}
+
+impl Verdicts<'_> {
+    pub(crate) const fn shut(mut self, shut: bool) -> Self {
+        self.shut = shut;
+        self
+    }
 }
 
 impl Admitted {
@@ -56,6 +64,7 @@ impl Admitted {
             limits,
             level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
             pools,
+            shut: false,
         }
     }
 
@@ -114,6 +123,9 @@ impl WorkerVerdict for Verdicts<'_> {
         let member = member_among(&self.senders, self.limits, pool, key)?;
         if member.memberships(key) == 0 {
             return None;
+        }
+        if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
+            return Some(true);
         }
         let mut word = member.load.over.load(SeqCst) & !NOT_READY;
         if word & UNREPORTED != 0 {
@@ -837,7 +849,10 @@ impl Since {
                 };
             }
             #[cfg(test)]
-            super::tests::run_the_rejudge_cas_step();
+            {
+                super::tests::run_the_rejudge_step();
+                super::tests::run_the_rejudge_cas_step();
+            }
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     load_limits.moved_over(was, next);

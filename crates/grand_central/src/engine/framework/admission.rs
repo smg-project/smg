@@ -349,7 +349,7 @@ impl LoadLimitRule {
         (over, percent_of(over, self.reopen))
     }
 
-    pub(super) fn reads_sends(&self) -> bool {
+    pub(crate) fn reads_sends(&self) -> bool {
         self.terms.sent_requests != 0.0
             || self.terms.sent_tokens != 0.0
             || self.terms.in_flight != 0.0
@@ -758,6 +758,10 @@ impl LoadLimits {
 
     pub(crate) fn left(&self, tokens: u32, held: u32) -> u32 {
         left(tokens, held, self.floor)
+    }
+
+    pub(crate) const fn scheduled(&self) -> bool {
+        self.bands.0 <= self.bands.1
     }
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
@@ -2416,7 +2420,7 @@ impl Admitted {
         self.reads_window |= rules
             .iter()
             .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
-        self.keeps |= hold.keeps();
+        self.keeps |= bands.0 <= bands.1 && hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
             name: name.into(),

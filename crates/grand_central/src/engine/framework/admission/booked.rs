@@ -79,7 +79,7 @@ impl LoadLimits {
         }
     }
 
-    fn before_count(&self) -> bool {
+    pub(crate) fn before_count(&self) -> bool {
         self.hold.follows() && self.latch.load(Relaxed) & BEFORE_COUNT != 0
     }
 
@@ -842,7 +842,10 @@ impl Admitted {
 
     /// Both ends inclusive; `None` where no admission keeps one.
     pub(crate) fn held_bands(&self) -> Option<(i32, i32)> {
-        let holding = self.admissions.iter().filter(|of| of.hold.keeps());
+        let holding = self
+            .admissions
+            .iter()
+            .filter(|of| of.bands.0 <= of.bands.1 && of.hold.keeps());
         let bands = holding.map(|of| of.bands);
         bands.reduce(|(least, most), (low, high)| (least.min(low), most.max(high)))
     }

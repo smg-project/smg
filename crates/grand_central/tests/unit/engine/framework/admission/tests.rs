@@ -1148,6 +1148,24 @@ fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
 }
 
+thread_local! {
+    static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_the_rejudge_step() {
+    if let Some(step) = AT_THE_REJUDGE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
+    AT_THE_REJUDGE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
+    interleaved::at_the_crossing(step);
+}
+
 #[test]
 fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));

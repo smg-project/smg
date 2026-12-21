@@ -29,6 +29,10 @@ pub(crate) fn run_the_crossing_step() {
     }
 }
 
+pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
+    AT_THE_CROSSING.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
 /// One worker under `rules`, its list asked, leaked for a step that reads it.
 fn leaked(rules: Vec<LoadLimitRule>) -> (&'static Room, Instant) {
     let room: &'static Room = Box::leak(Box::new(room(rules, 1)));

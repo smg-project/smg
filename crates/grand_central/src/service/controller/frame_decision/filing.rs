@@ -5,7 +5,7 @@ use tracing::error;
 use super::{
     super::{
         decision_slots::DecisionCall,
-        lease_words::{issued_later, issuing},
+        lease_words::{issued_later, issuing, WakeOwed},
         wire::Checked,
     },
     Booked, DecodeBooked, PairBooked,
@@ -319,6 +319,7 @@ pub(crate) fn issue_pair(
         }
         stages.on_decision_issued(lease, decision);
     };
+    let _wake = stages.ends_sends().then(|| WakeOwed(world));
     let words = (chosen.decode_placing.under_canary(), prefill_row);
     let filed = both.and_then(|()| store.issue_decided_pair(record, side, words, told));
     if filed.is_err() && keeps() {
@@ -421,8 +422,9 @@ pub(crate) fn issue_decode(
             }
         }
     };
-    let issued = store.issue_decided_decode(taken.gateway, lease, side, taken.now, told);
     let stages = world.spec().engine();
+    let _wake = stages.ends_sends().then(|| WakeOwed(world));
+    let issued = store.issue_decided_decode(taken.gateway, lease, side, taken.now, told);
     // A count of sends took the side here where its stages hear of it, and there alone the
     // decodes' part ends behind it; a side its sessions rule keeps books on to its dispatch
     // ([`decode_taken`]).
