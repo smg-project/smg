@@ -1,15 +1,15 @@
-//! The engine clients' HTTP/2 channel: one connection per engine, every call
-//! run over h2 from the task that makes it.
+//! The engine clients' HTTP/2 channel: one primary connection per engine
+//! (plus a lazy KV-event sibling on IP endpoints), run over h2 from the caller.
 //!
 //! Each gRPC client of this crate (`vllm_engine`, `sglang_scheduler`,
 //! `tokenspeed_scheduler`, `trtllm_service`, `mlx_engine`, and the EPD
 //! encode client `tokenspeed_encoder`) connects to its backend the same
 //! way: accept `http://`/`grpc://` (or TLS `https://`/`grpcs://`), convert the
 //! gRPC scheme to its HTTP equivalent, dial under a connect timeout, and
-//! run every call over a [`Channel`] with the same keep-alive and window
-//! profile. This module centralises that pipeline so adding a new engine,
-//! or tuning the transport profile, touches one place instead of one per
-//! client.
+//! run every call over a [`Channel`] with the same keep-alive profile (and a
+//! 4 MiB stream window on the KV-event sibling). This module centralises that
+//! pipeline so adding a new engine, or tuning the transport profile, touches
+//! one place instead of one per client.
 //!
 //! The channel is this crate's own `tower::Service` over h2's client
 //! handle rather than tonic's `Channel`. tonic's fronts hyper's HTTP/2
@@ -36,8 +36,8 @@ use std::{
     io::{self, ErrorKind},
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
     time::Duration,
@@ -55,7 +55,7 @@ use rustls::{
 use smg_worker::worker::{EngineDial, GrpcPolicyRefusal, GrpcSendPolicy};
 use tokio::{
     sync::watch,
-    time::{timeout_at, Instant},
+    time::{timeout, timeout_at, Instant},
 };
 use tokio_rustls::TlsConnector;
 use tonic::{
@@ -67,6 +67,7 @@ use tonic::{
         },
         Body as _, Bytes, Service,
     },
+    metadata::MetadataValue,
     Code, ConnectError,
 };
 use tracing::{debug, info};
@@ -98,6 +99,7 @@ pub struct RecvBody {
     stream: RecvStream,
     write: Option<BodyWrite>,
     end: Arc<End>,
+    kv: (Option<KvGuard>, bool),
 }
 
 impl Service<Request<tonic::body::Body>> for Channel {
@@ -113,6 +115,7 @@ impl Service<Request<tonic::body::Body>> for Channel {
 
     fn call(&mut self, request: Request<tonic::body::Body>) -> Self::Future {
         let (mut parts, body) = request.into_parts();
+        let probe = parts.extensions.remove::<ProbeCall>();
         let mut uri = self.shared.origin.clone().into_parts();
         uri.path_and_query = parts.uri.path_and_query().cloned();
         parts.uri = match Uri::from_parts(uri) {
@@ -145,7 +148,15 @@ impl Service<Request<tonic::body::Body>> for Channel {
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
-            exchange(response, stream, body, connection.end, ended).await
+            if let Some(p) = &probe {
+                let _ = p.end.set(Arc::clone(&connection.end));
+            }
+            let kv = shared.kv.primary.clone().map(|p| {
+                shared.kv.active_streams.fetch_add(1, Ordering::AcqRel);
+                KvGuard(Arc::clone(&shared.kv.active_streams), p)
+            });
+            let gate = probe.map(|p| (connection.requests, p));
+            exchange(response, stream, body, connection.end, ended, kv, gate).await
         })
     }
 }
@@ -359,6 +370,7 @@ pub fn credential_refusal(code: Code) -> Option<&'static str> {
 }
 
 fn redact_grpc_status(fields: &mut HeaderMap) -> bool {
+    fields.remove(KV_HDR);
     let Some(status) = fields.get(&GRPC_STATUS) else {
         return false;
     };
@@ -396,7 +408,36 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 /// Grace beyond `connect_timeout` so a live dial delivers its own error before waiters evict it.
 const DIAL_SLOT_GRACE: Duration = Duration::from_millis(50);
 
+/// Cap on sibling subscribe setup, leaving headroom inside the worker's 500 ms contact grace.
+const SIBLING_FALLBACK_WAIT: Duration = Duration::from_millis(200);
+
+const KV_HDR: &str = "x-smg-kv-channel";
+const KV_FAILOVER: &str = "failover";
+const KV_RETIRED: &str = "retired";
+
 type DialOutcome = Result<Connection, (ErrorKind, DialFailure)>;
+
+#[derive(Default)]
+struct ProbeState {
+    end: OnceLock<Arc<End>>,
+    sent: OnceLock<(u64, Instant)>,
+}
+
+type ProbeCall = Arc<ProbeState>;
+
+#[derive(Default)]
+struct KvState {
+    /// Primary only: lazy KV-event sibling channel for IP-literal endpoints.
+    sibling: OnceLock<Arc<Shared>>,
+    /// Sibling only: back-reference to the primary channel (`Some` marks this `Shared` as sibling).
+    primary: Option<Weak<Shared>>,
+    /// Primary only: keep routing subscribes directly to primary until a primary subscribe succeeds.
+    prefer_primary: AtomicBool,
+    /// Primary only: previous probe retired primary; a second consecutive retirement sets `prefer_primary`.
+    retired_probe: AtomicBool,
+    /// Sibling only: open KV streams on this sibling; gates primary probe bounding.
+    active_streams: Arc<AtomicUsize>,
+}
 
 struct DialSlot {
     id: u64,
@@ -410,6 +451,7 @@ fn unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Default)]
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -421,6 +463,7 @@ pub(crate) struct Shared {
     authorization: Option<HeaderValue>,
     connect_timeout: Duration,
     tls: Option<TlsDial>,
+    kv: KvState,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
@@ -482,6 +525,53 @@ impl Channel {
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)
     }
+
+    #[cfg(test)]
+    pub(crate) fn kv_event_sibling(&self) -> Self {
+        let shared = self
+            .shared
+            .sibling_or_primary(false)
+            .0
+            .map_or_else(|| Arc::clone(&self.shared), |(s, _)| s);
+        let policy = self.policy.clone();
+        Self { shared, policy }
+    }
+
+    /// Runs `attempt` on the KV-event sibling, then once on the primary if the sibling's transport
+    /// fails (dial, h2, keep-alive) or gives no response head within `SIBLING_FALLBACK_WAIT` (which
+    /// spans the sibling's dial). Engine statuses and policy refusals pass through as is; post-head
+    /// sibling errors preserve their status while marking failover so the next subscribe runs on
+    /// primary.
+    pub(crate) async fn subscribe_kv<F: Future<Output = Result<T, tonic::Status>>, T>(
+        &self,
+        mut attempt: impl FnMut(Self) -> F,
+    ) -> Result<T, tonic::Status> {
+        let (sib, forced) = self.shared.sibling_or_primary(false);
+        if let Some((shared, wait)) = sib {
+            let policy = self.policy.clone();
+            let reason = match timeout(wait, attempt(Self { shared, policy })).await {
+                Ok(Err(s)) if is_conn_err(&s, false) => s.to_string(),
+                Ok(r) => return r,
+                Err(elapsed) => elapsed.to_string(),
+            };
+            info!("KV-event sibling to {} failed: {reason}", self.peer());
+        }
+        let res = attempt(self.clone()).await;
+        let _ = (forced && res.is_ok()).then(|| self.shared.sibling_or_primary(true));
+        res
+    }
+
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
+    }
+}
+
+fn is_conn_err(s: &tonic::Status, skip_graceful: bool) -> bool {
+    let ok = |h: &h2::Error| !(skip_graceful && End::remote_graceful(h));
+    policy_refusal(s).is_none()
+        && sources(s).any(|e| {
+            e.is::<ConnectError>() || e.is::<KeepAliveTimeout>() || e.downcast_ref().is_some_and(ok)
+        })
 }
 
 /// `endpoint` as the origin of a channel's calls: an `http://` or `https://` URI with
@@ -577,6 +667,7 @@ impl Shared {
             authorization: key.map(bearer).transpose()?,
             connect_timeout,
             tls,
+            kv: KvState::default(),
             live: Mutex::new(None),
             dial: Mutex::default(),
             dials: AtomicU64::new(0),
@@ -652,12 +743,13 @@ impl Shared {
         let weak = Arc::downgrade(self);
         let origin = self.origin.clone();
         let tls = self.tls.clone();
+        let kv = self.kv.primary.is_some();
         #[cfg(test)]
         let gate = Arc::clone(&self.dial_gate);
         let task = tokio::spawn(async move {
             #[cfg(test)]
             drop(gate.lock().await);
-            let res = connection::connect(&origin, dl, tls.as_ref()).await;
+            let res = connection::connect(&origin, dl, tls.as_ref(), kv).await;
             let Some(shared) = weak.upgrade() else {
                 return;
             };
@@ -686,7 +778,7 @@ impl Shared {
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(&self) -> Result<Connection, BoxError> {
         let dl = crate::RequestDeadline::after(self.connect_timeout);
-        let connection = connection::connect(&self.origin, dl, self.tls.as_ref()).await?;
+        let connection = connection::connect(&self.origin, dl, self.tls.as_ref(), false).await?;
         let previous = unpoison(&self.live).replace(connection.clone());
         if previous.is_some() {
             info!(
@@ -702,6 +794,95 @@ impl Shared {
         let mut conn = self.live()?;
         (!matches!(conn.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))).then_some(conn)
     }
+
+    /// Lazy KV-event sibling for direct IP endpoints; hostnames retain primary for pod affinity.
+    fn sibling_or_primary(self: &Arc<Self>, clear: bool) -> (Option<(Arc<Self>, Duration)>, bool) {
+        let f = self.kv.prefer_primary.fetch_and(!clear, Ordering::AcqRel);
+        let h = self.origin.host().unwrap_or_default();
+        let ip = h.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+        if clear || f || self.kv.primary.is_some() || ip.is_err() {
+            return (None, f);
+        }
+        let sib = Arc::clone(self.kv.sibling.get_or_init(|| {
+            let mut sh = Shared::default();
+            (sh.origin, sh.connect_timeout) = (self.origin.clone(), self.connect_timeout);
+            (sh.authorization, sh.tls) = (self.authorization.clone(), self.tls.clone());
+            sh.kv.primary = Some(Arc::downgrade(self));
+            Arc::new(sh)
+        }));
+        let w = self.connect_timeout.min(SIBLING_FALLBACK_WAIT);
+        (Some((sib, w)), false)
+    }
+
+    /// Bounds a unary primary probe while a KV sibling stream is active, retiring only a dispatched
+    /// connection generation when it times out or drops with no external receive progress.
+    pub(crate) async fn probe<Q, R, F: Future<Output = Result<R, tonic::Status>>>(
+        &self,
+        mut req: tonic::Request<Q>,
+        call: impl FnOnce(tonic::Request<Q>) -> F,
+    ) -> Result<R, tonic::Status> {
+        let kv = &self.kv;
+        let prev = kv.retired_probe.swap(false, Ordering::AcqRel);
+        let on = |b: &Arc<Self>| b.kv.active_streams.load(Ordering::Acquire) > 0;
+        if !kv.sibling.get().is_some_and(on) {
+            return call(req).await;
+        }
+        let used: ProbeCall = Arc::default();
+        req.extensions_mut().insert(Arc::clone(&used));
+        let rx = |e: &End| e.rx_seq.load(Ordering::Acquire);
+        let live = self.live_ready().map(|c| (rx(&c.end), c.end));
+        let w = self.connect_timeout.min(Duration::from_secs(2));
+        let wait = live.as_ref().map_or(w, |_| Duration::from_secs(4));
+        let (mut status, timed_out) = match timeout(wait, call(req)).await {
+            Ok(Err(e)) if is_conn_err(&e, true) => (e, false),
+            Ok(Ok(r)) => {
+                let _ = used.end.get().map(|e| e.note_rx(true));
+                return Ok(r);
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => (keep_alive_timeout_status(), true),
+        };
+        let mut count = true;
+        if let (Some(p), Some((seq, at))) = (used.end.get(), used.sent.get()) {
+            let lb = live.filter(|(_, l)| Arc::ptr_eq(l, p));
+            let b = lb.map_or(*seq, |x| x.0);
+            let (short, mut st) = (timed_out && at.elapsed() < wait / 2, unpoison(&self.live));
+            if rx(p) != b || short || st.as_ref().is_some_and(|c| !Arc::ptr_eq(&c.end, p)) {
+                return Err(status);
+            }
+            tracing::warn!("primary {} unresponsive; retiring", peer_of(&self.origin));
+            count = st.take().is_some();
+            p.retire();
+        } else if self.live_ready().is_some() {
+            return Err(status);
+        }
+        kv.prefer_primary.fetch_or(prev, Ordering::AcqRel);
+        kv.retired_probe.fetch_or(!prev && count, Ordering::Release);
+        let v = MetadataValue::from_static(KV_RETIRED);
+        status.metadata_mut().insert(KV_HDR, v);
+        Err(status)
+    }
+
+    fn fail_recv(kv: &mut Option<KvGuard>, err: BoxError) -> BoxError {
+        let p = kv.take().and_then(|g| g.1.upgrade());
+        if let Some(p) = p.filter(|p| p.live_ready().is_some()) {
+            p.kv.prefer_primary.store(true, Ordering::Release);
+            let mut s = tonic::Status::from_error(err);
+            s.metadata_mut()
+                .insert(KV_HDR, MetadataValue::from_static(KV_FAILOVER));
+            return Box::new(s);
+        }
+        err
+    }
+}
+
+#[derive(Debug)]
+struct KvGuard(Arc<AtomicUsize>, Weak<Shared>);
+
+impl Drop for KvGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The write and the head are polled together so a peer that answers before reading the whole
@@ -712,27 +893,51 @@ async fn exchange(
     body: tonic::body::Body,
     end: Arc<End>,
     ended: bool,
+    mut kv: Option<KvGuard>,
+    mut gate: Option<(client::SendRequest<Bytes>, ProbeCall)>,
 ) -> Result<Response<RecvBody>, BoxError> {
+    let probe = gate.is_some();
     let mut response = pin!(response);
-    let mut write = (!ended).then(|| BodyWrite::new(stream, body));
+    let mut write = (!ended).then(|| BodyWrite::new(stream, body, probe));
     let head = poll_fn(|cx| {
         if let Some(pending) = &mut write {
-            let written = Pin::new(pending).poll(cx);
-            match written {
-                Poll::Ready(Ok(()) | Err(Unwritten::Stream)) => write = None,
+            match Pin::new(pending).poll(cx) {
+                Poll::Ready(Ok(())) => write = None,
+                Poll::Ready(Err(Unwritten::Stream)) => {
+                    write = None;
+                    gate = None;
+                }
                 Poll::Ready(Err(Unwritten::Body(e))) => return Poll::Ready(Err(e)),
                 Poll::Pending => {}
+            }
+        }
+        if write.is_none() {
+            if let Some(Poll::Ready(r)) = gate.as_mut().map(|(q, _)| q.poll_ready(cx)) {
+                let rx = end.rx_seq.load(Ordering::Acquire);
+                let g = gate.take().filter(|_| r.is_ok());
+                let _ = g.map(|(_, u)| u.sent.set((rx, Instant::now())));
             }
         }
         response.as_mut().poll(cx).map(Ok)
     })
     .await?
     .map_err(|e| end.failure(e))?;
+    end.note_rx(!probe);
     let (mut parts, stream) = head.into_parts();
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
+        kv = None;
     }
-    Ok(Response::from_parts(parts, RecvBody { stream, write, end }))
+    let kv = (kv, probe);
+    Ok(Response::from_parts(
+        parts,
+        RecvBody {
+            stream,
+            write,
+            end,
+            kv,
+        },
+    ))
 }
 
 enum Unwritten {
@@ -760,13 +965,13 @@ struct BodyWrite {
 }
 
 impl BodyWrite {
-    fn new(stream: SendStream<Bytes>, body: tonic::body::Body) -> Self {
+    fn new(stream: SendStream<Bytes>, body: tonic::body::Body, started: bool) -> Self {
         Self {
             stream,
             body,
             next: None,
             pending: None,
-            started: false,
+            started,
         }
     }
 
@@ -878,15 +1083,18 @@ impl http_body::Body for RecvBody {
             }
         }
         if let Some(data) = ready!(this.stream.poll_data(cx)) {
-            let data = data.map_err(|e| this.end.failure(e))?;
+            let data = data.map_err(|e| Shared::fail_recv(&mut this.kv.0, this.end.failure(e)))?;
+            this.end.note_rx(!this.kv.1);
             this.stream
                 .flow_control()
                 .release_capacity(data.len())
-                .map_err(|e| this.end.failure(e))?;
+                .map_err(|e| Shared::fail_recv(&mut this.kv.0, this.end.failure(e)))?;
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
-        match ready!(this.stream.poll_trailers(cx)).map_err(|e| this.end.failure(e))? {
+        let trailers = ready!(this.stream.poll_trailers(cx));
+        match trailers.map_err(|e| Shared::fail_recv(&mut this.kv.0, this.end.failure(e)))? {
             Some(mut trailers) => {
+                this.end.note_rx(!this.kv.1);
                 redact_grpc_status(&mut trailers);
                 Poll::Ready(Some(Ok(Frame::trailers(trailers))))
             }

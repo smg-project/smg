@@ -28,7 +28,8 @@ use super::{
     bearer,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
-        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
+        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, KV_EVENT_CONNECTION_WINDOW, KV_EVENT_STREAM_WINDOW,
+        KV_MIN_FRAME_BYTES, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
@@ -1125,72 +1126,334 @@ async fn the_channel_advertises_its_stream_window_and_header_table() {
     assert_eq!(advertised(0x1), Some(1024));
 }
 
+#[tokio::test]
+async fn kv_event_sibling_advertises_4mib_stream_window_and_preserves_auth() {
+    struct Guard(AtomicBool);
+    impl smg_worker::worker::GrpcSendPolicy for Guard {
+        fn check(&self) -> Result<(), &'static str> {
+            if self.0.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err("policy denied")
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let url = format!("http://{addr}");
+    let dial = EngineDial::for_key(Some("kv-secret"))
+        .with_policy_guard(Some(Guard(AtomicBool::new(false))));
+
+    let accept_windows = || async {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut preface = [0u8; 24];
+        sock.read_exact(&mut preface).await.expect("read preface");
+        assert_eq!(&preface[..16], b"PRI * HTTP/2.0\r\n");
+        let (kind, _flags, _id, payload) = read_frame(&mut sock).await.expect("settings");
+        assert_eq!(kind, 0x4);
+        let (entries, _) = payload.as_chunks::<6>();
+        let stream_window = entries
+            .iter()
+            .find(|e| u16::from_be_bytes([e[0], e[1]]) == 0x4)
+            .map(|e| u32::from_be_bytes([e[2], e[3], e[4], e[5]]));
+        let (wu_kind, _wu_flags, wu_id, wu_payload) =
+            read_frame(&mut sock).await.expect("window update");
+        assert_eq!(wu_kind, 0x8);
+        assert_eq!(wu_id, 0);
+        let conn_window = u32::from_be_bytes(wu_payload[..4].try_into().unwrap()) + 65_535;
+        (stream_window, conn_window)
+    };
+
+    let ((main_window, main_conn_window), main_res) = tokio::join!(
+        accept_windows(),
+        super::connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
+    );
+    let main = main_res.expect("main channel");
+    assert_eq!(main_window, Some(STREAM_WINDOW));
+    assert_eq!(main_conn_window, CONNECTION_WINDOW);
+
+    let mut kv = main.kv_event_sibling();
+    assert_eq!(kv.shared.authorization, main.shared.authorization);
+    assert!(kv.policy.is_some());
+    assert!(kv.shared.live.lock().unwrap().is_none());
+
+    let (kv_res, (kv_window, kv_conn_window)) = tokio::join!(
+        call(
+            &mut kv,
+            request("/kv/Subscribe", tonic::body::Body::empty())
+        ),
+        accept_windows()
+    );
+    let err = kv_res.expect_err("denied policy rejects call");
+    assert_eq!(
+        super::policy_refusal(&tonic::Status::from_error(err)),
+        Some("policy denied")
+    );
+    assert_eq!(kv_window, Some(KV_EVENT_STREAM_WINDOW));
+    assert_eq!(KV_EVENT_STREAM_WINDOW, 4 * 1024 * 1024);
+    assert_eq!(kv_conn_window, KV_EVENT_CONNECTION_WINDOW);
+}
+
+#[test]
+fn kv_event_sibling_retains_primary_for_hostnames_and_preserves_tls_for_ips() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    for hostname in [
+        "grpc://smg-worker-vllm:50051",
+        "http://worker.default.svc.cluster.local:50051",
+        "http://localhost:50051",
+    ] {
+        let ch = Channel::unconnected(hostname, DEFAULT_CONNECT_TIMEOUT).expect("hostname channel");
+        let kv = ch.kv_event_sibling();
+        assert!(
+            Arc::ptr_eq(&ch.shared, &kv.shared),
+            "hostname {hostname} must retain primary channel"
+        );
+    }
+
+    for ip in ["grpc://127.0.0.1:50051", "grpc://[::1]:50051"] {
+        let ch = Channel::unconnected(ip, DEFAULT_CONNECT_TIMEOUT).expect("ip channel");
+        let kv = ch.kv_event_sibling();
+        assert!(!Arc::ptr_eq(&ch.shared, &kv.shared), "ip {ip} gets sibling");
+        assert!(ch.shared.kv.primary.is_none());
+        assert!(kv.shared.kv.primary.is_some());
+    }
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let tls = super::GrpcTlsConfig::from_pem(&[ca_pem.into_bytes()], None)
+        .expect("tls config")
+        .with_sni_hostname("engine.internal")
+        .expect("sni");
+
+    let tls_host = Channel::unconnected_with_tls(
+        "grpcs://smg-worker-vllm:50051",
+        DEFAULT_CONNECT_TIMEOUT,
+        &EngineDial::default(),
+        Some(tls.clone()),
+    )
+    .expect("tls hostname channel");
+    assert!(Arc::ptr_eq(
+        &tls_host.shared,
+        &tls_host.kv_event_sibling().shared
+    ));
+
+    let tls_ip = Channel::unconnected_with_tls(
+        "grpcs://127.0.0.1:50051",
+        DEFAULT_CONNECT_TIMEOUT,
+        &EngineDial::default(),
+        Some(tls),
+    )
+    .expect("tls ip channel");
+    let tls_kv = tls_ip.kv_event_sibling();
+    assert!(!Arc::ptr_eq(&tls_ip.shared, &tls_kv.shared));
+    assert!(tls_kv.shared.tls.is_some());
+    assert!(tls_kv.shared.kv.primary.is_some());
+}
+
 #[derive(Debug)]
 enum BlastOutcome {
     ClientGoAway(h2::Reason),
     StillOpen,
 }
 
+struct CountingRead {
+    io: DuplexStream,
+    read: Arc<AtomicUsize>,
+}
+
+impl tokio::io::AsyncRead for CountingRead {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.io).poll_read(cx, buf);
+        let delta = buf.filled().len() - before;
+        if delta > 0 {
+            self.read.fetch_add(delta, Ordering::Release);
+        }
+        poll
+    }
+}
+
+impl tokio::io::AsyncWrite for CountingRead {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 async fn blast_unread_data_frames(
     stream_window: u32,
     connection_window: u32,
+    streams: usize,
     frames: usize,
+    frame: Bytes,
 ) -> BlastOutcome {
     // Keep the HTTP/2 exchange in memory: closing TCP with unread DATA can surface as a connection
     // reset on macOS instead of the GOAWAY.
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let bytes_read = Arc::new(AtomicUsize::new(0));
+    let client_io = CountingRead {
+        io: client_io,
+        read: Arc::clone(&bytes_read),
+    };
+    let wire_target = streams * (stream_window as usize / frame.len()) * (9 + frame.len());
 
     #[expect(clippy::disallowed_methods, reason = "test-only h2 peer, joined below")]
     let server = tokio::spawn(async move {
         let mut conn = h2::server::handshake(server_io)
             .await
             .expect("h2 handshake");
-        let (_request, mut respond) = conn
-            .accept()
-            .await
-            .expect("client opened a stream")
-            .expect("valid request");
-        let response = http::Response::builder()
-            .status(200)
-            .header("content-type", "application/grpc")
-            .body(())
-            .expect("response");
-        let mut send = respond
-            .send_response(response, false)
-            .expect("send headers");
-        send.reserve_capacity(frames);
-        for sent in 0..frames {
-            // Every frame must be queued; a short blast would let `StillOpen` below pass vacuously.
-            send.send_data(Bytes::from_static(b"x"), false)
-                .unwrap_or_else(|err| panic!("send_data failed after {sent} frames: {err}"));
+        let mut sends = Vec::with_capacity(streams);
+        for _ in 0..streams {
+            let (_request, mut respond) = conn
+                .accept()
+                .await
+                .expect("client opened a stream")
+                .expect("valid request");
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("response");
+            sends.push(
+                respond
+                    .send_response(response, false)
+                    .expect("send headers"),
+            );
         }
-        match tokio::time::timeout(Duration::from_secs(5), conn.accept()).await {
+        for send in &mut sends {
+            send.reserve_capacity(frames * frame.len());
+            for sent in 0..frames {
+                // Every frame must be queued; a short blast would let `StillOpen` below pass vacuously.
+                send.send_data(frame.clone(), false)
+                    .unwrap_or_else(|err| panic!("send_data failed after {sent} frames: {err}"));
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(30), conn.accept()).await {
+            Ok(Some(Ok((_req, mut respond)))) => {
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(())
+                    .expect("probe response");
+                let _ = respond.send_response(response, true);
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.accept()).await;
+                BlastOutcome::StillOpen
+            }
             Ok(Some(Err(err))) if err.is_go_away() && err.is_remote() => {
                 BlastOutcome::ClientGoAway(err.reason().expect("go_away reason"))
             }
+            Ok(Some(Err(err))) if err.is_io() => BlastOutcome::StillOpen,
             Ok(Some(Err(err))) => panic!("unexpected h2 error: {err}"),
-            Ok(Some(Ok(_))) => panic!("client opened a second stream"),
-            Ok(None) => panic!("client closed mid-blast"),
-            Err(_elapsed) => BlastOutcome::StillOpen,
+            Ok(None) => BlastOutcome::StillOpen,
+            Err(_elapsed) => panic!("blast timed out before delivering windows or GOAWAY"),
         }
     });
 
-    let mut channel = channel_over(client_io, stream_window, connection_window).await;
-    let response = call(
-        &mut channel,
-        request("/smg.test.Blast/Stream", tonic::body::Body::empty()),
-    )
-    .await
-    .expect("response headers");
-    let _unread_body = response.into_body();
+    let (requests, mut driver) = open(client_io, stream_window, connection_window)
+        .await
+        .expect("h2 handshake");
+    let pings = driver.ping_pong().expect("the connection's pings");
+    let end = Arc::new(End::default());
+    let ended = Arc::clone(&end);
+    let (driver_tx, mut driver_rx) = oneshot::channel();
+    #[expect(clippy::disallowed_methods, reason = "test-only connection task")]
+    tokio::spawn(async move {
+        let res = drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await;
+        let _ = driver_tx.send(res);
+    });
+    let mut channel = Channel::unconnected("http://unused.invalid", DEFAULT_CONNECT_TIMEOUT)
+        .expect("a plain origin");
+    *channel
+        .shared
+        .live
+        .lock()
+        .expect("the test channel's connection lock") = Some(Connection { requests, end });
 
-    server.await.expect("server task")
+    let mut unread_bodies = Vec::with_capacity(streams);
+    for _ in 0..streams {
+        let response = call(
+            &mut channel,
+            request("/smg.test.Blast/Stream", tonic::body::Body::empty()),
+        )
+        .await
+        .expect("response headers");
+        unread_bodies.push(response.into_body());
+    }
+
+    let go_away_reason = |res: Result<(), BoxError>| match res {
+        Err(err) => err
+            .downcast_ref::<h2::Error>()
+            .filter(|e| e.is_go_away())
+            .and_then(h2::Error::reason)
+            .unwrap_or_else(|| panic!("unexpected client driver exit: {err:?}")),
+        Ok(()) => panic!("client driver exited cleanly during blast"),
+    };
+
+    let client_outcome = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(res) = driver_rx.try_recv() {
+                return BlastOutcome::ClientGoAway(go_away_reason(res));
+            }
+            if bytes_read.load(Ordering::Acquire) >= wire_target {
+                let probe = call(
+                    &mut channel,
+                    request("/smg.test.Blast/Probe", tonic::body::Body::empty()),
+                )
+                .await;
+                return match probe {
+                    Ok(resp) => {
+                        assert_eq!(resp.status(), http::StatusCode::OK);
+                        BlastOutcome::StillOpen
+                    }
+                    Err(_) => BlastOutcome::ClientGoAway(go_away_reason(
+                        driver_rx.await.expect("client driver result"),
+                    )),
+                };
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("client observed full unread windows or GOAWAY");
+
+    drop(unread_bodies);
+    drop(channel);
+    let server_outcome = server.await.expect("server task");
+    match (client_outcome, server_outcome) {
+        (BlastOutcome::ClientGoAway(r), _) | (_, BlastOutcome::ClientGoAway(r)) => {
+            BlastOutcome::ClientGoAway(r)
+        }
+        (BlastOutcome::StillOpen, BlastOutcome::StillOpen) => BlastOutcome::StillOpen,
+    }
 }
 
 #[tokio::test]
 async fn oversized_stream_window_goaways_on_unread_token_frames() {
     const MIB: u32 = 1024 * 1024;
-    let outcome = blast_unread_data_frames(16 * MIB, 32 * MIB, 70_000).await;
+    let outcome =
+        blast_unread_data_frames(16 * MIB, 32 * MIB, 1, 70_000, Bytes::from_static(b"x")).await;
     assert!(
         matches!(
             outcome,
@@ -1205,7 +1468,9 @@ async fn the_profile_survives_unread_token_frames() {
     let outcome = blast_unread_data_frames(
         STREAM_WINDOW,
         CONNECTION_WINDOW,
+        1,
         STREAM_WINDOW as usize + 1_024,
+        Bytes::from_static(b"x"),
     )
     .await;
     assert!(
@@ -1214,10 +1479,63 @@ async fn the_profile_survives_unread_token_frames() {
     );
 }
 
+#[tokio::test]
+async fn kv_event_profile_survives_three_concurrent_unread_load_only_streams() {
+    use prost::Message as _;
+
+    let batch = crate::common_proto::KvEventBatch {
+        load: Some(crate::common_proto::EngineLoad {
+            load_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut payload = Vec::new();
+    batch.encode(&mut payload).expect("encode load_only batch");
+    let mut grpc_frame = Vec::with_capacity(5 + payload.len());
+    grpc_frame.push(0);
+    grpc_frame.extend_from_slice(&(u32::try_from(payload.len()).unwrap()).to_be_bytes());
+    grpc_frame.extend_from_slice(&payload);
+    assert_eq!(grpc_frame.len(), 9);
+    assert!(grpc_frame.len() >= KV_MIN_FRAME_BYTES);
+    let frame = Bytes::from(grpc_frame);
+    let frames_per_stream = (KV_EVENT_STREAM_WINDOW as usize / frame.len()) + 64;
+
+    let too_small = blast_unread_data_frames(
+        KV_EVENT_STREAM_WINDOW,
+        CONNECTION_WINDOW,
+        3,
+        frames_per_stream,
+        frame.clone(),
+    )
+    .await;
+    assert!(
+        matches!(
+            too_small,
+            BlastOutcome::ClientGoAway(h2::Reason::ENHANCE_YOUR_CALM)
+        ),
+        "512 MiB connection window should exhaust h2 budget on three 9-byte streams, got {too_small:?}"
+    );
+
+    let ok = blast_unread_data_frames(
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+        3,
+        frames_per_stream,
+        frame,
+    )
+    .await;
+    assert!(
+        matches!(ok, BlastOutcome::StillOpen),
+        "KV-event connection should survive three unread 9-byte load_only streams, got {ok:?}"
+    );
+}
+
 async fn attach_duplex(ch: &Channel, io: DuplexStream, sw: u32, cw: u32) -> Arc<End> {
     let (requests, mut driver) = open(io, sw, cw).await.expect("h2 handshake");
     let pings = driver.ping_pong().expect("pings");
     let end = Arc::new(End::default());
+    end.note_rx(true);
     let ended = Arc::clone(&end);
     #[expect(clippy::disallowed_methods, reason = "test-only connection driver")]
     tokio::spawn(async move {
@@ -1684,6 +2002,2356 @@ async fn dropping_last_channel_aborts_in_flight_dial_task() {
     .await
     .expect("Shared::drop aborts the in-flight dial task");
     drop(held);
+}
+
+async fn subscribe_rpc(
+    primary: &Channel,
+    path: &'static str,
+) -> Result<http::Response<RecvBody>, tonic::Status> {
+    primary
+        .subscribe_kv(|mut ch| async move {
+            let resp = call(&mut ch, request(path, tonic::body::Body::empty()))
+                .await
+                .map_err(tonic::Status::from_error)?;
+            if let Some(status) = tonic::Status::from_header_map(resp.headers()) {
+                if status.code() != tonic::Code::Ok {
+                    return Err(status);
+                }
+            }
+            Ok(resp)
+        })
+        .await
+}
+
+async fn probe_rpc(primary: &Channel, path: &'static str) -> Result<(), tonic::Status> {
+    use http_body_util::BodyExt as _;
+
+    let ch = primary.clone();
+    primary
+        .shared
+        .probe(tonic::Request::new(()), move |req| async move {
+            let mut ch = ch;
+            let (_, ext, ()) = req.into_parts();
+            let mut http_req = request(path, tonic::body::Body::empty());
+            *http_req.extensions_mut() = ext;
+            let resp = call(&mut ch, http_req)
+                .await
+                .map_err(tonic::Status::from_error)?;
+            if let Some(status) = tonic::Status::from_header_map(resp.headers()) {
+                if status.code() != tonic::Code::Ok {
+                    return Err(status);
+                }
+            }
+            let collected = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(tonic::Status::from_error)?;
+            if let Some(status) = collected
+                .trailers()
+                .and_then(tonic::Status::from_header_map)
+            {
+                if status.code() != tonic::Code::Ok {
+                    return Err(status);
+                }
+            }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn kv_event_sibling_falls_back_to_primary_when_new_sockets_are_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let primary_requests = Arc::new(AtomicUsize::new(0));
+    let (accepted_tx, accepted_rx) = oneshot::channel();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only peer, joined below")]
+    let server = tokio::spawn({
+        let primary_requests = Arc::clone(&primary_requests);
+        async move {
+            let (primary_io, _) = listener.accept().await.expect("accept primary");
+            drop(listener);
+            let _ = accepted_tx.send(());
+            let mut serve = Box::pin(serve_grpc_ok(primary_io, move |_| {
+                primary_requests.fetch_add(1, Ordering::SeqCst);
+            }));
+            tokio::select! {
+                () = &mut serve => {}
+                _ = stop_rx => {}
+            }
+        }
+    });
+
+    let main = super::connect_channel(&url)
+        .await
+        .expect("primary connects");
+    accepted_rx.await.expect("listener closed after primary");
+
+    let kv = main.kv_event_sibling();
+    assert!(!Arc::ptr_eq(&main.shared, &kv.shared));
+
+    let response = subscribe_rpc(&main, "/kv/Subscribe")
+        .await
+        .expect("sibling falls back to healthy primary when new sockets are refused");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
+    assert!(kv.shared.live.lock().unwrap().is_none());
+
+    let _ = stop_tx.send(());
+    server.await.expect("server stopped");
+    let mut live = main.shared.live().expect("primary had live connection");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while poll_fn(|cx| live.requests.poll_ready(cx)).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("primary driver observed EOF");
+
+    let status = subscribe_rpc(&main, "/kv/Subscribe")
+        .await
+        .expect_err("real endpoint death still fails when primary is also dead");
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(!is_transport_failure(&status));
+}
+
+#[tokio::test(start_paused = true)]
+async fn kv_event_sibling_falls_back_to_primary_when_sibling_dial_stalls() {
+    let make_primary = |connect_timeout: Duration,
+                        primary_delay: Duration,
+                        requests: Arc<AtomicUsize>| async move {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        #[expect(clippy::disallowed_methods, reason = "test-only peer")]
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io)
+                .await
+                .expect("h2 handshake");
+            while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                requests.fetch_add(1, Ordering::SeqCst);
+                if !primary_delay.is_zero() {
+                    tokio::time::sleep(primary_delay).await;
+                }
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(())
+                    .expect("response");
+                let _ = respond.send_response(response, true);
+            }
+        });
+        let (h2_requests, mut driver) = open(client_io, STREAM_WINDOW, CONNECTION_WINDOW)
+            .await
+            .expect("h2 handshake");
+        let pings = driver.ping_pong().expect("pings");
+        let end = Arc::new(End::default());
+        let ended = Arc::clone(&end);
+        #[expect(clippy::disallowed_methods, reason = "test-only connection task")]
+        tokio::spawn(async move {
+            let _ = drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await;
+        });
+        let primary = Channel::unconnected("http://127.0.0.1:1", connect_timeout)
+            .expect("ip-literal primary");
+        *primary.shared.live.lock().unwrap() = Some(Connection {
+            requests: h2_requests,
+            end,
+        });
+        primary
+    };
+
+    let primary_delay = Duration::from_millis(100);
+    let contact_grace = Duration::from_millis(500);
+    let primary_requests = Arc::new(AtomicUsize::new(0));
+    let primary = make_primary(
+        DEFAULT_CONNECT_TIMEOUT,
+        primary_delay,
+        Arc::clone(&primary_requests),
+    )
+    .await;
+    let kv = primary.kv_event_sibling();
+    assert!(!Arc::ptr_eq(&primary.shared, &kv.shared));
+    assert!(super::SIBLING_FALLBACK_WAIT < contact_grace);
+
+    let wake = tokio::sync::Notify::new();
+    wake.notify_one();
+    let held = Arc::clone(&kv.shared.dial_gate).lock_owned().await;
+    let started = tokio::time::Instant::now();
+    let response = tokio::select! {
+        res = subscribe_rpc(&primary, "/kv/Subscribe") => res.expect("primary fallback succeeds"),
+        () = async {
+            wake.notified().await;
+            tokio::time::sleep(contact_grace).await;
+        } => panic!("pending contact notification cancelled subscribe before primary fallback finished"),
+    };
+    let elapsed = started.elapsed();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(elapsed, super::SIBLING_FALLBACK_WAIT + primary_delay);
+    assert!(elapsed < contact_grace);
+    assert!(kv.shared.live.lock().unwrap().is_none());
+    drop(kv);
+    drop(primary);
+    drop(held);
+
+    let short_timeout = Duration::from_millis(10);
+    let short_requests = Arc::new(AtomicUsize::new(0));
+    let primary_short =
+        make_primary(short_timeout, Duration::ZERO, Arc::clone(&short_requests)).await;
+    let kv_short = primary_short.kv_event_sibling();
+    let held_short = Arc::clone(&kv_short.shared.dial_gate).lock_owned().await;
+    let started_short = tokio::time::Instant::now();
+    let response_short = subscribe_rpc(&primary_short, "/kv/Subscribe")
+        .await
+        .expect("short connect_timeout falls back to primary");
+    assert_eq!(response_short.status(), http::StatusCode::OK);
+    assert_eq!(short_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(started_short.elapsed(), short_timeout);
+    drop(kv_short);
+    drop(primary_short);
+    drop(held_short);
+}
+
+#[tokio::test]
+async fn kv_event_sibling_fallback_handles_refused_stream_stalled_headers_and_preserves_refusals() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let primary_requests = Arc::new(AtomicUsize::new(0));
+    let sibling_streams = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only peer, joined below")]
+    let server = tokio::spawn({
+        let primary_requests = Arc::clone(&primary_requests);
+        let sibling_streams = Arc::clone(&sibling_streams);
+        async move {
+            let (primary_io, _) = listener.accept().await.expect("accept primary");
+            #[expect(clippy::disallowed_methods, reason = "test-only primary conn")]
+            let primary_task = tokio::spawn(serve_grpc_ok(primary_io, move |_| {
+                primary_requests.fetch_add(1, Ordering::SeqCst);
+            }));
+
+            let (sibling_io, _) = listener.accept().await.expect("accept sibling");
+            let mut conn = h2::server::handshake(sibling_io)
+                .await
+                .expect("sibling h2 handshake");
+            let mut held_responders = Vec::new();
+            let mut stop_rx = stop_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    next = conn.accept() => {
+                        let Some(Ok((req, mut respond))) = next else { break; };
+                        sibling_streams.fetch_add(1, Ordering::SeqCst);
+                        match req.uri().path() {
+                            "/kv/RefusedStream" => {
+                                respond.send_reset(h2::Reason::REFUSED_STREAM);
+                            }
+                            "/kv/StallHeaders" => {
+                                held_responders.push(respond);
+                            }
+                            "/kv/Unimplemented" => {
+                                let resp = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "12")
+                                    .header("grpc-message", "not supported")
+                                    .body(())
+                                    .expect("response");
+                                let _ = respond.send_response(resp, true);
+                            }
+                            "/kv/EngineUnavailable" => {
+                                let resp = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "14")
+                                    .header("grpc-message", "engine busy")
+                                    .body(())
+                                    .expect("response");
+                                let _ = respond.send_response(resp, true);
+                            }
+                            other => panic!("unexpected path: {other}"),
+                        }
+                    }
+                }
+            }
+            drop(held_responders);
+            primary_task.abort();
+        }
+    });
+
+    let main = super::connect_channel(&url)
+        .await
+        .expect("primary connects");
+
+    let resp = subscribe_rpc(&main, "/kv/RefusedStream")
+        .await
+        .expect("REFUSED_STREAM on sibling falls back to primary");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(sibling_streams.load(Ordering::SeqCst), 1);
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
+
+    let resp = subscribe_rpc(&main, "/kv/StallHeaders")
+        .await
+        .expect("sibling that accepts TCP/h2 but never sends headers falls back to primary");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(sibling_streams.load(Ordering::SeqCst), 2);
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 2);
+
+    let unimpl = subscribe_rpc(&main, "/kv/Unimplemented")
+        .await
+        .expect_err("genuine Unimplemented from engine must not retry on primary");
+    assert_eq!(unimpl.code(), tonic::Code::Unimplemented);
+    assert_eq!(unimpl.message(), "not supported");
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 2);
+
+    let busy = subscribe_rpc(&main, "/kv/EngineUnavailable")
+        .await
+        .expect_err("genuine engine Unavailable must not retry on primary");
+    assert_eq!(busy.code(), tonic::Code::Unavailable);
+    assert_eq!(busy.message(), "engine busy");
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 2);
+
+    struct Deny(Arc<AtomicUsize>);
+    impl smg_worker::worker::GrpcSendPolicy for Deny {
+        fn check(&self) -> Result<(), &'static str> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("policy denied")
+        }
+    }
+    let policy_checks = Arc::new(AtomicUsize::new(0));
+    let denied = Channel::from_shared(
+        Arc::clone(&main.shared),
+        &EngineDial::default().with_policy_guard(Some(Deny(Arc::clone(&policy_checks)))),
+    );
+    let policy_err = subscribe_rpc(&denied, "/kv/RefusedStream")
+        .await
+        .expect_err("local policy refusal must not retry on primary");
+    assert_eq!(super::policy_refusal(&policy_err), Some("policy denied"));
+    assert_eq!(policy_checks.load(Ordering::SeqCst), 1);
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 2);
+
+    let _ = stop_tx.send(());
+    server.await.expect("server stopped");
+}
+
+#[tokio::test]
+async fn kv_event_sibling_post_headers_drop_fails_over_to_primary_when_primary_is_healthy() {
+    use http_body_util::BodyExt as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let primary_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (drop_sib_tx, drop_sib_rx) = oneshot::channel::<()>();
+    let (drop_both_tx, drop_both_rx) = oneshot::channel::<()>();
+    let (primary_stop_tx, primary_stop_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only peer, joined below")]
+    let server = tokio::spawn({
+        let primary_paths = Arc::clone(&primary_paths);
+        async move {
+            let (primary_io, _) = listener.accept().await.expect("accept primary");
+            #[expect(clippy::disallowed_methods, reason = "test-only primary conn")]
+            let primary_task = tokio::spawn(async move {
+                let mut serve = Box::pin(serve_grpc_ok(primary_io, move |req| {
+                    primary_paths
+                        .lock()
+                        .unwrap()
+                        .push(req.uri().path().to_string());
+                }));
+                tokio::select! {
+                    () = &mut serve => {}
+                    _ = primary_stop_rx => {}
+                }
+            });
+
+            let (sib1_io, _) = listener.accept().await.expect("accept sibling 1");
+            let mut sib1 = h2::server::handshake(sib1_io)
+                .await
+                .expect("sib1 handshake");
+            let (_req, mut respond) = sib1
+                .accept()
+                .await
+                .expect("sib1 stream")
+                .expect("valid stream");
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("headers");
+            let mut send = respond.send_response(resp, false).expect("send headers");
+            send.send_data(Bytes::from_static(b"batch-1"), false)
+                .expect("send batch 1");
+            tokio::select! {
+                _ = sib1.accept() => {}
+                _ = drop_sib_rx => {}
+            }
+            drop(send);
+            drop(sib1);
+
+            let (sib2_io, _) = listener.accept().await.expect("accept sibling 2");
+            let mut sib2 = h2::server::handshake(sib2_io)
+                .await
+                .expect("sib2 handshake");
+            let (_req, mut respond) = sib2
+                .accept()
+                .await
+                .expect("sib2 stream")
+                .expect("valid stream");
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("headers");
+            let mut send = respond.send_response(resp, false).expect("send headers");
+            send.send_data(Bytes::from_static(b"batch-2"), false)
+                .expect("send batch 2");
+            tokio::select! {
+                _ = sib2.accept() => {}
+                _ = drop_both_rx => {}
+            }
+            drop(send);
+            drop(sib2);
+            let _ = primary_stop_tx.send(());
+            let _ = primary_task.await;
+        }
+    });
+
+    let main = super::connect_channel(&url)
+        .await
+        .expect("primary connects");
+
+    let mut body = subscribe_rpc(&main, "/kv/Stream")
+        .await
+        .expect("sibling stream opens")
+        .into_body();
+    let frame = body
+        .frame()
+        .await
+        .expect("first frame")
+        .expect("ok frame")
+        .into_data()
+        .expect("data frame");
+    assert_eq!(&frame[..], b"batch-1");
+
+    let _ = drop_sib_tx.send(());
+    let err = body
+        .frame()
+        .await
+        .expect("sibling-only drop yields transport error with failover tag")
+        .expect_err("original error preserved instead of synthetic grpc-status: 0");
+    let status = tonic::Status::from_error(err);
+    assert!(is_transport_failure(&status));
+    assert_eq!(
+        status.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_FAILOVER
+        ))
+    );
+    assert!(main.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let failover_resp = subscribe_rpc(&main, "/kv/StreamRetry")
+        .await
+        .expect("retry routes directly to primary");
+    assert_eq!(failover_resp.status(), http::StatusCode::OK);
+    assert!(
+        primary_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "/kv/StreamRetry"),
+        "next subscribe after sibling failover must run on primary"
+    );
+
+    let mut body2 = subscribe_rpc(&main, "/kv/Stream2")
+        .await
+        .expect("subsequent subscribe uses sibling again")
+        .into_body();
+    let frame2 = body2
+        .frame()
+        .await
+        .expect("frame 2")
+        .expect("ok frame 2")
+        .into_data()
+        .expect("data frame 2");
+    assert_eq!(&frame2[..], b"batch-2");
+
+    let _ = drop_both_tx.send(());
+    server.await.expect("server drops both connections");
+    let err = body2
+        .frame()
+        .await
+        .expect("stream errors when both sibling and primary die")
+        .expect_err("must surface transport failure when primary is also dead");
+    let status = tonic::Status::from_error(err);
+    assert!(
+        is_transport_failure(&status),
+        "double failure must remain a transport failure, got {status:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn kv_event_sibling_retires_unresponsive_primary_within_liveness_budget() {
+    use http_body_util::BodyExt as _;
+
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only blackholed primary peer"
+    )]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server)
+            .await
+            .expect("primary h2 handshake");
+        let mut held = Vec::new();
+        while let Some(Ok((_req, respond))) = conn.accept().await {
+            held.push(respond);
+        }
+    });
+
+    #[expect(clippy::disallowed_methods, reason = "test-only healthy sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server)
+            .await
+            .expect("sibling h2 handshake");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let mut send = respond.send_response(resp, false).expect("headers");
+        for _ in 0..10 {
+            if send.send_data(Bytes::from_static(b"hb"), false).is_err() {
+                break;
+            }
+            tokio::select! {
+                _ = conn.accept() => break,
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+    });
+
+    async fn attach(ch: &Channel, io: DuplexStream, sw: u32, cw: u32) {
+        let (requests, mut driver) = open(io, sw, cw).await.expect("h2 handshake");
+        let pings = driver.ping_pong().expect("pings");
+        let end = Arc::new(End::default());
+        end.note_rx(true);
+        let ended = Arc::clone(&end);
+        #[expect(clippy::disallowed_methods, reason = "test-only connection driver")]
+        tokio::spawn(async move {
+            let _ = drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await;
+        });
+        *ch.shared.live.lock().unwrap() = Some(Connection { requests, end });
+    }
+
+    let refused = testing::refused_endpoint();
+    let primary =
+        Channel::unconnected(&refused.url, Duration::from_millis(100)).expect("ip-literal primary");
+    let sibling = primary.kv_event_sibling();
+    attach(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+
+    let started = tokio::time::Instant::now();
+    let mut sib_body = subscribe_rpc(&primary, "/kv/Stream")
+        .await
+        .expect("sibling opens")
+        .into_body();
+    let mut gen_ch = primary.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only primary request, joined below"
+    )]
+    let gen_fut = tokio::spawn(async move {
+        call(
+            &mut gen_ch,
+            request("/svc/Generate", tonic::body::Body::empty()),
+        )
+        .await
+    });
+
+    assert!(sib_body.frame().await.expect("hb frame").is_ok());
+
+    let p1 = probe_rpc(&primary, "/kv/Probe")
+        .await
+        .expect_err("probe 1 retires unresponsive primary");
+    assert!(is_keep_alive_timeout(&p1));
+    assert_eq!(
+        p1.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+
+    let gen_err = gen_fut
+        .await
+        .expect("generate task")
+        .expect_err("hung Generate on unresponsive primary must fail on retirement");
+    let gen_status = tonic::Status::from_error(gen_err);
+    assert!(
+        is_keep_alive_timeout(&gen_status),
+        "expected keep-alive timeout status on retired primary, got {gen_status:?}"
+    );
+
+    let p2 = probe_rpc(&primary, "/kv/Probe")
+        .await
+        .expect_err("probe 2 redial against refused endpoint fails with retired tag");
+    assert_eq!(
+        p2.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "unresponsive primary must be retired within the 15s stale budget, took {elapsed:?}"
+    );
+    assert!(
+        primary.shared.kv.prefer_primary.load(Ordering::Acquire),
+        "retiring unrecoverable primary must route next subscribe to primary"
+    );
+
+    drop(sib_body);
+    drop(sibling);
+    drop(primary);
+    primary_peer.abort();
+    sibling_peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn kv_event_sibling_heals_transient_primary_stall_without_dropping_sibling() {
+    use http_body_util::BodyExt as _;
+
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only blackholed primary conn 1"
+    )]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server)
+            .await
+            .expect("primary h2 handshake");
+        let mut held = Vec::new();
+        while let Some(Ok((_req, respond))) = conn.accept().await {
+            held.push(respond);
+        }
+    });
+    let (stop_sib_tx, mut stop_sib_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only healthy sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server)
+            .await
+            .expect("sibling h2 handshake");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let mut send = respond.send_response(resp, false).expect("headers");
+        for _ in 0..8 {
+            if send.send_data(Bytes::from_static(b"hb"), false).is_err() {
+                break;
+            }
+            tokio::select! {
+                _ = conn.accept() => break,
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = &mut stop_sib_rx => break,
+            }
+        }
+    });
+
+    async fn attach(ch: &Channel, io: DuplexStream, sw: u32, cw: u32) {
+        let (requests, mut driver) = open(io, sw, cw).await.expect("h2 handshake");
+        let pings = driver.ping_pong().expect("pings");
+        let end = Arc::new(End::default());
+        end.note_rx(true);
+        let ended = Arc::clone(&end);
+        #[expect(clippy::disallowed_methods, reason = "test-only connection driver")]
+        tokio::spawn(async move {
+            let _ = drive(driver, pings, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, &ended).await;
+        });
+        *ch.shared.live.lock().unwrap() = Some(Connection { requests, end });
+    }
+
+    let mut primary =
+        Channel::unconnected(&peer.url, Duration::from_secs(1)).expect("ip-literal primary");
+    let sibling = primary.kv_event_sibling();
+    attach(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let conn1 = primary.shared.live().expect("conn1 attached");
+
+    let mut sib_body = subscribe_rpc(&primary, "/kv/Stream")
+        .await
+        .expect("sibling opens")
+        .into_body();
+    let mut gen_ch = primary.clone();
+    let mut gen_fut = Box::pin(call(
+        &mut gen_ch,
+        request("/svc/Generate", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut gen_fut).is_pending());
+
+    let p1 = probe_rpc(&primary, "/kv/Probe")
+        .await
+        .expect_err("probe 1 retires stalled conn1");
+    assert_eq!(
+        p1.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    let gen_err = gen_fut
+        .await
+        .expect_err("hung Generate on conn1 fails on retirement");
+    assert!(is_keep_alive_timeout(&tonic::Status::from_error(gen_err)));
+    assert!(sib_body.frame().await.expect("sibling stays open").is_ok());
+
+    tokio::time::resume();
+    probe_rpc(&primary, "/kv/Probe")
+        .await
+        .expect("probe 2 redials OkPeer and heals primary");
+    let conn2 = primary.shared.live().expect("primary healed on conn2");
+    assert!(!Arc::ptr_eq(&conn1.end, &conn2.end));
+    assert!(sibling.shared.live_ready().is_some());
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+    let resp = call(
+        &mut primary,
+        request("/svc/Generate", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("primary RPC succeeds on healed conn2");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+
+    let _ = stop_sib_tx.send(());
+    drop(sib_body);
+    drop(sibling);
+    drop(primary);
+    primary_peer.abort();
+    let _ = sibling_peer.await;
+    peer.stop().await;
+}
+
+#[tokio::test]
+async fn sibling_post_head_error_preserves_status_and_strips_spoofed_metadata() {
+    use http_body_util::BodyExt as _;
+
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (reset_tx, reset_rx) = oneshot::channel::<()>();
+    let (stop_p_tx, mut stop_p_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only primary peer")]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server).await.expect("primary h2");
+        loop {
+            tokio::select! {
+                _ = &mut stop_p_rx => break,
+                next = conn.accept() => {
+                    let Some(Ok((_req, mut respond))) = next else { break; };
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::KV_HDR, super::KV_RETIRED)
+                        .body(())
+                        .expect("headers");
+                    let mut send = respond.send_response(resp, false).expect("send headers");
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    trailers.insert(
+                        super::KV_HDR,
+                        http::HeaderValue::from_static(super::KV_FAILOVER),
+                    );
+                    let _ = send.send_trailers(trailers);
+                }
+            }
+        }
+    });
+
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let mut send = respond.send_response(resp, false).expect("headers");
+        send.send_data(Bytes::from_static(b"batch-1"), false)
+            .expect("batch-1");
+        tokio::select! {
+            _ = conn.accept() => {}
+            _ = reset_rx => {}
+        }
+        send.send_reset(h2::Reason::ENHANCE_YOUR_CALM);
+        let _ = conn.accept().await;
+    });
+
+    let mut primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+
+    let spoofed = call(
+        &mut primary,
+        request("/svc/Spoof", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("spoof response");
+    assert!(spoofed.headers().get(super::KV_HDR).is_none());
+    let collected = spoofed.into_body().collect().await.expect("collect");
+    assert!(collected
+        .trailers()
+        .and_then(|t| t.get(super::KV_HDR))
+        .is_none());
+
+    let mut body = subscribe_rpc(&primary, "/kv/Stream")
+        .await
+        .expect("sibling opens")
+        .into_body();
+    assert!(body.frame().await.expect("batch-1").is_ok());
+
+    let _ = reset_tx.send(());
+    let err = body
+        .frame()
+        .await
+        .expect("reset frame")
+        .expect_err("ENHANCE_YOUR_CALM must surface error, never grpc-status 0");
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert!(is_transport_failure(&status));
+    assert_eq!(
+        status.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_FAILOVER
+        ))
+    );
+    assert!(primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let (s2_client, s2_server) = tokio::io::duplex(64 * 1024);
+    let (drop_s2_tx, drop_s2_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only dead sibling peer")]
+    let sib2_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s2_server).await.expect("sib2 h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let mut send = respond.send_response(resp, false).expect("headers");
+        send.send_data(Bytes::from_static(b"b"), false).expect("b");
+        tokio::select! {
+            _ = conn.accept() => {}
+            _ = drop_s2_rx => {}
+        }
+        drop(send);
+        drop(conn);
+    });
+    primary
+        .shared
+        .kv
+        .prefer_primary
+        .store(false, Ordering::Release);
+    *primary.shared.live.lock().unwrap() = None;
+    attach_duplex(
+        &sibling,
+        s2_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let mut body2 = subscribe_rpc(&primary, "/kv/Stream2")
+        .await
+        .expect("sibling2 opens")
+        .into_body();
+    assert!(body2.frame().await.expect("b").is_ok());
+    let _ = drop_s2_tx.send(());
+    let err2 = body2
+        .frame()
+        .await
+        .expect("drop frame")
+        .expect_err("double failure returns transport error");
+    let status2 = tonic::Status::from_error(err2);
+    assert!(is_transport_failure(&status2));
+    assert!(status2.metadata().get(super::KV_HDR).is_none());
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let _ = stop_p_tx.send(());
+    drop(body);
+    drop(body2);
+    drop(sibling);
+    drop(primary);
+    let _ = primary_peer.await;
+    let _ = sibling_peer.await;
+    let _ = sib2_peer.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn primary_probe_ignores_remote_refused_stream_during_quiet_prefill() {
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (finish_gen_tx, finish_gen_rx) = oneshot::channel::<()>();
+    let (stop_sib_tx, mut stop_sib_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only primary peer")]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server).await.expect("primary h2");
+        let Some(Ok((gen_req, mut gen_respond))) = conn.accept().await else {
+            return;
+        };
+        assert_eq!(gen_req.uri().path(), "/svc/Generate");
+        let Some(Ok((probe_req, mut probe_respond))) = conn.accept().await else {
+            return;
+        };
+        assert_eq!(probe_req.uri().path(), "/kv/Probe");
+        probe_respond.send_reset(h2::Reason::REFUSED_STREAM);
+        tokio::select! {
+            _ = conn.accept() => {}
+            _ = finish_gen_rx => {}
+        }
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "0")
+            .body(())
+            .expect("gen ok");
+        let _ = gen_respond.send_response(resp, true);
+        let _ = conn.accept().await;
+    });
+
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        tokio::select! {
+            _ = conn.accept() => {}
+            _ = &mut stop_sib_rx => {}
+        }
+    });
+
+    let primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    let conn1_end = attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+    let mut gen_ch = primary.clone();
+    let mut gen_fut = Box::pin(call(
+        &mut gen_ch,
+        request("/svc/Generate", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut gen_fut).is_pending());
+
+    let err = probe_rpc(&primary, "/kv/Probe")
+        .await
+        .expect_err("REFUSED_STREAM surfaces error");
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert!(
+        err.metadata().get(super::KV_HDR).is_none(),
+        "remote REFUSED_STREAM must not retire primary: {err:?}"
+    );
+    assert!(Arc::ptr_eq(
+        &primary.shared.live().expect("conn1 stays live").end,
+        &conn1_end,
+    ));
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let _ = finish_gen_tx.send(());
+    let resp = gen_fut.await.expect("quiet prefill completes on conn1");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+
+    let _ = stop_sib_tx.send(());
+    drop(_sib);
+    drop(sibling);
+    drop(primary);
+    primary_peer.abort();
+    let _ = sibling_peer.await;
+}
+
+#[tokio::test]
+async fn redial_probe_preserves_replacement_with_progress_and_newer_generation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (probe_seen_tx, probe_seen_rx) = oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only primary server")]
+    let server = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept conn2");
+        let mut conn = h2::server::handshake(io).await.expect("conn2 h2");
+        let mut held = Vec::new();
+        let mut probe_seen_tx = Some(probe_seen_tx);
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                next = conn.accept() => {
+                    let Some(Ok((req, mut respond))) = next else { break; };
+                    if req.uri().path() == "/kv/Probe" {
+                        if let Some(tx) = probe_seen_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        held.push(respond);
+                    } else {
+                        let resp = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .body(())
+                            .expect("gen ok");
+                        let _ = respond.send_response(resp, true);
+                    }
+                }
+            }
+        }
+        drop(held);
+    });
+
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+
+    let mut primary =
+        Channel::unconnected(&url, Duration::from_millis(120)).expect("ip-literal primary");
+    let sibling = primary.kv_event_sibling();
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+    assert!(primary.shared.live().is_none());
+
+    let p_clone = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only probe task")]
+    let probe_task = tokio::spawn(async move { probe_rpc(&p_clone, "/kv/Probe").await });
+    probe_seen_rx.await.expect("probe 2 dialed conn2");
+
+    let conn2 = primary.shared.live().expect("conn2 published");
+    let gen_resp = call(
+        &mut primary,
+        request("/svc/Generate", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("Generate runs on conn2 while probe 2 stalls");
+    assert_eq!(gen_resp.status(), http::StatusCode::OK);
+    assert!(conn2.end.rx_seq.load(Ordering::Acquire) > 0);
+
+    let err = probe_task
+        .await
+        .expect("probe task")
+        .expect_err("stalled probe 2 times out");
+    assert!(err.metadata().get(super::KV_HDR).is_none());
+    assert!(Arc::ptr_eq(
+        &primary.shared.live().expect("conn2 not retired").end,
+        &conn2.end,
+    ));
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    // Subcase B: probe 2 stalled on conn2 must not retire a newer conn3 published meanwhile.
+    let (c3_client, c3_server) = tokio::io::duplex(64 * 1024);
+    #[expect(clippy::disallowed_methods, reason = "test-only conn3 peer")]
+    let c3_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(c3_server).await.expect("conn3 h2");
+        let _ = conn.accept().await;
+    });
+    *primary.shared.live.lock().unwrap() = None;
+    let (p2_started_tx, p2_started_rx) = oneshot::channel::<()>();
+    let (stop_c2_tx, stop_c2_rx) = oneshot::channel::<()>();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+    let url2 = format!("http://{}", listener2.local_addr().expect("addr2"));
+    let primary2 = Channel::unconnected(&url2, Duration::from_millis(120)).expect("primary2");
+    let sib2 = primary2.kv_event_sibling();
+    let (s2_c, s2_s) = tokio::io::duplex(64 * 1024);
+    #[expect(clippy::disallowed_methods, reason = "test-only sib2 peer")]
+    let s2_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s2_s).await.expect("sib2 h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+    #[expect(clippy::disallowed_methods, reason = "test-only stalled conn2")]
+    let stalled_c2 = tokio::spawn(async move {
+        let (io, _) = listener2.accept().await.expect("accept stalled c2");
+        let mut conn = h2::server::handshake(io).await.expect("h2");
+        let Some(Ok((_req, respond))) = conn.accept().await else {
+            return;
+        };
+        let _ = p2_started_tx.send(());
+        let _ = stop_c2_rx.await;
+        drop(respond);
+    });
+    attach_duplex(
+        &sib2,
+        s2_c,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib2_body = subscribe_rpc(&primary2, "/kv/Stream").await.expect("sib2");
+    let p2_c = primary2.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only probe2 task")]
+    let probe2_task = tokio::spawn(async move { probe_rpc(&p2_c, "/kv/Probe").await });
+    p2_started_rx.await.expect("probe2 on conn2");
+
+    let conn3_end = attach_duplex(&primary2, c3_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    let err2 = probe2_task
+        .await
+        .expect("probe2 task")
+        .expect_err("probe2 times out");
+    assert!(err2.metadata().get(super::KV_HDR).is_none());
+    assert!(Arc::ptr_eq(
+        &primary2.shared.live().expect("conn3 stays live").end,
+        &conn3_end,
+    ));
+
+    let _ = stop_tx.send(());
+    let _ = stop_c2_tx.send(());
+    drop(_sib);
+    drop(_sib2_body);
+    drop(sibling);
+    drop(primary);
+    drop(sib2);
+    drop(primary2);
+    server.abort();
+    sibling_peer.abort();
+    c3_peer.abort();
+    s2_peer.abort();
+    stalled_c2.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_headers_do_not_count_as_external_rx_progress() {
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only headers-then-stall peer"
+    )]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server).await.expect("primary h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let mut send = respond.send_response(resp, false).expect("send headers");
+        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 9, 1, 2]), false)
+            .expect("send partial probe data frame");
+        let _ = conn.accept().await;
+        drop(send);
+    });
+
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+
+    let end = End::default();
+    end.note_rx(false);
+    assert_eq!(end.rx_seq.load(Ordering::Acquire), 0);
+    end.note_rx(true);
+    assert_eq!(end.rx_seq.load(Ordering::Acquire), 1);
+
+    let primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    let conn1_end = attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+    let before = conn1_end.rx_seq.load(Ordering::Acquire);
+    let err = probe_rpc(&primary, "/kv/Probe")
+        .await
+        .expect_err("probe stalled after headers still retires conn1");
+    assert_eq!(
+        err.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    assert_eq!(conn1_end.rx_seq.load(Ordering::Acquire), before);
+    assert!(primary.shared.live().is_none());
+
+    drop(_sib);
+    drop(sibling);
+    drop(primary);
+    primary_peer.abort();
+    sibling_peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_redial_between_probes_keeps_healthy_conn2_and_retires_blackholed_conn2() {
+    let make_sib_peer = |s_server: DuplexStream| {
+        #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+            let Some(Ok((_req, mut respond))) = conn.accept().await else {
+                return;
+            };
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("headers");
+            let _send = respond.send_response(resp, false).expect("headers");
+            let _ = conn.accept().await;
+        })
+    };
+    let make_blackhole = |p_server: DuplexStream| {
+        #[expect(clippy::disallowed_methods, reason = "test-only blackholed peer")]
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(p_server).await.expect("h2");
+            let mut held = Vec::new();
+            while let Some(Ok((_req, respond))) = conn.accept().await {
+                held.push(respond);
+            }
+        })
+    };
+
+    // Case 1: concurrent RPC repopulates healthy streaming conn2 between Probe 1 and Probe 2.
+    let (p1_c, p1_s) = tokio::io::duplex(64 * 1024);
+    let (p2_c, p2_s) = tokio::io::duplex(64 * 1024);
+    let (s1_c, s1_s) = tokio::io::duplex(64 * 1024);
+    let (probe2_seen_tx, probe2_seen_rx) = oneshot::channel::<()>();
+    let p1_peer = make_blackhole(p1_s);
+    let s1_peer = make_sib_peer(s1_s);
+    #[expect(clippy::disallowed_methods, reason = "test-only healthy conn2 peer")]
+    let p2_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p2_s).await.expect("conn2 h2");
+        let mut held = Vec::new();
+        let mut seen = Some(probe2_seen_tx);
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            if req.uri().path() == "/kv/Probe" {
+                if let Some(tx) = seen.take() {
+                    let _ = tx.send(());
+                }
+                held.push(respond);
+            } else {
+                let resp = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(())
+                    .expect("gen ok");
+                let _ = respond.send_response(resp, true);
+            }
+        }
+    });
+
+    let mut primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    attach_duplex(&primary, p1_c, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling,
+        s1_c,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+
+    let r1 = probe_rpc(&primary, "/kv/Probe")
+        .await
+        .expect_err("probe 1 retires blackholed conn1");
+    assert_eq!(
+        r1.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    assert!(primary.shared.live().is_none());
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let conn2_end = attach_duplex(&primary, p2_c, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    let p_clone = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only probe 2 task")]
+    let probe2_task = tokio::spawn(async move { probe_rpc(&p_clone, "/kv/Probe").await });
+    probe2_seen_rx.await.expect("probe 2 sent on conn2");
+
+    let gen_resp = call(
+        &mut primary,
+        request("/svc/Generate", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("Generate streams on healthy conn2");
+    assert_eq!(gen_resp.status(), http::StatusCode::OK);
+
+    let r2 = probe2_task
+        .await
+        .expect("probe 2 task")
+        .expect_err("slow probe 2 times out");
+    assert!(
+        r2.metadata().get(super::KV_HDR).is_none(),
+        "healthy streaming conn2 must not be retired: {r2:?}"
+    );
+    assert!(Arc::ptr_eq(
+        &primary.shared.live().expect("conn2 remains live").end,
+        &conn2_end,
+    ));
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    // Case 2: concurrent RPC repopulates blackholed conn2 between Probe 1 and Probe 2.
+    let (b1_c, b1_s) = tokio::io::duplex(64 * 1024);
+    let (b2_c, b2_s) = tokio::io::duplex(64 * 1024);
+    let (s2_c, s2_s) = tokio::io::duplex(64 * 1024);
+    let b1_peer = make_blackhole(b1_s);
+    let b2_peer = make_blackhole(b2_s);
+    let s2_peer = make_sib_peer(s2_s);
+
+    let primary2 =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary2");
+    let sibling2 = primary2.kv_event_sibling();
+    attach_duplex(&primary2, b1_c, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling2,
+        s2_c,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib2 = subscribe_rpc(&primary2, "/kv/Stream").await.expect("sib2");
+
+    let e1 = probe_rpc(&primary2, "/kv/Probe")
+        .await
+        .expect_err("probe 1 retires conn1");
+    assert_eq!(
+        e1.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    assert!(!primary2.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    attach_duplex(&primary2, b2_c, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    let mut gen_ch = primary2.clone();
+    let mut gen_fut = Box::pin(call(
+        &mut gen_ch,
+        request("/svc/Generate", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut gen_fut).is_pending());
+
+    let e2 = probe_rpc(&primary2, "/kv/Probe")
+        .await
+        .expect_err("probe 2 retires blackholed conn2");
+    assert_eq!(
+        e2.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    assert!(primary2.shared.live().is_none());
+    assert!(
+        primary2.shared.kv.prefer_primary.load(Ordering::Acquire),
+        "2nd consecutive retired probe must set prefer_primary even when s.live was repopulated"
+    );
+    let gen_err = gen_fut
+        .await
+        .expect_err("hung Generate on retired conn2 fails");
+    assert!(is_keep_alive_timeout(&tonic::Status::from_error(gen_err)));
+
+    drop(_sib);
+    drop(_sib2);
+    drop(sibling);
+    drop(primary);
+    drop(sibling2);
+    drop(primary2);
+    p1_peer.abort();
+    p2_peer.abort();
+    s1_peer.abort();
+    b1_peer.abort();
+    b2_peer.abort();
+    s2_peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn primary_fallback_probe_does_not_retire_on_slow_get_model_info() {
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    #[expect(clippy::disallowed_methods, reason = "test-only slow primary peer")]
+    let peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server).await.expect("primary h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "0")
+            .body(())
+            .expect("ok response");
+        let _ = respond.send_response(resp, true);
+        let _ = conn.accept().await;
+    });
+
+    let primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    assert_eq!(sibling.shared.kv.active_streams.load(Ordering::Acquire), 0);
+    let conn1_end = attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+
+    probe_rpc(&primary, "/kv/Probe")
+        .await
+        .expect("slow GetModelInfo succeeds without retirement when active_streams == 0");
+    assert!(Arc::ptr_eq(
+        &primary.shared.live().expect("conn1 stays live").end,
+        &conn1_end,
+    ));
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    drop(sibling);
+    drop(primary);
+    peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn primary_probe_does_not_retire_when_queued_behind_max_concurrent_streams() {
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (gen_seen_tx, gen_seen_rx) = oneshot::channel::<()>();
+    let (finish_gen_tx, finish_gen_rx) = oneshot::channel::<()>();
+    let (probe_seen_tx, probe_seen_rx) = oneshot::channel::<()>();
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only MAX_CONCURRENT_STREAMS=1 peer"
+    )]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .handshake::<_, Bytes>(p_server)
+            .await
+            .expect("primary h2");
+        let Some(Ok((gen_req, mut gen_respond))) = conn.accept().await else {
+            return;
+        };
+        assert_eq!(gen_req.uri().path(), "/svc/Generate");
+        let _ = gen_seen_tx.send(());
+        tokio::select! {
+            _ = finish_gen_rx => {}
+            extra = conn.accept() => panic!("MAX_CONCURRENT_STREAMS=1 must block probe while prefill is open, got {extra:?}"),
+        }
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "0")
+            .body(())
+            .expect("gen ok");
+        let _ = gen_respond.send_response(resp, true);
+        let mut held = Vec::new();
+        let mut probe_seen_tx = Some(probe_seen_tx);
+        while let Some(Ok((req, respond))) = conn.accept().await {
+            if req.uri().path() == "/kv/ProbeAfter" {
+                if let Some(tx) = probe_seen_tx.take() {
+                    let _ = tx.send(());
+                }
+                held.push(respond);
+            }
+        }
+        drop(held);
+    });
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+
+    let primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    let conn1_end = attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+
+    let mut gen_ch = primary.clone();
+    let body = || tonic::body::Body::new(OneFrame(Some(Bytes::from_static(&[0, 0, 0, 0, 0]))));
+    #[expect(clippy::disallowed_methods, reason = "test-only quiet prefill")]
+    let gen_task =
+        tokio::spawn(async move { call(&mut gen_ch, request("/svc/Generate", body())).await });
+    gen_seen_rx
+        .await
+        .expect("quiet prefill occupies sole stream slot");
+
+    let ch = primary.clone();
+    let queued = primary
+        .shared
+        .probe(tonic::Request::new(()), move |req| async move {
+            let mut ch = ch;
+            let (_, ext, ()) = req.into_parts();
+            let mut http_req = request("/kv/ProbeQueued", body());
+            *http_req.extensions_mut() = ext;
+            let _ = call(&mut ch, http_req)
+                .await
+                .map_err(tonic::Status::from_error)?;
+            Ok(())
+        })
+        .await
+        .expect_err("queued probe times out without retiring occupied conn1");
+    assert!(queued.metadata().get(super::KV_HDR).is_none());
+    assert!(Arc::ptr_eq(
+        &primary.shared.live().expect("conn1 stays live").end,
+        &conn1_end,
+    ));
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let _ = finish_gen_tx.send(());
+    let gen_resp = gen_task
+        .await
+        .expect("gen task")
+        .expect("quiet prefill completes undisturbed");
+    assert_eq!(gen_resp.status(), http::StatusCode::OK);
+
+    let p_clone = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only dispatched probe")]
+    let dispatched = tokio::spawn(async move { probe_rpc(&p_clone, "/kv/ProbeAfter").await });
+    probe_seen_rx
+        .await
+        .expect("probe dispatched once slot opens");
+    let retired = dispatched
+        .await
+        .expect("probe task")
+        .expect_err("unanswered dispatched probe retires conn1");
+    assert_eq!(
+        retired.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    assert!(primary.shared.live().is_none());
+
+    drop(_sib);
+    drop(sibling);
+    drop(primary);
+    primary_peer.abort();
+    sibling_peer.abort();
+}
+
+#[tokio::test]
+async fn primary_probe_does_not_retire_on_graceful_remote_goaway() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (first_seen_tx, first_seen_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only GOAWAY peer")]
+    tokio::spawn({
+        let connections = Arc::clone(&connections);
+        async move {
+            let mut first_seen_tx = Some(first_seen_tx);
+            while let Ok((socket, _)) = listener.accept().await {
+                let goaway_on_second = connections.fetch_add(1, Ordering::SeqCst) == 0;
+                let mut seen_tx = if goaway_on_second {
+                    first_seen_tx.take()
+                } else {
+                    None
+                };
+                #[expect(clippy::disallowed_methods, reason = "test-only GOAWAY conn")]
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = tokio::io::split(socket);
+                    let mut preface = [0u8; 24];
+                    reader
+                        .read_exact(&mut preface)
+                        .await
+                        .expect("client preface");
+                    write_frame(&mut writer, 0x4, 0, 0, &[]).await;
+                    let mut opened: Vec<u32> = Vec::new();
+                    while let Some((kind, flags, id, payload)) = read_frame(&mut reader).await {
+                        match kind {
+                            0x4 if flags & 0x1 == 0 => {
+                                write_frame(&mut writer, 0x4, 0x1, 0, &[]).await;
+                            }
+                            0x6 if flags & 0x1 == 0 => {
+                                write_frame(&mut writer, 0x6, 0x1, 0, &payload).await;
+                            }
+                            0x1 => {
+                                opened.push(id);
+                                if goaway_on_second && opened.len() == 1 {
+                                    if let Some(tx) = seen_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    continue;
+                                }
+                                if goaway_on_second && opened.len() == 2 {
+                                    let mut goaway = opened[0].to_be_bytes().to_vec();
+                                    goaway.extend_from_slice(&0u32.to_be_bytes());
+                                    write_frame(&mut writer, 0x7, 0, 0, &goaway).await;
+                                    write_frame(
+                                        &mut writer,
+                                        0x1,
+                                        0x5,
+                                        opened[0],
+                                        &trailers_only_ok(),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                write_frame(&mut writer, 0x1, 0x5, id, &trailers_only_ok()).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        }
+    });
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+
+    let mut primary = super::connect_channel(&url).await.expect("connect primary");
+    let sibling = primary.kv_event_sibling();
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+
+    let mut gen_ch = primary.clone();
+    let body = || tonic::body::Body::new(OneFrame(Some(Bytes::from_static(&[0, 0, 0, 0, 0]))));
+    let gen_fut = call(&mut gen_ch, request("/svc/Generate", body()));
+    let probe_fut = async {
+        first_seen_rx.await.expect("first stream opened on peer");
+        probe_rpc(&primary, "/kv/Probe").await
+    };
+    let (gen_res, probe_res) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(gen_fut, probe_fut),
+    )
+    .await
+    .expect("both finish on graceful GOAWAY");
+    let gen_ok = gen_res.expect("accepted stream below GOAWAY last_stream_id finishes");
+    assert_eq!(
+        gen_ok.headers().get("grpc-status").map(|v| v.as_bytes()),
+        Some(&b"0"[..]),
+    );
+    let probe_err = probe_res.expect_err("probe above last_stream_id fails with GOAWAY");
+    assert!(probe_err.metadata().get(super::KV_HDR).is_none());
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let third = tokio::time::timeout(
+        Duration::from_secs(10),
+        call(&mut primary, request("/svc/Next", body())),
+    )
+    .await
+    .expect("redial after GOAWAY")
+    .expect("fresh conn2 succeeds");
+    assert_eq!(third.status(), http::StatusCode::OK);
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+    drop(_sib);
+    drop(sibling);
+    drop(primary);
+    sibling_peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn prefer_primary_persists_across_refused_and_cancelled_primary_subscribes() {
+    let refused = testing::refused_endpoint();
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let sib_subs = Arc::new(AtomicUsize::new(0));
+    let sib_subs_srv = Arc::clone(&sib_subs);
+
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let mut held = Vec::new();
+        while let Some(Ok((_req, mut respond))) = conn.accept().await {
+            sib_subs_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("headers");
+            held.push(respond.send_response(resp, false).expect("headers"));
+        }
+    });
+
+    let primary = Channel::unconnected(&refused.url, Duration::from_secs(1)).expect("primary");
+    let sibling = primary.kv_event_sibling();
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Initial")
+        .await
+        .expect("initial");
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 1);
+
+    for _ in 0..2 {
+        let e = probe_rpc(&primary, "/kv/Probe").await.expect_err("retired");
+        assert_eq!(
+            e.metadata().get(super::KV_HDR),
+            Some(&tonic::metadata::MetadataValue::from_static(
+                super::KV_RETIRED
+            ))
+        );
+    }
+    assert!(primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    assert!(subscribe_rpc(&primary, "/kv/Refused").await.is_err());
+    assert!(
+        primary.shared.kv.prefer_primary.load(Ordering::Acquire),
+        "refused primary retry must retain prefer_primary"
+    );
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 1);
+
+    let gate = primary.shared.dial_gate.lock().await;
+    {
+        let mut cancelled = Box::pin(subscribe_rpc(&primary, "/kv/Cancelled"));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+    }
+    drop(gate);
+    assert!(
+        primary.shared.kv.prefer_primary.load(Ordering::Acquire),
+        "cancelled primary retry must retain prefer_primary"
+    );
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 1);
+
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let pri_subs = Arc::new(AtomicUsize::new(0));
+    let pri_subs_srv = Arc::clone(&pri_subs);
+    #[expect(clippy::disallowed_methods, reason = "test-only recovered primary")]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server).await.expect("primary h2");
+        let mut held = Vec::new();
+        while let Some(Ok((_req, mut respond))) = conn.accept().await {
+            pri_subs_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("headers");
+            held.push(respond.send_response(resp, false).expect("headers"));
+        }
+    });
+    attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+
+    let _ok = subscribe_rpc(&primary, "/kv/PrimaryOk")
+        .await
+        .expect("recovered primary subscribe succeeds");
+    assert_eq!(pri_subs.load(Ordering::SeqCst), 1);
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 1);
+    assert!(
+        !primary.shared.kv.prefer_primary.load(Ordering::Acquire),
+        "verified primary subscribe clears prefer_primary"
+    );
+
+    let _back = subscribe_rpc(&primary, "/kv/BackToSib")
+        .await
+        .expect("subsequent subscribe uses sibling again");
+    assert_eq!(sib_subs.load(Ordering::SeqCst), 2);
+
+    drop(_sib);
+    drop(_ok);
+    drop(_back);
+    drop(sibling);
+    drop(primary);
+    sibling_peer.abort();
+    primary_peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_probes_do_not_clear_rx_progress() {
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (a_seen_tx, a_seen_rx) = oneshot::channel::<()>();
+    let (b_seen_tx, b_seen_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only primary peer")]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server).await.expect("primary h2");
+        let mut held = Vec::new();
+        let mut a_tx = Some(a_seen_tx);
+        let mut b_tx = Some(b_seen_tx);
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            match req.uri().path() {
+                "/kv/ProbeA" => {
+                    if let Some(tx) = a_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    held.push(respond);
+                }
+                "/kv/ProbeB" => {
+                    if let Some(tx) = b_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    held.push(respond);
+                }
+                _ => {
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("gen ok");
+                    let _ = respond.send_response(resp, true);
+                }
+            }
+        }
+    });
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+
+    let mut primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    let conn1_end = attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+
+    let pa_ch = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only probe A task")]
+    let probe_a = tokio::spawn(async move { probe_rpc(&pa_ch, "/kv/ProbeA").await });
+    a_seen_rx.await.expect("probe A sent");
+
+    let gen_resp = call(
+        &mut primary,
+        request("/svc/Generate", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("Generate advances rx_seq");
+    assert_eq!(gen_resp.status(), http::StatusCode::OK);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pb_ch = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only probe B task")]
+    let probe_b = tokio::spawn(async move { probe_rpc(&pb_ch, "/kv/ProbeB").await });
+    b_seen_rx.await.expect("probe B sent");
+
+    let err_a = probe_a
+        .await
+        .expect("probe A task")
+        .expect_err("probe A times out at t=4s");
+    assert!(
+        err_a.metadata().get(super::KV_HDR).is_none(),
+        "concurrent probe B must not clear probe A's observed rx_seq progress: {err_a:?}"
+    );
+    assert!(Arc::ptr_eq(
+        &primary.shared.live().expect("conn1 kept live at t=4s").end,
+        &conn1_end,
+    ));
+
+    let err_b = probe_b
+        .await
+        .expect("probe B task")
+        .expect_err("probe B sees no rx during its own 4s window and retires conn1 at t=5s");
+    assert_eq!(
+        err_b.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    assert!(primary.shared.live().is_none());
+
+    drop(_sib);
+    drop(sibling);
+    drop(primary);
+    primary_peer.abort();
+    sibling_peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_successful_probe_prevents_stalled_probe_from_retiring_primary() {
+    let (p_client, p_server) = tokio::io::duplex(64 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (stalled_seen_tx, stalled_seen_rx) = oneshot::channel::<()>();
+    let (partial_seen_tx, partial_seen_rx) = oneshot::channel::<()>();
+    let (stalled2_seen_tx, stalled2_seen_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only primary peer")]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(p_server).await.expect("primary h2");
+        let mut held = Vec::new();
+        let mut held_sends = Vec::new();
+        let mut s1 = Some(stalled_seen_tx);
+        let mut p1 = Some(partial_seen_tx);
+        let mut s2 = Some(stalled2_seen_tx);
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            match req.uri().path() {
+                "/kv/ProbeStalled" => {
+                    if let Some(tx) = s1.take() {
+                        let _ = tx.send(());
+                    }
+                    held.push(respond);
+                }
+                "/kv/ProbeOk" => {
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("ok head");
+                    let mut send = respond.send_response(resp, false).expect("send head");
+                    send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                        .expect("send body");
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    let _ = send.send_trailers(trailers);
+                }
+                "/kv/ProbePartial" => {
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("partial head");
+                    let mut send = respond.send_response(resp, false).expect("send head");
+                    send.send_data(Bytes::from_static(&[0, 0, 0, 0, 9, 1, 2]), false)
+                        .expect("partial data");
+                    if let Some(tx) = p1.take() {
+                        let _ = tx.send(());
+                    }
+                    held_sends.push(send);
+                }
+                "/kv/ProbeStalled2" => {
+                    if let Some(tx) = s2.take() {
+                        let _ = tx.send(());
+                    }
+                    held.push(respond);
+                }
+                other => panic!("unexpected path: {other}"),
+            }
+        }
+        drop(held_sends);
+        drop(held);
+    });
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+
+    let primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    let conn1_end = attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+
+    let pa_ch = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only stalled probe")]
+    let probe_a = tokio::spawn(async move { probe_rpc(&pa_ch, "/kv/ProbeStalled").await });
+    stalled_seen_rx.await.expect("probe A sent");
+
+    let seq_before = conn1_end.rx_seq.load(Ordering::Acquire);
+    probe_rpc(&primary, "/kv/ProbeOk")
+        .await
+        .expect("concurrent GetModelInfo succeeds");
+    assert!(
+        conn1_end.rx_seq.load(Ordering::Acquire) > seq_before,
+        "completed probe response must advance rx_seq on its connection generation"
+    );
+
+    let err_a = probe_a
+        .await
+        .expect("probe A task")
+        .expect_err("probe A times out");
+    assert!(
+        err_a.metadata().get(super::KV_HDR).is_none(),
+        "successful concurrent probe must keep stalled probe from retiring primary: {err_a:?}"
+    );
+    assert!(Arc::ptr_eq(
+        &primary.shared.live().expect("conn1 stays live").end,
+        &conn1_end,
+    ));
+
+    let seq_after_ok = conn1_end.rx_seq.load(Ordering::Acquire);
+    let pc_ch = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only partial probe")]
+    let probe_c = tokio::spawn(async move { probe_rpc(&pc_ch, "/kv/ProbePartial").await });
+    partial_seen_rx.await.expect("partial probe sent");
+    assert_eq!(
+        conn1_end.rx_seq.load(Ordering::Acquire),
+        seq_after_ok,
+        "partial probe DATA must stay excluded from rx_seq"
+    );
+
+    let pd_ch = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test-only stalled probe 2")]
+    let probe_d = tokio::spawn(async move { probe_rpc(&pd_ch, "/kv/ProbeStalled2").await });
+    stalled2_seen_rx.await.expect("probe D sent");
+
+    let err_c = probe_c
+        .await
+        .expect("probe C task")
+        .expect_err("partial probe times out");
+    let err_d = probe_d
+        .await
+        .expect("probe D task")
+        .expect_err("stalled probe 2 finishes");
+    assert!(
+        err_c.metadata().get(super::KV_HDR)
+            == Some(&tonic::metadata::MetadataValue::from_static(
+                super::KV_RETIRED
+            ))
+            || err_d.metadata().get(super::KV_HDR)
+                == Some(&tonic::metadata::MetadataValue::from_static(
+                    super::KV_RETIRED
+                )),
+        "partial probe frames must not stop retirement: c={err_c:?}, d={err_d:?}"
+    );
+    assert!(primary.shared.live().is_none());
+
+    drop(_sib);
+    drop(sibling);
+    drop(primary);
+    primary_peer.abort();
+    sibling_peer.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn primary_probe_does_not_retire_when_blocked_on_h2_data_send_window() {
+    let (p_client, p_server) = tokio::io::duplex(256 * 1024);
+    let (s_client, s_server) = tokio::io::duplex(64 * 1024);
+    let (gen_full_tx, gen_full_rx) = oneshot::channel::<()>();
+    let (probe_headers_tx, probe_headers_rx) = oneshot::channel::<()>();
+    let (release_gen_tx, release_gen_rx) = oneshot::channel::<()>();
+    let (probe2_data_tx, probe2_data_rx) = oneshot::channel::<()>();
+    let probe1_got_data = Arc::new(AtomicBool::new(false));
+    let probe1_flag = Arc::clone(&probe1_got_data);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only flow-control-exhausted peer"
+    )]
+    let primary_peer = tokio::spawn(async move {
+        let mut conn = h2::server::Builder::new()
+            .initial_connection_window_size(65_535)
+            .initial_window_size(65_535)
+            .handshake::<_, Bytes>(p_server)
+            .await
+            .expect("primary h2");
+        let mut gen_full_tx = Some(gen_full_tx);
+        let mut release_gen_rx = Some(release_gen_rx);
+        let mut probe_headers_tx = Some(probe_headers_tx);
+        let mut probe2_data_tx = Some(probe2_data_tx);
+        let mut tasks = Vec::new();
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            match req.uri().path() {
+                "/svc/Generate" => {
+                    let full_tx = gen_full_tx.take().expect("one Generate");
+                    let rel_rx = release_gen_rx.take().expect("one release");
+                    #[expect(clippy::disallowed_methods, reason = "test-only Generate stream")]
+                    tasks.push(tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        let mut received = 0usize;
+                        while received < 65_535 {
+                            let chunk = body.data().await.expect("gen chunk").expect("valid chunk");
+                            received += chunk.len();
+                        }
+                        let _ = full_tx.send(());
+                        let _ = rel_rx.await;
+                        body.flow_control()
+                            .release_capacity(received)
+                            .expect("release connection window");
+                        let gen_ok = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .body(())
+                            .expect("gen ok");
+                        let _ = respond.send_response(gen_ok, true);
+                    }));
+                }
+                "/kv/ProbeBlocked" => {
+                    if let Some(tx) = probe_headers_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    let flag = Arc::clone(&probe1_flag);
+                    #[expect(clippy::disallowed_methods, reason = "test-only ProbeBlocked stream")]
+                    tasks.push(tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        let _keep = respond;
+                        if let Some(Ok(bytes)) = body.data().await {
+                            if !bytes.is_empty() {
+                                flag.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }));
+                }
+                "/kv/ProbeSent" => {
+                    let tx = probe2_data_tx.take();
+                    #[expect(clippy::disallowed_methods, reason = "test-only ProbeSent stream")]
+                    tasks.push(tokio::spawn(async move {
+                        let mut body = req.into_body();
+                        let _keep = respond;
+                        if let Some(Ok(bytes)) = body.data().await {
+                            assert_eq!(bytes.len(), 5);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(());
+                            }
+                        }
+                        std::future::pending::<()>().await;
+                    }));
+                }
+                other => panic!("unexpected path: {other}"),
+            }
+        }
+        for t in tasks {
+            t.abort();
+        }
+    });
+    #[expect(clippy::disallowed_methods, reason = "test-only sibling peer")]
+    let sibling_peer = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(s_server).await.expect("sibling h2");
+        let Some(Ok((_req, mut respond))) = conn.accept().await else {
+            return;
+        };
+        let resp = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("headers");
+        let _send = respond.send_response(resp, false).expect("headers");
+        let _ = conn.accept().await;
+    });
+
+    let primary =
+        Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT).expect("ip primary");
+    let sibling = primary.kv_event_sibling();
+    let conn1_end = attach_duplex(&primary, p_client, STREAM_WINDOW, CONNECTION_WINDOW).await;
+    attach_duplex(
+        &sibling,
+        s_client,
+        KV_EVENT_STREAM_WINDOW,
+        KV_EVENT_CONNECTION_WINDOW,
+    )
+    .await;
+    let _sib = subscribe_rpc(&primary, "/kv/Stream").await.expect("sib");
+
+    let mut gen_ch = primary.clone();
+    let big_body = tonic::body::Body::new(OneFrame(Some(Bytes::from(vec![0u8; 65_535]))));
+    #[expect(clippy::disallowed_methods, reason = "test-only Generate task")]
+    let gen_task =
+        tokio::spawn(async move { call(&mut gen_ch, request("/svc/Generate", big_body)).await });
+    gen_full_rx
+        .await
+        .expect("Generate exhausted 65535-byte connection send window");
+
+    let send_5byte_probe = |path: &'static str| {
+        let ch = primary.clone();
+        let call_ch = primary.clone();
+        async move {
+            ch.shared
+                .probe(tonic::Request::new(()), move |req| async move {
+                    let mut ch = call_ch;
+                    let (_, ext, ()) = req.into_parts();
+                    let body = tonic::body::Body::new(OneFrame(Some(Bytes::from_static(&[0; 5]))));
+                    let mut http_req = request(path, body);
+                    *http_req.extensions_mut() = ext;
+                    let _ = call(&mut ch, http_req)
+                        .await
+                        .map_err(tonic::Status::from_error)?;
+                    Ok(())
+                })
+                .await
+        }
+    };
+
+    let (probe1_res, headers_seen) =
+        tokio::join!(send_5byte_probe("/kv/ProbeBlocked"), probe_headers_rx);
+    headers_seen.expect("probe1 HEADERS reached peer while DATA was window-blocked");
+    assert!(
+        !probe1_got_data.load(Ordering::SeqCst),
+        "blocked DATA window must hold probe1 body until flow-control credit is available"
+    );
+    let err1 = probe1_res.expect_err("window-blocked probe times out");
+    assert!(
+        err1.metadata().get(super::KV_HDR).is_none(),
+        "probe without DATA flow-control credit must not retire primary: {err1:?}"
+    );
+    assert!(Arc::ptr_eq(
+        &primary.shared.live().expect("conn1 stays live").end,
+        &conn1_end,
+    ));
+    assert!(!primary.shared.kv.prefer_primary.load(Ordering::Acquire));
+
+    let _ = release_gen_tx.send(());
+    let gen_resp = gen_task
+        .await
+        .expect("gen task")
+        .expect("quiet Generate completes undisturbed");
+    assert_eq!(gen_resp.status(), http::StatusCode::OK);
+
+    let (probe2_res, data_seen) = tokio::join!(send_5byte_probe("/kv/ProbeSent"), probe2_data_rx);
+    data_seen.expect("probe2 DATA reached peer once send window opened");
+    let err2 = probe2_res.expect_err("unanswered dispatched probe retires conn1");
+    assert_eq!(
+        err2.metadata().get(super::KV_HDR),
+        Some(&tonic::metadata::MetadataValue::from_static(
+            super::KV_RETIRED
+        ))
+    );
+    assert!(primary.shared.live().is_none());
+
+    drop(_sib);
+    drop(sibling);
+    drop(primary);
+    primary_peer.abort();
+    sibling_peer.abort();
 }
 
 /// Serve `io` at the frame level: the server preface, SETTINGS and

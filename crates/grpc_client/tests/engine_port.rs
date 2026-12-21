@@ -968,3 +968,279 @@ impl mlx_proto::mlx_engine_server::MlxEngine for Engine {
         Err(Status::unimplemented("not scripted"))
     }
 }
+
+mod kv_channel_contract {
+    use std::{sync::Arc, time::Duration};
+
+    use bytes::Bytes;
+    use prost::Message as _;
+    use smg_grpc_client::{common_proto as common, engine_port};
+    use smg_worker::{
+        connection::engine::NoConnector,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        kv_events::{
+            kv_stream_error_slot,
+            port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+            KvEventCollector, KvEventFeed, KvEventHost, KvEventOpen, SubscriptionKind,
+        },
+        runtime::StallReason,
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType},
+    };
+    use tokio::sync::oneshot;
+    use tonic::{
+        codegen::http::{HeaderMap, HeaderValue, Response as HttpResponse},
+        Code,
+    };
+
+    struct LoadsOnlyHost;
+    struct UnusedSink;
+
+    impl KvEventSink for UnusedSink {
+        type Batch = common::KvEventBatch;
+        type Id = u32;
+        fn admit(&self, _: u32, _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+            BatchOutcome::Skipped
+        }
+        fn reconnected(&self, _: u32) {}
+        fn resync(&self, _: u32, _: Option<u16>, _: ResyncReason) {}
+        fn cursor(&self, _: u32, _: u16) -> Option<KvCursor> {
+            None
+        }
+        fn removed(&self, _: u32) {}
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    impl KvEventHost for LoadsOnlyHost {
+        type Sink = UnusedSink;
+        type Ticket = ();
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<Self::Sink>> {
+            None
+        }
+        fn open_stream(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> KvEventOpen<Self::Sink> {
+            KvEventOpen::LoadsOnly
+        }
+    }
+
+    fn grpc_load_only_frame() -> Bytes {
+        let batch = common::KvEventBatch {
+            load: Some(common::EngineLoad {
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = batch.encode_to_vec();
+        let mut frame = Vec::with_capacity(5 + body.len());
+        frame.push(0);
+        frame.extend_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_be_bytes());
+        frame.extend_from_slice(&body);
+        Bytes::from(frame)
+    }
+
+    #[tokio::test]
+    async fn kv_failover_tag_wires_grpc_client_to_worker_subscription() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (sib_open_tx, sib_open_rx) = oneshot::channel::<()>();
+        let (drop_sib_tx, drop_sib_rx) = oneshot::channel::<()>();
+        let (pri_sub_tx, pri_sub_rx) = oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+        #[expect(clippy::disallowed_methods, reason = "test-only h2 server")]
+        let server = tokio::spawn(async move {
+            let (p_io, _) = listener.accept().await.expect("accept primary");
+            #[expect(clippy::disallowed_methods, reason = "test-only primary h2")]
+            let pri = tokio::spawn(async move {
+                let mut p_conn = h2::server::handshake(p_io).await.expect("pri h2");
+                let mut pri_sub_tx = Some(pri_sub_tx);
+                let mut held = Vec::new();
+                let mut stop_rx = stop_rx;
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        next = p_conn.accept() => {
+                            let Some(Ok((req, mut respond))) = next else { break; };
+                            let resp = HttpResponse::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("headers");
+                            if req.uri().path().ends_with("/GetModelInfo") {
+                                let mut send = respond.send_response(resp, false).expect("head");
+                                send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                                    .expect("empty proto");
+                                let mut trailers = HeaderMap::new();
+                                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                                let _ = send.send_trailers(trailers);
+                            } else {
+                                let mut send = respond.send_response(resp, false).expect("head");
+                                send.send_data(grpc_load_only_frame(), false).expect("load");
+                                if let Some(tx) = pri_sub_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                held.push(send);
+                            }
+                        }
+                    }
+                }
+                drop(held);
+            });
+            let (s_io, _) = listener.accept().await.expect("accept sibling");
+            let mut conn = h2::server::handshake(s_io).await.expect("sib h2");
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let resp = HttpResponse::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .expect("headers");
+                let mut send = respond.send_response(resp, false).expect("send");
+                send.send_data(grpc_load_only_frame(), false).expect("load");
+                let _ = sib_open_tx.send(());
+                tokio::select! {
+                    _ = conn.accept() => {}
+                    _ = drop_sib_rx => {}
+                }
+                send.send_reset(h2::Reason::CANCEL);
+                let _ = conn.accept().await;
+            }
+            let _ = pri.await;
+        });
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::<NoConnector>::new(format!("grpc://{addr}"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .engine_connector(Arc::new(engine_port::GrpcConnector))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        worker.set_stall(Some(StallReason::Unreachable));
+        let collector = KvEventCollector::new(Arc::new(LoadsOnlyHost));
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Loads)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), sib_open_rx)
+            .await
+            .expect("sibling opens")
+            .expect("sibling signal");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.stall_reason().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sibling load batch delivered post-head");
+        worker.set_stall(Some(StallReason::Unreachable));
+        let _ = drop_sib_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), pri_sub_rx)
+            .await
+            .expect("worker recognizes failover tag and resubscribes on primary")
+            .expect("primary sub signal");
+        assert!(
+            worker.stall_reason().is_none(),
+            "failover with live primary must clear Unreachable"
+        );
+        assert!(
+            !worker.runtime_state().unwrap().transport_failure_pending(),
+            "sibling-only failover must not record a transport failure"
+        );
+
+        collector.stop().await;
+        drop(worker);
+        let _ = stop_tx.send(());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kv_retired_tag_wires_grpc_client_probe_to_worker_subscription() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (sib_open_tx, sib_open_rx) = oneshot::channel::<()>();
+        let (probe_seen_tx, probe_seen_rx) = oneshot::channel::<()>();
+        let (sib_closed_tx, sib_closed_rx) = oneshot::channel::<()>();
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only stalled primary server"
+        )]
+        let server = tokio::spawn(async move {
+            let (p_io, _) = listener.accept().await.expect("accept primary");
+            #[expect(clippy::disallowed_methods, reason = "test-only primary h2")]
+            let pri = tokio::spawn(async move {
+                let mut p_conn = h2::server::handshake(p_io).await.expect("pri h2");
+                if let Some(Ok((_req, _held))) = p_conn.accept().await {
+                    let _ = probe_seen_tx.send(());
+                    let _ = p_conn.accept().await;
+                }
+            });
+            let (s_io, _) = listener.accept().await.expect("accept sibling");
+            drop(listener);
+            let mut conn = h2::server::handshake(s_io).await.expect("sib h2");
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let resp = HttpResponse::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .expect("headers");
+                let mut send = respond.send_response(resp, false).expect("send");
+                send.send_data(grpc_load_only_frame(), false).expect("load");
+                let _ = sib_open_tx.send(());
+                tokio::select! {
+                    _ = conn.accept() => {}
+                    _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => {}
+                }
+                let _ = sib_closed_tx.send(());
+            }
+            pri.abort();
+        });
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::<NoConnector>::new(format!("grpc://{addr}"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .engine_connector(Arc::new(engine_port::GrpcConnector))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        worker.runtime_state().unwrap().note_token_progress_at(0);
+        let collector = KvEventCollector::new(Arc::new(LoadsOnlyHost));
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Loads)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), sib_open_rx)
+            .await
+            .expect("sibling opens")
+            .expect("sibling signal");
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(30), probe_seen_rx)
+            .await
+            .expect("worker probes stalled primary")
+            .expect("probe signal");
+        tokio::time::timeout(Duration::from_secs(30), sib_closed_rx)
+            .await
+            .expect("worker recognizes retired tag and tears down sibling stream")
+            .expect("sibling closed signal");
+        let totals = worker.runtime_state().unwrap().kv_event_totals().unwrap();
+        assert!(
+            totals.stream_errors[kv_stream_error_slot(Code::Unavailable)] >= 1,
+            "retired probe must surface stream error"
+        );
+
+        collector.stop().await;
+        server.abort();
+    }
+}

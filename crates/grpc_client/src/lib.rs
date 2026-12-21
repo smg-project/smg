@@ -223,13 +223,13 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             request: $crate::common_proto::SubscribeKvEventsRequest,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            let request = tonic::Request::new(request);
-            let mut client = self
-                .client
-                .clone()
-                .max_decoding_message_size($crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
-            let response = client.subscribe_kv_events(request).await?;
-            Ok(response.into_inner())
+            let f = |ch| async move {
+                let mut client = Self::from_channel(ch, self.trace_injector.clone())
+                    .client
+                    .max_decoding_message_size($crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
+                Ok(client.subscribe_kv_events(request).await?.into_inner())
+            };
+            self.channel.subscribe_kv(f).await
         }
     };
 }
@@ -430,7 +430,8 @@ macro_rules! impl_engine_client_basics {
             tracing::debug!("Requesting model info");
             let request = tonic::Request::new($proto::GetModelInfoRequest {});
             let mut client = self.client.clone();
-            let response = client.get_model_info(request).await?;
+            let f = |r| async move { client.get_model_info(r).await };
+            let response = self.channel.shared().probe(request, f).await?;
             tracing::debug!("Model info response received");
             Ok(response.into_inner())
         }
