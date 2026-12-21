@@ -33,10 +33,10 @@ mod tests;
 use std::{
     fmt,
     future::{poll_fn, Future},
-    net::IpAddr,
+    io::{self, ErrorKind},
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
     },
     task::{ready, Context, Poll, Waker},
@@ -45,7 +45,6 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
-use http_body_util::{BodyExt as _, Full};
 use rustls::{
     crypto::{ring, CryptoProvider},
     pki_types::{pem::PemObject, CertificateDer, DnsName, PrivateKeyDer, ServerName},
@@ -54,7 +53,12 @@ use rustls::{
     ClientConfig, RootCertStore,
 };
 use smg_worker::worker::{EngineDial, GrpcPolicyRefusal, GrpcSendPolicy};
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::{
+    runtime::Id,
+    sync::watch,
+    task::JoinHandle,
+    time::{timeout, timeout_at, Instant},
+};
 use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
@@ -65,6 +69,7 @@ use tonic::{
         },
         Body as _, Bytes, Service,
     },
+    metadata::MetadataValue,
     Code, ConnectError,
 };
 use tracing::{debug, info, warn};
@@ -97,7 +102,7 @@ pub struct RecvBody {
     stream: RecvStream,
     write: Option<BodyWrite>,
     end: Arc<End>,
-    kv: Option<Failover>,
+    kv: Option<KvGuard>,
 }
 
 impl Service<Request<tonic::body::Body>> for Channel {
@@ -113,6 +118,7 @@ impl Service<Request<tonic::body::Body>> for Channel {
 
     fn call(&mut self, request: Request<tonic::body::Body>) -> Self::Future {
         let (mut parts, body) = request.into_parts();
+        let probe = parts.extensions.remove::<ProbeCall>();
         let mut uri = self.shared.origin.clone().into_parts();
         uri.path_and_query = parts.uri.path_and_query().cloned();
         parts.uri = match Uri::from_parts(uri) {
@@ -133,8 +139,10 @@ impl Service<Request<tonic::body::Body>> for Channel {
         let policy = self.policy.clone();
         Box::pin(async move {
             let mut connection = shared.ready().await?;
+            let p = probe.is_some();
+            let _ = probe.map(|x| x.0.set((connection.end.rx(), connection.end.clone())));
             // A queued call or a retained client's Abort can outlive plaintext permission.
-            if let Some(policy) = &policy {
+            if let Some(policy) = policy {
                 policy.check().map_err(|reason| {
                     let mut status = tonic::Status::unavailable(reason);
                     status.set_source(Arc::new(GrpcPolicyRefusal(reason)));
@@ -145,8 +153,8 @@ impl Service<Request<tonic::body::Body>> for Channel {
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
-            let kv = shared.failover(policy);
-            exchange(response, stream, body, connection.end, ended, kv).await
+            let kv = shared.kv_guard();
+            exchange(response, stream, body, connection.end, ended, kv, p).await
         })
     }
 }
@@ -360,6 +368,7 @@ pub fn credential_refusal(code: Code) -> Option<&'static str> {
 }
 
 fn redact_grpc_status(fields: &mut HeaderMap) -> bool {
+    fields.remove(KV_HDR);
     let Some(status) = fields.get(&GRPC_STATUS) else {
         return false;
     };
@@ -400,28 +409,34 @@ const DIAL_SLOT_GRACE: Duration = Duration::from_millis(50);
 /// Cap on sibling subscribe setup, leaving headroom inside the worker's 500 ms contact grace.
 const SIBLING_FALLBACK_WAIT: Duration = Duration::from_millis(200);
 
-/// Primary liveness probe cadence and timeouts while a sibling stream is active (8+4+2 = 14s < 15s).
-const PRIMARY_VERIFY_IDLE: Duration = Duration::from_secs(8);
-const PRIMARY_VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
-const PRIMARY_REDIAL_VERIFY_WAIT: Duration = Duration::from_secs(2);
+const KV_HDR: &str = "x-smg-kv-channel";
 
-type DialTask = tokio::task::JoinHandle<Result<Connection, BoxError>>;
-type DialState = (Option<DialFailure>, Option<(Instant, DialTask)>);
+type StatusRes<T> = Result<T, tonic::Status>;
+type DialRx = watch::Receiver<Option<Result<Connection, (ErrorKind, DialFailure)>>>;
+type DialSlot = (u64, Instant, DialRx, JoinHandle<()>, Id);
+
+#[derive(Clone)]
+struct ProbeCall(Arc<OnceLock<(u64, Arc<End>)>>);
 
 #[derive(Default)]
 struct KvState {
+    /// Primary only: lazy KV-event sibling channel for IP-literal endpoints.
     sibling: OnceLock<Arc<Shared>>,
+    /// Sibling only: back-reference to the primary channel (`Some` marks this `Shared` as sibling).
     primary: Option<Weak<Shared>>,
-    probe_path: OnceLock<&'static str>,
+    /// Primary only: count of upcoming subscribes routed directly to primary after failover/retire.
     prefer_primary: AtomicUsize,
-    active_streams: AtomicUsize,
-    watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Primary only: previous probe retired primary; a second consecutive retirement sets `prefer_primary`.
+    retired_probe: AtomicBool,
+    /// Sibling only: open KV streams on this sibling; gates primary probe bounding.
+    active_streams: Arc<AtomicUsize>,
 }
 
 fn unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Default)]
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -433,19 +448,16 @@ pub(crate) struct Shared {
     authorization: Option<HeaderValue>,
     connect_timeout: Duration,
     tls: Option<TlsDial>,
-    windows: (u32, u32),
     kv: KvState,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
-    /// Held for the length of a dial; holds the last failure and any in-flight dial task so a
-    /// cancelled caller leaves the dial running for the next caller.
-    dial: tokio::sync::Mutex<DialState>,
-    /// Dials finished so far: a caller reads it before queuing for the
-    /// lock and knows, once it holds the lock, whether a dial ended while
-    /// it waited.
+    /// Sync slot for the single-flight dial task; never held across `.await`, so a parked
+    /// runtime cannot block callers on another runtime.
+    dial: Mutex<Option<Arc<DialSlot>>>,
+    /// Monotonic dial generation: incremented on dial spawn and under the `dial` lock when evicting
+    /// an expired slot; a finishing dial task publishes to `live` only while `dials == id`.
     dials: AtomicU64,
-    dial_gen: AtomicU64,
     /// Test hook: holding it parks the dial task before dialing.
     #[cfg(test)]
     dial_gate: Arc<tokio::sync::Mutex<()>>,
@@ -453,8 +465,7 @@ pub(crate) struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let _ = self.dial.get_mut().1.take().inspect(|(_, t)| t.abort());
-        let _ = unpoison(&self.kv.watcher).take().inspect(|t| t.abort());
+        let _ = unpoison(&self.dial).take().inspect(|s| s.3.abort());
     }
 }
 
@@ -498,34 +509,12 @@ impl Channel {
         peer_of(&self.shared.origin)
     }
 
-    /// Lazy KV-event sibling for direct IP endpoints with the 4 MiB stream / 1.5 GiB connection
-    /// window profile. Hostname endpoints (ClusterIP Services, multi-A DNS) retain the primary
-    /// connection so subscriptions stay pinned to the same backend engine.
+    #[cfg(test)]
     pub(crate) fn kv_event_sibling(&self) -> Self {
-        let s = &self.shared;
-        let host = s.origin.host().unwrap_or_default().trim_matches(['[', ']']);
-        if s.windows == connection::KV_WINDOWS || host.parse::<IpAddr>().is_err() {
-            return self.clone();
-        }
-        let shared = Arc::clone(s.kv.sibling.get_or_init(|| {
-            Arc::new(Shared {
-                origin: s.origin.clone(),
-                authorization: s.authorization.clone(),
-                connect_timeout: s.connect_timeout,
-                tls: s.tls.clone(),
-                windows: connection::KV_WINDOWS,
-                kv: KvState {
-                    primary: Some(Arc::downgrade(s)),
-                    ..Default::default()
-                },
-                live: Mutex::new(None),
-                dial: tokio::sync::Mutex::new(DialState::default()),
-                dials: AtomicU64::new(0),
-                dial_gen: AtomicU64::new(0),
-                #[cfg(test)]
-                dial_gate: Arc::new(tokio::sync::Mutex::new(())),
-            })
-        }));
+        let shared = self
+            .shared
+            .sibling_or_primary(false)
+            .map_or_else(|| Arc::clone(&self.shared), |(s, _)| s);
         let policy = self.policy.clone();
         Self { shared, policy }
     }
@@ -533,100 +522,36 @@ impl Channel {
     /// Runs `attempt` on the KV-event sibling, then once on the primary if the sibling's transport
     /// fails (dial, h2, keep-alive) or gives no response head within `SIBLING_FALLBACK_WAIT` (which
     /// spans the sibling's dial). Engine statuses and policy refusals pass through as is; post-head
-    /// sibling transport drops fail over the next subscribe to primary when `probe_path` confirms
-    /// primary health, and active sibling streams probe/retire an idle unresponsive primary.
-    pub(crate) async fn subscribe_kv_with_fallback<Fut, T>(
+    /// sibling errors preserve their status while marking failover so the next subscribe runs on
+    /// primary.
+    pub(crate) async fn subscribe_kv<F: Future<Output = StatusRes<T>>, T>(
         &self,
-        probe_path: &'static str,
-        mut attempt: impl FnMut(Self) -> Fut,
-    ) -> Result<T, tonic::Status>
-    where
-        Fut: Future<Output = Result<T, tonic::Status>>,
-    {
-        let sib = self.kv_event_sibling();
-        let pref = &self.shared.kv.prefer_primary;
-        let take = || pref.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-        if Arc::ptr_eq(&self.shared, &sib.shared) || take().is_ok() {
-            return attempt(self.clone()).await;
+        mut attempt: impl FnMut(Self) -> F,
+    ) -> StatusRes<T> {
+        if let Some((shared, wait)) = self.shared.sibling_or_primary(true) {
+            let policy = self.policy.clone();
+            let sib = Self { shared, policy };
+            let reason = match timeout(wait, attempt(sib)).await {
+                Ok(Err(s)) if is_conn_err(&s, false) => s.to_string(),
+                Ok(r) => return r,
+                Err(elapsed) => elapsed.to_string(),
+            };
+            info!("KV-event sibling to {} failed: {reason}", self.peer());
         }
-        let _ = sib.shared.kv.probe_path.set(probe_path);
-        let wait = sib.shared.connect_timeout.min(SIBLING_FALLBACK_WAIT);
-        let reason = match timeout(wait, attempt(sib.clone())).await {
-            Ok(Ok(stream)) => {
-                self.watch_primary(&sib.shared, probe_path);
-                return Ok(stream);
-            }
-            Ok(Err(s)) if is_sib_err(&s) => s.to_string(),
-            Ok(Err(status)) => return Err(status),
-            Err(elapsed) => elapsed.to_string(),
-        };
-        info!("KV-event sibling to {} failed: {reason}", sib.peer());
         attempt(self.clone()).await
     }
 
-    #[expect(clippy::disallowed_methods, reason = "primary watcher; aborts on drop")]
-    fn watch_primary(&self, sibling: &Arc<Shared>, path: &'static str) {
-        let mut slot = unpoison(&self.shared.kv.watcher);
-        if slot.as_ref().is_some_and(|h| !h.is_finished()) {
-            return;
-        }
-        let (pw, sw) = (Arc::downgrade(&self.shared), Arc::downgrade(sibling));
-        let pol = self.policy.clone();
-        *slot = Some(tokio::spawn(async move {
-            let mut since = Instant::now();
-            let rx = |c: &Connection| *unpoison(&c.end.last_rx);
-            let ok = |s: &Shared| s.kv.active_streams.load(Ordering::Acquire) > 0 && s.is_live();
-            while let Some((shared, s)) = pw.upgrade().zip(sw.upgrade()) {
-                if !ok(&s) && unpoison(&shared.kv.watcher).take_if(|_| !ok(&s)).is_some() {
-                    return;
-                }
-                let live = shared.live();
-                let before = live.as_ref().and_then(rx);
-                let age = before.unwrap_or(since).max(since).elapsed();
-                if age < PRIMARY_VERIFY_IDLE {
-                    drop((shared, s, live));
-                    tokio::time::sleep(PRIMARY_VERIFY_IDLE - age).await;
-                    continue;
-                }
-                let policy = pol.clone();
-                let ch = Channel { shared, policy };
-                if ch.probe_once(path, PRIMARY_VERIFY_TIMEOUT).await == Some(false)
-                    && !live.as_ref().is_some_and(|c| rx(c) > before)
-                {
-                    warn!("primary connection to {} unresponsive; retiring", ch.peer());
-                    let _ = live.as_ref().inspect(|c| ch.shared.retire(Some(c)));
-                    let redial = ch.shared.connect_timeout.min(PRIMARY_REDIAL_VERIFY_WAIT);
-                    if ch.probe_once(path, redial).await == Some(false) {
-                        ch.shared.kv.prefer_primary.fetch_add(1, Ordering::AcqRel);
-                        ch.shared.retire(None);
-                        s.retire(None);
-                        continue;
-                    }
-                }
-                since = Instant::now();
-            }
-        }));
-    }
-
-    async fn probe_once(&self, path: &'static str, wait: Duration) -> Option<bool> {
-        let body = tonic::body::Body::new(Full::new(Bytes::from_static(&[0; 5])));
-        let req = Request::post(path)
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(body)
-            .ok()?;
-        let mut ch = self.clone();
-        let call = async { ch.call(req).await?.into_body().collect().await };
-        match timeout(wait, call).await {
-            Ok(Ok(_)) => Some(true),
-            Ok(Err(e)) if e.downcast_ref().and_then(policy_refusal).is_some() => None,
-            _ => Some(false),
-        }
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
     }
 }
 
-fn is_sib_err(s: &tonic::Status) -> bool {
-    sources(s).any(|e| e.is::<ConnectError>() || e.is::<h2::Error>() || e.is::<KeepAliveTimeout>())
+fn is_conn_err(s: &tonic::Status, skip_reset: bool) -> bool {
+    let ok = |h: &h2::Error| !(skip_reset && h.is_reset() && h.is_remote());
+    policy_refusal(s).is_none()
+        && sources(s).any(|e| {
+            e.is::<ConnectError>() || e.is::<KeepAliveTimeout>() || e.downcast_ref().is_some_and(ok)
+        })
 }
 
 /// `endpoint` as the origin of a channel's calls: an `http://` or `https://` URI with
@@ -722,14 +647,12 @@ impl Shared {
             authorization: key.map(bearer).transpose()?,
             connect_timeout,
             tls,
-            windows: connection::STD_WINDOWS,
             kv: KvState::default(),
             live: Mutex::new(None),
-            dial: tokio::sync::Mutex::new(DialState::default()),
+            dial: Mutex::default(),
             dials: AtomicU64::new(0),
-            dial_gen: AtomicU64::new(0),
             #[cfg(test)]
-            dial_gate: Arc::new(tokio::sync::Mutex::new(())),
+            dial_gate: Arc::default(),
         }))
     }
 
@@ -761,80 +684,70 @@ impl Shared {
     }
 
     async fn connected(self: &Arc<Self>) -> Result<Connection, BoxError> {
-        let dials_before = self.dials.load(Ordering::Acquire);
-        let mut last_dial = self.dial.lock().await;
-        if let Some(mut live) = self.live() {
-            // Alive unless h2 says the connection is gone: a connection at
-            // the peer's concurrency limit is alive and queues the call.
-            let mut probe = Context::from_waker(Waker::noop());
-            if !matches!(live.requests.poll_ready(&mut probe), Poll::Ready(Err(_))) {
-                return Ok(live);
-            }
-        }
-        // A dial that failed while this caller waited for the lock is its answer too, so queued
-        // callers pay one connect timeout between them.
-        let dialled_meanwhile = self.dials.load(Ordering::Acquire) != dials_before;
-        if let (true, Some(failure)) = (dialled_meanwhile, last_dial.0.as_ref()) {
-            return Err(ConnectError(std::io::Error::other(failure.clone()).into()).into());
-        }
-        let done = last_dial.1.take_if(|(_, h)| h.is_finished());
-        if let Some(live) = done.and_then(|_| self.live_ready()) {
-            return Ok(live);
-        }
-        let mut allow_retry = last_dial.1.is_some();
-        let dialled = loop {
-            let (deadline, handle) = last_dial.1.get_or_insert_with(|| self.spawn_dial());
-            let waited = timeout_at(*deadline, handle).await;
-            let _ = last_dial.1.take().inspect(|(_, h)| h.abort());
-            if let Ok(Ok(res)) = waited {
-                break res;
-            }
-            self.dial_gen.fetch_add(1, Ordering::AcqRel);
-            if std::mem::replace(&mut allow_retry, false) {
-                continue;
+        let mut retried = false;
+        let rt = tokio::runtime::Handle::current().id();
+        loop {
+            let slot = {
+                let mut st = unpoison(&self.dial);
+                if let Some(live) = self.live_ready() {
+                    return Ok(live);
+                }
+                let gone = |c: &mut Arc<DialSlot>| c.3.is_finished() || Instant::now() >= c.1;
+                let _ = st.take_if(gone).inspect(|c| c.3.abort());
+                Arc::clone(st.get_or_insert_with(|| Arc::new(self.spawn_dial(rt))))
+            };
+            let mut rx = slot.2.clone();
+            let _ = timeout_at(slot.1, rx.wait_for(Option::is_some)).await;
+            if let Some(res) = rx.borrow().clone().or_else(|| self.live_ready().map(Ok)) {
+                return res.map_err(|(k, f)| ConnectError(io::Error::new(k, f).into()).into());
             }
             let err = DialFailure::timed_out(&peer_of(&self.origin), self.connect_timeout);
-            break Err(err.into());
-        };
-        last_dial.0 = dialled
-            .as_ref()
-            .err()
-            .map(|error| DialFailure::replay_of(error.as_ref()));
-        self.dials.fetch_add(1, Ordering::Release);
-        Ok(dialled.map_err(ConnectError)?)
+            let mut st = unpoison(&self.dial);
+            if let Some(old) = st.take_if(|c| c.0 == slot.0) {
+                old.3.abort();
+                self.dials.fetch_add(1, Ordering::AcqRel);
+            }
+            if (Instant::now() >= slot.1 && slot.4 == rt) || std::mem::replace(&mut retried, true) {
+                return Err(ConnectError(err.into()).into());
+            }
+        }
     }
 
     #[expect(clippy::disallowed_methods, reason = "bounded dial; aborted on drop")]
-    fn spawn_dial(self: &Arc<Self>) -> (Instant, DialTask) {
-        let id = self.dial_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    fn spawn_dial(self: &Arc<Self>, rt: Id) -> DialSlot {
+        let id = self.dials.fetch_add(1, Ordering::AcqRel) + 1;
         let dl = RequestDeadline::after(self.connect_timeout);
-        let deadline =
-            RequestDeadline::after_from(dl.at(), self.connect_timeout.min(DIAL_SLOT_GRACE)).at();
-        let weak = Arc::downgrade(self);
-        let (origin, tls, win) = (self.origin.clone(), self.tls.clone(), self.windows);
+        let at = dl.at() + self.connect_timeout.min(DIAL_SLOT_GRACE);
+        let (tx, rx) = watch::channel(None);
+        let (w, o) = (Arc::downgrade(self), self.origin.clone());
+        let (t, kv) = (self.tls.clone(), self.kv.primary.is_some());
         #[cfg(test)]
         let gate = Arc::clone(&self.dial_gate);
         let task = tokio::spawn(async move {
             #[cfg(test)]
             drop(gate.lock().await);
-            let res = connection::connect(&origin, dl, tls.as_ref(), win).await;
-            if let (Ok(c), Some(s)) = (&res, weak.upgrade()) {
-                let mut g = unpoison(&s.live);
-                if s.dial_gen.load(Ordering::Acquire) == id && g.replace(c.clone()).is_some() {
-                    let p = peer_of(&s.origin);
-                    info!("re-dialled {p} after its connection ended");
+            let res = connection::connect(&o, dl, t.as_ref(), kv).await;
+            let Some(s) = w.upgrade() else { return };
+            let mut st = unpoison(&s.dial);
+            if s.dials.load(Ordering::Acquire) == id {
+                let put = |c: &Connection| unpoison(&s.live).replace(c.clone()).is_some();
+                if res.as_ref().is_ok_and(put) {
+                    info!("re-dialled {} after its connection ended", peer_of(&o));
                 }
+                let _ = st.take_if(|c| c.0 == id);
+                let _ = tx.send(Some(res.map_err(|e| {
+                    let k = e.downcast_ref().map_or(ErrorKind::Other, io::Error::kind);
+                    (k, DialFailure::replay_of(&*e))
+                })));
             }
-            res
         });
-        (deadline, task)
+        (id, at, rx, task, rt)
     }
 
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(&self) -> Result<Connection, BoxError> {
         let dl = RequestDeadline::after(self.connect_timeout);
-        let connection =
-            connection::connect(&self.origin, dl, self.tls.as_ref(), self.windows).await?;
+        let connection = connection::connect(&self.origin, dl, self.tls.as_ref(), false).await?;
         let previous = self
             .live
             .lock()
@@ -855,43 +768,97 @@ impl Shared {
         (!matches!(c.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))).then_some(c)
     }
 
-    fn is_live(&self) -> bool {
-        self.live_ready().is_some()
-    }
-
-    fn failover(self: &Arc<Self>, policy: Option<Arc<dyn GrpcSendPolicy>>) -> Option<Failover> {
-        let shared = self.kv.primary.as_ref()?.upgrade()?;
-        let path = *self.kv.probe_path.get()?;
+    fn kv_guard(&self) -> Option<KvGuard> {
+        let p = self.kv.primary.as_ref()?.clone();
         self.kv.active_streams.fetch_add(1, Ordering::AcqRel);
-        let ch = Channel { shared, policy };
-        Some(Failover::Armed(ch, path, KvGuard(Arc::clone(self))))
+        Some(KvGuard(Arc::clone(&self.kv.active_streams), p))
     }
 
-    fn retire(&self, exp: Option<&Connection>) {
-        let c = unpoison(&self.live).take_if(|l| exp.is_none_or(|e| Arc::ptr_eq(&l.end, &e.end)));
-        let _ = c.as_ref().or(exp).inspect(|c| c.end.retire());
+    /// Lazy KV-event sibling for direct IP endpoints; hostnames retain primary for pod affinity.
+    fn sibling_or_primary(self: &Arc<Self>, check_pref: bool) -> Option<(Arc<Self>, Duration)> {
+        let h = self.origin.host().unwrap_or_default();
+        let ip = h.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+        let p = &self.kv.prefer_primary;
+        let dec = || p.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if self.kv.primary.is_some() || ip.is_err() || (check_pref && dec().is_ok()) {
+            return None;
+        }
+        let sib = Arc::clone(self.kv.sibling.get_or_init(|| {
+            let mut sh = Shared::default();
+            sh.origin = self.origin.clone();
+            sh.authorization.clone_from(&self.authorization);
+            sh.connect_timeout = self.connect_timeout;
+            sh.tls.clone_from(&self.tls);
+            sh.kv.primary = Some(Arc::downgrade(self));
+            Arc::new(sh)
+        }));
+        Some((sib, self.connect_timeout.min(SIBLING_FALLBACK_WAIT)))
+    }
+
+    /// Bounds a unary primary probe while a KV sibling stream is active, retiring only the exact
+    /// probed connection generation when it times out or drops with no external receive progress.
+    pub(crate) async fn probe<Q, R, F: Future<Output = StatusRes<R>>>(
+        &self,
+        mut req: tonic::Request<Q>,
+        call: impl FnOnce(tonic::Request<Q>) -> F,
+    ) -> StatusRes<R> {
+        let kv = &self.kv;
+        let prev = kv.retired_probe.swap(false, Ordering::AcqRel);
+        let on = |b: &Arc<Shared>| b.kv.active_streams.load(Ordering::Acquire) > 0;
+        if !kv.sibling.get().is_some_and(on) {
+            return call(req).await;
+        }
+        let used = Arc::new(OnceLock::new());
+        req.extensions_mut().insert(ProbeCall(Arc::clone(&used)));
+        let live = self.live().map(|c| (c.end.rx(), c.end));
+        let w = self.connect_timeout.min(Duration::from_secs(2));
+        let wait = live.as_ref().map_or(w, |_| Duration::from_secs(4));
+        let mut status = match timeout(wait, call(req)).await {
+            Ok(Err(e)) if is_conn_err(&e, true) => e,
+            Ok(r) => return r,
+            Err(_) => keep_alive_timeout_status(),
+        };
+        let cur = self.live();
+        let eq = |a: &Arc<End>, b: &Arc<End>| Arc::ptr_eq(a, b);
+        let mut count = true;
+        if let Some((seq, p)) = used.get().or(live.as_ref()) {
+            let lb = live.as_ref().filter(|(_, l)| eq(l, p));
+            let b = lb.map_or(*seq, |(b, _)| *b);
+            if p.rx() != b || cur.as_ref().is_some_and(|c| !eq(&c.end, p)) {
+                return Err(status);
+            }
+            warn!("primary {} unresponsive; retiring", peer_of(&self.origin));
+            count = unpoison(&self.live).take_if(|l| eq(&l.end, p)).is_some();
+            p.retire();
+        } else if cur.is_some() {
+            return Err(status);
+        }
+        kv.prefer_primary.fetch_add(prev.into(), Ordering::AcqRel);
+        kv.retired_probe.fetch_or(!prev && count, Ordering::Release);
+        let v = MetadataValue::from_static("retired");
+        status.metadata_mut().insert(KV_HDR, v);
+        Err(status)
+    }
+
+    fn fail_recv(kv: &mut Option<KvGuard>, err: BoxError) -> BoxError {
+        let p = kv.take().and_then(|g| g.1.upgrade());
+        if let Some(p) = p.filter(|p| p.live_ready().is_some()) {
+            p.kv.prefer_primary.fetch_add(1, Ordering::AcqRel);
+            let mut s = tonic::Status::from_error(err);
+            let v = MetadataValue::from_static("failover");
+            s.metadata_mut().insert(KV_HDR, v);
+            return Box::new(s);
+        }
+        err
     }
 }
 
-type FramePoll = Poll<Option<Result<Frame<Bytes>, BoxError>>>;
-
-struct KvGuard(Arc<Shared>);
+#[derive(Debug)]
+struct KvGuard(Arc<AtomicUsize>, Weak<Shared>);
 
 impl Drop for KvGuard {
     fn drop(&mut self) {
-        self.0.kv.active_streams.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-enum Failover {
-    Armed(Channel, &'static str, KvGuard),
-    Checking(Pin<Box<dyn Future<Output = Option<BoxError>> + Send>>),
-    Done,
-}
-
-impl fmt::Debug for Failover {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Failover")
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -903,7 +870,8 @@ async fn exchange(
     body: tonic::body::Body,
     end: Arc<End>,
     ended: bool,
-    mut kv: Option<Failover>,
+    mut kv: Option<KvGuard>,
+    probe: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
     let mut write = (!ended).then(|| BodyWrite::new(stream, body));
@@ -920,19 +888,19 @@ async fn exchange(
     })
     .await?
     .map_err(|e| end.failure(e))?;
-    end.note_rx();
+    end.note_rx(!probe);
     let (mut parts, stream) = head.into_parts();
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
         kv = None;
     }
-    let body = RecvBody {
+    let b = RecvBody {
         stream,
         write,
         end,
         kv,
     };
-    Ok(Response::from_parts(parts, body))
+    Ok(Response::from_parts(parts, b))
 }
 
 enum Unwritten {
@@ -1057,38 +1025,6 @@ impl Future for BodyWrite {
     }
 }
 
-impl RecvBody {
-    fn poll_kv(&mut self, cx: &mut Context<'_>) -> Option<FramePoll> {
-        let fut = match &mut self.kv {
-            Some(Failover::Done) => return Some(Poll::Ready(None)),
-            Some(Failover::Checking(fut)) => fut,
-            _ => return None,
-        };
-        Some(fut.as_mut().poll(cx).map(|res| {
-            self.kv = Some(Failover::Done);
-            let t = HeaderMap::from_iter([(GRPC_STATUS.clone(), HeaderValue::from_static("0"))]);
-            Some(res.map_or(Ok(Frame::trailers(t)), Err))
-        }))
-    }
-
-    fn fail(&mut self, cx: &mut Context<'_>, e: h2::Error) -> FramePoll {
-        let err = self.end.failure(e);
-        let Some(Failover::Armed(p, path, guard)) = self.kv.take() else {
-            return Poll::Ready(Some(Err(err)));
-        };
-        drop(guard);
-        self.kv = Some(Failover::Checking(Box::pin(async move {
-            let wait = p.shared.connect_timeout.min(SIBLING_FALLBACK_WAIT);
-            if p.shared.is_live() && p.probe_once(path, wait).await == Some(true) {
-                p.shared.kv.prefer_primary.fetch_add(1, Ordering::AcqRel);
-                return None;
-            }
-            Some(err)
-        })));
-        self.poll_kv(cx).unwrap_or(Poll::Pending)
-    }
-}
-
 impl http_body::Body for RecvBody {
     type Data = Bytes;
     type Error = BoxError;
@@ -1098,9 +1034,6 @@ impl http_body::Body for RecvBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
-        if let Some(poll) = this.poll_kv(cx) {
-            return poll;
-        }
         if let Some(write) = &mut this.write {
             let written = Pin::new(write).poll(cx);
             match written {
@@ -1113,24 +1046,22 @@ impl http_body::Body for RecvBody {
             }
         }
         if let Some(data) = ready!(this.stream.poll_data(cx)) {
-            let data = match data {
-                Ok(d) => d,
-                Err(e) => return this.fail(cx, e),
-            };
-            this.end.note_rx();
-            if let Err(e) = this.stream.flow_control().release_capacity(data.len()) {
-                return this.fail(cx, e);
-            }
+            let data = data.map_err(|e| Shared::fail_recv(&mut this.kv, this.end.failure(e)))?;
+            this.end.note_rx(true);
+            this.stream
+                .flow_control()
+                .release_capacity(data.len())
+                .map_err(|e| Shared::fail_recv(&mut this.kv, this.end.failure(e)))?;
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
-        match ready!(this.stream.poll_trailers(cx)) {
-            Ok(Some(mut trailers)) => {
-                this.end.note_rx();
+        let trailers = ready!(this.stream.poll_trailers(cx));
+        match trailers.map_err(|e| Shared::fail_recv(&mut this.kv, this.end.failure(e)))? {
+            Some(mut trailers) => {
+                this.end.note_rx(true);
                 redact_grpc_status(&mut trailers);
                 Poll::Ready(Some(Ok(Frame::trailers(trailers))))
             }
-            Ok(None) => Poll::Ready(None),
-            Err(e) => this.fail(cx, e),
+            None => Poll::Ready(None),
         }
     }
 

@@ -12,8 +12,8 @@ use std::{
     io,
     pin::pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
     },
     task::{Context, Poll, Wake, Waker},
     time::Duration,
@@ -69,16 +69,14 @@ pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 pub(super) const KV_EVENT_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 pub(super) const KV_EVENT_CONNECTION_WINDOW: u32 = 1536 * 1024 * 1024;
 pub(super) const KV_MIN_FRAME_BYTES: usize = 5;
-pub(super) const KV_WINDOWS: (u32, u32) = (KV_EVENT_STREAM_WINDOW, KV_EVENT_CONNECTION_WINDOW);
+const KV_WIN: (u32, u32) = (KV_EVENT_STREAM_WINDOW, KV_EVENT_CONNECTION_WINDOW);
 
 /// It sizes h2's small-DATA-frame budget, which is half of this window.
 pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
-pub(super) const STD_WINDOWS: (u32, u32) = (STREAM_WINDOW, CONNECTION_WINDOW);
 
 // A stream window of 1-byte DATA frames costs `STREAM_WINDOW * 255` budget units; room for four
 // keeps a few stalled streams from tearing down the connection.
 const _: () = assert!((STREAM_WINDOW as usize) * 255 * 4 <= (CONNECTION_WINDOW as usize) / 2);
-const _: () = assert!(KV_EVENT_STREAM_WINDOW <= KV_EVENT_CONNECTION_WINDOW);
 const _: () = assert!(
     (KV_EVENT_STREAM_WINDOW as usize).div_ceil(KV_MIN_FRAME_BYTES) * (256 - KV_MIN_FRAME_BYTES) * 3
         <= (KV_EVENT_CONNECTION_WINDOW as usize) / 2
@@ -106,13 +104,17 @@ pub(super) struct Connection {
 #[derive(Debug, Default)]
 pub(super) struct End {
     keep_alive_timed_out: AtomicBool,
-    pub(super) last_rx: Mutex<Option<Instant>>,
+    pub(super) rx_seq: AtomicU64,
     retire: tokio::sync::Notify,
 }
 
 impl End {
-    pub(super) fn note_rx(&self) {
-        *super::unpoison(&self.last_rx) = Some(Instant::now());
+    pub(super) fn note_rx(&self, count: bool) {
+        let _ = count.then(|| self.rx_seq.fetch_add(1, Ordering::Release));
+    }
+
+    pub(super) fn rx(&self) -> u64 {
+        self.rx_seq.load(Ordering::Acquire)
     }
 
     pub(super) fn retire(&self) {
@@ -129,6 +131,7 @@ impl End {
     /// connection, at the keep-alive timeout, it is `UNAVAILABLE`
     /// "keep-alive timed out", the answer tonic gave that case.
     pub(super) fn failure(&self, error: h2::Error) -> BoxError {
+        self.note_rx(error.is_reset() && error.is_remote());
         if error.reason().is_some() {
             return Box::new(error);
         }
@@ -250,7 +253,7 @@ pub(super) async fn connect(
     origin: &Uri,
     dial_deadline: crate::RequestDeadline,
     tls: Option<&TlsDial>,
-    windows: (u32, u32),
+    kv: bool,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -279,11 +282,11 @@ pub(super) async fn connect(
                 let err = io::Error::new(io::ErrorKind::InvalidData, "TLS agreed on no ALPN h2");
                 return Err(DialFailure::at(&peer, &err).into());
             }
-            connect_io(stream, peer, Some(deadline), windows).await
+            connect_io(stream, peer, Some(deadline), kv).await
         })
         .await;
     }
-    connect_io(socket, peer, None, windows).await
+    connect_io(socket, peer, None, kv).await
 }
 
 async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
@@ -329,12 +332,14 @@ pub(super) async fn connect_io<IO>(
     io: IO,
     peer: String,
     verify_by: Option<Instant>,
-    windows: (u32, u32),
+    kv: bool,
 ) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (requests, mut driver) = open(io, windows.0, windows.1).await?;
+    let def = (STREAM_WINDOW, CONNECTION_WINDOW);
+    let (sw, cw) = if kv { KV_WIN } else { def };
+    let (requests, mut driver) = open(io, sw, cw).await?;
     let mut pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;
@@ -356,7 +361,6 @@ where
         }
     }
     let end = Arc::new(End::default());
-    end.note_rx();
     let ended = Arc::clone(&end);
     #[expect(
         clippy::disallowed_methods,
@@ -478,9 +482,6 @@ where
         })
         .await;
         if let Some(ended) = ended {
-            if end.keep_alive_timed_out.load(Ordering::Acquire) {
-                return Err("connection retired".into());
-            }
             return ended.map_err(Into::into);
         }
         pings.send_ping(Ping::opaque())?;
@@ -488,7 +489,7 @@ where
         tokio::select! {
             () = &mut retired => return Err("connection retired".into()),
             ended = &mut connection => return ended.map_err(Into::into),
-            pong = poll_fn(|cx| pings.poll_pong(cx)) => { pong?; end.note_rx(); }
+            pong = poll_fn(|cx| pings.poll_pong(cx)) => { pong?; end.note_rx(true); }
             () = &mut clock => {
                 end.keep_alive_timed_out.store(true, Ordering::Release);
                 return Err(format!("no pong within {timeout:?}").into());

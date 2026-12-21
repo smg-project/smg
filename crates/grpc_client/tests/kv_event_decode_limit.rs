@@ -464,10 +464,16 @@ async fn subscribe_kv_events_fails_over_to_primary_from_applied_cursor_after_sib
     let first = stream.message().await.unwrap().unwrap();
     assert_eq!(first.sequence_number, 10);
     let _ = got_first_tx.send(());
-    let end = stream.message().await.expect(
-        "sibling-only drop with healthy primary must not surface connection error to worker liveness",
+    let err = stream.message().await.expect_err(
+        "sibling-only drop with healthy primary must preserve transport error with failover tag",
     );
-    assert!(end.is_none());
+    assert!(smg_grpc_client::is_transport_failure(&err));
+    assert_eq!(
+        err.metadata()
+            .get("x-smg-kv-channel")
+            .and_then(|v| v.to_str().ok()),
+        Some("failover"),
+    );
 
     let mut resumed = client
         .subscribe_kv_events(first.sequence_number)
@@ -480,4 +486,151 @@ async fn subscribe_kv_events_fails_over_to_primary_from_applied_cursor_after_sib
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].start_sequence_number, 10);
     assert_eq!(kv_peers.lock().unwrap()[0], health_peers.lock().unwrap()[0]);
+}
+
+struct OversizedModelInfoEngine {
+    health_peers: Arc<Mutex<Vec<Option<SocketAddr>>>>,
+}
+
+#[tonic::async_trait]
+impl proto::vllm_engine_server::VllmEngine for OversizedModelInfoEngine {
+    type GenerateStream = ReceiverStream<Result<proto::GenerateResponse, Status>>;
+    type GetTokenizerStream = ReceiverStream<Result<common::GetTokenizerChunk, Status>>;
+    type SubscribeKvEventsStream = ServerStream<common::KvEventBatch>;
+
+    async fn generate(
+        &self,
+        _request: Request<proto::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn embed(
+        &self,
+        _request: Request<proto::EmbedRequest>,
+    ) -> Result<Response<proto::EmbedResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn health_check(
+        &self,
+        request: Request<proto::HealthCheckRequest>,
+    ) -> Result<Response<proto::HealthCheckResponse>, Status> {
+        self.health_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.remote_addr());
+        Ok(Response::new(proto::HealthCheckResponse {
+            healthy: true,
+            message: String::new(),
+        }))
+    }
+
+    async fn abort(
+        &self,
+        _request: Request<proto::AbortRequest>,
+    ) -> Result<Response<proto::AbortResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_model_info(
+        &self,
+        _request: Request<proto::GetModelInfoRequest>,
+    ) -> Result<Response<proto::GetModelInfoResponse>, Status> {
+        Ok(Response::new(proto::GetModelInfoResponse {
+            model_path: "x".repeat(5 * 1024 * 1024),
+            ..Default::default()
+        }))
+    }
+
+    async fn get_server_info(
+        &self,
+        _request: Request<proto::GetServerInfoRequest>,
+    ) -> Result<Response<proto::GetServerInfoResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_loads(
+        &self,
+        _request: Request<proto::GetLoadsRequest>,
+    ) -> Result<Response<proto::GetLoadsResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn flush_cache(
+        &self,
+        _request: Request<common::FlushCacheRequest>,
+    ) -> Result<Response<common::FlushCacheResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn start_profile(
+        &self,
+        _request: Request<common::StartProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: Request<common::StopProfileRequest>,
+    ) -> Result<Response<common::ProfileResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_tokenizer(
+        &self,
+        _request: Request<common::GetTokenizerRequest>,
+    ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _request: Request<common::SubscribeKvEventsRequest>,
+    ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        Ok(Response::new(Box::pin(futures::stream::pending())))
+    }
+}
+
+#[tokio::test]
+async fn get_model_info_probe_enforces_4mib_decode_limit_without_retiring_primary() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let health_peers = Arc::default();
+    let svc = proto::vllm_engine_server::VllmEngineServer::new(OversizedModelInfoEngine {
+        health_peers: Arc::clone(&health_peers),
+    })
+    .max_encoding_message_size(16 * 1024 * 1024);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "mock server for one test; lives until the test process exits"
+    )]
+    tokio::spawn(
+        Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+
+    let client = VllmEngineClient::connect(&endpoint).await.unwrap();
+    assert!(client.health_check().await.unwrap().healthy);
+    let _stream = client.subscribe_kv_events(0).await.unwrap();
+
+    let err = client
+        .get_model_info()
+        .await
+        .expect_err("oversized GetModelInfo probe must be rejected at tonic's 4 MiB decode limit");
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+    assert!(
+        err.metadata().get("x-smg-kv-channel").is_none(),
+        "oversized engine response must not retire primary: {err:?}"
+    );
+
+    assert!(client.health_check().await.unwrap().healthy);
+    let peers = health_peers.lock().unwrap().clone();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(
+        peers[0], peers[1],
+        "primary connection must remain intact after decode-limit rejection"
+    );
 }

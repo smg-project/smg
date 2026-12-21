@@ -1392,6 +1392,10 @@ impl WorkerRuntime {
         Self::age_of(self.progress_reference_ms())
     }
 
+    pub(crate) fn last_token_age(&self) -> Duration {
+        Self::age_of(self.last_token_ms.load(Ordering::Relaxed))
+    }
+
     /// The stamp [`Self::token_progress_age`] counts from.
     pub fn progress_reference_ms(&self) -> u64 {
         self.last_token_ms
