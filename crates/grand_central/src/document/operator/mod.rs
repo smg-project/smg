@@ -28,7 +28,7 @@ pub use answers::{
 #[cfg(feature = "follower")]
 pub(crate) use document_manager::pushed_against;
 #[cfg(feature = "controller")]
-pub(crate) use document_manager::{above, Checked, Entered, FollowerTurn, Held, Line};
+pub(crate) use document_manager::{above, Checked, Entered, FollowerTurn, Held, Line, Preparing};
 pub use document_manager::{dry_run_against, DocumentManager};
 #[cfg(feature = "controller")]
 pub(crate) use reader::over_bound;

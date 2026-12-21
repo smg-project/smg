@@ -237,3 +237,73 @@ fn a_rings_debug_form_states_counts_and_no_address() {
         assert_eq!(format!("{:?}", ring_over(urls)), form);
     }
 }
+
+#[test]
+fn carry_or_over_reuses_exact_ring_and_filters_subsets() {
+    let empty = PublishedList::new(Arc::new([]));
+    let list_of = |urls: &[&str], ids: Option<&[u64]>| {
+        let workers: Arc<[Arc<dyn Worker>]> =
+            urls.iter().map(|url| ready_worker(url, MODEL)).collect();
+        match ids {
+            Some(ids) => PublishedList::stating(
+                workers,
+                ids.iter()
+                    .map(|&id| FixedFacts {
+                        id: Some(WorkerId(id)),
+                        ..FixedFacts::default()
+                    })
+                    .collect(),
+            ),
+            None => PublishedList::new(workers),
+        }
+    };
+    let carried = Arc::new(ring_over(&WORKERS));
+
+    let same = list_of(&WORKERS, None);
+    let reused = MembersRing::carry_or_over(
+        [same.lent(), empty.lent(), empty.lent(), empty.lent()],
+        &carried,
+    );
+    assert!(Arc::ptr_eq(&reused, &carried), "same order reuses Arc");
+
+    let rotated = list_of(&[WORKERS[2], WORKERS[0], WORKERS[1]], None);
+    let reused_rot = MembersRing::carry_or_over(
+        [rotated.lent(), empty.lent(), empty.lent(), empty.lent()],
+        &carried,
+    );
+    assert!(
+        Arc::ptr_eq(&reused_rot, &carried),
+        "rotated order reuses Arc"
+    );
+
+    let re_id = list_of(&WORKERS, Some(&[10, 11, 12]));
+    let rebuilt_id = MembersRing::carry_or_over(
+        [re_id.lent(), empty.lent(), empty.lent(), empty.lent()],
+        &carried,
+    );
+    assert!(
+        !Arc::ptr_eq(&rebuilt_id, &carried),
+        "changed WorkerId rebuilds"
+    );
+
+    let dup = list_of(&[WORKERS[0], WORKERS[0], WORKERS[1]], None);
+    let rebuilt_dup = MembersRing::carry_or_over(
+        [dup.lent(), empty.lent(), empty.lent(), empty.lent()],
+        &carried,
+    );
+    assert!(
+        !Arc::ptr_eq(&rebuilt_dup, &carried),
+        "duplicate URL with matching len rebuilds"
+    );
+
+    let sub = list_of(&WORKERS[..2], None);
+    let filtered = MembersRing::carry_or_over(
+        [sub.lent(), empty.lent(), empty.lent(), empty.lent()],
+        &carried,
+    );
+    assert!(!Arc::ptr_eq(&filtered, &carried));
+    assert_eq!(
+        walk(&filtered, SESSION_A),
+        walk(&ring_over(&WORKERS[..2]), SESSION_A)
+    );
+}

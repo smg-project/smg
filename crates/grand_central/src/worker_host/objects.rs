@@ -1,6 +1,8 @@
 //! The holder of a replica's worker objects: every writer of a row writes through it, and it writes
 //! the registry.
 
+#[cfg(feature = "controller")]
+use std::any::Any;
 #[cfg(feature = "in-process")]
 use std::any::TypeId;
 use std::{
@@ -34,6 +36,8 @@ use tracing::warn;
 
 #[cfg(feature = "in-process")]
 use super::found::{left_to_object, lends_images};
+#[cfg(feature = "controller")]
+use super::members::CarryRingGuard;
 #[cfg(feature = "in-process")]
 use super::members::{
     enter_staged, EncodeColumns, Members, MembersRing, Staged, StagedGuard, Stated,
@@ -496,6 +500,11 @@ impl<G: Generation> Objects<G> {
                 .map(|row| row.standing.row)
                 .collect()
         };
+        #[cfg(feature = "controller")]
+        let _carry = (!changed.is_empty())
+            .then(|| (self as &dyn Any).downcast_ref::<Objects<Members>>())
+            .flatten()
+            .and_then(|this| this.carry_global_ring(store));
         let mut laid = 0;
         for object in changed.into_iter().filter_map(|id| self.object(id)) {
             let (Some(row), Some(stood)) = (self.row_of(&object), self.remainder(&object)) else {
@@ -1111,13 +1120,31 @@ impl Objects<Members> {
         expect(dead_code, reason = "a controller's deciding thread asks it")
     )]
     pub(crate) fn ring<'a>(&self, generation: &'a Members, model: &str) -> &'a MembersRing {
+        self.ring_over(generation, model, None)
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's deciding thread asks it")
+    )]
+    fn ring_over<'a>(
+        &self,
+        generation: &'a Members,
+        model: &str,
+        fallback: Option<&Arc<MembersRing>>,
+    ) -> &'a Arc<MembersRing> {
         let mut laid: Option<Box<str>> = None;
         let before = || {
             let name = self.registry.resolve_model_alias(model);
             let name: Box<str> = name.as_deref().unwrap_or(model).into();
             let rings = self.rings.lock();
             let kept = rings.iter().find(|(kept, _)| *kept == name);
-            let kept = kept.map(|(_, ring)| Arc::clone(ring));
+            #[cfg(feature = "controller")]
+            let kept =
+                kept.or_else(|| (model == UNKNOWN_MODEL_ID).then(|| rings.first()).flatten());
+            let kept = kept
+                .map(|(_, ring)| Arc::clone(ring))
+                .or_else(|| fallback.cloned());
             laid = Some(name);
             kept
         };
@@ -1129,6 +1156,39 @@ impl Objects<Members> {
             rings.truncate(RINGS_KEPT);
         }
         ring
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn turn<R>(&self, pass: impl FnOnce() -> R) -> R {
+        let _turn = self.turn.lock();
+        pass()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn warm_rings(&self) {
+        let fleet = self.warm_global_ring();
+        for model in self.registry.get_models() {
+            let members = self.registry.model_generation(&model);
+            if let Some(members) = members.filter(|m| !m.members().is_empty()) {
+                let _ = self.ring_over(&members, &model, fleet.as_ref());
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    fn warm_global_ring(&self) -> Option<Arc<MembersRing>> {
+        let global = self.registry.global_generation();
+        (!global.members().is_empty())
+            .then(|| Arc::clone(self.ring_over(&global, UNKNOWN_MODEL_ID, None)))
+    }
+
+    #[cfg(feature = "controller")]
+    fn carry_global_ring(&self, store: &MemoryStore) -> Option<CarryRingGuard<'_>> {
+        store
+            .with_snapshot(|world| world.spec().needs().ring)
+            .then(|| self.warm_global_ring())
+            .flatten()
+            .map(|ring| CarryRingGuard::enter(&self.staged, ring))
     }
 
     #[cfg(feature = "controller")]

@@ -63,8 +63,8 @@ impl Generation for Members {
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         let this = Self::uninitialized(members);
         #[cfg(feature = "in-process")]
-        if let Some(stated) = staged_for(&this.members) {
-            let _ = this.by_role.set(this.with_cells(this.cut(&stated)));
+        if let Some((stated, carried)) = staged_for(&this.members, false) {
+            this.init_staged(&stated, carried);
         }
         this
     }
@@ -73,7 +73,12 @@ impl Generation for Members {
         members: &Arc<[Arc<dyn Worker>]>,
         _: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<Self> {
-        Some(Self::uninitialized(Arc::clone(members)))
+        let this = Self::uninitialized(Arc::clone(members));
+        #[cfg(feature = "controller")]
+        if let Some((stated, carried)) = staged_for(&this.members, true) {
+            this.init_staged(&stated, carried);
+        }
+        Some(this)
     }
 
     fn again(&self) -> Self {
@@ -104,6 +109,26 @@ impl Generation for Members {
 pub(super) struct Staged {
     pub(super) by_object: FxHashMap<usize, (Weak<dyn Worker>, Stated)>,
     unstated: u64,
+    #[cfg(feature = "controller")]
+    carry_ring: Option<Arc<MembersRing>>,
+}
+
+#[cfg(feature = "controller")]
+pub(super) struct CarryRingGuard<'a>(&'a parking_lot::Mutex<Staged>);
+
+#[cfg(feature = "controller")]
+impl<'a> CarryRingGuard<'a> {
+    pub(super) fn enter(staged: &'a parking_lot::Mutex<Staged>, ring: Arc<MembersRing>) -> Self {
+        staged.lock().carry_ring = Some(ring);
+        Self(staged)
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Drop for CarryRingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().carry_ring = None;
+    }
 }
 
 #[cfg(feature = "in-process")]
@@ -153,10 +178,20 @@ impl Drop for StagedGuard<'_> {
 }
 
 #[cfg(feature = "in-process")]
-fn staged_for(members: &[Arc<dyn Worker>]) -> Option<Box<[Option<Stated>]>> {
+type StagedCut = (Box<[Option<Stated>]>, Option<Arc<MembersRing>>);
+
+#[cfg(feature = "in-process")]
+fn staged_for(members: &[Arc<dyn Worker>], only_carrying: bool) -> Option<StagedCut> {
     STAGED.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let staged = borrow.as_mut()?;
+        #[cfg(feature = "controller")]
+        let ring = staged.carry_ring.clone();
+        #[cfg(not(feature = "controller"))]
+        let ring = None;
+        if only_carrying && ring.is_none() {
+            return None;
+        }
         let lookup = |member: &Arc<dyn Worker>| {
             let ptr = Arc::as_ptr(member).cast::<()>();
             let found = staged
@@ -167,7 +202,7 @@ fn staged_for(members: &[Arc<dyn Worker>]) -> Option<Box<[Option<Stated>]>> {
             staged.unstated += u64::from(found.is_none());
             found
         };
-        Some(members.iter().map(lookup).collect())
+        Some((members.iter().map(lookup).collect(), ring))
     })
 }
 
@@ -261,6 +296,16 @@ impl Members {
         &self.cut_or_init(state).reach[place(role)]
     }
 
+    fn init_staged(&self, stated: &[Option<Stated>], carried: Option<Arc<MembersRing>>) {
+        let by_role = self.with_cells(self.cut(stated));
+        if let Some(carried) = carried {
+            let lists = std::array::from_fn(|at| by_role.lent(at));
+            let ring = MembersRing::carry_or_over(lists, &carried);
+            let _ = by_role.cut.ring.set(ring);
+        }
+        let _ = self.by_role.set(by_role);
+    }
+
     /// Only the initializer calls `before` for a ring the host kept from an earlier generation.
     pub(super) fn ring(
         &self,
@@ -269,8 +314,11 @@ impl Members {
     ) -> &Arc<MembersRing> {
         let by_role = self.by_role_or_init(state);
         let laid = || {
-            let lists = (0..4).map(|at| by_role.lent(at));
-            Arc::new(MembersRing::over(lists, before().as_deref()))
+            let lists = std::array::from_fn(|at| by_role.lent(at));
+            match before() {
+                Some(carried) => MembersRing::carry_or_over(lists, &carried),
+                None => Arc::new(MembersRing::over(lists.into_iter(), None)),
+            }
         };
         by_role.cut.ring.get_or_init(laid)
     }
@@ -278,6 +326,13 @@ impl Members {
     #[cfg(test)]
     pub(super) fn is_cut(&self) -> bool {
         self.by_role.get().is_some()
+    }
+
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn has_ring(&self) -> bool {
+        self.by_role
+            .get()
+            .is_some_and(|r| r.cut.ring.get().is_some())
     }
 
     /// Check the count in every build. A short zip would silently omit workers.

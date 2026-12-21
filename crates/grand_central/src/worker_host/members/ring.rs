@@ -1,7 +1,7 @@
 //! Follows the gateway's ring wire contract: 150 points per address, hash `address#n` with decimal
 //! `n` from zero, no padding; position is the first eight BLAKE3 bytes little-endian.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use blake3::Hasher;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -128,6 +128,40 @@ impl MembersRing {
             points: merged(kept, joined),
             workers: workers.into(),
         }
+    }
+
+    pub(super) fn carry_or_over(lists: [LentList<'_>; 4], carried: &Arc<Self>) -> Arc<Self> {
+        if carried.same_workers(&lists) {
+            return Arc::clone(carried);
+        }
+        Arc::new(Self::over(lists.into_iter(), Some(carried)))
+    }
+
+    fn same_workers(&self, lists: &[LentList<'_>; 4]) -> bool {
+        if lists.iter().map(|l| l.workers.len()).sum::<usize>() != self.workers.len() {
+            return false;
+        }
+        let mut rest: Option<FxHashMap<&str, WorkerId>> = None;
+        let mut at = 0;
+        for list in lists {
+            for (i, w) in list.workers.iter().enumerate() {
+                let url = w.url();
+                let stated = list.facts.and_then(|f| f.get(i)?.id);
+                let id = stated.unwrap_or_else(|| WorkerId::from_address(url));
+                if rest.is_none() && (&*self.workers[at].0, self.workers[at].1) == (url, id) {
+                    at += 1;
+                } else if rest
+                    .get_or_insert_with(|| {
+                        self.workers[at..].iter().map(|(u, i)| (&**u, *i)).collect()
+                    })
+                    .remove(url)
+                    != Some(id)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn kept_for(&self, workers: &[(Box<str>, WorkerId)], stays: &mut [bool]) -> Vec<(u64, u32)> {
