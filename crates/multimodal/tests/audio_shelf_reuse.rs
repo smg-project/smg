@@ -448,7 +448,21 @@ fn nemotron_transcribe_refused_shelf_slot_preserves_error_and_held_accounting() 
 
     // Full-bound check: if `held` leaked on the refused slot, a 256 MiB buffer would be turned away.
     let bound_elems = (256 << 20) / size_of::<f32>();
-    let _ = plant_poisoned_on_shelf(bound_elems);
+    std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(bound_elems);
+        buf.push(0.0_f32);
+        assert_eq!(
+            buf.capacity(),
+            bound_elems,
+            "full-bound reservation capacity"
+        );
+        let arr = ArrayD::from_shape_vec(IxDyn(&[1]), buf).unwrap();
+        let _ = EncoderInput::F32(arr)
+            .into_bytes_as(EncoderDtype::Float32)
+            .unwrap();
+    })
+    .join()
+    .unwrap();
     assert_eq!(
         buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
         256 << 20,
