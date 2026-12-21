@@ -1,8 +1,13 @@
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
+use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     health::overload::OverloadThresholds,
     load::state::LoadSnapshot,
@@ -11,9 +16,9 @@ use smg_worker::{
     worker::WorkerStatus as ObjectStatus,
     UNKNOWN_MODEL_ID,
 };
-use tokio::{sync::watch, task::JoinSet};
+use tokio::{sync::watch, task::JoinSet, time::timeout};
 
-use super::{warm_generation, ListWarmer};
+use super::{warm_generation, ListWarmer, MAX_BATCH_EVENTS};
 use crate::{
     document::{
         operator::{test_support::stock, Format},
@@ -24,6 +29,7 @@ use crate::{
         in_process::take_made_of_calls,
         view::{Role, Session, WireModes, WorkerId},
     },
+    policies::consistent_hashing::LentRing,
     service::{
         controller::{
             decision_slots::{
@@ -100,6 +106,24 @@ bindings:
   - match: { model: \"*\" }
     profile: first
     override: allowed
+";
+
+const CONSISTENT_HASHING_YAML: &str = "\
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+profiles:
+  consistent_hashing:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - consistent-hash:
+          session_key_keeps_overloaded_owner: true
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    profile: consistent_hashing
 ";
 
 const OVERLOAD_START: OverloadThresholds = OverloadThresholds {
@@ -858,10 +882,31 @@ async fn untagged_fleet_and_async_warmer_task_prefill_and_coalesce_bursts() {
     );
     assert!(first_target(&fleet_decision).is_some());
 
-    // Live async ListWarmer::run task warms new model generations off the deciding thread.
+    // Rotate the standing generation cold and await startup warm_all() before registering live0,
+    // so live0 can only be warmed by the event loop.
+    objects.registry().publish_again();
+    let startup_gen = model_gen(&objects, MODEL);
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&startup_gen, Role::Single))
+            .is_none(),
+        "rotated generation must start cold before ListWarmer::run startup"
+    );
+
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
     tasks.spawn(warmer.run(stop_rx));
+
+    settled(|| {
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&startup_gen, Role::Single))
+            .is_some()
+    })
+    .await;
 
     ready(
         &store,
@@ -870,6 +915,15 @@ async fn untagged_fleet_and_async_warmer_task_prefill_and_coalesce_bursts() {
         OTHER_MODEL,
         Role::Single,
         WireModes::GRPC,
+    );
+    let live_gen = model_gen(&objects, OTHER_MODEL);
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&live_gen, Role::Single))
+            .is_none(),
+        "live0 must start cold after startup warm_all() has finished"
     );
     settled(|| {
         objects
@@ -933,4 +987,482 @@ fn stale_snapshot_does_not_stamp_retired_applied_into_reloaded_cell() {
         store.snapshot().front().members_kept(lent).is_some(),
         "warm_generation must refresh stale snapshot and install current applied at cell head"
     );
+}
+
+fn ring_frame(model: &str, id: u8, key: &str, position: u64) -> proto::DecideRequest {
+    let mut frame = frame_for(model, id, u64::from(id));
+    let facts = frame.facts.as_mut().expect("frame has facts");
+    facts.session_key = Some(proto::Identity {
+        form: Some(proto::identity::Form::Plain(key.to_owned())),
+    });
+    facts.ring_positions = vec![position];
+    frame
+}
+
+fn toggle_status(
+    registry: &WorkerRegistry<Members>,
+    worker_id: &smg_worker::registry::WorkerId,
+    count: usize,
+) {
+    for i in 0..count {
+        let next = if i % 2 == 0 {
+            ObjectStatus::NotReady
+        } else {
+            ObjectStatus::Ready
+        };
+        assert!(
+            registry.transition_status(worker_id, next).is_some(),
+            "status toggle {i} must emit StatusChanged"
+        );
+    }
+}
+
+struct FloodGuard {
+    done: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for FloodGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn ring_spec_reload_keeps_global_generation_lazy_on_tagged_only_fleet() {
+    let (store, objects, door) = stating_controller();
+    for i in 0..8 {
+        ready(
+            &store,
+            &objects,
+            &format!("ch{i}"),
+            MODEL,
+            Role::Single,
+            WireModes::GRPC,
+        );
+    }
+
+    let _ = take_made_of_calls();
+    door.apply(CONSISTENT_HASHING_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("ring spec applies");
+    assert_eq!(
+        take_made_of_calls(),
+        1,
+        "tagged-only ring reload must warm only the model generation and not double-build the fleet cut"
+    );
+
+    let global = objects.registry().global_generation();
+    let fleet_lent = global
+        .lent_if_cut(Role::Single)
+        .expect("warm_rings cuts the fleet generation under a ring spec");
+    assert!(
+        store.snapshot().front().members_kept(fleet_lent).is_none(),
+        "tagged-only fleet must keep global generation ListCell lazy even after ring-spec reload"
+    );
+
+    let m = model_gen(&objects, MODEL);
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&m, Role::Single))
+            .is_some(),
+        "model generation ListCell must be warmed on ring-spec reload"
+    );
+
+    let now = Instant::now();
+    let model_pos = objects.ring(&m, MODEL).position("ring-k1");
+    let _ = take_made_of_calls();
+    let model_decision = decide_single(
+        &store,
+        &objects,
+        ring_frame(MODEL, 1, "ring-k1", model_pos),
+        now,
+    );
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "first ring decision on tagged model must perform zero made_of builds"
+    );
+    assert!(first_target(&model_decision).is_some());
+
+    let fleet_pos = objects.ring(&global, UNKNOWN_MODEL_ID).position("fleet-k1");
+    let _ = take_made_of_calls();
+    let lazy_fleet = decide_single(
+        &store,
+        &objects,
+        ring_frame(UNKNOWN_MODEL_ID, 2, "fleet-k1", fleet_pos),
+        now,
+    );
+    assert_eq!(
+        take_made_of_calls(),
+        1,
+        "unwarmed fleet cell still falls back lazily on UNKNOWN_MODEL_ID"
+    );
+    assert!(first_target(&lazy_fleet).is_some());
+
+    write_models(&store, &objects, "http://untagged-ch:8000", 1, Vec::new());
+    door.apply(LEAST_LOAD_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("intermediate non-ring reload applies");
+    let _ = take_made_of_calls();
+    door.apply(CONSISTENT_HASHING_YAML.as_bytes().to_vec(), Format::Yaml)
+        .expect("mixed-fleet ring reload applies");
+    assert_eq!(
+        take_made_of_calls(),
+        2,
+        "ring reload with an untagged worker warms both fleet and model cells"
+    );
+    let global_mixed = objects.registry().global_generation();
+    let mixed_pos = objects
+        .ring(&global_mixed, UNKNOWN_MODEL_ID)
+        .position("fleet-k2");
+    let _ = take_made_of_calls();
+    let warm_fleet = decide_single(
+        &store,
+        &objects,
+        ring_frame(UNKNOWN_MODEL_ID, 3, "fleet-k2", mixed_pos),
+        now,
+    );
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "UNKNOWN_MODEL_ID decision after mixed-fleet ring reload performs zero made_of builds"
+    );
+    assert!(first_target(&warm_fleet).is_some());
+}
+
+#[test]
+fn removal_and_replacement_after_model_refresh_warm_previously_indexed_model() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("power_of_two", 1))
+        .expect("spec applies");
+    let mut warmer = ListWarmer::new(Arc::clone(&store), Arc::clone(&objects));
+
+    write_models(
+        &store,
+        &objects,
+        "http://r0:8000",
+        1,
+        vec![MODEL.to_owned()],
+    );
+    let r1_id = write_models(
+        &store,
+        &objects,
+        "http://r1:8000",
+        1,
+        vec![MODEL.to_owned()],
+    );
+    assert!(warmer.drain());
+
+    let registry = objects.registry();
+    let r0_obj = registry
+        .get_id_by_url("http://r0:8000")
+        .expect("r0 registered");
+    let r0_worker = registry.get(&r0_obj).expect("r0 worker");
+    assert!(registry.refresh_models(&r0_worker, vec![ModelCard::new(OTHER_MODEL)]));
+
+    let r0_row = objects.read_row_under("http://r0:8000").expect("r0 stands");
+    objects
+        .remove(&store, r0_row.id, r0_row.revision)
+        .expect("remove r0");
+    assert!(warmer.drain());
+
+    let now = Instant::now();
+    let _ = take_made_of_calls();
+    let after_remove = decide_single(&store, &objects, frame_for(MODEL, 1, 1), now);
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "first decision on {MODEL} after removing a refreshed worker must perform zero builds"
+    );
+    assert_eq!(first_target(&after_remove), Some(r1_id));
+
+    write_models(
+        &store,
+        &objects,
+        "http://r2:8000",
+        1,
+        vec![MODEL.to_owned()],
+    );
+    assert!(warmer.drain());
+
+    let r2_obj = registry
+        .get_id_by_url("http://r2:8000")
+        .expect("r2 registered");
+    let r2_worker = registry.get(&r2_obj).expect("r2 worker");
+    assert!(registry.refresh_models(&r2_worker, vec![ModelCard::new(OTHER_MODEL)]));
+
+    write_models(
+        &store,
+        &objects,
+        "http://r2:8000",
+        2,
+        vec![OTHER_MODEL.to_owned()],
+    );
+    assert!(warmer.drain());
+
+    let _ = take_made_of_calls();
+    let after_replace = decide_single(&store, &objects, frame_for(MODEL, 2, 2), now);
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "first decision on {MODEL} after replacing a refreshed worker must perform zero builds"
+    );
+    assert_eq!(first_target(&after_replace), Some(r1_id));
+
+    let _ = take_made_of_calls();
+    let other_decision = decide_single(&store, &objects, frame_for(OTHER_MODEL, 3, 3), now);
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "replacement model {OTHER_MODEL} must also be warmed"
+    );
+    assert!(first_target(&other_decision).is_some());
+}
+
+#[test]
+fn drain_bounds_event_budget_and_stops_collecting_on_lag() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("power_of_two", 1))
+        .expect("spec applies");
+    ready(&store, &objects, "b0", MODEL, Role::Single, WireModes::GRPC);
+    let mut warmer = ListWarmer::new(Arc::clone(&store), Arc::clone(&objects));
+
+    let registry = objects.registry();
+    let b0_obj = registry
+        .get_id_by_url("http://b0:8000")
+        .expect("b0 registered");
+    toggle_status(registry, &b0_obj, MAX_BATCH_EVENTS);
+    ready(
+        &store,
+        &objects,
+        "after-budget",
+        OTHER_MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+
+    assert!(warmer.drain());
+    let other_gen = model_gen(&objects, OTHER_MODEL);
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&other_gen, Role::Single))
+            .is_none(),
+        "one drain call must stop at the fixed event budget before reaching event 65"
+    );
+
+    assert!(warmer.drain());
+    let now = Instant::now();
+    let _ = take_made_of_calls();
+    let decision = decide_single(&store, &objects, frame_for(OTHER_MODEL, 1, 1), now);
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "second drain call must process the remaining event and warm {OTHER_MODEL}"
+    );
+    assert!(first_target(&decision).is_some());
+
+    // Overflow the 1024-event broadcast ring and verify drain stops collecting on lag.
+    let mut lag_warmer = ListWarmer::new(Arc::clone(&store), Arc::clone(&objects));
+    toggle_status(registry, &b0_obj, 1_050);
+    for i in 0..80 {
+        write_models(
+            &store,
+            &objects,
+            &format!("http://lag{i}:8000"),
+            1,
+            vec!["lag-model".to_owned()],
+        );
+    }
+
+    assert!(lag_warmer.drain());
+    assert_eq!(
+        lag_warmer.models.capacity(),
+        0,
+        "lag must stop collecting immediately instead of draining post-lag events into scratch vec"
+    );
+    let _ = take_made_of_calls();
+    let lag_decision = decide_single(&store, &objects, frame_for("lag-model", 2, 2), now);
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "lag recovery must reconcile lag-model directly from the registry"
+    );
+    assert!(first_target(&lag_decision).is_some());
+
+    ready(
+        &store,
+        &objects,
+        "post-lag",
+        "post-lag-model",
+        Role::Single,
+        WireModes::GRPC,
+    );
+    assert!(lag_warmer.drain());
+    let _ = take_made_of_calls();
+    let post_lag = decide_single(&store, &objects, frame_for("post-lag-model", 3, 3), now);
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "events arriving after lag recovery must still be warmed"
+    );
+    assert!(first_target(&post_lag).is_some());
+}
+
+#[tokio::test]
+async fn sustained_registry_traffic_never_starves_warming_or_shutdown() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("power_of_two", 1))
+        .expect("spec applies");
+    ready(&store, &objects, "t0", MODEL, Role::Single, WireModes::GRPC);
+    let registry = Arc::clone(objects.registry());
+    let t0_obj = registry
+        .get_id_by_url("http://t0:8000")
+        .expect("t0 registered");
+
+    // Deterministic current-thread yield + stop recheck after one bounded batch.
+    let warmer = ListWarmer::new(Arc::clone(&store), Arc::clone(&objects));
+    registry.publish_again();
+    let cold_gen = model_gen(&objects, MODEL);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut tasks = JoinSet::new();
+    tasks.spawn(warmer.run(stop_rx));
+    settled(|| {
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&cold_gen, Role::Single))
+            .is_some()
+    })
+    .await;
+
+    toggle_status(&registry, &t0_obj, MAX_BATCH_EVENTS);
+    ready(
+        &store,
+        &objects,
+        "after-stop",
+        "after-stop-model",
+        Role::Single,
+        WireModes::GRPC,
+    );
+    tokio::task::yield_now().await;
+    let after_stop_gen = model_gen(&objects, "after-stop-model");
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&after_stop_gen, Role::Single))
+            .is_none(),
+        "run() must yield after one bounded batch instead of draining past the event budget"
+    );
+    stop_tx.send_replace(true);
+    timeout(Duration::from_secs(5), tasks.join_next())
+        .await
+        .expect("warmer exits promptly after yield")
+        .expect("warmer task ran")
+        .expect("warmer task exits cleanly");
+    assert!(
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&after_stop_gen, Role::Single))
+            .is_none(),
+        "run() must recheck stop after yielding before starting the next batch"
+    );
+
+    // Live concurrent flood thread inducing lag while warming a new model and shutting down.
+    let warmer2 = ListWarmer::new(Arc::clone(&store), Arc::clone(&objects));
+    registry.publish_again();
+    let cold_gen2 = model_gen(&objects, MODEL);
+    let (stop_tx2, stop_rx2) = watch::channel(false);
+    let mut tasks2 = JoinSet::new();
+    tasks2.spawn(warmer2.run(stop_rx2));
+    settled(|| {
+        store
+            .snapshot()
+            .front()
+            .members_kept(objects.lent(&cold_gen2, Role::Single))
+            .is_some()
+    })
+    .await;
+
+    let done = Arc::new(AtomicBool::new(false));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let flood_done = Arc::clone(&done);
+    let flood_sent = Arc::clone(&sent);
+    let flood_reg = Arc::clone(&registry);
+    let flood_id = t0_obj.clone();
+    let flood_guard = FloodGuard {
+        done: Arc::clone(&done),
+        handle: Some(thread::spawn(move || {
+            let mut flip = false;
+            while !flood_done.load(Ordering::Relaxed) {
+                let next = if flip {
+                    ObjectStatus::Ready
+                } else {
+                    ObjectStatus::NotReady
+                };
+                flip = !flip;
+                if flood_reg.transition_status(&flood_id, next).is_some() {
+                    flood_sent.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })),
+    };
+
+    timeout(
+        Duration::from_secs(5),
+        settled(|| sent.load(Ordering::Relaxed) >= 2_048),
+    )
+    .await
+    .expect("flood thread produced > 2048 events");
+
+    ready(
+        &store,
+        &objects,
+        "during-flood",
+        OTHER_MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    timeout(
+        Duration::from_secs(5),
+        settled(|| {
+            registry.model_generation(OTHER_MODEL).is_some_and(|g| {
+                g.lent_if_cut(Role::Single)
+                    .is_some_and(|lent| store.snapshot().front().members_kept(lent).is_some())
+            })
+        }),
+    )
+    .await
+    .expect("warmer must warm new model generation under sustained registry traffic");
+
+    stop_tx2.send_replace(true);
+    timeout(Duration::from_secs(5), tasks2.join_next())
+        .await
+        .expect("warmer must observe shutdown under sustained registry traffic")
+        .expect("warmer2 task ran")
+        .expect("warmer2 task exits cleanly on stop");
+    drop(flood_guard);
+
+    let now = Instant::now();
+    let _ = take_made_of_calls();
+    let decision = decide_single(&store, &objects, frame_for(OTHER_MODEL, 4, 4), now);
+    assert_eq!(
+        take_made_of_calls(),
+        0,
+        "model warmed during sustained flood must perform zero builds on first decision"
+    );
+    assert!(first_target(&decision).is_some());
 }
