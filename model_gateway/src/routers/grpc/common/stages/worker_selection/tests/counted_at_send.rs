@@ -334,6 +334,7 @@ async fn a_zmq_pair_the_adapter_refuses_counts_nothing() {
         None,
         None,
         false,
+        &WorkerRegistry::new(),
     )
     .await;
     assert!(sent.is_err(), "the adapter refuses both sides");
@@ -406,6 +407,7 @@ async fn a_pair_counts_at_its_prefills_call() {
             None,
             None,
             false,
+            &WorkerRegistry::new(),
         )
         .await;
         assert_eq!(
@@ -446,6 +448,7 @@ async fn a_batch_counts_once_at_its_first_sub_requests_call() {
             &CacheSessionHeaders::new(None),
             &mut None,
             false,
+            &WorkerRegistry::new(),
         )
         .await;
         assert_eq!(
@@ -476,6 +479,7 @@ async fn a_batch_of_single_requests_counts_once() {
         &CacheSessionHeaders::new(None),
         &mut None,
         false,
+        &WorkerRegistry::new(),
     )
     .await;
     assert_eq!(counted(&single.stage), 1, "{}", sent.is_ok());
@@ -525,6 +529,7 @@ async fn a_push_request_counts_at_its_encoders_call() {
             &AttemptLedger::default(),
             None,
             false,
+            &WorkerRegistry::new(),
         )
         .await;
         assert_eq!(
@@ -566,6 +571,7 @@ async fn a_prepared_request_whose_job_is_not_built_counts_nothing() {
             &AttemptLedger::default(),
             None,
             false,
+            &WorkerRegistry::new(),
         )
         .await;
         assert!(refused.is_err(), "n={n}");
@@ -629,6 +635,7 @@ async fn a_prepared_request_none_of_whose_legs_reaches_a_client_counts_nothing()
         &AttemptLedger::default(),
         None,
         false,
+        &WorkerRegistry::new(),
     )
     .await;
     assert!(refused.is_err(), "the clients are no pair's");

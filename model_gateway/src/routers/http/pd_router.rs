@@ -80,7 +80,7 @@ use crate::{
             },
             overload,
             pair_index::{PdPairIndex, PdWire},
-            pd_failure::{PdSide, SidePhase},
+            pd_failure::{deregistered_decode_response, is_current_worker, PdSide, SidePhase},
             placement::{
                 self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
                 PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
@@ -155,6 +155,10 @@ impl DecodeAhead {
 
     fn worker(&self) -> &dyn Worker {
         self.answer.worker().as_ref()
+    }
+
+    fn worker_arc(&self) -> &Arc<dyn Worker> {
+        self.answer.worker()
     }
 
     fn owed_behind_prefill(&self) -> bool {
@@ -2184,6 +2188,9 @@ impl PDRouter {
             },
             _ => decode,
         };
+        if !is_current_worker(&self.worker_registry, decode.worker_arc()) {
+            return deregistered_decode_response(decode.worker());
+        }
         // The decode's rank is read here, behind the ask: a decode that
         // moved is sent the rank of the row it moved to.
         let decode_request = self.build_post_with_headers(
@@ -9803,7 +9810,7 @@ mod tests {
         spawn_recording_stub(healthy_answer(shape, side)).await.0
     }
 
-    fn healthy_answer(shape: Shape, side: PdSide) -> &'static str {
+    pub(super) fn healthy_answer(shape: Shape, side: PdSide) -> &'static str {
         match (shape, side) {
             (Shape::Sequential, PdSide::Prefill) => {
                 r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#
@@ -9842,7 +9849,7 @@ mod tests {
         }
     }
 
-    async fn chat_through(router: &PDRouter, streamed: bool) -> Response {
+    pub(super) async fn chat_through(router: &PDRouter, streamed: bool) -> Response {
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         let request = serde_json::from_value(json!({
             "model": "m",
@@ -10993,14 +11000,14 @@ mod tests {
         assert_eq!(decode.load(), 0);
     }
 
-    struct HeldStub {
-        url: String,
-        hits: Arc<AtomicUsize>,
-        reached: Arc<tokio::sync::Notify>,
-        answers: Arc<tokio::sync::Notify>,
+    pub(super) struct HeldStub {
+        pub(super) url: String,
+        pub(super) hits: Arc<AtomicUsize>,
+        pub(super) reached: Arc<tokio::sync::Notify>,
+        pub(super) answers: Arc<tokio::sync::Notify>,
     }
 
-    async fn spawn_held_stub(reply: &'static str) -> HeldStub {
+    pub(super) async fn spawn_held_stub(reply: &'static str) -> HeldStub {
         let reply: Value = serde_json::from_str(reply).expect("a JSON reply");
         spawn_held_stub_with(move |_| reply.clone()).await
     }
@@ -11045,7 +11052,7 @@ mod tests {
         }
     }
 
-    async fn served_beside<T>(
+    pub(super) async fn served_beside<T>(
         served: impl std::future::Future<Output = Response>,
         meanwhile: impl std::future::Future<Output = T>,
     ) -> (Response, T) {
@@ -12554,3 +12561,7 @@ mod holds;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/usage_frame.rs"]
 mod usage_frame;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/deregistered_decode.rs"]
+mod deregistered_decode;

@@ -1342,6 +1342,10 @@ impl WorkerSelectionStage {
         placement::OwnPlacer(self.policy_registry.engine()).decider(&self.policy_registry)
     }
 
+    pub(crate) fn worker_registry(&self) -> &WorkerRegistry {
+        &self.worker_registry
+    }
+
     fn keeps_the_id_for_a_decode_call(&self) -> bool {
         self.mode != WorkerSelectionMode::Regular && self.policy_registry.engine().is_some()
     }

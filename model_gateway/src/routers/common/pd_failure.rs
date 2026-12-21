@@ -1,8 +1,13 @@
-use std::fmt::Display;
+use std::{fmt::Display, sync::Arc};
 
 use axum::{http::StatusCode, response::Response};
+use smg_worker::identity::{basic::Worker, endpoint::Endpoint};
+use tracing::warn;
 
-use crate::{observability::metrics::metrics_labels, routers::error};
+use crate::{
+    observability::metrics::metrics_labels,
+    routers::{common::snapshot::WorkerRegistry, error},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdSide {
@@ -69,6 +74,25 @@ impl PdSide {
             format!("{}: {detail}", self.description(phase)),
         )
     }
+}
+
+pub(crate) fn is_current_worker(registry: &WorkerRegistry, worker: &Arc<dyn Worker>) -> bool {
+    registry
+        .get_by_url(worker.url())
+        .is_some_and(|current| Arc::ptr_eq(&current, worker))
+}
+
+pub(crate) fn deregistered_decode_response(decode: &dyn Worker) -> Response {
+    warn!(
+        worker = Endpoint::redacted_str(decode.url()),
+        "Selected decode worker is no longer the live registered instance; \
+         aborting sequential decode dispatch"
+    );
+    PdSide::Decode.answer(
+        SidePhase::Start,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "selected decode worker is no longer registered",
+    )
 }
 
 #[cfg(test)]

@@ -47,6 +47,7 @@ use crate::{
             placement::{CountAtSend, Placed, RequestEnd},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             retry::mark_non_retryable,
+            snapshot::WorkerRegistry,
         },
         error,
         grpc::{
@@ -404,6 +405,7 @@ pub(crate) fn execute_plan<'a>(
                         None,
                         behind.take(),
                         language_model_reads_grids,
+                        selection.worker_registry(),
                     ))
                     .await
                 }
@@ -420,6 +422,7 @@ pub(crate) fn execute_plan<'a>(
                         ledger,
                         behind.take(),
                         language_model_reads_grids,
+                        selection.worker_registry(),
                     ))
                     .await
                 }
@@ -436,6 +439,7 @@ pub(crate) fn execute_plan<'a>(
                         &CacheSessionHeaders::new(ctx.headers.as_ref()),
                         &mut behind,
                         language_model_reads_grids,
+                        selection.worker_registry(),
                     )
                     .await
                 }
@@ -751,6 +755,7 @@ pub(super) async fn execute_pd_dispatch(
     prepared_deadline: Option<tokio::time::Instant>,
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
+    worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
     let Some(runtime_type) = workers.disaggregated_runtime_type() else {
         return Err(pd_selection_missing());
@@ -773,6 +778,7 @@ pub(super) async fn execute_pd_dispatch(
                 ledger,
                 behind,
                 batch_dispatched_at,
+                worker_registry,
             )
             .await
         }
@@ -986,6 +992,7 @@ pub(super) async fn execute_epd_dispatch(
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
+    worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
     let non_retryable_encode = matches!(
         encode,
@@ -1034,6 +1041,7 @@ pub(super) async fn execute_epd_dispatch(
             prepared_deadline,
             behind,
             language_model_reads_grids,
+            worker_registry,
         )
         .await;
         if result.is_ok() {
@@ -1251,6 +1259,7 @@ pub(super) async fn execute_batch_dispatch(
     session_headers: &CacheSessionHeaders<'_>,
     behind: &mut Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
+    worker_registry: &WorkerRegistry,
 ) -> Result<ExecutionResult, Response> {
     let mut decode_dispatched_at = dispatched_at;
     let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
@@ -1311,6 +1320,7 @@ pub(super) async fn execute_batch_dispatch(
                             None, // no prepared-input handoff on batch completion path
                             None, // the decode's send is said: by its guard, or by the batch above
                             language_model_reads_grids,
+                            worker_registry,
                         )
                         .await
                     }
@@ -7248,10 +7258,13 @@ pub(crate) mod tests {
             )
         };
         let prefill = side("grpc://p:1", WorkerType::Prefill);
+        let decode = side("grpc://d:1", WorkerType::Decode);
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::clone(&decode));
         let workers = WorkerSelection::Disaggregated {
             encode_assignments: None,
             prefill: Arc::clone(&prefill),
-            decode: side("grpc://d:1", WorkerType::Decode).into(),
+            decode: decode.into(),
             runtime_type: RuntimeType::Vllm,
         };
         let ahead = PrefillAhead::classic(PrefillLoadGuard::Unbounded {
@@ -7289,6 +7302,7 @@ pub(crate) mod tests {
             &CacheSessionHeaders::new(None),
             &mut None,
             false,
+            &registry,
         )
         .await
         .expect("batch dispatches");
@@ -7588,6 +7602,7 @@ pub(crate) mod tests {
             &CacheSessionHeaders::new(None),
             &mut behind,
             false,
+            &registry,
         )
         .await
         .expect("batch dispatches");
@@ -7745,6 +7760,7 @@ pub(crate) mod tests {
             &ledger,
             None,
             false,
+            &WorkerRegistry::new(),
         )
         .await
         else {
