@@ -1302,12 +1302,13 @@ async fn plain_to_dp_transition_restarts_ranked_rank_0_events_stream() {
     let engine_c = "grpc://10.8.0.3:9000";
     bed.enter("cache_aware", 1);
 
-    let lay_plain = |engine: &str, events: bool| {
+    let lay_plain = |engine: &str, dp_size: u16, events: bool| {
         let mut facts = WorkerFacts {
             key: engine.to_owned(),
             engine: engine.to_owned(),
             models: vec![MODEL.to_owned()],
             wire_modes: WireModes::GRPC,
+            dp_size,
             ..WorkerFacts::default()
         };
         facts.signals.events = events;
@@ -1331,9 +1332,9 @@ async fn plain_to_dp_transition_restarts_ranked_rank_0_events_stream() {
             .expect("ranked worker")
     };
 
-    lay_plain(engine_a, true);
-    lay_plain(engine_b, true);
-    lay_plain(engine_c, false);
+    lay_plain(engine_a, 1, true);
+    lay_plain(engine_b, 2, true);
+    lay_plain(engine_c, 1, false);
 
     let (stop, stopped) = watch::channel(false);
     let both = async {
@@ -1355,126 +1356,83 @@ async fn plain_to_dp_transition_restarts_ranked_rank_0_events_stream() {
                     }
                 }
             };
-
-            // Case 1: plain streams while @0 claims rank 1 first; @0 must not restart while plain
-            // is live (or plain could steal rank 1), then restarts once plain drains.
-            let plain_a = bed.row(engine_a);
-            wait_feed(plain_a.id).await;
-            let r0_a = rank_url(engine_a, 0);
-            lay_rank(engine_a, 0);
-            let r0_a_row = bed.row(&r0_a);
-            let slot_a = wait_slot(&r0_a).await;
-            wait_feed(r0_a_row.id).await;
-            assert_eq!(
-                [0, 1].map(|r| sink.admit(r0_a_row.id, r, chunk(), &stored(r))),
-                [BatchOutcome::Applied, BatchOutcome::Skipped],
-                "rank 1 is not laid yet for {engine_a}"
-            );
-            lay_rank(engine_a, 1);
-            let r1_a_row = bed.row(&rank_url(engine_a, 1));
-            assert_eq!(
-                sink.admit(r0_a_row.id, 1, chunk(), &stored(1)),
-                BatchOutcome::Applied,
-                "@0 applies rank-1 snapshot on shared KvAdapter"
-            );
-            sleep(Duration::from_millis(50)).await;
-            assert_eq!(
-                feed.collector().slot_ids(&r0_a).await.0,
-                Some(slot_a),
-                "@0 must not restart while plain stream is still live"
-            );
             let plain_delta = BatchFacts {
                 sequence: 2,
                 ..BatchFacts::default()
             };
-            assert_eq!(
-                sink.admit(plain_a.id, 1, plain_delta, &stored(1)),
-                BatchOutcome::Skipped,
-                "live plain stream must not steal rank 1 from @0"
-            );
-            assert_eq!(tables.indexed_blocks(r1_a_row.id, 1), 1);
 
-            bed.objects
-                .remove(&bed.store, plain_a.id, plain_a.revision)
-                .expect("remove plain_a");
-            timeout(Duration::from_secs(2), async {
-                loop {
-                    if feed
-                        .collector()
-                        .slot_ids(&r0_a)
-                        .await
-                        .0
-                        .is_some_and(|id| id != slot_a)
-                    {
-                        break;
+            // Cases 1 & 2: plain (dp_size=1) and whole-engine (dp_size=2) streams are fenced from
+            // ranked upper ranks, and @0 restarts immediately even if leadership loss leaves plain standing.
+            for engine in [engine_a, engine_b] {
+                let plain = bed.row(engine);
+                wait_feed(plain.id).await;
+                let r0 = rank_url(engine, 0);
+                lay_rank(engine, 0);
+                let r0_row = bed.row(&r0);
+                let slot_before = wait_slot(&r0).await;
+                wait_feed(r0_row.id).await;
+                assert_eq!(
+                    [0, 1].map(|r| sink.admit(r0_row.id, r, chunk(), &stored(r))),
+                    [BatchOutcome::Applied, BatchOutcome::Skipped],
+                    "rank 1 is not laid yet for {engine}"
+                );
+                lay_rank(engine, 1);
+                let r1_row = bed.row(&rank_url(engine, 1));
+                assert_eq!(
+                    bed.objects.rank_row(plain.id, 1),
+                    None,
+                    "plain row must be fenced from ranked upper ranks for {engine}"
+                );
+                assert_eq!(bed.objects.rank_rows(plain.id), vec![plain.id]);
+                assert_eq!(
+                    sink.admit(plain.id, 1, plain_delta, &stored(1)),
+                    BatchOutcome::Skipped,
+                    "fenced plain stream must not claim rank 1 for {engine}"
+                );
+                timeout(Duration::from_secs(2), async {
+                    loop {
+                        if feed
+                            .collector()
+                            .slot_ids(&r0)
+                            .await
+                            .0
+                            .is_some_and(|id| id != slot_before)
+                        {
+                            break;
+                        }
+                        sleep(POLL).await;
                     }
-                    sleep(POLL).await;
-                }
-            })
-            .await
-            .expect("removing plain_a must restart ranked @0 Events stream");
-            assert!(
-                !sink.has_feed(plain_a.id),
-                "plain_a stream must drain before @0 restarts"
-            );
-            wait_feed(r0_a_row.id).await;
-            sink.resync(r0_a_row.id, None, ResyncReason::Snapshot);
-            assert_eq!(
-                [0, 1].map(|r| sink.admit(r0_a_row.id, r, chunk(), &stored(r))),
-                [BatchOutcome::Applied; 2]
-            );
-            assert_eq!(tables.indexed_blocks(r1_a_row.id, 1), 1);
-
-            // Case 2: plain claims rank 1 before @0; removing plain drains plain and restarts @0.
-            let plain_b = bed.row(engine_b);
-            wait_feed(plain_b.id).await;
-            let r0_b = rank_url(engine_b, 0);
-            lay_rank(engine_b, 0);
-            let r0_b_row = bed.row(&r0_b);
-            let slot_b = wait_slot(&r0_b).await;
-            wait_feed(r0_b_row.id).await;
-            lay_rank(engine_b, 1);
-            let r1_b_row = bed.row(&rank_url(engine_b, 1));
-            assert_eq!(
-                sink.admit(plain_b.id, 1, plain_delta, &stored(1)),
-                BatchOutcome::Applied,
-                "plain_b claims rank 1 first"
-            );
-            assert_eq!(
-                sink.admit(r0_b_row.id, 1, chunk(), &stored(1)),
-                BatchOutcome::Skipped,
-                "@0 snapshot rejected while plain_b owns rank 1"
-            );
-            bed.objects
-                .remove(&bed.store, plain_b.id, plain_b.revision)
-                .expect("remove plain_b");
-            timeout(Duration::from_secs(2), async {
-                loop {
-                    if feed
-                        .collector()
-                        .slot_ids(&r0_b)
-                        .await
-                        .0
-                        .is_some_and(|id| id != slot_b)
-                    {
-                        break;
+                })
+                .await
+                .expect("laying rank 1 must restart ranked @0 even while plain remains registered");
+                wait_feed(r0_row.id).await;
+                sink.resync(r0_row.id, None, ResyncReason::Snapshot);
+                assert_eq!(
+                    [0, 1].map(|r| sink.admit(r0_row.id, r, chunk(), &stored(r))),
+                    [BatchOutcome::Applied; 2]
+                );
+                assert_eq!(tables.indexed_blocks(r1_row.id, 1), 1);
+                assert_eq!(
+                    sink.admit(plain.id, 1, plain_delta, &stored(1)),
+                    BatchOutcome::Skipped,
+                    "live plain stream must stay fenced from rank 1 for {engine}"
+                );
+                bed.objects
+                    .remove(&bed.store, plain.id, plain.revision)
+                    .expect("remove plain");
+                timeout(Duration::from_secs(2), async {
+                    while sink.has_feed(plain.id) {
+                        sleep(POLL).await;
                     }
-                    sleep(POLL).await;
-                }
-            })
-            .await
-            .expect("removing plain_b must restart ranked @0 Events stream");
-            assert!(
-                !sink.has_feed(plain_b.id),
-                "plain_b stream must drain before @0 restarts"
-            );
-            wait_feed(r0_b_row.id).await;
-            sink.resync(r0_b_row.id, None, ResyncReason::Snapshot);
-            assert_eq!(
-                [0, 1].map(|r| sink.admit(r0_b_row.id, r, chunk(), &stored(r))),
-                [BatchOutcome::Applied; 2]
-            );
-            assert_eq!(tables.indexed_blocks(r1_b_row.id, 1), 1);
+                })
+                .await
+                .expect("removed plain stream drains");
+                assert_eq!(
+                    tables.indexed_blocks(r1_row.id, 1),
+                    1,
+                    "plain cleanup must not clear rank 1's lane for {engine}"
+                );
+            }
 
             // Case 3: non-streaming plain row does not delay @0 restart.
             let r0_c = rank_url(engine_c, 0);
@@ -1483,10 +1441,6 @@ async fn plain_to_dp_transition_restarts_ranked_rank_0_events_stream() {
             let slot_c = wait_slot(&r0_c).await;
             wait_feed(r0_c_row.id).await;
             lay_rank(engine_c, 1);
-            let plain_c = bed.row(engine_c);
-            bed.objects
-                .remove(&bed.store, plain_c.id, plain_c.revision)
-                .expect("remove plain_c");
             timeout(Duration::from_secs(2), async {
                 loop {
                     if feed
@@ -1509,6 +1463,222 @@ async fn plain_to_dp_transition_restarts_ranked_rank_0_events_stream() {
                 [0, 1].map(|r| sink.admit(r0_c_row.id, r, chunk(), &stored(r))),
                 [BatchOutcome::Applied; 2]
             );
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT, both).await.expect("test ends in time");
+}
+
+#[tokio::test]
+async fn dp_to_plain_transition_does_not_restart_plain_events_stream() {
+    let bed = Bed::new();
+    let (feed, host) = KvFeed::with_host(Arc::clone(&bed.objects));
+    let sink = host.sink();
+    let engine = "grpc://10.8.1.1:9000";
+    bed.enter("cache_aware", 1);
+
+    let lay_rank = |rank: u16| {
+        let mut facts = WorkerFacts {
+            key: rank_url(engine, usize::from(rank)),
+            engine: engine.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            dp_rank: rank,
+            dp_size: 2,
+            ..WorkerFacts::default()
+        };
+        facts.signals.events = true;
+        bed.objects
+            .upsert(&bed.store, facts, discovery(engine))
+            .expect("ranked worker")
+    };
+    lay_rank(0);
+    lay_rank(1);
+
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            let r0_row = bed.row(&rank_url(engine, 0));
+            while !sink.has_feed(r0_row.id) {
+                sleep(POLL).await;
+            }
+            let mut plain_facts = WorkerFacts {
+                key: engine.to_owned(),
+                engine: engine.to_owned(),
+                models: vec![MODEL.to_owned()],
+                wire_modes: WireModes::GRPC,
+                dp_size: 1,
+                ..WorkerFacts::default()
+            };
+            plain_facts.signals.events = true;
+            bed.objects
+                .upsert(&bed.store, plain_facts, discovery(engine))
+                .expect("plain worker");
+            let plain_row = bed.row(engine);
+            let slot_plain = loop {
+                if let Some(id) = feed.collector().slot_ids(engine).await.0 {
+                    break id;
+                }
+                sleep(POLL).await;
+            };
+            while !sink.has_feed(plain_row.id) {
+                sleep(POLL).await;
+            }
+
+            bed.objects
+                .remove(&bed.store, r0_row.id, r0_row.revision)
+                .expect("remove @0");
+            while sink.has_feed(r0_row.id) {
+                sleep(POLL).await;
+            }
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                feed.collector().slot_ids(engine).await.0,
+                Some(slot_plain),
+                "removing @0 during DP-to-plain must not restart the plain stream"
+            );
+            assert_eq!(bed.objects.rank_row(plain_row.id, 1), None);
+            let r1_row = bed.row(&rank_url(engine, 1));
+            bed.objects
+                .remove(&bed.store, r1_row.id, r1_row.revision)
+                .expect("remove @1");
+            stop.send_replace(true);
+        });
+    };
+    timeout(WAIT, both).await.expect("test ends in time");
+}
+
+#[tokio::test]
+async fn slow_removal_does_not_block_unrelated_signal_reconcile() {
+    use crate::store::{GatewayId, Reachability};
+
+    let bed = Bed::new();
+    bed.objects.follow_as(GatewayId(1));
+    let (feed, host) = KvFeed::with_host(Arc::clone(&bed.objects));
+    let sink = host.sink();
+    let engine_a = "grpc://10.8.2.1:9000";
+    let engine_x = "grpc://10.8.2.2:9000";
+    let engine_c = "grpc://10.8.2.3:9000";
+    let engine_b = "grpc://10.8.2.4:9000";
+    bed.enter("cache_aware", 1);
+
+    let lay = |url: &str, engine: &str, dp_rank: u16, dp_size: u16, reach: Reachability, maker| {
+        let mut facts = WorkerFacts {
+            key: url.to_owned(),
+            engine: engine.to_owned(),
+            models: vec![MODEL.to_owned()],
+            wire_modes: WireModes::GRPC,
+            dp_rank,
+            dp_size,
+            reachable_from: reach,
+            ..WorkerFacts::default()
+        };
+        facts.signals.events = true;
+        bed.objects
+            .upsert(&bed.store, facts, maker)
+            .expect("worker")
+    };
+    lay(
+        engine_a,
+        engine_a,
+        0,
+        1,
+        Reachability::Any,
+        discovery(engine_a),
+    );
+    lay(
+        engine_x,
+        engine_x,
+        0,
+        1,
+        Reachability::Gateway(GatewayId(2)),
+        discovery(engine_x),
+    );
+
+    let (stop, stopped) = watch::channel(false);
+    let both = async {
+        tokio::join!(biased; feed.run(stopped), async {
+            let row_a = bed.row(engine_a);
+            let slot_a = loop {
+                if let Some(id) = feed.collector().slot_ids(engine_a).await.0 {
+                    break id;
+                }
+                sleep(POLL).await;
+            };
+            while !sink.has_feed(row_a.id) {
+                sleep(POLL).await;
+            }
+            let permits = smg_worker::kv_events::SINK_REMOVAL_PERMITS
+                .acquire_many(smg_worker::kv_events::MAX_CONCURRENT_SINK_REMOVALS as u32)
+                .await
+                .expect("removal semaphore");
+            bed.objects
+                .remove(&bed.store, row_a.id, row_a.revision)
+                .expect("remove engine_a");
+            while feed.collector().slot_ids(engine_a).await != (None, Some(slot_a)) {
+                sleep(POLL).await;
+            }
+
+            bed.enter("round_robin", 2);
+            assert_eq!(bed.objects.restate_event_signals(&bed.store), 1);
+            sleep(Duration::from_millis(20)).await;
+
+            lay(
+                engine_c,
+                engine_c,
+                0,
+                1,
+                Reachability::Any,
+                Registrant::Control,
+            );
+            timeout(Duration::from_secs(2), async {
+                while feed.collector().slot_ids(engine_c).await.0.is_none() {
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("unrelated registration must not block behind a slow removal on signal reset");
+            assert_eq!(
+                feed.collector().slot_ids(engine_a).await,
+                (None, Some(slot_a)),
+                "engine_a must still be parked on the held removal permits"
+            );
+
+            let r0_b = rank_url(engine_b, 0);
+            lay(
+                &r0_b,
+                engine_b,
+                0,
+                2,
+                Reachability::Any,
+                Registrant::Control,
+            );
+            lay(
+                &rank_url(engine_b, 1),
+                engine_b,
+                1,
+                2,
+                Reachability::Any,
+                Registrant::Control,
+            );
+            timeout(Duration::from_secs(2), async {
+                while feed.collector().slot_ids(&r0_b).await == (None, None) {
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("ranked @0's first subscription must start while engine_a is removing");
+
+            drop(permits);
+            timeout(Duration::from_secs(2), async {
+                while feed.collector().slot_ids(engine_a).await != (None, None)
+                    || feed.collector().slot_ids(&r0_b).await.0.is_none()
+                {
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("parked removal drains once permits release");
             stop.send_replace(true);
         });
     };

@@ -35,8 +35,7 @@ impl<G: Generation> KvFeed<G> {
 
     #[cfg(feature = "discovery")]
     pub(crate) async fn reconcile_signals_for_test(&self, told: &mut HashSet<String>) {
-        let mut removals = JoinSet::new();
-        self.reconcile_signals(told, &mut removals).await;
+        self.reconcile_signals(told).await;
     }
 
     #[cfg(feature = "discovery")]

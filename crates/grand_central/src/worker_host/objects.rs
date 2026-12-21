@@ -241,17 +241,36 @@ pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
 }
 
-fn rank0_streaming(held: &Held, engine: &str, need_upper: bool) -> Option<ObjectId> {
-    let (mut r0, mut upper) = (None, !need_upper);
+/// Whole-engine rows (`url == engine`) never feed ranked upper ranks so a retiring plain stream
+/// cannot claim or clear `@1+` lanes across a plain-to-DP handoff.
+fn plain_fenced(laid: &Laid, upper_ranked: bool) -> bool {
+    laid.object.url() == engine_of(laid.object.as_ref())
+        && (laid.remainder.dp_size <= 1 || upper_ranked)
+}
+
+fn is_ranked_row(held: &Held, row: WorkerId) -> bool {
+    held.objects
+        .get(&row)
+        .is_some_and(|(_, u)| u.object.metadata().spec.url_is_ranked())
+}
+
+fn rank0_streaming(held: &Held, engine: &str, upper_ranked: bool) -> Option<ObjectId> {
+    let mut plain = None;
     for &(r, id) in held.tables.as_ref().and_then(|_| held.ranks.get(engine))? {
-        match held.objects.get(&id) {
-            Some((_, l)) if !l.remainder.signals.events => {}
-            Some(_) if r > 0 => upper = true,
-            Some((o, _)) if r0.replace(o).is_some() => return None,
-            _ => {}
+        if let Some((o, l)) = (r == 0)
+            .then(|| held.objects.get(&id))
+            .flatten()
+            .filter(|(_, l)| l.remainder.signals.events)
+        {
+            if l.object.url() != engine {
+                return Some(o.clone());
+            }
+            if !plain_fenced(l, upper_ranked) {
+                plain = Some(o);
+            }
         }
     }
-    upper.then_some(r0).flatten().cloned()
+    plain.cloned()
 }
 
 #[cfg(feature = "controller")]
@@ -541,13 +560,6 @@ impl<G: Generation> Objects<G> {
         std::mem::take(&mut *self.signals_reset.lock())
     }
 
-    fn queue_signal_reset(&self, oid: Option<ObjectId>) {
-        if let Some(r0) = oid {
-            self.signals_reset.lock().insert(r0);
-            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
-        }
-    }
-
     /// Reconciles discovery gRPC workers' cache-event signal and KV-index lanes in place under the
     /// active spec, without rewriting membership rows or rebuilding registry objects.
     #[cfg(feature = "controller")]
@@ -596,12 +608,12 @@ impl<G: Generation> Objects<G> {
             let engine = engine_of(laid.object.as_ref());
             if !wanted && rank == 0 {
                 reset.push(oid.clone());
-                reset.extend(rank0_streaming(&held, engine, true));
             }
             if let Some(t) = held.tables.as_ref().filter(|_| dialed) {
                 let row = laid.remainder.row(laid.object.as_ref());
                 if t.member(&row).is_some() && rank > 0 {
-                    reset.extend(rank0_streaming(&held, engine, false));
+                    let ranked = laid.object.metadata().spec.url_is_ranked();
+                    reset.extend(rank0_streaming(&held, engine, ranked));
                 }
             }
             held.rows.insert(oid, laid);
@@ -778,7 +790,8 @@ impl<G: Generation> Objects<G> {
     }
 
     /// The row of rank `rank` of the engine whose rank 0 row is `row` (`row` itself for rank 0);
-    /// `None` if `row` is no held rank 0 row or no held row has that rank.
+    /// `None` if `row` is no held rank 0 row, no held row has that rank, or `row` is a plain
+    /// whole-engine row fenced from ranked upper ranks.
     pub fn rank_row(&self, row: WorkerId, rank: u16) -> Option<WorkerId> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
@@ -792,7 +805,8 @@ impl<G: Generation> Objects<G> {
             .get(engine_of(laid.object.as_ref()))?
             .iter()
             .find(|&&(ranked, _)| ranked == rank)
-            .map(|&(_, row)| row)
+            .map(|&(_, target)| target)
+            .filter(|&target| !plain_fenced(laid, is_ranked_row(&held, target)))
     }
 
     pub(crate) fn rank_rows(&self, row: WorkerId) -> Vec<WorkerId> {
@@ -800,8 +814,14 @@ impl<G: Generation> Objects<G> {
         let lowest = held.objects.get(&row);
         let lowest = lowest.filter(|(_, laid)| laid.remainder.dp_rank == 0);
         let ranks = lowest.and_then(|(_, laid)| held.ranks.get(engine_of(laid.object.as_ref())));
+        let laid = lowest.map(|(_, laid)| laid);
         let ranks = ranks.into_iter().flatten();
-        ranks.map(|&(_, ranked)| ranked).collect()
+        ranks
+            .filter(|&&(_, id)| {
+                id == row || laid.is_none_or(|l| !plain_fenced(l, is_ranked_row(&held, id)))
+            })
+            .map(|&(_, ranked)| ranked)
+            .collect()
     }
 
     #[cfg_attr(
@@ -904,15 +924,8 @@ impl<G: Generation> Objects<G> {
                 self.registry.release_reservation(&url);
             }
         }
-        let mut held = self.held.write();
-        let stood = held.end(id);
-        let r0 = stood
-            .as_ref()
-            .filter(|l| l.remainder.dp_rank == 0 && l.remainder.signals.events)
-            .and_then(|l| rank0_streaming(&held, engine_of(l.object.as_ref()), true));
-        drop(held);
+        let stood = self.held.write().end(id);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
-        self.queue_signal_reset(r0);
     }
 
     fn lay(&self, row: &WorkerRow, old: OldLife) {
@@ -1090,7 +1103,11 @@ impl<G: Generation> Objects<G> {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
             if entries.state(row).is_some() && row.facts.dp_rank > 0 {
-                restart_r0 = rank0_streaming(&entries, dial_address(&row.facts), false);
+                restart_r0 = rank0_streaming(
+                    &entries,
+                    dial_address(&row.facts),
+                    object.metadata().spec.url_is_ranked(),
+                );
             }
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
@@ -1144,7 +1161,10 @@ impl<G: Generation> Objects<G> {
         if standing.is_some() || left.is_some() {
             self.held.write().replace(row.id, Some((id, laid)));
         }
-        self.queue_signal_reset(restart_r0);
+        if let Some(r0) = restart_r0 {
+            self.signals_reset.lock().insert(r0);
+            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
 
     fn put_alone(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {
