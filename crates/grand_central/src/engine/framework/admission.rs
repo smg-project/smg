@@ -17,7 +17,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
@@ -1545,6 +1545,7 @@ struct Held {
     role: Role,
     /// How many ranks the object stands for, from its first.
     ranks: u16,
+    overlapped: u16,
     /// The summed row and its oldest rank's sample on the engine's clock.
     report: Option<(LoadRow, u64)>,
     publication: u64,
@@ -1566,6 +1567,7 @@ impl Held {
             filed: Box::from(filed),
             role: stated_role(spec),
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
+            overlapped: 0,
             report: None,
             publication: 0,
             samples: Vec::new(),
@@ -1870,6 +1872,8 @@ impl Held {
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
+            #[cfg(test)]
+            tests::run_the_join_step(reads_if, &*self.worker);
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
@@ -1981,6 +1985,7 @@ struct Kept {
     known_by_number: FxHashMap<u64, usize>,
     known_by_model: Vec<FxHashMap<Box<str>, usize>>,
     workers: FxHashMap<Key, Held>,
+    dirty: FxHashMap<Key, u16>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: BTreeSet<(u64, Key)>,
@@ -2086,34 +2091,55 @@ fn rebind_held(
     held.stand_as(incoming, key, wake)
 }
 
-type DirtyRank = (WorkerId, u16, u16);
-
-struct Pending<'a>(&'a ArcSwap<Senders>, MutexGuard<'a, Kept>, Vec<DirtyRank>);
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        if !self.2.is_empty() {
-            sync_senders(&self.1.workers, self.0, &self.2);
-        }
-    }
+fn mark_dirty(dirty: &mut FxHashMap<Key, u16>, key: Key, ranks: u16) {
+    let span = dirty.entry(key).or_insert(0);
+    *span = (*span).max(ranks);
 }
 
-fn sync_senders(workers: &FxHashMap<Key, Held>, senders: &ArcSwap<Senders>, dirty: &[DirtyRank]) {
-    let live = |k| workers.get(&k).filter(|h| h.in_a_pool());
+/// Pinned `(id, r)` members precede the wide `(id, 0)` members covering `r`, so lookups prefer
+/// them. A member sharing any rank gets `memberships > 1`, so its booked sends reach the others.
+fn sync_senders(
+    workers: &mut FxHashMap<Key, Held>,
+    senders: &ArcSwap<Senders>,
+    dirty: &FxHashMap<Key, u16>,
+) {
+    fn live(ws: &FxHashMap<Key, Held>, k: Key) -> Option<&Held> {
+        #[cfg(test)]
+        tests::count_sender_probe();
+        ws.get(&k).filter(|h| h.in_a_pool())
+    }
     let pack = |h: &Held| -> Arc<[_]> { h.of.iter().map(|m| Arc::clone(&m.since)).collect() };
-    let mut next = Senders::clone(&senders.load());
-    for &(id, first, span) in dirty {
-        let wide = live((id, 0));
-        let span = span.max(live((id, first)).map_or(0, |h| h.ranks));
+    let prev = senders.load();
+    let mut next = Senders::clone(&prev);
+    for (&(id, first), &old_span) in dirty {
+        let wide = live(workers, (id, 0));
+        let w_ranks = wide.map_or(0, |h| h.ranks);
+        if first != 0 && dirty.get(&(id, 0)).is_some_and(|&s| first < s.max(w_ranks)) {
+            continue;
+        }
+        let entry = if first == 0 {
+            wide
+        } else {
+            live(workers, (id, first))
+        };
+        let span = old_span.max(entry.map_or(0, |h| h.ranks));
         debug_assert!(first == 0 || span <= 1);
-        let pools = wide.filter(|h| first < h.ranks).map(pack);
-        let mut overlapped = false;
+        let pools = wide.filter(|_| first == 0).map(pack);
+        let (mut overlaps, mut delta) = (0u16, 0i16);
         for rank in first..first.saturating_add(span) {
-            let pinned = (rank != 0).then(|| live((id, rank))).flatten();
-            let covering = wide.filter(|h| rank < h.ranks).zip(pools.as_ref());
+            let pinned = match rank {
+                0 => None,
+                r if r == first => entry,
+                r => live(workers, (id, r)),
+            };
+            let covering = wide.filter(|h| rank < h.ranks);
+            if let Some(w) = covering.filter(|_| first != 0) {
+                let was = prev.get(&(id, rank)).is_some_and(|m| m.len() > w.of.len());
+                delta += i16::from(pinned.is_some()) - i16::from(was);
+            }
             match (pinned, covering) {
-                (Some(p), Some((w, _))) => {
-                    overlapped = true;
+                (Some(p), Some(w)) => {
+                    overlaps += 1;
                     let both = p.of.iter().chain(&w.of);
                     let both: Arc<[_]> = both.map(|m| Arc::clone(&m.since)).collect();
                     p.set_memberships(both.len());
@@ -2123,16 +2149,26 @@ fn sync_senders(workers: &FxHashMap<Key, Held>, senders: &ArcSwap<Senders>, dirt
                     p.set_memberships(p.of.len());
                     next.insert((id, rank), pack(p));
                 }
-                (None, Some((_, w))) => next.insert((id, rank), Arc::clone(w)),
+                (None, Some(w)) => {
+                    let packed = pools.as_ref().or_else(|| prev.get(&(id, 0)));
+                    next.insert((id, rank), packed.map_or_else(|| pack(w), Arc::clone));
+                }
                 (None, None) => next.remove(&(id, rank)),
             }
         }
-        if let Some(w) = wide.filter(|w| first < w.ranks) {
-            let scan = first != 0 || span < w.ranks;
-            let more = w.of.len() == 1
-                && w.ranks > 1
-                && (overlapped || (scan && (1..w.ranks).any(|r| live((id, r)).is_some())));
-            w.set_memberships(w.of.len() + usize::from(more));
+        if wide.is_none_or(|w| first >= w.ranks) || (first != 0 && delta == 0) {
+            continue;
+        }
+        #[cfg(test)]
+        tests::count_sender_probe();
+        if let Some(w) = workers.get_mut(&(id, 0)) {
+            debug_assert!(first == 0 || delta >= 0 || w.overlapped >= delta.unsigned_abs());
+            w.overlapped = if first == 0 {
+                overlaps
+            } else {
+                w.overlapped.saturating_add_signed(delta)
+            };
+            w.set_memberships(w.of.len() + usize::from(w.of.len() == 1 && w.overlapped > 0));
         }
     }
     senders.store(Arc::new(next));
@@ -2630,15 +2666,16 @@ impl Admitted {
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
     ) -> bool {
-        let mut kept = Pending(&self.senders, self.kept.lock(), Vec::new());
+        let mut kept = self.kept.lock();
         let Kept {
             known,
             known_by_number,
             workers: held,
+            dirty,
             by_url,
             expiries,
             ..
-        } = &mut *kept.1;
+        } = &mut *kept;
         let Some(&known_idx) = known_by_number.get(&load_limits.number()) else {
             return false;
         };
@@ -2659,7 +2696,7 @@ impl Admitted {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
-                        kept.2.push((key.0, key.1, held.ranks));
+                        mark_dirty(dirty, key, held.ranks);
                         let old = rebind_held(held, worker, key, wake, by_url, expiries);
                         deferred.0.push(old);
                     }
@@ -2672,7 +2709,7 @@ impl Admitted {
                 }
             };
             if held.join(load_limits, pool, key, wake) {
-                kept.2.push((key.0, key.1, held.ranks));
+                mark_dirty(dirty, key, held.ranks);
             }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
@@ -2682,8 +2719,7 @@ impl Admitted {
         if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
             standing.push((listed, keys));
         }
-        let whole = Some((deferred, &mut kept.2));
-        self.restated(&mut kept.1, Update::Join(loads), whole, clock, now)
+        self.restated(&mut kept, Update::Join(loads), Some(deferred), clock, now)
     }
 
     /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
@@ -2724,10 +2760,9 @@ impl Admitted {
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> DeferredDrops {
         let mut deferred = DeferredDrops::default();
         {
-            let mut kept = Pending(&self.senders, self.kept.lock(), Vec::new());
-            let whole = Some((&mut deferred, &mut kept.2));
-            let _ = self.restated(&mut kept.1, Update::Sweep, whole, clock, now);
-            for known in &kept.1.known {
+            let mut kept = self.kept.lock();
+            let _ = self.restated(&mut kept, Update::Sweep, Some(&mut deferred), clock, now);
+            for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
         }
@@ -2835,7 +2870,7 @@ impl Admitted {
         &self,
         kept: &mut Kept,
         update: Update<'_>,
-        deferred: Option<(&mut DeferredDrops, &mut Vec<DirtyRank>)>,
+        deferred: Option<&mut DeferredDrops>,
         clock: &DecisionClock,
         now: Instant,
     ) -> bool {
@@ -2847,6 +2882,7 @@ impl Admitted {
             known_by_number,
             known_by_model: _,
             workers,
+            dirty,
             by_url,
             expiries,
             share_changed,
@@ -2861,7 +2897,7 @@ impl Admitted {
         };
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(_) | Update::Sweep));
-        if let Some((deferred, dirty)) = deferred {
+        if let Some(deferred) = deferred {
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
@@ -2894,7 +2930,7 @@ impl Admitted {
                 };
                 let leave = held.leaving(stands);
                 if !leave.is_empty() {
-                    dirty.push((key.0, key.1, held.ranks));
+                    mark_dirty(dirty, *key, held.ranks);
                 }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
@@ -2903,7 +2939,7 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        dirty.push((key.0, key.1, held.ranks));
+                        mark_dirty(dirty, *key, held.ranks);
                         deferred.0.push(rebind_held(
                             held,
                             stands,
@@ -2922,7 +2958,7 @@ impl Admitted {
                 }
             }
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {
-                dirty.push((key.0, key.1, held.ranks));
+                mark_dirty(dirty, key, held.ranks);
                 unindex_url(by_url, &held.filed, key);
                 deferred.0.push(held.worker);
             }
