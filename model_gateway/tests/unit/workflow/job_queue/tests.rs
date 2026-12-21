@@ -3542,3 +3542,207 @@ async fn a_failed_create_does_not_release_a_retrys_newer_reservation() {
         "a failed create must not erase a retry's newer reservation"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_late_failed_create_preserves_a_retrys_in_flight_status_and_blocks_a_third_post() {
+    use std::sync::{atomic::AtomicUsize, Mutex};
+
+    use smg_worker::workflow::single_attempt;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepId, StepResult, WorkflowContext,
+        WorkflowDefinition, WorkflowError,
+    };
+
+    use crate::{
+        admin::worker_service::WorkerServiceError,
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::data::{WorkerRemovalWorkflowData, WorkerWorkflowData},
+    };
+
+    let context = create_test_app_context();
+    let url = "http://late-status-retry:8000";
+
+    let (first_registered_tx, first_registered_rx) = oneshot::channel();
+    let (first_fail_tx, first_fail_rx) = oneshot::channel();
+    let (retry_started_tx, retry_started_rx) = oneshot::channel();
+    let (retry_finish_tx, retry_finish_rx) = oneshot::channel();
+
+    let first_registered_tx = Arc::new(Mutex::new(Some(first_registered_tx)));
+    let first_fail_rx = Arc::new(Mutex::new(Some(first_fail_rx)));
+    let retry_started_tx = Arc::new(Mutex::new(Some(retry_started_tx)));
+    let retry_finish_rx = Arc::new(Mutex::new(Some(retry_finish_rx)));
+    let attempts = Arc::new(AtomicUsize::new(0));
+
+    let reg_registry = Arc::clone(&context.worker_registry);
+    let register_step = FunctionStep::new(move |_: &mut WorkflowContext<WorkerWorkflowData>| {
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let registry = Arc::clone(&reg_registry);
+        let first_registered_tx = Arc::clone(&first_registered_tx);
+        let first_fail_rx = Arc::clone(&first_fail_rx);
+        let retry_started_tx = Arc::clone(&retry_started_tx);
+        let retry_finish_rx = Arc::clone(&retry_finish_rx);
+        Box::pin(async move {
+            if attempt == 1 {
+                let worker = Arc::new(BasicWorkerBuilder::new(url).build());
+                registry.register(worker).expect("first worker registers");
+                let tx = first_registered_tx.lock().unwrap().take().unwrap();
+                let _ = tx.send(());
+                let rx = first_fail_rx.lock().unwrap().take().unwrap();
+                let _ = rx.await;
+                Err(WorkflowError::StepFailed {
+                    step_id: StepId::new("register"),
+                    message: "first create failed".to_string(),
+                })
+            } else {
+                let tx = retry_started_tx.lock().unwrap().take().unwrap();
+                let _ = tx.send(());
+                let rx = retry_finish_rx.lock().unwrap().take().unwrap();
+                let _ = rx.await;
+                let worker = Arc::new(BasicWorkerBuilder::new(url).build());
+                registry.register(worker).expect("retry worker registers");
+                Ok(StepResult::Success)
+            }
+        })
+    });
+
+    let rem_registry = Arc::clone(&context.worker_registry);
+    let remove_step =
+        FunctionStep::new(move |_: &mut WorkflowContext<WorkerRemovalWorkflowData>| {
+            let registry = Arc::clone(&rem_registry);
+            Box::pin(async move {
+                if let Some(id) = registry.get_id_by_url(url) {
+                    registry.remove(&id);
+                }
+                Ok(StepResult::Success)
+            })
+        });
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "test late create status race")
+                .add_step(
+                    StepDefinition::new("register", "Register worker", Arc::new(register_step))
+                        .with_retry(single_attempt())
+                        .with_failure_action(FailureAction::FailWorkflow),
+                ),
+        )
+        .unwrap();
+    engines
+        .worker_removal
+        .register_workflow(
+            WorkflowDefinition::new("worker_removal", "test cleanup removal").add_step(
+                StepDefinition::new("remove", "Remove worker", Arc::new(remove_step))
+                    .with_retry(single_attempt())
+                    .with_failure_action(FailureAction::FailWorkflow),
+            ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&context));
+    context.worker_job_queue.set(Arc::clone(&queue)).unwrap();
+
+    let first = context
+        .worker_service
+        .create_worker(WorkerSpec::new(url))
+        .await
+        .expect("first POST admitted");
+    first_registered_rx.await.unwrap();
+    let rev = context
+        .worker_registry
+        .get(&first.worker_id)
+        .expect("first worker live")
+        .revision();
+
+    let cleanup = queue_removal(
+        &context,
+        url,
+        HashMap::from([(first.worker_id.as_str().to_string(), rev)]),
+        WorkerJobAsker::Api,
+    )
+    .await;
+    assert_eq!(cleanup, Ok(CleanupRemoval::Queued));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.get_status(url).is_some()
+            || context
+                .worker_registry
+                .get_id_by_url_or_reservation(url)
+                .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cleanup removal finished");
+
+    let retry = context
+        .worker_service
+        .create_worker(WorkerSpec::new(url))
+        .await
+        .expect("retry POST admitted");
+    assert_ne!(retry.worker_id, first.worker_id);
+    retry_started_rx.await.unwrap();
+
+    first_fail_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.get_status(first.worker_id.as_str()).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first failed create finished completion recording");
+
+    let status = queue.get_status(url).expect("retry status stays");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("AddWorker", "processing"),
+        "late failed AddWorker must not overwrite retry's in-flight status"
+    );
+
+    let retry_polled = context
+        .worker_service
+        .get_worker(retry.worker_id.as_str())
+        .expect("retry worker polls")
+        .0;
+    assert_eq!(
+        retry_polled.job_status.as_ref().map(|s| s.status.as_str()),
+        Some("processing")
+    );
+    let first_polled = context
+        .worker_service
+        .get_worker(first.worker_id.as_str())
+        .expect("first worker polls failure")
+        .0;
+    assert_eq!(
+        first_polled.job_status.as_ref().map(|s| s.status.as_str()),
+        Some("failed")
+    );
+
+    let third = context
+        .worker_service
+        .create_worker(WorkerSpec::new(url))
+        .await;
+    assert!(
+        matches!(
+            third,
+            Err(WorkerServiceError::CreateInProgress {
+                worker_id: Some(ref id),
+                ..
+            }) if *id == retry.worker_id
+        ),
+        "third concurrent POST must be rejected while retry is in flight, got {third:?}"
+    );
+
+    retry_finish_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.get_status(url).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("retry registration completed");
+    assert!(context.worker_registry.get(&retry.worker_id).is_some());
+}
