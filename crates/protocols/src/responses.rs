@@ -2456,11 +2456,11 @@ pub enum ResponseInputOutputItem {
 /// field, and the same for a `message` sent without an `id`, which fails
 /// its tagged variant and lands in the same fallback. Both are read field
 /// by field instead, so the refusal names the field (`content[1].detail:
-/// unknown variant ...`); every other tagged item tries moving the four
-/// hot kinds (`message`, `reasoning`, `function_call`, `function_call_output`)
-/// directly out of `ItemFields` first ([`try_take_hot_tagged_item`]), then
-/// falls back to [`TaggedItem`] and the derived reader when declined or
-/// refused, tracing refusals to the failing part or field (see [`typed_item_refusal`]).
+/// unknown variant ...`); every other item is read in place when its `type` names
+/// a tagged shape — first by [`try_take_hot_tagged_item`] for the four hot kinds
+/// (`message`, `reasoning`, `function_call`, `function_call_output`) and directly
+/// by [`TaggedItem`] for every other tagged kind (or when declined) — and by the
+/// derived reader otherwise or on refusal (see [`typed_item_refusal`]).
 struct InputItem(ResponseInputOutputItem);
 
 impl<'de> Deserialize<'de> for InputItem {
