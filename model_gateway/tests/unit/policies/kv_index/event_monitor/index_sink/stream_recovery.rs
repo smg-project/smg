@@ -178,7 +178,7 @@ async fn slow_subscriber_data_loss_rebuilds_index_from_snapshot() {
 
 /// Both a mid-snapshot EOF and an out-of-order chunk abandon the incomplete snapshot and reset
 /// the cursor to reconnect at sequence 0 after backoff. Partial blocks stay until the next
-/// snapshot's chunk 0 clears them (`IndexSink::resync`), whether or not that snapshot
+/// snapshot's chunk 0 clears them (`admit_snapshot_chunk`), whether or not that snapshot
 /// completes, reclaiming partial runs and arena words before converging to reference state.
 #[tokio::test(start_paused = true)]
 async fn abandoned_snapshot_reclaims_partial_blocks_and_recovers_on_retry() {
@@ -268,19 +268,36 @@ async fn abandoned_snapshot_reclaims_partial_blocks_and_recovers_on_retry() {
     assert_eq!(host.applied_at(29), (4, Some(29), Some(4.0)));
     assert_eq!(host.applied_at(30), (5, Some(30), Some(5.0)));
     assert_eq!(host.applied_at(31), (6, Some(31), Some(6.0)));
-    let abandoned: Vec<(usize, Option<KvCursor>, Option<f64>)> = host
-        .resyncs()
-        .into_iter()
-        .filter(|(reason, _, _, _)| *reason == ResyncReason::SnapshotAbandoned)
-        .map(|(_, blocks, cursor, gauge)| (blocks, cursor, gauge))
-        .collect();
     assert_eq!(
-        abandoned,
+        host.resyncs(),
         vec![
-            (2, Some(KvCursor::default()), Some(2.0)),
-            (3, Some(KvCursor::default()), Some(3.0)),
+            (ResyncReason::Snapshot, 0, None, None),
+            (
+                ResyncReason::SnapshotAbandoned,
+                2,
+                Some(KvCursor::default()),
+                Some(2.0),
+            ),
+            (
+                ResyncReason::Snapshot,
+                2,
+                Some(KvCursor::default()),
+                Some(2.0),
+            ),
+            (
+                ResyncReason::SnapshotAbandoned,
+                3,
+                Some(KvCursor::default()),
+                Some(3.0),
+            ),
+            (
+                ResyncReason::Snapshot,
+                3,
+                Some(KvCursor::default()),
+                Some(3.0),
+            ),
         ],
-        "mid-snapshot EOF and malformed chunk must each abandon and reset cursor"
+        "partial blocks must survive abandonment and reconnect until the next snapshot's chunk 0 clears them"
     );
 
     let worker_id = host.index().worker_id(worker_url).expect("worker interned");

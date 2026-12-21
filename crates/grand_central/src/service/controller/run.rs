@@ -87,8 +87,8 @@ struct Cli {
     /// Listeners (gateway, control, replication) that trust x-smg-principal
     /// without verification. Anyone who can reach one can act as any caller
     /// of its scopes. Use only on loopback or behind a mesh that verifies
-    /// callers. Omit listeners with a client CA. On an unlisted listener,
-    /// only Replicate can establish a principal from a verified client certificate
+    /// callers. Omit listeners with a client CA: those identify callers from
+    /// their verified client certificate
     #[arg(
         long,
         value_name = "LISTENER",
