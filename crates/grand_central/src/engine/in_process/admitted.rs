@@ -64,7 +64,11 @@ pub(super) fn encoders_asked_over(
     now: Instant,
 ) {
     let loads = loads.map(|loads| &**loads);
-    let _word = members.load_limits(own, place, LoadLimits::ENCODERS, loads, now);
+    let mut reopened = false;
+    let _ = members.load_limits(own, place, LoadLimits::ENCODERS, loads, now, &mut reopened);
+    if reopened {
+        own.object.tickets.staffed(own.document, now);
+    }
 }
 
 impl PoolMembers {
@@ -110,10 +114,11 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
+        reopened: &mut bool,
     ) -> Option<(&Arc<LoadLimits>, bool)> {
         let (named, word) = match self.load_limits.get(pool)?.get() {
             Some(found) => found,
-            None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
+            None => self.load_limits_first(own, (model, phase), pool, loads, now, reopened)?,
         };
         let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
         Some((load_limits, *every))
@@ -128,13 +133,13 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
+        reopened: &mut bool,
     ) -> Option<&(Box<str>, LoadLimitsWord)> {
         let mut drops = admission::DeferredDrops::default();
-        let mut reopened = false;
         let mut find = || {
             let (found, woke) =
                 self.load_limits_found(own, (model, phase), pool, loads, now, &mut drops);
-            reopened = woke;
+            *reopened |= woke;
             // An empty list may return before the lookup, so its answer is not kept.
             if !self.workers.is_empty() {
                 self.keep_encoders_load_limit(&found);
@@ -145,9 +150,6 @@ impl PoolMembers {
             .load_limits
             .get(pool)?
             .get_or_init(|| (model.into(), find()));
-        if reopened {
-            own.object.tickets.staffed(own.document, now);
-        }
         drop(drops);
         Some(entry)
     }
@@ -302,12 +304,17 @@ impl<'d> Loaded<'_, 'd> {
         let place = (facts.model, facts.phase);
         // Every list is asked: a list's first ask enters its workers.
         let mut found = None;
+        let mut reopened = false;
         for (pool, members) in pools.iter().enumerate() {
             if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
                 break;
             }
-            let word = members.load_limits(self, place, pool, loads, now);
+            let word = members.load_limits(self, place, pool, loads, now, &mut reopened);
             found = found.or(word);
+        }
+        let unstaffed = found.is_some_and(|(l, _)| l.has_waiters() && l.unstaffed());
+        if reopened || unstaffed {
+            self.object.tickets.staffed(self.document, now);
         }
         let (limits, every) = found?;
         if !every {
