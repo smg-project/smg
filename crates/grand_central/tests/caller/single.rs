@@ -552,19 +552,40 @@ fn example_host_lends_routing_summaries_for_every_role() {
         typed(WorkerType::Decode, "ex-dec"),
         typed(WorkerType::Encode, "ex-enc"),
     ];
+    let counts = || -> Vec<usize> {
+        fleet
+            .iter()
+            .map(|w| {
+                w.runtime_state()
+                    .expect("basic worker runtime")
+                    .live_routing_summary_count()
+            })
+            .collect()
+    };
     let (program, _loads, _task) = under(PolicySettings::RoundRobin, &fleet, served);
-    assert_eq!(program.serve(&PLAIN).status, 200);
-    let counts: Vec<usize> = fleet
-        .iter()
-        .map(|w| {
-            w.runtime_state()
-                .expect("basic worker runtime")
-                .live_routing_summary_count()
-        })
-        .collect();
     assert_eq!(
-        counts,
-        vec![1, 1, 1, 1],
-        "each role list built by Lists::cut must carry a routing summary"
+        counts(),
+        vec![2, 2, 2, 2],
+        "model and fleet generations attach role summaries in Lists::of before first cut"
+    );
+    assert_eq!(program.serve(&PLAIN).status, 200);
+    assert_eq!(
+        counts(),
+        vec![2, 2, 2, 2],
+        "Lists::cut reuses Lists::of summaries without reattaching"
+    );
+    let lists = program.published(MODEL).expect("the model has workers");
+    let encode = lists.encode();
+    let attached = [
+        lists.lent().summary(),
+        encode.pair.prefill.summary(),
+        encode.pair.decode.summary(),
+        encode.encoders.summary(),
+    ];
+    assert!(
+        attached
+            .iter()
+            .all(|summary| summary.is_some_and(|s| s.len() == 1)),
+        "each role list built by Lists::cut must carry its routing summary"
     );
 }
