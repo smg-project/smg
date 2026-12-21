@@ -197,8 +197,7 @@ impl Interaction {
     }
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "event_type")]
 pub enum InteractionStreamEvent {
     #[serde(rename = "interaction.start")]
@@ -247,8 +246,7 @@ pub enum InteractionStreamEvent {
     },
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Delta {
     Text {
@@ -344,11 +342,365 @@ pub enum Delta {
     },
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct InteractionsError {
     pub code: Option<String>,
     pub message: Option<String>,
+}
+
+mod stream_ser {
+    use serde::{ser::SerializeStruct, Serialize, Serializer};
+
+    use super::{Delta, InteractionStreamEvent, InteractionsError};
+
+    #[repr(transparent)]
+    struct SerSlot<const SLOT: u8, T>(T);
+
+    impl<const SLOT: u8, T: Serialize> Serialize for SerSlot<SLOT, T> {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.0.serialize(serializer)
+        }
+    }
+
+    #[repr(transparent)]
+    struct OptSome<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+    impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for OptSome<'_, SLOT, T> {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_some(self.0)
+        }
+    }
+
+    #[inline(never)]
+    fn ser_some_oob<T: Serialize + ?Sized, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(value)
+    }
+
+    #[repr(transparent)]
+    struct OptSomeOob<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+    impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for OptSomeOob<'_, SLOT, T> {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            ser_some_oob(self.0, serializer)
+        }
+    }
+
+    macro_rules! ser_tagged_opts {
+        ($ser:expr, $name:literal, $tag_key:literal => $tag_val:literal $(, $f:ident)* $(,)?) => {{
+            let mut s = $ser.serialize_struct(
+                $name,
+                1usize $(+ usize::from($f.is_some()))*,
+            )?;
+            s.serialize_field($tag_key, $tag_val)?;
+            $(
+                if let Some(v) = $f {
+                    s.serialize_field(stringify!($f), &OptSome::<0, _>(v))?;
+                } else {
+                    s.skip_field(stringify!($f))?;
+                }
+            )*
+            s.end()
+        }};
+    }
+
+    #[inline(never)]
+    fn serialize_other_stream_event<S: Serializer>(
+        event: &InteractionStreamEvent,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match event {
+            InteractionStreamEvent::InteractionStart {
+                interaction,
+                event_id,
+            } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "interaction.start",
+                interaction,
+                event_id
+            ),
+            InteractionStreamEvent::InteractionComplete {
+                interaction,
+                event_id,
+            } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "interaction.complete",
+                interaction,
+                event_id
+            ),
+            InteractionStreamEvent::InteractionStatusUpdate {
+                interaction_id,
+                status,
+                event_id,
+            } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "interaction.status_update",
+                interaction_id,
+                status,
+                event_id
+            ),
+            InteractionStreamEvent::ContentStart {
+                index,
+                content,
+                event_id,
+            } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "content.start",
+                index,
+                content,
+                event_id
+            ),
+            InteractionStreamEvent::ContentStop { index, event_id } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "content.stop",
+                index,
+                event_id
+            ),
+            InteractionStreamEvent::Error { error, event_id } => ser_tagged_opts!(
+                serializer,
+                "InteractionStreamEvent",
+                "event_type" => "error",
+                error,
+                event_id
+            ),
+            InteractionStreamEvent::ContentDelta { .. } => event.serialize(serializer),
+        }
+    }
+
+    impl Serialize for InteractionStreamEvent {
+        #[inline(never)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Self::ContentDelta {
+                    index,
+                    event_id,
+                    delta,
+                } => {
+                    let mut s = serializer.serialize_struct(
+                        "InteractionStreamEvent",
+                        1 + usize::from(index.is_some())
+                            + usize::from(event_id.is_some())
+                            + usize::from(delta.is_some()),
+                    )?;
+                    s.serialize_field("event_type", &SerSlot::<0, _>("content.delta"))?;
+                    if let Some(v) = index {
+                        s.serialize_field("index", &OptSome::<1, _>(v))?;
+                    } else {
+                        s.skip_field("index")?;
+                    }
+                    if let Some(v) = event_id {
+                        s.serialize_field("event_id", &OptSome::<2, _>(v.as_str()))?;
+                    } else {
+                        s.skip_field("event_id")?;
+                    }
+                    if let Some(v) = delta {
+                        s.serialize_field("delta", &OptSome::<3, _>(v))?;
+                    } else {
+                        s.skip_field("delta")?;
+                    }
+                    s.end()
+                }
+                other @ (Self::InteractionStart { .. }
+                | Self::InteractionComplete { .. }
+                | Self::InteractionStatusUpdate { .. }
+                | Self::ContentStart { .. }
+                | Self::ContentStop { .. }
+                | Self::Error { .. }) => serialize_other_stream_event(other, serializer),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn serialize_other_delta<S: Serializer>(
+        delta: &Delta,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match delta {
+            Delta::Image {
+                data,
+                uri,
+                mime_type,
+                resolution,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "image", data, uri, mime_type, resolution)
+            }
+            Delta::Audio {
+                data,
+                uri,
+                mime_type,
+                channels,
+                sample_rate,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "audio", data, uri, mime_type, channels, sample_rate)
+            }
+            Delta::Document {
+                data,
+                uri,
+                mime_type,
+            } => ser_tagged_opts!(serializer, "Delta", "type" => "document", data, uri, mime_type),
+            Delta::Video {
+                data,
+                uri,
+                mime_type,
+                resolution,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "video", data, uri, mime_type, resolution)
+            }
+            Delta::ThoughtSummary { content } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "thought_summary", content)
+            }
+            Delta::ThoughtSignature { signature } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "thought_signature", signature)
+            }
+            Delta::FunctionCall {
+                name,
+                arguments,
+                id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "function_call", name, arguments, id)
+            }
+            Delta::FunctionResult {
+                name,
+                is_error,
+                result,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "function_result", name, is_error, result, call_id)
+            }
+            Delta::CodeExecutionCall { arguments, id } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "code_execution_call", arguments, id)
+            }
+            Delta::CodeExecutionResult {
+                result,
+                is_error,
+                signature,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "code_execution_result", result, is_error, signature, call_id)
+            }
+            Delta::UrlContextCall { arguments, id } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "url_context_call", arguments, id)
+            }
+            Delta::UrlContextResult {
+                signature,
+                result,
+                is_error,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "url_context_result", signature, result, is_error, call_id)
+            }
+            Delta::GoogleSearchCall { arguments, id } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "google_search_call", arguments, id)
+            }
+            Delta::GoogleSearchResult {
+                signature,
+                result,
+                is_error,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "google_search_result", signature, result, is_error, call_id)
+            }
+            Delta::FileSearchCall { id } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "file_search_call", id)
+            }
+            Delta::FileSearchResult { result } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "file_search_result", result)
+            }
+            Delta::McpServerToolCall {
+                name,
+                server_name,
+                arguments,
+                id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "mcp_server_tool_call", name, server_name, arguments, id)
+            }
+            Delta::McpServerToolResult {
+                name,
+                server_name,
+                result,
+                call_id,
+            } => {
+                ser_tagged_opts!(serializer, "Delta", "type" => "mcp_server_tool_result", name, server_name, result, call_id)
+            }
+            Delta::Text { .. } => delta.serialize(serializer),
+        }
+    }
+
+    impl Serialize for Delta {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Self::Text { text, annotations } => {
+                    let mut s = serializer.serialize_struct(
+                        "Delta",
+                        1 + usize::from(text.is_some()) + usize::from(annotations.is_some()),
+                    )?;
+                    s.serialize_field("type", &SerSlot::<4, _>("text"))?;
+                    if let Some(v) = text {
+                        s.serialize_field("text", &OptSome::<5, _>(v.as_str()))?;
+                    } else {
+                        s.skip_field("text")?;
+                    }
+                    if let Some(v) = annotations {
+                        s.serialize_field("annotations", &OptSomeOob::<6, _>(v))?;
+                    } else {
+                        s.skip_field("annotations")?;
+                    }
+                    s.end()
+                }
+                other @ (Self::Image { .. }
+                | Self::Audio { .. }
+                | Self::Document { .. }
+                | Self::Video { .. }
+                | Self::ThoughtSummary { .. }
+                | Self::ThoughtSignature { .. }
+                | Self::FunctionCall { .. }
+                | Self::FunctionResult { .. }
+                | Self::CodeExecutionCall { .. }
+                | Self::CodeExecutionResult { .. }
+                | Self::UrlContextCall { .. }
+                | Self::UrlContextResult { .. }
+                | Self::GoogleSearchCall { .. }
+                | Self::GoogleSearchResult { .. }
+                | Self::FileSearchCall { .. }
+                | Self::FileSearchResult { .. }
+                | Self::McpServerToolCall { .. }
+                | Self::McpServerToolResult { .. }) => serialize_other_delta(other, serializer),
+            }
+        }
+    }
+
+    impl Serialize for InteractionsError {
+        #[inline]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let Self { code, message } = self;
+            let mut s = serializer.serialize_struct(
+                "InteractionsError",
+                usize::from(code.is_some()) + usize::from(message.is_some()),
+            )?;
+            if let Some(v) = code {
+                s.serialize_field("code", &OptSome::<7, _>(v.as_str()))?;
+            } else {
+                s.skip_field("code")?;
+            }
+            if let Some(v) = message {
+                s.serialize_field("message", &OptSome::<8, _>(v.as_str()))?;
+            } else {
+                s.skip_field("message")?;
+            }
+            s.end()
+        }
+    }
 }
 
 #[skip_serializing_none]
