@@ -856,7 +856,8 @@ impl Since {
         }
     }
 
-    /// A booking can outlive the worker. A retired member never counts again.
+    /// A booking can outlive the worker. A retired member counts again only if revived under
+    /// `Admitted::kept` for the identical worker registration.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
         let (id, first, _) = self.worker;
@@ -864,6 +865,17 @@ impl Since {
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+    }
+
+    /// Resets retired marks before reattaching under `Admitted::kept`; the caller's restate
+    /// publishes fresh parts and evaluates preserved unsent bookings.
+    pub(super) fn revive(&self) {
+        for stated in &*self.load.stated {
+            stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+        }
+        self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
+        self.load.over.swap(UNCOUNTED | UNREPORTED, SeqCst);
+        self.last_unobservable_in_flight.store(0, SeqCst);
     }
 }
 

@@ -180,8 +180,9 @@ impl PoolMembers {
             return (None, false);
         };
         let records = self.records(spec, &own.clock);
-        let cut = records.carrying(labels);
-        let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
+        let cut = (labels != 0).then(|| records.carrying(labels));
+        let live = Some(Arc::downgrade(self.live.get_or_init(Arc::default)));
+        let list = (&self.workers, live, records.ids(), cut);
         let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
         (Some((load_limits, every)), woke)
     }

@@ -1894,3 +1894,197 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
         drop(list_standing);
     }
 }
+
+#[tokio::test]
+async fn retired_empty_published_list_over_shared_slice_keeps_one_turn_limit() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let weak_empty = Arc::weak_count(&empty);
+    {
+        let retired = PublishedList::new(Arc::clone(&empty));
+        let req = request(-100, 0, None, WorkerLists::Single(retired.lent()));
+        let res = engine.place(&req).map(|_| ());
+        assert!(
+            matches!(
+                res,
+                Err(Unplaced::Shed {
+                    reason: ShedReason::NoEndpoints,
+                    ..
+                })
+            ),
+            "empty list should shed with NoEndpoints: {res:?}"
+        );
+        assert_eq!(Arc::weak_count(&empty), weak_empty + 1);
+    }
+
+    let (kept_first, t1, t2) = {
+        let workers: Arc<[Arc<dyn Worker>]> =
+            Arc::from([ready_worker("http://empty-one-turn:8000", MODEL)]);
+        let full = PublishedList::new(workers);
+        let req = request(-100, 0, None, WorkerLists::Single(full.lent()));
+        let first = engine.place(&req).expect("first pick").kept();
+        let Err(Unplaced::Held(t1)) = engine.place(&req) else {
+            panic!("second request must wait");
+        };
+        let Err(Unplaced::Held(t2)) = engine.place(&req) else {
+            panic!("third request must wait");
+        };
+        (first, t1, t2)
+    };
+
+    engine.upkeep(Instant::now());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let first_poll = pin!(engine.turn(t1)).poll(&mut cx);
+    let second_poll = pin!(engine.turn(t2)).poll(&mut cx);
+    assert_eq!(
+        first_poll,
+        Poll::Ready(Turn::Now),
+        "first queued ticket gets the single unlisted turn"
+    );
+    assert_eq!(
+        second_poll,
+        Poll::Pending,
+        "retired empty publication must not make the pool unstaffed and bypass the one-turn limit"
+    );
+    assert_eq!(
+        Arc::weak_count(&empty),
+        weak_empty,
+        "retired empty publication must prune even while its shared empty slice stays alive"
+    );
+    engine.give_up(t2, ReleaseReason::ClientGone);
+    drop(kept_first);
+}
+
+#[tokio::test]
+async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let workers: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://rejoin-booking:8000", MODEL)]);
+    let weak_before = Arc::weak_count(&workers);
+
+    let kept_first = {
+        let first_pub = PublishedList::new(Arc::clone(&workers));
+        let req = request(-100, 0, None, WorkerLists::Single(first_pub.lent()));
+        engine.place(&req).expect("first pick").kept()
+    };
+    engine.upkeep(Instant::now());
+    assert_eq!(Arc::weak_count(&workers), weak_before);
+
+    let second_pub = PublishedList::new(Arc::clone(&workers));
+    let req2 = request(-100, 0, None, WorkerLists::Single(second_pub.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req2) else {
+        panic!("second pick must wait while first unsent booking is still held across rejoin");
+    };
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(pin!(engine.turn(ticket)).poll(&mut cx), Poll::Pending);
+
+    drop(kept_first);
+    engine.upkeep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let mut second_placed = engine
+        .place(&request(
+            -100,
+            0,
+            Some(ticket),
+            WorkerLists::Single(second_pub.lent()),
+        ))
+        .expect("second pick succeeds after first releases")
+        .kept();
+    drop(second_pub);
+
+    engine.upkeep(Instant::now());
+    let third_pub = PublishedList::new(Arc::clone(&workers));
+    let req3 = request(-100, 0, None, WorkerLists::Single(third_pub.lent()));
+    let Err(Unplaced::Held(ticket3)) = engine.place(&req3) else {
+        panic!("third pick must wait while second unsent booking is held across rejoin");
+    };
+    second_placed.sent(Side::Single);
+    engine.upkeep(Instant::now());
+    assert_eq!(
+        pin!(engine.turn(ticket3)).poll(&mut cx),
+        Poll::Pending,
+        "converting the revived booking to a send keeps the worker at limit"
+    );
+    engine.give_up(ticket3, ReleaseReason::ClientGone);
+    drop((second_placed, third_pub));
+
+    // Limit 2: 1 unsent booking survives rejoin without leaking into a distinct registration.
+    let two_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine2 = hosted(&holding(stock("round_robin"), 1, two_limits, 8));
+    let w_a: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://rejoin-two:8000", MODEL)]);
+    let kept_a = {
+        let p = PublishedList::new(Arc::clone(&w_a));
+        let req = request(-100, 0, None, WorkerLists::Single(p.lent()));
+        engine2.place(&req).expect("first of two").kept()
+    };
+    engine2.upkeep(Instant::now());
+    assert_eq!(held(engine2), (vec![0.0], 1));
+
+    let p_a2 = PublishedList::new(Arc::clone(&w_a));
+    let req_a2 = request(-100, 0, None, WorkerLists::Single(p_a2.lent()));
+    let kept_a2 = engine2.place(&req_a2).expect("second of two fits").kept();
+    let Err(Unplaced::Held(t_a3)) = engine2.place(&req_a2) else {
+        panic!("third pick must wait: preserved booking plus new pick fills limit 2");
+    };
+    engine2.give_up(t_a3, ReleaseReason::ClientGone);
+    drop((kept_a2, p_a2));
+    engine2.upkeep(Instant::now());
+
+    // Distinct worker registration at the same URL must not inherit `w_a`'s unsent booking.
+    let w_b: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://rejoin-two:8000", MODEL)]);
+    let p_b = PublishedList::new(Arc::clone(&w_b));
+    let req_b = request(-100, 0, None, WorkerLists::Single(p_b.lent()));
+    let b1 = engine2.place(&req_b).expect("fresh registration slot 1");
+    let b2 = engine2.place(&req_b).expect("fresh registration slot 2");
+    assert!(matches!(engine2.place(&req_b), Err(Unplaced::Held(_))));
+    drop((b1, b2));
+    drop((p_b, kept_a));
+
+    // `sent.in_flight = 1`: unsent unit and live load observer reattach on rejoin.
+    let in_flight_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let engine_if =
+        in_flight::counting_hosted(&holding(stock("round_robin"), 1, in_flight_limits, 8));
+    let w_if: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker("http://rejoin-if:8000", MODEL)]);
+    let mut kept_if = {
+        let p = PublishedList::new(Arc::clone(&w_if));
+        let req = request(-100, 0, None, WorkerLists::Single(p.lent()));
+        engine_if.place(&req).expect("first in_flight pick").kept()
+    };
+    engine_if.upkeep(Instant::now());
+
+    let p_if2 = PublishedList::new(Arc::clone(&w_if));
+    let req_if2 = request(-100, 0, None, WorkerLists::Single(p_if2.lent()));
+    let Err(Unplaced::Held(t_if)) = engine_if.place(&req_if2) else {
+        panic!("second in_flight pick must wait while unsent booking is held across rejoin");
+    };
+    let guard = kept_if.guard(None);
+    kept_if.sent(Side::Single);
+    assert_eq!(pin!(engine_if.turn(t_if)).poll(&mut cx), Poll::Pending);
+    drop(guard);
+    assert_eq!(
+        pin!(engine_if.turn(t_if)).poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "observer reattached on rejoin must wake waiting ticket when guard drops"
+    );
+    drop((kept_if, p_if2));
+}

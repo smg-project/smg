@@ -302,6 +302,7 @@ pub(crate) struct PoolMembers {
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
     listed: AtomicU64,
+    live: OnceLock<Arc<()>>,
 }
 
 const LABELLED_UNSAID: u8 = 0;
@@ -1314,6 +1315,7 @@ impl InProcess {
             encoders_load_limit: AtomicU8::new(admitted::UNASKED),
             unlabelled: AtomicU8::new(LABELLED_UNSAID),
             listed: AtomicU64::new(PoolMembers::LISTED_UNASKED),
+            live: OnceLock::new(),
         }
     }
 }
