@@ -977,6 +977,23 @@ fn plain_pd_and_non_widening_encode_skip_overload_pair_scan() {
         row(0, Role::Encode, 0, 0),
         overloaded(row(1, Role::Encode, 0, 0)),
     ];
+    bed.facts = vec![pushing(1), pushing(1)];
+    bed.prefill_classes = vec![1, 0];
+    assert_eq!(
+        shed_of(&bed.decide_with(&steering).0),
+        (ShedReason::NoEndpoints, "partnered")
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        3,
+        "overloaded encoder in an already-open class skips has_overload_pair"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
     bed.facts = vec![pushing(1), pushing(2)];
     let mut stalled_decode = row(0, Role::Decode, 1, 0);
     stalled_decode.health.stalled = true;
@@ -1015,4 +1032,208 @@ fn plain_pd_and_non_widening_encode_skip_overload_pair_scan() {
         5,
         "has_overload_pair tests only partner classes and short-circuits on the first hit"
     );
+}
+
+#[test]
+fn a_full_stalled_prefill_behind_an_open_encoder_still_waits_when_the_retry_finds_no_pair() {
+    let mut spec = document();
+    spec.profiles
+        .get_mut("prefill")
+        .expect("prefill")
+        .filter
+        .push("has-capacity".into());
+    let steering = spec.validate().expect("valid");
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    let mut stalled_full = row(0, Role::Prefill, 1, 0);
+    stalled_full.health.stalled = true;
+    stalled_full.has_capacity = false;
+    bed.prefills = vec![stalled_full, row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    let mut stalled_decode = row(1, Role::Decode, 2, 0);
+    stalled_decode.health.stalled = true;
+    bed.decodes = vec![row(0, Role::Decode, 1, 0), stalled_decode];
+    let mut scratch = Scratch::new();
+    let (facts, pool) = bed.asked();
+    let (decision, placed) = bed.decide_asked_in(&steering, &facts, &pool, &mut scratch);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "has-capacity"),
+        "the full stalled prefill behind open encoder 0 still waits"
+    );
+    assert!(placed.encoders().is_empty());
+    assert_eq!(scratch.shed_over(), None);
+}
+
+#[test]
+fn widened_retry_preserves_terminal_refusals_and_non_liveness_waits() {
+    let steering = engine();
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    let mut stalled_prefill = row(0, Role::Prefill, 1, 0);
+    stalled_prefill.health.stalled = true;
+    bed.prefills = vec![stalled_prefill, row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0), row(1, Role::Decode, 2, 0)];
+    let (facts, _) = bed.asked();
+    let open = Constraints::default();
+    let named = Constraints {
+        places: Some(&[0, 1]),
+        target_worker: Some(1),
+        ..Constraints::default()
+    };
+    let (decision, placed) =
+        decide_under(&bed, &steering, &facts, bed.pools(), [&open, &named, &open]);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "target-worker"),
+        "widened target-worker miss must not replay first-pass liveness pick"
+    );
+    assert!(placed.encoders().is_empty());
+
+    let mut spec = document();
+    spec.profiles
+        .get_mut("prefill")
+        .expect("prefill")
+        .filter
+        .push("has-capacity".into());
+    let capacity = spec.validate().expect("valid");
+    let mut full_healthy = row(1, Role::Prefill, 2, 0);
+    full_healthy.has_capacity = false;
+    bed.prefills = vec![stalled_prefill, full_healthy];
+    let (decision, placed) = bed.decide_with(&capacity);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "has-capacity"),
+        "widened non-liveness capacity wait must not replay first-pass liveness pick"
+    );
+    assert!(placed.encoders().is_empty());
+}
+
+#[test]
+fn restoring_first_pick_reuses_scratch_without_rerunning_pair_decision() {
+    use std::collections::BTreeMap;
+
+    let asked = Arc::new(AtomicU32::new(0));
+    let mut spec = document();
+    let shadow_prefill = spec.profiles.get("prefill").expect("prefill").clone();
+    let shadow_decode = spec.profiles.get("decode").expect("decode").clone();
+    spec.profiles
+        .insert("shadow_prefill".into(), shadow_prefill);
+    spec.profiles.insert("shadow_decode".into(), shadow_decode);
+    spec.bindings[0].shadow = Some(spec::ShadowSpec::Sides(BTreeMap::from([
+        ("prefill".into(), "shadow_prefill".into()),
+        ("decode".into(), "shadow_decode".into()),
+    ])));
+    let shadowed = spec.validate().expect("valid");
+    let mut counted = spec.validate().expect("valid");
+    let decode = counted
+        .profiles()
+        .iter()
+        .position(|profile| profile.name == "decode")
+        .expect("decode profile");
+    own(&mut counted.profiles[decode])
+        .filters
+        .push(Box::new(CountsItsAsks(Arc::clone(&asked))));
+    refold(&mut counted);
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    let mut stalled_prefill = row(0, Role::Prefill, 1, 0);
+    stalled_prefill.health.stalled = true;
+    bed.prefills = vec![stalled_prefill, row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    let mut stalled_decode = row(1, Role::Decode, 2, 0);
+    stalled_decode.health.stalled = true;
+    bed.decodes = vec![row(0, Role::Decode, 1, 0), stalled_decode];
+
+    let mut scratch = Scratch::new();
+    let (facts, pool) = bed.asked();
+    for pass in 0..2 {
+        asked.store(0, Ordering::Relaxed);
+        let (decision, placed) = bed.decide_asked_in(&counted, &facts, &pool, &mut scratch);
+        let pick = decision
+            .pick()
+            .expect("the stalled pair behind open encoder 0 still places");
+        assert_eq!(pair_of(&decision), (0, 0), "pass {pass}");
+        assert_eq!(placed.encoders()[0].position, 0, "pass {pass}");
+        assert_eq!(pick.trace.lifted, LiftedVeto::Liveness, "pass {pass}");
+        assert_eq!(scratch.shed_over(), None, "pass {pass}");
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            6,
+            "pass {pass}: restore must reuse scratch instead of running decide_pair_into a 3rd time"
+        );
+    }
+
+    #[cfg(feature = "in-process")]
+    for pass in 0..2 {
+        let (decision, placed) = bed.decide_asked_in(&shadowed, &facts, &pool, &mut scratch);
+        let pick = decision
+            .pick()
+            .expect("the stalled pair behind open encoder 0 still places");
+        assert_eq!(pair_of(&decision), (0, 0), "shadow pass {pass}");
+        assert_eq!(placed.encoders()[0].position, 0, "shadow pass {pass}");
+        assert!(scratch.sides_shadowed(), "shadow pass {pass}");
+        assert_eq!(scratch.pair_turns(), (None, None), "shadow pass {pass}");
+        let open = Constraints::default();
+        let pools = bed.pools();
+        let checked = scratch
+            .beside_encode_pair((&open, &open), |cx, decode_cx, scratch| {
+                assert_eq!(cx.places, Some(&[0][..]), "shadow pass {pass}");
+                let (at, _) = shadowed
+                    .shadow_found(scratch)
+                    .expect("side shadow binding preserved");
+                let prefill_shadow = shadowed
+                    .shadow_side(
+                        at,
+                        PairSide::Prefill,
+                        &facts,
+                        &pool,
+                        pools,
+                        cx,
+                        decode_cx,
+                        pick,
+                        scratch,
+                        &|_| None,
+                    )
+                    .expect("prefill shadow ran");
+                let decode_shadow = shadowed
+                    .shadow_side(
+                        at,
+                        PairSide::Decode,
+                        &facts,
+                        &pool,
+                        pools,
+                        cx,
+                        decode_cx,
+                        pick,
+                        scratch,
+                        &|_| None,
+                    )
+                    .expect("decode shadow ran");
+                (prefill_shadow, decode_shadow)
+            })
+            .expect("beside_encode_pair kept narrow pass state");
+        let prefill_pick = checked.0.pick().expect("prefill shadow picked");
+        assert_eq!(prefill_pick.targets.first().map(|t| t.position), Some(0));
+        assert_eq!(prefill_pick.trace.lifted, LiftedVeto::Liveness);
+        let decode_pick = checked.1.pick().expect("decode shadow picked");
+        assert_eq!(decode_pick.targets.first().map(|t| t.position), Some(0));
+        assert_eq!(decode_pick.trace.lifted, LiftedVeto::Liveness);
+    }
+    #[cfg(not(feature = "in-process"))]
+    let _ = shadowed;
 }

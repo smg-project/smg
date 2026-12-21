@@ -277,7 +277,14 @@ impl EncoderClasses {
                         self.far_open.push(of.class);
                     }
                 } else if record_overloaded && row.health.overloaded {
+                    if self.overloaded.is_empty() {
+                        self.over.reset(width);
+                        self.far_over.clear();
+                    }
                     self.overloaded.push(at);
+                    if !self.over.insert(of.class) {
+                        self.far_over.push(of.class);
+                    }
                 }
             }
         }
@@ -331,6 +338,16 @@ impl EncoderClasses {
                 self.overloaded[kept] = self.overloaded[from as usize];
             }
             self.overloaded.truncate(self.reached.len());
+            if !self.overloaded.is_empty() {
+                self.over.reset(width);
+                self.far_over.clear();
+                for &at in &self.overloaded {
+                    let class = facts.get(at as usize).map_or(0, |of| of.class);
+                    if !self.over.insert(class) {
+                        self.far_over.push(class);
+                    }
+                }
+            }
         }
         self.open.reset(width);
         self.far_open.clear();
@@ -375,6 +392,25 @@ impl EncoderClasses {
             far_over.sort_unstable();
         }
         any
+    }
+
+    #[inline(always)]
+    pub(super) fn can_widen(&self) -> bool {
+        !self.overloaded.is_empty() && self.over_has_unopened()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn over_has_unopened(&self) -> bool {
+        self.over
+            .words()
+            .iter()
+            .zip(self.open.words())
+            .any(|(&over, &open)| (over & !open) != 0)
+            || self
+                .far_over
+                .iter()
+                .any(|&class| !holds_in(self.open.words(), &self.far_open, class))
     }
 
     #[inline(always)]

@@ -1013,8 +1013,8 @@ pub struct Scratch {
     /// Set by `vetoed::paired` where the pair's `has-capacity` shed came from its liveness tier,
     /// cleared by `Engine::decide_pair_into`; read by the encode pass right behind that call.
     liveness_full: bool,
-    /// Set by `Engine::encode_pair` before `decide_pair_into` when widening to overloaded
-    /// encoders is possible and cleared right after; gates `has_overload_pair` in `vetoed::paired`.
+    /// Set by `Engine::encode_pair` before `decide_pair_into` when an overloaded encoder may open a
+    /// new class and cleared right after; gates `has_overload_pair` in `vetoed::paired`.
     want_overload_pair: bool,
     /// Set by `vetoed::paired` on an early `None` when a pair still stands with overload lifted,
     /// cleared by `Engine::decide_pair_into`; read by the encode pass right behind that call.
