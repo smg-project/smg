@@ -29,6 +29,7 @@ mod leader_terms;
 mod new_leader_full;
 mod order;
 mod pass;
+mod prune;
 mod put_out;
 mod queues;
 mod smallest_first;
@@ -1021,14 +1022,18 @@ fn a_ticket_past_its_longest_wait_leaves_with_a_hint_of_the_range_in_force() {
             ..Pool::with_room(0)
         },
     );
-    assert_eq!(tickets.waited(late, &later, now), Some(30));
-    assert_eq!(tickets.waited(late, &later, now), None, "it left the file");
+    assert_eq!(tickets.waited(late, &later, now), Waited::Hint(30));
+    assert_eq!(
+        tickets.waited(late, &later, now),
+        Waited::Gone,
+        "it left the file"
+    );
 
     later.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, later.pool(), now);
     assert_eq!(
         tickets.waited(turned, &later, now),
-        None,
+        Waited::Gone,
         "its turn came first"
     );
     later.pool().free.set(0);
