@@ -19,7 +19,7 @@ use crate::{
         error::WorkerResult,
     },
     kv_events::stats::KvBatchDisposition,
-    test_support::{no_health_check, Script, ScriptedEngine},
+    test_support::{no_health_check, LoadReaders, Script, ScriptedEngine, WorkerMonitor},
     worker::{ProfileOptions, WorkerLoadResponse, WorkerStatus},
 };
 
@@ -2971,5 +2971,207 @@ async fn restarting_a_shared_loads_rank_keeps_its_connection_and_first_record() 
     );
     assert!(logs_contain("Restarting KV event subscription"));
     assert!(logs_contain("Loads"));
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_streaming_replacement_after_stop_clears_late_pushed_load_on_task_exit() {
+    use std::{future::Future, task::Context};
+
+    struct GatedLoadSink {
+        monitor: Arc<WorkerMonitor>,
+        gate: parking_lot::Mutex<Option<RemoveGate>>,
+    }
+
+    impl PushedLoadSink for GatedLoadSink {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            received_at: Instant,
+        ) {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            Arc::clone(&self.monitor).push_load(worker, dp_rank, record, received_at);
+        }
+
+        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+            self.monitor.stream_connected(worker);
+        }
+    }
+
+    let make_unranked = |engine: &FedEngine, url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connector(Arc::new(engine.clone()))
+                .build(),
+        )
+    };
+
+    for (drop_replace, url) in [
+        (false, "grpc://paused-push-own-await:9000"),
+        (true, "grpc://paused-push-own-drop:9000"),
+    ] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let sink = Arc::new(GatedLoadSink {
+            monitor,
+            gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
+        });
+        let engine = FedEngine::default();
+        let collector = new_collector();
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&sink);
+
+        let first = make_unranked(&engine, url);
+        registry.register(Arc::clone(&first)).expect("register");
+        collector
+            .on_worker_added(&first, SubscriptionKind::Loads)
+            .await;
+        wait_until("own loads stream opens", || {
+            engine.calls() == 1 && engine.open() == 1
+        })
+        .await;
+        let rt = first.runtime_state().expect("runtime");
+
+        engine.send(0, 7);
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("push_load entered")
+            .expect("entered channel");
+
+        let mut stop = std::pin::pin!(collector.stop_worker_stream(&first));
+        {
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                stop.as_mut().poll(&mut cx).is_pending(),
+                "stop waits for draining stream paused in push_load"
+            );
+        }
+        assert!(collector.slot_ids(url).await.1.is_some());
+
+        let second = make_unranked(&engine, url);
+        registry.register_or_replace(Arc::clone(&second));
+        assert!(Arc::ptr_eq(&rt, &second.runtime_state().expect("runtime")));
+
+        if drop_replace {
+            {
+                let mut replace = std::pin::pin!(collector.on_worker_added_without_stream(&second));
+                let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+                let _ = replace.as_mut().poll(&mut cx);
+            }
+            let _ = release_tx.send(());
+        } else {
+            let mut replace = std::pin::pin!(collector.on_worker_added_without_stream(&second));
+            let replace_done = {
+                let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+                replace.as_mut().poll(&mut cx).is_ready()
+            };
+            let _ = release_tx.send(());
+            if !replace_done {
+                replace.await;
+            }
+        }
+        stop.await;
+
+        assert_eq!(collector.slot_ids(url).await, (None, None));
+        assert!(
+            !rt.pushes_load_records(),
+            "drop_replace={drop_replace}: non-streaming replacement must not retain pushed_loads after late in-flight push_load"
+        );
+        collector.stop().await;
+    }
+
+    let base = "grpc://paused-push-shared:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let sink = Arc::new(GatedLoadSink {
+        monitor,
+        gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
+    });
+    let engine = FedEngine::default();
+    let collector = new_collector();
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let ranks = [engine.rank(base, 0), engine.rank(base, 1)];
+    for worker in &ranks {
+        registry.register(Arc::clone(worker)).expect("register");
+        collector
+            .on_worker_added(worker, SubscriptionKind::Loads)
+            .await;
+    }
+    wait_until("shared loads stream opens", || {
+        engine.calls() == 1 && engine.open() == 1
+    })
+    .await;
+    assert_eq!(reach(&collector, ranks[0].url()).await, objects(&ranks));
+    let rt1 = ranks[1].runtime_state().expect("runtime");
+
+    engine.send(1, 9);
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("shared push_load entered")
+        .expect("entered channel");
+
+    let mut stop = std::pin::pin!(collector.stop_worker_stream(&ranks[1]));
+    {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "stop waits for shared loads stream paused in push_load"
+        );
+    }
+    assert!(collector.slot_ids(ranks[0].url()).await.1.is_some());
+
+    let second = engine.rank(base, 1);
+    registry.register_or_replace(Arc::clone(&second));
+    assert!(Arc::ptr_eq(&rt1, &second.runtime_state().expect("runtime")));
+
+    let mut replace = std::pin::pin!(collector.on_worker_added_without_stream(&second));
+    let replace_done = {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        replace.as_mut().poll(&mut cx).is_ready()
+    };
+    let _ = release_tx.send(());
+    if !replace_done {
+        replace.await;
+    }
+    stop.await;
+
+    assert!(
+        !rt1.pushes_load_records(),
+        "shared loads non-streaming replacement must not retain pushed_loads after late in-flight push_load"
+    );
+    wait_until("remaining rank restarts shared loads stream", || {
+        engine.calls() == 2 && engine.open() == 1
+    })
+    .await;
+    assert_eq!(
+        reach(&collector, ranks[0].url()).await,
+        objects([&ranks[0]])
+    );
     collector.stop().await;
 }

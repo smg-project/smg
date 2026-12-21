@@ -1249,8 +1249,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             let filed = handles.key_of(url).map(str::to_owned);
             let Some(key) = filed else {
+                let pending = Self::queue_forget(&mut handles, worker);
                 let _ = worker.runtime_state().inspect(|s| s.forget_load_records());
                 liveness::retire_engine_stall(worker, "load stream disabled");
+                drop(handles);
+                for mut done in pending {
+                    let _ = done.changed().await;
+                }
                 return;
             };
             if handles.holds(&key, worker) {
@@ -1259,6 +1264,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let left = handles.leave(&key, url).map(|m| (url, m));
             let w = Some(Arc::downgrade(worker));
             let settled = Self::settle(&mut handles, &self.start(), &key, left, w);
+            let _ = Self::queue_forget(&mut handles, worker);
             liveness::retire_engine_stall(worker, "load stream disabled");
             (key, settled)
         };
@@ -1266,6 +1272,27 @@ impl<H: KvEventHost> KvEventCollector<H> {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
         }
         self.finish_removal(&key, settled).await;
+    }
+
+    fn queue_forget(handles: &mut Slots<Slot>, w: &Arc<dyn Worker>) -> Vec<watch::Receiver<()>> {
+        let (url, base, mut pending) = (w.url(), w.base_url(), Vec::new());
+        let rank = |e: &str| e == base || url.strip_prefix(e).is_some_and(|r| r.starts_with('@'));
+        let same = |p: &Weak<dyn Worker>| std::ptr::addr_eq(p.as_ptr(), Arc::as_ptr(w));
+        for (key, slot) in handles.iter_mut() {
+            let Slot::Removing(res) = slot else { continue };
+            let hit = [key, res.worker_url.as_str()].contains(&url)
+                || key == base
+                || key.strip_prefix("loads ").is_some_and(rank)
+                || res.forget_loads.iter().any(|(u, _)| u == url)
+                || res.departing.iter().any(|(u, _)| u == url);
+            if hit && res.done.has_changed().is_ok() {
+                if !res.forget_loads.iter().any(|(u, p)| u == url && same(p)) {
+                    res.forget_loads.push((url.to_owned(), Arc::downgrade(w)));
+                }
+                pending.push(res.done.clone());
+            }
+        }
+        pending
     }
 
     /// Ends an active subscription held by `worker` while it remains registered.
