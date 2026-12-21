@@ -1,7 +1,7 @@
 //! Placement reads all load limits; only limits that read sends can hold a queue.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -22,7 +22,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{
+        defer_load_observers, LoadObserverDeferGuard, LoadObserverGuard, WorkerLoadObserver,
+    },
 };
 
 use super::{
@@ -1079,12 +1081,7 @@ impl std::ops::Deref for WorkerLoad {
     }
 }
 
-type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
-
 thread_local! {
-    static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
-    static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
     static IN_FLIGHT_DECREMENT_SUPPRESSED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1111,62 +1108,11 @@ fn in_flight_decrement_suppressed(wake_id: usize) -> bool {
     IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| stack.borrow().contains(&wake_id))
 }
 
-pub(super) struct ObserverDeferGuard;
-
-impl Drop for ObserverDeferGuard {
-    #[inline(always)]
-    fn drop(&mut self) {
-        let should_drain = OBSERVER_DEFER_DEPTH.with(|depth| {
-            let next = depth.get().saturating_sub(1);
-            depth.set(next);
-            next == 0 && OBSERVER_HAS_DEFERRED.with(|has| has.replace(false))
-        });
-        if should_drain {
-            drain_deferred_in_flight_observers();
-        }
-    }
-}
-
 /// Defer this thread's load observers until the outermost guard drops. Open before locks
 /// and [`InFlightTx`] and drop after both. Draining mid-transfer can spin in `in_flight`.
 #[inline(always)]
-pub(super) fn defer_in_flight_observers() -> ObserverDeferGuard {
-    OBSERVER_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-    ObserverDeferGuard
-}
-
-#[inline(always)]
-fn observer_deferred() -> bool {
-    OBSERVER_DEFER_DEPTH.with(|depth| depth.get() != 0)
-}
-
-#[cold]
-#[inline(never)]
-fn defer_in_flight_observer(since: Weak<Since>, wake: Option<InFlightWake>, incremented: bool) {
-    OBSERVER_HAS_DEFERRED.with(|has| has.set(true));
-    DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| queue.borrow_mut().push((since, wake, incremented)));
-}
-
-#[cold]
-#[inline(never)]
-fn drain_deferred_in_flight_observers() {
-    loop {
-        OBSERVER_HAS_DEFERRED.with(|has| has.set(false));
-        let pending = DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| {
-            let mut queue = queue.borrow_mut();
-            if queue.is_empty() {
-                Vec::new()
-            } else {
-                std::mem::take(&mut *queue)
-            }
-        });
-        if pending.is_empty() {
-            return;
-        }
-        for (since, wake, incremented) in pending {
-            run_observer_event(&since, wake.as_ref(), incremented);
-        }
-    }
+pub(super) fn defer_in_flight_observers() -> LoadObserverDeferGuard {
+    defer_load_observers()
 }
 
 fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremented: bool) {
@@ -1531,25 +1477,10 @@ struct InFlightMemberObserver {
 
 impl WorkerLoadObserver for InFlightMemberObserver {
     fn on_load_incremented(&self) {
-        if observer_deferred() {
-            defer_in_flight_observer(self.since.clone(), self.wake.clone(), true);
-            return;
-        }
         run_observer_event(&self.since, self.wake.as_ref(), true);
     }
 
     fn on_load_decremented(&self) {
-        if self
-            .wake
-            .as_ref()
-            .is_some_and(|w| in_flight_decrement_suppressed(w.id))
-        {
-            return;
-        }
-        if observer_deferred() {
-            defer_in_flight_observer(self.since.clone(), self.wake.clone(), false);
-            return;
-        }
         run_observer_event(&self.since, self.wake.as_ref(), false);
     }
 }

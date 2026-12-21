@@ -707,9 +707,9 @@ impl Booking {
         member.went((self.part, left), (part, member.left_of(part, held)));
         if release_in_flight && member.load.live_worker.is_some() {
             member.load.add_unsent(-1);
-            member.rejudged();
+            member.recheck_marks();
         }
-        member.recheck_owner();
+        member.recheck_owner_marks();
         if memberships > 1 {
             beside(member);
         }
@@ -743,7 +743,7 @@ impl Booking {
         if drop_unsent {
             member.load.add_unsent(-1);
         }
-        owner.rejudge_slot();
+        owner.recheck_slot();
         if memberships > 1 || owner.load_limits.generation > generation {
             beside(&owner);
         }
@@ -1620,10 +1620,7 @@ impl Admitted {
                 .filter(|booking| booking.pools & FIRST_POOL != 0)
                 .and_then(|booking| {
                     let member = booking.on[0].clone()?;
-                    member
-                        .load
-                        .live_worker
-                        .is_some()
+                    (target.is_none_or(|t| member.covers(t)) && member.load.live_worker.is_some())
                         .then_some((booking, member))
                 });
             if let Some((booking, member)) = paired {

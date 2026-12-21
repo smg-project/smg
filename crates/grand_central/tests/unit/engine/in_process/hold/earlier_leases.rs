@@ -25,6 +25,7 @@ use crate::engine::{
         tests::{keeping_admitted, lookups},
         SpecHandle,
     },
+    records::worker_id,
     view::WorkerId,
 };
 
@@ -842,6 +843,111 @@ fn a_retained_guard_pairing_whose_observer_drops_the_last_spec_handle_does_not_d
     assert!(
         engine.bookings_of(1).is_none(),
         "gen 1 table collected after drop"
+    );
+}
+
+#[test]
+fn a_retained_guard_pairing_whose_observer_drops_another_placement_on_the_same_shard_does_not_deadlock(
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use parking_lot::Mutex;
+    use smg_worker::runtime::WorkerLoadObserver;
+
+    #[derive(Debug)]
+    struct DropPlacementOnIncrement {
+        other: Mutex<Option<crate::tracking::Placement<'static>>>,
+        ran: Arc<AtomicBool>,
+    }
+    impl WorkerLoadObserver for DropPlacementOnIncrement {
+        fn on_load_incremented(&self) {
+            if let Some(placement) = self.other.lock().take() {
+                drop(placement);
+                self.ran.store(true, Ordering::SeqCst);
+            }
+        }
+        fn on_load_decremented(&self) {}
+    }
+
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let in_flight_spec = |generation: u64| {
+        let ll = json!({ "single": [{ "limit": 20, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let document = holding(stock("round_robin"), generation, ll, 8);
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates")
+    };
+    let plain_spec = |generation: u64| {
+        let mut doc = stock("round_robin");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates")
+    };
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(in_flight_spec(1))));
+    let list = pool(1);
+    let worker = Arc::clone(&list[0]);
+    let members = PublishedList::new(list);
+    let place = || {
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+            .map(crate::tracking::Placement::kept)
+    };
+
+    let mut by_shard: [Option<crate::tracking::Placement<'static>>; 16] =
+        std::array::from_fn(|_| None);
+    let (first, second) = loop {
+        let mut placement = place().expect("room");
+        let seed = placement
+            .lease_mut()
+            .expect("leased")
+            .decision()
+            .trace()
+            .seed;
+        let shard = usize::try_from(seed % 16).unwrap_or(0);
+        if let Some(earlier) = by_shard[shard].take() {
+            break (earlier, placement);
+        }
+        by_shard[shard] = Some(placement);
+    };
+    drop(by_shard);
+
+    engine
+        .apply(plain_spec(2))
+        .expect("reloads without admission");
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let _observer = worker
+        .runtime_state()
+        .expect("worker runtime")
+        .register_load_observer(Arc::new(DropPlacementOnIncrement {
+            other: Mutex::new(Some(second)),
+            ran: Arc::clone(&ran),
+        }));
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let pairing = thread::spawn(move || {
+        let ahead = first.guard_ahead(None);
+        done_tx
+            .send((ran.load(Ordering::SeqCst), worker.load()))
+            .expect("test waits for pairing");
+        drop((ahead, first));
+    });
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(2)),
+        Ok((true, 1)),
+        "pairing a retained booking must defer worker observers past shard unlock and transfer"
+    );
+    pairing.join().expect("pairing thread");
+    engine.apply(in_flight_spec(3)).expect("restores admission");
+    drop(place().expect("gen 3 sees clean slot after both gen 1 placements ended"));
+    assert_eq!(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .in_flight_of((worker_id(members.workers()[0].as_ref()), 0)),
+        vec![0]
     );
 }
 

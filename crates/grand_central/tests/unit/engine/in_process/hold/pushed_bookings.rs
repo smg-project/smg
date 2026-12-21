@@ -1199,3 +1199,185 @@ async fn a_captured_dispatch_conversion_wakes_a_ticket_after_a_concurrent_comple
     drop(c);
     assert_eq!(record_count(engine), 0);
 }
+
+#[test]
+fn overlapping_cross_reload_dispatch_conversion_does_not_falsely_mark_worker() {
+    struct RunBeforeConvert<F> {
+        key: BookingKey,
+        on_book: Cell<Option<F>>,
+    }
+    impl<F: FnOnce()> IssuingStated for RunBeforeConvert<F> {
+        fn holding(&self) -> u32 {
+            0
+        }
+        fn booked(&self) -> Option<BookingKey> {
+            if let Some(run) = self.on_book.take() {
+                run();
+            }
+            Some(self.key)
+        }
+    }
+
+    let reopen_spec = |generation: u64| {
+        let limits = json!({
+            "single": [{
+                "limit": 3,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "sent.requests" }],
+            }]
+        });
+        holding(stock("round_robin"), generation, limits, 8)
+    };
+    let engine = hosted(&reopen_spec(1));
+    let members = PublishedList::new(pool(1));
+    let mut a = place_now(engine, &members).expect("A books 1/3 under gen 1");
+
+    engine
+        .apply(validated(&reopen_spec(2)))
+        .expect("applies gen 2 at limit 3 with 50% reopen");
+    let mut asks = Asks::of(stated(), Some(&members));
+    asks.request.facts.priority = -100;
+    let outcome_b = decided(engine, &asks);
+    let lease_b = outcome_b.lease.expect("B lease").lease;
+    let target_b = *outcome_b
+        .decision
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("B target");
+    let key_b = (
+        lease_b.generation,
+        booked::booked(&outcome_b.decision, &lease_b).expect("B booking key"),
+    );
+    let gen2 = engine.in_force();
+
+    let stated_b = RunBeforeConvert {
+        key: key_b,
+        on_book: Cell::new(Some(|| {
+            a.sent(Side::Single);
+        })),
+    };
+    gen2.spec
+        .engine()
+        .dispatched_held(&lease_b, &target_b, Side::Single, 0, || true, stated_b);
+
+    let c = place_now(engine, &members).expect(
+        "overlapping pending conversion must not falsely mark worker at 3/3 and strand it above 50%",
+    );
+    let Err(Unplaced::Held(full)) = place_now(engine, &members).map(|_| ()) else {
+        panic!("3/3 fills the worker limit");
+    };
+    engine.give_up(full, ReleaseReason::Abandoned);
+
+    let done = Outcome {
+        served: target_b.id,
+        ..Outcome::reported(200, TransportClass::Ok)
+    };
+    a.ended(Side::Single, done);
+    let lent_b = HeldDecision {
+        decision: &outcome_b.decision,
+        lease: &lease_b,
+        index: 0,
+        target: &target_b,
+        decode: HeldDecode {
+            session: lease_b.session,
+            tokens: lease_b.tokens,
+            chars: lease_b.chars,
+            bytes: lease_b.bytes,
+            chosen: false,
+        },
+    };
+    engine.told_in_line(&gen2, &lent_b, Said::Completed(done));
+    drop((a, c));
+    assert_eq!(record_count(engine), 0);
+}
+
+#[tokio::test]
+async fn a_retained_booking_taken_on_an_alternate_worker_keeps_the_booked_worker_closed_at_limit() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let passthrough_in_flight = |generation: u64, limit: u32| {
+        let limits =
+            json!({ "single": [{ "limit": limit, "metrics": [{ "name": "sent.in_flight" }] }] });
+        let doc = holding(stock("passthrough"), generation, limits, 8);
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates")
+    };
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(passthrough_in_flight(1, 1))));
+    let list = pool(2);
+    let (worker_a, worker_b) = (Arc::clone(&list[0]), Arc::clone(&list[1]));
+    let a_and_b = PublishedList::new(Arc::from([Arc::clone(&worker_a), Arc::clone(&worker_b)]));
+    let only_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+
+    drop(place_now(engine, &a_and_b).expect("warmup staffs A and B"));
+
+    let flip_a = Arc::clone(&worker_a);
+    at_the_in_flight_read(move || {
+        flip_a.set_status(WorkerStatus::NotReady);
+    });
+    let mut placed = place_now(engine, &a_and_b).expect("falls back to alternate B");
+    worker_a.set_status(WorkerStatus::Ready);
+    assert_eq!(
+        placed.worker.url(),
+        worker_b.url(),
+        "walk must select alternate worker B"
+    );
+    let booked_first = placed
+        .lease_mut()
+        .expect("leased")
+        .decision()
+        .pick()
+        .and_then(|pick| pick.targets.first())
+        .expect("booked target")
+        .id;
+    assert_eq!(
+        booked_first,
+        worker_id(worker_a.as_ref()),
+        "booking must stand on worker A"
+    );
+
+    engine
+        .apply(AppliedSpec::validate_in(&plain_spec(2), &catalog, &[]).expect("validates"))
+        .expect("disables sent.in_flight in gen 2");
+    let ahead = placed.guard_ahead(None);
+    assert_eq!((worker_a.load(), worker_b.load()), (0, 1));
+
+    engine
+        .apply(passthrough_in_flight(3, 1))
+        .expect("restores sent.in_flight at limit 1 in gen 3");
+    let closed_before_drop = match place_now(engine, &only_a) {
+        Ok(warmup) => {
+            drop(warmup);
+            false
+        }
+        Err(Unplaced::Held(ticket)) => {
+            engine.give_up(ticket, ReleaseReason::Abandoned);
+            true
+        }
+        Err(other) => panic!("unexpected result staffing A: {other:?}"),
+    };
+
+    drop(ahead);
+    let Err(Unplaced::Held(ticket)) = place_now(engine, &only_a).map(|_| ()) else {
+        panic!("booked worker A must stay closed at limit 1 after alternate B's ahead guard drops");
+    };
+    assert!(
+        closed_before_drop,
+        "booked worker A must stay closed while alternate B's ahead guard is held"
+    );
+    let mut turn = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    drop(placed);
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let after = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..request(-100, 0, None, WorkerLists::Single(only_a.lent()))
+        })
+        .expect("woken ticket places on A after A's booking releases");
+    drop(after);
+    assert_eq!((worker_a.load(), worker_b.load()), (0, 0));
+    assert_eq!(record_count(engine), 0);
+}

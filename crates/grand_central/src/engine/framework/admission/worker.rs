@@ -485,32 +485,56 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    fn rejudge_owner(&self) {
+    fn rejudge_owner(&self, allow_new_marks: bool) {
         if let Some(owner) = self.owner_slow() {
-            owner.rejudged();
+            owner.stabilize(true, allow_new_marks);
         }
     }
 
     #[inline(always)]
     pub(super) fn recheck_owner(&self) {
         if self.load.generation.load(SeqCst) != self.load_limits.generation {
-            self.rejudge_owner();
+            self.rejudge_owner(true);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn recheck_owner_marks(&self) {
+        if self.load.generation.load(SeqCst) != self.load_limits.generation {
+            self.rejudge_owner(false);
         }
     }
 
     pub(super) fn rejudge_slot(&self) {
+        self.rejudge_slot_with(true);
+    }
+
+    pub(super) fn recheck_slot(&self) {
+        self.rejudge_slot_with(false);
+    }
+
+    fn rejudge_slot_with(&self, allow_new_marks: bool) {
         if self.owns_slot() {
-            self.rejudged();
-            self.recheck_owner();
+            self.stabilize(true, allow_new_marks);
+            if self.load.generation.load(SeqCst) != self.load_limits.generation {
+                self.rejudge_owner(allow_new_marks);
+            }
         } else if let Some(owner) = self.owner_slow() {
-            owner.rejudged();
-            owner.recheck_owner();
+            owner.stabilize(true, allow_new_marks);
+            if owner.load.generation.load(SeqCst) != owner.load_limits.generation {
+                owner.rejudge_owner(allow_new_marks);
+            }
         }
     }
 
-    pub(super) fn memberships(&self, (worker, rank): (WorkerId, u16)) -> usize {
+    #[inline(always)]
+    pub(super) fn covers(&self, (worker, rank): (WorkerId, u16)) -> bool {
         let (id, first, ranks) = self.worker;
-        if id == worker && rank >= first && rank - first < ranks {
+        id == worker && rank >= first && rank - first < ranks
+    }
+
+    pub(super) fn memberships(&self, target: (WorkerId, u16)) -> usize {
+        if self.covers(target) {
             self.memberships.load(SeqCst)
         } else {
             0
@@ -675,7 +699,7 @@ impl Since {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false);
+                return self.stabilize(false, true);
             }
         }
         false
@@ -689,12 +713,12 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn crossed(&self) -> u64 {
-        self.crossed_with_pending(None)
+        self.crossed_with_pending(None, u64::MAX)
     }
 
     #[cold]
     #[inline(never)]
-    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
+    fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>, mask: u64) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut marks = 0;
@@ -710,8 +734,11 @@ impl Since {
             super::tests::run_the_crossing_step();
             let (held, added) = rule.live(&self.load, turn, held, stated);
             for level in 0..entries.levels() {
-                if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
-                    marks |= over_bit(at, level);
+                let bit = over_bit(at, level);
+                if mask & bit != 0
+                    && load_limits.reaches(rule.marks(entries, level, cap).0, held, added)
+                {
+                    marks |= bit;
                 }
             }
         }
@@ -746,7 +773,13 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilize(true)
+        self.stabilize(true, true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn recheck_marks(&self) -> bool {
+        self.stabilize(true, false)
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
@@ -757,11 +790,11 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false);
+        let cleared = self.stabilize(false, true);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false);
+            return self.stabilize(false, true);
         }
         if cleared {
             return true;
@@ -777,13 +810,13 @@ impl Since {
     /// marks (revalidated on live `sent.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
+    fn stabilize(&self, notify_resized: bool, allow_new_marks: bool) -> bool {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, &mut pending);
+            let step = self.rejudged_step(notify, allow_new_marks, &mut pending);
             notify = false;
             if step.deferred {
                 break;
@@ -793,7 +826,12 @@ impl Since {
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
             {
-                recrossed = self.crossed_with_pending(Some(&mut pending));
+                let mask = if allow_new_marks {
+                    u64::MAX
+                } else {
+                    step.cleared
+                };
+                recrossed = self.crossed_with_pending(Some(&mut pending), mask);
                 net_cleared &= !recrossed;
             }
             if !live || (recrossed == 0 && step.added == 0) {
@@ -809,7 +847,12 @@ impl Since {
         false
     }
 
-    fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
+    fn rejudged_step(
+        &self,
+        notify_resized: bool,
+        allow_new_marks: bool,
+        pending: &mut PendingFree<'_>,
+    ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
@@ -828,8 +871,11 @@ impl Since {
                 continue;
             }
             let mut next = was;
-            let rules = load_limits.readings(&self.load);
-            for (at, (rule, stated)) in rules.enumerate() {
+            let rules = load_limits
+                .readings(&self.load)
+                .enumerate()
+                .take_while(|_| allow_new_marks || was & OVER_MASK != 0);
+            for (at, (rule, stated)) in rules {
                 let counts = was & uncounted_bit(at) == 0;
                 if rule.pool != self.pool || !rule.reads_sends() || !counts {
                     continue;
@@ -842,7 +888,7 @@ impl Since {
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
-                        load_limits.reaches(over, held, added)
+                        allow_new_marks && load_limits.reaches(over, held, added)
                     };
                     if overloaded {
                         next |= bit;
