@@ -765,7 +765,7 @@ async fn encode_non_sized_and_sized_unwind_after_admit_preserves_paid() {
 #[tokio::test]
 async fn single_estimated_cached_unwind_after_admit_does_not_double_untrue_or_charge() {
     let load_limits = json!({
-        "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }]
+        "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
     });
     let mut doc = holding(stock("cache_aware"), 1, load_limits, 4);
     for profile in doc.profiles.values_mut() {

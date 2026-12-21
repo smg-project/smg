@@ -2,13 +2,15 @@
 //! formula writes only after it reproduces them for all 768 bytes.
 #![cfg_attr(target_arch = "aarch64", allow(unsafe_code))]
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use formula::Bf16Formula;
 #[cfg(all(
     target_arch = "x86_64",
     not(all(target_feature = "avx2", target_feature = "f16c"))
 ))]
 pub(crate) use formula::F16Formula;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use formula::{Bf16Formula, F32Formula};
+pub(crate) use formula::F32Formula;
 
 #[cfg(target_arch = "x86_64")]
 use self::avx2 as vector;
@@ -70,6 +72,36 @@ pub(crate) fn write_f32(
     }
     let _ = norm;
     write_u32(dst, src, block, tables);
+}
+
+/// Resolves a validated [`F16Formula`] against `tables` when [`crate::encoder_inputs::f16c_kernel_runs`] holds.
+pub(crate) fn f16_formula_for_tables(
+    norm: &PixelNorm,
+    tables: &[[u16; 256]; 3],
+) -> Option<F16Formula> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    {
+        F16Formula::check(norm, tables, crate::encoder_inputs::f16c_kernel_runs())
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )))]
+    {
+        let _ = (norm, tables);
+        None
+    }
+}
+
+/// [`write_u16`] for `float16` using a pre-validated [`F16Formula`].
+pub(crate) fn write_f16_formula(dst: &mut [u8], src: &[u8], block: usize, formula: F16Formula) {
+    debug_assert_eq!(dst.len(), src.len() * 2);
+    for ((dst, src), channel) in channel_blocks(dst, src, block, 2).zip((0..3).cycle()) {
+        formula.write_run(dst, src, channel);
+    }
 }
 
 #[cfg_attr(
@@ -178,6 +210,14 @@ impl WireWriter {
         match self {
             Self::Half { .. } => 2,
             Self::Single { .. } => 4,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn pad_half(&self) -> [[u8; 2]; 3] {
+        match self {
+            Self::Half { tables, .. } => [0, 1, 2].map(|c| tables[c][0].to_le_bytes()),
+            Self::Single { .. } => [[0; 2]; 3],
         }
     }
 
@@ -482,6 +522,36 @@ impl StripWriter for F16Formula {
     }
 }
 
+impl StripWriter for F32Formula {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        4
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        self.write(dst, src, channel);
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _ = (dst, src, channel);
+            match *self {}
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum F32Formula {}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+impl F32Formula {
+    #[inline]
+    pub(crate) fn for_table(_: &PixelNorm, _: &[[f32; 256]; 3]) -> Option<Self> {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct F16FormulaVerdict(Option<F16Formula>);
 
@@ -728,6 +798,18 @@ impl F32PatchFormula {
             return ok.then_some(formula);
         }
         None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn pad(&self) -> [[u8; 4]; 3] {
+        self.pad
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline(always)]
+    pub(crate) fn pad(&self) -> [[u8; 4]; 3] {
+        match *self {}
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1253,7 +1335,7 @@ mod formula {
     }
 
     /// `(byte * scale - offset) / divisor` in `f32` on the vector unit.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     pub(crate) struct F32Formula {
         scale: f32,
         offset: [f32; 3],
@@ -1261,6 +1343,21 @@ mod formula {
     }
 
     impl F32Formula {
+        /// Verifies all 768 table words after finite and non-zero-divisor checks;
+        /// deliberately x86-64-only (not measured on NEON).
+        pub(crate) fn for_table(norm: &PixelNorm, table: &[[f32; 256]; 3]) -> Option<Self> {
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (norm, table);
+            #[cfg(target_arch = "x86_64")]
+            if norm.scale.is_finite()
+                && norm.offset.iter().all(|v| v.is_finite())
+                && norm.divisor.iter().all(|&d| d.is_finite() && d != 0.0)
+            {
+                return Self::reproducing(norm, &table.map(|c| c.map(f32::to_bits)));
+            }
+            None
+        }
+
         pub(crate) fn reproducing(norm: &PixelNorm, tables: &[[u32; 256]; 3]) -> Option<Self> {
             if !vector::detected() {
                 return None;
@@ -3105,10 +3202,18 @@ mod avx2 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use crate::test_support::lcg_bytes;
+
+    pub(crate) fn f16_oracle(input: &crate::encoder_inputs::EncoderInput) -> Vec<u8> {
+        input
+            .as_f32()
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect()
+    }
 
     #[test]
     fn every_byte_of_every_channel_maps_through_its_table() {
@@ -5102,11 +5207,13 @@ mod tests {
             ("q3_new", &q3_new as &dyn VisionPreProcessor),
             ("q3_def", &q3_def),
         ] {
-            let want = proc
-                .preprocess(&[&img])
-                .unwrap()
-                .encoder_input
-                .write_as(EncoderDtype::Float16);
+            let two_pass = proc.preprocess(&[&img]).unwrap().encoder_input;
+            let want = f16_oracle(&two_pass);
+            assert_eq!(
+                two_pass.write_as(EncoderDtype::Float16),
+                want,
+                "{name} two-pass write_as"
+            );
             let got = proc
                 .preprocess_wire(&[&img], EncoderDtype::Float16)
                 .unwrap()
@@ -5156,11 +5263,13 @@ mod tests {
             assert_eq!(got_bf16, want_bf16, "{name} bf16 bytes");
             assert_eq!(f16_formula_probe::count() - b_bf16, 0, "{name} bf16 hits");
 
-            let want_f16 = proc
-                .preprocess(&[&img])
-                .unwrap()
-                .encoder_input
-                .write_as(EncoderDtype::Float16);
+            let two_pass_f16 = proc.preprocess(&[&img]).unwrap().encoder_input;
+            let want_f16 = f16_oracle(&two_pass_f16);
+            assert_eq!(
+                two_pass_f16.write_as(EncoderDtype::Float16),
+                want_f16,
+                "{name} two-pass f16 write_as"
+            );
             for rep in 0..2 {
                 let b0 = f16_formula_probe::count();
                 let got = proc
@@ -5184,7 +5293,7 @@ mod tests {
         );
     }
 
-    pub(super) mod f16_formula_probe {
+    pub(crate) mod f16_formula_probe {
         use std::cell::Cell;
 
         #[cfg(all(
@@ -5207,7 +5316,7 @@ mod tests {
             CALLS.with(|c| c.set(c.get() + 1));
         }
 
-        pub(super) fn count() -> usize {
+        pub(crate) fn count() -> usize {
             #[cfg(all(
                 target_arch = "x86_64",
                 not(all(target_feature = "avx2", target_feature = "f16c"))

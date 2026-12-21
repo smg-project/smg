@@ -779,11 +779,11 @@ fn header_matched_sampled_sessions_and_mixed_target_specs_use_direct_takers() {
     );
 
     let sessions_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier","x-talk"]},
+        "view":{"headers":["x-tier","x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
           "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
           {"match":{"model":"*"},"profile":"base","sessions":"sticky"}]}"#;
@@ -1108,11 +1108,11 @@ fn header_matched_session_first_decision_keeps_full_budget() {
             })
             .expect("free picker name");
         let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{"headers":["x-tier","x-talk"]},
+            "view":{"headers":["x-tier","x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
             "profiles":{
               "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"counting"},
               "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"counting"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"}},
+            "sessions":{"sticky":{}},
             "bindings":[
               {"match":{"model":"plain-model"},"profile":"base"},
               {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
@@ -1602,11 +1602,11 @@ fn direct_short_path_defers_scanning_custom_picker_before_invoking_it() {
         .expect("free picker name");
 
     let spec_json = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier","x-talk"]},
+        "view":{"headers":["x-tier","x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"scanning"},
           "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"scanning"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold","sessions":"sticky"},
           {"match":{"model":"*"},"profile":"base","sessions":"sticky"}]}"#;

@@ -777,6 +777,102 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
     );
 }
 
+/// Reload rebuilds a profile when its factory changes `match_threshold` for unchanged profile text.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_whose_scorer_changes_match_threshold_is_built_new() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    #[derive(Debug)]
+    struct Thresholded(f32);
+    impl Lifecycle for Thresholded {}
+    impl Scorer for Thresholded {
+        fn name(&self) -> &'static str {
+            "thresholded"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                affinity: true,
+                ..Needs::default()
+            }
+        }
+
+        fn match_threshold(&self) -> Option<f32> {
+            Some(self.0)
+        }
+    }
+
+    let threshold = Arc::new(AtomicU32::new(0.3_f32.to_bits()));
+    let reads = Arc::clone(&threshold);
+    let mut own = StageRegistry::builtin();
+    own.scorer("thresholded", move || {
+        Box::new(Thresholded(f32::from_bits(reads.load(Relaxed))))
+    })
+    .expect("a free name");
+    let document = doc(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["thresholded"],"pick":"best"},"q":{"score":["least-load"],"pick":"best"}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"*"},"profile":"q"}]}"#,
+    );
+    let validated = || AppliedSpec::validate_in(&document, &own, &[]);
+    let standing = validated().expect("a valid document");
+    threshold.store(0.8_f32.to_bits(), Relaxed);
+    let mut next = validated().expect("a valid document");
+    next.keep_from(&standing);
+    assert_eq!(
+        kept(&next, &standing),
+        ([false, true, false], true),
+        "changed match_threshold must rebuild `p` instead of retaining the old scorer"
+    );
+    let mut third = validated().expect("a valid document");
+    third.keep_from(&next);
+    assert_eq!(
+        kept(&third, &next),
+        ([true, true, false], true),
+        "unchanged match_threshold keeps `p`"
+    );
+}
+
+/// A document none of whose profiles reads affinity keeps no match threshold: its list is empty.
+/// The perf table's `spec-validate` cell counts that the build allocates nothing for it. A later
+/// document that adds a profile that reads affinity keeps the profiles that stand unchanged: a
+/// profile with no threshold kept reads as one that reads none.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_none_of_whose_profiles_reads_affinity_keeps_no_threshold() {
+    let standing = AppliedSpec::validate(&doc(KEPT)).expect("a valid document");
+    assert!(standing.engine().selection_thresholds().is_empty());
+    let with_reader = KEPT
+        .replace(
+            r#""r":{"pick":"random"}"#,
+            r#""r":{"pick":"random"},"s":{"score":["prefix-affinity"],"pick":"best"}"#,
+        )
+        .replace(
+            r#"{"match":{"model":"*"},"profile":"r"}"#,
+            r#"{"match":{"model":"o"},"profile":"s"},{"match":{"model":"*"},"profile":"r"}"#,
+        );
+    let mut next = AppliedSpec::validate(&doc(&with_reader)).expect("a valid document");
+    let thresholds = next.engine().selection_thresholds();
+    assert_eq!(thresholds.len(), next.engine().profiles().len());
+    let stated = thresholds.iter().filter(|own| **own >= 0.0).count();
+    assert_eq!(
+        stated, 1,
+        "the one profile that reads affinity states its threshold"
+    );
+    next.keep_from(&standing);
+    assert_eq!(kept(&next, &standing), ([true; 3], true));
+}
+
 /// The engine caches `takes_turns` at build time. It must agree with the picker in use.
 #[cfg(feature = "in-process")]
 #[test]
@@ -1136,19 +1232,19 @@ fn the_applied_document_answers_a_bindings_key_sources() {
     assert!(key.reads_rid());
 
     let ruled = applied(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"],"routing_key":{"sources":[{"header":"x-tenant-session"},{"header":"x-session-id"}]}},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{}},"bindings":[
                 {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                 {"profile":"p"}]}"#,
     );
     let rule = ruled
         .key_sources_for("code/a", Phase::Single)
-        .expect("the rule's headers");
+        .expect("the view's headers");
     assert_eq!(
         rule.headers().collect::<Vec<_>>(),
         ["x-tenant-session", "x-session-id"]
     );
     assert!(!rule.reads_rid());
-    assert_eq!(ruled.key_sources_for("other", Phase::Single), None);
+    assert_eq!(ruled.key_sources_for("other", Phase::Single), Some(rule));
     let derived = rule
         .derive(|name| (name == "x-session-id").then_some(&b"s-1"[..]), None)
         .expect("a key");
@@ -1201,65 +1297,78 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     let of_code = plain.key_sources_for("code/a", Phase::Single);
     assert_eq!(headers(of_code), Some(vec!["x-smg-routing-key"]));
 
-    let sized = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"sessions":{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}},"bindings":[
-                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":"talk"},
-                {"match":{"model":"code/*"},"profile":"p","sessions":"chat"},
-                {"profile":"p"}]}"#,
-    );
-    let refused = AppliedSpec::validate(&sized).err();
-    let at = refused.as_ref().map(ToString::to_string);
-    assert!(
-        matches!(refused, Some(SpecError::NotAlikeInBuild { other: 0, .. })),
-        "{at:?}"
-    );
-    let by_binding = StageRegistry::builtin().keying_by_binding();
-    let sized = AppliedSpec::validate_in(&sized, &by_binding, &[]);
-    let sized = sized.expect("the document validates over the word");
-    let of_model = |model| sized.key_sources_for(model, Phase::Single);
-    let of_request = |model, tokens| sized.key_sources_of(&facts(model, Phase::Single, tokens));
-    assert_eq!(of_model("code/a"), None, "no one binding answers");
-    assert_eq!(headers(of_request("code/a", 8)), Some(vec!["x-talk"]));
-    assert_eq!(headers(of_request("code/a", 7)), Some(vec!["x-chat"]));
-    assert_eq!(of_model("other"), None);
-    assert_eq!(of_request("other", 8), None);
-
-    let pair = [Phase::Prefill, Phase::Decode];
-    let three = [Phase::Encode, Phase::Prefill, Phase::Decode];
-    let plans = [
-        ("pd-pair", r#"{"prefill":"p","decode":"p"}"#, &pair[..]),
-        (
-            "epd",
-            r#"{"encode":"p","prefill":"p","decode":"p"}"#,
-            &three[..],
-        ),
-    ];
-    for (plan, sides, phases) in plans {
-        let keyed = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},
-                "sessions":{{"talk":{{"sticky_header":"x-talk"}},"chat":{{"sticky_header":"x-chat"}}}},"bindings":[
-                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profile":{sides},
-                 "sessions":"talk"}},
-                {{"match":{{"model":"code/*"}},"plan":"{plan}","profile":{sides},
-                 "sessions":"chat"}}]}}"#
-        ));
-        let refused = AppliedSpec::validate(&keyed).err();
-        assert_eq!(
-            refused,
-            Some(SpecError::NotAlikeInBuild {
-                path: "bindings[1].sessions".to_owned(),
-                what: "a sessions key chosen by a fact of the request",
-                other: 0,
-            }),
-            "{plan}"
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        let by_binding = StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding();
+        let sized = doc(
+            r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},"profiles":{"p":{"pick":"best"}},"sessions":{"talk":{"issue_session_id":true},"chat":{}},"bindings":[
+                    {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":"talk"},
+                    {"match":{"model":"code/*"},"profile":"p","sessions":"chat"},
+                    {"profile":"p"}]}"#,
         );
-        let keyed = AppliedSpec::validate_in(&keyed, &by_binding, &[]);
-        let keyed = keyed.expect("the document validates over the word");
-        for &phase in phases {
-            let of_request = |tokens| keyed.key_sources_of(&facts("code/a", phase, tokens));
-            let at = format!("{plan} {phase:?}");
-            assert_eq!(headers(of_request(8)), Some(vec!["x-talk"]), "{at}");
-            assert_eq!(headers(of_request(7)), Some(vec!["x-chat"]), "{at}");
+        let refused = AppliedSpec::validate_in(&sized, &issuing, &[]).err();
+        let at = refused.as_ref().map(ToString::to_string);
+        assert!(
+            matches!(refused, Some(SpecError::NotAlikeInBuild { other: 0, .. })),
+            "{at:?}"
+        );
+        let sized = AppliedSpec::validate_in(&sized, &by_binding, &[]);
+        let sized = sized.expect("the document validates over the word");
+        let of_model = |model| sized.key_sources_for(model, Phase::Single);
+        let of_request = |model, tokens| sized.key_sources_of(&facts(model, Phase::Single, tokens));
+        assert_eq!(of_model("code/a"), None, "no one binding answers");
+        assert_eq!(
+            of_request("code/a", 8).and_then(KeySources::issues),
+            Some("x-talk")
+        );
+        assert_eq!(of_request("code/a", 7).and_then(KeySources::issues), None);
+        assert_eq!(headers(of_model("other")), Some(vec!["x-talk"]));
+        assert_eq!(headers(of_request("other", 8)), Some(vec!["x-talk"]));
+
+        let pair = [Phase::Prefill, Phase::Decode];
+        let three = [Phase::Encode, Phase::Prefill, Phase::Decode];
+        let plans = [
+            ("pd-pair", r#"{"prefill":"p","decode":"p"}"#, &pair[..]),
+            (
+                "epd",
+                r#"{"encode":"p","prefill":"p","decode":"p"}"#,
+                &three[..],
+            ),
+        ];
+        for (plan, sides, phases) in plans {
+            let keyed = doc(&format!(
+                r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"],"routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},"profiles":{{"p":{{"pick":"best"}}}},
+                    "sessions":{{"talk":{{"issue_session_id":true}},"chat":{{}}}},"bindings":[
+                    {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profile":{sides},
+                     "sessions":"talk"}},
+                    {{"match":{{"model":"code/*"}},"plan":"{plan}","profile":{sides},
+                     "sessions":"chat"}}]}}"#
+            ));
+            let refused = AppliedSpec::validate_in(&keyed, &issuing, &[]).err();
+            assert_eq!(
+                refused,
+                Some(SpecError::NotAlikeInBuild {
+                    path: "bindings[1].sessions".to_owned(),
+                    what: "a sessions key chosen by a fact of the request",
+                    other: 0,
+                }),
+                "{plan}"
+            );
+            let keyed = AppliedSpec::validate_in(&keyed, &by_binding, &[]);
+            let keyed = keyed.expect("the document validates over the word");
+            for &phase in phases {
+                let of_request = |tokens| keyed.key_sources_of(&facts("code/a", phase, tokens));
+                let at = format!("{plan} {phase:?}");
+                assert_eq!(
+                    of_request(8).and_then(KeySources::issues),
+                    Some("x-talk"),
+                    "{at}"
+                );
+                assert_eq!(of_request(7).and_then(KeySources::issues), None, "{at}");
+            }
         }
     }
 }
@@ -1267,7 +1376,7 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
 #[test]
 fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
     const TALK: &str = r#","sessions":"sticky""#;
-    const RULE: &str = r#""sticky":{"sticky_header":"x-talk"}"#;
+    const RULE: &str = r#""sticky":{}"#;
     fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
         sources.map(|sources| sources.headers().collect())
     }
@@ -1278,16 +1387,17 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
         prompt_tokens: tokens,
         ..Default::default()
     };
-    let spec = |long: &str, rest: &str, rules: &str| {
+    let spec = |key: &str, long: &str, rest: &str, rules: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]{key}}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
                 {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"profile":"p"{long}}},
                 {{"match":{{"model":"code/*"}},"profile":"p"{rest}}},
                 {{"profile":"p"}}]}}"#
         ))
     };
+    let rk = r#","routing_key":{"sources":[{"header":"x-talk"}]}"#;
     let one =
-        AppliedSpec::validate(&spec(TALK, TALK, RULE)).expect("the stock table takes one key");
+        AppliedSpec::validate(&spec(rk, TALK, TALK, RULE)).expect("the stock table takes one key");
     for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
         let by_model = one.key_sources_for("code/a", phase);
         assert_eq!(headers(by_model), Some(vec!["x-talk"]), "{phase:?}");
@@ -1296,26 +1406,40 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
             assert_eq!(by_request, by_model, "{phase:?} {tokens}");
         }
     }
-    assert_eq!(one.key_sources_for("other", Phase::Single), None);
-
-    let alone = spec(TALK, "", RULE);
-    let refused = AppliedSpec::validate(&alone).err();
-    let at = refused.as_ref().map(ToString::to_string);
-    let rule = concat!(
-        "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
-        "this build: it differs from that of bindings[0], which takes requests of the ",
-        "same model"
+    assert_eq!(
+        headers(one.key_sources_for("other", Phase::Single)),
+        Some(vec!["x-talk"])
     );
-    assert_eq!(at.as_deref(), Some(rule));
-    let by_binding = StageRegistry::builtin().keying_by_binding();
-    let alone = AppliedSpec::validate_in(&alone, &by_binding, &[]);
-    let alone = alone.expect("the document validates over the word");
-    assert_eq!(alone.key_sources_for("code/a", Phase::Single), None);
-    let long = alone.key_sources_of(&facts(Phase::Single, 8));
-    assert_eq!(headers(long), Some(vec!["x-talk"]));
-    assert_eq!(alone.key_sources_of(&facts(Phase::Single, 7)), None);
 
-    let none = AppliedSpec::validate(&spec("", "", "")).expect("no rule, as before");
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        let by_binding = StageRegistry::builtin()
+            .issuing_session_ids()
+            .keying_by_binding();
+        let alone = spec(rk, TALK, "", r#""sticky":{"issue_session_id":true}"#);
+        let refused = AppliedSpec::validate_in(&alone, &issuing, &[]).err();
+        let at = refused.as_ref().map(ToString::to_string);
+        let rule = concat!(
+            "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
+            "this build: it differs from that of bindings[0], which takes requests of the ",
+            "same model"
+        );
+        assert_eq!(at.as_deref(), Some(rule));
+        let alone = AppliedSpec::validate_in(&alone, &by_binding, &[]);
+        let alone = alone.expect("the document validates over the word");
+        assert_eq!(alone.key_sources_for("code/a", Phase::Single), None);
+        let long = alone.key_sources_of(&facts(Phase::Single, 8));
+        assert_eq!(long.and_then(KeySources::issues), Some("x-talk"));
+        assert_eq!(
+            alone
+                .key_sources_of(&facts(Phase::Single, 7))
+                .and_then(KeySources::issues),
+            None
+        );
+    }
+
+    let none = AppliedSpec::validate(&spec("", "", "", "")).expect("no rule, as before");
     assert_eq!(none.key_sources_for("code/a", Phase::Single), None);
 }
 
@@ -1341,7 +1465,11 @@ fn the_applied_document_says_whether_its_requests_have_a_key_source() {
         "",
     );
     assert!(keyed.names_key_source());
-    assert!(applied("", r#""sticky":{"sticky_header":"x-talk"}"#).names_key_source());
+    assert!(applied(
+        r#","routing_key":{"sources":[{"header":"x-talk"}]}"#,
+        r#""sticky":{}"#,
+    )
+    .names_key_source());
     assert!(!AppliedSpec::unbound().names_key_source());
 }
 

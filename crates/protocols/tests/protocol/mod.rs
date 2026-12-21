@@ -2,15 +2,18 @@ use openai_protocol::chat::ChatCompletionRequest;
 use validator::Validate;
 
 mod chat;
+mod common;
 mod completion;
 mod decisions;
 mod deepseek_profile;
 mod embedding;
+mod generate;
 mod interactions;
 mod kimi_endless;
 mod messages;
 mod models;
 mod provider_ext;
+mod rerank;
 mod responses;
 mod sampling_params;
 mod systemone;

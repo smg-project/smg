@@ -595,6 +595,22 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         matches!(self.owed, Owed::Dispatch { .. })
     }
 
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(feature = "follower"),
+        expect(
+            clippy::unused_self,
+            reason = "only a remote controller's lease carries a dispatch deadline"
+        )
+    )]
+    pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
+        #[cfg(feature = "follower")]
+        if matches!(self.arm, Arm::Link(_)) && self.owed.waits() {
+            return self.decided.lease.as_ref().map(|leased| leased.due);
+        }
+        None
+    }
+
     /// A dispatch said after the deadline ended the lease books it again only while the
     /// controller's file remembers that end (`REMEMBERED_FOR`, among its last `REMEMBERED` ends).
     pub fn dispatched(&mut self, now: Instant) {
