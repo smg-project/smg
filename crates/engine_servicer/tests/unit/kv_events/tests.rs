@@ -12,6 +12,8 @@ use zeromq::{PubSocket, RouterSocket, SocketEvent};
 use super::{golden, *};
 use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
+mod slow_subscriber;
+
 struct FixedLoads {
     rank: i32,
     record: common::EngineLoad,
@@ -29,6 +31,10 @@ impl RankLoads for FixedLoads {
 
     fn rank_count(&self) -> usize {
         1
+    }
+
+    fn managed_ranks(&self) -> std::borrow::Cow<'_, [i32]> {
+        std::borrow::Cow::Owned(vec![self.rank])
     }
 }
 
@@ -50,6 +56,7 @@ fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
     let record = source.load(Some(1)).expect("the state's record");
     assert_eq!(record.running_requests, 3);
     assert_eq!(record.dp_rank_count, Some(1));
+    assert_eq!(record.dp_rank_mask, Some(0b10));
     assert_eq!(
         record.engine_silence_ms, None,
         "the link's silence, not the stale figure"
@@ -1981,6 +1988,17 @@ async fn start_rank_lab(ranks: i32, history_batches: usize) -> RankLab {
     lab
 }
 
+fn emit_batch(relay: &KvEventRelay, batch: &common::KvEventBatch) {
+    relay.preload([batch.clone()]);
+    let receivers = relay.live.receiver_count();
+    if receivers > 0 {
+        let _ = relay.live.send(Live::Batch(Arc::new(LiveBatch::new(
+            batch.clone(),
+            receivers,
+        ))));
+    }
+}
+
 /// The publishers of `ranks` ranks and a relay over them at the record
 /// intervals `[tick, heartbeat, backoff]`, not started.
 async fn rank_lab(
@@ -3039,12 +3057,7 @@ async fn a_snapshot_subscriber_that_falls_behind_is_refilled_from_its_cut() {
     lab.relay.preload(ranked_batches(2, 100, 4));
     let mut stream = lab.subscribe(0).expect("a snapshot");
     for batch in ranked_batches(2, 110, 1).skip(200) {
-        lab.relay.preload([batch.clone()]);
-        let receivers = lab.relay.live.receiver_count();
-        let _ = lab
-            .relay
-            .live
-            .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
+        emit_batch(&lab.relay, &batch);
     }
     let mut expected: Vec<_> = (101..=110)
         .flat_map(|seq| [(Some(0), seq), (Some(1), seq)])
@@ -3263,6 +3276,269 @@ fn request_and_resident_token_counts_alone_change_the_load_record() {
         assert!(load_changed(&changed, &idle));
         assert!(!load_changed(&changed, &changed));
     }
+}
+
+#[test]
+fn a_rank_mask_change_alone_changes_the_load_record() {
+    let before = common::EngineLoad {
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b0011),
+        ..Default::default()
+    };
+    for mask in [Some(0b1100), Some(0b0111), None] {
+        let after = common::EngineLoad {
+            dp_rank_mask: mask,
+            ..before.clone()
+        };
+        assert!(load_changed(&before, &after));
+        assert!(load_changed(&after, &before));
+    }
+    assert!(!load_changed(&before, &before.clone()));
+}
+
+#[tokio::test]
+async fn install_handshake_relay_reconciles_offsets_and_rejects_ambiguous_fallbacks() {
+    use engine_zmq_adapter::EosTokenIds;
+    use engine_zmq_client::{
+        mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig},
+        EngineId,
+    };
+    use openai_protocol::worker::RuntimeType;
+
+    use crate::{
+        metrics::{Identity, ServicerMetrics},
+        servicer::Shared as ServicerShared,
+    };
+
+    fn test_shared(boot: KvRelayState) -> ServicerShared {
+        let metrics = ServicerMetrics::new(
+            &Identity {
+                model: "m".to_string(),
+                wire: "test",
+                ranks: 1,
+                max_model_len: 8,
+                matches_string_stops: false,
+                processes_media: false,
+            },
+            false,
+        )
+        .expect("metrics");
+        ServicerShared::new(boot, metrics, None, None)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Outcome {
+        Ready(Vec<RankSource>),
+        Disabled,
+        Pending,
+    }
+
+    async fn run(
+        boot: KvRelayState,
+        locality: EndpointLocality,
+        boot_endpoint: &str,
+        boot_replay: &str,
+        peers: Vec<(EngineId, EngineCoreReadyResponse)>,
+    ) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let count = peers.len();
+        let connects = peers
+            .into_iter()
+            .map(|(id, ready)| connect_to_frontend(&hs, id, ready));
+        let (client, engines) = tokio::join!(
+            ZmqEngineClient::connect(
+                &hs,
+                &inp,
+                &out,
+                count,
+                "test-model".into(),
+                EosTokenIds::default(),
+                RuntimeType::Vllm,
+                Duration::from_secs(10),
+            ),
+            futures::future::join_all(connects),
+        );
+        let client = client.expect("connect");
+        let _engines: Vec<_> = engines.into_iter().map(Result::unwrap).collect();
+        let shared = test_shared(boot);
+        install_handshake_relay(&shared, &client, locality, boot_endpoint, boot_replay, "");
+        match shared.kv_relay_state() {
+            KvRelayState::Ready(r) => Outcome::Ready(r.sources().to_vec()),
+            KvRelayState::Disabled => Outcome::Disabled,
+            KvRelayState::Pending => Outcome::Pending,
+        }
+    }
+
+    let ready = |rank: u32, cfg: Option<KvEventsConfig>| EngineCoreReadyResponse {
+        data_parallel_rank: rank,
+        kv_events_config: cfg,
+        ..default_ready_response()
+    };
+
+    // Lone rank 1 over loopback TCP offsets both publish and replay ports by rank (1), not 0.
+    assert_eq!(
+        run(
+            KvRelayState::Pending,
+            EndpointLocality::LoopbackTcp,
+            "tcp://127.0.0.1:45557",
+            "tcp://127.0.0.1:45657",
+            vec![(EngineId::from_engine_index(1), ready(1, None))],
+        )
+        .await,
+        Outcome::Ready(vec![RankSource {
+            rank: 1,
+            endpoint: "tcp://127.0.0.1:45558".into(),
+            replay_endpoint: Some("tcp://127.0.0.1:45658".into()),
+            topic: None,
+        }])
+    );
+
+    // Same-host boot relay covering only [0] is replaced when engines [0, 1] connect on TCP.
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "tcp://127.0.0.1:45557", None, "", 1),
+            EndpointLocality::SameHost,
+            "tcp://127.0.0.1:45557",
+            "",
+            vec![
+                (EngineId::from_engine_index(0), ready(0, None)),
+                (EngineId::from_engine_index(1), ready(1, None)),
+            ],
+        )
+        .await,
+        Outcome::Ready(vec![
+            RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:45557".into(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "tcp://127.0.0.1:45558".into(),
+                replay_endpoint: None,
+                topic: None,
+            },
+        ])
+    );
+
+    // Same-host Ready arm keeps the engine's reported endpoint and topic.
+    let reported = KvEventsConfig {
+        enable_kv_cache_events: true,
+        publisher: "zmq".into(),
+        endpoint: "ipc:///tmp/rank1.sock".into(),
+        replay_endpoint: None,
+        buffer_steps: 1000,
+        hwm: 1000,
+        max_queue_size: 1000,
+        topic: "kv-r1".into(),
+    };
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "ipc:///tmp/kv.sock", None, "", 1),
+            EndpointLocality::SameHost,
+            "ipc:///tmp/kv.sock",
+            "",
+            vec![(EngineId::from_engine_index(1), ready(1, Some(reported)))],
+        )
+        .await,
+        Outcome::Ready(vec![RankSource {
+            rank: 1,
+            endpoint: "ipc:///tmp/rank1.sock".into(),
+            replay_endpoint: None,
+            topic: Some("kv-r1".into()),
+        }])
+    );
+
+    // Same-host Unroutable arm (ephemeral port 0) disables the mismatched boot relay.
+    let bad = KvEventsConfig {
+        enable_kv_cache_events: true,
+        publisher: "zmq".into(),
+        endpoint: "tcp://127.0.0.1:0".into(),
+        replay_endpoint: None,
+        buffer_steps: 1000,
+        hwm: 1000,
+        max_queue_size: 1000,
+        topic: String::new(),
+    };
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "ipc:///tmp/kv.sock", None, "", 1),
+            EndpointLocality::SameHost,
+            "ipc:///tmp/kv.sock",
+            "",
+            vec![(EngineId::from_engine_index(1), ready(1, Some(bad)))],
+        )
+        .await,
+        Outcome::Disabled
+    );
+
+    // Collapsed duplicate opaque ranks disable loopback TCP fallback instead of partial/pending.
+    assert_eq!(
+        run(
+            KvRelayState::Pending,
+            EndpointLocality::LoopbackTcp,
+            "tcp://127.0.0.1:45557",
+            "",
+            vec![
+                (EngineId::from(b"opaque-a"), ready(0, None)),
+                (EngineId::from(b"opaque-b"), ready(0, None)),
+            ],
+        )
+        .await,
+        Outcome::Disabled
+    );
+
+    // Collapsed ranks on same host replace even a boot relay covering [0] and disable it.
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "ipc:///tmp/kv.sock", None, "", 1),
+            EndpointLocality::SameHost,
+            "ipc:///tmp/kv.sock",
+            "",
+            vec![
+                (EngineId::from(b"opaque-a"), ready(0, None)),
+                (EngineId::from(b"opaque-b"), ready(0, None)),
+            ],
+        )
+        .await,
+        Outcome::Disabled
+    );
+
+    // Two ranks on one same-host ipc:// path collide after offsetting, so the relay is disabled.
+    assert_eq!(
+        run(
+            boot_relay_state("ipc:///tmp/b", "ipc:///tmp/kv.sock", None, "", 1),
+            EndpointLocality::SameHost,
+            "ipc:///tmp/kv.sock",
+            "",
+            vec![
+                (EngineId::from_engine_index(0), ready(0, None)),
+                (EngineId::from_engine_index(1), ready(1, None)),
+            ],
+        )
+        .await,
+        Outcome::Disabled
+    );
+
+    // Distinct publish ports with one shared ipc:// replay endpoint disable the ambiguous relay.
+    assert_eq!(
+        run(
+            KvRelayState::Pending,
+            EndpointLocality::LoopbackTcp,
+            "tcp://127.0.0.1:45557",
+            "ipc:///tmp/replay.sock",
+            vec![
+                (EngineId::from_engine_index(0), ready(0, None)),
+                (EngineId::from_engine_index(1), ready(1, None)),
+            ],
+        )
+        .await,
+        Outcome::Disabled
+    );
 }
 
 /// A replay ROUTER bound on a free port, and its endpoint.

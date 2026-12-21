@@ -5,7 +5,9 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
-  max_report_age_ms: 30000
+  routing_key:
+    sources:
+      - header: x-session-id
 admissions:
   worker_load:
     load_limits:
@@ -17,7 +19,6 @@ profiles:
     pick: manual
 sessions:
   fewest_keys:
-    sticky_header: x-session-id
     assignment: min_group
 bindings:
   - match: { model: "*" }

@@ -54,6 +54,10 @@ If only some tenant keys are invalid, it warns and keeps the valid keys and the 
 It also refuses a spec larger than the 131,072 bytes that `--policy-spec` reads, and says the size.
 A scheduler file of several thousand tenants prints more than that, so such a gateway runs its built spec and cannot move it into a file.
 
+`--print-policy-spec` also exits 1 when flags leave a served request family (`single`, `pd-pair` or `epd`) without a plan, while still printing the spec.
+It names the omitted families and the refusal that left them out.
+A start with the same flags and `--grand-central on` warns once and answers those requests 501; under `off`, the built-in policies serve them.
+
 ## The four flags
 
 | Flag | What it does | Default |
@@ -132,9 +136,6 @@ The gateway warns if a profile steers with `not-overloaded` or refuses overloade
 The warning names the role and binding, or the profile for an implicit binding.
 A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
 Turning protection off without requesting refusal suppresses the missing-limit warning.
-
-A supplied `view.max_report_age_ms` still limits how long a load record counts.
-An expired record can leave the pool without capacity and cause HTTP 503 when shedding is on.
 
 Under Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
 Watch `smg_policy_admission_load_limit_use_ratio` and `smg_policy_admission_load_limit_workers`.
