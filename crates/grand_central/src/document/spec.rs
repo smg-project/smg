@@ -2378,8 +2378,8 @@ pub struct Admission {
     ))]
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
     /// Optional queues for an admission with load limits; when written, each
-    /// non-`encode` role under `load_limits` needs a `sent.` metric or
-    /// `candidate.in_flight`.
+    /// non-`encode` role under `load_limits` needs a `sent.` metric, or
+    /// `candidate.in_flight` on `single` or `prefill`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An

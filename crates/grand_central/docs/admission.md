@@ -878,7 +878,7 @@ Built too: a controller's side: it names the request's lease to the gateway that
 
 The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in the list `scheduler.queues`, of one to eight queues, but for the reserve: a queue states a ceiling of its own.
-A scheduler is optional with load limits; when written, each non-`encode` role under `load_limits` needs a `sent.` metric or `candidate.in_flight`.
+A scheduler is optional with load limits; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`.
 A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
 Decisions 29 to 34 are this section's.
 

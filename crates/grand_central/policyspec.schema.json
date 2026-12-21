@@ -1661,7 +1661,7 @@
           }
         },
         "scheduler": {
-          "description": "Optional queues for an admission with load limits; when written, each\nnon-`encode` role under `load_limits` needs a `sent.` metric or\n`candidate.in_flight`.",
+          "description": "Optional queues for an admission with load limits; when written, each\nnon-`encode` role under `load_limits` needs a `sent.` metric, or\n`candidate.in_flight` on `single` or `prefill`.",
           "anyOf": [
             {
               "$ref": "#/$defs/AdmissionScheduler"
