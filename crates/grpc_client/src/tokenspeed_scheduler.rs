@@ -39,6 +39,7 @@ pub struct TokenSpeedSchedulerClient {
     client: tokenspeed_proto::token_speed_scheduler_client::TokenSpeedSchedulerClient<Channel>,
     trace_injector: BoxedTraceInjector,
     channel: Channel,
+    kv_event_channel: std::sync::Arc<std::sync::OnceLock<Channel>>,
 }
 
 crate::impl_abort_for_drop_with_reason!(TokenSpeedSchedulerClient);
@@ -91,7 +92,9 @@ impl TokenSpeedSchedulerClient {
 
     crate::impl_get_tokenizer!();
     crate::impl_admin_ops!();
-    crate::impl_subscribe_kv_events!();
+    crate::impl_subscribe_kv_events!(
+        tokenspeed_proto::token_speed_scheduler_client::TokenSpeedSchedulerClient<Channel>
+    );
 
     pub fn build_generate_request_from_chat(
         request_id: String,

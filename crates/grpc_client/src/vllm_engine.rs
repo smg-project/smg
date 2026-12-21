@@ -36,6 +36,7 @@ pub struct VllmEngineClient {
     client: proto::vllm_engine_client::VllmEngineClient<Channel>,
     trace_injector: BoxedTraceInjector,
     channel: Channel,
+    kv_event_channel: std::sync::Arc<std::sync::OnceLock<Channel>>,
 }
 
 crate::impl_abort_for_drop_with_reason!(VllmEngineClient);
@@ -81,7 +82,7 @@ impl VllmEngineClient {
 
     crate::impl_admin_ops!();
     crate::impl_get_tokenizer!();
-    crate::impl_subscribe_kv_events!();
+    crate::impl_subscribe_kv_events!(proto::vllm_engine_client::VllmEngineClient<Channel>);
 
     /// Get load metrics from the vLLM engine.
     pub async fn get_loads(

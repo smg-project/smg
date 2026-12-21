@@ -27,7 +27,7 @@ use super::{
     bearer,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
-        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
+        KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, KV_EVENT_STREAM_WINDOW, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
     normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
@@ -842,6 +842,75 @@ async fn the_channel_advertises_its_stream_window_and_header_table() {
     };
     assert_eq!(advertised(0x4), Some(STREAM_WINDOW));
     assert_eq!(advertised(0x1), Some(1024));
+}
+
+#[tokio::test]
+async fn kv_event_sibling_advertises_4mib_stream_window_and_preserves_auth() {
+    struct Guard(AtomicBool);
+    impl smg_worker::worker::GrpcSendPolicy for Guard {
+        fn check(&self) -> Result<(), &'static str> {
+            if self.0.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err("policy denied")
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let url = format!("http://{addr}");
+    let dial = EngineDial::for_key(Some("kv-secret"))
+        .with_policy_guard(Some(Guard(AtomicBool::new(false))));
+
+    let accept_settings = || async {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut preface = [0u8; 24];
+        sock.read_exact(&mut preface).await.expect("read preface");
+        assert_eq!(&preface[..16], b"PRI * HTTP/2.0\r\n");
+        let (kind, _flags, _id, payload) = read_frame(&mut sock).await.expect("settings");
+        assert_eq!(kind, 0x4);
+        let (entries, _) = payload.as_chunks::<6>();
+        entries
+            .iter()
+            .find(|e| u16::from_be_bytes([e[0], e[1]]) == 0x4)
+            .map(|e| u32::from_be_bytes([e[2], e[3], e[4], e[5]]))
+    };
+
+    let (main_window, main_res) = tokio::join!(
+        accept_settings(),
+        super::connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
+    );
+    let main = main_res.expect("main channel");
+    assert_eq!(main_window, Some(STREAM_WINDOW));
+
+    let mut kv = main.kv_event_sibling();
+    assert_eq!(
+        kv.shared.authorization, main.shared.authorization,
+        "sibling keeps bearer auth"
+    );
+    assert!(kv.policy.is_some(), "sibling keeps send policy");
+    assert!(
+        kv.shared.live.lock().unwrap().is_none(),
+        "sibling stays unconnected until first call"
+    );
+
+    let (kv_res, kv_window) = tokio::join!(
+        call(
+            &mut kv,
+            request("/kv/Subscribe", tonic::body::Body::empty())
+        ),
+        accept_settings()
+    );
+    let err = kv_res.expect_err("denied policy rejects call");
+    assert_eq!(
+        super::policy_refusal(&tonic::Status::from_error(err)),
+        Some("policy denied")
+    );
+    assert_eq!(kv_window, Some(KV_EVENT_STREAM_WINDOW));
+    assert_eq!(KV_EVENT_STREAM_WINDOW, 4 * 1024 * 1024);
 }
 
 #[derive(Debug)]

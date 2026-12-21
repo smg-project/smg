@@ -57,12 +57,16 @@ pub(super) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// is gone the client sends GOAWAY ENHANCE_YOUR_CALM, failing every RPC on the connection.
 pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 
+/// Dedicated KV-event channels carry snapshot chunks isolated from `Generate` streams.
+pub(super) const KV_EVENT_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+
 /// It sizes h2's small-DATA-frame budget, which is half of this window.
 pub(super) const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 
 // A stream window of 1-byte DATA frames costs `STREAM_WINDOW * 255` budget units; room for four
 // keeps a few stalled streams from tearing down the connection.
 const _: () = assert!((STREAM_WINDOW as usize) * 255 * 4 <= (CONNECTION_WINDOW as usize) / 2);
+const _: () = assert!(KV_EVENT_STREAM_WINDOW <= CONNECTION_WINDOW);
 
 pub(super) const MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
 
@@ -209,6 +213,7 @@ impl std::error::Error for DialFailure {}
 pub(super) async fn connect(
     origin: &Uri,
     connect_timeout: Duration,
+    stream_window: u32,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
     // takes the address inside them (the request's `:authority` keeps the
@@ -223,7 +228,7 @@ pub(super) async fn connect(
     let socket = tokio::time::timeout(connect_timeout, connect_tcp(host, port, connect_timeout))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
-    connect_io(socket, peer).await
+    connect_io(socket, peer, stream_window).await
 }
 
 async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpStream> {
@@ -265,11 +270,15 @@ async fn connect_tcp(host: &str, port: u16, within: Duration) -> io::Result<TcpS
 /// `io` as a connection of the channel's profile: the handshake, then one
 /// task for the connection's socket and keep-alive pings, for as long as it
 /// lives. Generic over the socket: a TLS stream would enter here.
-pub(super) async fn connect_io<IO>(io: IO, peer: String) -> Result<Connection, BoxError>
+pub(super) async fn connect_io<IO>(
+    io: IO,
+    peer: String,
+    stream_window: u32,
+) -> Result<Connection, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (requests, mut driver) = open(io, STREAM_WINDOW, CONNECTION_WINDOW).await?;
+    let (requests, mut driver) = open(io, stream_window, CONNECTION_WINDOW).await?;
     let pings = driver
         .ping_pong()
         .ok_or("the connection handed out no ping handle")?;

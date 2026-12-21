@@ -2,11 +2,15 @@
 //! 1,152-token blocks, above tonic's default 4 MiB decode limit; the client must decode it.
 
 use std::{
+    net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use prost::Message;
 use smg_grpc_client::{
     common_proto::{self as common, kv_cache_event},
@@ -56,6 +60,8 @@ fn snapshot_chunk() -> common::KvEventBatch {
 struct SnapshotEngine {
     chunk: Arc<common::KvEventBatch>,
     seen: Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
+    health_peers: Arc<Mutex<Vec<Option<SocketAddr>>>>,
+    kv_peers: Arc<Mutex<Vec<Option<SocketAddr>>>>,
 }
 
 #[tonic::async_trait]
@@ -108,9 +114,16 @@ impl proto::vllm_engine_server::VllmEngine for SnapshotEngine {
 
     async fn health_check(
         &self,
-        _request: Request<proto::HealthCheckRequest>,
+        request: Request<proto::HealthCheckRequest>,
     ) -> Result<Response<proto::HealthCheckResponse>, Status> {
-        Err(Status::unimplemented("unused in this test"))
+        self.health_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.remote_addr());
+        Ok(Response::new(proto::HealthCheckResponse {
+            healthy: true,
+            message: String::new(),
+        }))
     }
 
     async fn get_model_info(
@@ -145,6 +158,10 @@ impl proto::vllm_engine_server::VllmEngine for SnapshotEngine {
         &self,
         request: Request<common::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        self.kv_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.remote_addr());
         self.seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -170,6 +187,8 @@ async fn a_snapshot_chunk_over_the_default_decode_limit_is_decoded() {
     let engine = SnapshotEngine {
         chunk: Arc::new(chunk),
         seen: Arc::default(),
+        health_peers: Arc::default(),
+        kv_peers: Arc::default(),
     };
     #[expect(
         clippy::disallowed_methods,
@@ -206,6 +225,8 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
     let engine = SnapshotEngine {
         chunk: Arc::new(common::KvEventBatch::default()),
         seen: Arc::default(),
+        health_peers: Arc::default(),
+        kv_peers: Arc::default(),
     };
     let seen = Arc::clone(&engine.seen);
     #[expect(
@@ -246,4 +267,60 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn subscribe_kv_events_uses_a_dedicated_lazy_tcp_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let incoming = TcpListenerStream::new(listener).inspect({
+        let accepted = Arc::clone(&accepted);
+        move |res| {
+            if res.is_ok() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let engine = SnapshotEngine {
+        chunk: Arc::new(common::KvEventBatch::default()),
+        seen: Arc::default(),
+        health_peers: Arc::default(),
+        kv_peers: Arc::default(),
+    };
+    let health_peers = Arc::clone(&engine.health_peers);
+    let kv_peers = Arc::clone(&engine.kv_peers);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "mock server for one test; lives until the test process exits"
+    )]
+    tokio::spawn(
+        Server::builder()
+            .add_service(proto::vllm_engine_server::VllmEngineServer::new(engine))
+            .serve_with_incoming(incoming),
+    );
+
+    let client = VllmEngineClient::connect(&endpoint).await.unwrap();
+    assert!(client.health_check().await.unwrap().healthy);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    let _s1 = client.subscribe_kv_events(0).await.unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    let _s2 = client
+        .subscribe_kv_events_with_load_records(1)
+        .await
+        .unwrap();
+    let _s3 = client.clone().subscribe_load_records().await.unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+    assert!(client.health_check().await.unwrap().healthy);
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+    let health = health_peers.lock().unwrap().clone();
+    let kv = kv_peers.lock().unwrap().clone();
+    assert_eq!(health.len(), 2);
+    assert_eq!(kv.len(), 3);
+    assert_eq!(health[0], health[1]);
+    assert!(kv.iter().all(|peer| *peer == kv[0]));
+    assert_ne!(health[0], kv[0]);
 }

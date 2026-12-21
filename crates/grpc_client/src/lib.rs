@@ -173,7 +173,20 @@ pub(crate) use impl_admin_ops;
 pub const KV_EVENT_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 macro_rules! impl_subscribe_kv_events {
-    () => {
+    ($proto_client:path) => {
+        fn from_connected(
+            client: $proto_client,
+            trace_injector: $crate::BoxedTraceInjector,
+            channel: $crate::channel::Channel,
+        ) -> Self {
+            Self {
+                client,
+                trace_injector,
+                channel,
+                kv_event_channel: std::sync::Arc::new(std::sync::OnceLock::new()),
+            }
+        }
+
         /// Subscribe to KV cache events from the backend.
         pub async fn subscribe_kv_events(
             &self,
@@ -222,10 +235,12 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             request: $crate::common_proto::SubscribeKvEventsRequest,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
+            let channel = self
+                .kv_event_channel
+                .get_or_init(|| self.channel.kv_event_sibling())
+                .clone();
             let request = tonic::Request::new(request);
-            let mut client = self
-                .client
-                .clone()
+            let mut client = <$proto_client>::new(channel)
                 .max_decoding_message_size($crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE);
             let response = client.subscribe_kv_events(request).await?;
             Ok(response.into_inner())
@@ -354,11 +369,7 @@ macro_rules! impl_engine_client_basics {
                 channel.peer()
             );
             let client = <$proto_client>::new(channel.clone());
-            Ok(Self {
-                client,
-                trace_injector,
-                channel,
-            })
+            Ok(Self::from_connected(client, trace_injector, channel))
         }
 
         /// The client's own channel, the one its generated stub rides; a request sent as body

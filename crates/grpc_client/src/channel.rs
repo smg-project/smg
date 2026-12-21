@@ -271,6 +271,7 @@ pub(crate) struct Shared {
     /// worker's key is the channel's.
     authorization: Option<HeaderValue>,
     connect_timeout: Duration,
+    stream_window: u32,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
@@ -311,6 +312,15 @@ impl Channel {
 
     pub(crate) fn peer(&self) -> String {
         peer_of(&self.shared.origin)
+    }
+
+    pub(crate) fn kv_event_sibling(&self) -> Self {
+        Self {
+            shared: self
+                .shared
+                .with_stream_window(connection::KV_EVENT_STREAM_WINDOW),
+            policy: self.policy.clone(),
+        }
     }
 }
 
@@ -391,10 +401,23 @@ impl Shared {
             origin: origin_of(endpoint)?,
             authorization: key.map(bearer).transpose()?,
             connect_timeout,
+            stream_window: connection::STREAM_WINDOW,
             live: Mutex::new(None),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
         }))
+    }
+
+    fn with_stream_window(&self, stream_window: u32) -> Arc<Self> {
+        Arc::new(Self {
+            origin: self.origin.clone(),
+            authorization: self.authorization.clone(),
+            connect_timeout: self.connect_timeout,
+            stream_window,
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+        })
     }
 
     fn live(&self) -> Option<Connection> {
@@ -449,7 +472,8 @@ impl Shared {
 
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(&self) -> Result<Connection, BoxError> {
-        let connection = connection::connect(&self.origin, self.connect_timeout).await?;
+        let connection =
+            connection::connect(&self.origin, self.connect_timeout, self.stream_window).await?;
         let previous = self
             .live
             .lock()

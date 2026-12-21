@@ -39,6 +39,7 @@ pub struct SglangSchedulerClient {
     client: proto::sglang_scheduler_client::SglangSchedulerClient<Channel>,
     trace_injector: BoxedTraceInjector,
     channel: Channel,
+    kv_event_channel: std::sync::Arc<std::sync::OnceLock<Channel>>,
 }
 
 /// Optional request data used when building SGLang generation requests.
@@ -139,7 +140,9 @@ impl SglangSchedulerClient {
     }
 
     crate::impl_get_tokenizer!();
-    crate::impl_subscribe_kv_events!();
+    crate::impl_subscribe_kv_events!(
+        proto::sglang_scheduler_client::SglangSchedulerClient<Channel>
+    );
     crate::impl_admin_ops!();
 
     /// Build a single SGLang EmbedRequest.

@@ -40,6 +40,7 @@ pub struct TrtllmServiceClient {
     client: proto::trtllm_service_client::TrtllmServiceClient<Channel>,
     trace_injector: BoxedTraceInjector,
     channel: Channel,
+    kv_event_channel: std::sync::Arc<std::sync::OnceLock<Channel>>,
 }
 
 impl AbortOnDropClient for TrtllmServiceClient {
@@ -97,7 +98,7 @@ impl TrtllmServiceClient {
         Ok(response.into_inner())
     }
 
-    crate::impl_subscribe_kv_events!();
+    crate::impl_subscribe_kv_events!(proto::trtllm_service_client::TrtllmServiceClient<Channel>);
 
     /// Build a TensorRT-LLM GenerateRequest from OpenAI ChatCompletionRequest.
     #[expect(
@@ -605,11 +606,11 @@ mod tests {
         .expect("a completion request");
         let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
             .expect("a channel to nowhere");
-        let client = TrtllmServiceClient {
-            client: proto::trtllm_service_client::TrtllmServiceClient::new(channel.clone()),
-            trace_injector: std::sync::Arc::new(crate::NoopTraceInjector),
+        let client = TrtllmServiceClient::from_connected(
+            proto::trtllm_service_client::TrtllmServiceClient::new(channel.clone()),
+            std::sync::Arc::new(crate::NoopTraceInjector),
             channel,
-        };
+        );
         let error = client
             .build_generate_request_from_completion(
                 "r".to_string(),
