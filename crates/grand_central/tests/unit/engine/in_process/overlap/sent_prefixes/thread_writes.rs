@@ -225,3 +225,57 @@ fn a_pick_of_a_holder_past_the_kept_rows_leaves_nothing_out() {
     }
     assert_eq!(bed.affinity.left_out(), 0);
 }
+
+#[test]
+fn a_queued_shorter_write_replays_when_a_combined_longer_write_cannot_fit() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let (affinity, _, _) = hosted(false);
+                let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+                let four = prompt(1_000, 4);
+                let two = prompt(1_000, 2);
+                bed.decide(&request(&four, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                assert_eq!(record.predictor.read().bound(), 4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&four, 7, NOW), Some(1));
+                    bed.decide(&request(&two, 7, NOW), Some(1));
+                });
+                bed.decide(&request(&four, 7, NOW), Some(1));
+                assert_eq!(bed.holders(&two, NOW), [(0, 0, 2), (1, 0, 2)]);
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let four = prompt(1_000, 4);
+                let two = prompt(1_000, 2);
+                bed.decide(&request(&four, 7, NOW), Some(0));
+                let record = {
+                    let records = bed.affinity.records.lock();
+                    Arc::clone(records.get(MODEL).expect("the model's record"))
+                };
+                record.bound_to(4);
+                assert_eq!(record.predictor.read().bound(), 4);
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&four, 7, NOW + 50 * MS), Some(1));
+                    bed.decide(&request(&two, 7, NOW + 100 * MS), Some(1));
+                });
+                bed.decide(&request(&four, 7, NOW + 50 * MS), Some(1));
+                assert_eq!(bed.holders(&two, NOW + 300 * MS), [(0, 0, 2), (1, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 301 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}

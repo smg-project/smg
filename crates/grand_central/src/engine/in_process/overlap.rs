@@ -894,7 +894,7 @@ impl PrefixRecord {
         target: WorkerId,
         tick: u16,
         epochs: RecordEpochs,
-        (stamp, ends): (S, &mut Vec<(usize, u64)>),
+        (stamp, ends): (S, &mut Vec<(usize, Option<u64>)>),
     ) -> Option<usize> {
         if keys.is_empty() {
             return None;
@@ -911,15 +911,27 @@ impl PrefixRecord {
             if !self.stands(target, epochs) {
                 return None;
             }
-            match stamp.stated() {
-                Some(at) => {
-                    predictor.record_stamped(&keys[..end], done, target, tick, at, ends);
-                    if !ends.is_empty() {
-                        let past = ends.partition_point(|&(depth, _)| depth <= end);
-                        ends.drain(..past);
+            let mut placed = match stamp.stated() {
+                Some(at) => predictor.record_stamped(&keys[..end], done, target, tick, at, ends),
+                None => predictor.record_behind(&keys[..end], done, target, tick),
+            };
+            if placed < end {
+                for &(d, s) in ends.iter().take_while(|&&(d, _)| d < end) {
+                    if d > placed {
+                        let k = done.min(d);
+                        let got = match s {
+                            Some(at) => {
+                                predictor.record_stamped(&keys[..d], k, target, tick, at, &[])
+                            }
+                            None => predictor.record_behind(&keys[..d], k, target, tick),
+                        };
+                        placed = placed.max(got);
                     }
                 }
-                None => predictor.record_behind(&keys[..end], done, target, tick),
+            }
+            if !ends.is_empty() {
+                let past = ends.partition_point(|&(depth, _)| depth <= end);
+                ends.drain(..past);
             }
             if end == keys.len() {
                 self.sweep(&mut predictor);
@@ -1873,7 +1885,8 @@ impl Table {
         let predictor = record.predictor.read();
         let found = predictor.deepest_among(keys, &usable);
         deepest.extend(found.holders());
-        let (mut blocks, mut fresh) = (found.blocks(), found.fresh(tick));
+        let mut committed = found.blocks();
+        let (mut blocks, mut fresh) = (committed, found.fresh(tick));
         if Self::timed(facts.hash_kind, reader) {
             let at = stamp_of(facts.now_micros);
             if !found.stamped_within(at, reader.0) {
@@ -1889,6 +1902,7 @@ impl Table {
         }
         if record.retired() {
             deepest.clear();
+            committed = 0;
             blocks = 0;
             fresh = false;
         }
@@ -1904,7 +1918,7 @@ impl Table {
             waits: false,
             reader,
         };
-        (blocks, read)
+        (committed, read)
     }
 
     fn read_written(
@@ -1915,26 +1929,40 @@ impl Table {
         (keys, deepest): (&mut Vec<u64>, &mut Vec<WorkerId>),
         waiting: &Waiting,
     ) -> (u32, RecordRead) {
-        let (_, mut read) = self.read_record(record, facts, reader, keys, deepest);
+        let (mut deepest_blocks, mut read) = self.read_record(record, facts, reader, keys, deepest);
+        if waiting.writes.is_empty() {
+            return (read.depth, read);
+        }
         let timed = Self::timed(facts.hash_kind, reader);
-        for write in waiting.standing(record, read.epochs.left) {
+        let predictor = timed.then(|| record.predictor.read());
+        for (index, write) in waiting.standing(record, read.epochs.left) {
             let spoken = |r| self.spoken_row(write.target, facts.hash_kind, r).is_some();
             if !spoken(reader) {
                 continue;
             }
-            let mut blocks = shared(&write.keys, keys) as u32;
-            if timed && blocks > 0 {
-                let now = stamp_of(facts.now_micros);
-                let live = write.live_blocks(blocks as usize, now, reader.0) as u32;
-                if live < blocks && !spoken(Reader::EVENTS) {
-                    blocks = live;
-                }
-            }
-            if blocks == 0 || blocks < read.blocks || (blocks == read.blocks && !read.waits) {
+            let blocks = shared(&write.keys, keys) as u32;
+            if blocks == 0 || blocks < deepest_blocks {
                 continue;
             }
-            if blocks > read.blocks {
+            if blocks > deepest_blocks {
+                deepest_blocks = blocks;
                 deepest.clear();
+                (read.blocks, read.depth, read.whole, read.fresh, read.waits) =
+                    (0, 0, false, false, true);
+            } else if read.blocks == deepest_blocks && !read.waits {
+                continue;
+            }
+            if let Some(predictor) = predictor.as_deref() {
+                let (d, now) = (blocks as usize, stamp_of(facts.now_micros));
+                let held_past = write.keys.get(d).is_some_and(|&next| {
+                    predictor.holds_key(next, write.target)
+                        || waiting.held_before(index, write, d, next)
+                });
+                if !write.stamped_at(d, held_past, now, reader.0) && !spoken(Reader::EVENTS) {
+                    continue;
+                }
+            }
+            if read.blocks < blocks {
                 read = RecordRead {
                     blocks,
                     depth: self.depth_of(blocks, facts),
@@ -2336,7 +2364,7 @@ struct Buffers {
     /// no row.
     column: Column,
     waiting: Waiting,
-    ends: Vec<(usize, u64)>,
+    ends: Vec<(usize, Option<u64>)>,
     depth: NamedDepth,
 }
 
@@ -2369,23 +2397,23 @@ struct WaitingWrite {
     target: WorkerId,
     epochs: RecordEpochs,
     stamp: Option<u64>,
-    ends: Vec<(usize, u64)>,
+    ends: Vec<(usize, Option<u64>)>,
 }
 
 impl WaitingWrite {
-    fn live_blocks(&self, shared: usize, now: u64, within: u32) -> usize {
-        let within = u64::from(within);
-        if self
-            .stamp
-            .is_some_and(|stamp| now.wrapping_sub(stamp) <= within)
-        {
-            return shared;
-        }
-        self.ends
-            .iter()
-            .rev()
-            .find(|&&(_, stamp)| now.wrapping_sub(stamp) <= within)
-            .map_or(0, |&(depth, _)| shared.min(depth))
+    fn stamped_at(&self, depth: usize, held_past: bool, now: u64, within: u32) -> bool {
+        let stamp = if held_past {
+            self.ends
+                .binary_search_by_key(&depth, |&(d, _)| d)
+                .ok()
+                .and_then(|at| self.ends[at].1)
+        } else {
+            self.ends
+                .iter()
+                .filter(|&&(d, _)| d >= depth)
+                .fold(self.stamp, |best, &(_, at)| best.max(at))
+        };
+        stamp.is_some_and(|s| now.wrapping_sub(s) <= u64::from(within))
     }
 
     fn stands(&self) -> bool {
@@ -2399,22 +2427,22 @@ impl WaitingWrite {
     }
 }
 
-fn push_end(ends: &mut Vec<(usize, u64)>, depth: usize, stamp: u64) {
-    if let Ok(at) = ends.binary_search_by_key(&depth, |&(d, _)| d) {
-        ends[at].1 = ends[at].1.max(stamp);
-        return;
+fn push_end(ends: &mut Vec<(usize, Option<u64>)>, depth: usize, stamp: Option<u64>) {
+    match ends.binary_search_by_key(&depth, |&(d, _)| d) {
+        Ok(at) => ends[at].1 = ends[at].1.max(stamp),
+        Err(at) => ends.insert(at, (depth, stamp)),
     }
-    if ends.len() >= Waiting::MOST {
-        let Some((old, &(_, s))) = ends.iter().enumerate().min_by_key(|(_, e)| e.1) else {
-            return;
-        };
-        if stamp <= s {
-            return;
-        }
-        ends.remove(old);
-    }
-    let at = ends.partition_point(|&(d, _)| d < depth);
-    ends.insert(at, (depth, stamp));
+}
+
+fn can_merge_ends(ends: &[(usize, Option<u64>)], write: &WaitingWrite, limit: usize) -> bool {
+    let extra = write
+        .ends
+        .iter()
+        .map(|&(d, _)| d)
+        .chain(Some(write.keys.len()))
+        .filter(|&d| d < limit && ends.binary_search_by_key(&d, |&(cur, _)| cur).is_err())
+        .count();
+    ends.len() + extra <= Waiting::MOST
 }
 
 /// The calling thread's writes of a record that met a held lock, so no decision waits for that
@@ -2440,9 +2468,19 @@ impl Waiting {
         &'w self,
         record: &'w PrefixRecord,
         left: u64,
-    ) -> impl Iterator<Item = &'w WaitingWrite> {
-        self.writes.iter().filter(move |w| {
+    ) -> impl Iterator<Item = (usize, &'w WaitingWrite)> {
+        self.writes.iter().enumerate().filter(move |(_, w)| {
             std::ptr::eq(&*w.record, record) && w.epochs.left == left && w.stands()
+        })
+    }
+
+    fn held_before(&self, index: usize, write: &WaitingWrite, depth: usize, key: u64) -> bool {
+        self.writes[..index].iter().any(|p| {
+            std::ptr::eq(&*p.record, &*write.record)
+                && p.epochs.left == write.epochs.left
+                && p.target == write.target
+                && p.keys.get(depth) == Some(&key)
+                && p.stands()
         })
     }
 
@@ -2455,7 +2493,7 @@ impl Waiting {
         target: WorkerId,
         epochs: RecordEpochs,
         timed: bool,
-        ends: &mut Vec<(usize, u64)>,
+        ends: &mut Vec<(usize, Option<u64>)>,
     ) -> (usize, Option<u64>) {
         ends.clear();
         let caller_stands = record.stands(target, epochs);
@@ -2473,8 +2511,9 @@ impl Waiting {
                 self.spare.push(self.writes.remove(at).keys);
                 continue;
             }
-            let keep_timed = !timed && (w.stamp.is_some() || !w.ends.is_empty());
-            if !caller_stands || keep_timed {
+            let keep_timed =
+                !timed && (w.stamp.is_some() || w.ends.iter().any(|&(_, s)| s.is_some()));
+            if !caller_stands || keep_timed || !can_merge_ends(ends, w, keys.len()) {
                 at += 1;
                 continue;
             }
@@ -2482,14 +2521,12 @@ impl Waiting {
             let len = write.keys.len();
             self.spare.push(write.keys);
             done = done.max(write.done);
-            if !timed {
-                continue;
-            }
-            for (depth, stamp) in write.ends.into_iter().chain(write.stamp.map(|s| (len, s))) {
+            for (depth, stamp) in write.ends.into_iter().chain([(len, write.stamp)]) {
+                let s = stamp.filter(|_| timed);
                 if depth == keys.len() {
-                    merged = Some(merged.map_or(stamp, |cur| cur.max(stamp)));
+                    merged = merged.max(s);
                 } else if depth < keys.len() {
-                    push_end(ends, depth, stamp);
+                    push_end(ends, depth, s);
                 }
             }
         }
@@ -2503,7 +2540,7 @@ impl Waiting {
         done: usize,
         target: WorkerId,
         read: RecordRead,
-        (stamp, ends): (Option<u64>, Vec<(usize, u64)>),
+        (stamp, ends): (Option<u64>, Vec<(usize, Option<u64>)>),
     ) {
         if self.writes.len() >= Self::MOST {
             let evict = self.writes.iter().position(|w| !w.stands()).unwrap_or(0);

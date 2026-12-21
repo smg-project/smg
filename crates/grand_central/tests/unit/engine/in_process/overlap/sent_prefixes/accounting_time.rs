@@ -412,6 +412,10 @@ fn under_an_accounting_time_a_longer_older_write_keeps_a_shorter_queued_prefix_l
                 let late = request(&two, 7, NOW + 100 * MS);
                 let (late_col, late_read) = bed.column(&late, Phase::Prefill);
                 let late_read = late_read.expect("the record speaks for a prefill");
+                let unheard = prompt(3_000, 4);
+                let unheard_early = request(&unheard, 7, NOW);
+                let (unheard_col, unheard_read) = bed.column(&unheard_early, Phase::Prefill);
+                let unheard_read = unheard_read.expect("the record speaks for a prefill");
                 let side = |asked: &PromptHashes, now: u64| {
                     held(&bed.column(&request(asked, 7, now), Phase::Prefill).0)
                 };
@@ -432,9 +436,20 @@ fn under_an_accounting_time_a_longer_older_write_keeps_a_shorter_queued_prefix_l
                         &early_col,
                         bed.ids[1],
                     );
-                    assert_eq!(side(&four, NOW + 250 * MS), [(0, 0), (0, 2), (0, 0)]);
+                    record_by_column(
+                        &bed.pool,
+                        Phase::Prefill,
+                        &unheard_early,
+                        unheard_read,
+                        &unheard_col,
+                        bed.ids[2],
+                    );
+                    assert_eq!(side(&four, NOW + 200 * MS), [(0, 0), (0, 4), (0, 0)]);
+                    assert_eq!(side(&four, NOW + 201 * MS), [(0, 0); 3]);
+                    assert_eq!(side(&four, NOW + 250 * MS), [(0, 0); 3]);
                     assert_eq!(side(&two, NOW + 300 * MS), [(0, 0), (0, 2), (0, 0)]);
                     assert_eq!(side(&two, NOW + 301 * MS), [(0, 0); 3]);
+                    assert_eq!(side(&unheard, NOW + 250 * MS), [(0, 0), (0, 0), (0, 4)]);
                 });
                 let other = prompt(5_000, 2);
                 let flush = request(&other, 7, NOW + 120 * MS);
@@ -452,6 +467,7 @@ fn under_an_accounting_time_a_longer_older_write_keeps_a_shorter_queued_prefix_l
                 assert_eq!(side(&two, NOW + 301 * MS), [(0, 0); 3]);
                 assert_eq!(side(&four, NOW + 200 * MS), [(0, 0), (0, 4), (0, 0)]);
                 assert_eq!(side(&four, NOW + 201 * MS), [(0, 0); 3]);
+                assert_eq!(side(&unheard, NOW + 250 * MS), [(0, 0), (0, 0), (0, 4)]);
                 assert_eq!(bed.affinity.left_out(), 0);
             })
             .join()
@@ -482,6 +498,105 @@ fn under_an_accounting_time_multi_slice_writes_drain_carried_prefix_stamps() {
                 assert_eq!(bed.holders(&twenty_four, NOW + 420 * MS), [(1, 0, 24)]);
                 assert!(bed.holders(&twenty_four, NOW + 421 * MS).is_empty());
                 assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn under_an_accounting_time_a_queued_repeat_refreshes_only_its_deepest_block() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                let four = prompt(1_000, 4);
+                bed.decide(&request(&four, 7, NOW), Some(1));
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&four, 7, NOW + 150 * MS), Some(1));
+                    assert_eq!(bed.holders(&two, NOW + 200 * MS), [(1, 0, 2)]);
+                    assert!(bed.holders(&two, NOW + 201 * MS).is_empty());
+                    assert!(bed.holders(&two, NOW + 250 * MS).is_empty());
+                    assert_eq!(bed.holders(&four, NOW + 350 * MS), [(1, 0, 4)]);
+                    assert!(bed.holders(&four, NOW + 351 * MS).is_empty());
+                });
+                bed.decide(&request(&prompt(5_000, 2), 7, NOW + 160 * MS), Some(3));
+                assert_eq!(bed.holders(&two, NOW + 200 * MS), [(1, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 201 * MS).is_empty());
+                assert!(bed.holders(&two, NOW + 250 * MS).is_empty());
+                assert_eq!(bed.holders(&four, NOW + 350 * MS), [(1, 0, 4)]);
+                assert!(bed.holders(&four, NOW + 351 * MS).is_empty());
+
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&four, 7, NOW + 400 * MS), Some(1));
+                    assert!(bed.holders(&two, NOW + 410 * MS).is_empty());
+                    assert_eq!(bed.holders(&four, NOW + 600 * MS), [(1, 0, 4)]);
+                    assert!(bed.holders(&four, NOW + 601 * MS).is_empty());
+                });
+                bed.decide(&request(&prompt(6_000, 2), 7, NOW + 410 * MS), Some(3));
+                assert!(bed.holders(&two, NOW + 410 * MS).is_empty());
+                assert_eq!(bed.holders(&four, NOW + 600 * MS), [(1, 0, 4)]);
+                assert!(bed.holders(&four, NOW + 601 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn under_an_accounting_time_overflowing_carried_ends_stay_queued_and_account_evictions() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let ten = prompt(1_000, 10);
+                let refresh = NOW + 250 * MS;
+                bed.decide(&request(&ten, 7, NOW), Some(1));
+                bed.affinity.while_held(|| {
+                    for depth in 2..=9 {
+                        bed.decide(&request(&prompt(1_000, depth), 7, refresh), Some(1));
+                    }
+                    bed.decide(&request(&prompt(1_000, 1), 7, refresh), Some(1));
+                });
+                bed.decide(&request(&ten, 7, refresh), Some(1));
+                for depth in 1..=10 {
+                    let prefix = prompt(1_000, depth);
+                    assert_eq!(
+                        bed.holders(&prefix, refresh + 200 * MS),
+                        [(1, 0, depth)],
+                        "depth {depth} refreshed"
+                    );
+                    assert!(
+                        bed.holders(&prefix, refresh + 201 * MS).is_empty(),
+                        "depth {depth} expired"
+                    );
+                }
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let ten = prompt(1_000, 10);
+                let refresh = NOW + 250 * MS;
+                bed.decide(&request(&ten, 7, NOW), Some(1));
+                bed.affinity.while_held(|| {
+                    for depth in 2..=9 {
+                        bed.decide(&request(&prompt(1_000, depth), 7, refresh), Some(1));
+                    }
+                    bed.decide(&request(&prompt(1_000, 1), 7, refresh), Some(1));
+                    bed.decide(&request(&ten, 7, refresh), Some(1));
+                    assert_eq!(bed.affinity.left_out(), 0);
+                    for more in 2..9 {
+                        bed.decide(&request(&prompt(1_000 * more, 2), 7, refresh), Some(1));
+                    }
+                    assert_eq!(bed.affinity.left_out(), 1);
+                });
             })
             .join()
             .expect("the writer");

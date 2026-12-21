@@ -1195,8 +1195,18 @@ fn carried_prefix_ends_stamp_below_and_above_held_depth() {
     let head: Vec<u64> = (1..=3).collect();
     let three = keys(SEED, &head);
     let four = keys(SEED, &request(&head, &[4]));
-    predictor.record_stamped(&three, 0, worker(1), 1, 1_000, &[]);
-    predictor.record_stamped(&four, 0, worker(1), 2, 1_220, &[(2, 1_210)]);
+    assert_eq!(
+        predictor.record_stamped(&three, 0, worker(1), 1, 1_000, &[]),
+        3
+    );
+    assert!(predictor.holds_key(three[2], worker(1)));
+    assert!(!predictor.holds_key(four[3], worker(1)));
+    assert!(!predictor.holds_key(three[2], worker(2)));
+    assert_eq!(
+        predictor.record_stamped(&four, 0, worker(1), 2, 1_220, &[(2, Some(1_210))]),
+        4
+    );
+    assert!(predictor.holds_key(four[3], worker(1)));
     assert!(predictor.deepest(&four[..2]).stamped_within(1_410, 200));
     assert!(!predictor.deepest(&four[..2]).stamped_within(1_411, 200));
     assert!(predictor.deepest(&four[..3]).stamped_within(1_420, 200));
@@ -1204,7 +1214,10 @@ fn carried_prefix_ends_stamp_below_and_above_held_depth() {
     assert!(!predictor.deepest(&four[..1]).stamped_within(1_201, 200));
 
     let fresh = keys(SEED, &[10, 20, 30, 40]);
-    predictor.record_stamped(&fresh, 0, worker(1), 3, 2_000, &[(2, 2_100)]);
+    assert_eq!(
+        predictor.record_stamped(&fresh, 0, worker(1), 3, 2_000, &[(2, Some(2_100))]),
+        4
+    );
     assert!(predictor.deepest(&fresh[..1]).stamped_within(2_300, 200));
     assert!(predictor.deepest(&fresh[..2]).stamped_within(2_300, 200));
     assert!(!predictor.deepest(&fresh[..2]).stamped_within(2_301, 200));

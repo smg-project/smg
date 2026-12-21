@@ -432,7 +432,7 @@ fn membership_change_reclaims_obsolete_flush_epochs_and_does_not_revive_flushed_
         waits: false,
         reader: Reader::ALONE,
     };
-    waiting.keep(&record, &mut keys, 0, bed.ids[0], read, None);
+    waiting.keep(&record, &mut keys, 0, bed.ids[0], read, (None, Vec::new()));
 
     bed.affinity
         .forget_prefixes(&[bed.ids[0], WorkerId(99_999)]);

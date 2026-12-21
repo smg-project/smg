@@ -125,9 +125,11 @@ const STAMP_LEFT: u32 = 1 << 31;
 const STAMP_CLOCK: u32 = STAMP_LEFT - 1;
 
 #[inline(always)]
-fn stamp_at(stamp: u64, ends: &[(usize, u64)], depth: usize) -> u64 {
-    ends.iter()
-        .fold(stamp, |s, &(d, at)| if d >= depth { s.max(at) } else { s })
+fn stamp_at(stamp: u64, ends: &[(usize, Option<u64>)], depth: usize) -> u64 {
+    ends.iter().fold(stamp, |s, &(d, at)| match at {
+        Some(at) if d >= depth => s.max(at),
+        _ => s,
+    })
 }
 
 /// What a read found: the deepest block of the request that a worker of the pool was sent, and the
@@ -295,8 +297,8 @@ impl PrefixPredictor {
         known: usize,
         worker: WorkerId,
         tick: u16,
-    ) {
-        self.write::<false>(keys, known, worker, tick, 0, &[]);
+    ) -> usize {
+        self.write::<false>(keys, known, worker, tick, 0, &[])
     }
 
     /// Moves no later stamp back within a 31-bit clock range behind the newest write seen.
@@ -311,9 +313,9 @@ impl PrefixPredictor {
         worker: WorkerId,
         tick: u16,
         stamp: u64,
-        ends: &[(usize, u64)],
-    ) {
-        self.write::<true>(keys, known, worker, tick, stamp, ends);
+        ends: &[(usize, Option<u64>)],
+    ) -> usize {
+        self.write::<true>(keys, known, worker, tick, stamp, ends)
     }
 
     #[inline(always)]
@@ -324,15 +326,15 @@ impl PrefixPredictor {
         worker: WorkerId,
         tick: u16,
         stamp: u64,
-        ends: &[(usize, u64)],
-    ) {
+        ends: &[(usize, Option<u64>)],
+    ) -> usize {
         let blocks = keys.len();
         if blocks == 0 {
-            return;
+            return 0;
         }
         let Some(place) = self.place_of(worker) else {
             self.dropped += blocks as u64;
-            return;
+            return 0;
         };
         let stood = match known.checked_sub(1) {
             Some(last) if known <= blocks => {
@@ -352,16 +354,18 @@ impl PrefixPredictor {
         };
         let need = blocks - held;
         if STAMPED {
-            for &(depth, end_stamp) in ends.iter().filter(|&&(d, _)| d > 0 && d < held) {
-                if let Some(at) = self.probe(keys, depth - 1, Ask::Holds(place)) {
-                    self.stamp(at, end_stamp);
+            for &(depth, end_stamp) in ends {
+                if let Some(s) = end_stamp.filter(|_| depth > 0 && depth < held) {
+                    if let Some(at) = self.probe(keys, depth - 1, Ask::Holds(place)) {
+                        self.stamp(at, s);
+                    }
                 }
             }
             self.stamp(before, stamp_at(stamp, ends, held));
         }
         if need == 0 {
             self.end_at(before, tick);
-            return;
+            return held;
         }
         // The request's path is the newest before any block leaves for it, and its deepest block is
         // kept, as is the deepest the worker was sent.
@@ -376,6 +380,7 @@ impl PrefixPredictor {
         self.make_room(need, end, before);
         let room = need.min(self.bound.saturating_sub(self.placements));
         self.dropped += (need - room) as u64;
+        let mut placed = held;
         for (at, &key) in keys.iter().enumerate().take(held + room).skip(held) {
             let found = if at < have { self.find(key) } else { None };
             let (block, made) = match found {
@@ -410,6 +415,7 @@ impl PrefixPredictor {
                 self.stamp(block, stamp_at(stamp, ends, at + 1));
             }
             before = block;
+            placed = at + 1;
         }
         if before != NONE {
             self.end_at(before, tick);
@@ -418,12 +424,24 @@ impl PrefixPredictor {
             self.unlink(end);
             self.link_waiting(end);
         }
+        placed
     }
 
     /// Whether the record holds a place for the worker: it was sent a block and was not forgotten
     /// since.
     pub fn holds(&self, worker: WorkerId) -> bool {
         self.places.contains_key(&worker)
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "in-process")),
+        expect(dead_code, reason = "the engine over worker lists reads it")
+    )]
+    pub(crate) fn holds_key(&self, key: u64, worker: WorkerId) -> bool {
+        self.places
+            .get(&worker)
+            .zip(self.find(key))
+            .is_some_and(|(&place, block)| self.passes(self.block(block), Ask::Holds(place)))
     }
 
     /// The workers the record holds a place for.
