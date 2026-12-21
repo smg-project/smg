@@ -1042,6 +1042,7 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
                 shutdown_tx,
                 done,
                 join_error: metrics::Counter::noop(),
+                unavailable: metrics::Gauge::noop(),
                 ended: false,
             }),
         );
@@ -1113,6 +1114,7 @@ async fn a_mid_join_retirement_reaps_an_aborted_task_and_restarts_the_stream() {
                 shutdown_tx,
                 done,
                 join_error: metrics::Counter::noop(),
+                unavailable: metrics::Gauge::noop(),
                 ended: false,
             }),
         );
@@ -1178,6 +1180,7 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
                 shutdown_tx,
                 done,
                 join_error: metrics::Counter::noop(),
+                unavailable: metrics::Gauge::noop(),
                 ended: false,
             }),
         );
@@ -1240,6 +1243,7 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
                 shutdown_tx,
                 done,
                 join_error: metrics::Counter::noop(),
+                unavailable: metrics::Gauge::noop(),
                 ended: false,
             }),
         );

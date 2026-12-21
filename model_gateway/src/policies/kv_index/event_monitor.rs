@@ -265,6 +265,20 @@ impl KvEventMonitor {
         self.collector.on_worker_added_without_stream(worker).await;
     }
 
+    /// Reconciles `worker`'s stream against `desired(worker)` under the collector's slot lock.
+    pub async fn reconcile_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+        desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+    ) {
+        self.collector.reconcile_worker(worker, desired).await;
+    }
+
+    /// Worker URLs currently filed in any subscription slot.
+    pub(crate) async fn subscribed_urls(&self) -> Vec<String> {
+        self.collector.subscribed_urls().await
+    }
+
     /// Ends every worker's stream and drops every model's index and block size.
     pub async fn stop(&self) {
         self.collector.stop().await;

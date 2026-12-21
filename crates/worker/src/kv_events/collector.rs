@@ -208,6 +208,7 @@ struct Reservation {
     runtime: Option<Weak<WorkerRuntime>>,
     /// The URL of the worker that carried the stream.
     worker_url: String,
+    unavailable: metrics::Gauge,
 }
 
 /// Tracks the state of a slot's live subscription.
@@ -229,6 +230,7 @@ struct WorkerSubscription {
     done: watch::Receiver<()>,
     /// Pre-captured at spawn so off-path reaping never recreates a forgotten series.
     join_error: metrics::Counter,
+    unavailable: metrics::Gauge,
     /// Set under the slot lock, where a removal's first turn reads it.
     ended: bool,
 }
@@ -351,17 +353,46 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// collector without a registry holds every object. A stopped
     /// collector starts nothing: the add reads that on the same turns.
     pub async fn on_worker_added(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
-        let url = worker.url().to_string();
-        let model_id = Self::normalize_model_id(worker.model_id());
-
-        // Direct ZMQ supplies load records only.
-        if *worker.connection_mode() == ConnectionMode::Http
-            || (*worker.connection_mode() == ConnectionMode::Zmq
-                && kind == SubscriptionKind::Events)
-        {
-            debug!(worker_url = %Endpoint::redacted_str(&url), mode = %worker.connection_mode(), "non-gRPC worker, skipping KV event subscription");
+        if !Self::supports_kind(worker, kind) {
+            debug!(worker_url = %Endpoint::redacted_str(worker.url()), mode = %worker.connection_mode(), "non-gRPC worker, skipping KV event subscription");
             return;
         }
+        self.apply_worker_stream(worker, false, |_| Some(kind))
+            .await;
+    }
+
+    /// Reconciles `worker`'s stream against `desired(worker)`, restarting or ending an active
+    /// stream when its kind changes. `desired` runs under the slot lock on each turn and must not
+    /// wait or call the collector. Unlike [`Self::on_worker_added`], an unsupported kind counts
+    /// as `None`; whenever desired is `None`, any active stream ends, the push marker and engine
+    /// stall evidence clear, and `stream_retired` runs whether or not a stream was active.
+    pub async fn reconcile_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+        desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+    ) {
+        self.apply_worker_stream(worker, true, desired).await;
+    }
+
+    /// Worker URLs currently filed in any subscription slot.
+    pub async fn subscribed_urls(&self) -> Vec<String> {
+        self.worker_handles.lock().await.urls()
+    }
+
+    fn supports_kind(worker: &Arc<dyn Worker>, kind: SubscriptionKind) -> bool {
+        let mode = *worker.connection_mode();
+        mode != ConnectionMode::Http
+            && !(mode == ConnectionMode::Zmq && kind == SubscriptionKind::Events)
+    }
+
+    async fn apply_worker_stream(
+        &self,
+        worker: &Arc<dyn Worker>,
+        reconcile_kind: bool,
+        mut desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+    ) {
+        let url = worker.url().to_string();
+        let model_id = Self::normalize_model_id(worker.model_id());
 
         loop {
             let mut handles = self.worker_handles.lock().await;
@@ -377,18 +408,59 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 return;
             }
             let filed = handles.key_of(&url).map(str::to_owned);
-            let again = filed.as_ref().is_some_and(|key| handles.holds(key, worker));
+            let same_kind = filed
+                .as_deref()
+                .and_then(|k| handles.member_kind(k, worker));
+            let desired_kind = desired(worker).filter(|&k| Self::supports_kind(worker, k));
+            let target_key = desired_kind.map(|kind| Self::slot_key(worker, kind));
+            let again = same_kind.is_some()
+                && desired_kind.is_some_and(|kind| {
+                    !reconcile_kind
+                        || (filed.as_deref() == target_key.as_deref() && same_kind == Some(kind))
+                });
             // The member that the registry has replaced leaves as at its
             // removal, and the object given joins on a later turn.
             if let Some(old) = filed.as_ref().filter(|_| !again) {
                 handles.leave(old, &url);
                 let left = Self::settle(&mut handles, &self.start(), old, true);
                 drop(handles);
-                info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
+                if desired_kind.is_some() || matches!(left, Settled::Stop(_)) {
+                    let msg = match (desired_kind.is_some(), same_kind.is_some()) {
+                        (true, true) => "Restarting KV event subscription for updated subscription kind",
+                        (true, false) => "Restarting KV event subscription for a re-registered worker",
+                        (false, true) => "Ending KV event subscription: worker no longer requires a stream",
+                        (false, false) => "Ending the KV event subscription of a replaced worker: its successor streams nothing",
+                    };
+                    info!(worker_url = %Endpoint::redacted_str(&url), "{msg}");
+                }
                 self.finish_removal(old, left).await;
                 continue;
             }
-            let key = filed.unwrap_or_else(|| Self::slot_key(worker, kind));
+            let Some((kind, target_key)) = desired_kind.zip(target_key) else {
+                let shared = Self::slot_key(worker, SubscriptionKind::Loads);
+                if let Some(mut done) =
+                    [url.as_str(), &shared]
+                        .into_iter()
+                        .find_map(|k| match handles.get(k) {
+                            Some(Slot::Removing(h)) if h.done.has_changed().is_ok() => {
+                                Some(h.done.clone())
+                            }
+                            _ => None,
+                        })
+                {
+                    drop(handles);
+                    let _ = done.changed().await;
+                    continue;
+                }
+                if let Some(state) = worker.runtime_state() {
+                    state.forget_load_records();
+                }
+                if let Some(sink) = self.load_sink.get().and_then(Weak::upgrade) {
+                    sink.stream_retired(worker);
+                }
+                return;
+            };
+            let key = filed.unwrap_or(target_key);
             let (roster, join_result) = match handles.get_mut(&key) {
                 Some(Slot::Active(_)) if again => {
                     debug!(worker_url = %Endpoint::redacted_str(&url), "KV event subscription already active, skipping");
@@ -508,6 +580,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         };
         Metrics::init_kv_event_series(&url);
         let join_error = Metrics::kv_event_join_error_counter(&url);
+        let unavailable = Metrics::kv_events_unavailable_gauge(&url);
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
             state.init_kv_event_stats(kind == SubscriptionKind::Events);
@@ -696,6 +769,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 shutdown_tx,
                 done,
                 join_error,
+                unavailable,
                 ended: false,
             }),
         );
@@ -821,11 +895,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
         Self::subscription_gone(
             handles,
             start.host,
-            key,
-            &held.worker_url,
             &held.model_id,
             held.kind,
             held.runtime.as_ref(),
+            (key == held.worker_url).then_some(&held.unavailable),
         );
         Self::spawn_slot_task(handles, start, key);
     }
@@ -837,24 +910,23 @@ impl<H: KvEventHost> KvEventCollector<H> {
     fn subscription_gone(
         handles: &Slots<Slot>,
         host: &H,
-        key: &str,
-        worker_url: &str,
         model_id: &str,
         kind: SubscriptionKind,
         runtime: Option<&Weak<WorkerRuntime>>,
+        unavailable: Option<&metrics::Gauge>,
     ) {
         // A shared stream is one of load records alone: it raised neither
         // the gauge nor a flag, and its carrier's own stream may run by now.
-        if key != worker_url {
+        let Some(unavailable) = unavailable else {
             return;
-        }
+        };
         // A backend without KV events is no longer a blind spot once its
         // worker has left: lowered here, under the slot lock and only by
         // whoever freed this subscription's slot, so a re-add of the URL
         // that follows the removal cannot see its fresh gauge reset by a
         // stale caller, and a caller that dropped `on_worker_removed` early
         // does not leave it raised.
-        Metrics::set_kv_events_unavailable(worker_url, false);
+        unavailable.set(0.0);
         if let Some(state) = runtime.and_then(Weak::upgrade) {
             state.clear_kv_event_subscription();
         }
@@ -944,11 +1016,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     Self::subscription_gone(
                         handles,
                         start.host,
-                        key,
-                        &sub.worker_url,
                         &sub.model_id,
                         sub.kind,
                         sub.runtime.as_ref(),
+                        (key == sub.worker_url).then_some(&sub.unavailable),
                     );
                     Self::spawn_slot_task(handles, start, key);
                     return Some(sub);
@@ -962,6 +1033,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         kind: sub.kind,
                         runtime: sub.runtime.clone(),
                         worker_url: sub.worker_url.clone(),
+                        unavailable: sub.unavailable.clone(),
                     }),
                 );
                 Some(sub)
@@ -1001,7 +1073,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 error = %e,
                 "KV event subscription task failed"
             );
-            Metrics::record_kv_event_subscription_failure(worker_url, "join_error");
+            sub.join_error.increment(1);
         }
         // A task that ends on the shutdown signal lifts its reservation in
         // its own cleanup (`lift_turn`). One that did not reach
@@ -1051,7 +1123,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         error = %e,
                         "KV event subscription task failed"
                     );
-                    Metrics::record_kv_event_subscription_failure(&url, "join_error");
+                    sub.join_error.increment(1);
                 }
             }
         }
@@ -1358,6 +1430,7 @@ mod tests {
                         kind: sub.kind,
                         runtime: sub.runtime.clone(),
                         worker_url: sub.worker_url.clone(),
+                        unavailable: sub.unavailable.clone(),
                     }),
                 );
                 let _ = sub.shutdown_tx.send(());
@@ -2062,6 +2135,7 @@ mod tests {
                 shutdown_tx,
                 done,
                 join_error: metrics::Counter::noop(),
+                unavailable: metrics::Gauge::noop(),
                 ended: true,
             }),
         );
@@ -2130,6 +2204,7 @@ mod tests {
                     kind: SubscriptionKind::Events,
                     runtime: None,
                     worker_url: url.to_string(),
+                    unavailable: metrics::Gauge::noop(),
                 }),
             );
         }
@@ -2381,6 +2456,7 @@ mod tests {
                 kind: SubscriptionKind::Loads,
                 runtime: None,
                 worker_url: "grpc://127.0.0.1:19".to_string(),
+                unavailable: metrics::Gauge::noop(),
             }),
         );
 
@@ -3160,5 +3236,338 @@ mod tests {
             "unavailable clears once events reconnect"
         );
         collector.on_worker_removed(worker.url()).await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_worker_transitions_same_object_between_none_loads_and_events() {
+        let host = Arc::new(RecordingHost::default());
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:41");
+        let url = worker.url().to_string();
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert_eq!(collector.slot_ids(&url).await, (None, None));
+        assert!(collector.subscribed_urls().await.is_empty());
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let (loads_id, _) = collector.slot_ids(&url).await;
+        assert!(loads_id.is_some());
+        assert_eq!(collector.subscribed_urls().await, [url.as_str()]);
+        assert!(host.calls().is_empty());
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        assert_eq!(collector.slot_ids(&url).await, (loads_id, None));
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Events))
+            .await;
+        let (events_id, _) = collector.slot_ids(&url).await;
+        assert!(events_id.is_some() && events_id != loads_id);
+        assert!(host
+            .calls()
+            .iter()
+            .any(|c| c == "enroll unknown grpc://127.0.0.1:41"));
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let (back_to_loads, _) = collector.slot_ids(&url).await;
+        assert!(back_to_loads.is_some() && back_to_loads != events_id);
+        assert!(host.calls().iter().any(|c| c == "model_left unknown"));
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert_eq!(collector.slot_ids(&url).await, (None, None));
+        assert!(collector.subscribed_urls().await.is_empty());
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_worker_moves_ranked_worker_between_shared_loads_and_own_events() {
+        let host = Arc::new(RecordingHost::default());
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let rank0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:42")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .dp_config(0, 2)
+                .build(),
+        );
+        let rank1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:42")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .dp_config(1, 2)
+                .build(),
+        );
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Loads))
+            .await;
+        collector
+            .reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let (shared, _) = collector.slot_ids(rank0.url()).await;
+        assert_eq!(collector.slot_ids(rank1.url()).await, (shared, None));
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Events))
+            .await;
+        let (own, _) = collector.slot_ids(rank0.url()).await;
+        let (remaining, _) = collector.slot_ids(rank1.url()).await;
+        assert!(own.is_some() && remaining.is_some() && own != remaining);
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Loads))
+            .await;
+        assert_eq!(collector.slot_ids(rank0.url()).await, (remaining, None));
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_worker_retirement_clears_push_marker_and_guards_replacement() {
+        use crate::health::liveness;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let collector = KvEventCollector::new(Arc::new(RecordingHost::default()));
+        collector.set_worker_registry(&registry);
+        let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:43");
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let runtime = worker.runtime_state().expect("runtime");
+        runtime.note_load_record();
+        assert!(runtime.pushes_load_records());
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(
+            !runtime.pushes_load_records(),
+            "retiring the worker's stream must clear the pushed-load marker"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        assert_eq!(worker.stall_reason(), None);
+
+        let successor = unconnected_grpc_worker_at("grpc://127.0.0.1:43");
+        registry.register_or_replace(Arc::clone(&successor));
+        let successor_rt = successor.runtime_state().expect("successor runtime");
+        assert!(Arc::ptr_eq(&runtime, &successor_rt));
+        successor_rt.note_load_record();
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(
+            successor_rt.pushes_load_records(),
+            "stale retire for replaced worker must not clear successor push marker"
+        );
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_worker_retirement_withdraws_pushed_report_queued_push_and_receipts() {
+        use std::time::Instant;
+
+        use crate::{
+            common_proto::EngineLoad, health::manager::WorkerManager, load::monitor::WorkerMonitor,
+            test_support::LoadReaders, worker::WorkerStatus,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::new(RecordingHost::default()));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:44");
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let load = EngineLoad {
+            running_requests: 7,
+            load_only: true,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &load, Instant::now());
+        monitor.flush_pushed_for_test();
+        monitor.apply_pushed_load(&worker, 0, &load, Instant::now());
+        assert!(monitor.load_snapshot().get(worker.url()).is_some());
+        assert!(monitor.has_receipt(worker.url(), 0));
+        assert_eq!(monitor.pending_pushed_len(), 1);
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(
+            monitor.load_snapshot().get(worker.url()).is_none(),
+            "retiring load stream must withdraw published report"
+        );
+        let fleet = WorkerManager::fleet_loads(&registry, &monitor.load_snapshot(), None, "test");
+        assert!(fleet.loads.is_empty());
+        assert!(!monitor.has_receipt(worker.url(), 0));
+        assert_eq!(monitor.pending_pushed_len(), 0);
+        assert!(!worker.runtime_state().unwrap().pushes_load_records());
+
+        let successor = unconnected_grpc_worker_at("grpc://127.0.0.1:44");
+        successor.set_status(WorkerStatus::Ready);
+        registry.register_or_replace(Arc::clone(&successor));
+        monitor.apply_pushed_load(&successor, 0, &load, Instant::now());
+        monitor.flush_pushed_for_test();
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(
+            monitor.load_snapshot().get(successor.url()).is_some(),
+            "stale retire must not withdraw successor load report"
+        );
+        assert!(monitor.has_receipt(successor.url(), 0));
+        collector.stop().await;
+    }
+
+    #[test]
+    fn on_worker_removed_for_ended_subscription_after_upkeep_does_not_recreate_series() {
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+        const ENDED_CLEANUP_URL: &str = "grpc://127.0.0.1:45";
+        let series = worker_series::installed_or_default();
+        let recorder = WorkerSeriesRecorder::new(
+            PrometheusBuilder::new().build_recorder(),
+            Arc::clone(series),
+        );
+        let listed = || {
+            let mut rendered = String::new();
+            series.render_into(&mut rendered);
+            rendered
+                .lines()
+                .any(|line| line.contains(&format!("worker=\"{ENDED_CLEANUP_URL}\"")))
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let host = Arc::new(RecordingHost {
+                    refuses_open: true,
+                    ..Default::default()
+                });
+                let collector = KvEventCollector::new(host);
+                let worker = unconnected_grpc_worker_at(ENDED_CLEANUP_URL);
+                let url = worker.url().to_string();
+                let witness = Arc::downgrade(&worker);
+                collector
+                    .on_worker_added(&worker, SubscriptionKind::Events)
+                    .await;
+                wait_until("refused task ends and drops its worker handle", || {
+                    witness.strong_count() == 1
+                })
+                .await;
+                assert!(collector.task_ended(&url).await);
+
+                Metrics::remove_worker_metrics(&url, Arc::downgrade(&worker));
+                drop(worker);
+                series.run_upkeep();
+                assert!(!series.is_retired(&url));
+                assert!(!listed());
+
+                collector.on_worker_removed(&url).await;
+                assert!(
+                    !listed(),
+                    "URL-only cleanup of an ended subscription must not recreate retired series"
+                );
+                collector.stop().await;
+            });
+        });
+    }
+
+    #[tokio::test]
+    async fn reconcile_worker_retirement_clears_engine_stall_so_drained_worker_readmits() {
+        use std::time::Instant;
+
+        use crate::{
+            common_proto::EngineLoad, health::liveness, load::monitor::WorkerMonitor,
+            runtime::StallReason, test_support::LoadReaders, worker::WorkerStatus,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::new(RecordingHost::default()));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:46");
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &stalled_load, Instant::now());
+        let runtime = worker.runtime_state().expect("runtime");
+        assert!(runtime.engine_stalled());
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(
+            !runtime.engine_stalled(),
+            "retiring the stream must clear engine-stall evidence"
+        );
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "drained worker must readmit after load-stream retirement"
+        );
+
+        let successor = unconnected_grpc_worker_at("grpc://127.0.0.1:46");
+        successor.set_status(WorkerStatus::Ready);
+        registry.register_or_replace(Arc::clone(&successor));
+        monitor.apply_pushed_load(&successor, 0, &stalled_load, Instant::now());
+        let successor_rt = successor.runtime_state().expect("successor runtime");
+        assert!(successor_rt.engine_stalled());
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(
+            successor_rt.engine_stalled(),
+            "stale retire for replaced worker must not clear successor engine stall"
+        );
+        collector.stop().await;
     }
 }

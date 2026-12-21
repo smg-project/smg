@@ -25,7 +25,7 @@ use smg_worker::{
     },
     load::{monitor::LoadConsumer, state::LoadReceiver},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::{debug, info, warn};
 
 use super::{
@@ -281,6 +281,7 @@ pub struct PolicyRegistry {
     /// nothing bounds them here: with that bound off, and with no
     /// controller, where the spec's own check holds its caps under it.
     hold_room: Option<Arc<Semaphore>>,
+    policy_changes: Arc<watch::Sender<u64>>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -455,6 +456,7 @@ impl PolicyRegistry {
             labels: Arc::default(),
             callers: Arc::default(),
             hold_room: None,
+            policy_changes: Arc::new(watch::Sender::new(0)),
         }
     }
 
@@ -769,12 +771,22 @@ impl PolicyRegistry {
         }
     }
 
+    pub(crate) fn subscribe_policy_changes(&self) -> watch::Receiver<u64> {
+        self.policy_changes.subscribe()
+    }
+
+    fn notify_policy_changed(&self) {
+        self.policy_changes
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
     fn read_spec_again(&self, engine: &InProcess) {
         let spec = engine.spec();
         let pairs = TextNeeds::of_pairs(spec.engine());
         self.pair_text_needs.store(pairs.0, Ordering::Release);
         self.callers.read_spec(&spec);
         self.refresh_text_needs();
+        self.notify_policy_changed();
         Metrics::policy_spec_applied();
     }
 
@@ -1061,6 +1073,7 @@ impl PolicyRegistry {
                 .insert(model_id.to_string(), Arc::clone(&policy));
         });
         self.refresh_text_needs();
+        self.notify_policy_changed();
 
         policy
     }
@@ -1116,6 +1129,7 @@ impl PolicyRegistry {
                 model_id
             );
             self.refresh_text_needs();
+            self.notify_policy_changed();
         }
     }
 
@@ -1230,6 +1244,7 @@ impl PolicyRegistry {
     pub fn clear(&self) {
         self.model_policies.clear();
         self.refresh_text_needs();
+        self.notify_policy_changed();
     }
 
     /// Set the prefill policy for PD mode (set once at startup).
@@ -1246,6 +1261,7 @@ impl PolicyRegistry {
         self.publish_with_shared_state(&policy, || {
             let _ = self.prefill_policy.set(Arc::clone(&policy));
         });
+        self.notify_policy_changed();
     }
 
     pub fn set_dp_rank_policy(&self, policy: Arc<dyn DPRankLoadPolicy>) {
@@ -1255,6 +1271,7 @@ impl PolicyRegistry {
         self.count_classic_policy();
         debug!("set dp rank policy");
         let _ = self.dp_rank_policy.set(policy);
+        self.notify_policy_changed();
     }
 
     pub fn get_dp_rank_policy(&self) -> Option<Arc<dyn DPRankLoadPolicy>> {
@@ -1271,6 +1288,7 @@ impl PolicyRegistry {
         self.publish_with_shared_state(&policy, || {
             let _ = self.decode_policy.set(Arc::clone(&policy));
         });
+        self.notify_policy_changed();
     }
 
     /// Sets the encode policy for EPD mode; a later call, or one where Grand Central places
@@ -1283,6 +1301,7 @@ impl PolicyRegistry {
         self.publish_with_shared_state(&policy, || {
             let _ = self.encode_policy.set(Arc::clone(&policy));
         });
+        self.notify_policy_changed();
     }
 
     /// The prefill policy for PD mode, or the default policy when none is set.

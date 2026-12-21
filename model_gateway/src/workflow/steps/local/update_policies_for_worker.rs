@@ -11,7 +11,7 @@ use crate::{
     routers::common::pd_admission,
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
-        steps::shared::{start_kv_stream, UpdatePoliciesStep},
+        steps::shared::{reconcile_kv_stream, UpdatePoliciesStep},
     },
 };
 
@@ -97,10 +97,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
         // follow it; last in the step because a restart waits for the old task to end.
         for worker in updated_workers {
             pd_admission::follow_rebuilt_decode_window(&app_context.worker_registry, worker);
-            let needs_kv_events = app_context
-                .policy_registry
-                .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(app_context, worker, needs_kv_events).await;
+            reconcile_kv_stream(app_context, worker).await;
         }
 
         Ok(StepResult::Success)

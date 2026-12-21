@@ -1079,6 +1079,10 @@ impl Metrics {
             .set(if unavailable { 1.0 } else { 0.0 });
     }
 
+    pub(crate) fn kv_events_unavailable_gauge(worker_url: &str) -> metrics::Gauge {
+        gauge!("smg_kv_events_unavailable", "worker" => intern_string(worker_url))
+    }
+
     /// Count the named values a pushed load record or a polled answer stated that the report
     /// dropped at a bound.
     pub fn record_engine_load_values_dropped(worker_url: &str, dropped: usize) {
