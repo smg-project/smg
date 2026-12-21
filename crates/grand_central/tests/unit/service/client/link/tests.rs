@@ -163,6 +163,36 @@ impl Peer {
         mem::replace(self, next)
     }
 
+    pub(crate) fn redial_over(
+        &self,
+        window: u32,
+        session: mpsc::UnboundedReceiver<Result<ControllerFrame, Status>>,
+        decisions: mpsc::UnboundedReceiver<Result<DecideAnswer, Status>>,
+    ) -> Option<[JoinHandle<()>; 2]> {
+        let (report, reports) = mpsc::channel(FRAME_QUEUE);
+        let (request, requests) = mpsc::unbounded_channel();
+        let shared = &self.link.shared;
+        let (seat, floor) = shared.seat(
+            stub(Endpoint::from_static(NOWHERE)),
+            LEADER_TERM,
+            report,
+            request,
+        );
+        let number = seat.session();
+        let told = welcome(window, GRACE);
+        let first = shared.hello(GATEWAY, floor, told.protocol);
+        let _reports = shared.session_frames(number, first, reports);
+        let _requests = shared.decide_requests(number, requests);
+        shared.welcomed(number, WELCOME_TERM.max(floor), Some(0), &told.hashing);
+        shared.start(
+            number,
+            told,
+            WELCOME_TERM.max(floor),
+            UnboundedReceiverStream::new(session),
+            UnboundedReceiverStream::new(decisions),
+        )
+    }
+
     pub(crate) fn redial_speaking(&mut self, window: u32, protocol: u32) -> Self {
         let told = Welcome {
             protocol,
@@ -198,6 +228,27 @@ impl Peer {
     pub(crate) async fn end_session(&mut self) {
         let link = self.link.clone();
         closes(&link, || drop(self.controller.take())).await;
+    }
+
+    pub(crate) fn close_controller(&mut self) {
+        self.controller = None;
+    }
+
+    pub(crate) fn close_streams(&mut self) {
+        self.controller = None;
+        self.decide = None;
+    }
+
+    pub(crate) fn end_now(&self) {
+        let (session, _) = self.link.shared.standing_session().expect("session stands");
+        self.link.shared.read_session(
+            session,
+            ControllerFrame {
+                term: self.link.term_floor(),
+                frame: Some(controller_frame::Frame::NotLeader(NotLeader::default())),
+                ..ControllerFrame::default()
+            },
+        );
     }
 
     pub(crate) fn controller(&self, term: u64, frame: Option<controller_frame::Frame>) {
@@ -279,6 +330,37 @@ impl Peer {
         for reader in readers {
             within(reader).await.expect("the reader ends cleanly");
         }
+    }
+
+    pub(crate) async fn join_panicked_controller(self, expected: &str) {
+        self.join_panicked_pair(true, expected).await;
+    }
+
+    pub(crate) async fn join_panicked_decide(self, expected: &str) {
+        self.join_panicked_pair(false, expected).await;
+    }
+
+    async fn join_panicked_pair(self, controller_failed: bool, expected: &str) {
+        let [controller, decide] = self.readers;
+        let (failed, sibling) = if controller_failed {
+            (controller, decide)
+        } else {
+            (decide, controller)
+        };
+        let err = within(failed)
+            .await
+            .expect_err("failing reader must resume original panic");
+        assert!(err.is_panic(), "failing reader must end by panic");
+        let payload = err.into_panic();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        assert_eq!(msg, Some(expected), "failing reader panic payload");
+        within(sibling)
+            .await
+            .expect("sibling reader must exit normally");
+        drop((self.controller, self.decide));
     }
 }
 

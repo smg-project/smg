@@ -3791,7 +3791,10 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
 
     for (dtype, expected_large) in [
         (EncoderDtype::BFloat16, if gathered { 1 } else { 2 }),
-        (EncoderDtype::Float16, 2),
+        (
+            EncoderDtype::Float16,
+            if runtime_f16c_dispatch_active() { 1 } else { 2 },
+        ),
         (EncoderDtype::Float32, if gathered { 1 } else { 2 }),
     ] {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -3816,7 +3819,7 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
     }
 }
 
-fn pixtral_f16_one_pass_expected() -> bool {
+fn runtime_f16c_dispatch_active() -> bool {
     #[cfg(all(
         target_arch = "x86_64",
         not(all(target_feature = "avx2", target_feature = "f16c"))
@@ -3847,7 +3850,7 @@ fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
     let image = DynamicImage::ImageRgb8(RgbImage::new(1024, 768));
 
     let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
-    if pixtral_f16_one_pass_expected() {
+    if runtime_f16c_dispatch_active() {
         dtypes.push(EncoderDtype::Float16);
     } else {
         assert!(
@@ -3900,7 +3903,7 @@ fn small_pixtral_wires_allocate_no_heap_table() {
     };
     let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
 
-    let f16_served = pixtral_f16_one_pass_expected();
+    let f16_served = runtime_f16c_dispatch_active();
     let dtypes: &[EncoderDtype] = if f16_served {
         &[
             EncoderDtype::BFloat16,
@@ -4070,7 +4073,7 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
     ] {
         let expected = proc.preprocess(&batch).expect_err("preprocess refuses");
         let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
-        if pixtral_f16_one_pass_expected() {
+        if runtime_f16c_dispatch_active() {
             dtypes.push(EncoderDtype::Float16);
         } else {
             assert!(
@@ -4117,7 +4120,7 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
 
     // Overflowing layout refusal (2x 1x1 with patch_size = 1<<30 -> 12 EiB f16/bf16 wire)
     // must return ReserveRefused before resizing or reserving any buffer.
-    if pixtral_f16_one_pass_expected() {
+    if runtime_f16c_dispatch_active() {
         let huge_cfg = PreProcessorConfig {
             patch_size: Some(PatchSize {
                 height: Some(1 << 30),
@@ -4168,7 +4171,7 @@ fn pixtral_one_pass_wire_resizes_first_image_before_taking_wire() {
     let gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 1536));
     let rgb_bytes = 2048 * 1536 * 3;
     let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
-    if pixtral_f16_one_pass_expected() {
+    if runtime_f16c_dispatch_active() {
         dtypes.push(EncoderDtype::Float16);
     }
     for dtype in dtypes {
@@ -4215,7 +4218,7 @@ fn pixtral_append_wire_keeps_thread_scratch_within_24_kib() {
         (160, 128, EncoderDtype::Float32),
         (256, 160, EncoderDtype::BFloat16),
     ];
-    if pixtral_f16_one_pass_expected() {
+    if runtime_f16c_dispatch_active() {
         cases.push((128, 64, EncoderDtype::Float16));
         cases.push((160, 128, EncoderDtype::Float16));
         cases.push((256, 160, EncoderDtype::Float16));
@@ -4286,7 +4289,7 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
         ("2x 3840x2160 rgb", [&rgb4k, &rgb4k]),
     ] {
         let mut dtypes = vec![EncoderDtype::BFloat16, EncoderDtype::Float32];
-        if pixtral_f16_one_pass_expected() {
+        if runtime_f16c_dispatch_active() {
             dtypes.push(EncoderDtype::Float16);
         }
         for dtype in dtypes {
