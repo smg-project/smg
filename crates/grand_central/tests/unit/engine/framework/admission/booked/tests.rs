@@ -7,7 +7,7 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Bookings, Standing, SHARDS};
+use super::{Admitted, Bookings, Part, Standing, SHARDS};
 
 thread_local! {
     static LOOKUPS: Cell<u32> = const { Cell::new(0) };
@@ -124,6 +124,23 @@ pub(crate) fn chosen(admitted: &Admitted) -> usize {
     admitted.bookings.get().map_or(0, |bookings| {
         bookings.0.iter().map(|kept| kept.lock().chosen.len()).sum()
     })
+}
+
+pub(crate) fn at_the_crossing(step: impl FnMut() + 'static) {
+    super::super::tests::at_the_crossing(step);
+}
+
+pub(crate) fn at_the_rejudge(step: impl FnOnce() + 'static) {
+    super::super::tests::at_the_rejudge(step);
+}
+
+pub(crate) fn released(admitted: &Admitted, pool: usize) {
+    for members in admitted.senders.load().values() {
+        let of_pool = members.iter().filter(|member| member.pool == pool);
+        for member in of_pool.filter(|member| member.load.on.read().0 > 0) {
+            member.unpicked(Part::default(), 0, true);
+        }
+    }
 }
 
 /// Each shard holds one booking map and three charge maps, even when empty.

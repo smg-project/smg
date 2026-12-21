@@ -1,8 +1,15 @@
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::{
+    cell::Cell,
+    panic::{catch_unwind, AssertUnwindSafe},
+    rc::Rc,
+};
 
 use super::*;
 use crate::{
-    engine::{decision::ADMISSION, framework::admission::booked::tests::booked},
+    engine::{
+        decision::ADMISSION,
+        framework::admission::booked::tests::{at_the_crossing, at_the_rejudge, booked, released},
+    },
     service::{
         controller::{
             decision_slots::tests::{holding_at, holding_under, holding_with},
@@ -83,6 +90,24 @@ pub(super) fn ticket_of(decision: &Decision) -> u64 {
         Decision::Queue(queue) => queue.ticket,
         other => panic!("no ticket: {other:?}"),
     }
+}
+
+fn late_mark(
+    bed: &'static (Arc<MemoryStore>, Arc<Objects<Members>>),
+    pool: usize,
+    arrives: impl FnOnce() -> Option<u64> + 'static,
+) -> Rc<Cell<Option<u64>>> {
+    let release = move || {
+        bed.0.with_snapshot(|world| {
+            let admitted = world.spec().engine().admitted().expect("an admission");
+            released(admitted, pool);
+        });
+    };
+    at_the_crossing(move || at_the_crossing(release));
+    let ticket = Rc::new(Cell::new(None));
+    let filed_ticket = Rc::clone(&ticket);
+    at_the_rejudge(move || filed_ticket.set(arrives()));
+    ticket
 }
 
 /// The high bits identify the decision term. The counter below them is local to the ticket file.

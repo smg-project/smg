@@ -777,6 +777,8 @@ impl Since {
                     deferred: false,
                 };
             }
+            #[cfg(test)]
+            super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     load_limits.moved_over(was, next);

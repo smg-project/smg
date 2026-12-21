@@ -312,7 +312,7 @@ impl Host {
                     noted,
                     SessionCountedUnder::default,
                     None,
-                    false,
+                    AskFlags::NONE,
                     NoStep,
                     &mut decision,
                 );
