@@ -2148,6 +2148,18 @@ async fn unsubmitted_claim_handed_off_after_cleanup_reattaches_beneath_pending_o
         .await
         .unwrap();
     assert_eq!(next(&mut started).await, "first");
+    assert_eq!(
+        queue.status_claims.slots.get(key).map(|s| s.0),
+        Some(claim_c.claim_id),
+        "C must keep owning the slot after older A starts"
+    );
+    let before_drop = queue
+        .get_status(key)
+        .expect("pending C must stay visible after older A starts");
+    assert_eq!(
+        (before_drop.job_type.as_str(), before_drop.status.as_str()),
+        ("Other", "pending")
+    );
     drop(claim_c);
 
     let status = queue
@@ -2280,4 +2292,207 @@ async fn unsubmitted_claim_handed_off_after_cleanup_reattaches_beneath_pending_o
 
     a_tx.send(()).unwrap();
     wait_status_cleared(&queue, key).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn newer_claim_promotes_over_restored_pending_or_processing_owner() {
+    let key = Work::Other("reg2").key();
+
+    // Case 1: claim 1 and 2 unsubmitted, 3 finishes, 4 claims, 1 submits, 4 drops restoring pending
+    // owner 1, then 2 submits while 1 is pending.
+    let (r1_tx, r1_rx) = oneshot::channel();
+    let (reg2_tx, reg2_rx) = oneshot::channel();
+    let (host, mut started, _) = RaceHost::new(vec![("r1", r1_rx), ("reg2", reg2_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    let claim_1 = queue
+        .claim_status_if_idle(&Work::Removal("r1"))
+        .expect("removal 1 claims");
+    let id_1 = claim_1.claim_id;
+    let claim_2 = queue
+        .claim_status_if_idle(&Work::Other("reg2"))
+        .expect("registration 2 claims");
+    let id_2 = claim_2.claim_id;
+    let claim_3 = queue
+        .claim_status_if_idle(&Work::Removal("r3"))
+        .expect("removal 3 claims");
+    queue
+        .submit_with_claim(Work::Removal("r3"), claim_3)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "r3");
+    wait_status_cleared(&queue, key).await;
+
+    let claim_4 = queue
+        .claim_status_if_idle(&Work::Other("reg4"))
+        .expect("registration 4 claims");
+    queue
+        .submit_with_claim(Work::Removal("r1"), claim_1)
+        .await
+        .unwrap();
+    drop(claim_4);
+    assert_eq!(queue.status_claims.slots.get(key).map(|s| s.0), Some(id_1));
+    let restored = queue
+        .get_status(key)
+        .expect("dropping 4 restores pending removal 1");
+    assert_eq!(
+        (restored.job_type.as_str(), restored.status.as_str()),
+        ("Removal", "pending")
+    );
+
+    queue
+        .submit_with_claim(Work::Other("reg2"), claim_2)
+        .await
+        .unwrap();
+    assert_eq!(
+        queue.status_claims.slots.get(key).map(|s| (s.0, s.1.len())),
+        Some((id_2, 1)),
+        "submitting newer registration 2 must atomically promote over restored pending owner 1"
+    );
+    let promoted = queue
+        .get_status(key)
+        .expect("promoted registration 2 sets pending status");
+    assert_eq!(
+        (promoted.job_type.as_str(), promoted.status.as_str()),
+        ("Other", "pending")
+    );
+
+    let mut seen = [next(&mut started).await, next(&mut started).await];
+    seen.sort_unstable();
+    assert_eq!(seen, ["r1", "reg2"]);
+    let status = queue
+        .get_status(key)
+        .expect("promoted registration 2 tracks processing");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+    assert!(
+        queue.claim_status_if_idle(&Work::Other("dup")).is_none(),
+        "duplicate registration must be refused while promoted 2 runs"
+    );
+
+    r1_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .status_claims
+            .slots
+            .get(key)
+            .is_none_or(|s| !s.1.is_empty())
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("displaced removal 1 drains on completion");
+    let status = queue
+        .get_status(key)
+        .expect("finishing older removal 1 leaves promoted 2 active");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+    assert!(queue.claim_status_if_idle(&Work::Other("dup2")).is_none());
+
+    reg2_tx.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
+
+    // Case 2: same ordering when 1 has already started processing before 4 drops and 2 submits.
+    let (r1_tx, r1_rx) = oneshot::channel();
+    let (reg2_tx, reg2_rx) = oneshot::channel();
+    let (host, mut started, mut failed) = RaceHost::new(vec![("r1", r1_rx), ("first", reg2_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    let claim_1 = queue
+        .claim_status_if_idle(&Work::Removal("r1"))
+        .expect("removal 1 claims");
+    let id_1 = claim_1.claim_id;
+    let claim_2 = queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("registration 2 claims");
+    let id_2 = claim_2.claim_id;
+    let claim_3 = queue
+        .claim_status_if_idle(&Work::Removal("r3"))
+        .expect("removal 3 claims");
+    queue
+        .submit_with_claim(Work::Removal("r3"), claim_3)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "r3");
+    wait_status_cleared(&queue, key).await;
+
+    let claim_4 = queue
+        .claim_status_if_idle(&Work::Other("reg4"))
+        .expect("registration 4 claims");
+    queue
+        .submit_with_claim(Work::Removal("r1"), claim_1)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "r1");
+    drop(claim_4);
+    assert_eq!(queue.status_claims.slots.get(key).map(|s| s.0), Some(id_1));
+    let restored = queue
+        .get_status(key)
+        .expect("dropping 4 restores processing removal 1");
+    assert_eq!(
+        (restored.job_type.as_str(), restored.status.as_str()),
+        ("Removal", "processing")
+    );
+
+    queue
+        .submit_with_claim(Work::Other("first"), claim_2)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "first");
+    assert_eq!(
+        queue.status_claims.slots.get(key).map(|s| (s.0, s.1.len())),
+        Some((id_2, 1)),
+        "submitting newer registration 2 must atomically promote over restored processing owner 1"
+    );
+    let status = queue
+        .get_status(key)
+        .expect("promoted registration 2 tracks processing over restored processing owner");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+    assert!(
+        queue.claim_status_if_idle(&Work::Other("dup")).is_none(),
+        "duplicate registration must be refused while promoted 2 runs"
+    );
+
+    r1_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .status_claims
+            .slots
+            .get(key)
+            .is_none_or(|s| !s.1.is_empty())
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("displaced removal 1 drains on completion");
+    let status = queue
+        .get_status(key)
+        .expect("finishing older removal 1 leaves promoted 2 active");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+    assert!(queue.claim_status_if_idle(&Work::Other("dup2")).is_none());
+
+    reg2_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "first");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .get_status(key)
+            .is_none_or(|status| status.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("promoted registration 2 records its terminal failure");
 }

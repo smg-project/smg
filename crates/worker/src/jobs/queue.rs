@@ -99,7 +99,8 @@ fn is_in_flight(status: &JobStatus) -> bool {
 }
 
 /// Active/displaced claim ids and legacy claims, written only under that key's `status_map` entry
-/// lock, which is always taken before `slots` or `legacy`.
+/// lock, which is always taken before `slots` or `legacy`. A slot's displaced claims are sorted by
+/// id, oldest first, and all below its active id.
 #[derive(Default)]
 struct Claims {
     slots: DashMap<String, (u64, Vec<(u64, JobStatus)>)>,
@@ -1016,13 +1017,20 @@ impl<H: JobHost> JobQueue<H> {
             (Some(id), Entry::Occupied(e)) if is_in_flight(e.get()) => (id, e),
             (_, entry) => return Self::stamp(entry, claims, job_type, false),
         };
-        if e.get().job_type == job_type
-            && claims.is_none_or(|c| c.slots.get(url).is_some_and(|s| s.0 == id))
-        {
-            e.insert(JobStatus::pending(job_type, url));
-        } else if id != 0 && e.get().status == "pending" {
-            let slot = claims.and_then(|c| c.slots.get_mut(url));
-            if let Some(mut s) = slot.filter(|s| id < s.0) {
+        let Some(c) = claims else {
+            if e.get().job_type == job_type {
+                e.insert(JobStatus::pending(job_type, url));
+            }
+            return id;
+        };
+        if let Some(mut s) = c.slots.get_mut(url) {
+            if s.0 == id && e.get().job_type == job_type {
+                e.insert(JobStatus::pending(job_type, url));
+            } else if id > s.0 && id <= c.next.load(Ordering::Relaxed) {
+                let old = std::mem::replace(&mut s.0, id);
+                let prev = e.insert(JobStatus::pending(job_type, url));
+                s.1.push((old, prev));
+            } else if id != 0 && id < s.0 && e.get().status == "pending" {
                 if let Err(pos) = s.1.binary_search_by_key(&id, |(p, _)| *p) {
                     s.1.insert(pos, (id, JobStatus::pending(job_type, url)));
                 }
