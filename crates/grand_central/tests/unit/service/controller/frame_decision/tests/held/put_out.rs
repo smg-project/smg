@@ -68,10 +68,7 @@ fn leased(bed: &Bed, id: u8) -> Lease {
     filed.expect("a pick")
 }
 
-fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
-    let (store, objects) = bed;
-    let mut frame = frame_of(id, None);
-    frame.named_worker = Some(number);
+fn leased_frame((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
     let taken = taken_at(&request, GATEWAY, (now, now), None);
@@ -85,21 +82,16 @@ fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
     filed.expect("the store files the lease").expect("a pick")
 }
 
+fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
+    let mut frame = frame_of(id, None);
+    frame.named_worker = Some(number);
+    leased_frame(bed, frame)
+}
+
 fn leased_in(bed: &Bed, id: u8, band: i32) -> Lease {
-    let (store, objects) = bed;
     let mut frame = frame_of(id, None);
     frame.facts.as_mut().expect("the frame's facts").priority = band;
-    let request = Checked::new(frame).expect("a frame the record holds");
-    let now = Instant::now();
-    let taken = taken_at(&request, GATEWAY, (now, now), None);
-    let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let loads = Arc::new(LoadSnapshot::default());
-    let filed = store.deciding(|world| {
-        let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
-        let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, objects, &taken, 1, &decision, booked)
-    });
-    filed.expect("the store files the lease").expect("a pick")
+    leased_frame(bed, frame)
 }
 
 fn send(bed: &Bed, hand: &Hand, lease: &Lease) {
@@ -532,22 +524,10 @@ fn ranked_bed(document: AppliedSpec) -> Bed {
 }
 
 fn leased_with_tokens(bed: &Bed, id: u8, band: i32, tokens: u32) -> Lease {
-    let (store, objects) = bed;
     let mut frame = frame_of(id, None);
     let facts = frame.facts.as_mut().expect("the frame's facts");
-    facts.priority = band;
-    facts.prompt_tokens = tokens;
-    let request = Checked::new(frame).expect("a frame the record holds");
-    let now = Instant::now();
-    let taken = taken_at(&request, GATEWAY, (now, now), None);
-    let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let loads = Arc::new(LoadSnapshot::default());
-    let filed = store.deciding(|world| {
-        let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
-        let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, objects, &taken, 1, &decision, booked)
-    });
-    filed.expect("the store files the lease").expect("a pick")
+    (facts.priority, facts.prompt_tokens) = (band, tokens);
+    leased_frame(bed, frame)
 }
 
 fn send_at(bed: &Bed, hand: &Hand, lease: &Lease, target_index: u32) {
