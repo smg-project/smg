@@ -294,8 +294,20 @@ fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
 
     use crate::test_support::count_worker_reads;
 
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
     let registry = WorkerRegistry::new();
     let reads = Arc::new(AtomicUsize::new(0));
+    let check = |expected: usize| {
+        assert_eq!(registry.overloaded_worker_count("m"), expected);
+        assert_eq!(registry.model_overloaded.contains_key("m"), expected > 0);
+        let sample = format!("smg_workers_overloaded{{model=\"m\"}} {expected}");
+        assert!(
+            handle.render().lines().any(|line| line == sample),
+            "{sample}"
+        );
+    };
     let pre_seeded = |url: &str| {
         let worker = ready_worker(url, "m");
         worker
@@ -308,16 +320,27 @@ fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
     let id = registry
         .register(pre_seeded("http://127.0.0.1:9736"))
         .expect("registers");
-    assert_eq!(registry.overloaded_worker_count("m"), 1);
+    check(1);
     assert!(registry.remove(&id).is_some());
-    assert_eq!(registry.overloaded_worker_count("m"), 0);
-    assert!(!registry.model_overloaded.contains_key("m"));
+    check(0);
 
     registry
         .register(pre_seeded("http://127.0.0.1:9737"))
         .expect("registers");
-    assert_eq!(registry.overloaded_worker_count("m"), 1);
+    check(1);
     registry.register_or_replace(ready_worker("http://127.0.0.1:9737", "m"));
-    assert_eq!(registry.overloaded_worker_count("m"), 0);
-    assert!(!registry.model_overloaded.contains_key("m"));
+    check(0);
+
+    let inner = ready_worker("http://127.0.0.1:9738", "m");
+    inner.runtime_state().expect("runtime").set_overloaded(true);
+    let id = registry
+        .register(count_worker_reads(Arc::clone(&inner), Arc::clone(&reads)))
+        .expect("registers");
+    check(1);
+    assert!(registry.replace(&id, Arc::clone(&inner)));
+    assert!(inner.is_overloaded());
+    check(1);
+    assert!(registry.remove(&id).is_some());
+    assert!(!inner.is_overloaded());
+    check(0);
 }

@@ -3642,12 +3642,7 @@ mod overload_edge {
             let mut empty = match (&entering, leaving_veto, entering_veto) {
                 (Some(w), true, true) => Some(self.update_overload_counts(&mut edge, w, true)),
                 (_, _, true) => None,
-                _ => leaving.and_then(|w| {
-                    self.apply_overload_edge(&mut edge, w, false).or_else(|| {
-                        (!edge.counted.is_empty())
-                            .then(|| self.update_overload_counts(&mut edge, w, false))
-                    })
-                }),
+                _ => leaving.and_then(|w| self.apply_overload_edge(&mut edge, w, false)),
             };
             prepare();
             // After `prepare` swaps in the predecessor's clear runtime; `Worker::set_overloaded`
@@ -3656,6 +3651,13 @@ mod overload_edge {
                 w.set_overloaded(true);
                 self.overload_edges.fetch_add(1, Ordering::Relaxed);
                 empty = Some(self.update_overload_counts(&mut edge, w, true));
+            } else if empty.is_none() {
+                empty = match entering.as_ref().filter(|w| veto(w).is_some()) {
+                    Some(w) => Some(self.update_overload_counts(&mut edge, w, true)),
+                    None => leaving
+                        .filter(|w| edge.counted.contains_key(w.url()))
+                        .map(|w| self.update_overload_counts(&mut edge, w, false)),
+                };
             }
             let (left, update) = self.write_worker_entry(&edge, worker_id, entering);
             drop(edge);
