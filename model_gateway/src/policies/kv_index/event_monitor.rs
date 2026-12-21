@@ -26,7 +26,7 @@ use index_sink::{IndexSink, OpenRow, PendingEngine};
 use smg_worker::kv_events::port;
 pub use smg_worker::kv_events::SubscriptionKind;
 use smg_worker::kv_events::{
-    port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost, KvEventOpen,
+    port::KvEventSink, KvEventCollector, KvEventFeed, KvEventHost, KvEventOpen, MemberEnroll,
 };
 
 const STATS_INTERVAL_SECS: u64 = 30;
@@ -134,16 +134,33 @@ impl KvEventHost for IndexHost {
     }
 
     fn enroll_member(&self, engine: &str, worker: &Arc<dyn Worker>, model: &str) -> bool {
+        self.enroll_member_checked(engine, worker, model) == MemberEnroll::Resync
+    }
+
+    fn enroll_member_checked(
+        &self,
+        engine: &str,
+        worker: &Arc<dyn Worker>,
+        model: &str,
+    ) -> MemberEnroll {
         if let Some(bs) = worker.metadata().spec.kv_block_size.filter(|&bs| bs > 0) {
             self.sink
                 .set_block_size(model, u32::try_from(bs).unwrap_or(u32::MAX));
         }
         self.sink
-            .enroll_member(engine, worker.url(), worker.dp_rank())
+            .enroll_member_checked(engine, worker.url(), worker.dp_rank())
+    }
+
+    fn take_refused_members(&self, engine: &str) -> Vec<String> {
+        self.sink.take_refused_members(engine)
     }
 
     fn remove_member(&self, engine: &str, worker_url: &str) {
-        self.sink.remove_member(engine, worker_url);
+        let _ = self.remove_member_count(engine, worker_url);
+    }
+
+    fn remove_member_count(&self, engine: &str, worker_url: &str) -> usize {
+        self.sink.remove_member_count(engine, worker_url)
     }
 
     fn model_left(&self, model: &str) {

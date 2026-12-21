@@ -55,6 +55,7 @@ mod earlier_leases;
 mod in_flight;
 mod limits;
 mod order;
+mod owed_wakes;
 mod pushed;
 mod put_out;
 mod put_out_frees;

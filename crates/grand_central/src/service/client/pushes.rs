@@ -36,13 +36,13 @@ pub async fn apply_pushes(
     loop {
         let push = tokio::select! {
             biased;
-            push = pushes.next() => push,
+            push = pushes.next_in_session() => push,
             Ok(()) = counts.changed() => {
                 state_hosts(engine, *counts.borrow_and_update());
                 continue;
             }
         };
-        let Some(push) = push else {
+        let Some((session, push)) = push else {
             break;
         };
         // The link records any count update before the frame's push. Read again
@@ -61,7 +61,7 @@ pub async fn apply_pushes(
                 Err(refused.to_string())
             }
         };
-        link.spec_ack(generation, answer);
+        link.spec_ack_in_session(session, generation, answer);
         task::yield_now().await;
     }
 }

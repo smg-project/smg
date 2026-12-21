@@ -3,7 +3,7 @@ use super::{
     HeaderAsked, RequestMatch, Tenant,
 };
 use crate::{
-    document::spec::{KeySourceSpec, PolicySpec, ProfileSpec, RoutingKeySpec, SpecError},
+    document::spec::{KeySourceSpec, Needs, PolicySpec, ProfileSpec, RoutingKeySpec, SpecError},
     engine::{
         decision::{Decision, ShedReason, BINDING},
         view::{
@@ -1348,4 +1348,111 @@ fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
 
     let plain = engine(r#"{"match":{"model":"*"},"profile":"first"}"#, "");
     assert_eq!(plain.takers_of("chat-a", Phase::Single), None);
+}
+
+#[test]
+fn an_uncached_tokens_match_declares_events_for_its_estimated_phases() {
+    let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+    let by_estimate = |bindings: &str| {
+        document(bindings)
+            .validate_in(&estimating(), &[])
+            .expect("the document validates")
+    };
+    let row_events = |engine: &Engine, glob: &str| {
+        let rows = engine.needs_rows();
+        phases.map(|phase| {
+            rows.iter()
+                .find(|(model, at, _)| *model == glob && *at == phase)
+                .is_some_and(|(_, _, needs)| needs.events)
+        })
+    };
+
+    let single = by_estimate(
+        r#"{"match":{"model":"chat-*","uncached_tokens":{"max":32}},"profile":"first"},
+           {"match":{"model":"chat-*"},"profile":"second"},
+           {"match":{"model":"*"},"profile":"third"}"#,
+    );
+    assert!(single.needs().events);
+    assert_eq!(
+        phases.map(|phase| single.needs_for("chat-1", phase).events),
+        [true, true, false, false]
+    );
+    assert_eq!(
+        phases.map(|phase| single.needs_for("embed-1", phase).events),
+        [false; 4]
+    );
+    assert_eq!(
+        phases.map(|phase| single.needs_for_phase(phase).events),
+        [true, true, false, false]
+    );
+    assert_eq!(row_events(&single, "chat-*"), [true, true, false, false]);
+    let without_events = Needs {
+        events: false,
+        ..single.needs()
+    };
+    assert!(!single.single_and_fed(without_events));
+    assert!(single.single_and_fed(single.needs()));
+
+    let pair = by_estimate(
+        r#"{"match":{"model":"chat-*","uncached_tokens":{"max":32}},
+            "plan":"pd-pair","profile":{"prefill":"first","decode":"third"}},
+           {"match":{"model":"chat-*"},
+            "plan":"pd-pair","profile":{"prefill":"second","decode":"third"}}"#,
+    );
+    assert!(pair.needs().events);
+    assert_eq!(
+        phases.map(|phase| pair.needs_for("chat-1", phase).events),
+        [false, true, false, false]
+    );
+    assert_eq!(
+        phases.map(|phase| pair.needs_for("embed-1", phase).events),
+        [false; 4]
+    );
+    assert_eq!(
+        phases.map(|phase| pair.needs_for_phase(phase).events),
+        [false, true, false, false]
+    );
+    assert_eq!(row_events(&pair, "chat-*"), [false, true, false, false]);
+
+    let epd = by_estimate(
+        r#"{"match":{"model":"chat-*","uncached_tokens":{"max":32}},
+            "plan":"epd","profile":{"encode":"second","prefill":"first","decode":"third"}},
+           {"match":{"model":"chat-*"},
+            "plan":"epd","profile":{"encode":"second","prefill":"second","decode":"third"}}"#,
+    );
+    assert!(epd.needs().events);
+    assert_eq!(
+        phases.map(|phase| epd.needs_for("chat-1", phase).events),
+        [false, true, false, false]
+    );
+    assert_eq!(
+        phases.map(|phase| epd.needs_for("embed-1", phase).events),
+        [false; 4]
+    );
+    assert_eq!(
+        phases.map(|phase| epd.needs_for_phase(phase).events),
+        [false, true, false, false]
+    );
+    assert_eq!(row_events(&epd, "chat-*"), [false, true, false, false]);
+
+    let behind = by_estimate(
+        r#"{"match":{"model":"chat-a"},"profile":"second"},
+           {"match":{"model":"chat-*","prompt_tokens":{"min":1000}},"profile":"third"},
+           {"match":{"model":"chat-*","uncached_tokens":{"max":32}},"profile":"first"},
+           {"match":{"model":"*"},"profile":"third"}"#,
+    );
+    assert!(!behind.needs_for("chat-a", Phase::Single).events);
+    assert!(behind.needs_for("chat-b", Phase::Single).events);
+    assert!(!behind.needs_for("embed-1", Phase::Single).events);
+
+    let sized = engine_of(BY_SIZE);
+    assert!(!sized.needs().events);
+    assert_eq!(
+        phases.map(|phase| sized.needs_for("chat-1", phase).events),
+        [false; 4]
+    );
+    assert_eq!(
+        phases.map(|phase| sized.needs_for_phase(phase).events),
+        [false; 4]
+    );
 }
