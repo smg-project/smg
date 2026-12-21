@@ -5189,7 +5189,9 @@ mod tests {
             ],
             ..step_params(Some(16))
         };
-        let engine = Engine::spawn(p.clone());
+        let warm_miss = Engine::spawn_named(p.clone(), "hyb-peer-miss".into(), true);
+        let warm_hit = Engine::spawn_named(p.clone(), "hyb-peer-hit".into(), true);
+        let cold = Engine::spawn(p);
         let run_on = |eng: &Engine, id: &'static str, prompt: Vec<u32>| {
             let mut rx = submit(eng, id, prompt);
             async move {
@@ -5203,29 +5205,38 @@ mod tests {
                 }
             }
         };
-        run_on(&engine, "hyb-warm-25", (98_700..98_725).collect()).await;
+        run_on(&warm_miss, "hyb-warm-25", (98_700..98_725).collect()).await;
         let p1: Vec<u32> = (98_700..98_724).chain(98_780..98_785).collect();
-        let t1 = engine.cached_tokens_for(&p1);
+        let t1 = warm_miss.cached_tokens_for(&p1);
         assert_eq!((t1.cached_tokens, t1.cached_blocks), (0, 0));
-        run_on(&engine, "hyb-probe-miss", p1).await;
+        run_on(&cold, "hyb-probe-miss", p1).await;
         let r1 = records_since(0, usize::MAX)
             .into_iter()
             .find(|r| r.request_id == "hyb-probe-miss")
             .unwrap();
         assert_eq!((r1.cached_tokens, r1.oracle_tokens), (0, 0));
 
-        let engine2 = Engine::spawn(p);
-        run_on(&engine2, "hyb-warm-17", (98_800..98_817).collect()).await;
-        run_on(&engine2, "hyb-warm-25b", (98_800..98_825).collect()).await;
+        run_on(&warm_hit, "hyb-warm-17", (98_800..98_817).collect()).await;
+        run_on(&warm_hit, "hyb-warm-25b", (98_800..98_825).collect()).await;
         let p2: Vec<u32> = (98_800..98_824).chain(98_890..98_895).collect();
-        let t2 = engine2.cached_tokens_for(&p2);
+        let t2 = warm_hit.cached_tokens_for(&p2);
         assert_eq!((t2.cached_tokens, t2.cached_blocks), (16, 4));
-        run_on(&engine2, "hyb-probe-hit", p2).await;
+        run_on(&cold, "hyb-probe-hit-cold", p2.clone()).await;
         let r2 = records_since(0, usize::MAX)
             .into_iter()
-            .find(|r| r.request_id == "hyb-probe-hit")
+            .find(|r| r.request_id == "hyb-probe-hit-cold")
             .unwrap();
-        assert_eq!((r2.cached_tokens, r2.oracle_tokens), (16, 16));
+        assert_eq!(
+            (r2.cached_tokens, r2.oracle_tokens),
+            (0, 16),
+            "cold hybrid receiver reads 16 oracle tokens from warm hybrid peer"
+        );
+        run_on(&warm_hit, "hyb-probe-hit-warm", p2).await;
+        let r3 = records_since(0, usize::MAX)
+            .into_iter()
+            .find(|r| r.request_id == "hyb-probe-hit-warm")
+            .unwrap();
+        assert_eq!((r3.cached_tokens, r3.oracle_tokens), (16, 16));
     }
 
     #[test]
