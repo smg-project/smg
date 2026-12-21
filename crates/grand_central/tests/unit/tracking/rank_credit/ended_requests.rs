@@ -234,6 +234,33 @@ fn older_generation_count_behind_is_rejected_and_preserves_counts() {
 }
 
 #[test]
+fn older_generation_advances_newer_publication_under_recorded_delay() {
+    // Gen 2 stamps pub 7 with 5 ms delay; an older gen-1 caller with newer pub 8 advances pub 8
+    // using gen 2's recorded 5 ms delay without overwriting told_delay or told_gen.
+    let row = RankCredit::default();
+    row.count_behind(7, || 10_000, (2, 5_000), 10_100);
+    row.count_behind(8, || 20_000, (1, 0), 20_100);
+    // Send at 18 ms passes gen 1's 0 ms delay but fails gen 2's 5 ms delay (through = 15 ms).
+    row.completed(18_000, 20_500);
+    assert_eq!(row.release_counting(15_000, 8, 5_000), 0);
+    // Send at 14 ms qualifies under gen 2's 5 ms delay and survives gen 2's later tell for pub 8.
+    row.completed(14_000, 20_500);
+    assert_eq!(row.release_counting(15_000, 8, 5_000), 1);
+    row.count_behind(8, || 20_000, (2, 5_000), 20_100);
+    assert_eq!(row.release_counting(15_000, 8, 5_000), 1);
+
+    // Converse: gen 2 lowered delay to 0 ms, gen 1 arrives with 5 ms delay on newer pub 8.
+    let row2 = RankCredit::default();
+    row2.count_behind(7, || 10_000, (2, 0), 10_100);
+    row2.count_behind(8, || 20_000, (1, 5_000), 20_100);
+    row2.completed(18_000, 20_500);
+    assert_eq!(row2.release_counting(20_000, 8, 0), 1);
+    assert_eq!(row2.release_counting(15_000, 8, 5_000), 0);
+    row2.count_behind(8, || 20_000, (2, 0), 20_100);
+    assert_eq!(row2.release_counting(20_000, 8, 0), 1);
+}
+
+#[test]
 fn lower_oldest_publishes_oldest_micros_before_release_from() {
     let row = Arc::new(RankCredit::default());
     let (entered_tx, entered_rx) = mpsc::channel();

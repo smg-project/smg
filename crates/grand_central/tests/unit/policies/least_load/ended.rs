@@ -426,6 +426,86 @@ fn ended_request_on_single_never_raises_cost_when_in_flight_exceeds_report() {
     );
     assert!(
         scores[0] > scores[1],
-        "deducting ended requests must never raise a single worker's score: {scores:?}"
+        "deducting ended requests must never raise a single worker's cost: {scores:?}"
+    );
+}
+
+#[test]
+fn in_flight_cap_includes_unreported_sent_requests() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    // Stale running=1 with 1 ended, plus a new unreported send (in_flight=1, sent.requests=1).
+    // With sent.requests in `seen`, near costs 1024; without it, cap=0 leaves running=1 (1280).
+    let near = row_with(0, Role::Single, 1, 0, 1);
+    end_on(&ll, &near, 1);
+    send_to(&ll, &near, 10_200, 1_024);
+    let mut far = row_with(1, Role::Single, 1, 0, 1);
+    far.load.as_mut().expect("load").waiting_uncached_tokens = 900;
+
+    let mut scores = [0.0f32; 2];
+    ll.score(
+        &RequestFacts {
+            now_micros: 10_600,
+            ..RequestFacts::default()
+        },
+        &[near, far],
+        &[0, 1],
+        &mut scores,
+    );
+    assert_eq!(
+        scores,
+        [1.0, 0.0],
+        "cap must include unreported sent.requests so steady-load completion keeps its credit: {scores:?}"
+    );
+}
+
+#[test]
+fn preserved_queue_subtracts_queued_before_capping_running_deduction() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    // Single with R=2, Q=1, in_flight=2, sent=0: excess over in_flight is 1.
+    // With 2 ends, 1 absorbs into preserved Q and 1 deducts from R -> R=1, Q=1 (1280 < 1406).
+    let near = row_with(0, Role::Single, 2, 1, 2);
+    let mut far = row_with(1, Role::Single, 1, 1, 2);
+    far.load.as_mut().expect("load").waiting_uncached_tokens = 1_150;
+    end_on(&ll, &near, 2);
+
+    let facts = RequestFacts {
+        now_micros: 10_600,
+        ..RequestFacts::default()
+    };
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &[near, far], &[0, 1], &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 0.0],
+        "preserved queue on single must still deduct the running request past r.queued: {scores:?}"
+    );
+
+    // A third end must remain capped at excess=1 so R=1, Q=1 never drops to R=0, Q=1 (2048).
+    let tally = ll.sent.credits().tally.load();
+    tally
+        .get(&(near.id, near.dp_rank))
+        .expect("row")
+        .completed(8_000, 10_500);
+    ll.score(&facts, &[near, far], &[0, 1], &mut scores);
+    assert_eq!(
+        scores,
+        [1.0, 0.0],
+        "running deduction past excess must stay capped when queue is preserved: {scores:?}"
+    );
+
+    // Decode with waiting_uncached_tokens > 0 also preserves Q: R=2, Q=1, in_flight=2, 2 ends
+    // deducts 1 running -> 500 + 1024 = 1524 < peer R=2, Q=0 (2048).
+    let ll_d = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut d_near = row_with(0, Role::Decode, 2, 1, 2);
+    d_near.load.as_mut().expect("load").waiting_uncached_tokens = 500;
+    let d_far = row_with(1, Role::Decode, 2, 0, 2);
+    end_on(&ll_d, &d_near, 2);
+
+    let mut d_scores = [0.0f32; 2];
+    ll_d.score(&facts, &[d_near, d_far], &[0, 1], &mut d_scores);
+    assert_eq!(
+        d_scores,
+        [1.0, 0.0],
+        "preserved queue on sized decode must deduct running request past r.queued: {d_scores:?}"
     );
 }

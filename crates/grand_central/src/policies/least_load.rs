@@ -346,12 +346,19 @@ impl LeastLoad {
             return None;
         }
         let (in_flight, sent) = (facts.in_flight(c), since.sent_now());
-        let seen = u64::from(r.running) + u64::from(r.queued) + u64::from(sent.requests);
-        let ended = u64::from(ended).min(seen.saturating_sub(u64::from(in_flight))) as u32;
-        let drop_q = c.role == Role::Decode && r.waiting_uncached_tokens == 0;
+        // Deducting past the report's and sends' excess over `in_flight` would move a running
+        // request (priced at its share) into `owed_row`'s unaccounted floor (priced whole).
+        let cap = (u64::from(r.running) + u64::from(r.queued) + u64::from(sent.requests))
+            .saturating_sub(u64::from(in_flight));
+        let (drop_run, drop_q) = if c.role == Role::Decode && r.waiting_uncached_tokens == 0 {
+            let e = u64::from(ended).min(cap) as u32;
+            (e.saturating_sub(r.queued), e.min(r.queued))
+        } else {
+            (u64::from(ended.saturating_sub(r.queued)).min(cap) as u32, 0)
+        };
         let less = LoadRow {
-            running: r.running - ended.saturating_sub(r.queued).min(r.running),
-            queued: r.queued - if drop_q { ended.min(r.queued) } else { 0 },
+            running: r.running.saturating_sub(drop_run),
+            queued: r.queued - drop_q,
             ..*r
         };
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);

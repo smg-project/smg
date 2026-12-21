@@ -1198,15 +1198,7 @@ fn stale_generation_teller_does_not_invalidate_reloaded_completion_credit() {
     )
     .expect("disp");
 
-    // Capture gen-1 snapshot as a teller paused before updating rank rows.
-    let gen1_world = store.snapshot();
-
-    // Reload raises sent_report_delay_ms to 5 ms, reusing the sent.requests tally.
-    store
-        .apply(doc_with_delay(2, Some(5)))
-        .expect("apply gen 2");
-
-    // Report sampled at 10 ms; under gen 2 (delay 5 ms -> through 5 ms), the 4 ms send qualifies.
+    // Report sampled at 10 ms published before reload; capture gen-1 snapshot as a paused teller.
     let snap = snap_for(&url, 1, t0 + Duration::from_millis(10));
     let pub_no = snap
         .scored_for(objects.object_of(w).expect("w").as_ref())
@@ -1214,9 +1206,14 @@ fn stale_generation_teller_does_not_invalidate_reloaded_completion_credit() {
         .0
         .publication;
     tx.send_replace(Arc::clone(&snap));
-    store.deciding(|world| {
-        frame_loads::tell(world, &objects, &snap, t0 + Duration::from_millis(10));
-    });
+    let gen1_world = store.snapshot();
+
+    // Reload raises sent_report_delay_ms to 5 ms, reusing the sent.requests tally.
+    store
+        .apply(doc_with_delay(2, Some(5)))
+        .expect("apply gen 2");
+
+    // Without any gen-2 tell, the gen-2 completion must establish generation 2 on the row.
     let mut done = a_completed(1, w);
     done.duration_micros = 15_000;
     completed(&store, &hand, &done).expect("complete under gen 2");

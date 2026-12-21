@@ -298,6 +298,55 @@ fn reload_from_least_load_to_least_cost_stops_counting_ended() {
 }
 
 #[test]
+fn older_generation_completion_advances_newer_publication_and_preserves_credit() {
+    let rank = (WorkerId(23), 0);
+    let gen1 = doc_with_delay(1, None, json!("least-load"));
+    gen1.engine().sent_credits[0].count_ended();
+    gen1.engine().sent_credits[0].dispatched(
+        &lease_at(14_000),
+        &target_of(rank.0, rank.1),
+        Side::Single,
+        0,
+        || true,
+    );
+    let mut gen2 = doc_with_delay(2, Some(5), json!("least-load"));
+    gen2.engine().sent_credits[0].count_ended();
+    gen2.keep_from(&gen1);
+
+    let (count1, delay1) = gen1.engine().counting_ended().next().expect("gen 1");
+    let (count2, delay2) = gen2.engine().counting_ended().next().expect("gen 2");
+    assert_eq!((delay1, delay2), (0, 5_000));
+
+    // Delayed teller stamps gen 2 on pub 7 before a gen-1 completion arrives with pub 8.
+    count2.reported(rank, 7, || 10_000, (2, delay2), 10_100);
+    count1.completed(
+        rank,
+        (14_000, 20_500),
+        (1, delay1),
+        Some((8, 20_100)),
+        || 20_000,
+    );
+
+    let row = candidate_of(rank.0, rank.1, 20_000, 8);
+    let pass = gen2.engine().sent_credits[0].pass(&facts_at(20_600));
+    let rows = pass.rows();
+    let (entry, _) = rows.entry(&row).expect("rank present");
+    assert_eq!(
+        entry.release_counting(15_000, 8, delay2),
+        1,
+        "gen-1 completion must advance pub 8 under gen 2's recorded delay"
+    );
+
+    // Gen 2's subsequent tell for pub 8 must keep the credit.
+    count2.reported(rank, 8, || 20_000, (2, delay2), 20_100);
+    assert_eq!(
+        entry.release_counting(15_000, 8, delay2),
+        1,
+        "gen-2 tell for pub 8 must preserve credit earned by the gen-1 completion"
+    );
+}
+
+#[test]
 fn pre_resize_dispatch_cannot_credit_replacement_row_created_after_unlock() {
     use std::{sync::mpsc, thread, time::Duration};
 

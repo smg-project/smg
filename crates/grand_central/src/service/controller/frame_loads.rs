@@ -92,9 +92,8 @@ pub(crate) fn completed(
             return;
         }
         let ended = w.micros(found.record.issued_at).saturating_add(span);
-        let snap = Arc::clone(&loads.borrow());
         let row = objects.object_of(rank.0).and_then(|o| {
-            let (p, at, c) = snap.scored_coverage_for(o.as_ref())?;
+            let (p, at, c) = loads.borrow().scored_coverage_for(o.as_ref())?;
             let spec = &o.metadata().spec;
             (stated_rank(spec) == rank.1)
                 .then(|| ((p, w.micros(at)), sample_at(w, stated_ranks(spec), c)))
