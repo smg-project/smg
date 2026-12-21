@@ -1702,15 +1702,15 @@ pub struct LoadLimitMetric {
     /// The value's name: a field of a worker's load report (`load.`), a
     /// count of the engine's own sends (`sent.`), or a signal the document
     /// declares, written `signal.<name>`. A load limit names a value once.
-    /// A load limit of the `single` role takes two names more:
+    /// A load limit of the `single` or `prefill` role takes `sent.in_flight`
+    /// (every worker load guard the host holds on that worker, under a host
+    /// that says `counting_worker_load`). `single` also takes
     /// `sent.uncached_tokens` (a send counts at the prompt left to prefill,
-    /// and a request at its estimate of that) and `sent.in_flight` (every
-    /// worker load guard the host holds on that worker, under a host that
-    /// says `counting_worker_load`). A load limit of the `prefill` or
-    /// `decode` role takes `sent.uncached_tokens` too in a host's own
-    /// process, where `pd-pair` and `epd` bindings alone name its admission:
-    /// the standalone service refuses it there. A decode worker prefills
-    /// nothing, so `sent.uncached_tokens` reads whole tokens in that role.
+    /// and a request at its estimate of that). `prefill` and `decode` take
+    /// `sent.uncached_tokens` in a host's own process where `pd-pair` and
+    /// `epd` bindings alone name its admission: the standalone service
+    /// refuses it there. A decode worker prefills nothing, so
+    /// `sent.uncached_tokens` reads whole tokens in that role.
     pub name: String,
     /// What one unit of the value counts: a number above zero, at most
     /// 1e15 (default 1).
@@ -1902,7 +1902,7 @@ impl AdmissionLoadLimit {
 
     /// The requests in flight on a worker, as the host counts them on the
     /// worker object (`Worker::load`): one of a load limit's own metrics,
-    /// read in the `single` role alone under a host that says it counts
+    /// read in the `single` and `prefill` roles under a host that says it counts
     /// worker load (`StageRegistry::counting_worker_load`). Unlike
     /// `sent.requests`, a load report does not clear it: each request
     /// counts from its guard's creation until that guard drops.
