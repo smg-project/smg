@@ -2084,6 +2084,8 @@ impl Leases {
         let count = found.issues.wrapping_add(1);
         decode.state = LeaseState::ISSUED;
         decode.target_index = 0;
+        #[cfg(feature = "controller")]
+        decode.picked.set_issued_after(held.record.issued_at, now);
         let laid = FiledDecode {
             side: decode,
             booked,
@@ -2269,7 +2271,11 @@ impl Leases {
         {
             record.picked = record.picked.counting_issue(false);
         }
-        let pair = found.decode.map(|side| (side, counts.of_side(&side)));
+        let pair = found.decode.map(|side| {
+            #[cfg(feature = "controller")]
+            let side = side.replayed(dispatch.side, dispatch.target_index);
+            (side, counts.of_side(&side))
+        });
         let booked = counts.of(record.target);
         let said = (kept.canary, kept.prefill_row, kept.held_tokens);
         self.file_as(*key, record, booked, pair, kept.keyed, said);
@@ -2326,6 +2332,10 @@ impl Leases {
             }
         } else {
             decode.side.state = LeaseState::ISSUED;
+            #[cfg(feature = "controller")]
+            {
+                decode.side = decode.side.replayed(dispatch.side, dispatch.target_index);
+            }
             decode.booked = counts.of(decode.side.target);
             book_decode(decode, held.keyed);
         }

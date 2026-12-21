@@ -651,7 +651,7 @@ A scheduler holds requests for the limits that count sends.
 | `queues` | From 1 to 8 queues in any list order. The queue with the higher priority goes first. | Required |
 | `refusal` | The answer to a request that a full queue refuses or whose wait ran out: a `status`, and `headers` added as written. | Status 429, no header |
 
-A `refusal` block states how its place's refusal is answered, in a rate limit and in a scheduler alike:
+A `refusal` block states how its place's refusal is answered, in a rate limit, a scheduler, and the `has-capacity` filter alike:
 
 ```text
 refusal:
@@ -664,15 +664,16 @@ For a rate limit, the SMG gateway uses the block for the first amount that could
 A full queue uses the scheduler's block.
 The gateway keeps that block with the ticket in case the wait times out.
 A request put back after preemption has no block for its second wait.
+An overload refusal under `has-capacity` uses the refusing profile's block.
 
-The status defaults to 429 even when the block adds headers.
+The status defaults to 429 in a rate limit or scheduler and to 503 in `has-capacity`, even when the block adds headers.
 The status sets the JSON error type and leaves the code, message and retry hint unchanged.
-On bound admissions the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
-A controller rejects a spec that sets a block on a bound admission.
+On bound admissions and reached profiles the gateway rejects blocks that set any `x-smg-*` header, `x-request-id`, `request-id`, `traceparent`, `tracestate` or `access-control-*`.
+A controller rejects a spec that sets a block on a bound admission or reached profile.
 
 The gateway declares support with [`StageRegistry::answering_refusal_blocks`](extending.md#what-a-host-says-on-its-catalog).
 It lends each placement an empty cell in `PlaceRequest::refusal_block_kept` and reads the block with `PlaceRequest::refusal_block`.
-For hosts without this support, the validator rejects the spec at the first block in a bound admission.
+For hosts without this support, the validator rejects the spec at the first block in a bound admission or reached profile.
 [The field reference](spec-field-reference.md#refusal) lists the block's bounds.
 
 A queue states what the scheduler keeps for the priorities it holds:
@@ -1790,7 +1791,7 @@ The block also says what a decision does when the overload veto refuses every us
 
 | Field | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | Controls a standalone controller's default thresholds. The gateway ignores it for load decisions and names every supplied switch in one startup warning. |
+| `enabled` | `true` | Controls a standalone controller's default thresholds and gates followed default-judged vetoes under a controller. A standalone gateway ignores it with one startup warning. |
 | `shed_when_all_vetoed` | `false` | `true` sheds a request where the overload veto refuses every usable worker. `has-capacity` with `refuse_when_all_overloaded` says the same on the profile. |
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
@@ -1843,7 +1844,7 @@ A standalone controller builds its workers with one default set of thresholds, s
 | Host | What it reads | What it refuses |
 |---|---|---|
 | A gateway that runs the spec in its own process | The shed word, from the spec it starts with. The switch has no reader there. | At its start, a spec whose bindings differ on the shed word. |
-| A gateway under a controller | The shed word, from each spec its controller pushes. The switch has no reader there. | No pushed spec. Where the bindings differ on the shed word, its routes steer. |
+| A gateway under a controller | The shed word and the switch, from its start spec and each spec its controller pushes; the switch gates followed default-judged vetoes. | No pushed spec. Where the bindings differ on the shed word, its routes steer; where they differ on the switch, default-judged vetoes stay on. |
 | A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
 - A gateway refuses either threshold flag beside a supplied spec.
@@ -3186,7 +3187,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. | `true` for one budget across the admission. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. | A larger amount, or `count-only`. |
-| `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
+| `admissions.NAME.rate_limits[N].refusal`, `admissions.NAME.scheduler.refusal`, and `profiles.NAME.filter[N].has-capacity.refusal` | A block in an admission or profile that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
 | `tenants` | A `priority` or a `max_priority`: under a named id where the host states no tenant, and under any id in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 

@@ -247,7 +247,7 @@ fn a_kept_pair_offer_leaves_when_both_distinct_sides_end_and_stays_on_duplicate_
     let admitted = spec.engine().admitted().expect("an admission");
     let room = admitted.load_limits(0, "m").expect("load limits");
 
-    admitted.counted_side(99, Side::Prefill, None);
+    admitted.ended_side(99, Side::Prefill);
     let shard = &admitted.bookings.get().expect("a table").0[99 % SHARDS];
     assert_eq!(
         shard.lock().outs.capacity(),
@@ -270,20 +270,20 @@ fn a_kept_pair_offer_leaves_when_both_distinct_sides_end_and_stays_on_duplicate_
             },
         );
         assert_eq!(outs(admitted), 1, "{first:?}: offer kept");
-        admitted.counted_side(lease, Side::Encode, None);
+        admitted.ended_side(lease, Side::Encode);
         assert_eq!(
             outs(admitted),
             1,
             "{first:?}: encode before first keeps offer"
         );
-        admitted.counted_side(lease, first, None);
+        admitted.ended_side(lease, first);
         assert_eq!(outs(admitted), 1, "{first:?}: first side leaves offer live");
-        admitted.counted_side(lease, first, None);
+        admitted.ended_side(lease, first);
         assert_eq!(outs(admitted), 1, "{first:?}: duplicate side keeps offer");
-        admitted.counted_side(lease, Side::Encode, None);
-        admitted.counted_side(lease, Side::Single, None);
+        admitted.ended_side(lease, Side::Encode);
+        admitted.ended_side(lease, Side::Single);
         assert_eq!(outs(admitted), 1, "{first:?}: non-pair sides keep offer");
-        admitted.counted_side(lease, second, None);
+        admitted.ended_side(lease, second);
         assert_eq!(
             outs(admitted),
             0,

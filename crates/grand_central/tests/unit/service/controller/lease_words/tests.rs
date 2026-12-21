@@ -57,7 +57,95 @@ fn a_singles_send_is_read_as_a_singles_under_any_side() {
         };
         let said = Said::Dispatched(dispatch, Instant::now());
         let sent = sent_on_file(&found, said, dispatch);
-        assert_eq!(sent, (Side::Single, Some((4_096, 3_072))), "{side:?}");
+        assert_eq!(
+            sent,
+            (Side::Single, Some((4_096, 3_072)), false),
+            "{side:?}"
+        );
+    }
+}
+
+fn pair_decode(state: LeaseState, untold: bool) -> Sides {
+    let mut targets = Targets::new();
+    for decode_id in [WorkerId(11), WorkerId(12)] {
+        targets.push(Target {
+            id: WorkerId(7),
+            pair: Some(Pair {
+                decode_id,
+                ..Pair::default()
+            }),
+            ..Target::default()
+        });
+    }
+    let now = Instant::now();
+    let record = LeaseRecord {
+        lease: Lease {
+            id: LeaseId(1),
+            side: Side::Prefill,
+            tokens: 4_096,
+            ..Lease::default()
+        },
+        gateway: GatewayId(1),
+        request: 1,
+        target: WorkerId(7),
+        picked: PickRecord::of(&targets),
+        decode: Some(DecodeMark),
+        untold: false,
+        term: 1,
+        issued_at: now,
+        dispatch_deadline: now + DISPATCH_TTL,
+        state: LeaseState::Dispatched { at: now },
+    };
+    let decode = DecodeSide {
+        target: WorkerId(11),
+        picked: PickRecord::of_decodes(&targets),
+        session: Session::NONE,
+        session_verdict: SessionVerdict::None,
+        state,
+        tokens: 512,
+        target_index: 0,
+        untold,
+    };
+    Sides {
+        record,
+        decode: Some(decode),
+    }
+}
+
+#[test]
+fn sent_on_file_marks_only_newly_counted_decode_dispatches() {
+    let cases = [
+        ("issued told index 0", LeaseState::ISSUED, false, 0, false),
+        (
+            "issued told index 1 with target",
+            LeaseState::ISSUED,
+            false,
+            1,
+            true,
+        ),
+        (
+            "issued told index without target",
+            LeaseState::ISSUED,
+            false,
+            2,
+            false,
+        ),
+        ("issued untold index 0", LeaseState::ISSUED, true, 0, true),
+        ("chosen index 0", LeaseState::Chosen, false, 0, true),
+    ];
+    for (case, state, untold, target_index, newly_counted) in cases {
+        let found = pair_decode(state, untold);
+        let dispatch = Dispatch {
+            side: Side::Decode,
+            target_index,
+            ..Dispatch::default()
+        };
+        let said = Said::Dispatched(dispatch, Instant::now());
+        assert_eq!(
+            sent_on_file(&found, said, dispatch),
+            (Side::Decode, Some((512, 0)), newly_counted),
+            "{case}"
+        );
     }
 }
 
@@ -256,7 +344,7 @@ fn stood_on_resolves_single_dispatch_target_index_and_retains_stored_index_on_en
         );
         assert_eq!(
             sent_on_file(&found, said_primary, primary),
-            (Side::Single, Some((4_096, 3_072))),
+            (Side::Single, Some((4_096, 3_072)), false),
             "{side:?}: primary keeps cached overlap"
         );
 
@@ -274,7 +362,7 @@ fn stood_on_resolves_single_dispatch_target_index_and_retains_stored_index_on_en
         );
         assert_eq!(
             sent_on_file(&found, said_fallback, fallback),
-            (Side::Single, Some((4_096, 0))),
+            (Side::Single, Some((4_096, 0)), false),
             "{side:?}: fallback carries zero cached overlap"
         );
 
@@ -293,7 +381,7 @@ fn stood_on_resolves_single_dispatch_target_index_and_retains_stored_index_on_en
             );
             assert_eq!(
                 sent_on_file(&found, said_oob, oob),
-                (Side::Single, None),
+                (Side::Single, None, false),
                 "{side:?}, index={invalid}: out-of-range dispatch counts no send"
             );
         }
