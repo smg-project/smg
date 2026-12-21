@@ -865,6 +865,30 @@ struct Open {
     _stop: watch::Sender<()>,
 }
 
+impl Open {
+    /// Drops each waking handle under its own catch so one panicking waker cannot abort a sibling
+    /// drop during unwind.
+    pub(super) fn drop_contained(self) {
+        let Self {
+            stub,
+            reports,
+            unread,
+            requests,
+            credit: _,
+            pending,
+            _stop: stop,
+        } = self;
+        contained(move || drop(stub));
+        contained(move || drop(reports));
+        contained(move || drop(unread));
+        contained(move || drop(requests));
+        for (_, waiting) in pending {
+            contained(move || drop(waiting));
+        }
+        contained(move || drop(stop));
+    }
+}
+
 #[derive(Debug)]
 struct Waiting {
     deadline: Option<Instant>,

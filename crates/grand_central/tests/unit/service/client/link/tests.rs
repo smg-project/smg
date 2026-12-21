@@ -310,6 +310,32 @@ impl Peer {
             within(reader).await.expect("the reader ends cleanly");
         }
     }
+
+    pub(crate) async fn join_panicked_controller(self, expected: &str) {
+        let [controller, decide] = self.readers;
+        Self::join_panicked_pair(controller, decide, expected).await;
+    }
+
+    pub(crate) async fn join_panicked_decide(self, expected: &str) {
+        let [controller, decide] = self.readers;
+        Self::join_panicked_pair(decide, controller, expected).await;
+    }
+
+    async fn join_panicked_pair(failed: JoinHandle<()>, sibling: JoinHandle<()>, expected: &str) {
+        let err = within(failed)
+            .await
+            .expect_err("failing reader must resume original panic");
+        assert!(err.is_panic(), "failing reader must end by panic");
+        let payload = err.into_panic();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        assert_eq!(msg, Some(expected), "failing reader panic payload");
+        within(sibling)
+            .await
+            .expect("sibling reader must exit normally");
+    }
 }
 
 async fn within<T>(future: impl Future<Output = T>) -> T {

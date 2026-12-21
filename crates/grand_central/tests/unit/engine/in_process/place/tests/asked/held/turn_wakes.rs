@@ -697,6 +697,7 @@ fn panicking_reader_waker_closes_session_and_schedules_grace_fallback() {
             .expect("controller reader panic schedules grace fallback")
             .expect("watch stays open");
         assert_eq!(*counts.borrow_and_update(), 1);
+        peer.join_panicked_controller("turns reader panic").await;
     });
 
     block_paused_in_thread("panicking decide reader waker", || async {
@@ -749,5 +750,235 @@ fn panicking_reader_waker_closes_session_and_schedules_grace_fallback() {
             .expect("decide reader panic triggers controller reader grace fallback")
             .expect("watch stays open");
         assert_eq!(*counts.borrow_and_update(), 1);
+        peer.join_panicked_decide("credit reader panic").await;
+    });
+}
+
+#[test]
+fn panicking_reader_cleanup_contains_panicking_pending_and_closed_wakers() {
+    block_paused_in_thread("panicking reader cleanup double-panic", || async {
+        let grace = Peer::grace();
+        let mut peer = Peer::patient(8);
+        drop(peer.redial_speaking(8, 3));
+        peer.read_hello().await;
+        let mut counts = peer.link.gateways();
+        assert_eq!(*counts.borrow_and_update(), 0);
+        let host = Host::of(holding(true), 2, &peer);
+        let request = host.request();
+        let t1 = held(&host, &mut peer, &request, queued(TICKET)).await;
+
+        let p_turn = Arc::new(PanicWaker {
+            msg: "turns reader panic",
+            ran: AtomicBool::new(false),
+        });
+        let waker_turn = Waker::from(Arc::clone(&p_turn));
+        let mut cx_turn = Context::from_waker(&waker_turn);
+        let mut f_turn = pin!(host.engine.turn(t1));
+        assert!(f_turn.as_mut().poll(&mut cx_turn).is_pending());
+
+        let req1 = PlaceRequest {
+            request_id: Some("\u{2}"),
+            ..host.request()
+        };
+        let req2 = PlaceRequest {
+            request_id: Some("\u{3}"),
+            ..host.request()
+        };
+        let p_ask1 = Arc::new(PanicWaker {
+            msg: "pending ask 1 panic",
+            ran: AtomicBool::new(false),
+        });
+        let p_ask2 = Arc::new(PanicWaker {
+            msg: "pending ask 2 panic",
+            ran: AtomicBool::new(false),
+        });
+        let waker_ask1 = Waker::from(Arc::clone(&p_ask1));
+        let waker_ask2 = Waker::from(Arc::clone(&p_ask2));
+        let mut cx_ask1 = Context::from_waker(&waker_ask1);
+        let mut cx_ask2 = Context::from_waker(&waker_ask2);
+        let mut ask1 = pin!(host
+            .engine
+            .place_asked(&host.link, &host.objects, &req1, PATIENCE));
+        let mut ask2 = pin!(host
+            .engine
+            .place_asked(&host.link, &host.objects, &req2, PATIENCE));
+        assert!(ask1.as_mut().poll(&mut cx_ask1).is_pending());
+        assert!(ask2.as_mut().poll(&mut cx_ask2).is_pending());
+        assert!(peer.requests.next().await.is_some());
+        assert!(peer.requests.next().await.is_some());
+
+        let p_closed = Arc::new(PanicWaker {
+            msg: "closed panic",
+            ran: AtomicBool::new(false),
+        });
+        let waker_closed = Waker::from(Arc::clone(&p_closed));
+        let mut cx_closed = Context::from_waker(&waker_closed);
+        let mut closed = pin!(host.link.closed());
+        assert!(closed.as_mut().poll(&mut cx_closed).is_pending());
+
+        let term = host.link.term_floor() + 1;
+        peer.controller(
+            term,
+            Some(controller_frame::Frame::Turns(proto::Turns {
+                tickets: vec![TICKET],
+            })),
+        );
+        for _ in 0..64 {
+            if !host.link.stands() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !host.link.stands(),
+            "session must close without aborting on panicking cleanup wakers"
+        );
+        timeout(Duration::from_millis(10), host.link.closed())
+            .await
+            .expect("closed signal ready after panicking cleanup wakers");
+        assert!(matches!(
+            host.link.ended().as_deref(),
+            Some(Error::LinkEnded)
+        ));
+        assert!(p_turn.ran.load(Ordering::SeqCst));
+        assert!(p_ask1.ran.load(Ordering::SeqCst));
+        assert!(p_ask2.ran.load(Ordering::SeqCst));
+        assert!(p_closed.ran.load(Ordering::SeqCst));
+
+        let mut noop = Context::from_waker(Waker::noop());
+        assert_eq!(f_turn.as_mut().poll(&mut noop), Poll::Ready(Turn::Now));
+        let Poll::Ready(a1) = ask1.as_mut().poll(&mut noop) else {
+            panic!("first pending ask must resolve as ended");
+        };
+        assert!(matches!(a1.unavailable(), Some(Unavailable::Ended)));
+        let Poll::Ready(a2) = ask2.as_mut().poll(&mut noop) else {
+            panic!("second pending ask must resolve as ended");
+        };
+        assert!(matches!(a2.unavailable(), Some(Unavailable::Ended)));
+        assert_eq!(closed.as_mut().poll(&mut noop), Poll::Ready(()));
+
+        sleep(grace - Duration::from_millis(1)).await;
+        assert_eq!(*counts.borrow(), 0);
+        timeout(Duration::from_secs(1), counts.changed())
+            .await
+            .expect("grace fallback fires after contained cleanup")
+            .expect("watch stays open");
+        assert_eq!(*counts.borrow_and_update(), 1);
+        peer.join_panicked_controller("turns reader panic").await;
+    });
+}
+
+#[test]
+fn panicking_decide_send_waker_keeps_delivered_ticket_across_redial() {
+    block_paused_in_thread("panicking decide send waker keeps ticket", || async {
+        let mut peer = Peer::speaking(8, 3);
+        peer.read_hello().await;
+        let host = Host::of(holding(true), 2, &peer);
+        let req = host.request();
+
+        let p_send = Arc::new(PanicWaker {
+            msg: "decide send ticket panic",
+            ran: AtomicBool::new(false),
+        });
+        let waker_send = Waker::from(Arc::clone(&p_send));
+        let mut cx_send = Context::from_waker(&waker_send);
+        let mut ask = pin!(host
+            .engine
+            .place_asked(&host.link, &host.objects, &req, PATIENCE));
+        assert!(ask.as_mut().poll(&mut cx_send).is_pending());
+
+        let sent = peer.requests.next().await.expect("ask went out");
+        let [id] = sent.request_id[..] else {
+            panic!("request id is one byte");
+        };
+        peer.answer(id, host.link.term_floor(), queued(TICKET));
+
+        timeout(Duration::from_secs(1), host.link.closed())
+            .await
+            .expect("panicking decide send must close session");
+        assert!(!host.link.stands());
+        assert!(matches!(
+            host.link.ended().as_deref(),
+            Some(Error::LinkEnded)
+        ));
+        assert!(p_send.ran.load(Ordering::SeqCst));
+
+        let old_peer = peer.redial_speaking(8, 3);
+        let Frame::Hello(hello) = report(&mut peer).await else {
+            panic!("first frame after redial must be Hello");
+        };
+        assert!(
+            !hello.resume,
+            "protocol-3 redial before asker repolls must not claim resume=true over delivered ticket"
+        );
+
+        let mut noop = Context::from_waker(Waker::noop());
+        let Poll::Ready(asked) = ask.as_mut().poll(&mut noop) else {
+            panic!("delivered ticket answer must remain readable");
+        };
+        let ticket = kept_by(asked.place(&req));
+        assert_eq!(ticket.id, TICKET);
+        host.engine.give_up(ticket, ReleaseReason::ClientGone);
+
+        peer.end_session().await;
+        drop(peer.redial_speaking(8, 3));
+        let Frame::Hello(after_give_up) = report(&mut peer).await else {
+            panic!("first frame after second redial must be Hello");
+        };
+        assert!(
+            after_give_up.resume,
+            "hello resumes cleanly once delivered ticket is given up"
+        );
+        old_peer
+            .join_panicked_decide("decide send ticket panic")
+            .await;
+    });
+
+    block_paused_in_thread("panicking decide send waker keeps lease", || async {
+        let mut peer = Peer::speaking(8, 3);
+        peer.read_hello().await;
+        let host = Host::of(holding(true), 2, &peer);
+        let req = host.request();
+
+        let p_send = Arc::new(PanicWaker {
+            msg: "decide send lease panic",
+            ran: AtomicBool::new(false),
+        });
+        let waker_send = Waker::from(Arc::clone(&p_send));
+        let mut cx_send = Context::from_waker(&waker_send);
+        let mut ask = pin!(host
+            .engine
+            .place_asked(&host.link, &host.objects, &req, PATIENCE));
+        assert!(ask.as_mut().poll(&mut cx_send).is_pending());
+
+        let sent = peer.requests.next().await.expect("ask went out");
+        let [id] = sent.request_id[..] else {
+            panic!("request id is one byte");
+        };
+        peer.answer(id, host.link.term_floor(), pick_of(&[host.rows[1]]));
+
+        timeout(Duration::from_secs(1), host.link.closed())
+            .await
+            .expect("panicking decide send must close session");
+        assert!(p_send.ran.load(Ordering::SeqCst));
+
+        let old_peer = peer.redial_speaking(8, 3);
+        let Frame::Hello(hello) = report(&mut peer).await else {
+            panic!("first frame after redial must be Hello");
+        };
+        assert_eq!(
+            hello.lease_count, 1,
+            "redial before asker repolls must still assert delivered lease"
+        );
+
+        let mut noop = Context::from_waker(Waker::noop());
+        let Poll::Ready(asked) = ask.as_mut().poll(&mut noop) else {
+            panic!("delivered lease answer must remain readable");
+        };
+        let placed = asked.place(&req).expect("delivered lease places cleanly");
+        drop(placed);
+        old_peer
+            .join_panicked_decide("decide send lease panic")
+            .await;
     });
 }

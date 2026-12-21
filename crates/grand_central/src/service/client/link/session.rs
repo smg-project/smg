@@ -12,6 +12,7 @@ use std::{
         Arc, Weak,
     },
     task::{ready, Context, Poll},
+    thread::panicking,
     time::Duration,
 };
 
@@ -35,7 +36,7 @@ use super::{
 };
 use crate::{
     engine::{
-        framework::{admission::put_out::Mark, contained},
+        framework::{admission::put_out::Mark, contained, release},
         in_process::{
             overlap::{ModelBlockSizes, ToldBlockSizes},
             DigestInForce, Waiter,
@@ -587,7 +588,9 @@ impl Shared {
             None
         };
         drop(state);
-        drop(open);
+        if let Some(open) = open {
+            open.drop_contained();
+        }
     }
 
     pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
@@ -1125,9 +1128,14 @@ impl Shared {
         };
         let waiting = open.pending.get_mut(id);
         let left = waiting.as_ref().is_some_and(|waiting| waiting.left());
-        let undelivered = match waiting.and_then(Waiting::take) {
-            Some(sender) => sender.send(answer).err(),
-            None => Some(answer),
+        let (undelivered, send_panic) = match waiting.and_then(Waiting::take) {
+            Some(sender) => match catch_unwind(AssertUnwindSafe(|| sender.send(answer).err())) {
+                Ok(undelivered) => (undelivered, None),
+                // `oneshot::Sender::send` wakes only after storing the value for an open receiver,
+                // so a waker panic still delivered the answer.
+                Err(panic) => (None, Some(panic)),
+            },
+            None => (Some(answer), None),
         };
         if left {
             open.pending.remove(id);
@@ -1142,6 +1150,13 @@ impl Shared {
         drop(state);
         if let Some(Answer::Decision(decision, _)) = undelivered {
             self.release(decision);
+        }
+        if let Some(panic) = send_panic {
+            if panicking() {
+                release(panic);
+            } else {
+                resume_unwind(panic);
+            }
         }
     }
 
