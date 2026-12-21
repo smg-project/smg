@@ -137,7 +137,7 @@ impl Engine {
         decode: &Lease,
         target: &Target,
         present: impl Fn() -> bool,
-        booked: (BookingKey, bool),
+        booked: BookingKey,
     ) {
         self.dispatched_held(decode, target, Side::Decode, 0, present, booked);
     }
@@ -294,8 +294,7 @@ impl Engine {
         let held = held.filter(|_| admitted.sized());
         let held = held.map(|held| if whole { 0 } else { held });
         if let Some(key) = stated.booked() {
-            let pool = (pool_of(side), stated.keeps_booking());
-            if admitted.sent_booked(key, pool, (worker, rank), (part, held)) {
+            if admitted.sent_booked(key, pool_of(side), (worker, rank), (part, held)) {
                 return;
             }
         }
@@ -609,11 +608,6 @@ pub(crate) trait Stated {
     fn booked(&self) -> Option<BookingKey> {
         None
     }
-    #[cfg(feature = "in-process")]
-    #[inline(always)]
-    fn keeps_booking(&self) -> bool {
-        false
-    }
 }
 
 impl<F: Fn() -> u32> Stated for F {
@@ -624,15 +618,12 @@ impl<F: Fn() -> u32> Stated for F {
 }
 
 #[cfg(feature = "in-process")]
-impl Stated for (BookingKey, bool) {
+impl Stated for BookingKey {
     fn holding(&self) -> u32 {
         0
     }
     fn booked(&self) -> Option<BookingKey> {
-        Some(self.0)
-    }
-    fn keeps_booking(&self) -> bool {
-        self.1
+        Some(*self)
     }
 }
 
