@@ -518,6 +518,18 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             written.push(r#""share":0.5"#.to_owned());
         }
         let (queues, cap) = scheduler_queues(run, held);
+        if let Some(highest) = queues
+            .iter()
+            .map(|(priority, _)| *priority)
+            .max()
+            .filter(|&highest| highest > 0)
+        {
+            document
+                .tenants
+                .entry("*".to_owned())
+                .or_default()
+                .max_priority = Some(highest);
+        }
         let mode = if run.enforced {
             r#""mode":"enforce","#
         } else {
