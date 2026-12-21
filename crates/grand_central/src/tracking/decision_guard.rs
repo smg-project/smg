@@ -103,6 +103,7 @@ enum Owed {
         side: Side,
         sent: Instant,
         worker: WorkerId,
+        index: u8,
     },
 }
 
@@ -348,7 +349,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         };
         let first = answer.decision.pick().and_then(|pick| pick.targets.first());
         if let Some((leased, target)) = answer.lease.zip(first) {
-            self.decided.decision = answer.decision;
+            let mut decision = answer.decision;
+            // Only target 0 credited cached tokens at prefill dispatch; preserve that overlap for
+            // prefill send-end accounting across the decode pick replacement.
+            if let (Owed::Completion { index: 0, .. }, Some(prev), Decision::Pick(pick)) =
+                (self.owed, self.decided.decision.pick(), &mut decision)
+            {
+                pick.targets.keep_overlap(prev.overlap());
+            }
+            self.decided.decision = decision;
             self.decided.decode_session = answer.decode_session;
             self.stated = Stated::of(&leased.lease);
             (self.index, self.target) = (0, *target);
@@ -674,6 +683,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             side,
             sent: now,
             worker,
+            index: self.index,
         }
     }
 
@@ -770,6 +780,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
                 side,
                 sent,
                 worker,
+                ..
             } => {
                 let cancelled = Outcome {
                     side,
