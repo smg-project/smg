@@ -1616,8 +1616,6 @@ fn convolve_exact_strip_limbs_avx2(
     output_scale: f64,
     out: &mut [f32],
 ) {
-    use std::arch::x86_64::_mm256_setzero_si256;
-
     #[cfg(test)]
     EXACT_LIMBS_ENTRIES.with(|count| count.set(count.get() + 1));
 
@@ -1665,23 +1663,22 @@ fn convolve_exact_strip_limbs_avx2(
             let base = b * orig_freq;
             let out_idx = phase_idx + b * new_freq;
             let (tc, _) = phase_taps.as_chunks::<4>();
-            let zero = _mm256_setzero_si256();
             let (s0, _) = q_phase[base..base + len].as_chunks::<4>();
             let r0 = dot_one_4tap_avx2(tc, s0);
             let r1 = if rem > 1 {
                 let (s1, _) = q_phase[base + orig_freq..base + orig_freq + len].as_chunks::<4>();
                 dot_one_4tap_avx2(tc, s1)
             } else {
-                zero
+                r0
             };
             let r2 = if rem > 2 {
                 let (s2, _) =
                     q_phase[base + 2 * orig_freq..base + 2 * orig_freq + len].as_chunks::<4>();
                 dot_one_4tap_avx2(tc, s2)
             } else {
-                zero
+                r0
             };
-            let [p00, p01, p10, p11] = transpose_4x4_vecs(r0, r1, r2, zero);
+            let [p00, p01, p10, p11] = transpose_4x4_vecs(r0, r1, r2, r0);
             let vals = limbs_to_f32x4_avx2(p00, p01, p10, p11, output_scale);
             for (lane, &val) in vals.iter().take(rem).enumerate() {
                 out[out_idx + lane * new_freq] = val;
