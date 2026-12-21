@@ -1,7 +1,7 @@
 use kv_index::{
-    compute_content_hash, compute_request_content_hashes, salt::namespaced_request_content_hashes,
-    ChainBlockMap, ChainIndex, ContentHash, GroupViews, OverlapScores, WorkerIdExhausted,
-    XXH3_SEED,
+    compute_content_hash, compute_request_content_hashes, request_prefix_hashes,
+    salt::namespaced_request_content_hashes, ChainBlockMap, ChainIndex, ContentHash, GroupViews,
+    OverlapScores, WorkerIdExhausted, XXH3_SEED,
 };
 
 use super::*;
@@ -1657,7 +1657,7 @@ fn parentless_store_on_cold_worker_is_not_rerooted_and_root_chains_work() {
 }
 
 #[test]
-fn parentless_store_leaves_copies_and_group_view_clean_and_reattaches_later() {
+fn parentless_store_counts_held_copies_keeps_group_view_and_reattaches_later() {
     let indexer = KvIndex::chain();
     let w1 = indexer
         .intern_worker("http://hybrid:8000")
@@ -1866,7 +1866,7 @@ fn stale_parent_error_from_index_is_not_rerooted_and_counts_held_copies() {
 }
 
 #[test]
-fn cap_refusal_that_empties_worker_map_clears_copies_and_groups() {
+fn cap_refusal_that_empties_worker_map_clears_copies_and_restarts_groups() {
     use std::cell::Cell;
 
     struct EmptyingCapIndex {
@@ -1913,6 +1913,8 @@ fn cap_refusal_that_empties_worker_map_clears_copies_and_groups() {
         .intern_worker("http://cap-empty:8000")
         .expect("worker id");
     let mut wb = WorkerIndexState::default();
+    let tokens_content = compute_request_content_hashes(&TOKENS, 4);
+    let tokens_prefixes = request_prefix_hashes(&tokens_content);
 
     let mut root_main = stored_event(1, &TOKENS);
     root_main.group_idx = Some(0);
@@ -1930,6 +1932,10 @@ fn cap_refusal_that_empties_worker_map_clears_copies_and_groups() {
     assert_eq!(indexer.inner.current_size(), 1);
     assert!(wb.blocks.contains_key(SequenceHash::from(1i64)));
     assert_eq!(view.named_blocks(), 1);
+    assert_eq!(view.retained_blocks(), 1);
+    let initial = overlap(&indexer.inner, w1, &tokens_content);
+    assert_eq!(initial, 1);
+    assert_eq!(view.cap(&tokens_prefixes, initial, 4).depth, 1);
     assert_eq!(wb.block_of_record(), Some(4));
     assert!(wb.copies.is_empty());
 
@@ -1942,12 +1948,21 @@ fn cap_refusal_that_empties_worker_map_clears_copies_and_groups() {
     assert_eq!(wb.blocks.len(), 0);
     assert_eq!(wb.copies.len(), 0);
     assert_eq!(view.named_blocks(), 0);
-    assert_eq!(wb.block_of_record(), None);
+    assert_eq!(view.retained_blocks(), 0);
+    assert_eq!(view.pending_blocks(), 1);
+    assert!(view.is_complete());
+    assert_eq!(wb.block_of_record(), Some(4));
 
     apply_events(&[store_event(root_main)], w1, &indexer, &mut wb);
     assert!(wb.blocks.contains_key(SequenceHash::from(1i64)));
     assert_eq!(indexer.inner.current_size(), 1);
     assert!(wb.copies.is_empty());
+    assert_eq!(view.named_blocks(), 1);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.pending_blocks(), 0);
+    let restored = overlap(&indexer.inner, w1, &tokens_content);
+    assert_eq!(restored, 1);
+    assert_eq!(view.cap(&tokens_prefixes, restored, 4).depth, 1);
 
     apply_events(&[removal_in(0, 1)], w1, &indexer, &mut wb);
     assert!(!wb.blocks.contains_key(SequenceHash::from(1i64)));

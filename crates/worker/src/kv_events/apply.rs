@@ -333,7 +333,10 @@ fn apply_stored<I: BlockIndex>(
         Err(ApplyError::ArenaCapReached { placed }) => {
             note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
             if had_blocks && worker_blocks.blocks.len() == 0 {
-                worker_blocks.index_emptied();
+                worker_blocks.copies.clear();
+                if let Some(view) = &worker_blocks.groups {
+                    view.restarted();
+                }
                 None
             } else {
                 worker_blocks.note_stored(
