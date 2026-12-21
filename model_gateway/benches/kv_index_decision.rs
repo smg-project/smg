@@ -7,6 +7,7 @@
 )]
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     fs,
     hint::black_box,
@@ -572,9 +573,16 @@ fn decide(setup: &Setup, tokens: &[u32]) {
     black_box(setup.policy.select_worker(&setup.workers, &info));
 }
 
+thread_local! {
+    static LOOKUP_SCORES: Cell<Vec<(u32, u32)>> = const { Cell::new(Vec::new()) };
+}
+
 fn lookup(setup: &Setup, tokens: &[u32]) {
     let hashes = compute_request_content_hashes(tokens, BLOCK);
-    black_box(setup.index.find_matches(&hashes, false));
+    let mut scores = LOOKUP_SCORES.take();
+    setup.index.score_into_buf(&hashes, false, &mut scores);
+    black_box(scores.as_slice());
+    LOOKUP_SCORES.set(scores);
 }
 
 fn hashing(_: &Setup, tokens: &[u32]) {

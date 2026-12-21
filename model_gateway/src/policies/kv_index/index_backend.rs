@@ -23,83 +23,45 @@ use smg_worker::kv_events::apply::{BlockIndex, HeldBlocks};
 const CHAIN_INDEX_MAX_WORKERS: usize = 1024;
 const SHARDS: usize = 8;
 const SHARD_WORKERS: usize = CHAIN_INDEX_MAX_WORKERS / SHARDS;
-const SHARD_WORDS: usize = SHARD_WORKERS / 64;
 const MAX_WORDS: usize = CHAIN_INDEX_MAX_WORKERS / 64;
 // Fill shard 0 to 8 before building later shards: small fleets pay one shard (~220 KiB + arena).
 const SHARD_BAND: usize = 8;
-const _: () = assert!(SHARDS <= 8 && SHARD_WORDS == 2 && SHARDS * 128 == CHAIN_INDEX_MAX_WORKERS);
+const _: () = assert!(SHARDS <= 8 && SHARD_WORKERS == 128 && MAX_WORDS == 16);
+
+type Pairs = Vec<(u32, u32)>;
 
 thread_local! {
     static GROUP_PREFIXES: Cell<Vec<SequenceHash>> = const { Cell::new(Vec::new()) };
+    static SHARD_DEEPEST: Cell<Pairs> = const { Cell::new(Vec::new()) };
 }
 
 fn shard_count(live: &[u64; MAX_WORDS], s: usize) -> usize {
-    (live[s * SHARD_WORDS].count_ones() + live[s * SHARD_WORDS + 1].count_ones()) as usize
+    (live[s * 2].count_ones() + live[s * 2 + 1].count_ones()) as usize
 }
 
 fn within_s(within: &[u64], s: usize) -> &[u64] {
-    &within[(s * SHARD_WORDS).min(within.len())..(s * SHARD_WORDS + SHARD_WORDS).min(within.len())]
+    &within[(s * 2).min(within.len())..(s * 2 + 2).min(within.len())]
 }
 
-fn prefixes_to<T: Copy>(p: &mut Vec<SequenceHash>, h: &[T], f: impl Fn(T) -> ContentHash, d: u32) {
-    let until = (d as usize).min(h.len());
-    for &item in &h[p.len().min(until)..until] {
-        let (c, prev) = (f(item), p.last().copied());
-        p.push(prev.map_or(SequenceHash(c.0), |l| chain_prefix_hash(l, c)));
-    }
-}
-
-// Once `kept` fills it holds only holders > `cut`, `bits` every holder at `cut`, and
-// `kept.len() + count >= cap`; deeper fills drop old ties and `finish` only draws from `bits`.
-#[derive(Default)]
-struct TopCap {
-    cut: u32,
-    count: u32,
-    bits: [u64; MAX_WORDS],
-}
-
-impl TopCap {
-    fn add(&mut self, w: u32) {
-        let (slot, bit) = (&mut self.bits[w as usize / 64], 1u64 << (w % 64));
-        self.count += u32::from(*slot & bit == 0);
-        *slot |= bit;
-    }
-
-    fn push(&mut self, kept: &mut Vec<(u32, u32)>, cap: usize, w: u32, d: u32) {
-        if d <= self.cut {
-            if d > 0 && d == self.cut {
-                self.add(w);
-            }
-            return;
-        }
-        kept.push((w, d));
-        if kept.len() == cap {
-            let cut = kept.iter().map(|&(_, depth)| depth).min().unwrap_or(0);
-            (self.cut, self.count, self.bits) = (cut, 0, [0; MAX_WORDS]);
-            for (id, _) in kept.extract_if(.., |&mut (_, depth)| depth == cut) {
-                self.add(id);
-            }
+fn probe(i: &ChainIndex, p: &[u64], w: &[u64], (c, r, o): (usize, u32, u32), b: &mut Pairs) -> u32 {
+    let mut run = |m: &[u64]| {
+        let mut last = 0;
+        let mut spy = |n| {
+            last = n;
+            0
+        };
+        i.deepest_into(p, |h| *h, m, 1, &mut spy, b);
+        (b.first().is_some_and(|x| x.1 == p.len() as u32), last)
+    };
+    if c == 1 {
+        let mut m = [*w.first().unwrap_or(&0), *w.get(1).unwrap_or(&0)];
+        m[(o / 64) as usize] &= !(1u64 << (o % 64));
+        if m == [0, 0] || !run(&m).0 {
+            return 1;
         }
     }
-
-    fn finish(mut self, kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u32) -> u32) {
-        let room = cap.saturating_sub(kept.len());
-        let draw = self.count as usize > room;
-        for _ in 0..room.min(self.count as usize) {
-            let mut nth = if draw { below(self.count) } else { 0 }.min(self.count - 1);
-            for (i, word) in self.bits.iter_mut().enumerate() {
-                let ones = word.count_ones();
-                if nth < ones {
-                    let bit = (0..nth).fold(*word, |r, _| r & (r - 1)).trailing_zeros();
-                    *word &= !(1u64 << bit);
-                    kept.push(((i * 64) as u32 + bit, self.cut));
-                    self.count -= 1;
-                    break;
-                }
-                nth -= ones;
-            }
-        }
-    }
+    let (h, n) = run(w);
+    (n * u32::from(h)).saturating_sub(c as u32 - r).max(r)
 }
 
 /// The gateway's KV index: one per model, written by the workers' event subscriptions and read by
@@ -126,73 +88,17 @@ impl Shards {
         iter.filter_map(|(s, c)| Some((s, c.get()?)))
     }
 
-    fn for_active(&self, mut mask: u8, mut visit: impl FnMut(usize, &ChainIndex)) {
-        while mask != 0 {
-            let s = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if let Some(idx) = self.0[s].get() {
-                visit(s, idx);
-            }
-        }
+    fn active(&self) -> impl Iterator<Item = (usize, &ChainIndex)> {
+        let m = self.2.load(Ordering::Acquire);
+        self.live()
+            .filter(move |&(s, i)| m & (1 << s) != 0 && !i.is_empty())
     }
 
     fn score_into(&self, hashes: &[ContentHash], early: bool, mut report: impl FnMut(u32, u32)) {
-        self.for_active(self.2.load(Ordering::Acquire), |s, idx| {
+        for (s, idx) in self.active() {
             let off = (s * SHARD_WORKERS) as u32;
             idx.score_into(hashes, |c| c.0, early, |l, d| report(off + l, d));
-        });
-    }
-
-    fn ids_reused(&self) -> u64 {
-        self.live().map(|(_, i)| i.ids_reused()).sum()
-    }
-
-    fn deepest_into(
-        &self,
-        groups: &GroupViews,
-        (hashes, bs): (&[u64], usize),
-        (within, cap): (&[u64], usize),
-        below: &mut dyn FnMut(u32) -> u32,
-        kept: &mut Vec<(u32, u32)>,
-    ) {
-        kept.clear();
-        let mut mask = 0u8;
-        self.for_active(self.2.load(Ordering::Acquire), |s, idx| {
-            mask |= u8::from(within_s(within, s).iter().any(|&v| v != 0) && !idx.is_empty()) << s;
-        });
-        if mask == 0 || cap == 0 || hashes.is_empty() {
-            return;
         }
-        let no_groups = groups.is_empty();
-        if mask.count_ones() == 1 && no_groups {
-            self.for_active(mask, |s, idx| {
-                let (w, off) = (within_s(within, s), (s * SHARD_WORKERS) as u32);
-                idx.deepest_into(hashes, |h| *h, w, cap, &mut *below, kept);
-                kept.iter_mut().for_each(|(w, _)| *w += off);
-            });
-            return;
-        }
-        let (table, mut top) = ((!no_groups).then(|| groups.read()), TopCap::default());
-        let mut prefixes = GROUP_PREFIXES.try_with(Cell::take).unwrap_or_default();
-        prefixes.clear();
-        self.for_active(mask, |s, idx| {
-            let (w, off) = (within_s(within, s), (s * SHARD_WORKERS) as u32);
-            let (w0, w1) = (*w.first().unwrap_or(&0), *w.get(1).unwrap_or(&0));
-            let report = |l, mut d| {
-                if (if l < 64 { w0 } else { w1 }) & (1u64 << (l & 63)) == 0 || d < top.cut {
-                    return;
-                }
-                if let Some(v) = table.as_ref().and_then(|t| t.view(off + l)) {
-                    prefixes_to(&mut prefixes, hashes, ContentHash, d);
-                    d = v.cap(&prefixes, d, bs).depth;
-                }
-                top.push(kept, cap, off + l, d);
-            };
-            idx.score_into(hashes, |h| *h, false, report);
-        });
-        drop(table);
-        let _ = GROUP_PREFIXES.try_with(|slot| slot.set(prefixes));
-        top.finish(kept, cap, below);
     }
 }
 
@@ -266,17 +172,16 @@ impl ChainBackend {
     }
 
     fn remove_worker(&self, worker: u32, held: WorkerBlocks) {
-        let Some((idx, local)) = self.index.at(worker) else {
-            return;
-        };
-        let mut map = held.chain.unwrap_or_default();
-        idx.apply_cleared(local, &mut map);
-        let mut live = self.index.1.lock();
-        idx.remove_worker(local, map);
-        live[worker as usize / 64] &= !(1u64 << (worker % 64));
-        let s = worker as usize / SHARD_WORKERS;
-        if shard_count(&live, s) == 0 {
-            self.index.2.fetch_and(!(1u8 << s), Ordering::Release);
+        if let Some((idx, local)) = self.index.at(worker) {
+            let mut map = held.chain.unwrap_or_default();
+            idx.apply_cleared(local, &mut map);
+            let mut live = self.index.1.lock();
+            idx.remove_worker(local, map);
+            live[worker as usize / 64] &= !(1u64 << (worker % 64));
+            let s = worker as usize / SHARD_WORKERS;
+            if shard_count(&live, s) == 0 {
+                self.index.2.fetch_and(!(1u8 << s), Ordering::Release);
+            }
         }
     }
 
@@ -309,24 +214,23 @@ impl ChainBackend {
     }
 
     fn stats(&self) -> ChainIndexStats {
-        let mut t = ChainIndexStats::default();
-        macro_rules! add {
-            (sum => [$($f:ident),+]) => {
-                for (_, idx) in self.index.live() {
+        macro_rules! sum {
+            (s => [$($f:ident),+]) => {
+                self.index.live().fold(ChainIndexStats::default(), |mut t, (_, idx)| {
                     let ChainIndexStats { $($f,)+ max_partials } = idx.stats();
                     $(t.$f += $f;)+
                     t.max_partials = t.max_partials.max(max_partials);
-                }
+                    t
+                })
             };
         }
-        add!(sum => [
+        sum!(s => [
             runs_allocated, runs_free, runs_live, blocks_live, arena_bytes, arena_free_bytes,
             arena_chunk_bytes, header_bytes, slab_bytes, engine_conflicts, cap_refusals,
             landing_mismatches, moved_hashes, splits_by_branch, splits_by_hole,
             splits_by_mid_run_store, splits_by_prefix_holders, runs_died, partial_entries,
             child_entries, child_tombstones
-        ]);
-        t
+        ])
     }
 
     fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
@@ -485,17 +389,18 @@ impl KvIndex {
         block_size: usize,
         overlap: &mut OverlapScores,
     ) -> Vec<GroupCap> {
-        let mut scores: Vec<(u32, u32)> = overlap.scores.drain().collect();
-        let caps = self.cap_scores_by_groups(content_hashes, block_size, &mut scores);
+        let mut scores: Pairs = overlap.scores.drain().collect();
+        let caps = self.cap_scores((content_hashes, block_size), |c| c, &mut scores, true);
         overlap.scores.extend(scores);
         caps
     }
 
-    pub(crate) fn cap_scores_by_groups(
+    pub(crate) fn cap_scores<T: Copy>(
         &self,
-        hashes: &[ContentHash],
-        block_size: usize,
-        scores: &mut Vec<(u32, u32)>,
+        (h, block_size): (&[T], usize),
+        f: impl Fn(T) -> ContentHash,
+        s: &mut Pairs,
+        keep: bool,
     ) -> Vec<GroupCap> {
         let views = self.groups();
         if views.is_empty() {
@@ -505,19 +410,24 @@ impl KvIndex {
         let mut prefixes = GROUP_PREFIXES.try_with(Cell::take).unwrap_or_default();
         prefixes.clear();
         let mut caps = Vec::new();
-        scores.retain_mut(|&mut (worker, ref mut depth)| {
+        s.retain_mut(|&mut (worker, ref mut depth)| {
             let Some(view) = table.view(worker) else {
                 return true;
             };
-            prefixes_to(&mut prefixes, hashes, |c| c, *depth);
+            let until = (*depth as usize).min(h.len());
+            for &x in &h[prefixes.len().min(until)..until] {
+                let (c, prev) = (f(x), prefixes.last().copied());
+                prefixes.push(prev.map_or(SequenceHash(c.0), |l| chain_prefix_hash(l, c)));
+            }
             let cap = view.cap(&prefixes, *depth, block_size);
             if cap.depth < *depth {
-                caps.push(GroupCap {
+                let g = GroupCap {
                     worker,
                     uncapped: *depth,
                     capped: cap.depth,
                     group: cap.by.unwrap_or(0),
-                });
+                };
+                caps.extend(keep.then_some(g));
                 *depth = cap.depth;
             }
             cap.depth > 0
@@ -529,7 +439,7 @@ impl KvIndex {
     #[inline]
     pub(crate) fn score_into(&self, h: &[ContentHash], early: bool, f: impl FnMut(u32, u32)) {
         match self {
-            Self::Chain(chain) => chain.index.score_into(h, early, f),
+            Self::Chain(c) => c.index.score_into(h, early, f),
             #[cfg(test)]
             Self::Reference(r) => {
                 let mut f = f;
@@ -538,6 +448,12 @@ impl KvIndex {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn score_into_buf(&self, h: &[ContentHash], early: bool, out: &mut Vec<(u32, u32)>) {
+        out.clear();
+        self.score_into(h, early, |w, s| out.push((w, s)));
     }
 
     /// Score every worker by how many leading blocks of the request it holds.
@@ -673,7 +589,7 @@ impl CacheIndex for KvIndex {
 
     fn numbers_reused(&self) -> u64 {
         match self {
-            Self::Chain(chain) => chain.index.ids_reused(),
+            Self::Chain(c) => c.index.live().map(|(_, i)| i.ids_reused()).sum(),
             #[cfg(test)]
             Self::Reference(_) => 0,
         }
@@ -697,9 +613,96 @@ impl CacheIndex for KvIndex {
         kept: &mut Vec<(u32, u32)>,
     ) {
         match self {
-            Self::Chain(c) => {
-                let (r, w) = ((block_hashes, block_size as usize), (within, cap));
-                c.index.deepest_into(&c.groups, r, w, below, kept);
+            Self::Chain(chain) => {
+                kept.clear();
+                let (h, bs) = (block_hashes, block_size as usize);
+                if chain.index.2.load(Ordering::Acquire) == 0 || cap == 0 || h.is_empty() {
+                    return;
+                }
+                let no_groups = chain.groups.is_empty();
+                let mut pool = SHARD_DEEPEST.try_with(Cell::take).unwrap_or_default();
+                pool.clear();
+                let mut meta = [(0u32, 0u32); SHARDS];
+                for (s, idx) in chain.index.active() {
+                    let (w, off) = (within_s(within, s), (s * SHARD_WORKERS) as u32);
+                    let (w0, w1) = (*w.first().unwrap_or(&0), *w.get(1).unwrap_or(&0));
+                    if (w0 | w1) == 0 {
+                        continue;
+                    }
+                    if no_groups {
+                        let (mut calls, mut first) = (0u32, 0u32);
+                        let mut spy = |n| {
+                            let ok = first >= calls && n == first - calls;
+                            first = if calls == 0 { n } else { first * u32::from(ok) };
+                            calls += 1;
+                            below(n)
+                        };
+                        idx.deepest_into(h, |x| *x, w, cap, &mut spy, kept);
+                        if let Some(d) = kept.iter().map(|x| x.1).min() {
+                            let r = kept.iter().filter(|x| x.1 == d).count() as u32;
+                            let exact = kept.len() < cap || calls == 0;
+                            let fast = calls == r && first as usize > cap.saturating_add(1);
+                            meta[s] = (d, if exact { r } else { first * u32::from(fast) });
+                            pool.extend(kept.drain(..).map(|(l, depth)| (off + l, depth)));
+                        }
+                    } else {
+                        let f = |l, d| {
+                            if (if l < 64 { w0 } else { w1 }) & (1u64 << (l & 63)) != 0 {
+                                pool.push((off + l, d));
+                            }
+                        };
+                        idx.score_into(h, |x| *x, false, f);
+                    }
+                }
+                if !no_groups {
+                    self.cap_scores((h, bs), ContentHash, &mut pool, false);
+                }
+                if pool.len() <= cap {
+                    kept.extend_from_slice(&pool);
+                } else {
+                    pool.select_nth_unstable_by(cap - 1, |a, b| b.1.cmp(&a.1));
+                    let cut = pool[cap - 1].1;
+                    let (mut r, mut only) = ([0u32; SHARDS], [0u32; SHARDS]);
+                    for &(w, _) in pool.iter().filter(|x| x.1 == cut) {
+                        let s = w as usize / SHARD_WORKERS;
+                        (r[s], only[s]) = (r[s] + 1, w % SHARD_WORKERS as u32);
+                    }
+                    let mut c = r;
+                    if no_groups && r.iter().filter(|&&n| n > 0).count() > 1 {
+                        for (s, idx) in chain.index.active() {
+                            if r[s] > 0 && cut == meta[s].0 {
+                                c[s] = meta[s].1.max(r[s]);
+                                if meta[s].1 == 0 {
+                                    let (p, w) = (&h[..cut as usize], within_s(within, s));
+                                    c[s] = probe(idx, p, w, (cap, r[s], only[s]), kept);
+                                }
+                            }
+                        }
+                    }
+                    let mut total: u32 = c.iter().sum();
+                    kept.clear();
+                    kept.extend(pool.iter().copied().filter(|x| x.1 > cut));
+                    pool.retain(|x| x.1 == cut);
+                    let room = cap - kept.len();
+                    if total as usize <= room {
+                        kept.extend_from_slice(&pool);
+                    } else {
+                        let mut draw = |n| if n < 2 { 0 } else { below(n).min(n - 1) };
+                        for _ in 0..room {
+                            let (mut k, mut s) = (draw(total), 0);
+                            while s + 1 < SHARDS && k >= c[s] {
+                                (k, s) = (k - c[s], s + 1);
+                            }
+                            let pick = if c[s] == r[s] { k } else { draw(r[s]) } as usize;
+                            let is_s = |(_, x): &(_, &(u32, u32))| x.0 / 128 == s as u32;
+                            if let Some((at, _)) = pool.iter().enumerate().filter(is_s).nth(pick) {
+                                kept.push(pool.swap_remove(at));
+                                (c[s], r[s], total) = (c[s] - 1, r[s] - 1, total - 1);
+                            }
+                        }
+                    }
+                }
+                let _ = SHARD_DEEPEST.try_with(|slot| slot.set(pool));
             }
             #[cfg(test)]
             Self::Reference(reference) => {

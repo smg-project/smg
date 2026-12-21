@@ -503,7 +503,7 @@ fn multi_shard_group_capped_deepest_matches_reference() {
 
     let mut raw_scores = Vec::new();
     chain_idx.score_into(&contents, false, |w, d| raw_scores.push((w, d)));
-    let caps = chain_idx.cap_scores_by_groups(&contents, 4, &mut raw_scores);
+    let caps = chain_idx.cap_scores((&contents, 4), |c| c, &mut raw_scores, true);
     assert_eq!(caps.len(), 8);
     assert_eq!(raw_scores.len(), expected_capped.len());
 }
@@ -765,4 +765,300 @@ fn score_into_never_duplicates_worker_during_partial_clear_and_restore() {
         saw_w2_d3,
         "reader never observed restored worker w2 during churn"
     );
+}
+
+#[test]
+fn multi_shard_deepest_into_1024_uses_per_shard_deepest_and_exact_tie_weights() {
+    let blocks = chain(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]]);
+    let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
+    let index = KvIndex::chain();
+    let mut ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
+    for at in 0..CHAIN_INDEX_MAX_WORKERS {
+        let id = index.intern_worker(&format!("grpc://fleet-{at}")).unwrap();
+        let mut wb = WorkerBlocks::default();
+        index.apply_stored(id, &blocks, None, &mut wb).unwrap();
+        ids.push(id);
+    }
+    let all_mask = naming(&ids);
+    let mut kept = Vec::with_capacity(1);
+    let mut args = Vec::new();
+    index.deepest_into(
+        &request,
+        4,
+        &all_mask,
+        1,
+        &mut |n| {
+            args.push(n);
+            0
+        },
+        &mut kept,
+    );
+    assert_eq!(args, vec![128, 128, 128, 128, 128, 128, 128, 128, 1024]);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept.capacity(), 1);
+    assert_eq!(kept[0].1, 3);
+
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    {
+        use crate::routers::grpc::testing::bytes_allocated_during;
+
+        assert_eq!(
+            bytes_allocated_during(|| {
+                index.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut kept);
+            }),
+            0
+        );
+    }
+
+    let mut weighted: Vec<u32> = (0..10u32).collect();
+    weighted.extend(128..228u32);
+    let weighted_mask = naming(&weighted);
+    let mut w_args = Vec::new();
+    index.deepest_into(
+        &request,
+        4,
+        &weighted_mask,
+        1,
+        &mut |n| {
+            w_args.push(n);
+            0
+        },
+        &mut kept,
+    );
+    assert_eq!(w_args, vec![10, 100, 110]);
+
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_below = |n: u32| -> u32 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((u128::from(z) * u128::from(n)) >> 64) as u32
+    };
+    let mut shard0_wins = 0usize;
+    for _ in 0..11_000 {
+        index.deepest_into(&request, 4, &weighted_mask, 1, &mut next_below, &mut kept);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].1, 3);
+        if kept[0].0 < 128 {
+            assert!(kept[0].0 < 10);
+            shard0_wins += 1;
+        } else {
+            assert!((128..228).contains(&kept[0].0));
+        }
+    }
+    assert!(
+        (850..=1150).contains(&shard0_wins),
+        "shard 0 won {shard0_wins}/11000 (expected ~1000)"
+    );
+
+    weighted.extend(256..258u32);
+    let tri_mask = naming(&weighted);
+    let mut cap3 = Vec::with_capacity(3);
+    let mut global_first = 0u32;
+    index.deepest_into(
+        &request,
+        4,
+        &tri_mask,
+        3,
+        &mut |n| {
+            if n > 100 && global_first == 0 {
+                global_first = n;
+            }
+            0
+        },
+        &mut cap3,
+    );
+    assert_eq!(global_first, 112);
+    assert_eq!(cap3.len(), 3);
+    assert_eq!(cap3.capacity(), 3);
+}
+
+#[test]
+fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
+    use std::collections::BTreeMap;
+
+    let blocks = chain(&[
+        &[1, 2, 3, 4],
+        &[5, 6, 7, 8],
+        &[9, 10, 11, 12],
+        &[13, 14, 15, 16],
+        &[17, 18, 19, 20],
+        &[21, 22, 23, 24],
+    ]);
+    let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
+
+    let next_draw = |state: &mut u64, n: u32| -> u32 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        ((u128::from(z) * u128::from(n)) >> 64) as u32
+    };
+
+    let idx = KvIndex::chain();
+    for at in 0..16usize {
+        idx.intern_worker(&format!("grpc://wa-{at}")).unwrap();
+    }
+    for (w, d) in [(0u32, 6usize), (1, 3), (2, 3), (3, 5), (128, 5)] {
+        let mut wb = WorkerBlocks::default();
+        idx.apply_stored(w, &blocks[..d], None, &mut wb).unwrap();
+    }
+    let world_a = naming(&[1, 2, 3, 128]);
+    let mut kept = Vec::with_capacity(1);
+    let mut last_n = 0u32;
+    idx.deepest_into(
+        &request,
+        4,
+        &world_a,
+        1,
+        &mut |n| {
+            last_n = n;
+            0
+        },
+        &mut kept,
+    );
+    assert_eq!(last_n, 2);
+    let (mut state, mut s0_wins) = (1u64, 0usize);
+    for _ in 0..2_000 {
+        idx.deepest_into(
+            &request,
+            4,
+            &world_a,
+            1,
+            &mut |n| next_draw(&mut state, n),
+            &mut kept,
+        );
+        assert!(kept == [(3, 5)] || kept == [(128, 5)]);
+        s0_wins += usize::from(kept[0].0 == 3);
+    }
+    assert!(
+        (850..=1150).contains(&s0_wins),
+        "world A shard 0 won {s0_wins}/2000"
+    );
+
+    let mut wb4 = WorkerBlocks::default();
+    idx.apply_stored(4, &blocks[..5], None, &mut wb4).unwrap();
+    let mut wb129 = WorkerBlocks::default();
+    idx.apply_stored(129, &blocks[..5], None, &mut wb129)
+        .unwrap();
+    let world_b = naming(&[3, 4, 128, 129]);
+    let mut last_b = 0u32;
+    idx.deepest_into(
+        &request,
+        4,
+        &world_b,
+        1,
+        &mut |n| {
+            last_b = n;
+            0
+        },
+        &mut kept,
+    );
+    assert_eq!(last_b, 4);
+
+    let mixed = KvIndex::chain();
+    for at in 0..16usize {
+        mixed.intern_worker(&format!("grpc://mx-{at}")).unwrap();
+    }
+    for (w, d) in [
+        (0u32, 1usize),
+        (1, 1),
+        (2, 1),
+        (3, 2),
+        (4, 2),
+        (5, 3),
+        (6, 4),
+        (128, 2),
+        (129, 2),
+        (130, 3),
+    ] {
+        let mut wb = WorkerBlocks::default();
+        mixed.apply_stored(w, &blocks[..d], None, &mut wb).unwrap();
+    }
+    let mix_mask = naming(&[0, 1, 2, 3, 4, 5, 6, 128, 129, 130]);
+    let mut cap4 = Vec::with_capacity(4);
+    let mut last_mix = 0u32;
+    mixed.deepest_into(
+        &request,
+        4,
+        &mix_mask,
+        4,
+        &mut |n| {
+            last_mix = n;
+            0
+        },
+        &mut cap4,
+    );
+    assert_eq!(last_mix, 4);
+    let mut mix_s0 = 0usize;
+    for _ in 0..2_000 {
+        mixed.deepest_into(
+            &request,
+            4,
+            &mix_mask,
+            4,
+            &mut |n| next_draw(&mut state, n),
+            &mut cap4,
+        );
+        assert_eq!(cap4.len(), 4);
+        let d2: Vec<u32> = cap4.iter().filter(|x| x.1 == 2).map(|x| x.0).collect();
+        assert_eq!(d2.len(), 1);
+        mix_s0 += usize::from(d2[0] < 128);
+    }
+    assert!(
+        (850..=1150).contains(&mix_s0),
+        "mixed cap=4 shard 0 won {mix_s0}/2000"
+    );
+
+    let chain_idx = KvIndex::chain();
+    let ref_idx = KvIndex::reference();
+    let (mut c_ids, mut r_ids) = (Vec::new(), Vec::new());
+    let (mut c_names, mut r_names) = (BTreeMap::new(), BTreeMap::new());
+    for at in 0..72usize {
+        let name = format!("grpc://cmp-{at}");
+        let cid = chain_idx.intern_worker(&name).unwrap();
+        let rid = ref_idx.intern_worker(&name).unwrap();
+        let d = match at {
+            0 | 9 => 5,
+            1..=3 | 10 => 4,
+            _ if at % 7 == 0 => 3,
+            _ => 2,
+        };
+        let (mut cwb, mut rwb) = (WorkerBlocks::default(), WorkerBlocks::default());
+        chain_idx
+            .apply_stored(cid, &blocks[..d], None, &mut cwb)
+            .unwrap();
+        ref_idx
+            .apply_stored(rid, &blocks[..d], None, &mut rwb)
+            .unwrap();
+        c_ids.push(cid);
+        r_ids.push(rid);
+        c_names.insert(cid, (name.clone(), d as u32));
+        r_names.insert(rid, (name, d as u32));
+    }
+    let (c_mask, r_mask) = (naming(&c_ids), naming(&r_ids));
+    for cap in [1usize, 3, 6, 72] {
+        let (mut got, mut want) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+        chain_idx.deepest_into(&request, 4, &c_mask, cap, &mut |_| 0, &mut got);
+        ref_idx.deepest_into(&request, 4, &r_mask, cap, &mut |_| 0, &mut want);
+        assert_eq!(got.len(), want.len());
+        assert_eq!(got.capacity(), cap);
+        let uniq: BTreeSet<u32> = got.iter().map(|x| x.0).collect();
+        assert_eq!(uniq.len(), got.len());
+        for &(w, d) in &got {
+            assert_eq!(c_names[&w].1, d);
+        }
+        let mut gd: Vec<u32> = got.iter().map(|x| x.1).collect();
+        let mut wd: Vec<u32> = want.iter().map(|x| x.1).collect();
+        gd.sort_unstable();
+        wd.sort_unstable();
+        assert_eq!(gd, wd, "cap {cap}");
+    }
 }
