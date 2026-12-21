@@ -1198,16 +1198,23 @@ fn restore_pair_turns(turns: PairTurns) {
     });
 }
 
+struct PairTurnsGuard(Option<PairTurns>);
+
+impl Drop for PairTurnsGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(turns) = self.0 {
+            restore_pair_turns(turns);
+        }
+    }
+}
+
 /// A host callback or a synchronous `Waker` in `run` can place another request on this thread,
 /// and that decision resets the turns the placing call reads once `run` returns.
 #[inline(always)]
 pub(super) fn keeping_turns<T>(engine: &Engine, run: impl FnOnce() -> T) -> T {
-    let saved = engine.some_take_turns().then(pair_turns).flatten();
-    let out = run();
-    if let Some(saved) = saved {
-        restore_pair_turns(saved);
-    }
-    out
+    let _saved = PairTurnsGuard(engine.some_take_turns().then(pair_turns).flatten());
+    run()
 }
 
 /// Missing classes default to zero, which pairs with nobody.
