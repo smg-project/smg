@@ -3434,97 +3434,118 @@ mod tests {
             let k_scalar = pack_exact_kernel_limbs(mk(), false).unwrap();
             let k_limbs = pack_exact_kernel_limbs(mk(), true).unwrap();
             for orig_freq in [1_usize, 3] {
-                for rem in 1..=3_usize {
-                    let q_len = (rem - 1) * orig_freq + 8;
-                    let mut raw_q = vec![0_i64; q_len];
-                    let mut packed_q = vec![0_i64; q_len];
-                    for lane in 0..rem {
-                        raw_q[lane * orig_freq] = loud_lanes[lane];
-                        packed_q[lane * orig_freq] =
-                            super::super::pack_sample_limbs(loud_lanes[lane]);
-                    }
-                    let (mut out_scalar, mut out_limbs) = (vec![0.0_f32; rem], vec![0.0_f32; rem]);
-                    convolve_exact_strip(
-                        &raw_q,
-                        &k_scalar,
-                        orig_freq,
-                        1,
-                        rem,
-                        output_scale,
-                        &mut out_scalar,
-                    );
-                    let (br, bf, bc) = (road_counts(), fast_f64_entries(), cold_f64_entries());
-                    convolve_exact_strip(
-                        &packed_q,
-                        &k_limbs,
-                        orig_freq,
-                        1,
-                        rem,
-                        output_scale,
-                        &mut out_limbs,
-                    );
-                    assert_eq!(
-                        road_delta(br, road_counts()),
-                        (0, 0, 0, 1),
-                        "loud rem={rem} stride={orig_freq} road"
-                    );
-                    assert_eq!(
-                        fast_f64_entries() - bf,
-                        1,
-                        "loud rem={rem} stride={orig_freq} fast"
-                    );
-                    assert_eq!(
-                        cold_f64_entries() - bc,
-                        0,
-                        "loud rem={rem} stride={orig_freq} cold"
-                    );
-                    for i in 0..rem {
-                        assert_eq!(
-                            out_limbs[i].to_bits(),
-                            out_scalar[i].to_bits(),
-                            "loud rem={rem} stride={orig_freq} out[{i}]"
-                        );
-                    }
-                    for cold_lane in 0..rem {
-                        let (mut mix_raw, mut mix_packed) = (raw_q.clone(), packed_q.clone());
-                        mix_raw[cold_lane * orig_freq] = quiet_s;
-                        mix_packed[cold_lane * orig_freq] =
-                            super::super::pack_sample_limbs(quiet_s);
-                        convolve_exact_strip(
-                            &mix_raw,
-                            &k_scalar,
-                            orig_freq,
-                            1,
-                            rem,
-                            output_scale,
-                            &mut out_scalar,
-                        );
-                        let (bf2, bc2) = (fast_f64_entries(), cold_f64_entries());
-                        convolve_exact_strip(
-                            &mix_packed,
-                            &k_limbs,
-                            orig_freq,
-                            1,
-                            rem,
-                            output_scale,
-                            &mut out_limbs,
-                        );
-                        assert_eq!(
-                            fast_f64_entries() - bf2,
-                            0,
-                            "cold rem={rem} lane={cold_lane} stride={orig_freq} fast"
-                        );
-                        assert_eq!(
-                            cold_f64_entries() - bc2,
-                            1,
-                            "cold rem={rem} lane={cold_lane} stride={orig_freq} cold"
-                        );
-                        for i in 0..rem {
-                            assert_eq!(
-                                out_limbs[i].to_bits(),
-                                out_scalar[i].to_bits(),
-                                "cold rem={rem} lane={cold_lane} stride={orig_freq} out[{i}]"
+                for prefix in [0_usize, if orig_freq == 1 { 8 } else { 4 }] {
+                    for sign in [1_i64, -1] {
+                        for rem in 1..=3_usize {
+                            let blocks = prefix + rem;
+                            let q_len = (blocks - 1) * orig_freq + 8;
+                            let mut raw_q = vec![0_i64; q_len];
+                            let mut packed_q = vec![0_i64; q_len];
+                            for blk in 0..prefix {
+                                raw_q[blk * orig_freq] = quiet_s;
+                                packed_q[blk * orig_freq] =
+                                    super::super::pack_sample_limbs(quiet_s);
+                            }
+                            for lane in 0..rem {
+                                let v = sign * loud_lanes[lane];
+                                raw_q[(prefix + lane) * orig_freq] = v;
+                                packed_q[(prefix + lane) * orig_freq] =
+                                    super::super::pack_sample_limbs(v);
+                            }
+                            let mut out_scalar = vec![0.0_f32; blocks];
+                            let mut out_limbs = vec![f32::NAN; blocks];
+                            convolve_exact_strip(
+                                &raw_q,
+                                &k_scalar,
+                                orig_freq,
+                                1,
+                                blocks,
+                                output_scale,
+                                &mut out_scalar,
                             );
+                            let (br, bf, bc) =
+                                (road_counts(), fast_f64_entries(), cold_f64_entries());
+                            convolve_exact_strip(
+                                &packed_q,
+                                &k_limbs,
+                                orig_freq,
+                                1,
+                                blocks,
+                                output_scale,
+                                &mut out_limbs,
+                            );
+                            assert_eq!(
+                                road_delta(br, road_counts()),
+                                expected_phase_roads(orig_freq, blocks),
+                                "loud rem={rem} prefix={prefix} sign={sign} stride={orig_freq} road"
+                            );
+                            assert_eq!(
+                                fast_f64_entries() - bf,
+                                1,
+                                "loud rem={rem} prefix={prefix} sign={sign} stride={orig_freq} fast"
+                            );
+                            assert_eq!(
+                                cold_f64_entries() - bc,
+                                prefix / 4,
+                                "loud rem={rem} prefix={prefix} sign={sign} stride={orig_freq} cold"
+                            );
+                            for i in 0..blocks {
+                                assert_eq!(
+                                    out_limbs[i].to_bits(),
+                                    out_scalar[i].to_bits(),
+                                    "loud rem={rem} prefix={prefix} sign={sign} stride={orig_freq} out[{i}]"
+                                );
+                            }
+                            for cold_lane in 0..rem {
+                                let (mut mix_raw, mut mix_packed) =
+                                    (raw_q.clone(), packed_q.clone());
+                                mix_raw[(prefix + cold_lane) * orig_freq] = quiet_s;
+                                mix_packed[(prefix + cold_lane) * orig_freq] =
+                                    super::super::pack_sample_limbs(quiet_s);
+                                convolve_exact_strip(
+                                    &mix_raw,
+                                    &k_scalar,
+                                    orig_freq,
+                                    1,
+                                    blocks,
+                                    output_scale,
+                                    &mut out_scalar,
+                                );
+                                out_limbs.fill(f32::NAN);
+                                let (br2, bf2, bc2) =
+                                    (road_counts(), fast_f64_entries(), cold_f64_entries());
+                                convolve_exact_strip(
+                                    &mix_packed,
+                                    &k_limbs,
+                                    orig_freq,
+                                    1,
+                                    blocks,
+                                    output_scale,
+                                    &mut out_limbs,
+                                );
+                                assert_eq!(
+                                    road_delta(br2, road_counts()),
+                                    expected_phase_roads(orig_freq, blocks),
+                                    "cold rem={rem} prefix={prefix} sign={sign} lane={cold_lane} stride={orig_freq} road"
+                                );
+                                assert_eq!(
+                                    fast_f64_entries() - bf2,
+                                    0,
+                                    "cold rem={rem} prefix={prefix} sign={sign} lane={cold_lane} stride={orig_freq} fast"
+                                );
+                                assert_eq!(
+                                    cold_f64_entries() - bc2,
+                                    prefix / 4 + 1,
+                                    "cold rem={rem} prefix={prefix} sign={sign} lane={cold_lane} stride={orig_freq} cold"
+                                );
+                                for i in 0..blocks {
+                                    assert_eq!(
+                                        out_limbs[i].to_bits(),
+                                        out_scalar[i].to_bits(),
+                                        "cold rem={rem} prefix={prefix} sign={sign} lane={cold_lane} stride={orig_freq} out[{i}]"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
