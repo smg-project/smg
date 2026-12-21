@@ -600,6 +600,12 @@ impl AppliedSpec {
         self.names_target
     }
 
+    #[cfg(feature = "in-process")]
+    pub fn carries_target(&self, headers: &dyn crate::engine::HeaderRead) -> bool {
+        let mut sources = self.key_sources.iter().flatten();
+        self.names_target && sources.any(|s| s.target(|n| headers.header(n)).is_some())
+    }
+
     /// Where true, a host passing less than the body as the prompt must supply the size
     /// separately (`Stated::sized`) for every request in this generation.
     #[must_use]

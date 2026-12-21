@@ -25,7 +25,7 @@ use crate::{
             pair_index::{PdPairIndex, PdWire},
             place_request::stated_facts,
         },
-        grpc::multimodal::MediaFacts,
+        grpc::{common::stages::encoder_feeds, multimodal::MediaFacts},
     },
 };
 
@@ -56,6 +56,8 @@ pub(crate) struct BodyFacts {
 pub(crate) struct EncodeColumns {
     pub(crate) facts: Box<[EncoderFacts]>,
     pub(crate) prefill_classes: Box<[u32]>,
+    pub(crate) encoder_decode_classes: Box<[u32]>,
+    pub(crate) decode_classes: Box<[u32]>,
     pub(crate) pushes: bool,
     pub(crate) prepared_input: bool,
 }
@@ -163,6 +165,7 @@ impl ModelWorkerSnapshot {
         self.encode_columns[slot].get_or_init(|| {
             let encoders = self.pool(RoutingPool::GrpcEncode);
             let prefills = self.pool(RoutingPool::GrpcPrefill);
+            let decodes = self.pool(RoutingPool::GrpcDecode);
             let offers = |pool: &WorkerSnapshot| -> Vec<EncodeOffer> {
                 pool.iter().map(|worker| offer(worker.as_ref())).collect()
             };
@@ -172,6 +175,17 @@ impl ModelWorkerSnapshot {
                 members(prefills, &of_prefills),
             );
             let facts: Box<[EncoderFacts]> = classes.encoder_facts(&of_encoders);
+            let (mut enc, mut dec, mut next) = (vec![0; encoders.len()], vec![0; decodes.len()], 1);
+            for (slot, decode) in dec.iter_mut().zip(decodes.iter()) {
+                for (e, (encoder, f)) in encoders.iter().zip(&facts).enumerate() {
+                    if f.class != 0 && encoder_feeds(encoder.as_ref(), decode.as_ref()) {
+                        let c = if *slot != 0 { *slot } else { enc[e] };
+                        *slot = if c != 0 { c } else { next };
+                        next += u32::from(*slot == next);
+                        enc[e] = *slot;
+                    }
+                }
+            }
             let prepared_input = facts
                 .iter()
                 .any(|of| of.handoff == EncodeHandoff::PreparedInput);
@@ -180,6 +194,8 @@ impl ModelWorkerSnapshot {
                 prefill_classes: (0..prefills.len())
                     .map(|at| classes.prefill_class(at))
                     .collect(),
+                encoder_decode_classes: enc.into_boxed_slice(),
+                decode_classes: dec.into_boxed_slice(),
                 pushes: of_encoders
                     .iter()
                     .any(|offer| offer.handoff == EncodeHandoff::Push),

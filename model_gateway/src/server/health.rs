@@ -862,7 +862,7 @@ fn epd_capacity(
                 || (runtime == RuntimeType::Sglang && prepared_input::pd_pair_fits(p, d)))
     };
 
-    let mut engine = config.engine_decides();
+    let engine = config.engine_decides();
     let candidates =
         check_media.then(|| WorkerSelectionStage::reference_candidates(workers, &pairs, shed));
     let mut served = candidates.as_ref().map(|select| select(engine));
@@ -899,19 +899,10 @@ fn epd_capacity(
                 }
             }
         }
-        // A placement miss retries with Classic's filter, but Grand Central
-        // still enforces the original encoder classes on the second ask.
-        let (Some(pool), Some(select)) = (&served, &candidates) else {
+        if served.is_none() {
             return EpdCapacity::Unavailable;
-        };
-        if engine && !open && pairs.prefill.iter().any(eligible) {
-            let mut retry = select(false);
-            retry.retain(|url| pool.contains(url));
-            served = Some(retry);
-            engine = false;
-        } else {
-            served = None;
         }
+        served = None;
     }
 }
 

@@ -77,6 +77,8 @@ pub struct EncodeLists<'a> {
     pub encoders_held: &'a [u32],
     pub facts: &'a [EncoderFacts],
     pub prefill_classes: &'a [u32],
+    pub encoder_decode_classes: &'a [u32],
+    pub decode_classes: &'a [u32],
     /// `true` is always safe; `false` is valid only where no encoder in [`Self::facts`] uses
     /// prepared input.
     pub prepared_input: bool,
@@ -101,6 +103,8 @@ impl<'a> EncodeLists<'a> {
             encoders_held: &[],
             facts,
             prefill_classes,
+            encoder_decode_classes: &[],
+            decode_classes: &[],
             prepared_input: true,
         }
     }
@@ -570,6 +574,8 @@ impl EncodeLists<'_> {
                     signal_cells,
                     facts: self.facts,
                     prefill_classes: self.prefill_classes,
+                    encoder_decode_classes: self.encoder_decode_classes,
+                    decode_classes: self.decode_classes,
                     demands: records.demand_facts(),
                     limit: Some(&limit),
                     ..EncodePool::default()

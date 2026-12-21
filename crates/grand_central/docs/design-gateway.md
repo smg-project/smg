@@ -200,38 +200,13 @@ request ──> route (HTTP or gRPC, any family)
 
   The ring the items are lent is the one the classic encode policy reads for the generation the lists are read from.
   That is the generation's own once it is filled, and the kept one until then.
-  The request states the first of its route's three rules: a decode states its runtime.
-  The classic lines hold each worker of the pair to an encoder's runtime, and the encode pass holds the prefill alone to it.
-  A decode that states none is stated to take no images, so the pass prefers none the route refuses.
-
-  Where the prefill's side of the pair runs consistent hashing, a request with an item that names its worker is held by the engine's own count.
-  A count that takes no prefill holds nothing, and the request is placed as one that names none (section 8.2).
-  The count asks the route's three rules of each worker it counts.
-  Classic counts among the workers that an encoder it may use serves.
-
-  So a number can reach another worker under the engine than under classic, reach nobody under one of the two alone, or reach a worker the encode pass refuses.
-  The engine's first ask then places nobody where classic places the request, or places it where classic refuses it.
-  Behind such a miss the number is counted once more, as classic counts it (below).
-
-  Where the decode's side alone runs consistent hashing, the engine's first ask counts the decode's number itself, behind the prefill its profile picks (section 8.2).
-  It counts among the decodes the route's rules take and its encode pass admits, as classic counts among the open partners its filter takes.
-  A number that reaches no worker is the engine's miss too, said ahead of the binding's verdict below.
-  For the first ask the gateway's whole rule for a request that names its worker is **[planned]**: behind a miss the stage states it (below).
+  The request states the route's partition rule (`partition.met_by`), and the encode pass holds both prefills and decodes to the classes its encoders serve **[built]**.
+  For a request that names its worker by a configured target header, the gateway builds its whole encode-and-vision filter ahead of the first ask **[built]**, so the engine counts the same workers classic counts without a second ask.
 
   A request the engine places nobody for is answered by the stage's classic lines.
   They name the gap as they name it for a classic request: of the encoders, or of the pairs an encoder serves.
-  Where they name none, they ask the engine the whole request once more, with their own filter of the pair in the three rules' place.
-  That filter leaves out a worker no encoder they may use serves, and such a worker can stand in the way of a pair they place (section 8.2).
-
-  What the engine places then is the answer.
-  A plan the document does not bind and a decision the engine refused are answered at that ask as at the first (below).
-  Where it places nobody otherwise, they ask it for the pair alone, by one more call, and let a placed pair go.
+  Where they name none, they ask the engine for the pair alone, by one more call, and let a placed pair go.
   The stage then judges each role's pool, as for a classic request it cannot place: a 503 while the model's workers stand.
-
-  That second ask is a stopgap, as the route's first two rules are.
-  Which decode an encoder serves is the class rule's to know, and its read of a decode is **[planned]**.
-  It ends the second ask and those two rules.
-  The route's third rule holds each side of the pair to the request's cache partition fields.
 
   Encoders that hand a prepared input on are a class the engine reads **[built]**.
   An encoder serves a prefill of its runtime that states the same contract, one text the engine compares whole (`EncodeHandoff::PreparedInput`).
@@ -243,14 +218,8 @@ request ──> route (HTTP or gRPC, any family)
   Each such encoder takes a contiguous chunk of items, placed by the chunk's first item (`EncodePlaced::runs`).
   Where fewer than two encoders are that light, one encoder takes the whole request.
 
-  The request states a second rule of its route there: a decode of such a runtime is one that an encoder serves, by the classic rule's own test.
-
   With no shed option, encoders that are all over their overload thresholds take the items under both **[built]**.
-  The encode pass lifts the veto where it left no encoder open (section 5.6, step 8).
-  One fleet differs from classic there still, and it is **[planned]**: an encoder over its thresholds beside one under them.
-  Classic may use the first where the second serves no pair it can place.
-  The engine keeps the veto while an encoder is open.
-  So classic places the request where the engine's reads the 503, or the two place it on two pairs.
+  The encode pass lifts the veto where it left no encoder open (section 5.6, step 8), and also where an open encoder exists beside an overloaded one and no open encoder serves a non-stalled pair **[built]**, preferring open encoders whenever one serves a pair.
 
   Four answers are not the classic lines'.
   Prefills all at their admission limit make the route wait for a slot, as a pair's do.

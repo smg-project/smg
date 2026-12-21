@@ -2927,6 +2927,8 @@ fn with_pair_request<'e, R>(
                 &encode.columns.facts,
                 &encode.columns.prefill_classes,
             );
+            lists.encoder_decode_classes = &encode.columns.encoder_decode_classes;
+            lists.decode_classes = &encode.columns.decode_classes;
             lists.prepared_input = encode.columns.prepared_input;
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
