@@ -355,6 +355,11 @@ fn stood_on_resolves_single_dispatch_target_index_and_retains_stored_index_on_en
         (WorkerId(7), 0),
         "single-lease fallback override must leave pair prefill listing on its stored index"
     );
+    assert_eq!(
+        at_pair.pair.expect("a pair's target").decode_id,
+        WorkerId(11),
+        "a prefill's dispatch leaves the decode listed on its stored index"
+    );
 
     let decode_moved = Said::Dispatched(
         Dispatch {
