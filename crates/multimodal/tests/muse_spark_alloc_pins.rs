@@ -1,8 +1,10 @@
 //! Dedicated allocation & peak-live-byte pin executable for Muse Spark image-batch run scratch.
-//! Run: `cargo test -p llm-multimodal --test muse_spark_alloc_pins -- --nocapture`.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
+//! Run: `cargo test -p llm-multimodal --test muse_spark_alloc_pins -- --test-threads=1`.
+#![allow(clippy::expect_used)]
 
 mod common;
+
+use std::sync::Mutex;
 
 use common::counting_alloc::{Counting, HELD_BYTES, OWN};
 use image::{DynamicImage, GrayImage, Luma, RgbImage, Rgba, RgbaImage};
@@ -15,6 +17,8 @@ use llm_multimodal::{
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
+
+static SERIAL: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy)]
 struct AllocDelta {
@@ -37,6 +41,9 @@ fn counted<T>(work: impl FnOnce() -> T) -> (T, AllocDelta) {
 
 #[test]
 fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_eq!(
         configure_parallelism(Parallelism::Inline),
         Ok(()),
@@ -57,6 +64,16 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
     let c = make(1980, 1480, 3);
     let d = make(1970, 1470, 7);
     let one_px = make(1999, 1500, 6);
+    // Owned-RGB conversion (`Rgba8` -> `Rgb8`) allocates inside `pil_rgb_bytes` right after a run,
+    // catching any retained `reuse_buf` or `resize_scratch.mid` if run-end teardown is removed.
+    let mid_rgba = DynamicImage::ImageRgba8(RgbaImage::from_fn(1200, 900, |x, y| {
+        Rgba([
+            (x * 3) as u8,
+            (y * 5) as u8,
+            ((x + y) * 7) as u8,
+            ((x ^ y) & 0xff) as u8,
+        ])
+    }));
     let proc = MuseSparkVisionProcessor::new();
 
     let measure = |batch: &[&DynamicImage]| {
@@ -91,12 +108,16 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
 
     let (_, one_off_peak, _, one_off_count) = measure(&[&a, &b, &c]);
     let (_, four_one_off_peak, _, four_one_off_count) = measure(&[&a, &b, &c, &d]);
+    let (_, _, _, aa_count) = measure(&[&a, &a2]);
+    let (_, _, _, aabc_count) = measure(&[&a, &a2, &b, &c]);
     let (aaa_bytes, aaa_peak, aaa_kept, aaa_count) = measure(&[&a, &a2, &a]);
     let (aab_bytes, aab_peak, aab_kept, aab_count) = measure(&[&a, &a2, &b]);
     let (baa_bytes, baa_peak, baa_kept, baa_count) = measure(&[&b, &a, &a2]);
     let (aba_bytes, aba_peak, aba_kept, aba_count) = measure(&[&a, &b, &a2]);
     let (aabb_bytes, aabb_peak, aabb_kept, aabb_count) = measure(&[&a, &a2, &b, &b2]);
     let (one_px_pair_bytes, _, _, _) = measure(&[&a, &a2, &one_px]);
+    let (_, one_off_rgba_peak, _, _) = measure(&[&a, &c, &mid_rgba]);
+    let (_, aab_rgba_peak, aab_rgba_kept, _) = measure(&[&a, &a2, &mid_rgba]);
 
     assert_eq!(
         aaa_bytes,
@@ -142,9 +163,15 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
 
     #[cfg(target_arch = "x86_64")]
     {
+        // A third same-size image in a run shares the 64 MiB `out` class with `[A, A2]` and must
+        // reuse both `reuse_buf` and `ClipResizeScratch.mid` with zero extra large allocations.
+        assert_eq!(
+            aaa_count.large, aa_count.large,
+            "[A, A2, A] must reuse both reuse_buf and ClipResizeScratch.mid: aaa={aaa_count:?} aa={aa_count:?}"
+        );
         assert!(
-            aaa_count.large < one_off_count.large && aaa_count.bytes < one_off_count.bytes,
-            "[A, A2, A] must reuse shared kernel and scratch: aaa={aaa_count:?} one_off={one_off_count:?}"
+            aaa_count.bytes <= aa_count.bytes + 64 * 1024,
+            "[A, A2, A] allocated extra bytes beyond [A, A2]: aaa={aaa_count:?} aa={aa_count:?}"
         );
         assert!(
             aab_count.large < one_off_count.large && aab_count.bytes < one_off_count.bytes,
@@ -159,9 +186,8 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
             "[A, B, A2] must not share across non-adjacent equal sizes: aba={aba_count:?} one_off={one_off_count:?}"
         );
         assert!(
-            aabb_count.large < four_one_off_count.large
-                && aabb_count.bytes < four_one_off_count.bytes,
-            "[A, A2, B, B2] must reuse within both adjacent runs: aabb={aabb_count:?} four={four_one_off_count:?}"
+            aabb_count.large < aabc_count.large && aabb_count.bytes < aabc_count.bytes,
+            "[A, A2, B, B2] must reuse within both adjacent runs: aabb={aabb_count:?} aabc={aabc_count:?} four={four_one_off_count:?}"
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -182,6 +208,7 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
                 "non-x86 {label} must allocate image buffers: got={count:?} base={base:?}"
             );
         }
+        assert!(aa_count.bytes > 0 && aabc_count.bytes > 0);
     }
 
     assert!(
@@ -204,13 +231,24 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
         aabb_peak <= four_one_off_peak + 512 * 1024,
         "[A, A2, B, B2] peak {aabb_peak} exceeded 4-image one-off {four_one_off_peak} by > 512 KiB"
     );
+    assert!(
+        aab_rgba_peak <= one_off_rgba_peak + 512 * 1024,
+        "[A, A2, Rgba8] peak {aab_rgba_peak} exceeded [A, C, Rgba8] {one_off_rgba_peak} by > 512 KiB"
+    );
     assert_eq!(
-        (aaa_kept, aab_kept, baa_kept, aba_kept, aabb_kept),
-        (0, 0, 0, 0, 0),
+        (
+            aaa_kept,
+            aab_kept,
+            baa_kept,
+            aba_kept,
+            aabb_kept,
+            aab_rgba_kept
+        ),
+        (0, 0, 0, 0, 0, 0),
         "no scratch or reuse buffer may remain held after any batch"
     );
 
-    // 1-channel and RGBA images in adjacent runs match single-image calls.
+    // `pil_rgb_bytes` allocates owned RGB buffers for Luma8/Rgba8 inputs before the shared resize.
     let gray = DynamicImage::ImageLuma8(GrayImage::from_fn(96, 72, |x, y| {
         Luma([((x * 7 + y * 13) & 0xff) as u8])
     }));

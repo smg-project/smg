@@ -1561,6 +1561,11 @@ mod tests {
         assert!(scratch.resize_into(&kernels, 64, 48, &src, &mut out));
         assert_eq!(out, expected);
 
+        let src2 = pattern_rgb(64, 48, 13);
+        let expected2 = resize_lanczos_torch_aa_rgb_bytes(&src2, 64, 48, 28, 28).unwrap();
+        assert!(scratch.resize_into(&kernels, 64, 48, &src2, &mut out));
+        assert_eq!(out, expected2);
+
         let mut untouched = vec![0x5Au8; expected.len()];
         assert!(!scratch.resize_into(&kernels, 32, 48, &src, &mut untouched));
         assert!(!scratch.resize_into(&kernels, 64, 48, &src[..src.len() - 3], &mut untouched));
