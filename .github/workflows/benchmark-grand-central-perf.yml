@@ -192,8 +192,10 @@ jobs:
           nproc; free -m
 
       # A count must not follow where a build puts the strings a decision compares
-      # (the harness's README): the cheapest cells show such a step most.
+      # (the harness's README). Such a move is a few instructions a compare, so the
+      # cheapest cells, whose 1 % gate is the fewest instructions, show it most.
       - name: Check that planted strings move no count
+        id: layout
         timeout-minutes: 10
         env:
           CELLS: random,round-robin,passthrough,sessions-no-key,consistent-hashing-no-key,pair-decode-later,consistent-hashing-by-header-no-key,manual,bucket,plain,pick-passthrough,sessions
@@ -250,7 +252,9 @@ jobs:
               : `Read the failed step's log in the [Run](${run}).`;
             const title = `${marker}\n## Grand Central perf\n\n`;
             let body;
-            if ('${{ steps.measure.outcome }}' !== 'success' || read('summary.md') === '') {
+            if ('${{ steps.layout.outcome }}' === 'failure') {
+              body = `${title}The layout check on ${sha} failed the gate, so nothing was measured. ${log}\n`;
+            } else if ('${{ steps.measure.outcome }}' !== 'success' || read('summary.md') === '') {
               body = `${title}The run on ${sha} failed (exit ${rc || 'none'}): no numbers for this commit, and no verdict. ${log}\n`;
             } else {
               const max = 60000;
@@ -310,6 +314,10 @@ jobs:
       - name: Judge the head
         if: ${{ !cancelled() }}
         run: |
+          if [ "${{ steps.layout.outcome }}" = failure ]; then
+            echo "::error::the layout check failed and nothing was measured: read that step's log for the cells whose counts moved"
+            exit 1
+          fi
           if [ "${{ steps.measure.outcome }}" != success ]; then
             echo "::error::the run did not measure (a step above failed): this is no verdict on the pull request's cost"
             exit 2

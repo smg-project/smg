@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -113,3 +117,115 @@ def test_workflow_triggers_on_changes_to_layout_check() -> None:
             matched = not negated
     assert matched, f"{LAYOUT_TEST} is excluded by on.pull_request.paths"
     assert (ROOT / LAYOUT_TEST).is_file()
+
+
+def test_layout_step_passes_head_executable_and_propagates_failure(tmp_path: Path) -> None:
+    workflow = load_workflow()
+    _, _, step = layout_step(workflow)
+
+    runner_temp = tmp_path / "runner-temp"
+    head = runner_temp / "sides" / "head"
+    build_dir = head / ".builds" / "1"
+    build_dir.mkdir(parents=True)
+    in_process = build_dir / "in_process"
+    in_process.write_text("#!/bin/sh\n")
+    (head / "current.build").write_text(".builds/1\n")
+
+    record = tmp_path / "invocation.json"
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    stub_python = stub_bin / "python3"
+    stub_python.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path(os.environ['RECORD_FILE']).write_text(json.dumps({\n"
+        "    'argv': sys.argv[1:],\n"
+        "    'IN_PROCESS': os.environ.get('IN_PROCESS'),\n"
+        "    'JOBS': os.environ.get('JOBS'),\n"
+        "    'CELLS': os.environ.get('CELLS'),\n"
+        "}))\n"
+        "sys.exit(int(os.environ['STUB_EXIT']))\n"
+    )
+    stub_python.chmod(0o755)
+
+    base_env = {
+        **os.environ,
+        **{k: str(v) for k, v in step.get("env", {}).items()},
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "RECORD_FILE": str(record),
+    }
+
+    ok = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        cwd=ROOT,
+        env={**base_env, "STUB_EXIT": "0"},
+        capture_output=True,
+        text=True,
+    )
+    assert ok.returncode == 0, ok.stderr
+    recorded = json.loads(record.read_text())
+    assert recorded["argv"] == [LAYOUT_TEST]
+    assert recorded["IN_PROCESS"] == str(in_process)
+    assert recorded["JOBS"] is not None and re.fullmatch(r"[1-9]\d*", recorded["JOBS"])
+    assert recorded["CELLS"] == step["env"]["CELLS"]
+
+    record.unlink()
+    failed = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        cwd=ROOT,
+        env={**base_env, "STUB_EXIT": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode == 1
+    assert json.loads(record.read_text())["IN_PROCESS"] == str(in_process)
+
+
+def test_layout_failure_is_reported_as_a_verdict_not_no_verdict(tmp_path: Path) -> None:
+    workflow = load_workflow()
+    steps, _, step = layout_step(workflow)
+    assert step.get("id") == "layout"
+
+    by_name = {s.get("name"): s for s in steps if s.get("name")}
+    judge_run = by_name["Judge the head"]["run"]
+
+    def run_judge(
+        layout_outcome: str, measure_outcome: str, gate_rc: str = ""
+    ) -> subprocess.CompletedProcess:
+        rendered = (
+            judge_run.replace("${{ steps.layout.outcome }}", layout_outcome)
+            .replace("${{ steps.measure.outcome }}", measure_outcome)
+            .replace("${{ steps.measure.outputs.gate_rc }}", gate_rc)
+        )
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", rendered],
+            cwd=ROOT,
+            env={**os.environ, "OUT": str(tmp_path)},
+            capture_output=True,
+            text=True,
+        )
+
+    layout_failed = run_judge("failure", "skipped")
+    assert layout_failed.returncode == 1, layout_failed.stdout + layout_failed.stderr
+    assert "::error::" in layout_failed.stdout
+    assert "layout check failed" in layout_failed.stdout
+    assert "no verdict" not in layout_failed.stdout.lower()
+
+    earlier_failed = run_judge("skipped", "skipped")
+    assert earlier_failed.returncode == 2
+    assert "no verdict" in earlier_failed.stdout.lower()
+
+    comment_script = by_name["Comment the summary on the pull request"]["with"]["script"]
+    match = re.search(
+        r"if\s*\(\s*'\$\{\{\s*steps\.layout\.outcome\s*\}\}'\s*===\s*'failure'\s*\)\s*\{(.*?)\n\s*\}\s*else\s+if\s*\(\s*'\$\{\{\s*steps\.measure\.outcome\s*\}\}'\s*!==\s*'success'",
+        comment_script,
+        re.DOTALL,
+    )
+    assert match is not None, (
+        "comment script must check steps.layout.outcome === 'failure' before the no-verdict branch"
+    )
+    layout_body = match.group(1)
+    assert "layout" in layout_body.lower()
+    assert "no verdict" not in layout_body.lower()
