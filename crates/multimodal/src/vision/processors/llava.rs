@@ -1156,6 +1156,8 @@ impl LlavaNextProcessor {
         })
     }
 
+    /// Checks non-bicubic destination buffers at the source's pixel layout before resizing, then
+    /// counts tokens; a source wider than RGB can pass `calculate_num_tokens` and fail here.
     fn validate_image_tokens(
         &self,
         image: &DynamicImage,
@@ -1546,6 +1548,9 @@ impl VisionPreProcessor for LlavaNextProcessor {
         self.preprocess_wire_non_bf16(images, dtype)
     }
 
+    /// Holds the RGB overview and canvas destination limits only; this method does not receive
+    /// the source pixel layout, so a wider-than-RGB source on a non-bicubic filter can pass here
+    /// and be refused with `ShapeError` during preprocessing.
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         let side = self.base.target_side();
         check_pixel_limit((side, side), RGB_PIXEL_BYTES, "LLaVA-NeXT overview")?;
