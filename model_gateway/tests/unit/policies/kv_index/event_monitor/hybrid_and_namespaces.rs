@@ -8,8 +8,8 @@ use kv_index::{
 use openai_protocol::{common::CachePartition, UNKNOWN_MODEL_ID};
 use smg_grand_central::engine::CacheIndex;
 use smg_grpc_client::common_proto::{
-    kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheEvent, KvEventBatch,
-    KvSnapshotChunk,
+    kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheCleared, KvCacheEvent,
+    KvEventBatch, KvSnapshotChunk,
 };
 use smg_worker::{
     identity::basic::Worker,
@@ -138,6 +138,17 @@ fn window_group_store(group: u32, window: u32, hashes: &[i64]) -> KvCacheEvent {
     }
 }
 
+fn kindless_group_store(group: u32, hashes: &[i64]) -> KvCacheEvent {
+    KvCacheEvent {
+        event_id: 0,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks: group_hashes(hashes),
+            group_idx: Some(group),
+            ..Default::default()
+        })),
+    }
+}
+
 fn state_group_store(group: u32, hashes: &[i64]) -> KvCacheEvent {
     KvCacheEvent {
         event_id: 0,
@@ -147,6 +158,13 @@ fn state_group_store(group: u32, hashes: &[i64]) -> KvCacheEvent {
             kv_cache_spec_kind: Some("mamba".to_owned()),
             ..Default::default()
         })),
+    }
+}
+
+fn kv_cache_cleared() -> KvCacheEvent {
+    KvCacheEvent {
+        event_id: 0,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
     }
 }
 
@@ -166,8 +184,11 @@ fn snapshot_batch(
     index: u32,
     count: u32,
     blocks: u64,
-    events: Vec<KvCacheEvent>,
+    mut events: Vec<KvCacheEvent>,
 ) -> KvEventBatch {
+    if index == 0 {
+        events.insert(0, kv_cache_cleared());
+    }
     KvEventBatch {
         sequence_number: seq,
         timestamp: 0.0,
@@ -353,6 +374,7 @@ fn deepest_in(index: &KvIndex, tokens: &[u32], ns: Namespace, mask: u64) -> Vec<
         &mut |_| 0,
         &mut kept,
     );
+    kept.sort_unstable_by_key(|&(worker, depth)| (std::cmp::Reverse(depth), worker));
     kept
 }
 
@@ -667,6 +689,14 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
         ],
     );
     assert_eq!(admit(&feed, id, &abandoned_chunk), BatchOutcome::Applied);
+    assert_eq!(
+        feed.cursor(id, 0),
+        Some(KvCursor {
+            applied: 20,
+            replay_pending: false,
+            degraded: false,
+        })
+    );
     assert_eq!(index.worker_block_count(w1), 6);
 
     feed.resync(id, None, ResyncReason::SnapshotAbandoned);
@@ -696,8 +726,15 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
 
     assert_eq!(admit(&feed, id, &snap_chunk_0), BatchOutcome::Applied);
     assert_eq!(admit(&feed, id, &snap_chunk_1), BatchOutcome::Applied);
+    assert_eq!(
+        feed.cursor(id, 0),
+        Some(KvCursor {
+            applied: 25,
+            replay_pending: false,
+            degraded: false,
+        })
+    );
     assert_eq!(admit(&feed, id, &post_live), BatchOutcome::Applied);
-    reference.apply_cleared(w1);
     reference_apply(&mut reference, w1, &snap_chunk_0);
     reference_apply(&mut reference, w1, &snap_chunk_1);
     reference_apply(&mut reference, w1, &post_live);
@@ -802,15 +839,16 @@ fn hybrid_publisher_restart_wipes_window_views_and_caps_depth_to_post_restart_wi
     assert_eq!(capped_depths(&index, w1, &prompt_old, NS_BASE), (4, 4));
     assert_eq!(route_ns(&policy, &workers, &prompt_a, NS_BASE), 0);
 
-    // Reconnect restart at seq 2 (< 12) exercises `fresh && seq < last` rather than `seq <= 1`.
+    // Reconnect restart at seq 2 (< 12) exercises `fresh && seq < last`; omitting the group kind
+    // requires `GroupsShown` and `WorkerGroups::clear` to preserve group 1 across the clear.
     feed1.reconnected(id1);
     let restart = live_batch(
         2,
         vec![
+            kindless_group_store(1, &[202, 203, 204, 205]),
             full_attention_store(NS_BASE, 0, None, &prompt_a, 200),
-            window_group_store(1, WINDOW_TOKENS, &[202, 203, 204, 205]),
             full_attention_store(NS_BASE, 0, None, &prompt_keep, 220),
-            window_group_store(1, WINDOW_TOKENS, &[220, 221, 222, 223]),
+            kindless_group_store(1, &[220, 221, 222, 223]),
         ],
     );
     assert_eq!(admit(&feed1, id1, &restart), BatchOutcome::Applied);
@@ -847,7 +885,7 @@ fn hybrid_publisher_restart_wipes_window_views_and_caps_depth_to_post_restart_wi
         2,
         vec![
             removed_event(&[223], Some(1)),
-            window_group_store(1, WINDOW_TOKENS, &[299]),
+            kindless_group_store(1, &[299]),
         ],
     );
     assert_eq!(admit(&feed1, id1, &equal_seq_dup), BatchOutcome::Skipped);
@@ -914,6 +952,14 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
         ],
     );
     assert_eq!(admit(&feed1, id1, &partial_chunk), BatchOutcome::Applied);
+    assert_eq!(
+        feed1.cursor(id1, 0),
+        Some(KvCursor {
+            applied: 9,
+            replay_pending: false,
+            degraded: false,
+        })
+    );
     let view = index.groups().get(w1).expect("hybrid worker group view");
     assert_eq!(capped_depths(&index, w1, &prompt_a, NS_BASE), (10, 10));
     assert_eq!(capped_depths(&index, w1, &prompt_live_old, NS_BASE), (0, 0));
@@ -957,6 +1003,14 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
 
     assert_eq!(admit(&feed1, id1, &replacement_0), BatchOutcome::Applied);
     assert_eq!(admit(&feed1, id1, &replacement_1), BatchOutcome::Applied);
+    assert_eq!(
+        feed1.cursor(id1, 0),
+        Some(KvCursor {
+            applied: 12,
+            replay_pending: false,
+            degraded: false,
+        })
+    );
     assert_eq!(admit(&feed1, id1, &post_live), BatchOutcome::Applied);
 
     assert_eq!(
@@ -1017,13 +1071,18 @@ fn hybrid_namespaced_restart_caps_owning_namespace_without_leaking_to_peers() {
     let w2_batch = live_batch(
         1,
         vec![
-            window_group_store(1, WINDOW_TOKENS, &[704, 705, 706, 707]),
-            state_group_store(2, &[707]),
+            window_group_store(1, WINDOW_TOKENS, &[704, 705, 706, 707, 722, 723, 724, 725]),
+            state_group_store(2, &[707, 725]),
             full_attention_store(NS_BOTH, 0, None, &prompt[..8 * BLOCK_SIZE], 700),
+            full_attention_store(NS_LORA_OTHER_SALT, 0, None, &prompt[..6 * BLOCK_SIZE], 720),
         ],
     );
     assert_eq!(admit(&feed2, id2, &w2_batch), BatchOutcome::Applied);
     assert_eq!(capped_depths(&index, w2, &prompt, NS_BOTH), (8, 8));
+    assert_eq!(
+        capped_depths(&index, w2, &prompt, NS_LORA_OTHER_SALT),
+        (6, 6)
+    );
 
     let pre1 = live_batch(
         10,
@@ -1047,14 +1106,22 @@ fn hybrid_namespaced_restart_caps_owning_namespace_without_leaking_to_peers() {
             full_attention_store(NS_LORA, 0, None, &shorter, 830),
             window_group_store(1, WINDOW_TOKENS, &[830, 831, 832, 833]),
             state_group_store(2, &[833]),
+            full_attention_store(NS_LORA_OTHER_SALT, 0, None, &prompt, 840),
+            window_group_store(1, WINDOW_TOKENS, &[846, 847, 848, 849]),
+            state_group_store(2, &[849]),
         ],
     );
     for batch in [&pre1, &pre2, &pre3] {
         assert_eq!(admit(&feed1, id1, batch), BatchOutcome::Applied);
     }
     assert_eq!(capped_depths(&index, w1, &prompt, NS_BOTH), (10, 10));
+    assert_eq!(
+        capped_depths(&index, w1, &prompt, NS_LORA_OTHER_SALT),
+        (10, 10)
+    );
     assert_eq!(capped_depths(&index, w1, &shorter, NS_LORA), (4, 4));
     assert_eq!(route_ns(&policy, &workers, &prompt, NS_BOTH), 0);
+    assert_eq!(route_ns(&policy, &workers, &prompt, NS_LORA_OTHER_SALT), 0);
 
     // Reconnect restart at seq 2 (< 12) clears pre-restart namespaces and window/state groups.
     feed1.reconnected(id1);
@@ -1067,6 +1134,9 @@ fn hybrid_namespaced_restart_caps_owning_namespace_without_leaking_to_peers() {
             full_attention_store(NS_BOTH, 0, None, &shorter, 920),
             window_group_store(1, WINDOW_TOKENS, &[920, 921, 922, 923]),
             state_group_store(2, &[923]),
+            full_attention_store(NS_LORA_OTHER_SALT, 0, None, &prompt, 940),
+            window_group_store(1, WINDOW_TOKENS, &[944, 945, 946, 947]),
+            state_group_store(2, &[947]),
         ],
     );
     assert_eq!(admit(&feed1, id1, &restart), BatchOutcome::Applied);
@@ -1081,20 +1151,34 @@ fn hybrid_namespaced_restart_caps_owning_namespace_without_leaking_to_peers() {
 
     let view = index.groups().get(w1).expect("hybrid worker group view");
     assert!(view.is_complete());
-    assert_eq!(index.worker_block_count(w1), 14);
-    assert_eq!(view.named_blocks(), 14);
-    assert_eq!(view.retained_blocks(), 10);
+    assert_eq!(index.worker_block_count(w1), 24);
+    assert_eq!(view.named_blocks(), 24);
+    assert_eq!(view.retained_blocks(), 14);
     assert_eq!(view.pending_blocks(), 0);
     assert_eq!(capped_depths(&index, w1, &shorter, NS_LORA), (0, 0));
     assert_eq!(capped_depths(&index, w1, &shorter, NS_BOTH), (4, 4));
     assert_eq!(capped_depths(&index, w1, &prompt, NS_BOTH), (10, 6));
     assert_eq!(
+        capped_depths(&index, w1, &prompt, NS_LORA_OTHER_SALT),
+        (10, 8)
+    );
+    assert_eq!(
         deepest_in(&index, &prompt, NS_BOTH, (1u64 << w1) | (1u64 << w2)),
         vec![(w2, 8), (w1, 6)]
     );
+    assert_eq!(
+        deepest_in(
+            &index,
+            &prompt,
+            NS_LORA_OTHER_SALT,
+            (1u64 << w1) | (1u64 << w2)
+        ),
+        vec![(w1, 8), (w2, 6)]
+    );
     assert_eq!(route_ns(&policy, &workers, &prompt, NS_BOTH), 1);
+    assert_eq!(route_ns(&policy, &workers, &prompt, NS_LORA_OTHER_SALT), 0);
 
-    for other in [NS_LORA_OTHER_SALT, NS_OTHER_LORA_SALT, NS_BASE] {
+    for other in [NS_OTHER_LORA_SALT, NS_BASE] {
         assert_eq!(capped_depths(&index, w1, &prompt, other), (0, 0));
         assert!(
             deepest_in(&index, &prompt, other, (1u64 << w1) | (1u64 << w2)).is_empty(),
@@ -1105,7 +1189,7 @@ fn hybrid_namespaced_restart_caps_owning_namespace_without_leaking_to_peers() {
     let equal_seq_dup = live_batch(
         2,
         vec![
-            removed_event(&[923, 905], Some(2)),
+            removed_event(&[923, 905, 947], Some(2)),
             window_group_store(1, WINDOW_TOKENS, &[999]),
         ],
     );
@@ -1114,21 +1198,54 @@ fn hybrid_namespaced_restart_caps_owning_namespace_without_leaking_to_peers() {
     assert_eq!(admit(&feed1, id1, &equal_seq_dup), BatchOutcome::Skipped);
     assert_eq!(capped_depths(&index, w1, &shorter, NS_BOTH), (4, 4));
     assert_eq!(capped_depths(&index, w1, &prompt, NS_BOTH), (10, 6));
+    assert_eq!(
+        capped_depths(&index, w1, &prompt, NS_LORA_OTHER_SALT),
+        (10, 8)
+    );
     assert_eq!(view.pending_blocks(), 0);
 
-    // Evicting state block 905 tightens the NS_BOTH cap from window depth 6 to state depth 4.
+    // Evicting state block 905 tightens NS_BOTH from depth 6 to 4 without affecting peer caps.
     let state_evict = live_batch(3, vec![removed_event(&[905], Some(2))]);
     assert_eq!(admit(&feed1, id1, &state_evict), BatchOutcome::Applied);
-    assert_eq!(index.worker_block_count(w1), 14);
+    assert_eq!(index.worker_block_count(w1), 24);
     assert_eq!(capped_depths(&index, w1, &prompt, NS_BOTH), (10, 4));
     assert_eq!(
         deepest_in(&index, &prompt, NS_BOTH, 1u64 << w1),
         vec![(w1, 4)]
     );
-    assert_eq!(capped_depths(&index, w1, &shorter, NS_BOTH), (4, 4));
     assert_eq!(
         capped_depths(&index, w1, &prompt, NS_LORA_OTHER_SALT),
+        (10, 8)
+    );
+    assert_eq!(
+        deepest_in(
+            &index,
+            &prompt,
+            NS_LORA_OTHER_SALT,
+            (1u64 << w1) | (1u64 << w2)
+        ),
+        vec![(w1, 8), (w2, 6)]
+    );
+    assert_eq!(route_ns(&policy, &workers, &prompt, NS_LORA_OTHER_SALT), 0);
+    assert_eq!(capped_depths(&index, w1, &shorter, NS_BOTH), (4, 4));
+    assert_eq!(
+        capped_depths(&index, w1, &prompt, NS_OTHER_LORA_SALT),
         (0, 0)
     );
     assert_eq!(capped_depths(&index, w1, &prompt, NS_BASE), (0, 0));
+
+    // Re-storing only state block 905 returns NS_BOTH to 6, proving window block 905 survived.
+    let state_restore = live_batch(4, vec![state_group_store(2, &[905])]);
+    assert_eq!(admit(&feed1, id1, &state_restore), BatchOutcome::Applied);
+    assert_eq!(index.worker_block_count(w1), 24);
+    assert_eq!(capped_depths(&index, w1, &prompt, NS_BOTH), (10, 6));
+    assert_eq!(
+        deepest_in(&index, &prompt, NS_BOTH, (1u64 << w1) | (1u64 << w2)),
+        vec![(w2, 8), (w1, 6)]
+    );
+    assert_eq!(
+        capped_depths(&index, w1, &prompt, NS_LORA_OTHER_SALT),
+        (10, 8)
+    );
+    assert_eq!(view.retained_blocks(), 14);
 }
