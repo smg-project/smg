@@ -787,7 +787,9 @@ struct RoutingArgs {
     #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
     grand_central_ca_cert_path: Option<String>,
 
-    /// Client certificate (PEM) for controller mTLS; requires key and CA paths
+    /// Client certificate (PEM) for controller mTLS; requires key and CA paths.
+    /// Its subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN)
+    /// becomes the gateway name, so use one certificate subject per gateway
     #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
     grand_central_client_cert_path: Option<String>,
 

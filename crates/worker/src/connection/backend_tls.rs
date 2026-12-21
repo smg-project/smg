@@ -832,6 +832,11 @@ pub fn certificate_subject<'a>(cert: &'a CertificateDer<'a>) -> Option<&'a str> 
     (cns.len() == 1).then(|| cns[0])
 }
 
+/// Returns whether `cert` has valid DER-encoded X.509 certificate structure.
+pub fn is_valid_x509_der(cert: &CertificateDer<'_>) -> bool {
+    tbs_extensions(cert.as_ref()).is_ok()
+}
+
 fn common_names(mut seq: &[u8]) -> Result<Vec<&str>, ()> {
     let mut names = Vec::new();
     while !seq.is_empty() {

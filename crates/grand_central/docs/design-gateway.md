@@ -795,8 +795,9 @@ The dial is plain by default.
 Under a root file (`--grand-central-ca-cert-path`) it is TLS and never plain: the gateway trusts that root alone and holds the controller's certificate to the address's host.
 Its start reads the file as the dial does, by the crate's own call (`PemFile::check_as_root`).
 A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start.
-Of the list itself one thing is not built: the gateway presents no certificate of its own.
-Under mutual TLS the contract holds the name to the certificate's subject, and the change that brings the gateway's certificate settles the name there.
+
+With `--grand-central-client-cert-path` and `--grand-central-client-key-path`, the gateway checks its certificate chain, key match and subject at startup (`ClientIdentity::check`) and dials over mutual TLS.
+Its gateway name is the certificate subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN), and the link requires a matching `METHOD_MTLS` welcome.
 
 A followed worker's breaker takes the gateway's own settings, as the breaker of a worker the gateway registers does: the four breaker options, their defaults where none is stated, and the switch that turns the breaker off.
 The gateway hands them to the holder of worker objects (`Objects::with_circuit_breaker`), and each object is built with them.

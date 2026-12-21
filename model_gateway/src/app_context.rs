@@ -440,31 +440,21 @@ const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
 const CONTROLLER_CERT: &str = "--grand-central-client-cert-path";
 const CONTROLLER_KEY: &str = "--grand-central-client-key-path";
 
-fn controller_tls(config: &RouterConfig) -> Result<(Option<Tls>, Option<String>), String> {
+pub(crate) fn controller_tls(cfg: &RouterConfig) -> Result<(Option<Tls>, Option<String>), String> {
     let paths = (
-        config.grand_central_ca_cert_path.as_ref(),
-        config.grand_central_client_cert_path.as_ref(),
-        config.grand_central_client_key_path.as_ref(),
+        cfg.grand_central_ca_cert_path.as_ref(),
+        cfg.grand_central_client_cert_path.as_ref(),
+        cfg.grand_central_client_key_path.as_ref(),
     );
+    let req = |a, b| Err(format!("Grand Central: {a} requires {b}"));
     let (ca, pair) = match paths {
         (None, None, None) => return Ok((None, None)),
-        (None, _, _) => {
-            return Err(format!(
-                "Grand Central: {CONTROLLER_CERT} and {CONTROLLER_KEY} require {CONTROLLER_ROOT}"
-            ))
-        }
+        (None, Some(_), _) => return req(CONTROLLER_CERT, CONTROLLER_ROOT),
+        (None, None, Some(_)) => return req(CONTROLLER_KEY, CONTROLLER_ROOT),
         (Some(ca), None, None) => (ca, None),
         (Some(ca), Some(c), Some(k)) => (ca, Some((c, k))),
-        (Some(_), Some(_), None) => {
-            return Err(format!(
-                "Grand Central: {CONTROLLER_CERT} requires {CONTROLLER_KEY}"
-            ))
-        }
-        (Some(_), None, Some(_)) => {
-            return Err(format!(
-                "Grand Central: {CONTROLLER_KEY} requires {CONTROLLER_CERT}"
-            ))
-        }
+        (Some(_), Some(_), None) => return req(CONTROLLER_CERT, CONTROLLER_KEY),
+        (Some(_), None, Some(_)) => return req(CONTROLLER_KEY, CONTROLLER_CERT),
     };
     let root = PemFile::of(CONTROLLER_ROOT, ca.clone());
     root.check_as_root()

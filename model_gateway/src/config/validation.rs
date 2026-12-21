@@ -1890,30 +1890,25 @@ impl ConfigValidator {
                 bounds::ANSWER_WAIT_REQUIREMENT,
             ));
         }
+        const CERT: &str = "grand_central_client_cert_path";
+        const KEY: &str = "grand_central_client_key_path";
         let tls_paths = (
             config.grand_central_ca_cert_path.as_deref(),
             config.grand_central_client_cert_path.as_deref(),
             config.grand_central_client_key_path.as_deref(),
         );
         let Some(address) = &config.grand_central_address else {
-            return match tls_paths {
-                (Some(p), _, _) => Err(ConfigError::invalid_value(
-                    "grand_central_ca_cert_path",
-                    p,
-                    "controller TLS requires --grand-central-address",
-                )),
-                (_, Some(p), _) => Err(ConfigError::invalid_value(
-                    "grand_central_client_cert_path",
-                    p,
-                    "controller TLS requires --grand-central-address",
-                )),
-                (_, _, Some(p)) => Err(ConfigError::invalid_value(
-                    "grand_central_client_key_path",
-                    p,
-                    "controller TLS requires --grand-central-address",
-                )),
-                (None, None, None) => Ok(()),
+            let (field, path) = match tls_paths {
+                (Some(p), _, _) => ("grand_central_ca_cert_path", p),
+                (_, Some(p), _) => (CERT, p),
+                (_, _, Some(p)) => (KEY, p),
+                (None, None, None) => return Ok(()),
             };
+            return Err(ConfigError::invalid_value(
+                field,
+                path,
+                "controller TLS requires --grand-central-address",
+            ));
         };
         let refuse = |reason: &str| {
             Err(ConfigError::invalid_value(
@@ -1961,28 +1956,17 @@ impl ConfigValidator {
                 "the controller supplies the workers: remove --service-discovery and --discovery-provider",
             );
         }
-        let bad = match tls_paths {
-            (_, Some(c), None) => Some((
-                "grand_central_client_cert_path",
-                c,
-                "requires --grand-central-client-key-path",
-            )),
-            (_, None, Some(k)) => Some((
-                "grand_central_client_key_path",
-                k,
-                "requires --grand-central-client-cert-path",
-            )),
-            (None, Some(c), Some(_)) => Some((
-                "grand_central_client_cert_path",
-                c,
-                "mutual TLS requires --grand-central-ca-cert-path",
-            )),
-            _ => None,
+        let (field, val, req) = match tls_paths {
+            (_, Some(c), None) => (CERT, c, "--grand-central-client-key-path"),
+            (_, None, Some(k)) => (KEY, k, "--grand-central-client-cert-path"),
+            (None, Some(c), Some(_)) => (CERT, c, "--grand-central-ca-cert-path"),
+            _ => return Ok(()),
         };
-        if let Some((f, v, r)) = bad {
-            return Err(ConfigError::invalid_value(f, v, r));
-        }
-        Ok(())
+        Err(ConfigError::invalid_value(
+            field,
+            val,
+            format!("requires {req}"),
+        ))
     }
 
     pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {

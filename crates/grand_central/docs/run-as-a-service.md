@@ -64,8 +64,8 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 `--identity-as-told` lists the listeners that accept the name a caller gives, with no check.
 Use it on a loopback address, or behind a proxy or service mesh that checks callers first.
-A listener outside that list refuses calls that need a name unless mutual TLS identifies the standby.
-A gateway presents no certificate, so add `gateway` to `--identity-as-told` for your gateways.
+A listener outside that list refuses calls that need a name unless a client CA enables mutual TLS.
+Omit any listener with a client CA from `--identity-as-told`, and give gateways `--grand-central-client-cert-path` and `--grand-central-client-key-path` for mutual TLS.
 
 Each start needs exactly one source of the spec: `--spec-file` or `--spec-store`.
 
@@ -161,8 +161,8 @@ What else changes on the gateway:
 
 By default the gateway connects to the controller without TLS.
 With `--grand-central-ca-cert-path PATH` it uses TLS: it trusts only that root certificate, and checks the controller's certificate against the address's host.
-Start the controller with `--tls-cert` and `--tls-key` in that case.
-List the gateway listener in the controller's `--identity-as-told` in both cases.
+Start the controller with `--tls-cert` and `--tls-key` in that case, and add `--gateway-client-ca` with gateway `--grand-central-client-cert-path` and `--grand-central-client-key-path` for mutual TLS.
+List the gateway listener in `--identity-as-told` only when it has no `--gateway-client-ca`.
 
 ### Move a running gateway under the controller
 

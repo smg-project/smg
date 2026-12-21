@@ -12,7 +12,7 @@ use rustls::{
     sign::CertifiedKey,
     Error as RustlsError, InconsistentKeys, RootCertStore,
 };
-use smg_worker::registry::Generation;
+use smg_worker::{connection::backend_tls::is_valid_x509_der, registry::Generation};
 use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
@@ -161,10 +161,13 @@ impl ClientIdentity {
         let certs = CertificateDer::pem_reader_iter(cert_pem.as_slice())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| bad(c, " holds a block that does not decode"))?;
-        let leaf = certs
-            .first()
-            .ok_or_else(|| bad(c, " holds no certificate"))?;
+        let [leaf, rest @ ..] = certs.as_slice() else {
+            return Err(bad(c, " holds no certificate"));
+        };
         ParsedCertificate::try_from(leaf).map_err(|_| bad(c, " holds no valid certificate"))?;
+        if rest.iter().any(|cert| !is_valid_x509_der(cert)) {
+            return Err(bad(c, " holds an invalid intermediate certificate"));
+        }
         let subject = certificate_subject(leaf)
             .ok_or_else(|| bad(c, " holds no single valid principal subject"))?;
         let key_pem = std::fs::read(&k.path).map_err(|e| bad(k, &format!(": {e}")))?;
@@ -263,7 +266,8 @@ impl WorkerFollowerSettings {
 
     async fn redial(&self, link: &Link, address: &str) -> Result<(), DialError> {
         let endpoint = self.endpoint(address).await?;
-        Ok(link.redial(endpoint, &self.gateway_id).await?)
+        let mtls = self.tls.as_ref().is_some_and(|t| t.identity.is_some());
+        Ok(link.dial(endpoint, &self.gateway_id, mtls).await?)
     }
 }
 
@@ -584,14 +588,18 @@ async fn run<G: Generation>(
         }
         let delay = waits.next(Instant::now());
         if replaced(&error) {
+            let fix = if settings.tls.as_ref().is_some_and(|t| t.identity.is_some()) {
+                "Give each mTLS gateway a distinct client certificate subject"
+            } else {
+                "Give each gateway a name of its own: an SMG gateway's is its host name and its listen port"
+            };
             warn!(
                 address,
                 gateway_id = %settings.gateway_id,
                 error = %with_sources(&error),
                 ?delay,
                 "Retrying the controller's worker watch: another gateway states this gateway's \
-                 name to the controller, and each ends the other's session in turn. Give each \
-                 gateway a name of its own: an SMG gateway's is its host name and its listen port"
+                 name to the controller, and each ends the other's session in turn. {fix}"
             );
         } else {
             warn!(address, error = %with_sources(&error), ?delay, "Retrying the controller's worker watch");

@@ -603,3 +603,39 @@ async fn an_unusable_client_identity_refuses_gateway_startup() {
         "{refused}"
     );
 }
+
+#[tokio::test]
+async fn an_mtls_gateway_refuses_a_server_only_tls_controller_with_identity_as_told() {
+    let certs = TestCertificates::generate().expect("controller CA");
+    let (client_cert, client_key) =
+        issue_client_cert(&certs, "gw-mtls", None, Some("gw-mtls"), None);
+    let tls = Tls::of(
+        certs.server_cert_path.clone(),
+        certs.server_key_path.clone(),
+        None,
+    );
+    served(Some(&tls), |address| async move {
+        let mtls_gw = gateway_mtls(
+            address,
+            Some(&certs.ca_cert_path),
+            Some(&client_cert),
+            Some(&client_key),
+        )
+        .await
+        .expect("mTLS-configured gateway starts");
+        let server_tls_gw = gateway(address, Some(&certs.ca_cert_path))
+            .await
+            .expect("server-TLS-only gateway starts");
+
+        assert!(
+            takes_the_list(&server_tls_gw).await,
+            "server-TLS-only gateway takes the list from an identity-as-told listener"
+        );
+        tokio::time::sleep(SETTLE).await;
+        assert!(
+            mtls_gw.worker_registry.get_all().is_empty(),
+            "mTLS-configured gateway must not accept an as-told session from a server-only TLS listener"
+        );
+    })
+    .await;
+}

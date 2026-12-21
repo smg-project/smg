@@ -133,22 +133,22 @@ pub enum VetoRefused {
 }
 
 #[derive(Clone, Debug)]
-struct Principal(AsciiMetadataValue);
+struct Principal(Option<AsciiMetadataValue>);
 
 impl Principal {
     fn of(gateway_id: &str) -> Result<Self, Error> {
         gateway_id
             .parse()
-            .map(Self)
+            .map(|value| Self(Some(value)))
             .map_err(|_| Error::GatewayId(gateway_id.to_owned()))
     }
 }
 
 impl Interceptor for Principal {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
-        request
-            .metadata_mut()
-            .insert(PRINCIPAL_ENTRY, self.0.clone());
+        if let Some(value) = self.0.clone() {
+            request.metadata_mut().insert(PRINCIPAL_ENTRY, value);
+        }
         Ok(request)
     }
 }
@@ -355,16 +355,26 @@ async fn ask_leader(stub: &mut Stub, wait: Duration) -> Result<LeaderInfo, Error
 
 async fn dial_leader(
     dial: impl Future<Output = Result<Channel, tonic::transport::Error>>,
-    gateway_id: &str,
+    gateway_id: Option<&str>,
     wait: Duration,
 ) -> Result<(Stub, u64, u32), Error> {
-    let principal = Principal::of(gateway_id)?;
+    let p = gateway_id.map(Principal::of).transpose()?;
     let channel = answered("the dial", wait, dial)
         .await?
         .map_err(Error::Connect)?;
-    let mut stub = GrandCentralClient::with_interceptor(channel, principal);
+    let mut stub = GrandCentralClient::with_interceptor(channel, p.unwrap_or(Principal(None)));
     let leader = ask_leader(&mut stub, wait).await?;
     Ok((stub, leader.term, leader.protocol_max))
+}
+
+fn require_mtls(welcome: &Welcome, subject: &str) -> Result<(), Error> {
+    use super::proto::principal::Method;
+    let ok = welcome
+        .principal
+        .as_ref()
+        .is_some_and(|p| p.method == i32::from(Method::Mtls) && p.subject == subject);
+    ok.then_some(())
+        .ok_or_else(|| Error::NoWelcome(format!("expected mTLS {subject:?}")))
 }
 
 /// What the controller answered one ask.
@@ -630,7 +640,7 @@ impl Client {
         gateway_id: &str,
         wait: Duration,
     ) -> Result<Self, Error> {
-        let (mut stub, floor, _) = dial_leader(dial, gateway_id, wait).await?;
+        let (mut stub, floor, _) = dial_leader(dial, Some(gateway_id), wait).await?;
         let (session, welcome, term) = Session::open(&mut stub, gateway_id, floor, wait).await?;
         Ok(Self {
             gateway_id: gateway_id.to_owned(),

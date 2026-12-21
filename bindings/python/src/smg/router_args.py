@@ -1162,7 +1162,11 @@ class RouterArgs:
             f"--{prefix}grand-central-client-cert-path",
             metavar="PATH",
             default=RouterArgs.grand_central_client_cert_path,
-            help="Client certificate (PEM) for controller mTLS; requires client key and CA.",
+            help=(
+                "Client certificate (PEM) for controller mTLS; requires client key and CA."
+                " Its subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN)"
+                " becomes the gateway name, so use one certificate subject per gateway."
+            ),
         )
         routing_group.add_argument(
             f"--{prefix}grand-central-client-key-path",
