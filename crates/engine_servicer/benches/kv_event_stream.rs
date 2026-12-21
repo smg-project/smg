@@ -1,0 +1,229 @@
+//! Run: `cargo bench -p engine-servicer --bench kv_event_stream`.
+#![expect(
+    clippy::expect_used,
+    clippy::print_stderr,
+    clippy::cast_precision_loss,
+    reason = "benchmark binary stops on broken setup and prints summary counts"
+)]
+
+use std::time::Duration;
+
+use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use engine_servicer::{ServicerConfig, VllmModelInfo, VllmServicerConfig, VllmServicerServer};
+use engine_zmq_client::{
+    mock_engine::{connect_to_frontend, default_ready_response, MockEngine},
+    protocol::handshake::EngineCoreReadyResponse,
+    EngineId,
+};
+use serde_json::json;
+use smg_grpc_client::VllmEngineClient;
+use zeromq::{prelude::*, PubSocket, ZmqMessage};
+
+const BLOCKS_PER_BATCH: usize = 4;
+const BLOCK_SIZE: usize = 16;
+const BURST_BATCHES: u64 = 1_000;
+const RING_SIZE: usize = 64;
+
+fn payload(chain: u64) -> Vec<u8> {
+    let first = chain * BLOCKS_PER_BATCH as u64 + 1;
+    let block_hashes: Vec<i64> = (first..first + BLOCKS_PER_BATCH as u64)
+        .map(|h| h as i64)
+        .collect();
+    let token_ids: Vec<u32> = (0..(BLOCKS_PER_BATCH * BLOCK_SIZE) as u32)
+        .map(|i| (chain as u32).wrapping_mul(31).wrapping_add(i) & 0x7FFF)
+        .collect();
+    let events = vec![json!({
+        "type": "BlockStored",
+        "block_hashes": block_hashes,
+        "parent_block_hash": null,
+        "token_ids": token_ids,
+        "block_size": BLOCK_SIZE,
+        "lora_id": null,
+        "medium": "GPU",
+        "lora_name": null,
+        "group_idx": 0,
+        "kv_cache_spec_kind": "full_attention",
+    })];
+    rmp_serde::to_vec_named(&json!([1_700_000_000.0, events, 0])).expect("encodes")
+}
+
+fn frame(seq: u64, body: &[u8]) -> ZmqMessage {
+    let mut message = ZmqMessage::from(b"kv".to_vec());
+    message.push_back(seq.to_be_bytes().to_vec().into());
+    message.push_back(body.to_vec().into());
+    message
+}
+
+struct Bed {
+    _dir: tempfile::TempDir,
+    _engine: MockEngine,
+    server: VllmServicerServer,
+    publisher: PubSocket,
+    client: VllmEngineClient,
+    stream: tonic::Streaming<smg_grpc_client::common_proto::KvEventBatch>,
+    ring: Vec<Vec<u8>>,
+    next_seq: u64,
+}
+
+impl Bed {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handshake = format!("ipc://{}", dir.path().join("handshake").display());
+        let mut publisher = PubSocket::new();
+        let kv_endpoint = publisher
+            .bind("tcp://127.0.0.1:0")
+            .await
+            .expect("publisher binds")
+            .to_string();
+        let servicer = ServicerConfig {
+            engine_startup_timeout: Duration::from_secs(30),
+            engine_startup_ceiling: None,
+            ..ServicerConfig::new(
+                "127.0.0.1:0",
+                format!("ipc://{}", dir.path().join("engine").display()),
+                &handshake,
+            )
+        };
+        let server = VllmServicerServer::start(VllmServicerConfig {
+            parallel_config: Default::default(),
+            servicer,
+            model: VllmModelInfo {
+                model_path: "org/model".to_string(),
+                served_model_name: "served".to_string(),
+                tokenizer_path: "org/model".to_string(),
+                is_generation: true,
+                max_context_length: 4096,
+                vocab_size: 1024,
+                data_parallel_size: 1,
+                kv_events_endpoint: kv_endpoint,
+                kv_events_topic: "kv".to_string(),
+                ..Default::default()
+            },
+            media_processor: None,
+        })
+        .expect("servicer starts");
+        let engine = connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(0),
+            EngineCoreReadyResponse {
+                vllm_version: "0.33.0".to_string(),
+                ..default_ready_response()
+            },
+        )
+        .await
+        .expect("mock engine handshakes");
+        while !server.engine_ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let client = VllmEngineClient::connect(&format!("http://{}", server.address()))
+            .await
+            .expect("client connects");
+        let mut stream = client
+            .subscribe_kv_events_with_load_records(0)
+            .await
+            .expect("subscribe");
+        let ring: Vec<Vec<u8>> = (0..RING_SIZE as u64).map(payload).collect();
+        for _ in 0..500 {
+            publisher.send(frame(0, &ring[0])).await.expect("prime");
+            if let Ok(Ok(Some(batch))) =
+                tokio::time::timeout(Duration::from_millis(20), stream.message()).await
+            {
+                if !batch.events.is_empty() {
+                    break;
+                }
+            }
+        }
+        Self {
+            _dir: dir,
+            _engine: engine,
+            server,
+            publisher,
+            client,
+            stream,
+            ring,
+            next_seq: 1,
+        }
+    }
+
+    async fn run_burst(&mut self, count: u64) -> (u64, u64) {
+        let start = self.next_seq;
+        let end = start + count - 1;
+        self.next_seq = end + 1;
+        let mut received = 0u64;
+        let mut stamped = 0u64;
+        let mut seq = start;
+        while seq <= end {
+            let chunk_end = (seq + 63).min(end);
+            for s in seq..=chunk_end {
+                let body = &self.ring[(s as usize) % self.ring.len()];
+                self.publisher
+                    .send(frame(s, body))
+                    .await
+                    .expect("publish batch");
+            }
+            while received <= chunk_end - start {
+                let batch = self
+                    .stream
+                    .message()
+                    .await
+                    .expect("stream ok")
+                    .expect("stream open");
+                if batch.events.is_empty() {
+                    continue;
+                }
+                if batch.sequence_number >= start {
+                    received += 1;
+                    if batch.load.is_some() {
+                        stamped += 1;
+                    }
+                }
+            }
+            seq = chunk_end + 1;
+        }
+        (received, stamped)
+    }
+
+    fn stop(self) {
+        drop(self.stream);
+        drop(self.client);
+        self.server
+            .stop(Duration::from_secs(5))
+            .expect("clean stop");
+    }
+}
+
+fn bench_kv_event_stream(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let mut bed = runtime.block_on(Bed::start());
+    let (warm_rx, warm_stamped) = runtime.block_on(bed.run_burst(BURST_BATCHES));
+    eprintln!(
+        "kv_event_stream burst: received={warm_rx} load_stamps={warm_stamped} ({:.2}%)",
+        (warm_stamped as f64 / warm_rx as f64) * 100.0
+    );
+
+    let mut total_rx = 0u64;
+    let mut total_stamped = 0u64;
+    let mut group = c.benchmark_group("kv_event_stream");
+    group.throughput(Throughput::Elements(BURST_BATCHES));
+    group.sample_size(20);
+    group.bench_function("live_burst_1000_batches", |b| {
+        b.iter(|| {
+            let (rx, st) = runtime.block_on(bed.run_burst(BURST_BATCHES));
+            total_rx += rx;
+            total_stamped += st;
+        });
+    });
+    group.finish();
+    eprintln!(
+        "kv_event_stream total: received={total_rx} load_stamps={total_stamped} ({:.2}%)",
+        (total_stamped as f64 / total_rx.max(1) as f64) * 100.0
+    );
+    bed.stop();
+}
+
+criterion_group!(kv_stream, bench_kv_event_stream);
+criterion_main!(kv_stream);

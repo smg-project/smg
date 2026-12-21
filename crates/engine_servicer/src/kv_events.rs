@@ -10,6 +10,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::RangeInclusive,
+    pin::Pin,
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -113,6 +114,8 @@ const SUMMARY_EVERY_BATCHES: u64 = 500;
 pub(crate) const DEFAULT_LOAD_TICK: Duration = Duration::from_millis(100);
 pub(crate) const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_HEARTBEAT_BACKOFF: Duration = Duration::from_secs(5);
+const STAMP_CHANGE_FLOOR: Duration = Duration::from_millis(10);
+const STAMP_MAX_GAP: Duration = Duration::from_millis(20);
 /// The replay socket's end marker, eight 0xff bytes on both wires.
 const END_SEQUENCE: [u8; 8] = [0xff; 8];
 
@@ -635,6 +638,13 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StampGate {
+    Skip,
+    IfChanged,
+    Always,
+}
+
 pub(crate) struct RankClock {
     last_record: Option<common::EngineLoad>,
     last_sent_at: Option<tokio::time::Instant>,
@@ -702,9 +712,28 @@ impl RankClock {
         self.last_sent_at = Some(now);
     }
 
-    pub(crate) fn published(&mut self, now: tokio::time::Instant) {
-        self.last_sent_at = Some(now);
+    pub(crate) fn published(&mut self) {
         self.idle_heartbeats = 0;
+    }
+
+    pub(crate) fn stamp_gate(&self, now: tokio::time::Instant) -> StampGate {
+        let Some(at) = self.last_sent_at else {
+            return StampGate::Always;
+        };
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed >= STAMP_MAX_GAP {
+            StampGate::Always
+        } else if elapsed >= STAMP_CHANGE_FLOOR {
+            StampGate::IfChanged
+        } else {
+            StampGate::Skip
+        }
+    }
+
+    pub(crate) fn changed_since_sent(&self, current: &common::EngineLoad) -> bool {
+        self.last_record
+            .as_ref()
+            .is_none_or(|last| load_changed(last, current))
     }
 }
 
@@ -1558,6 +1587,7 @@ impl KvEventRelay {
                 .map(|_| RankClock::new())
                 .collect(),
             next_tick: tokio::time::Instant::now() + self.config.load_tick,
+            tick_sleep: None,
             due: VecDeque::new(),
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
@@ -1799,14 +1829,10 @@ struct Subscriber {
     /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
     /// keep the other ranks' records waiting.
     next_tick: tokio::time::Instant,
+    tick_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     due: VecDeque<common::KvEventBatch>,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
-}
-
-enum Waited {
-    Live(Result<Live, broadcast::error::RecvError>),
-    Tick,
 }
 
 enum RefillRefused {
@@ -1826,18 +1852,37 @@ impl Subscriber {
     }
 
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
+        let Some(source) = &self.source else {
+            return batch;
+        };
         let now = tokio::time::Instant::now();
         let rank = batch.dp_rank;
-        batch.load = self
-            .current(rank)
-            .map(|record| self.record(rank, record, false, now));
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
-        if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
-            clock.published(now);
-            if let Some(record) = &batch.load {
-                clock.sent(record, now);
+        let gate = match index.and_then(|i| self.clocks.get_mut(i)) {
+            Some(clock) => {
+                clock.published();
+                clock.stamp_gate(now)
             }
+            None => StampGate::Always,
+        };
+        if gate == StampGate::Skip {
+            return batch;
         }
+        let Some(current) = source.load(rank) else {
+            return batch;
+        };
+        if gate == StampGate::IfChanged
+            && index
+                .and_then(|i| self.clocks.get(i))
+                .is_some_and(|clock| !clock.changed_since_sent(&current))
+        {
+            return batch;
+        }
+        let record = self.record(rank, current, false, now);
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.sent(&record, now);
+        }
+        batch.load = Some(record);
         batch
     }
 
@@ -1971,24 +2016,23 @@ impl Subscriber {
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 return Some(Ok(self.stamped(batch)));
             }
-            let waited = if self.source.is_some() {
-                let next_tick = self.next_tick;
+            let received = if self.source.is_some() {
+                let initial_tick = self.next_tick;
+                let sleep = self
+                    .tick_sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(initial_tick)));
                 tokio::select! {
-                    received = self.rx.recv() => Waited::Live(received),
-                    () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                    received = self.rx.recv() => received,
+                    () = sleep.as_mut() => {
+                        sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + self.load_tick);
+                        self.queue_due_records();
+                        continue;
+                    }
                 }
             } else {
-                Waited::Live(self.rx.recv().await)
-            };
-            let received = match waited {
-                Waited::Tick => {
-                    // The next tick a whole period from this one, whatever
-                    // batches arrive meanwhile.
-                    self.next_tick = tokio::time::Instant::now() + self.load_tick;
-                    self.queue_due_records();
-                    continue;
-                }
-                Waited::Live(received) => received,
+                self.rx.recv().await
             };
             match received {
                 Ok(Live::Batch(live)) => {

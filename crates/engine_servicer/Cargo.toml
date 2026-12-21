@@ -71,5 +71,9 @@ harness = false
 name = "engine_hash"
 harness = false
 
+[[bench]]
+name = "kv_event_stream"
+harness = false
+
 [lints]
 workspace = true

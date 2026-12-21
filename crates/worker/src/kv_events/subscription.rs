@@ -112,7 +112,7 @@ const MAX_RECONNECT_DELAY_MS: u64 = 5_000;
 
 /// A sink's removal of a worker can be CPU-bound; it runs off Tokio workers, with this many at once
 /// during fleet-wide drains.
-pub const MAX_CONCURRENT_SINK_REMOVALS: usize = 4;
+pub const MAX_CONCURRENT_SINK_REMOVALS: usize = 32;
 pub static SINK_REMOVAL_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
 
 enum StreamResult {
@@ -292,7 +292,19 @@ impl Rounds {
     where
         S: KvEventSink + 'static,
     {
-        let Ok(permit) = SINK_REMOVAL_PERMITS.acquire().await else {
+        Self::remove_from_sink_with(&SINK_REMOVAL_PERMITS, sink, id, worker_url).await
+    }
+
+    async fn remove_from_sink_with<S>(
+        permits: &'static Semaphore,
+        sink: Arc<S>,
+        id: S::Id,
+        worker_url: &str,
+    ) -> usize
+    where
+        S: KvEventSink + 'static,
+    {
+        let Ok(permit) = permits.acquire().await else {
             error!(
                 worker_url = %Endpoint::redacted_str(worker_url),
                 "Index cleanup semaphore closed"
@@ -2947,5 +2959,48 @@ mod tests {
         );
         assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
         assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sink_removals_allow_more_than_four_concurrent_drains() {
+        static TEST_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        assert_eq!(MAX_CONCURRENT_SINK_REMOVALS, 32);
+
+        struct BarrierSink(std::sync::Barrier);
+        impl KvEventSink for BarrierSink {
+            type Id = usize;
+            type Batch = KvEventBatch;
+            fn admit(&self, _: Self::Id, _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: Self::Id) {}
+            fn resync(&self, _: Self::Id, _: Option<u16>, _: ResyncReason) {}
+            fn cursor(&self, _: Self::Id, _: u16) -> Option<KvCursor> {
+                None
+            }
+            fn removed(&self, _: Self::Id) {
+                self.0.wait();
+            }
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        const PARALLEL: usize = 8;
+        let sink = Arc::new(BarrierSink(std::sync::Barrier::new(PARALLEL)));
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in 0..PARALLEL {
+            let sink = Arc::clone(&sink);
+            tasks.spawn(async move {
+                Rounds::remove_from_sink_with(&TEST_PERMITS, sink, id, "grpc://127.0.0.1:8000")
+                    .await
+            });
+        }
+        let mut total = 0;
+        while let Some(res) = tasks.join_next().await {
+            total += res.expect("removal task joins");
+        }
+        assert_eq!(total, PARALLEL);
     }
 }

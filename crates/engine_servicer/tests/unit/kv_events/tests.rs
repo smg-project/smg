@@ -610,17 +610,16 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
         ),
         (3, 1, Some(4_096), 1, false)
     );
-    // The first record carries the telemetry; the next event batch's
-    // record on the same rank within `heartbeat_interval` is the core only.
     assert_eq!(record.cache_hit_rate, Some(0.5));
     assert_eq!(record.max_total_num_tokens, Some(4_096));
     let second = read(&mut stream).await;
-    assert_eq!(record_of(&second).sample, 2);
-    assert_eq!(record_of(&second).cache_hit_rate, None);
-    assert_eq!(record_of(&second).max_total_num_tokens, None);
+    assert!(second.load.is_none());
+    tokio::time::sleep(Duration::from_millis(25)).await;
     lab.publish(2, &batch2).await;
     let live = read(&mut stream).await;
-    assert_eq!((live.sequence_number, record_of(&live).sample), (2, 3));
+    assert_eq!((live.sequence_number, record_of(&live).sample), (2, 2));
+    assert_eq!(record_of(&live).cache_hit_rate, None);
+    assert_eq!(record_of(&live).max_total_num_tokens, None);
     let mut two_rank = start_rank_lab(2, 100).await;
     two_rank.relay.set_load_source(StubLoads::new(2, 0));
     two_rank.prime().await;
@@ -637,11 +636,11 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
             r0_first.dp_rank,
             record_of(&r0_first).max_total_num_tokens,
             r0_second.dp_rank,
-            record_of(&r0_second).max_total_num_tokens,
+            r0_second.load.is_none(),
             r1_first.dp_rank,
             record_of(&r1_first).max_total_num_tokens,
         ),
-        (Some(0), Some(4_096), Some(0), None, Some(1), Some(4_096))
+        (Some(0), Some(4_096), Some(0), true, Some(1), Some(4_096))
     );
     let mut busy = start_lab_with_loads(
         StubLoads::new(4, 0),
@@ -656,12 +655,15 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
         Some(4_096)
     );
     busy.publish(1, &golden::bytes(golden::BATCH1)).await;
+    assert!(read(&mut busy_stream).await.load.is_none());
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    busy.publish(2, &golden::bytes(golden::BATCH1)).await;
     assert_eq!(
         record_of(&read(&mut busy_stream).await).max_total_num_tokens,
         None
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    busy.publish(2, &golden::bytes(golden::BATCH1)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    busy.publish(3, &golden::bytes(golden::BATCH1)).await;
     assert_eq!(
         record_of(&read(&mut busy_stream).await).max_total_num_tokens,
         Some(4_096)
@@ -681,6 +683,167 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
     plain.prime().await;
     let mut bare = plain.subscribe(0).expect("history");
     assert!(read(&mut bare).await.load.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_clock_stamp_gate_enforces_floor_change_and_max_gap() {
+    let mut clock = RankClock::new();
+    let t0 = tokio::time::Instant::now();
+    let r1 = common::EngineLoad {
+        running_requests: 3,
+        ..Default::default()
+    };
+    let r2 = common::EngineLoad {
+        running_requests: 4,
+        ..Default::default()
+    };
+    assert_eq!(clock.stamp_gate(t0), StampGate::Always);
+    assert!(clock.changed_since_sent(&r1));
+
+    clock.sent(&r1, t0);
+    assert_eq!(clock.stamp_gate(t0), StampGate::Skip);
+    assert_eq!(
+        clock.stamp_gate(t0 + Duration::from_millis(9)),
+        StampGate::Skip
+    );
+    assert_eq!(
+        clock.stamp_gate(t0 + Duration::from_millis(10)),
+        StampGate::IfChanged
+    );
+    assert!(!clock.changed_since_sent(&r1));
+    assert!(clock.changed_since_sent(&r2));
+    assert_eq!(
+        clock.stamp_gate(t0 + Duration::from_millis(19)),
+        StampGate::IfChanged
+    );
+    assert_eq!(
+        clock.stamp_gate(t0 + Duration::from_millis(20)),
+        StampGate::Always
+    );
+
+    let interval = Duration::from_millis(100);
+    let backoff = Duration::from_millis(300);
+    assert!(clock.due(&r1, t0 + interval, interval, backoff));
+    clock.sent(&r1, t0 + interval);
+    assert!(clock.due(&r1, t0 + 2 * interval, interval, backoff));
+    clock.sent(&r1, t0 + 2 * interval);
+    let t_backed = t0 + 2 * interval;
+    assert!(!clock.due(&r1, t_backed + interval, interval, backoff));
+    clock.published();
+    assert_eq!(
+        clock.stamp_gate(t_backed + Duration::from_millis(5)),
+        StampGate::Skip
+    );
+    assert!(clock.due(&r1, t_backed + interval, interval, backoff));
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
+    let loads = StubLoads::new(3, 1);
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint: "tcp://127.0.0.1:1".to_string(),
+            replay_endpoint: None,
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 16,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(1),
+        replay_idle: Duration::from_millis(50),
+        load_tick: Duration::from_millis(50),
+        heartbeat_interval: Duration::from_millis(200),
+        heartbeat_backoff: Duration::from_millis(600),
+    });
+    let (tx, rx) = broadcast::channel(16);
+    let mut subscriber = Subscriber {
+        snapshot: SnapshotPhase::None,
+        replay: VecDeque::new(),
+        rx,
+        generation: 0,
+        sent: BTreeMap::new(),
+        ranks: vec![0],
+        shared: Arc::clone(&relay.shared),
+        endpoint: "test".to_string(),
+        done: false,
+        source: Some(Arc::clone(&loads) as Arc<dyn LoadSource>),
+        records_before_first_batch: false,
+        load_tick: Duration::from_millis(50),
+        heartbeat_interval: Duration::from_millis(200),
+        heartbeat_backoff: Duration::from_millis(600),
+        clocks: vec![RankClock::new()],
+        next_tick: tokio::time::Instant::now() + Duration::from_millis(50),
+        tick_sleep: None,
+        due: VecDeque::new(),
+        sample: 0,
+        last_telemetry_at: BTreeMap::new(),
+    };
+    let send = |seq: u64| {
+        let batch = common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(0),
+            ..Default::default()
+        };
+        let _ = tx.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+    };
+
+    send(1);
+    let b1 = subscriber.next().await.unwrap().unwrap();
+    assert_eq!(record_of(&b1).sample, 1);
+    assert_eq!(record_of(&b1).running_requests, 3);
+    assert_eq!(record_of(&b1).max_total_num_tokens, Some(4_096));
+    assert_eq!(loads.asked.load(Ordering::Relaxed), 1);
+    assert!(subscriber.tick_sleep.is_some());
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    loads.set(9, 4);
+    send(2);
+    let b2 = subscriber.next().await.unwrap().unwrap();
+    assert!(b2.load.is_none());
+    assert_eq!(loads.asked.load(Ordering::Relaxed), 1);
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    loads.set(3, 1);
+    send(3);
+    let b3 = subscriber.next().await.unwrap().unwrap();
+    assert!(b3.load.is_none());
+    assert_eq!(loads.asked.load(Ordering::Relaxed), 2);
+
+    tokio::time::advance(Duration::from_millis(2)).await;
+    loads.set(9, 4);
+    send(4);
+    let b4 = subscriber.next().await.unwrap().unwrap();
+    assert_eq!(record_of(&b4).sample, 2);
+    assert_eq!(record_of(&b4).running_requests, 9);
+    assert_eq!(record_of(&b4).waiting_requests, 4);
+    assert_eq!(record_of(&b4).max_total_num_tokens, None);
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    send(5);
+    let b5 = subscriber.next().await.unwrap().unwrap();
+    assert_eq!(record_of(&b5).sample, 3);
+    assert_eq!(record_of(&b5).running_requests, 9);
+
+    loads.set(12, 0);
+    let beat1 = subscriber.next().await.unwrap().unwrap();
+    let t_beat1 = tokio::time::Instant::now();
+    assert!(load_only_marker(&beat1));
+    assert_eq!(beat1.sequence_number, 5);
+    assert_eq!(record_of(&beat1).sample, 4);
+    assert_eq!(record_of(&beat1).running_requests, 12);
+    assert_eq!(record_of(&beat1).max_total_num_tokens, Some(4_096));
+
+    let beat2 = subscriber.next().await.unwrap().unwrap();
+    let t_beat2 = tokio::time::Instant::now();
+    assert!(load_only_marker(&beat2));
+    assert_eq!(record_of(&beat2).sample, 5);
+    assert_eq!(record_of(&beat2).running_requests, 12);
+    assert_eq!(
+        t_beat2.saturating_duration_since(t_beat1),
+        Duration::from_millis(200)
+    );
+    assert!(subscriber.tick_sleep.is_some());
 }
 
 #[tokio::test]
