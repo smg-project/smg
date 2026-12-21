@@ -33,7 +33,10 @@ use crate::{
             DEFAULT_THROUGHPUT,
         },
     },
-    tracking::dispatch_credit::{DispatchCredit, SentSettings},
+    tracking::{
+        dispatch_credit::{DispatchCredit, SentSettings},
+        lease::EventSet,
+    },
 };
 
 /// Each parameter is checked whether or not this build carries the stage, so a document is
@@ -977,11 +980,14 @@ pub(super) fn check_profile(
         let entry_at = At::new(format!("{}.score[{i}]", at.0));
         let stage = match scored(entry, name, &entry_at, from, settings, &mut sent)? {
             Scored::Typed(stage) => {
-                sizes_sends |= matches!(&stage, ScoreStage::LeastCost(p) if p.terms.contains_key("sent.tokens"));
+                sizes_sends |= matches!(&stage, ScoreStage::Bucket(_))
+                    || matches!(&stage, ScoreStage::LeastCost(p) if p.terms.contains_key("sent.tokens"));
                 stage
             }
             Scored::Built(weighted) => {
-                sizes_sends |= sent.touched && weighted.scorer.needs().prompt_size;
+                sizes_sends |= (sent.touched
+                    || weighted.scorer.hears().intersects(EventSet::LEASE))
+                    && weighted.scorer.needs().prompt_size;
                 depth.deepen(HashDepth::of(weighted.scorer.needs()), true);
                 scorers.push(weighted);
                 continue;
@@ -1039,7 +1045,8 @@ pub(super) fn check_profile(
     }
     sent.touched = false;
     let picker = picker_of(&p.pick, name, &at, from, settings, &mut sent)?;
-    sizes_sends |= sent.touched && picker.needs().prompt_size;
+    sizes_sends |=
+        (sent.touched || picker.hears().intersects(EventSet::LEASE)) && picker.needs().prompt_size;
     let sent_read = sent.asked.is_some() || sent_by_load_limit;
     if let Some(ms) = p.sent_ttl_ms.filter(|_| !sent_read) {
         return Err(at.bad(

@@ -331,7 +331,7 @@ impl GatedChats {
             .route("/v1/messages/count_tokens", chat)
             .fallback(axum::routing::any(|| async { axum::Json(json!({})) }));
         Self {
-            url: tests::spawn_stub(app).await,
+            url: spawn_stub(app).await,
             order,
             gates,
         }
@@ -1083,4 +1083,58 @@ async fn standalone_http_count_tokens_charges_warmed_pair_prefill_sent_tokens_li
     assert_eq!(r_count.status(), StatusCode::OK);
     assert_eq!(r_chat.status(), StatusCode::OK);
     assert_eq!(prefill.seen(), vec!["warm", "count", "chat"]);
+}
+
+#[tokio::test]
+async fn standalone_http_count_tokens_charges_warmed_pair_prefill_bucket() {
+    let spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{
+            "bucketed":{"filter":["healthy"],"score":[{"bucket":{"abs_threshold":64,"rel_threshold":1.5,"adjust_interval_s":60}}],"pick":"best"},
+            "plain_single":{"filter":["healthy"],"score":["least-requests"],"pick":"best"},
+            "plain_decode":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[
+            {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"bucketed","decode":"plain_decode"}},
+            {"match":{"model":"*"},"profile":"plain_single"}
+        ]}"#;
+
+    let (p1_url, p1_seen) = spawn_recording_stub(r#"{"input_tokens":100}"#).await;
+    let (p2_url, p2_seen) = spawn_recording_stub(r#"{"input_tokens":100}"#).await;
+    let (d1_url, _) = spawn_recording_stub(r#"{"choices":[]}"#).await;
+    let router = engine_pd_router(spec, &[&p1_url, &p2_url], &[&d1_url]);
+    let p1 = router
+        .worker_registry
+        .get_by_url(&p1_url)
+        .expect("p1 registered");
+    let p2 = router
+        .worker_registry
+        .get_by_url(&p2_url)
+        .expect("p2 registered");
+
+    let warm = send_chat(&router, "hi".to_owned(), None).await;
+    assert_eq!(warm.status(), StatusCode::OK);
+    let (other, owner_seen, other_seen) = match (seen_by(&p1_seen), seen_by(&p2_seen)) {
+        (1, 0) => (p2, p1_seen, p2_seen),
+        (0, 1) => (p1, p2_seen, p1_seen),
+        both => panic!("first pair chat should hit exactly one prefill worker, saw {both:?}"),
+    };
+
+    other.increment_load();
+    let count_res = send_count_tokens(&router, "x".repeat(400), None).await;
+    other.decrement_load();
+    assert_eq!(count_res.status(), StatusCode::OK);
+    assert_eq!(
+        (seen_by(&owner_seen), seen_by(&other_seen)),
+        (2, 0),
+        "plain single least-requests should send unhinted count_tokens to the warmed bucket owner"
+    );
+
+    let second = send_chat(&router, "hi".to_owned(), None).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        (seen_by(&owner_seen), seen_by(&other_seen)),
+        (2, 1),
+        "large unhinted count_tokens must book into the warmed prefill bucket so the second pair spills to the lighter worker"
+    );
 }

@@ -3405,8 +3405,10 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
 #[test]
 fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizing() {
     use crate::{
-        document::{AppliedSpec, PolicySpec},
-        stages::StageRegistry,
+        document::{AppliedSpec, Needs, PolicySpec},
+        engine::framework::{Scorer, TieBand},
+        stages::{Lifecycle, StageRegistry},
+        tracking::{EventKind, EventSet},
     };
 
     let catalog = StageRegistry::builtin()
@@ -3618,11 +3620,137 @@ fn sizes_prefill_sends_distinguishes_shared_prefill_tallies_from_pair_only_sizin
                 ]}"#,
             true,
         ),
+        (
+            "prefill bucket parameterized",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "bucketed":{"filter":["healthy"],"score":[{"bucket":{"abs_threshold":64,"rel_threshold":1.5,"adjust_interval_s":60}}],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"bucketed","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "prefill bucket bare",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "bucketed":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"bucketed","decode":"p"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            true,
+        ),
+        (
+            "decode bucket only",
+            r#"{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                "profiles":{
+                    "bucketed":{"filter":["healthy"],"score":["bucket"],"pick":"best"},
+                    "p":{"filter":["healthy"],"pick":"round-robin"}
+                },
+                "bindings":[
+                    {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"bucketed"}},
+                    {"match":{"model":"*"},"profile":"p"}
+                ]}"#,
+            false,
+        ),
     ] {
         assert_eq!(
             parse(json).engine().sizes_prefill_sends(),
             expected,
             "{label}"
         );
+    }
+
+    #[derive(Debug)]
+    struct LeaseSizedScorer {
+        name: &'static str,
+        hears_lease: bool,
+    }
+    impl Lifecycle for LeaseSizedScorer {
+        fn hears(&self) -> EventSet {
+            if self.hears_lease {
+                EventSet::NONE.with(EventKind::Issued)
+            } else {
+                EventSet::NONE
+            }
+        }
+    }
+    impl Scorer for LeaseSizedScorer {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs {
+                prompt_size: true,
+                ..Needs::default()
+            }
+        }
+    }
+
+    let mut host_catalog = StageRegistry::builtin();
+    host_catalog
+        .scorer("hears_sized", || {
+            Box::new(LeaseSizedScorer {
+                name: "hears_sized",
+                hears_lease: true,
+            })
+        })
+        .expect("free scorer name");
+    host_catalog
+        .scorer("quiet_sized", || {
+            Box::new(LeaseSizedScorer {
+                name: "quiet_sized",
+                hears_lease: false,
+            })
+        })
+        .expect("free scorer name");
+    for (label, scorer_name, expected) in [
+        (
+            "host scorer hearing lease with prompt_size",
+            "hears_sized",
+            true,
+        ),
+        (
+            "host scorer with prompt_size and no lease events",
+            "quiet_sized",
+            false,
+        ),
+    ] {
+        let json = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                "profiles":{{
+                    "custom":{{"filter":["healthy"],"score":["{scorer_name}"],"pick":"best"}},
+                    "p":{{"filter":["healthy"],"pick":"round-robin"}}
+                }},
+                "bindings":[
+                    {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"custom","decode":"p"}}}},
+                    {{"match":{{"model":"*"}},"profile":"p"}}
+                ]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&json).expect("valid policy spec");
+        let spec = AppliedSpec::validate_in(&document, &host_catalog, &[]).expect("spec validates");
+        assert_eq!(spec.engine().sizes_prefill_sends(), expected, "{label}");
     }
 }

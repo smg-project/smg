@@ -7494,6 +7494,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     fn read_as(&self, at: usize, standing: &Self, stood: usize) -> bool {
         let asked = |of: &Self, at: usize| of.sent_of.get(at).is_some_and(Option::is_some);
+        let sizes = |of: &Self, at: usize| of.profile_sizes_sends.get(at) == Some(&true);
         let threshold =
             |of: &Self, at: usize| of.selection_thresholds.get(at).copied().unwrap_or(-1.0);
         let listed = || {
@@ -7512,6 +7513,7 @@ impl Engine {
             && self.plans[at].same_as(&standing.plans[stood])
             && self.head_places[at] == standing.head_places[stood]
             && asked(self, at) == asked(standing, stood)
+            && sizes(self, at) == sizes(standing, stood)
             && listed()
     }
 

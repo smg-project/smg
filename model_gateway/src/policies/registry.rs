@@ -233,8 +233,8 @@ pub struct PolicyRegistry {
 
     text_needs: Arc<AtomicU8>,
 
-    /// Serializes recomputations of `text_needs`: a removal's walk that started before a concurrent
-    /// addition's insert must not publish over the bits that addition published.
+    /// Serializes `text_needs` / `pair_text_needs` refreshes and spans `put_pushed`'s `engine.apply`
+    /// so a concurrent refresh cannot put back the standing spec's bits ahead of the apply.
     text_needs_refresh: Arc<Mutex<()>>,
 
     /// Only ever set, and set before the policy is published; the completion sink reports to no
@@ -835,6 +835,7 @@ impl PolicyRegistry {
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
         let applied = {
+            // Spans the apply: a refresh in between would put back the standing spec's bits.
             let _one_at_a_time = self.text_needs_refresh.lock();
             // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
             // is not met by the new spec without its tenant, which would take the cap of `"*"`.
@@ -1384,16 +1385,12 @@ impl PolicyRegistry {
 
     fn refresh_text_needs(&self) {
         let _one_at_a_time = self.text_needs_refresh.lock();
-        let needs = match self.engine() {
-            Some(engine) => {
-                let spec = engine.spec();
-                self.pair_text_needs
-                    .store(TextNeeds::of_pairs(spec.engine()).0, Ordering::Release);
-                TextNeeds::of_spec(&spec)
-            }
-            None => self.policies_text_needs(),
-        };
-        self.text_needs.store(needs.0, Ordering::Release);
+        match self.engine() {
+            Some(engine) => self.store_engine_text_needs(&engine.spec()),
+            None => self
+                .text_needs
+                .store(self.policies_text_needs().0, Ordering::Release),
+        }
     }
 
     fn policies_text_needs(&self) -> TextNeeds {
@@ -4541,6 +4538,20 @@ mod tests {
                 (true, true, true),
             ),
             (
+                "prefill bucket pair ahead of plain single",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{
+                        "bucketed":{"filter":["healthy"],"score":[{"bucket":{"abs_threshold":64,"rel_threshold":1.5,"adjust_interval_s":60}}],"pick":"best"},
+                        "p":{"filter":["healthy"],"pick":"round-robin"}
+                    },
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"bucketed","decode":"p"}},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, true),
+            ),
+            (
                 "prefill prefix-hash text-only pair ahead of plain single",
                 r#"{"apiVersion":"smg.policy/v1","generation":1,
                     "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
@@ -4746,15 +4757,29 @@ mod tests {
     }
 
     type PutPushedStep = (bool, u64, (bool, bool, bool));
+    type BeforeApplyHook = Box<dyn FnOnce(&InProcess, &PolicyRegistry)>;
 
     thread_local! {
         static PUT_PUSHED_LOG: std::cell::RefCell<Option<Vec<PutPushedStep>>> =
             const { std::cell::RefCell::new(None) };
+        static PUT_PUSHED_BEFORE_APPLY: std::cell::RefCell<Option<BeforeApplyHook>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub(super) fn on_put_pushed_step(engine: &InProcess, reg: &PolicyRegistry, after_apply: bool) {
+        if !after_apply {
+            if let Some(hook) = PUT_PUSHED_BEFORE_APPLY.with(|cell| cell.borrow_mut().take()) {
+                hook(engine, reg);
+            }
+        }
         PUT_PUSHED_LOG.with(|log| {
             if let Some(entries) = log.borrow_mut().as_mut() {
+                if !after_apply {
+                    assert!(
+                        reg.text_needs_refresh.try_lock().is_none(),
+                        "put_pushed must hold text_needs_refresh across engine.apply"
+                    );
+                }
                 entries.push((
                     after_apply,
                     engine.spec().generation(),
@@ -4770,6 +4795,8 @@ mod tests {
 
     #[test]
     fn put_pushed_publishes_text_needs_before_apply_and_restores_on_stale() {
+        use std::{sync::Barrier, thread, time::Duration};
+
         use smg_grand_central::document::PolicySpec;
 
         use crate::routers::common::placement::tests::engine_on;
@@ -4933,6 +4960,63 @@ mod tests {
                 (true, 6, (true, true, true))
             ],
             "pair upgrade joins pair and prefill-single bits ahead of apply"
+        );
+        assert_eq!(flags(), (true, true, true));
+
+        let (doc, spec) = plain(7);
+        assert!(reg.put_pushed(engine, &workers, doc, spec).is_ok());
+        assert_eq!(flags(), (false, false, false));
+
+        let clear_done = Arc::new(AtomicBool::new(false));
+        let clear_done_hook = Arc::clone(&clear_done);
+        let handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let handle_hook = Arc::clone(&handle_slot);
+        PUT_PUSHED_BEFORE_APPLY.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |_engine, reg| {
+                let started = Arc::new(Barrier::new(2));
+                let started_bg = Arc::clone(&started);
+                let reg_bg = reg.clone();
+                let done_bg = Arc::clone(&clear_done_hook);
+                let handle = thread::spawn(move || {
+                    started_bg.wait();
+                    reg_bg.clear();
+                    done_bg.store(true, Ordering::Release);
+                });
+                started.wait();
+                thread::sleep(Duration::from_millis(10));
+                assert!(
+                    !clear_done_hook.load(Ordering::Acquire),
+                    "concurrent refresh via clear() must wait until put_pushed finishes engine.apply"
+                );
+                assert_eq!(
+                    (
+                        reg.pair_needs_request_text(),
+                        reg.any_policy_needs_request_text(None),
+                        reg.prefill_single_needs_request_text(),
+                    ),
+                    (true, true, true),
+                    "concurrent clear() must not overwrite joined bits before engine.apply"
+                );
+                *handle_hook.lock() = Some(handle);
+            }));
+        });
+        let (doc, spec) = single_min_prompt(8);
+        let (applied, steps) = record(doc, spec);
+        assert!(applied.is_ok());
+        handle_slot
+            .lock()
+            .take()
+            .expect("clear thread spawned")
+            .join()
+            .expect("clear thread joined");
+        assert!(clear_done.load(Ordering::Acquire));
+        assert_eq!(
+            steps,
+            vec![
+                (false, 7, (true, true, true)),
+                (true, 8, (true, true, true))
+            ],
+            "interleaved clear() must not disturb put_pushed's joined or applied bits"
         );
         assert_eq!(flags(), (true, true, true));
     }
