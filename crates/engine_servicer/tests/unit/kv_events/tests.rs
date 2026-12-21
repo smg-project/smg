@@ -3048,7 +3048,7 @@ async fn a_restart_since_the_cut_starts_a_new_snapshot() {
     let lab = start_rank_lab(2, 50).await;
     lab.relay.preload(ranked_batches(2, 100, 4));
     let _first = lab.subscribe(0).expect("a snapshot");
-    lock(&lab.relay.shared).restart_rank(1, Some(1));
+    let _retired = lock(&lab.relay.shared).restart_rank(1, Some(1));
     lab.relay.preload((0..=110).map(|seq| common::KvEventBatch {
         dp_rank: Some(1),
         ..synthetic_batch(seq, 1)
@@ -5869,10 +5869,158 @@ async fn restart_rank_returns_retired_flat_batches_for_off_lock_drop() {
     let _ = read(&mut fast).await;
     drop(fast);
 
-    let (generation, retired) = lock(&lab.relay.shared).restart_rank(1, Some(1));
+    let live_block = {
+        let snap = lock(&lab.relay.shared).state.snapshot();
+        snap.ranks
+            .into_iter()
+            .find(|(rank, _)| *rank == Some(1))
+            .expect("rank 1 live")
+            .1
+            .pop()
+            .expect("rank 1 block")
+            .block
+    };
+    assert_eq!(Arc::strong_count(&live_block), 2);
+
+    let (generation, (retired, cleared)) = lock(&lab.relay.shared).restart_rank(1, Some(1));
     assert_eq!(generation, 1);
     assert_eq!(retired.len(), 1);
     assert_eq!(Arc::strong_count(&retired[0]), 1);
     assert_eq!(retired[0].sequence_number, 1);
+    assert_eq!(
+        Arc::strong_count(&live_block),
+        2,
+        "cleared rank blocks stay alive until dropped off-lock"
+    );
     drop(retired);
+    drop(cleared);
+    assert_eq!(Arc::strong_count(&live_block), 1);
+}
+
+#[tokio::test]
+async fn snapshot_join_rejects_post_cut_hole_even_after_all_blocks_cleared() {
+    let mut lab = start_lab(100, false).await;
+    let fast_req = common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: false,
+        loads_only: false,
+        content_hashes_only: true,
+    };
+    let mut fast = lab.relay.subscribe(fast_req).expect("fast sub");
+    let p0 = namespaced_store_payload(1.0, &[10], None, &[1, 2, 3, 4], None, None);
+    lab.prime().await;
+    let _ = read(&mut fast).await;
+
+    let held = lab.subscribe(0).expect("held legacy snapshot at cut 0");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+
+    lab.publish(2, &cleared_payload()).await;
+    wait_relayed(&lab.relay, 2).await;
+    let _ = read(&mut fast).await;
+    assert!(lock(&lab.relay.shared).snapshot_build.strong_count() > 0);
+    assert_eq!(lock(&lab.relay.shared).ranks[0].unknown_before(), 0);
+
+    let mut fresh = lab
+        .subscribe(0)
+        .expect("fresh snapshot after post-cut hole");
+    assert_eq!(
+        lab.relay.counts().snapshots_built,
+        2,
+        "pre-gap snapshot must not be reused across a post-cut hole"
+    );
+    let snap = read(&mut fresh).await;
+    assert!(snap.snapshot.is_some());
+    assert_eq!(snap.sequence_number, 2);
+    assert_eq!(snap.snapshot.as_ref().map(|c| c.unknown_before), Some(0));
+
+    lab.publish(3, &p0).await;
+    let next = read(&mut fresh).await;
+    assert_eq!(next.sequence_number, 3);
+    assert!(next.snapshot.is_none());
+
+    drop(held);
+    drop(fresh);
+    drop(fast);
+}
+
+#[test]
+fn clear_rank_tracks_per_rank_copies_and_defers_drop_off_lock() {
+    use crate::kv_state::COPIES_CAP;
+
+    let store_batch = |rank: i32, hash: i64| common::KvEventBatch {
+        dp_rank: Some(rank),
+        events: vec![common::KvCacheEvent {
+            event_id: 1,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: vec![common::KvBlock {
+                    block_hash: hash,
+                    token_ids: vec![1, 2, 3, 4],
+                    block_size: 4,
+                    ..Default::default()
+                }],
+                tier: Some(KvCacheTier::Device as i32),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let remove_batch = |rank: i32, hash: i64| common::KvEventBatch {
+        dp_rank: Some(rank),
+        events: vec![common::KvCacheEvent {
+            event_id: 2,
+            data: Some(kv_cache_event::Data::Removed(common::KvBlocksRemoved {
+                block_hashes: vec![hash],
+                tier: Some(KvCacheTier::Device as i32),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+
+    let mut state = LiveState::new();
+    for _ in 0..(COPIES_CAP + 2) {
+        state.apply(&store_batch(0, 10));
+    }
+    state.apply(&store_batch(0, 11));
+    state.apply(&remove_batch(0, 10));
+    state.apply(&remove_batch(0, 999));
+    for _ in 0..3 {
+        state.apply(&store_batch(1, 20));
+    }
+    let rank0_copies = u64::from(COPIES_CAP);
+    assert_eq!(state.blocks(), rank0_copies + 3);
+
+    let find_block = |state: &LiveState, rank: i32, hash: i64| {
+        state
+            .snapshot()
+            .ranks
+            .into_iter()
+            .find(|(r, _)| *r == Some(rank))
+            .expect("rank present")
+            .1
+            .into_iter()
+            .find(|e| e.block.hash == hash)
+            .expect("block present")
+            .block
+    };
+    let r1_block = find_block(&state, 1, 20);
+    assert_eq!(Arc::strong_count(&r1_block), 2);
+
+    let retired = state.clear_rank(Some(1));
+    assert_eq!(state.blocks(), rank0_copies);
+    assert_eq!(Arc::strong_count(&r1_block), 2);
+    drop(retired);
+    assert_eq!(Arc::strong_count(&r1_block), 1);
+
+    let r0_block = find_block(&state, 0, 10);
+    assert_eq!(Arc::strong_count(&r0_block), 2);
+    let copy = state.begin_snapshot();
+    let retired = state.clear_rank(Some(0));
+    assert_eq!(state.blocks(), 0);
+    drop(retired);
+    assert_eq!(Arc::strong_count(&r0_block), 2);
+    let abandoned = state.abandon_snapshot(&copy);
+    assert_eq!(Arc::strong_count(&r0_block), 2);
+    drop(abandoned);
+    assert_eq!(Arc::strong_count(&r0_block), 1);
 }

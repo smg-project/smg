@@ -230,6 +230,7 @@ pub(crate) struct StateCounts {
 #[derive(Default)]
 pub struct LiveState {
     ranks: BTreeMap<Option<i32>, RankBlocks>,
+    rank_copies: HashMap<Option<i32>, u64>,
     /// Learned from the stores (which name the kind) for the removals (which do not); kept when a
     /// rank is cleared because the groups describe the model.
     groups: HashMap<(Option<i32>, u32), bool>,
@@ -268,7 +269,7 @@ impl LiveState {
                 Some(kv_cache_event::Data::Removed(removed)) => {
                     self.remove(batch.dp_rank, removed);
                 }
-                Some(kv_cache_event::Data::Cleared(_)) => self.clear_rank(batch.dp_rank),
+                Some(kv_cache_event::Data::Cleared(_)) => drop(self.clear_rank(batch.dp_rank)),
                 None => {}
             }
         }
@@ -317,12 +318,14 @@ impl LiveState {
         let lane = self.lane_of(rank, stored.group_idx, stored.kv_cache_spec_kind.as_deref());
         let tail = self.tail_for(stored);
         let blocks = self.ranks.entry(rank).or_default();
+        let rank_copies = self.rank_copies.entry(rank).or_default();
         let mut parent = stored.parent_block_hash;
         for block in &stored.blocks {
             let key = (tier, lane, block.block_hash);
             if let Some(entry) = blocks.get_mut(key) {
                 if entry.copies < COPIES_CAP {
                     entry.copies += 1;
+                    *rank_copies += 1;
                     self.blocks += 1;
                 } else {
                     self.counts.capped += 1;
@@ -364,6 +367,7 @@ impl LiveState {
                         copies: 1,
                     },
                 );
+                *rank_copies += 1;
                 self.blocks += 1;
             }
             self.counts.stored += 1;
@@ -378,6 +382,7 @@ impl LiveState {
             self.counts.removed_unknown += removed.block_hashes.len() as u64;
             return;
         };
+        let rank_copies = self.rank_copies.entry(rank).or_default();
         for &hash in &removed.block_hashes {
             let key = (tier, lane, hash);
             let Some(entry) = blocks.get_mut(key) else {
@@ -385,6 +390,7 @@ impl LiveState {
                 continue;
             };
             entry.copies -= 1;
+            *rank_copies -= 1;
             self.blocks -= 1;
             self.counts.removed += 1;
             if entry.copies == 0 {
@@ -393,13 +399,18 @@ impl LiveState {
         }
     }
 
-    pub(crate) fn clear_rank(&mut self, rank: Option<i32>) {
+    pub(crate) fn clear_rank(&mut self, rank: Option<i32>) -> Retired {
+        let mut retired = Retired::default();
         if let Some(blocks) = self.ranks.remove(&rank) {
-            let copies: u64 = blocks.iter().map(|entry| u64::from(entry.copies)).sum();
-            self.blocks -= copies;
-            self.detach(rank, blocks);
+            self.blocks -= self.rank_copies.remove(&rank).unwrap_or(0);
+            if blocks.copying.is_empty() {
+                retired.ranks.push(blocks);
+            } else {
+                self.detached.push((rank, blocks));
+            }
         }
         self.counts.cleared += 1;
+        retired
     }
 
     fn detach(&mut self, rank: Option<i32>, blocks: RankBlocks) {
@@ -413,6 +424,7 @@ impl LiveState {
         for (rank, blocks) in std::mem::take(&mut self.ranks) {
             self.detach(rank, blocks);
         }
+        self.rank_copies.clear();
         self.groups.clear();
         self.last_tail = None;
         self.blocks = 0;

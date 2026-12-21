@@ -36,7 +36,7 @@ use crate::{
     kv_history::{
         project_batch_prehashed, EncodedBatch, History, HistoryBatch, PreparedFlat, Retired, Window,
     },
-    kv_state::{LiveState, RankCut, SnapshotChunks, SnapshotCopy},
+    kv_state::{LiveState, RankCut, Retired as Cleared, SnapshotChunks, SnapshotCopy},
     kv_wire::{
         is_owned_clear, is_residency_agent_event, is_unowned_clear, low64_big_endian,
         Counts as WireCounts, Normalizer, WireBatch,
@@ -1092,7 +1092,7 @@ impl RankRecord {
 }
 
 impl Shared {
-    fn restart_rank(&mut self, index: usize, dp_rank: Option<i32>) -> (u64, Retired) {
+    fn restart_rank(&mut self, index: usize, dp_rank: Option<i32>) -> (u64, (Retired, Cleared)) {
         self.generation += 1;
         let record = &mut self.ranks[index];
         let retired = record.history.clear();
@@ -1101,9 +1101,9 @@ impl Shared {
         record.unknown_before = 0;
         record.cleared = false;
         record.replayed_ahead = None;
-        self.state.clear_rank(dp_rank);
+        let cleared = self.state.clear_rank(dp_rank);
         self.counts.publisher_restarts += 1;
-        (self.generation, retired)
+        (self.generation, (retired, cleared))
     }
 
     /// Every source's normalizer counters summed.
@@ -1680,7 +1680,7 @@ impl KvEventRelay {
         for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
             let since = match build.cuts.get(&Some(source.rank)) {
                 Some(cut) if cut.unknown_before != record.unknown_before() => return None,
-                Some(cut) => record.history.after_for(cut.through, flat).ok()?,
+                Some(cut) => record.history.contiguous_after(cut.through, flat)?,
                 None if record.history.is_empty() => Vec::new(),
                 None if record.history.complete_from_start_for(flat) => record.history.all(),
                 None => return None,
@@ -1868,8 +1868,7 @@ impl SubscriberCounts {
 
     fn register(self: &Arc<Self>, fast: bool) -> SubscriberGuard {
         self.0[usize::from(fast)].fetch_add(1, Ordering::AcqRel);
-        let counts = Arc::clone(self);
-        SubscriberGuard { counts, fast }
+        SubscriberGuard(Arc::clone(self), fast)
     }
 
     #[cfg(test)]
@@ -1879,14 +1878,11 @@ impl SubscriberCounts {
 }
 
 /// Incremented under the relay lock when `rx` joins; lock-free drop prevents reentrant deadlock.
-struct SubscriberGuard {
-    counts: Arc<SubscriberCounts>,
-    fast: bool,
-}
+struct SubscriberGuard(Arc<SubscriberCounts>, bool);
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
-        self.counts.0[usize::from(self.fast)].fetch_sub(1, Ordering::AcqRel);
+        self.0 .0[usize::from(self.1)].fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1941,7 +1937,7 @@ impl Subscriber {
     }
 
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
-        if self.guard.fast {
+        if self.guard.1 {
             project_batch_prehashed(&mut batch);
         }
         let now = tokio::time::Instant::now();
@@ -2136,7 +2132,7 @@ impl Subscriber {
                     return Some(Ok(self.stamped(batch)));
                 }
                 Ok(Live::FlatBatch(b)) => {
-                    if !self.guard.fast || self.sent.get(&b.dp_rank) >= Some(&b.sequence_number) {
+                    if !self.guard.1 || self.sent.get(&b.dp_rank) >= Some(&b.sequence_number) {
                         continue;
                     }
                     self.sent.insert(b.dp_rank, b.sequence_number);
@@ -2163,9 +2159,9 @@ impl Subscriber {
                         let mut batches = Vec::new();
                         for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
                             let owed = match self.sent.get(&Some(*rank)) {
-                                Some(&last) => record.history.after_for(last, self.guard.fast),
+                                Some(&last) => record.history.after_for(last, self.guard.1),
                                 None if record.history.is_empty() => Ok(Vec::new()),
-                                None if record.history.complete_from_start_for(self.guard.fast) => {
+                                None if record.history.complete_from_start_for(self.guard.1) => {
                                     Ok(record.history.all())
                                 }
                                 None => Err(Window::Empty),
@@ -2832,22 +2828,21 @@ impl Relaying<'_> {
     fn lose(&mut self, from: u64, to: u64) {
         let mut shared = lock(self.shared);
         let record = &mut shared.ranks[self.index];
-        let retired = record.history.push_lost_range(from, to);
+        let (retired, mut cleared) = (record.history.push_lost_range(from, to), None);
         record.cursor = Some(to);
         if record.started_at.is_some() {
-            let lost = to + 1 - from;
-            let prev = record.unknown_before();
+            let (lost, prev) = (to + 1 - from, record.unknown_before());
             record.cleared = false;
             if lost > GAP_CLEAR_THRESHOLD {
                 record.unknown_before = to + 1;
-                shared.state.clear_rank(Some(self.source.rank));
+                cleared = Some(shared.state.clear_rank(Some(self.source.rank)));
             } else {
                 record.unknown_before = prev.saturating_add(lost);
             }
         }
         shared.counts.gap_batches_lost += to + 1 - from;
         drop(shared);
-        drop(retired);
+        drop((retired, cleared));
     }
 }
 

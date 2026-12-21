@@ -52,37 +52,23 @@ impl EncodedBatch {
 pub(crate) type Retired = Vec<Arc<KvEventBatch>>;
 
 #[derive(Clone, Debug, PartialEq)]
-enum BatchEntry {
+pub(crate) enum HistoryBatch {
     Encoded(EncodedBatch),
-    Shared {
-        batch: Arc<KvEventBatch>,
-        bytes: usize,
-        legacy_safe: bool,
-    },
+    Shared(Arc<KvEventBatch>, usize, bool),
 }
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct HistoryBatch(BatchEntry);
 
 impl HistoryBatch {
     fn len(&self) -> usize {
-        match &self.0 {
-            BatchEntry::Encoded(e) => e.len(),
-            BatchEntry::Shared { bytes, .. } => *bytes,
-        }
-    }
-
-    fn legacy_safe(&self) -> bool {
-        match &self.0 {
-            BatchEntry::Encoded(_) => true,
-            BatchEntry::Shared { legacy_safe, .. } => *legacy_safe,
+        match self {
+            Self::Encoded(e) => e.len(),
+            Self::Shared(_, bytes, _) => *bytes,
         }
     }
 
     pub(crate) fn decode(&self) -> Option<KvEventBatch> {
-        match &self.0 {
-            BatchEntry::Encoded(e) => e.decode(),
-            BatchEntry::Shared { batch, .. } => Some(KvEventBatch::clone(batch)),
+        match self {
+            Self::Encoded(e) => e.decode(),
+            Self::Shared(batch, ..) => Some(KvEventBatch::clone(batch)),
         }
     }
 
@@ -97,7 +83,6 @@ impl HistoryBatch {
 }
 
 struct FlatStore {
-    index: usize,
     tier: Option<i32>,
     block_size: u32,
     block_hashes: Vec<i64>,
@@ -108,7 +93,7 @@ struct FlatStore {
 impl FlatStore {
     /// Wire contract with `smg_worker::kv_events::apply::apply_stored` and `common.proto`
     /// (`content_hashes`): XXH3-64 over LE `u32` tokens seeded by `kv_index::salt::namespace_seed`.
-    fn from_stored(index: usize, s: &KvBlocksStored) -> Option<Self> {
+    fn from_stored(s: &KvBlocksStored) -> Option<Self> {
         let first = s.blocks.first()?;
         let t = s.tier.and_then(|t| KvCacheTier::try_from(t).ok());
         let tier = match (t, first.cache_level) {
@@ -118,15 +103,13 @@ impl FlatStore {
             (None | Some(KvCacheTier::Unspecified), Some(_)) => Some(KvCacheTier::External as i32),
             _ => s.tier,
         };
-        let content_hashes = if s.blocks.iter().all(|b| !b.token_ids.is_empty()) {
+        let mut content_hashes = Vec::new();
+        if s.blocks.iter().all(|b| !b.token_ids.is_empty()) {
             let seed = namespace_seed(s.lora_name.as_deref(), s.cache_salt.as_deref());
             let hash = |b: &KvBlock| content_hash_with_seed(&b.token_ids, seed).0;
-            s.blocks.iter().map(hash).collect()
-        } else {
-            Vec::new()
-        };
+            content_hashes = s.blocks.iter().map(hash).collect();
+        }
         Some(Self {
-            index,
             tier,
             block_size: u32::try_from(first.block_size).unwrap_or(0),
             block_hashes: s.blocks.iter().map(|b| b.block_hash).collect(),
@@ -151,7 +134,7 @@ impl FlatStore {
 pub(crate) fn project_batch_prehashed(batch: &mut KvEventBatch) {
     for event in &mut batch.events {
         if let Some(kv_cache_event::Data::Stored(s)) = &mut event.data {
-            if let Some(mut flat) = FlatStore::from_stored(0, s) {
+            if let Some(mut flat) = FlatStore::from_stored(s) {
                 flat.swap_into(s);
             }
         }
@@ -159,11 +142,7 @@ pub(crate) fn project_batch_prehashed(batch: &mut KvEventBatch) {
 }
 
 /// Off-lock pre-hashed projection and byte accounting; dropping frees displaced `KvBlock`s.
-pub(crate) struct PreparedFlat {
-    stores: Vec<FlatStore>,
-    bytes: usize,
-    legacy_safe: bool,
-}
+pub(crate) struct PreparedFlat(Vec<(usize, FlatStore)>, usize, bool);
 
 impl PreparedFlat {
     pub(crate) fn prepare(batch: &KvEventBatch) -> Self {
@@ -180,10 +159,10 @@ impl PreparedFlat {
         for (index, event) in batch.events.iter().enumerate() {
             bytes = bytes.saturating_add(match &event.data {
                 Some(kv_cache_event::Data::Stored(s)) => {
-                    let (hc, cc) = if let Some(flat) = FlatStore::from_stored(index, s) {
+                    let (hc, cc) = if let Some(flat) = FlatStore::from_stored(s) {
                         legacy_safe = false;
                         let caps = flat.caps();
-                        stores.push(flat);
+                        stores.push((index, flat));
                         caps
                     } else {
                         legacy_safe &= s.block_hashes.is_empty() && s.content_hashes.is_empty();
@@ -200,11 +179,7 @@ impl PreparedFlat {
                 None => 0,
             });
         }
-        Self {
-            stores,
-            bytes,
-            legacy_safe,
-        }
+        Self(stores, bytes, legacy_safe)
     }
 }
 
@@ -286,7 +261,7 @@ impl History {
     }
 
     pub(crate) fn push_encoded(&mut self, seq: u64, encoded: EncodedBatch) -> Retired {
-        self.push_entry(seq, HistoryBatch(BatchEntry::Encoded(encoded)))
+        self.push_entry(seq, HistoryBatch::Encoded(encoded))
     }
 
     pub(crate) fn push_prepared(
@@ -295,18 +270,14 @@ impl History {
         prep: &mut PreparedFlat,
         mut batch: KvEventBatch,
     ) -> (Arc<KvEventBatch>, Retired) {
-        for st in &mut prep.stores {
-            let ev = batch.events.get_mut(st.index).and_then(|e| e.data.as_mut());
+        for (index, st) in &mut prep.0 {
+            let ev = batch.events.get_mut(*index).and_then(|e| e.data.as_mut());
             if let Some(kv_cache_event::Data::Stored(s)) = ev {
                 st.swap_into(s);
             }
         }
         let shared = Arc::new(batch);
-        let entry = HistoryBatch(BatchEntry::Shared {
-            batch: Arc::clone(&shared),
-            bytes: prep.bytes,
-            legacy_safe: prep.legacy_safe,
-        });
+        let entry = HistoryBatch::Shared(Arc::clone(&shared), prep.1, prep.2);
         (shared, self.push_entry(seq, entry))
     }
 
@@ -356,7 +327,7 @@ impl History {
         }
         if matches!(entry, Entry::Lost) {
             self.holes += 1;
-        } else if matches!(&entry, Entry::Batch(b) if !b.legacy_safe()) {
+        } else if matches!(&entry, Entry::Batch(HistoryBatch::Shared(_, _, false))) {
             self.flat_only += 1;
         }
         self.entries.push_back(entry);
@@ -374,11 +345,9 @@ impl History {
             self.first += 1;
             match entry {
                 Entry::Batch(encoded) => {
-                    if !encoded.legacy_safe() {
-                        self.flat_only -= 1;
-                    }
                     self.bytes = self.bytes.saturating_sub(encoded.len() + ENTRY_OVERHEAD);
-                    if let BatchEntry::Shared { batch, .. } = encoded.0 {
+                    if let HistoryBatch::Shared(batch, _, safe) = encoded {
+                        self.flat_only -= usize::from(!safe);
                         out.push(batch);
                     }
                 }
@@ -392,7 +361,7 @@ impl History {
 
     pub(crate) fn clear(&mut self) -> Retired {
         let shared = |e| match e {
-            Entry::Batch(HistoryBatch(BatchEntry::Shared { batch, .. })) => Some(batch),
+            Entry::Batch(HistoryBatch::Shared(batch, ..)) => Some(batch),
             _ => None,
         };
         let out = self.entries.drain(..).filter_map(shared).collect();
@@ -415,11 +384,18 @@ impl History {
             return Err(Window::Behind { oldest });
         }
         let skip = (want - oldest) as usize;
-        let tok = |e: &Entry| matches!(e, Entry::Batch(b) if !b.legacy_safe());
+        let tok = |e: &Entry| matches!(e, Entry::Batch(HistoryBatch::Shared(_, _, false)));
         if !flat && self.flat_only > 0 && self.entries.iter().skip(skip).any(tok) {
             return Err(Window::Tokenless);
         }
         Ok(self.batches(skip))
+    }
+
+    pub(crate) fn contiguous_after(&self, cursor: u64, flat: bool) -> Option<Vec<HistoryBatch>> {
+        let skip = usize::try_from(cursor.checked_add(1)?.checked_sub(self.oldest()?)?).ok()?;
+        let hole = |e: &Entry| matches!(e, Entry::Lost);
+        (self.holes == 0 || !self.entries.iter().skip(skip).any(hole))
+            .then(|| self.after_for(cursor, flat).ok())?
     }
 
     #[cfg(test)]

@@ -215,7 +215,7 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
     assert_eq!(replayed_fast[1], flat_batch);
 
     let mut prepared = PreparedFlat::prepare(&legacy_batch);
-    assert!(!prepared.legacy_safe);
+    assert!(!prepared.2);
     let mut prepared_history = History::new(2, usize::MAX);
     let (prepared_flat, retired) =
         prepared_history.push_prepared(0, &mut prepared, legacy_batch.clone());
@@ -224,8 +224,12 @@ fn shared_flat_history_replays_without_encoding_and_guards_legacy_resume() {
     assert!(!prepared_history.complete_from_start_for(false));
 
     history.push(2, EncodedBatch::new(&batch(2, 1)));
+    assert_eq!(history.oldest(), Some(1));
+    assert_eq!(history.flat_only, 1);
+    assert_eq!(seqs(&history.after_for(1, false).unwrap()), vec![2]);
     history.push(3, EncodedBatch::new(&batch(3, 1)));
-    assert_eq!(history.after_for(1, false).unwrap().len(), 2);
+    assert_eq!(history.flat_only, 0);
+    assert_eq!(seqs(&history.after_for(1, false).unwrap()), vec![2, 3]);
 
     let content_only = KvEventBatch {
         sequence_number: 4,
@@ -288,7 +292,7 @@ fn prepared_flat_byte_estimate_evicts_large_flat_batches() {
     let b0 = make_large_batch(0);
     let mut prep0 = PreparedFlat::prepare(&b0);
     let min_expected = n_blocks * (size_of::<i64>() + size_of::<u64>()) + 1_024;
-    let est = prep0.bytes;
+    let est = prep0.1;
     assert!(
         est >= min_expected + size_of::<KvEventBatch>() + size_of::<KvCacheEvent>(),
         "estimate {est} must account for flat vectors, strings, and struct overhead"
@@ -343,4 +347,43 @@ fn evicting_and_clearing_shared_flat_batches_return_retired_arcs() {
     let cleared = history.clear();
     assert_eq!(cleared.len(), 1);
     assert!(Arc::ptr_eq(&cleared[0], &arc6));
+}
+
+#[test]
+fn contiguous_after_rejects_post_cut_holes_but_allows_pre_cut_holes() {
+    let mut history = History::new(8, usize::MAX);
+    assert!(history.contiguous_after(0, false).is_none());
+
+    history.push(0, EncodedBatch::new(&batch(0, 1)));
+    history.push_lost(1);
+    history.push(2, EncodedBatch::new(&batch(2, 1)));
+    history.push(3, EncodedBatch::new(&batch(3, 1)));
+
+    assert_eq!(seqs(&history.after_for(0, false).unwrap()), vec![2, 3]);
+    assert!(history.contiguous_after(0, false).is_none());
+    assert!(history.contiguous_after(0, true).is_none());
+    assert_eq!(
+        seqs(&history.contiguous_after(1, false).unwrap()),
+        vec![2, 3]
+    );
+    assert_eq!(seqs(&history.contiguous_after(2, false).unwrap()), vec![3]);
+    assert!(history.contiguous_after(3, false).unwrap().is_empty());
+    assert!(history.contiguous_after(4, false).is_none());
+    assert!(history.contiguous_after(u64::MAX, false).is_none());
+
+    let flat_store = KvEventBatch {
+        sequence_number: 4,
+        events: vec![KvCacheEvent {
+            event_id: 5,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                block_hashes: vec![11],
+                content_hashes: vec![42],
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    history.push_flat(4, flat_store);
+    assert!(history.contiguous_after(3, false).is_none());
+    assert_eq!(seqs(&history.contiguous_after(3, true).unwrap()), vec![4]);
 }
