@@ -1940,8 +1940,8 @@ mod tests {
         use std::{
             panic::{catch_unwind, AssertUnwindSafe},
             sync::{
-                atomic::{AtomicUsize, Ordering},
-                mpsc, Arc, Barrier,
+                atomic::{AtomicU8, AtomicUsize, Ordering},
+                mpsc, Arc,
             },
             thread,
             time::{Duration, Instant},
@@ -1958,6 +1958,24 @@ mod tests {
             }
             for _ in 0..16 {
                 thread::yield_now();
+            }
+        };
+
+        let wait_start_gate = |ready: &AtomicUsize, start: &AtomicU8, label: &str| -> bool {
+            ready.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match start.load(Ordering::Acquire) {
+                    1 => return true,
+                    2 => return false,
+                    _ => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "{label}: start gate timed out before release"
+                        );
+                        thread::yield_now();
+                    }
+                }
             }
         };
 
@@ -2153,38 +2171,49 @@ mod tests {
         assert_eq!(pending_stub_encode_calls() - ee, 3);
 
         let retry_cache = Arc::new(PendingStubCache::default());
-        let retry_barrier = Arc::new(Barrier::new(2));
+        let retry_ready = Arc::new(AtomicUsize::new(0));
+        let retry_start = Arc::new(AtomicU8::new(0));
         let retry_arrived = Arc::new(AtomicUsize::new(0));
         let retry_attempts = Arc::new(AtomicUsize::new(0));
         let failures = Arc::new(AtomicUsize::new(0));
         let successes = Arc::new(AtomicUsize::new(0));
         let retry_results: Vec<_> = thread::scope(|scope| {
-            let handles: Vec<_> = (0..2)
-                .map(|_| {
-                    let retry_cache = Arc::clone(&retry_cache);
-                    let retry_barrier = Arc::clone(&retry_barrier);
-                    let retry_arrived = Arc::clone(&retry_arrived);
-                    let retry_attempts = Arc::clone(&retry_attempts);
-                    let failures = Arc::clone(&failures);
-                    let successes = Arc::clone(&successes);
-                    let response = &response;
-                    scope.spawn(move || {
-                        retry_barrier.wait();
-                        retry_arrived.fetch_add(1, Ordering::SeqCst);
-                        retry_cache.get_or_encode(response, |segs| {
-                            assert_eq!(segs, response.as_slice());
-                            if retry_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                                wait_for_arrivals(&retry_arrived, 2, "contended retry");
-                                failures.fetch_add(1, Ordering::SeqCst);
-                                Err(anyhow!("transient failure"))
-                            } else {
-                                successes.fetch_add(1, Ordering::SeqCst);
-                                Ok(vec![300, 20, 302])
-                            }
-                        })
+            let mut handles = Vec::with_capacity(2);
+            for idx in 0..2 {
+                let retry_cache = Arc::clone(&retry_cache);
+                let retry_ready = Arc::clone(&retry_ready);
+                let retry_start_w = Arc::clone(&retry_start);
+                let retry_arrived = Arc::clone(&retry_arrived);
+                let retry_attempts = Arc::clone(&retry_attempts);
+                let failures = Arc::clone(&failures);
+                let successes = Arc::clone(&successes);
+                let response = &response;
+                match thread::Builder::new().spawn_scoped(scope, move || {
+                    if !wait_start_gate(&retry_ready, &retry_start_w, "contended retry") {
+                        return Ok(PendingIds::Owned(Vec::new()));
+                    }
+                    retry_arrived.fetch_add(1, Ordering::SeqCst);
+                    retry_cache.get_or_encode(response, |segs| {
+                        assert_eq!(segs, response.as_slice());
+                        if retry_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            wait_for_arrivals(&retry_arrived, 2, "contended retry");
+                            failures.fetch_add(1, Ordering::SeqCst);
+                            Err(anyhow!("transient failure"))
+                        } else {
+                            successes.fetch_add(1, Ordering::SeqCst);
+                            Ok(vec![300, 20, 302])
+                        }
                     })
-                })
-                .collect();
+                }) {
+                    Ok(h) => handles.push(h),
+                    Err(e) => {
+                        retry_start.store(2, Ordering::Release);
+                        panic!("contended retry failed to spawn worker {idx}: {e}");
+                    }
+                }
+            }
+            wait_for_arrivals(&retry_ready, 2, "contended retry ready");
+            retry_start.store(1, Ordering::Release);
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         assert_eq!(failures.load(Ordering::SeqCst), 1);
@@ -2264,7 +2293,9 @@ mod tests {
                 .get_or_encode(&filler_think, |segs| {
                     assert_eq!(segs, filler_think.as_slice());
                     in_fill_tx.send(()).unwrap();
-                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    release_rx
+                        .recv()
+                        .expect("warm-hit test must release cold think fill");
                     Ok(vec![300, 10, 302])
                 })
                 .unwrap()
@@ -2283,9 +2314,10 @@ mod tests {
             let _ = warm_tx.send(got.to_vec());
         });
         let warm_res = warm_rx.recv_timeout(Duration::from_secs(2));
-        let _ = release_tx.send(());
+        let release_res = release_tx.send(());
         let filled = filler.join().unwrap();
         let _ = reader.join();
+        release_res.expect("cold think fill exited before warm-hit release");
         assert_eq!(
             warm_res.expect("warm response hit blocked while cold think held fill_lock"),
             vec![300, 20, 302]
@@ -2297,42 +2329,57 @@ mod tests {
             (64usize, &response, [300u32, 20, 302]),
         ] {
             let shared = Arc::new(PendingStubCache::default());
-            let barrier = Arc::new(Barrier::new(n_threads));
+            let ready = Arc::new(AtomicUsize::new(0));
+            let start = Arc::new(AtomicU8::new(0));
             let arrived = Arc::new(AtomicUsize::new(0));
             let shared_encodes = Arc::new(AtomicUsize::new(0));
+            let label = format!("{n_threads}-thread cold race");
             thread::scope(|scope| {
-                let handles: Vec<_> = (0..n_threads)
-                    .map(|_| {
-                        let shared = Arc::clone(&shared);
-                        let barrier = Arc::clone(&barrier);
-                        let arrived = Arc::clone(&arrived);
-                        let shared_encodes = Arc::clone(&shared_encodes);
-                        scope.spawn(move || {
-                            barrier.wait();
-                            arrived.fetch_add(1, Ordering::SeqCst);
-                            let got = shared
-                                .get_or_encode(segs, |got_segs| {
-                                    assert_eq!(
-                                        got_segs,
-                                        segs.as_slice(),
-                                        "{n_threads}-thread cold race passed wrong slice"
-                                    );
-                                    shared_encodes.fetch_add(1, Ordering::SeqCst);
-                                    wait_for_arrivals(&arrived, n_threads, "cold race");
-                                    Ok(want.to_vec())
-                                })
-                                .unwrap();
-                            assert!(
-                                matches!(got, PendingIds::Inline { len: 3, .. }),
-                                "{n_threads}-thread cold race expected Inline"
+                let mut handles = Vec::with_capacity(n_threads);
+                for idx in 0..n_threads {
+                    let shared = Arc::clone(&shared);
+                    let ready = Arc::clone(&ready);
+                    let start_w = Arc::clone(&start);
+                    let arrived = Arc::clone(&arrived);
+                    let shared_encodes = Arc::clone(&shared_encodes);
+                    let label = &label;
+                    match thread::Builder::new().spawn_scoped(scope, move || {
+                        if !wait_start_gate(&ready, &start_w, label) {
+                            return;
+                        }
+                        arrived.fetch_add(1, Ordering::SeqCst);
+                        let got = shared
+                            .get_or_encode(segs, |got_segs| {
+                                assert_eq!(
+                                    got_segs,
+                                    segs.as_slice(),
+                                    "{n_threads}-thread cold race passed wrong slice"
+                                );
+                                shared_encodes.fetch_add(1, Ordering::SeqCst);
+                                wait_for_arrivals(&arrived, n_threads, label);
+                                Ok(want.to_vec())
+                            })
+                            .unwrap();
+                        assert!(
+                            matches!(got, PendingIds::Inline { len: 3, .. }),
+                            "{n_threads}-thread cold race expected Inline"
+                        );
+                        assert_eq!(
+                            &*got, &want,
+                            "{n_threads}-thread cold race returned wrong IDs"
+                        );
+                    }) {
+                        Ok(h) => handles.push(h),
+                        Err(e) => {
+                            start.store(2, Ordering::Release);
+                            panic!(
+                                "{n_threads}-thread cold race failed to spawn worker {idx}: {e}"
                             );
-                            assert_eq!(
-                                &*got, &want,
-                                "{n_threads}-thread cold race returned wrong IDs"
-                            );
-                        })
-                    })
-                    .collect();
+                        }
+                    }
+                }
+                wait_for_arrivals(&ready, n_threads, &format!("{label} ready"));
+                start.store(1, Ordering::Release);
                 for h in handles {
                     h.join().unwrap();
                 }
