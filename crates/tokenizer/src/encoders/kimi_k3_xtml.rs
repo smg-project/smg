@@ -277,6 +277,9 @@ impl PendingStubCache {
         self.fill_slot(slot, pending, encode)
     }
 
+    /// Cold-path fallible initializer (`OnceLock::get_or_try_init` is unstable on
+    /// `1.100.0`): one `Mutex<()>` intentionally serializes both slots and writes on
+    /// `Ok` only; `PoisonError::into_inner` is safe since the lock guards only order.
     #[cold]
     #[inline(never)]
     fn fill_slot(
@@ -1938,9 +1941,24 @@ mod tests {
             panic::{catch_unwind, AssertUnwindSafe},
             sync::{
                 atomic::{AtomicUsize, Ordering},
-                Arc, Barrier,
+                mpsc, Arc, Barrier,
             },
             thread,
+            time::{Duration, Instant},
+        };
+
+        let wait_for_arrivals = |arrived: &AtomicUsize, n: usize, label: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while arrived.load(Ordering::SeqCst) < n {
+                assert!(
+                    Instant::now() < deadline,
+                    "{label}: timed out waiting for {n} threads to arrive"
+                );
+                thread::yield_now();
+            }
+            for _ in 0..16 {
+                thread::yield_now();
+            }
         };
 
         let cache = PendingStubCache::default();
@@ -2101,12 +2119,14 @@ mod tests {
 
         let err_cache = PendingStubCache::default();
         let ee = pending_stub_encode_calls();
-        assert!(err_cache
+        let err1 = err_cache
             .get_or_encode(&think, |segs| {
                 assert_eq!(segs, think.as_slice());
                 Err(anyhow!("missing control"))
             })
-            .is_err());
+            .err()
+            .expect("first error must propagate");
+        assert!(err1.to_string().contains("missing control"));
         assert!(err_cache
             .get_or_encode(&think, |segs| {
                 assert_eq!(segs, think.as_slice());
@@ -2132,28 +2152,70 @@ mod tests {
         );
         assert_eq!(pending_stub_encode_calls() - ee, 3);
 
-        let failures = AtomicUsize::new(0);
-        let successes = AtomicUsize::new(0);
-        let retry_cache = PendingStubCache::default();
-        assert!(retry_cache
-            .get_or_encode(&response, |segs| {
-                assert_eq!(segs, response.as_slice());
-                failures.fetch_add(1, Ordering::SeqCst);
-                Err(anyhow!("transient failure"))
-            })
-            .is_err());
+        let retry_cache = Arc::new(PendingStubCache::default());
+        let retry_barrier = Arc::new(Barrier::new(2));
+        let retry_arrived = Arc::new(AtomicUsize::new(0));
+        let retry_attempts = Arc::new(AtomicUsize::new(0));
+        let failures = Arc::new(AtomicUsize::new(0));
+        let successes = Arc::new(AtomicUsize::new(0));
+        let retry_results: Vec<_> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let retry_cache = Arc::clone(&retry_cache);
+                    let retry_barrier = Arc::clone(&retry_barrier);
+                    let retry_arrived = Arc::clone(&retry_arrived);
+                    let retry_attempts = Arc::clone(&retry_attempts);
+                    let failures = Arc::clone(&failures);
+                    let successes = Arc::clone(&successes);
+                    let response = &response;
+                    scope.spawn(move || {
+                        retry_barrier.wait();
+                        retry_arrived.fetch_add(1, Ordering::SeqCst);
+                        retry_cache.get_or_encode(response, |segs| {
+                            assert_eq!(segs, response.as_slice());
+                            if retry_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                                wait_for_arrivals(&retry_arrived, 2, "contended retry");
+                                failures.fetch_add(1, Ordering::SeqCst);
+                                Err(anyhow!("transient failure"))
+                            } else {
+                                successes.fetch_add(1, Ordering::SeqCst);
+                                Ok(vec![300, 20, 302])
+                            }
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+        assert_eq!(successes.load(Ordering::SeqCst), 1);
+        let mut saw_err = false;
+        let mut saw_ok = false;
+        for res in retry_results {
+            match res {
+                Err(e) => {
+                    assert!(
+                        e.to_string().contains("transient failure"),
+                        "unexpected retry error: {e}"
+                    );
+                    saw_err = true;
+                }
+                Ok(ids) => {
+                    assert!(matches!(ids, PendingIds::Inline { len: 3, .. }));
+                    assert_eq!(&*ids, &[300, 20, 302]);
+                    saw_ok = true;
+                }
+            }
+        }
+        assert!(saw_err && saw_ok);
+        let er = pending_stub_encode_calls();
         assert_eq!(
             &*retry_cache
-                .get_or_encode(&response, |segs| {
-                    assert_eq!(segs, response.as_slice());
-                    successes.fetch_add(1, Ordering::SeqCst);
-                    Ok(vec![300, 20, 302])
-                })
+                .get_or_encode(&response, |_| panic!("post-contended-retry must hit warm"))
                 .unwrap(),
             &[300, 20, 302]
         );
-        assert_eq!(failures.load(Ordering::SeqCst), 1);
-        assert_eq!(successes.load(Ordering::SeqCst), 1);
+        assert_eq!(pending_stub_encode_calls() - er, 0);
 
         let panic_cache = PendingStubCache::default();
         let panic_calls = AtomicUsize::new(0);
@@ -2184,31 +2246,90 @@ mod tests {
         );
         assert_eq!(panic_calls.load(Ordering::SeqCst), 2);
 
+        // Warm `"response"` must return while cold `"think"` holds `fill_lock`, proving warm hits skip it.
+        let warm_lock_cache = Arc::new(PendingStubCache::default());
+        assert_eq!(
+            &*warm_lock_cache
+                .get_or_encode(&response, |_| Ok(vec![300, 20, 302]))
+                .unwrap(),
+            &[300, 20, 302]
+        );
+        let (in_fill_tx, in_fill_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (warm_tx, warm_rx) = mpsc::channel();
+        let filler_cache = Arc::clone(&warm_lock_cache);
+        let filler_think = think.clone();
+        let filler = thread::spawn(move || {
+            filler_cache
+                .get_or_encode(&filler_think, |segs| {
+                    assert_eq!(segs, filler_think.as_slice());
+                    in_fill_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(vec![300, 10, 302])
+                })
+                .unwrap()
+        });
+        in_fill_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cold think fill must reach encode");
+        let reader_cache = Arc::clone(&warm_lock_cache);
+        let reader_response = response.clone();
+        let reader = thread::spawn(move || {
+            let got = reader_cache
+                .get_or_encode(&reader_response, |_| {
+                    panic!("warm response must not encode")
+                })
+                .unwrap();
+            let _ = warm_tx.send(got.to_vec());
+        });
+        let warm_res = warm_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_tx.send(());
+        let filled = filler.join().unwrap();
+        let _ = reader.join();
+        assert_eq!(
+            warm_res.expect("warm response hit blocked while cold think held fill_lock"),
+            vec![300, 20, 302]
+        );
+        assert_eq!(&*filled, &[300, 10, 302]);
+
         for (n_threads, segs, want) in [
             (8usize, &think, [300u32, 10, 302]),
             (64usize, &response, [300u32, 20, 302]),
         ] {
             let shared = Arc::new(PendingStubCache::default());
             let barrier = Arc::new(Barrier::new(n_threads));
+            let arrived = Arc::new(AtomicUsize::new(0));
             let shared_encodes = Arc::new(AtomicUsize::new(0));
             thread::scope(|scope| {
                 let handles: Vec<_> = (0..n_threads)
                     .map(|_| {
                         let shared = Arc::clone(&shared);
                         let barrier = Arc::clone(&barrier);
+                        let arrived = Arc::clone(&arrived);
                         let shared_encodes = Arc::clone(&shared_encodes);
                         scope.spawn(move || {
                             barrier.wait();
+                            arrived.fetch_add(1, Ordering::SeqCst);
                             let got = shared
                                 .get_or_encode(segs, |got_segs| {
-                                    assert_eq!(got_segs, segs.as_slice());
+                                    assert_eq!(
+                                        got_segs,
+                                        segs.as_slice(),
+                                        "{n_threads}-thread cold race passed wrong slice"
+                                    );
                                     shared_encodes.fetch_add(1, Ordering::SeqCst);
-                                    thread::yield_now();
+                                    wait_for_arrivals(&arrived, n_threads, "cold race");
                                     Ok(want.to_vec())
                                 })
                                 .unwrap();
-                            assert!(matches!(got, PendingIds::Inline { len: 3, .. }));
-                            assert_eq!(&*got, &want);
+                            assert!(
+                                matches!(got, PendingIds::Inline { len: 3, .. }),
+                                "{n_threads}-thread cold race expected Inline"
+                            );
+                            assert_eq!(
+                                &*got, &want,
+                                "{n_threads}-thread cold race returned wrong IDs"
+                            );
                         })
                     })
                     .collect();
@@ -2224,11 +2345,18 @@ mod tests {
             let ec = pending_stub_encode_calls();
             assert_eq!(
                 &*shared
-                    .get_or_encode(segs, |_| panic!("warm concurrent cache must hit"))
+                    .get_or_encode(segs, |_| {
+                        panic!("{n_threads}-thread warm concurrent cache must hit")
+                    })
                     .unwrap(),
-                &want
+                &want,
+                "{n_threads}-thread post-race warm hit returned wrong IDs"
             );
-            assert_eq!(pending_stub_encode_calls() - ec, 0);
+            assert_eq!(
+                pending_stub_encode_calls() - ec,
+                0,
+                "{n_threads}-thread post-race warm hit must not encode"
+            );
         }
     }
 

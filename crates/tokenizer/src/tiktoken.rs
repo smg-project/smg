@@ -5326,10 +5326,47 @@ mod tests {
         assert_eq!(pending_stub_encode_calls() - e0, 2);
         assert_eq!(pending_stub_cache_reads() - r0, 4);
 
+        let p_resp = || ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let owned_out = tok_a
+            .apply_chat_template_with_encoding_owned(messages.clone(), p_resp(), None)
+            .unwrap();
+        let PromptEncoding::Deferred(owned_job) = owned_out.encoding else {
+            panic!("K3 owned must defer its encode");
+        };
+        assert_eq!(
+            (
+                owned_out.unbilled_prompt_tokens,
+                owned_job.run().unwrap().into_token_ids()
+            ),
+            (want_a_r_u, want_a_r_ids.clone())
+        );
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 5);
+
+        let ctrl_out = tok_a
+            .apply_chat_template_with_encoding_and_controls(messages.clone(), p_resp(), None, &[])
+            .unwrap();
+        let PromptEncoding::Deferred(ctrl_job) = ctrl_out.encoding else {
+            panic!("K3 controls must defer its encode");
+        };
+        assert_eq!(
+            (
+                ctrl_out.unbilled_prompt_tokens,
+                ctrl_job.run().unwrap().into_token_ids()
+            ),
+            (want_a_r_u, want_a_r_ids.clone())
+        );
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 6);
+
         // Alternate back to Think on tok_a to rule out a single-slot last-stub cache.
         assert_eq!(run(&tok_a, true, true), (want_a_t_u, want_a_t_ids.clone()));
         assert_eq!(pending_stub_encode_calls() - e0, 2);
-        assert_eq!(pending_stub_cache_reads() - r0, 5);
+        assert_eq!(pending_stub_cache_reads() - r0, 7);
 
         // Empty pending range bypasses the stub cache and hits `encode_segments`'s empty check.
         let r_ng = pending_stub_cache_reads();
