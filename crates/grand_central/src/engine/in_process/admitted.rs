@@ -18,6 +18,7 @@ use super::{
     made::{first_ask, Made},
     pair::PairLists,
     request::PlaceRequest,
+    short_eq::eq as str_eq,
     tickets::{Rooms, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
@@ -26,8 +27,8 @@ use crate::{
         decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
         framework::{
             admission::{
-                AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts, DECODES,
-                ENCODERS, FIRST,
+                self, AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, Verdicts,
+                DECODES, ENCODERS, FIRST,
             },
             limits::{self, Charged, Held, Limit, NoRoom},
             ADMISSIONS,
@@ -35,7 +36,7 @@ use crate::{
         view::{Phase, RequestFacts, WireModes},
         HeldDecision,
     },
-    tracking::lease::{Said, Side},
+    tracking::lease::Said,
 };
 
 /// `None` where no binding of the model names an admission that is on.
@@ -111,9 +112,29 @@ impl PoolMembers {
         loads: Option<&LoadSnapshot>,
         now: Instant,
     ) -> Option<(&Arc<LoadLimits>, bool)> {
+        let (named, word) = match self.load_limits.get(pool)?.get() {
+            Some(found) => found,
+            None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
+        };
+        let (load_limits, every) = word.as_ref().filter(|_| str_eq(named, model))?;
+        Some((load_limits, *every))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_limits_first(
+        &self,
+        own: Loaded<'_, '_>,
+        (model, phase): (&str, Phase),
+        pool: usize,
+        loads: Option<&LoadSnapshot>,
+        now: Instant,
+    ) -> Option<&(Box<str>, LoadLimitsWord)> {
+        let mut drops = admission::DeferredDrops::default();
         let mut reopened = false;
         let mut find = || {
-            let (found, woke) = self.load_limits_found(own, (model, phase), pool, loads, now);
+            let (found, woke) =
+                self.load_limits_found(own, (model, phase), pool, loads, now, &mut drops);
             reopened = woke;
             // An empty list may return before the lookup, so its answer is not kept.
             if !self.workers.is_empty() {
@@ -121,15 +142,15 @@ impl PoolMembers {
             }
             found
         };
-        let (named, word) = self
+        let entry = self
             .load_limits
             .get(pool)?
             .get_or_init(|| (model.into(), find()));
         if reopened {
             own.object.tickets.reported(own.document, now);
         }
-        let (load_limits, every) = word.as_ref().filter(|_| **named == *model)?;
-        Some((load_limits, *every))
+        drop(drops);
+        Some(entry)
     }
 
     fn load_limits_found(
@@ -139,6 +160,7 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
+        drops: &mut admission::DeferredDrops,
     ) -> (LoadLimitsWord, bool) {
         let spec = &own.document.spec;
         let engine = spec.engine();
@@ -158,8 +180,8 @@ impl PoolMembers {
         let records = self.records(spec, &own.clock);
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
-        let reopened = admitted.staffed(&load_limits, pool, list, loads, &own.clock, now);
-        (Some((load_limits, every)), reopened)
+        let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
+        (Some((load_limits, every)), woke)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -255,6 +277,7 @@ impl<'d> Loaded<'_, 'd> {
         pools: &[&'m PoolMembers],
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
+        first: bool,
     ) -> Option<Verdicts<'m>> {
         let spec = &self.document.spec;
         if spec.engine().seat_flags() & ADMISSIONS == 0
@@ -265,7 +288,12 @@ impl<'d> Loaded<'_, 'd> {
         let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
         let reserved = facts.attempt == 0 && self.reserved(limits.number());
         let band = (!reserved).then_some(facts.priority);
-        Some(admitted.verdicts(limits, band))
+        let shut = first
+            && facts.attempt == 0
+            && !limits.scheduled()
+            && limits.before_count()
+            && !limits.open();
+        Some(admitted.verdicts(limits, band).shut(shut))
     }
 
     fn worker_limits<'m>(
@@ -915,12 +943,13 @@ impl InProcess {
         }
     }
 
-    pub(super) fn admitted_swept(&self, now: Instant) {
+    pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.swept(&self.clock, now);
+            return admitted.swept(&self.clock, now);
         }
+        admission::DeferredDrops::default()
     }
 
     /// Call once ahead of the first request and at each change of the count. The engine states the
@@ -956,6 +985,15 @@ impl InProcess {
         if admitted.is_some_and(|admitted| admitted.takes_owed()) {
             self.woken(document);
         }
+        if admitted.is_some() && document.applied != self.applied.load(Acquire) {
+            self.wake_in_force();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_in_force(&self) {
+        (self.in_flight_wake.0)();
     }
 
     /// A release, a prefill ending before decode, or a dispatch that revises a
@@ -966,8 +1004,9 @@ impl InProcess {
         self.told_of(sends, sends, held, said);
         let frees = match said {
             Said::Released(..) => true,
-            Said::Completed(ended) => ended.side == Side::Prefill,
-            Said::Dispatched(..) => sends.admitted().is_some_and(|admitted| admitted.holds()),
+            Said::Completed(_) | Said::Dispatched(..) => {
+                sends.admitted().is_some_and(|admitted| admitted.holds())
+            }
         };
         if frees {
             self.wake_owed(document);
@@ -980,7 +1019,14 @@ impl InProcess {
     #[inline(never)]
     fn woken(&self, document: &InForce) {
         let now = tokio::time::Instant::now().into_std();
-        self.tickets.reported(document, now);
+        self.tickets.woken(document, now);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
+        let now = tokio::time::Instant::now().into_std();
+        self.tickets.wake_one((room, model), document, now);
     }
 }
 

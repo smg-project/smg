@@ -21,7 +21,8 @@ use crate::{
         rgb_runs::{self, RgbSplitter},
         transforms::{
             buffer_over_decoder_limit, pil_to_filter, resize_bicubic_torch_aa_rgb,
-            resize_rgb_bytes, rgb_bytes, round_half_to_even, TransformError, TENSOR_PIXEL_BYTES,
+            resize_rgb_bytes, rgb_bytes, round_half_to_even, ClipBicubic, TransformError,
+            TENSOR_PIXEL_BYTES,
         },
     },
 };
@@ -63,6 +64,9 @@ struct Patches {
 
 trait RgbSource {
     fn dimensions(&self) -> (u32, u32);
+    fn is_valid_rgb(&self) -> bool {
+        true
+    }
     fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError>;
 }
 
@@ -80,6 +84,10 @@ impl RgbSource for DynamicImage {
 impl RgbSource for RgbFrameRef<'_> {
     fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn is_valid_rgb(&self) -> bool {
+        checked_rgb_len(self.width as usize, self.height as usize) == Some(self.data.len())
     }
 
     fn rgb(&self) -> Result<Cow<'_, [u8]>, TransformError> {
@@ -437,6 +445,78 @@ impl Pixels {
     }
 }
 
+/// Whether `frames` may share one clip resize kernel: at least two frames,
+/// every frame matching the first's dimensions and valid RGB byte length.
+fn can_share_clip_kernels<F: RgbSource>(frames: &[F]) -> bool {
+    let Some(first) = frames.first() else {
+        return false;
+    };
+    if frames.len() <= 1 {
+        return false;
+    }
+    let size = first.dimensions();
+    frames
+        .iter()
+        .all(|frame| frame.dimensions() == size && frame.is_valid_rgb())
+}
+
+/// Shared bicubic kernels checked against both source and target sizes.
+struct ClipResize {
+    kernels: ClipBicubic,
+    target: (usize, usize),
+}
+
+impl ClipResize {
+    fn new(
+        frames: usize,
+        source: (u32, u32),
+        target: (usize, usize),
+        do_resize: bool,
+        filter: FilterType,
+    ) -> Option<Self> {
+        if !do_resize
+            || filter != FilterType::CatmullRom
+            || (source.0 as usize, source.1 as usize) == target
+        {
+            return None;
+        }
+        let target_u32 = (u32::try_from(target.0).ok()?, u32::try_from(target.1).ok()?);
+        let kernels = ClipBicubic::torch_aa(frames, source, target_u32)?;
+        Some(Self { kernels, target })
+    }
+
+    fn resize(
+        &self,
+        source_w: u32,
+        source_h: u32,
+        target: (usize, usize),
+        raw: &[u8],
+    ) -> Option<Vec<u8>> {
+        if target != self.target {
+            return None;
+        }
+        self.kernels.resize(source_w, source_h, raw)
+    }
+}
+
+/// `raw`, a `source` (width, height) frame, resized to `content` (height,
+/// width) by the one-off kernel of `filter`.
+#[inline(always)]
+fn resize_one_off(
+    raw: &[u8],
+    (source_w, source_h): (u32, u32),
+    (content_h, content_w): (usize, usize),
+    filter: FilterType,
+) -> Result<Vec<u8>, TransformError> {
+    let (out_w, out_h) = (content_w as u32, content_h as u32);
+    let resized = if filter == FilterType::CatmullRom {
+        resize_bicubic_torch_aa_rgb(raw, source_w, source_h, out_w, out_h)?
+    } else {
+        resize_rgb_bytes(raw, source_w, source_h, out_w, out_h, filter)?
+    };
+    Ok(resized.into_raw())
+}
+
 /// One frame's content as the reference lays it out before its zero padding:
 /// the frame resized to the content size. The reference image and video
 /// processors resize with the torchvision antialiased kernel on the bytes
@@ -455,37 +535,56 @@ fn prepare<'a, F: RgbSource>(
     if !do_resize || (source_w as usize, source_h as usize) == (content_w, content_h) {
         return Ok(raw);
     }
-    let resized = if filter == FilterType::CatmullRom {
-        resize_bicubic_torch_aa_rgb(
-            raw.as_ref(),
-            source_w,
-            source_h,
-            content_w as u32,
-            content_h as u32,
-        )?
-    } else {
-        resize_rgb_bytes(
-            raw.as_ref(),
-            source_w,
-            source_h,
-            content_w as u32,
-            content_h as u32,
-            filter,
-        )?
-    };
-    Ok(Cow::Owned(resized.into_raw()))
+    resize_one_off(&raw, (source_w, source_h), geometry.content, filter).map(Cow::Owned)
 }
 
-/// Append resized RGB frames to `values` as merged patch rows with temporal
-/// padding; a `values` with no allocation yet takes a pooled buffer first.
-/// After an error `values` holds a partial append.
-fn encode<F: RgbSource>(
+/// [`prepare`] reusing `shared` bicubic kernels across frames of a clip, building
+/// `shared` lazily only after `frame.rgb()` validates the first frame's bytes.
+fn prepare_shared<'a, F: RgbSource>(
+    frame: &'a F,
+    geometry: Geometry,
+    filter: FilterType,
+    do_resize: bool,
+    frames_len: usize,
+    init_shared: &mut bool,
+    shared: &mut Option<ClipResize>,
+) -> Result<Cow<'a, [u8]>, TransformError> {
+    let (source_w, source_h) = frame.dimensions();
+    let raw = frame.rgb()?;
+    let (content_h, content_w) = geometry.content;
+    if !do_resize || (source_w as usize, source_h as usize) == (content_w, content_h) {
+        return Ok(raw);
+    }
+    if *init_shared {
+        *init_shared = false;
+        *shared = ClipResize::new(
+            frames_len,
+            (source_w, source_h),
+            (content_w, content_h),
+            do_resize,
+            filter,
+        );
+    }
+    if let Some(bytes) = shared
+        .as_ref()
+        .and_then(|kernels| kernels.resize(source_w, source_h, (content_w, content_h), &raw))
+    {
+        return Ok(Cow::Owned(bytes));
+    }
+    resize_one_off(&raw, (source_w, source_h), geometry.content, filter).map(Cow::Owned)
+}
+
+/// Append resized RGB frames to `values` as merged patch rows with temporal padding; an
+/// unallocated `values` takes a pooled buffer first, and errors leave a partial append. On the
+/// video path with an empty `values`, replaces `values` with an unfilled `buffer_pool::try_take`
+/// (dropping prior capacity), overwrites every byte before `Ok`, and clears `values` on `Err` so
+/// no stale pooled bytes stay reachable.
+fn encode<const IS_VIDEO: bool, F: RgbSource>(
     frames: &[F],
     budget_frames: usize,
     params: Params,
     pixels: &Pixels,
     values: &mut Vec<u8>,
-    is_video: bool,
 ) -> Result<Patches, TransformError> {
     let first = frames.first().ok_or(TransformError::EmptyBatch)?;
     let source_size = first.dimensions();
@@ -496,7 +595,7 @@ fn encode<F: RgbSource>(
     let geometry = params.input_geometry(
         do_resize,
         budget_frames,
-        is_video,
+        IS_VIDEO,
         source_size.1 as usize,
         source_size.0 as usize,
     )?;
@@ -510,7 +609,7 @@ fn encode<F: RgbSource>(
         "GLM features",
     )?;
     let expected = product(&[count, features], "GLM patch output size")?;
-    if is_video {
+    if IS_VIDEO {
         reserve_video_buffer(VideoBuffer::OutputElements(expected))?;
         if do_resize && (content_w, content_h) != (source_size.0 as usize, source_size.1 as usize) {
             let resized_bytes = product(
@@ -522,30 +621,69 @@ fn encode<F: RgbSource>(
     }
     let refused =
         |error| TransformError::ReserveRefused(format!("cannot reserve GLM patch output: {error}"));
-    if values.capacity() == 0 {
-        *values = buffer_pool::take_empty(expected).map_err(refused)?;
-    }
-    values.try_reserve_exact(expected).map_err(refused)?;
-    // Write bounded row slices rather than growing the Vec for each pixel.
     let written = values.len();
-    values.resize(written + expected, 0);
-    let mut remaining = &mut values[written..];
+    let unfilled = IS_VIDEO && written == 0;
+    if unfilled {
+        // Every sub-patch is written whole below (partial edge sub-patches
+        // zeroed first), so a pooled take skips zero-filling the whole clip.
+        *values = buffer_pool::try_take(expected).map_err(refused)?;
+    } else {
+        if values.capacity() == 0 {
+            *values = buffer_pool::take_empty(expected).map_err(refused)?;
+        }
+        values.try_reserve_exact(expected).map_err(refused)?;
+        // Write bounded row slices rather than growing the Vec for each pixel.
+        values.resize(written + expected, 0);
+    }
     let norm = pixels.norm;
     let filter = pixels.filter;
+    let mut init_shared = IS_VIDEO && can_share_clip_kernels(frames);
+    let mut shared: Option<ClipResize> = None;
     let merged_patch = params.merge * params.patch;
     let splitter = RgbSplitter::detect();
+    let short_rows = IS_VIDEO && splits_short_rows(params.patch);
+    let whole_rows = IS_VIDEO && params.patch >= rgb_runs::WHOLE_RUN;
     // One channel of a patch holds its plane once per frame of the temporal patch.
     let plane = params.patch * params.patch;
     let channel = params.temporal * plane;
 
+    let mut remaining = &mut values[written..];
     for temporal_index in 0..grid_t {
         let start = temporal_index * params.temporal;
         let end = (start + params.temporal).min(frames.len());
-        let prepared = frames[start..end]
+        let prepared = match frames[start..end]
             .iter()
-            .map(|frame| prepare(frame, geometry, filter, do_resize))
-            .collect::<Result<Vec<_>, _>>()?;
-        TransformError::if_empty(&prepared)?;
+            .map(|frame| {
+                if IS_VIDEO {
+                    prepare_shared(
+                        frame,
+                        geometry,
+                        filter,
+                        do_resize,
+                        frames.len(),
+                        &mut init_shared,
+                        &mut shared,
+                    )
+                } else {
+                    prepare(frame, geometry, filter, do_resize)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if unfilled {
+                    values.clear();
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = TransformError::if_empty(&prepared) {
+            if unfilled {
+                values.clear();
+            }
+            return Err(error);
+        }
         for patch_row in 0..grid_h / params.merge {
             for patch_col in 0..grid_w / params.merge {
                 let (y0, x0) = (patch_row * merged_patch, patch_col * merged_patch);
@@ -553,24 +691,57 @@ fn encode<F: RgbSource>(
                     for merge_w in 0..params.merge {
                         let (patch, rest) = remaining.split_at_mut(3 * channel);
                         remaining = rest;
-                        let (red, rest) = patch.split_at_mut(channel);
-                        let (green, blue) = rest.split_at_mut(channel);
-                        // The canvas past the content is zero bytes, which
-                        // `values` holds there already.
                         let top = y0 + merge_h * params.patch;
                         let left = (x0 + merge_w * params.patch).min(content_w);
                         let run = (content_w - left).min(params.patch);
                         let rows = content_h.saturating_sub(top).min(params.patch);
-                        for (temporal, raw) in prepared.iter().enumerate() {
-                            for patch_y in 0..rows {
-                                let row = ((top + patch_y) * content_w + left) * 3;
-                                let at = temporal * plane + patch_y * params.patch;
-                                splitter.split(
-                                    &raw[row..row + run * 3],
-                                    &mut red[at..at + run],
-                                    &mut green[at..at + run],
-                                    &mut blue[at..at + run],
+                        let full = run == params.patch && rows == params.patch;
+                        if unfilled && !full {
+                            // Partial edge sub-patches clear canvas padding before splitting.
+                            patch.fill(0);
+                        }
+                        let (red, rest) = patch.split_at_mut(channel);
+                        let (green, blue) = rest.split_at_mut(channel);
+                        // Two arms choose the splitter once per sub-patch,
+                        // outside the frame loop.
+                        if full && short_rows {
+                            let first = (top * content_w + left) * 3;
+                            for (temporal, raw) in prepared.iter().enumerate() {
+                                let at = temporal * plane;
+                                splitter.split_rows_short(
+                                    &raw[first..],
+                                    content_w,
+                                    &mut red[at..at + plane],
+                                    &mut green[at..at + plane],
+                                    &mut blue[at..at + plane],
+                                    params.patch,
                                 );
+                            }
+                        } else if full && whole_rows {
+                            let first = (top * content_w + left) * 3;
+                            for (temporal, raw) in prepared.iter().enumerate() {
+                                let at = temporal * plane;
+                                splitter.split_rows(
+                                    &raw[first..],
+                                    content_w,
+                                    &mut red[at..at + plane],
+                                    &mut green[at..at + plane],
+                                    &mut blue[at..at + plane],
+                                    params.patch,
+                                );
+                            }
+                        } else {
+                            for (temporal, raw) in prepared.iter().enumerate() {
+                                for patch_y in 0..rows {
+                                    let row = ((top + patch_y) * content_w + left) * 3;
+                                    let at = temporal * plane + patch_y * params.patch;
+                                    splitter.split(
+                                        &raw[row..row + run * 3],
+                                        &mut red[at..at + run],
+                                        &mut green[at..at + run],
+                                        &mut blue[at..at + run],
+                                    );
+                                }
                             }
                         }
                         // A frame past the clip's end repeats the last one.
@@ -951,7 +1122,7 @@ fn preprocess_video_frames<F: RgbSource>(
         .ok_or(TransformError::EmptyBatch)?
         .dimensions();
     let mut values = Vec::new();
-    let patches = encode(frames, frames.len(), params, pixels, &mut values, true)?;
+    let patches = encode::<true, _>(frames, frames.len(), params, pixels, &mut values)?;
     let fps = clip.sample_fps;
     if !fps.is_finite() || fps <= 0.0 {
         return Err(shape(format!("GLM video fps must be positive, got {fps}")));
@@ -1041,15 +1212,24 @@ impl ImageOutputs {
     }
 }
 
+/// Expected byte length of an interleaved RGB frame, or `None` on overflow.
+fn checked_rgb_len(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height)?.checked_mul(3)
+}
+
 fn rgb_len(width: usize, height: usize) -> Result<usize, TransformError> {
-    product(&[width, height, 3], "GLM RGB byte length")
+    checked_rgb_len(width, height).ok_or_else(|| overflow_error("GLM RGB byte length"))
 }
 
 fn product(values: &[usize], label: &str) -> Result<usize, TransformError> {
     values
         .iter()
         .try_fold(1usize, |total, value| total.checked_mul(*value))
-        .ok_or_else(|| shape(format!("{label} overflow")))
+        .ok_or_else(|| overflow_error(label))
+}
+
+fn overflow_error(label: &str) -> TransformError {
+    shape(format!("{label} overflow"))
 }
 
 fn validate_rgb(width: usize, height: usize, actual: usize) -> Result<(), TransformError> {
@@ -1255,13 +1435,12 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         })?;
         let mut outputs = ImageOutputs::with_capacity(images.len());
         for image in images {
-            let patches = encode(
+            let patches = encode::<false, _>(
                 std::slice::from_ref(*image),
                 params.temporal,
                 params,
                 &self.pixels,
                 &mut values,
-                false,
             )?;
             outputs.push(patches.grid, patches.count, patches.tokens);
         }
@@ -2021,19 +2200,45 @@ mod tests {
                 .into_bytes_as(EncoderDtype::Uint8)
                 .unwrap()
         };
-        let reused = |pool: &'static BufferPool, run: &dyn Fn() -> Vec<u8>| {
+        let reused = |label: &str, pool: &'static BufferPool, run: &dyn Fn() -> Vec<u8>| {
             buffer_pool::with_pool(pool, || {
                 let first = run();
                 assert_eq!(
                     pool.held(),
-                    buffer_pool::allocation_capacity(first.len()),
-                    "the patch buffer went back to its class"
+                    0,
+                    "{label}: the moved patch buffer is owned by caller"
                 );
-                assert!(run() == first, "the bytes differ on the reused buffer");
+                let address = first.as_ptr();
+                let reference = first.clone();
+                buffer_pool::recycle(first);
+                let expected = buffer_pool::allocation_capacity(reference.len());
+                assert_eq!(
+                    pool.held(),
+                    expected,
+                    "{label}: the patch buffer went back to its class"
+                );
+                let second = run();
+                assert_eq!(
+                    second.as_ptr(),
+                    address,
+                    "{label}: the second run took the first run's buffer"
+                );
+                assert!(
+                    second == reference,
+                    "{label}: the bytes differ on the reused buffer"
+                );
+                buffer_pool::recycle(second);
+                assert_eq!(
+                    pool.held(),
+                    expected,
+                    "{label}: second patch buffer returned to its class"
+                );
             });
         };
-        reused(&BATCH, &|| bytes(image.preprocess(&[&frame])));
-        reused(&CLIP, &|| bytes(video.preprocess_video(&frames, &clip)));
+        reused("batch", &BATCH, &|| bytes(image.preprocess(&[&frame])));
+        reused("clip", &CLIP, &|| {
+            bytes(video.preprocess_video(&frames, &clip))
+        });
     }
 
     #[test]
@@ -2118,7 +2323,7 @@ mod tests {
                     })
                     .collect();
                 let mut values = vec![0xAA];
-                encode(&clip, count, params, &pixels, &mut values, true).unwrap();
+                encode::<true, _>(&clip, count, params, &pixels, &mut values).unwrap();
 
                 let (patch, merged) = (params.patch, params.merge * params.patch);
                 let mut expected = vec![0xAA];
@@ -2929,5 +3134,338 @@ mod tests {
             "mixed batch must take twin road only for the two under-bound pictures"
         );
         assert_eq!(got_mixed, want_mixed);
+    }
+
+    /// Unfilled pooled video buffers reuse recycled storage on unresized and resized clips
+    /// across 1, 2, 3, and 33 frames, leave no pattern byte, and clear on mid-clip errors.
+    #[test]
+    fn video_unfilled_buffer_leaves_no_pattern_byte_and_clears_on_error() {
+        use crate::{
+            buffer_pool::{self, BufferPool, SENTINEL},
+            encoder_inputs::EncoderInputView,
+        };
+
+        static POOL: BufferPool = BufferPool::new();
+        const PATTERN: u8 = 0x5A;
+        let clip = VideoClipOptions::sampled_at(2.0);
+        let proc =
+            Glm53FlashProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+                .unwrap();
+        let params = proc.params_for(Modality::Video).unwrap();
+
+        let check_case = |p: &Glm53FlashProcessor,
+                          w: usize,
+                          h: usize,
+                          nf: usize,
+                          require_pooled: bool,
+                          require_resized: bool| {
+            let pp = p.params_for(Modality::Video).unwrap();
+            // Keep source pixels distinct from both `PATTERN` and `SENTINEL`.
+            let stride = w * h * 3;
+            let raw: Vec<u8> = (0..stride + nf * 19)
+                .map(|i| ((i * 37 + 11) % 64) as u8)
+                .collect();
+            let frames: Vec<RgbFrameRef<'_>> = (0..nf)
+                .map(|k| RgbFrameRef {
+                    width: w as u32,
+                    height: h as u32,
+                    data: &raw[k * 19..k * 19 + stride],
+                })
+                .collect();
+            let geom = pp.input_geometry(true, nf, true, h, w).unwrap();
+            if require_resized {
+                assert_ne!(geom.content, (h, w), "{w}x{h} nf={nf} must resize");
+                assert_ne!(geom.content, geom.target, "{w}x{h} nf={nf} must pad edges");
+            }
+            let (gh, gw) = pp.patch_grid(geom);
+            let expected = nf.div_ceil(pp.temporal) * gh * gw * pp.features();
+            let mut poisoned_ptr = std::ptr::null();
+            if require_pooled || expected >= buffer_pool::SMALLEST {
+                assert!(
+                    expected >= buffer_pool::SMALLEST,
+                    "{w}x{h} nf={nf} expected={expected} below pool minimum"
+                );
+                let cap = buffer_pool::allocation_capacity(expected);
+                let poisoned = vec![PATTERN; cap];
+                poisoned_ptr = poisoned.as_ptr();
+                POOL.recycle(poisoned);
+            }
+
+            let out =
+                buffer_pool::with_pool(&POOL, || p.preprocess_video_rgb(&frames, &clip).unwrap());
+            let out_ptr = match out.encoder_input.view() {
+                EncoderInputView::U8 { patches, .. } => patches.as_slice().unwrap().as_ptr(),
+                _ => panic!("expected U8 encoder input"),
+            };
+            if !poisoned_ptr.is_null() {
+                assert_eq!(
+                    out_ptr, poisoned_ptr,
+                    "pooled video take must reuse recycled poisoned buffer at {w}x{h} nf={nf}"
+                );
+            }
+            let got = out.encoder_input.write_as(EncoderDtype::Uint8);
+            assert_eq!(got.len(), expected, "{w}x{h} nf={nf}");
+            assert!(
+                !got.contains(&PATTERN) && !got.contains(&SENTINEL),
+                "unwritten pattern/sentinel byte leaked at {w}x{h} nf={nf}"
+            );
+            // Compare against an independent zero-initialized non-video reference encode.
+            let mut ref_vals = vec![0u8; 1];
+            encode::<false, _>(&frames, nf, pp, &p.pixels, &mut ref_vals).unwrap();
+            assert_eq!(got, &ref_vals[1..], "byte mismatch at {w}x{h} nf={nf}");
+        };
+
+        for nf in [1usize, 2, 3, 33] {
+            check_case(&proc, 255, 197, nf, true, false);
+            check_case(&proc, 33, 31, nf, nf == 33, false);
+        }
+
+        // Budget-forced downscale through ClipResize into a pooled class with edge padding.
+        let resized_cfg =
+            PreProcessorConfig::from_json(r#"{"do_resize":true,"max_video_tokens":200}"#).unwrap();
+        let resized_proc =
+            Glm53FlashProcessor::from_config_for(&resized_cfg, Modality::Video).unwrap();
+        for nf in [2usize, 3] {
+            check_case(&resized_proc, 641, 473, nf, true, true);
+        }
+
+        // A mid-clip error after frame group 0 clears the unfilled buffer before returning Err.
+        let good = vec![17u8; 28 * 28 * 3];
+        let bad = vec![17u8; 28 * 28 * 3 - 3];
+        let frames = [
+            RgbFrameRef {
+                width: 28,
+                height: 28,
+                data: &good,
+            },
+            RgbFrameRef {
+                width: 28,
+                height: 28,
+                data: &good,
+            },
+            RgbFrameRef {
+                width: 28,
+                height: 28,
+                data: &bad,
+            },
+        ];
+        let mut values = Vec::new();
+        let err = encode::<true, _>(&frames, 3, params, &proc.pixels, &mut values);
+        assert!(err.is_err());
+        assert!(values.is_empty(), "mid-clip error left stale bytes exposed");
+    }
+
+    /// Shared bicubic kernels decline mismatched source/target sizes and non-bicubic filters,
+    /// and match one-off resizing across multi-size resized clips.
+    #[test]
+    fn video_shared_bicubic_declines_wrong_sizes_and_matches_reference() {
+        assert!(ClipResize::new(4, (64, 64), (28, 28), true, FilterType::Triangle).is_none());
+        assert!(ClipResize::new(4, (64, 64), (28, 28), false, FilterType::CatmullRom).is_none());
+        let kernels = ClipResize::new(4, (64, 64), (28, 28), true, FilterType::CatmullRom);
+        #[cfg(target_arch = "x86_64")]
+        assert!(kernels.is_some());
+
+        if let Some(kernels) = kernels {
+            let mut shared = Some(kernels);
+            let mut init = false;
+            // Mismatched target size must fall back to one-off resize instead of reusing (28, 28).
+            let img64 = crate::test_support::lcg_rgb_image(64, 64, 7);
+            let geom_other_dst = Geometry {
+                target: (56, 56),
+                content: (56, 56),
+            };
+            let got_dst = prepare_shared(
+                &img64,
+                geom_other_dst,
+                FilterType::CatmullRom,
+                true,
+                4,
+                &mut init,
+                &mut shared,
+            )
+            .unwrap();
+            let want_dst = prepare(&img64, geom_other_dst, FilterType::CatmullRom, true).unwrap();
+            assert_eq!(got_dst.len(), 56 * 56 * 3);
+            assert_eq!(got_dst.as_ref(), want_dst.as_ref());
+
+            // Mismatched source size must fall back instead of reusing (64, 64) kernels.
+            let img56 = crate::test_support::lcg_rgb_image(56, 56, 13);
+            let geom_dst28 = Geometry {
+                target: (28, 28),
+                content: (28, 28),
+            };
+            let got_src = prepare_shared(
+                &img56,
+                geom_dst28,
+                FilterType::CatmullRom,
+                true,
+                4,
+                &mut init,
+                &mut shared,
+            )
+            .unwrap();
+            let want_src = prepare(&img56, geom_dst28, FilterType::CatmullRom, true).unwrap();
+            assert_eq!(got_src.as_ref(), want_src.as_ref());
+        }
+
+        // Two resized clips of different sizes and a bilinear resized clip match one-off encode.
+        for (resampling, seed) in [(3u32, 19u32), (2u32, 29u32)] {
+            let cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":true,"resampling":{resampling},"patch_size":14,"merge_size":2,
+                "temporal_patch_size":2,"patch_expand_factor":1,"min_video_tokens":4,"max_video_tokens":8}}"#
+            ))
+            .unwrap();
+            let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Video).unwrap();
+            let params = proc.params_for(Modality::Video).unwrap();
+            let clip = VideoClipOptions::sampled_at(2.0);
+            for (w, h) in [(120u32, 80u32), (96u32, 64u32)] {
+                let imgs: Vec<DynamicImage> = (0..4)
+                    .map(|k| crate::test_support::lcg_rgb_image(w, h, seed + k))
+                    .collect();
+                let got = proc
+                    .preprocess_video(&imgs, &clip)
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::Uint8);
+                let mut want = vec![0u8; 1];
+                encode::<false, _>(&imgs, imgs.len(), params, &proc.pixels, &mut want).unwrap();
+                assert_eq!(got, &want[1..], "resampling={resampling} {w}x{h}");
+            }
+        }
+    }
+
+    /// Video full sub-patches take `split_rows_short` at patch 14 and `split_rows` at patch 16.
+    #[test]
+    fn video_full_subpatches_take_row_splitters() {
+        use crate::vision::rgb_runs::split_counts;
+
+        let clip = VideoClipOptions::sampled_at(2.0);
+        for (patch, expect_short, expect_whole) in [(14usize, true, false), (16, false, true)] {
+            let cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":false,"patch_size":{patch},"merge_size":2,
+                "temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}}"#
+            ))
+            .unwrap();
+            let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Video).unwrap();
+            let side = (4 * patch) as u32;
+            let imgs = [
+                crate::test_support::lcg_rgb_image(side, side, 3),
+                crate::test_support::lcg_rgb_image(side, side, 5),
+            ];
+            let before = split_counts();
+            let got = proc
+                .preprocess_video(&imgs, &clip)
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Uint8);
+            let after = split_counts();
+            assert_eq!(after.short > before.short, expect_short, "patch {patch}");
+            assert_eq!(after.whole > before.whole, expect_whole, "patch {patch}");
+            let mut want = vec![0u8; 1];
+            let params = proc.params_for(Modality::Video).unwrap();
+            encode::<false, _>(&imgs, 2, params, &proc.pixels, &mut want).unwrap();
+            assert_eq!(got, &want[1..], "patch {patch} bytes");
+        }
+    }
+
+    /// Pure kernel-share gate requires at least two uniform, valid-length frames.
+    #[test]
+    fn can_share_clip_kernels_requires_multiple_uniform_valid_frames() {
+        let good = vec![7u8; 64 * 48 * 3];
+        let short = vec![7u8; 64 * 48 * 3 - 3];
+        let long = vec![7u8; 64 * 48 * 3 + 3];
+        let other = vec![7u8; 32 * 48 * 3];
+        let f_good = RgbFrameRef {
+            width: 64,
+            height: 48,
+            data: &good,
+        };
+        let f_empty = RgbFrameRef {
+            width: 64,
+            height: 48,
+            data: &[],
+        };
+        let f_short = RgbFrameRef {
+            width: 64,
+            height: 48,
+            data: &short,
+        };
+        let f_long = RgbFrameRef {
+            width: 64,
+            height: 48,
+            data: &long,
+        };
+        let f_ragged = RgbFrameRef {
+            width: 32,
+            height: 48,
+            data: &other,
+        };
+
+        assert!(!can_share_clip_kernels::<RgbFrameRef<'_>>(&[]));
+        assert!(!can_share_clip_kernels(&[f_good]));
+        assert!(can_share_clip_kernels(&[f_good, f_good]));
+        assert!(can_share_clip_kernels(&[f_good, f_good, f_good]));
+        assert!(!can_share_clip_kernels(&[f_good, f_empty]));
+        assert!(!can_share_clip_kernels(&[f_good, f_short]));
+        assert!(!can_share_clip_kernels(&[f_good, f_long]));
+        assert!(!can_share_clip_kernels(&[f_good, f_good, f_empty]));
+        assert!(!can_share_clip_kernels(&[f_good, f_good, f_good, f_short]));
+        assert!(!can_share_clip_kernels(&[f_good, f_ragged]));
+
+        let img_a = crate::test_support::lcg_rgb_image(64, 48, 1);
+        let img_b = crate::test_support::lcg_rgb_image(32, 48, 2);
+        assert!(!can_share_clip_kernels(std::slice::from_ref(&img_a)));
+        assert!(can_share_clip_kernels(&[img_a.clone(), img_a.clone()]));
+        assert!(!can_share_clip_kernels(&[img_a, img_b]));
+    }
+
+    /// `RgbFrameRef::is_valid_rgb` and `checked_rgb_len` agree with `validate_rgb` on every shape.
+    #[test]
+    fn is_valid_rgb_agrees_with_validate_rgb_across_grid() {
+        let scratch = vec![0u8; 64 * 48 * 3 + 3];
+        for (width, height) in [
+            (0_u32, 0_u32),
+            (0, 64),
+            (64, 0),
+            (1, 1),
+            (7, 5),
+            (64, 48),
+            (200_000, 200_000),
+            (u32::MAX, 1),
+            (u32::MAX, u32::MAX),
+        ] {
+            let (w, h) = (width as usize, height as usize);
+            let expected = checked_rgb_len(w, h);
+            assert_eq!(expected, rgb_len(w, h).ok(), "{width}x{height}");
+            for actual in [
+                0,
+                1,
+                3,
+                expected.map_or(7, |n| n.saturating_sub(1)),
+                expected.unwrap_or(12),
+                expected.map_or(usize::MAX, |n| n.saturating_add(1)),
+            ] {
+                let want = validate_rgb(w, h, actual).is_ok();
+                assert_eq!(
+                    expected == Some(actual),
+                    want,
+                    "{width}x{height} actual={actual}"
+                );
+                if actual <= scratch.len() {
+                    let frame = RgbFrameRef {
+                        width,
+                        height,
+                        data: &scratch[..actual],
+                    };
+                    assert_eq!(
+                        frame.is_valid_rgb(),
+                        want,
+                        "frame {width}x{height} len={actual}"
+                    );
+                }
+            }
+        }
+        assert_eq!(checked_rgb_len(usize::MAX, 1), None);
+        assert!(validate_rgb(usize::MAX, 1, 0).is_err());
     }
 }

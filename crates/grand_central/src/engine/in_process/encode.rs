@@ -17,7 +17,7 @@ use self::decision::{
 };
 use super::{
     hold::Step,
-    made::Made,
+    made::{AskFlags, Made},
     overlap,
     pair::{
         listed, said_apart, sides_under, stamp, tried_engines, unanswered, undecided, Buffers,
@@ -25,8 +25,7 @@ use super::{
     },
     signals, single, InProcess, LendsLists, Loaded, PoolMembers, WorkerLists,
 };
-// The maker's trait is named by the one type the crate's own test program hands its makers through.
-#[cfg(any(doc, test))]
+#[cfg(test)]
 use crate::engine::decision_engine::RequestMaker;
 use crate::engine::{
     affinity_feed::Feed,
@@ -159,7 +158,7 @@ impl EncodeLists<'_> {
             |_| true,
             SessionCountedUnder::default,
             None,
-            false,
+            AskFlags::NONE,
             NoStep,
             &mut decision,
         );
@@ -215,7 +214,7 @@ impl EncodeLists<'_> {
             |_| true,
             SessionCountedUnder::default,
             None,
-            false,
+            AskFlags::NONE,
             stepped,
             &mut decision,
         );
@@ -325,7 +324,7 @@ impl EncodeLists<'_> {
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
         mut room: Option<Room<'_, '_>>,
-        passed: bool,
+        flags: AskFlags,
         mut stepped: impl PairStep,
         into: &mut Decision,
     ) {
@@ -335,7 +334,7 @@ impl EncodeLists<'_> {
         let demanded = !request.constraints.demands.is_none();
         if left_to_its_pair(&request.constraints) {
             debug_assert!(
-                !passed,
+                flags == AskFlags::NONE,
                 "a made request states no hint, places or mask of its own"
             );
             placed.clear();
@@ -351,8 +350,8 @@ impl EncodeLists<'_> {
         };
         let encoders = encoders.unwrap_or_else(|| engine.members_of(self.encoders));
         let pools = [prefill, decode, encoders];
-        let read = || engine.worker_verdicts(&request.facts, &pools, loads, now);
-        let verdicts = (!passed).then(read).flatten();
+        let read = || engine.worker_verdicts(&request.facts, &pools, loads, now, true);
+        let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref());
         request.facts.now_micros = live.now_micros();
@@ -380,6 +379,7 @@ impl EncodeLists<'_> {
         };
         let decide = |buffers: &mut Buffers, into: &mut Decision| {
             buffers.scratch.unread(false);
+            buffers.scratch.turnless(flags.turnless());
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
@@ -563,6 +563,7 @@ impl EncodeLists<'_> {
                     part,
                     prefill_places: prefill_records.places_by_id(),
                     decode_places: decode_records.places_by_id(),
+                    classes: Some(pair.classes),
                 };
                 let encode = EncodePool {
                     encoders: rows,
@@ -655,8 +656,8 @@ impl EncodeLists<'_> {
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
                 buffers.scratch.no_whole_sides();
+                buffers.scratch.set_decode_turn(None);
                 decide(&mut buffers, into);
-                buffers.scratch.turnless([false; 2]);
             }
             // A stage asked for a decision from inside its own, on this thread: that decision takes
             // buffers of its own, and its word of a shed is kept for its call.

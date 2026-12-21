@@ -16,7 +16,7 @@ use super::{
     admitted,
     document::PairBeside,
     hold::{self, Step},
-    made::Made,
+    made::{AskFlags, Made},
     overlap, signals, single, InProcess, Loaded, PoolMembers,
 };
 pub(super) use crate::engine::framework::undecided;
@@ -31,8 +31,8 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
-            written, Apart, Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch,
-            ShedOver, UNWRITTEN_ROOM,
+            written, Apart, DecodeOrigin, Engine, FollowsBy, Issuing, PairPools, PrefillHolders,
+            Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -506,7 +506,7 @@ impl<'a> PairLists<'a> {
             counted,
             None,
             false,
-            false,
+            AskFlags::NONE,
             NoStep,
             room,
         );
@@ -554,7 +554,7 @@ impl<'a> PairLists<'a> {
             SessionCountedUnder::default,
             None,
             false,
-            false,
+            AskFlags::NONE,
             stepped,
             room,
         );
@@ -584,7 +584,7 @@ impl<'a> PairLists<'a> {
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
         unread: bool,
-        passed: bool,
+        flags: AskFlags,
         mut stepped: impl PairStep,
         room: &mut Decision,
     ) {
@@ -597,8 +597,16 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        let read = || engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now);
-        let verdicts = (!passed).then(read).flatten();
+        let read = || {
+            engine.worker_verdicts(
+                &request.facts,
+                &[prefill, decode],
+                loads,
+                now,
+                held.is_none(),
+            )
+        };
+        let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref())
             .unread(unread);
@@ -633,8 +641,9 @@ impl<'a> PairLists<'a> {
             },
         ];
         let decide = |buffers: &mut Buffers, room: &mut Decision| {
-            // Scratch retains the last decision's flag. Set it even when false.
+            // Scratch retains the last decision's flags. Set them even when false.
             buffers.scratch.unread(live.is_unread());
+            buffers.scratch.turnless(flags.turnless());
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
@@ -901,6 +910,7 @@ impl<'a> PairLists<'a> {
                     None
                 },
                 decode_places: decode_records.places_by_id(),
+                classes: Some(self.classes),
                 ..PairPools::default()
             };
             let over_columns = |scratch: &mut Scratch,
@@ -1015,9 +1025,8 @@ impl<'a> PairLists<'a> {
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
                 buffers.scratch.no_whole_sides();
+                buffers.scratch.set_decode_turn(None);
                 decide(&mut buffers, room);
-                // Clear `Turnless` before issue. An issue stage may place another request here.
-                buffers.scratch.turnless([false; 2]);
             }
             // A nested decision needs separate buffers and a separate shed result.
             Err(_) => {
@@ -1140,29 +1149,7 @@ thread_local! {
     pub(super) static BUFFERS: RefCell<Buffers> = RefCell::new(Buffers::default());
 
     static SAID_APART: Cell<Option<ShedOver>> = const { Cell::new(None) };
-}
-
-pub(super) struct Turnless(());
-
-impl Turnless {
-    pub(super) fn said(sides: [bool; 2]) -> Self {
-        Self::state(sides);
-        Self(())
-    }
-
-    fn state(sides: [bool; 2]) {
-        BUFFERS.with(|buffers| {
-            if let Ok(mut buffers) = buffers.try_borrow_mut() {
-                buffers.scratch.turnless(sides);
-            }
-        });
-    }
-}
-
-impl Drop for Turnless {
-    fn drop(&mut self) {
-        Self::state([false; 2]);
-    }
+    static SAID_APART_TURN: Cell<Option<DecodeOrigin>> = const { Cell::new(None) };
 }
 
 /// Save a nested decision's shed result before its private scratch goes away.
@@ -1170,6 +1157,7 @@ impl Drop for Turnless {
 #[inline(never)]
 pub(super) fn said_apart(scratch: &Scratch) {
     SAID_APART.set(scratch.shed_over());
+    SAID_APART_TURN.set(scratch.decode_turn());
 }
 
 /// Read only after a pair or encode saturation shed or an encode shed under the places name, before
@@ -1179,6 +1167,20 @@ pub(super) fn shed_over() -> Option<ShedOver> {
         Ok(buffers) => buffers.scratch.shed_over(),
         Err(_) => SAID_APART.get(),
     })
+}
+
+pub(super) fn decode_turn() -> Option<DecodeOrigin> {
+    BUFFERS.with(|buffers| match buffers.try_borrow() {
+        Ok(buffers) => buffers.scratch.decode_turn(),
+        Err(_) => SAID_APART_TURN.get(),
+    })
+}
+
+fn restore_decode_turn(turn: Option<DecodeOrigin>) {
+    BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
+        Ok(mut buffers) => buffers.scratch.set_decode_turn(turn),
+        Err(_) => SAID_APART_TURN.set(turn),
+    });
 }
 
 /// Missing classes default to zero, which pairs with nobody.
@@ -1340,7 +1342,9 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
+    let saved = decode_turn();
     own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
+    restore_decode_turn(saved);
     Some((lease, session))
 }
 
@@ -1488,7 +1492,7 @@ pub(super) fn issue_decode(
     engine: impl Issuing,
     facts: &RequestFacts<'_>,
     decision: &Decision,
-    prefill: &Lease,
+    (prefill, booked): (&Lease, Option<lease_events::BookingKey>),
     now_micros: u64,
 ) -> Option<Lease> {
     let decode = decode_side(facts, decision, prefill)?;
@@ -1498,7 +1502,10 @@ pub(super) fn issue_decode(
             ..decode
         };
         if let Some(target) = lease_events::decode_target(decision) {
-            counts.decode_issued(&issued, &target, || true);
+            match booked {
+                Some(key) => counts.decode_issued_booked(&issued, &target, || true, (key, true)),
+                None => counts.decode_issued(&issued, &target, || true),
+            }
         }
         engine.decision_issued(&issued, decision);
     }
@@ -1521,11 +1528,11 @@ fn issue_decode_caught(
     engine: impl Issuing,
     facts: &RequestFacts<'_>,
     decision: &Decision,
-    prefill: &Lease,
+    prefill: (&Lease, Option<lease_events::BookingKey>),
 ) -> Option<Lease> {
     let (counts, now) = (own.document.spec.engine(), facts.now_micros);
     let told = own.word_caught(|| issue_decode(counts, engine, facts, decision, prefill, now));
-    told.unwrap_or_else(|| decode_side(facts, decision, prefill))
+    told.unwrap_or_else(|| decode_side(facts, decision, prefill.0))
 }
 
 /// Notify only the issuing generation's stages. Use this path for all decode
@@ -1544,22 +1551,26 @@ fn issue_decode_apart(
 ) -> Option<Lease> {
     let document = own.document;
     let current = lease.generation == document.spec.generation();
+    let engine = document.spec.engine();
+    let booked = lease_events::booked(first, lease).map(|key| (lease.generation, key));
     let issued = if current {
-        let engine = Apart(document.spec.engine());
-        issue_decode_caught(own, engine, facts, decision, lease)
+        issue_decode_caught(own, Apart(engine), facts, decision, (lease, booked))
     } else {
         let stood = document.stood_at(lease.generation);
-        issue_decode_caught(own, stood, facts, decision, lease)
+        issue_decode_caught(own, stood, facts, decision, (lease, booked))
     };
     if issued.is_some() {
         if current && document.settles {
             let kept = !lease_events::stages_hear(decision, Side::Decode);
             hold::decode_taken_charged(own, first, lease, kept);
         } else if lease_events::stages_hear(decision, Side::Decode) {
-            hold::decode_taken(own, first, lease);
+            if current || !engine.admitted().is_some_and(|a| a.reads_sends()) {
+                hold::decode_taken(own, first, lease);
+            }
         } else {
             hold::decode_kept(own, first, lease);
         }
+        own.wake_owed(document);
     }
     issued
 }
@@ -1585,9 +1596,10 @@ pub(super) fn decide<'p>(
     let held = (target, None);
     let mut decision = undecided();
     let room = &mut decision;
+    let flags = AskFlags::NONE;
     decide_with(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
-        false, NoStep, room,
+        flags, NoStep, room,
     );
     debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
@@ -1640,7 +1652,7 @@ fn decide_with<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
     unread: bool,
-    passed: bool,
+    flags: AskFlags,
     stepped: impl PairStep,
     room: &mut Decision,
 ) {
@@ -1656,7 +1668,7 @@ fn decide_with<'p, 'h>(
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
-            unread, passed, stepped, room,
+            unread, flags, stepped, room,
         );
         return;
     }
@@ -1664,7 +1676,7 @@ fn decide_with<'p, 'h>(
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
         own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
-        passed, stepped, room,
+        flags, stepped, room,
     );
 }
 
@@ -1774,10 +1786,10 @@ pub(super) fn decided<'p, 'h>(
             }
         }
     };
-    let passed = late.is_some_and(Made::passed);
+    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decided_beside(
         own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        passed, shadowed, answer,
+        flags, shadowed, answer,
     );
 }
 
@@ -1825,7 +1837,7 @@ fn judged_first<'m>(
     if let Some(sized) = inside {
         return Road::Sizing(sized, kept);
     }
-    if own.document.holds_band(facts.priority) {
+    if own.document.pair_beside == PairBeside::Holds {
         return Road::Holding;
     }
     Road::On
@@ -1852,9 +1864,10 @@ pub(super) fn decided_again<'p, 'h>(
     let shadowed = own.document.any_shadow;
     let mut answer = unanswered();
     let (held, into) = (Some(held), &mut answer);
+    let flags = AskFlags::NONE;
     decided_beside(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        false, shadowed, into,
+        flags, shadowed, into,
     );
     answer
 }
@@ -1877,7 +1890,7 @@ fn decided_beside<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
     unread: bool,
-    passed: bool,
+    flags: AskFlags,
     shadowed: bool,
     answer: &mut DecideOutcome,
 ) {
@@ -1889,7 +1902,7 @@ fn decided_beside<'p, 'h>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        passed, NoStep, into,
+        flags, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, held.is_some());
@@ -1920,8 +1933,13 @@ fn decided_holding<'p, 'h>(
     late: Option<&Made<'_, '_>>,
     answer: &mut DecideOutcome,
 ) {
-    let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-    let booking = match hold::pair(own, &request.facts, sides, late, None, loads, now) {
+    let step = if own.document.holds_band(request.facts.priority) {
+        let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
+        hold::pair(own, &request.facts, sides, late, None, loads, now)
+    } else {
+        Step::Go
+    };
+    let booking = match step {
         Step::Go => None,
         Step::Answer(decision) => {
             answer.decision = decision;
@@ -1937,10 +1955,10 @@ fn decided_holding<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
-    let passed = late.is_some_and(Made::passed);
+    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        passed, NoStep, into,
+        flags, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -1952,6 +1970,7 @@ fn decided_holding<'p, 'h>(
         let later = request.constraints.decode_later;
         booking.keep_pair(own, later, answer);
     }
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -2008,10 +2027,10 @@ fn decided_sizing<'p, 'h>(
     );
     let first = (None, None);
     let into = &mut answer.decision;
-    let passed = late.is_some_and(Made::passed);
+    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        passed, stepped, into,
+        flags, stepped, into,
     );
     let facts = &request.facts;
     let step = taken.unwrap_or_else(|| {
@@ -2045,6 +2064,7 @@ fn decided_sizing<'p, 'h>(
             hold::keep_pair_charged(own, booking, later, answer, word);
         }
     }
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -2086,10 +2106,10 @@ fn decided_settling<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
-    let passed = late.is_some_and(Made::passed);
+    let flags = late.map_or(AskFlags::NONE, Made::flags);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        passed, NoStep, into,
+        flags, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -2097,6 +2117,7 @@ fn decided_settling<'p, 'h>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     hold::keep_pair_charged(own, booking, later, answer, word);
+    own.wake_owed(own.document);
 }
 
 #[inline(always)]
@@ -2119,7 +2140,8 @@ pub(super) fn issued(
         Some(held) => {
             let document = own.document;
             let issued = if held.lease.generation == document.tells_in_line() {
-                issue_decode_caught(own, document.spec.engine(), facts, decision, held.lease)
+                let engine = document.spec.engine();
+                issue_decode_caught(own, engine, facts, decision, (held.lease, None))
             } else {
                 issue_decode_apart(own, facts, decision, held.decision, held.lease)
             };

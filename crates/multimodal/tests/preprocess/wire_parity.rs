@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
 use llm_multimodal::{
-    encoder_inputs::{EncoderDtype, EncoderInput},
+    encoder_inputs::{f32_to_f16_bits, EncoderDtype, EncoderInput},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processors::{
@@ -203,7 +203,21 @@ fn compare_the_one_pass_wire_with_the_two_pass_bytes(images: &[(String, DynamicI
                     two_pass.encoder_input.shape(),
                     "{processor_name} {file} {dtype}"
                 );
-                let expected = two_pass.encoder_input.write_as(dtype);
+                let expected = if dtype == EncoderDtype::Float16 {
+                    let oracle: Vec<u8> = two_pass
+                        .encoder_input
+                        .as_f32()
+                        .iter()
+                        .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+                        .collect();
+                    assert!(
+                        two_pass.encoder_input.write_as(dtype) == oracle,
+                        "{processor_name} {file} {dtype}: two-pass write_as differs from scalar oracle"
+                    );
+                    oracle
+                } else {
+                    two_pass.encoder_input.write_as(dtype)
+                };
                 let wire = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
                 assert!(
                     wire == expected,

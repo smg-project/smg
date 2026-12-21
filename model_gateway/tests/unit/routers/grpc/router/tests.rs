@@ -2113,7 +2113,9 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     register_worker(&ctx, &url, WorkerType::Regular, ModelCard::new(KNOWN_MODEL));
     let mut document = PolicySpec::preset("round_robin").expect("a preset");
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = json!({"issue_session_id": true});
     let rule = serde_json::from_value(rule).expect("a rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document.bindings[0].sessions = Some("sticky".to_owned());
@@ -2889,6 +2891,62 @@ async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
             error::extract_error_code_from_response(&resp),
             "inference_pool_unsupported_mode"
         );
+    }
+}
+
+/// Dispatch uses the canonical worker but keeps the same stream contract as HTTP.
+#[tokio::test]
+async fn m31_flash_batching_follows_the_requested_alias() {
+    use openai_protocol::profile::ProviderProfile;
+
+    use crate::routers::grpc::{
+        context::{ClientSelection, ExecutionPlanKind, PlanSettings, RequestContext},
+        regular::stages::{
+            chat::{ChatPreparationStage, ChatRequestBuildingStage},
+            testing::mock_backend_client,
+        },
+        spec::ResponseSpec,
+        wire::Wire,
+    };
+
+    let aliases = [
+        ("MiniMax-M3-strict", "MiniMax-M3.1-Flash-worker"),
+        ("MiniMax-M3.1-Flash-fast", "MiniMax-M3-worker"),
+        ("MiniMax-M3.1-Flash-public", "shared-chat-worker"),
+        ("MiniMax-M3-public", "shared-chat-worker"),
+    ];
+    ProviderProfile::register_model_aliases(aliases);
+    let stage = ChatRequestBuildingStage::new(PlanSettings {
+        inject_pd_metadata: false,
+        plan_kind: ExecutionPlanKind::Single,
+    });
+    for (alias, canonical) in aliases {
+        let app = grpc_ctx(regular_routing_mode()).await;
+        register_tokenizer_for(&app, canonical, CHAT_TEMPLATE, ("Hello", 100)).await;
+        register_worker(
+            &app,
+            "grpc://127.0.0.1:30001",
+            WorkerType::Regular,
+            ModelCard::new(canonical).with_alias(alias),
+        );
+        let router = GrpcRouter::new(&app, Mode::Regular).expect("router");
+        let (body, id) = router
+            .chat_request_for_pipeline(Arc::new(chat_request(alias, true)), alias)
+            .expect("valid chat request");
+        let mut ctx = RequestContext::for_resolved_chat(body, None, id, router.shared_components);
+        assert_eq!(ctx.chat_request_arc().model, canonical);
+        ChatPreparationStage::new(&[])
+            .prepare(&mut ctx)
+            .await
+            .expect("prepared");
+        let (client, engine) = mock_backend_client(canonical).await;
+        ctx.state.clients = Some(ClientSelection::Single { client });
+        let built = stage.build_plan(&mut ctx).await.expect("built");
+        engine.abort();
+        let ResponseSpec::Chat(spec) = built.spec else {
+            panic!("a chat spec");
+        };
+        assert_eq!(spec.wire, Wire::for_model(alias), "{alias}");
     }
 }
 

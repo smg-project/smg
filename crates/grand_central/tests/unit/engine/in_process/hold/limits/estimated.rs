@@ -383,14 +383,17 @@ fn held_under_a_full_load_limit(
             admits: Some(&admits),
             ..request(-100, 0, None, WorkerLists::Single(members.lent()))
         };
-        let sent = usize::from(Arc::ptr_eq(worker, &holder));
-        for _ in sent..2 {
+        for _ in 0..2 {
             let placed = engine.place(&bare).expect("room on the requested worker");
             assert!(Arc::ptr_eq(&placed.worker, worker));
             fitted.push(placed.kept());
         }
     }
-    assert_eq!(held(engine), (vec![4.0], 3), "one send and three picks");
+    assert_eq!(
+        held(engine),
+        (vec![5.0], 4),
+        "one ended send and four picks"
+    );
     let waits = engine
         .place(&stating(-100, None, members, entry))
         .map(|_| ());
@@ -398,7 +401,8 @@ fn held_under_a_full_load_limit(
         panic!("the load limit is full: {waits:?}");
     };
     stand(engine, whole, whole);
-    assert_eq!(charged(engine), 5, "charged where it took its ticket");
+    assert_eq!(charged(engine), 6, "charged where it took its ticket");
+    let _ = holder;
     (engine, ticket, fitted)
 }
 
@@ -416,7 +420,7 @@ async fn a_held_request_is_charged_once_and_its_turn_ends_by_what_its_ticket_kep
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let placed = engine.place(&stating(-100, Some(ticket), &members, &entry));
     let mut placed = placed.expect("its turn came");
-    assert_eq!(charged(engine), 5, "a ticket's turn charges nothing");
+    assert_eq!(charged(engine), 6, "a ticket's turn charges nothing");
     stand(engine, whole, whole);
     assert_eq!(words(engine), 1, "the word made again");
     placed.sent(Side::Single);
@@ -465,15 +469,15 @@ fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
     let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
     let whole = f64::from(PROMPT);
 
-    assert_eq!(words(engine), 3, "one for each bodyless pick");
+    assert_eq!(words(engine), 4, "one for each bodyless pick");
     engine.give_up(ticket, ReleaseReason::ClientGone);
     stand(engine, whole, whole);
-    assert_eq!(words(engine), 3, "a ticket leaves no word");
+    assert_eq!(words(engine), 4, "a ticket leaves no word");
     drop(fitted);
     engine.sweep(Instant::now());
     let again = engine.place(&stating(-100, None, &members, &entry));
     let again = again.expect("room on the load limit");
-    assert_eq!(charged(engine), 6, "a new arrival");
+    assert_eq!(charged(engine), 7, "a new arrival");
     stand(engine, whole, 2.0 * whole);
     drop(again);
 }
@@ -684,6 +688,12 @@ async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
             let (placed, wait) = bare(-100, None);
             (placed.expect("room on the other worker"), wait)
         });
+        let on_holder = |worker: &dyn Worker| worker.url() == holder.url();
+        let holder_req = PlaceRequest {
+            admits: Some(&on_holder),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        };
+        let holder_stay = engine.place(&holder_req).expect("first slot on holder");
         let (out, out_wait) = stating(None);
         let mut out = out.expect("room");
         assert!(Arc::ptr_eq(&out.worker, &holder));
@@ -718,6 +728,6 @@ async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
         again.sent(Side::Single);
         again.ended(Side::Single, good(PROMPT));
         stand(engine, whole, whole);
-        drop((stays, out));
+        drop((stays, holder_stay, out));
     }
 }

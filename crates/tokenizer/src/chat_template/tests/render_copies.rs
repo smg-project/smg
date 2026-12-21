@@ -6,7 +6,11 @@ fn apply_owned(
     params: ChatTemplateParams,
 ) -> Result<String> {
     state
-        .apply_messages(Cow::Owned(messages.to_vec()), params)
+        .apply_messages(
+            Cow::Owned(messages.to_vec()),
+            params,
+            WideOwnedMessage::Lazy,
+        )
         .map(|(s, _)| s)
 }
 
@@ -221,20 +225,30 @@ fn zero_copy_filters_preserve_value_semantics_and_python_edges() {
     );
 
     let plain = Value::from("HELLO");
-    assert!(!python_trim_filter(plain.clone(), None).is_safe());
-    assert_eq!(python_trim_filter(plain.clone(), None), plain);
-    assert_eq!(python_upper_filter(plain.clone()), plain);
+    assert!(!python_trim_filter(plain.clone(), None).unwrap().is_safe());
+    assert_eq!(python_trim_filter(plain.clone(), None).unwrap(), plain);
+    assert_eq!(python_upper_filter(plain.clone()).unwrap(), plain);
     assert_eq!(
-        python_lower_filter(Value::from("hello")),
+        python_lower_filter(Value::from("hello")).unwrap(),
         Value::from("hello")
     );
-    assert_eq!(python_upper_filter(Value::from("ß")), Value::from("SS"));
     assert_eq!(
-        python_lower_filter(Value::from("İ")),
+        python_upper_filter(Value::from("ß")).unwrap(),
+        Value::from("SS")
+    );
+    assert_eq!(
+        python_lower_filter(Value::from("İ")).unwrap(),
         Value::from("i\u{307}")
     );
-    assert_eq!(python_lower_filter(Value::from("ΟΣ")), Value::from("ος"));
-    assert!(!python_trim_filter(Value::from_safe_string("HELLO".to_owned()), None).is_safe());
+    assert_eq!(
+        python_lower_filter(Value::from("ΟΣ")).unwrap(),
+        Value::from("ος")
+    );
+    assert!(
+        !python_trim_filter(Value::from_safe_string("HELLO".to_owned()), None)
+            .unwrap()
+            .is_safe()
+    );
 }
 
 /// Each filter's fast path hands back the input's own buffer rather than allocating a copy.
@@ -250,13 +264,17 @@ fn zero_copy_filters_return_the_input_buffer() {
             "{name} allocated a copy instead of returning the input buffer"
         );
     };
-    same("upper", &upper, python_upper_filter(upper.clone()));
-    same("lower", &lower, python_lower_filter(lower.clone()));
-    same("trim", &lower, python_trim_filter(lower.clone(), None));
+    same("upper", &upper, python_upper_filter(upper.clone()).unwrap());
+    same("lower", &lower, python_lower_filter(lower.clone()).unwrap());
+    same(
+        "trim",
+        &lower,
+        python_trim_filter(lower.clone(), None).unwrap(),
+    );
     same(
         "replace",
         &lower,
-        python_replace_filter(lower.clone(), "missing".into(), "x".into(), None),
+        python_replace_filter(lower.clone(), "missing".into(), "x".into(), None).unwrap(),
     );
     let no_kwargs = Kwargs::from_iter(iter::empty::<(&str, Value)>());
     let joined = python_join_filter(
@@ -471,4 +489,449 @@ fn errors_keep_exact_variant_and_message_across_entries() {
     let uo = apply_owned(&undef_state, &msg, ChatTemplateParams::default()).unwrap_err();
     assert_eq!(ub.to_string(), uo.to_string());
     assert_eq!(ub.is::<TemplateFailure>(), uo.is::<TemplateFailure>());
+}
+
+#[test]
+fn owned_message_inline_preserves_order_and_parity() {
+    use serde_json::json;
+
+    let tpl = "{% for m in messages %}\
+               R={{ m.get('role', '-') }}|M={{ m.get('missing', 'none') }}|\
+               K={% for k, v in m|items %}{{ k }}={{ v }},{% endfor %}|\
+               REV={{ m|reverse|list }}|D={{ m }}\n\
+               {% endfor %}";
+    let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+    let messages = vec![
+        json!({}),
+        json!({ "role": "system" }),
+        json!({ "role": "user", "content": "hi" }),
+        json!({ "role": "user", "unused": [1, 2, 3] }),
+        json!({ "role": "assistant", "content": "ok", "extra": { "a": 1 } }),
+    ];
+    let borrowed = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    let owned = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
+    assert_eq!(owned, borrowed);
+}
+
+#[test]
+fn owned_message_inline_converts_fields_lazily() {
+    use serde_json::json;
+
+    let count_converted_inline = |tpl: &str, expected_out: &str| -> usize {
+        let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+        let env = state.env.as_ref().unwrap();
+        let msg = OwnedMessage::value(
+            json!({
+                "role": "user",
+                "unused": { "a": [1, 2, 3] },
+            }),
+            WideOwnedMessage::Lazy,
+        );
+        let inline = msg
+            .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+            .expect("two-field message uses inline OwnedMessage");
+        let (out, _) = render_values(
+            env,
+            vec![msg.clone()],
+            ChatTemplateParams::default(),
+            &state.output_len,
+        )
+        .unwrap();
+        assert_eq!(out, expected_out);
+        inline
+            .values
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count()
+    };
+
+    assert_eq!(
+        count_converted_inline("{% for m in messages %}x{% endfor %}", "x"),
+        0
+    );
+    assert_eq!(
+        count_converted_inline("{% for m in messages %}{{ m.role }}{% endfor %}", "user"),
+        1
+    );
+
+    let role_only = ChatTemplateState::new(Some(
+        "{% for m in messages %}{{ m.role }}:{% endfor %}".to_owned(),
+    ))
+    .unwrap();
+    let boxed_msg = OwnedMessage::value(
+        json!({ "role": "assistant", "content": "x", "never_read": { "nested": [1, 2, 3] } }),
+        WideOwnedMessage::Lazy,
+    );
+    let boxed = boxed_msg
+        .downcast_object_ref::<OwnedMessage>()
+        .expect("three-field message uses boxed OwnedMessage");
+    let (out, _) = render_values(
+        role_only.env.as_ref().unwrap(),
+        vec![boxed_msg.clone()],
+        ChatTemplateParams::default(),
+        &role_only.output_len,
+    )
+    .unwrap();
+    assert_eq!(out, "assistant:");
+    assert_eq!(
+        boxed
+            .values
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count(),
+        1,
+        "only the read role field of a 3-field OwnedMessage converts"
+    );
+    assert!(
+        boxed.values[2].get().is_none(),
+        "unread third field must remain unconverted"
+    );
+    let too_many: serde_json::Map<String, serde_json::Value> = (0..3)
+        .map(|i| (format!("k{i}"), serde_json::json!(i)))
+        .collect();
+    assert!(
+        std::panic::catch_unwind(|| {
+            OwnedMessage::new(
+                too_many,
+                [const { OnceLock::new() }; OWNED_MESSAGE_INLINE_MAX],
+            )
+        })
+        .is_err(),
+        "OwnedMessage::new must reject slot storage shorter than fields"
+    );
+}
+
+#[test]
+fn owned_message_wide_fields_fall_back_to_hashed_map() {
+    let make_wide = |n: usize| -> serde_json::Value {
+        let map: serde_json::Map<String, serde_json::Value> = (0..n)
+            .map(|i| (format!("f{i}"), serde_json::Value::from(i)))
+            .collect();
+        serde_json::Value::Object(map)
+    };
+
+    let at_cap = OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX), WideOwnedMessage::Hashed);
+    assert!(
+        at_cap.downcast_object_ref::<OwnedMessage>().is_some(),
+        "messages at OWNED_MAP_LINEAR_MAX keep boxed OwnedMessage"
+    );
+    let above_cap_hashed = OwnedMessage::value(
+        make_wide(OWNED_MAP_LINEAR_MAX + 1),
+        WideOwnedMessage::Hashed,
+    );
+    assert!(
+        above_cap_hashed
+            .downcast_object_ref::<OwnedMessage>()
+            .is_none()
+            && above_cap_hashed
+                .downcast_object_ref::<OwnedMessage<[OnceLock<Value>; OWNED_MESSAGE_INLINE_MAX]>>()
+                .is_none(),
+        "Hashed mode falls back to a hashed map above OWNED_MAP_LINEAR_MAX"
+    );
+    let above_cap_lazy =
+        OwnedMessage::value(make_wide(OWNED_MAP_LINEAR_MAX + 1), WideOwnedMessage::Lazy);
+    assert!(
+        above_cap_lazy
+            .downcast_object_ref::<OwnedMessage>()
+            .is_some(),
+        "Lazy mode keeps boxed OwnedMessage above OWNED_MAP_LINEAR_MAX"
+    );
+
+    let tpl = "{% for m in messages %}{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}{% endfor %}";
+    let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+    let messages = vec![make_wide(64)];
+    let borrowed = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    let owned_lazy = apply_owned(&state, &messages, ChatTemplateParams::default()).unwrap();
+    let owned_hashed = state
+        .apply_messages(
+            Cow::Owned(messages),
+            ChatTemplateParams::default(),
+            WideOwnedMessage::Hashed,
+        )
+        .unwrap()
+        .0;
+    assert_eq!(owned_lazy, borrowed);
+    assert_eq!(owned_hashed, borrowed);
+    assert!(owned_hashed.starts_with("f0=0;f1=1;") && owned_hashed.ends_with("f63=63;"));
+}
+
+#[test]
+fn prepared_tools_and_wide_owned_messages_match_across_thresholds() {
+    let make_msg = |n_fields: usize| -> serde_json::Value {
+        let mut map = serde_json::Map::with_capacity(n_fields);
+        map.insert("role".to_string(), serde_json::json!("user"));
+        map.insert(
+            "content".to_string(),
+            serde_json::json!(format!("w{n_fields}")),
+        );
+        for i in 2..n_fields {
+            map.insert(
+                format!("f{i:02}"),
+                serde_json::json!(format!("v{n_fields}_{i}")),
+            );
+        }
+        serde_json::Value::Object(map)
+    };
+    let make_tools = |over_cap: bool| -> Vec<serde_json::Value> {
+        let n_props = if over_cap { LINEAR_MAP_MAX + 1 } else { 4 };
+        let desc = if over_cap {
+            "x".repeat(400)
+        } else {
+            "ok".to_string()
+        };
+        let mut props = serde_json::Map::with_capacity(n_props);
+        for i in 0..n_props {
+            props.insert(
+                format!("p{i:02}"),
+                serde_json::json!({ "type": "string", "description": format!("{desc}_{i}") }),
+            );
+        }
+        vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": if over_cap { "wide_fn" } else { "small_fn" },
+                "parameters": { "type": "object", "properties": serde_json::Value::Object(props) }
+            }
+        })]
+    };
+
+    let tpl_under = concat!(
+        "{{ tools | tojson }}|{{ tools[0] | tojson }}|",
+        "{{ tools[0].function.parameters.properties.keys() | list | join(',') }}|",
+        "{{ tools[0].function.parameters.properties.get('p00').type }}|",
+        "{% for m in messages %}",
+        "LAST={{ m[last_key] }}|",
+        "{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}",
+        "{% endfor %}"
+    );
+    let tpl_over = concat!(
+        "{{ tools | tojson }}|{{ tools | tojson(indent=1) }}|",
+        "{{ tools | tojson(indent=2) }}|{{ tools | tojson(indent=3) }}|",
+        "{{ tools | tojson(indent=4) }}|",
+        "{{ tools[0] | tojson }}|{{ tools[0] | tojson(indent=1) }}|",
+        "{{ tools[0] | tojson(indent=2) }}|{{ tools[0] | tojson(indent=3) }}|",
+        "{{ tools[0] | tojson(indent=4) }}|",
+        "{{ tools[0].function.parameters.properties.keys() | list | join(',') }}|",
+        "{{ tools[0].function.parameters.properties.get('p24').type }}|",
+        "{% for m in messages %}",
+        "LAST={{ m[last_key] }}|",
+        "{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}",
+        "{% endfor %}"
+    );
+
+    let widths = [
+        OWNED_MESSAGE_INLINE_MAX,
+        OWNED_MESSAGE_INLINE_MAX + 1,
+        OWNED_MAP_LINEAR_MAX,
+        OWNED_MAP_LINEAR_MAX + 1,
+        40,
+    ];
+    let py_json = |v: &serde_json::Value, indent: Option<&[u8]>| -> String {
+        serialize_with_python_json(
+            v,
+            indent,
+            JsonSeparators {
+                item: Cow::Borrowed(if indent.is_some() {
+                    b",".as_slice()
+                } else {
+                    b", ".as_slice()
+                }),
+                key: Cow::Borrowed(b": ".as_slice()),
+            },
+            true,
+        )
+        .unwrap()
+    };
+
+    for (over_cap, tpl) in [(false, tpl_under), (true, tpl_over)] {
+        let state = ChatTemplateState::new(Some(tpl.to_owned())).unwrap();
+        let raw_tools = make_tools(over_cap);
+        let reused = PreparedTools::new(raw_tools.clone());
+        assert_eq!(reused.kept_tojson_texts(), vec![0]);
+
+        let tools_val = serde_json::Value::Array(raw_tools.clone());
+        let props_keys = raw_tools[0]["function"]["parameters"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        let tools_prefix = if over_cap {
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|string|",
+                py_json(&tools_val, None),
+                py_json(&tools_val, Some(b" ")),
+                py_json(&tools_val, Some(b"  ")),
+                py_json(&tools_val, Some(b"   ")),
+                py_json(&tools_val, Some(b"    ")),
+                py_json(&raw_tools[0], None),
+                py_json(&raw_tools[0], Some(b" ")),
+                py_json(&raw_tools[0], Some(b"  ")),
+                py_json(&raw_tools[0], Some(b"   ")),
+                py_json(&raw_tools[0], Some(b"    ")),
+                props_keys,
+            )
+        } else {
+            format!(
+                "{}|{}|{}|string|",
+                py_json(&tools_val, None),
+                py_json(&raw_tools[0], None),
+                props_keys,
+            )
+        };
+
+        for width in widths {
+            let msg = make_msg(width);
+            let obj = msg.as_object().unwrap();
+            let last_key = obj.keys().next_back().unwrap().clone();
+            let last_val = obj[&last_key].as_str().unwrap();
+            let mut plain = format!("{tools_prefix}LAST={last_val}|");
+            for (k, v) in obj {
+                plain.push_str(&format!("{k}={};", v.as_str().unwrap()));
+            }
+            let messages = vec![msg];
+            let mut kw = HashMap::new();
+            kw.insert("last_key".to_string(), serde_json::json!(last_key));
+
+            let expected_kept = vec![if over_cap {
+                KEPT_TOJSON_TEXTS_PER_TOOL
+            } else {
+                1
+            }];
+            let raw_params = || ChatTemplateParams {
+                tools: Some(&raw_tools),
+                template_kwargs: Some(&kw),
+                ..Default::default()
+            };
+            fn prep_params<'a>(
+                p: &'a PreparedTools,
+                kw: &'a HashMap<String, serde_json::Value>,
+            ) -> ChatTemplateParams<'a> {
+                ChatTemplateParams {
+                    tools: Some(p.tools()),
+                    prepared_tools: Some(p),
+                    template_kwargs: Some(kw),
+                    ..Default::default()
+                }
+            }
+
+            let bor_raw = state
+                .apply_messages(
+                    Cow::Borrowed(&messages),
+                    raw_params(),
+                    WideOwnedMessage::Lazy,
+                )
+                .unwrap()
+                .0;
+            let bor_hits_before = TOJSON_HIT_CALLS.with(std::cell::Cell::get);
+            let bor_reused = state
+                .apply_messages(
+                    Cow::Borrowed(&messages),
+                    prep_params(&reused, &kw),
+                    WideOwnedMessage::Lazy,
+                )
+                .unwrap()
+                .0;
+            if !over_cap && width > 2 {
+                assert_eq!(
+                    TOJSON_HIT_CALLS.with(std::cell::Cell::get) - bor_hits_before,
+                    2,
+                    "over={over_cap} width={width} bor_reused must hit list and tool caches"
+                );
+            }
+            assert_eq!(
+                reused.kept_tojson_texts(),
+                expected_kept,
+                "over={over_cap} width={width} bor_reused"
+            );
+            let fresh_bor = PreparedTools::new(raw_tools.clone());
+            assert_eq!(fresh_bor.kept_tojson_texts(), vec![0]);
+            let bor_fresh = state
+                .apply_messages(
+                    Cow::Borrowed(&messages),
+                    prep_params(&fresh_bor, &kw),
+                    WideOwnedMessage::Lazy,
+                )
+                .unwrap()
+                .0;
+            assert_eq!(
+                fresh_bor.kept_tojson_texts(),
+                expected_kept,
+                "over={over_cap} width={width} bor_fresh"
+            );
+            assert_eq!(bor_raw, plain, "over={over_cap} width={width} bor_raw");
+            assert_eq!(
+                bor_reused, plain,
+                "over={over_cap} width={width} bor_reused"
+            );
+            assert_eq!(bor_fresh, plain, "over={over_cap} width={width} bor_fresh");
+
+            for wide in [WideOwnedMessage::Lazy, WideOwnedMessage::Hashed] {
+                let own_raw = state
+                    .apply_messages(Cow::Owned(messages.clone()), raw_params(), wide)
+                    .unwrap()
+                    .0;
+                let stores_before = TOJSON_STORE_CALLS.with(std::cell::Cell::get);
+                let hits_before = TOJSON_HIT_CALLS.with(std::cell::Cell::get);
+                let own_reused = state
+                    .apply_messages(
+                        Cow::Owned(messages.clone()),
+                        prep_params(&reused, &kw),
+                        wide,
+                    )
+                    .unwrap()
+                    .0;
+                if !over_cap {
+                    assert_eq!(
+                        TOJSON_STORE_CALLS.with(std::cell::Cell::get),
+                        stores_before,
+                        "over={over_cap} width={width} wide={wide:?} own_reused must not store"
+                    );
+                    assert_eq!(
+                        TOJSON_HIT_CALLS.with(std::cell::Cell::get) - hits_before,
+                        2,
+                        "over={over_cap} width={width} wide={wide:?} own_reused must hit list and tool caches"
+                    );
+                }
+                let fresh_own = PreparedTools::new(raw_tools.clone());
+                assert_eq!(fresh_own.kept_tojson_texts(), vec![0]);
+                let own_fresh = state
+                    .apply_messages(
+                        Cow::Owned(messages.clone()),
+                        prep_params(&fresh_own, &kw),
+                        wide,
+                    )
+                    .unwrap()
+                    .0;
+                assert_eq!(
+                    fresh_own.kept_tojson_texts(),
+                    expected_kept,
+                    "over={over_cap} width={width} wide={wide:?} own_fresh"
+                );
+                assert_eq!(
+                    own_raw, plain,
+                    "over={over_cap} width={width} wide={wide:?} own_raw"
+                );
+                assert_eq!(
+                    own_reused, plain,
+                    "over={over_cap} width={width} wide={wide:?} own_reused"
+                );
+                assert_eq!(
+                    own_fresh, plain,
+                    "over={over_cap} width={width} wide={wide:?} own_fresh"
+                );
+            }
+        }
+
+        if over_cap {
+            assert_eq!(reused.kept_tojson_texts(), vec![KEPT_TOJSON_TEXTS_PER_TOOL]);
+        } else {
+            assert_eq!(reused.kept_tojson_texts(), vec![1]);
+        }
+    }
 }

@@ -34,18 +34,15 @@ fn admitting_under(document: PolicySpec, requests: u32, capacity: u32, share: f6
 }
 
 fn admitting_by_its_encoders(encoders: usize) -> Host {
-    let mut document = stock();
-    document.view.max_report_age_ms = Some(15_000);
     let load_limits = json!({
         "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    admitting_over(document, load_limits, (100, 1.0), encoders)
+    admitting_over(stock(), load_limits, (100, 1.0), encoders)
 }
 
 fn admitting_another_model_by_its_encoders() -> Host {
     let mut document = stock();
-    document.view.max_report_age_ms = Some(15_000);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
     let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
@@ -721,7 +718,6 @@ fn an_encode_request_under_a_document_with_no_signal_asks_no_side_for_its_cells(
 
 fn decided_behind_a_pick(passed: bool) -> (Decision, usize) {
     let mut document = stock();
-    document.view.max_report_age_ms = Some(15_000);
     let queued = json!([{ "limit": 4, "metrics": [{ "name": "load.queued" }] }]);
     let written = json!({ "load_limits": { "prefill": queued, "decode": queued } });
     let admission = serde_json::from_value(written).expect("an admission");
@@ -779,4 +775,106 @@ fn an_encode_request_its_controller_did_not_admit_is_shed_over_full_local_limits
         matches!(&decision, Decision::Shed(shed) if shed.reason == ShedReason::Saturated);
     assert!(saturated, "shed: {decision:?}");
     assert_eq!(encoders, 0, "a shed places no key");
+}
+
+#[test]
+fn a_ticket_filed_under_an_unheld_encode_pairs_late_mark_has_its_turn_behind_it() {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::{
+        document::spec::DecodePick,
+        engine::{
+            framework::admission::booked::{
+                tests::{at_the_crossing, at_the_rejudge, released},
+                DECODES, FIRST,
+            },
+            Unplaced,
+        },
+    };
+
+    let load_limits = json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ],
+    });
+    let mut document =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("presets");
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": load_limits,
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("admission");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let host: &'static Host = Box::leak(Box::new(Host::under(spec, 1, 1, 1)));
+    let encoders: &'static [EncoderFacts] = Box::leak(Box::new([of(1)]));
+    let classes: &'static [u32] = &[1];
+    let keys: &'static [Identity<'static>] = Box::leak(Box::new([Identity::plain("item")]));
+    let epd_req = move |priority: i32| PlaceRequest {
+        priority,
+        media: MediaCounts {
+            images: 1,
+            ..MediaCounts::NONE
+        },
+        encode: Some(EncodeItems {
+            keys,
+            ..EncodeItems::default()
+        }),
+        ..PlaceRequest::of(
+            "model-a",
+            WorkerLists::Encode(host.lists((encoders, classes))),
+        )
+    };
+    let pair_req = move |priority: i32, ticket| PlaceRequest {
+        priority,
+        decode_again: true,
+        ticket,
+        ..PlaceRequest::of(
+            "model-a",
+            WorkerLists::Pair(host.lists((encoders, classes)).pair),
+        )
+    };
+    let engine = &host.engine;
+    std::mem::forget(engine.place(&pair_req(-100, None)).expect("room"));
+    let release = move || {
+        let document = engine.in_force();
+        released(document.spec.engine().admitted().expect("an admission"), 1);
+    };
+    at_the_crossing(move || at_the_crossing(release));
+    let ticket = Rc::new(Cell::new(None));
+    let filed = Rc::clone(&ticket);
+    at_the_rejudge(move || {
+        let held = match engine.place(&pair_req(-100, None)) {
+            Err(Unplaced::Held(ticket)) => Some(ticket),
+            _ => None,
+        };
+        filed.set(held);
+    });
+    let pair = engine.place(&epd_req(0)).expect("unheld epd");
+    assert_eq!(
+        pair.encoders.workers().len(),
+        1,
+        "went through encode::decision"
+    );
+    let ticket = ticket.take().expect("the mark stood: no decode had room");
+    assert!(
+        engine
+            .tickets
+            .turned_for(ticket.id, "model-a", FIRST | DECODES),
+        "one request of two: the ticket has its turn behind the unheld encode pair"
+    );
+    let third = engine
+        .place(&pair_req(-100, Some(ticket)))
+        .expect("its turn came");
+    drop((pair, third));
 }

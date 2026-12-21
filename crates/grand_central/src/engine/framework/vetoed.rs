@@ -966,6 +966,7 @@ pub(super) fn shadow_prefill(
     paired::<true>(sides, table, words.0, pool, &mut *back.scratch)
 }
 
+#[cfg(test)]
 pub(super) fn paired_decode(
     decode: &Half<'_>,
     classes: &[u32],
@@ -973,7 +974,37 @@ pub(super) fn paired_decode(
     buf: &mut Buffers,
     retry: bool,
 ) -> Decision {
+    paired_decode_with::<false>(decode, classes, pool, buf, retry, None)
+}
+
+pub(super) fn paired_decode_with<const TRACED: bool>(
+    decode: &Half<'_>,
+    classes: &[u32],
+    pool: &PoolFacts<'_>,
+    buf: &mut Buffers,
+    retry: bool,
+    kept: Option<u32>,
+) -> Decision {
     decode.keep_partners(classes, buf, retry);
+    #[cfg(feature = "in-process")]
+    if let Some(pick) = kept
+        .filter(|_| buf.lifted == LiftedVeto::Overload && !decode.placed)
+        .and_then(|at| {
+            buf.keep_place::<TRACED>(
+                decode.profile,
+                decode.index,
+                decode.facts,
+                pool,
+                decode.rows,
+                at,
+                buf.lifted,
+            )
+        })
+    {
+        return pick;
+    }
+    #[cfg(not(feature = "in-process"))]
+    let _ = (kept, TRACED);
     if buf.is_empty() {
         let trace = trace_of(decode.index, decode.facts, pool, decode.rows, &[], &[]);
         return shed(reason_of(PARTNERS), PARTNERS, trace).of_side(PairSide::Decode);

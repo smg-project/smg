@@ -741,8 +741,6 @@ The lists below take the rows in that order.
 - It stands no further than the first load poll that finds the sample 30 seconds old.
   Past that poll the worker has no report.
 
-- Use `view.max_report_age_ms` to age out reports for the affected scorers and KV gates.
-
 - Overload is a separate latched verdict.
 
 **Requests in flight.**
@@ -1002,7 +1000,7 @@ These calls belong to a host's own code, not to a spec.
 
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 
-- The host reads `view.routing_key` for every binding, or the binding's sessions headers where the view names no key.
+- The host reads `view.routing_key` for every binding.
   Sending the header in a `DecideRequest` alone creates no key.
 
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.

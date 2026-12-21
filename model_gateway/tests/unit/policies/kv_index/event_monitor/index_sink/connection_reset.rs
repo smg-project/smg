@@ -27,7 +27,7 @@ use super::{series_value, IndexSink, KvIndex, OpenRow, RowId};
 
 const VIRTUAL_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
-fn kv_block(id: u32) -> KvBlock {
+pub(super) fn kv_block(id: u32) -> KvBlock {
     KvBlock {
         block_hash: i64::from(id),
         token_ids: (0..4_u32).map(|offset| id * 16 + offset).collect(),
@@ -36,11 +36,11 @@ fn kv_block(id: u32) -> KvBlock {
     }
 }
 
-fn content_hash(id: u32) -> ContentHash {
+pub(super) fn content_hash(id: u32) -> ContentHash {
     convert_kv_block(&kv_block(id), namespace_seed(None, None)).content_hash
 }
 
-fn stored_event(parent: Option<u32>, ids: &[u32]) -> KvCacheEvent {
+pub(super) fn stored_event(parent: Option<u32>, ids: &[u32]) -> KvCacheEvent {
     KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
@@ -51,7 +51,7 @@ fn stored_event(parent: Option<u32>, ids: &[u32]) -> KvCacheEvent {
     }
 }
 
-fn removed_event(ids: &[u32]) -> KvCacheEvent {
+pub(super) fn removed_event(ids: &[u32]) -> KvCacheEvent {
     KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Removed(KvBlocksRemoved {
@@ -61,19 +61,40 @@ fn removed_event(ids: &[u32]) -> KvCacheEvent {
     }
 }
 
-fn cleared_event() -> KvCacheEvent {
+pub(super) fn cleared_event() -> KvCacheEvent {
     KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
     }
 }
 
-fn event_batch(sequence: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
+pub(super) fn event_batch(sequence: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
     KvEventBatch {
         sequence_number: sequence,
         events,
         ..Default::default()
     }
+}
+
+pub(super) async fn wait_for(
+    updated: &Notify,
+    limit: Duration,
+    what: &str,
+    mut condition: impl FnMut() -> bool,
+) {
+    timeout(limit, async {
+        loop {
+            let notified = updated.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if condition() {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 fn snapshot_chunks(
@@ -266,19 +287,7 @@ impl TestHost {
     }
 
     async fn wait_for(&self, what: &str, mut condition: impl FnMut(&Self) -> bool) {
-        timeout(VIRTUAL_WAIT_LIMIT, async {
-            loop {
-                let notified = self.updated.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if condition(self) {
-                    return;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        wait_for(&self.updated, VIRTUAL_WAIT_LIMIT, what, || condition(self)).await;
     }
 }
 
@@ -298,14 +307,7 @@ impl KvEventHost for TestHost {
     ) -> Option<KvEventFeed<NotifyingRow>> {
         let row = self
             .sink
-            .open(
-                ticket,
-                model,
-                worker.base_url(),
-                worker.url(),
-                worker.dp_rank(),
-                false,
-            )
+            .open(ticket, model, worker.url(), worker.dp_rank(), None)
             .ok()?;
         let id = row.id;
         *self.row_id.lock() = Some(id);

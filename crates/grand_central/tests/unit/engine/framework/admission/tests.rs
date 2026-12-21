@@ -42,9 +42,11 @@ use crate::{
 mod charged;
 mod drift;
 mod follows;
+mod index;
 mod interleaved;
 mod limited;
 mod load_gates;
+pub(super) mod load_panics;
 pub(super) mod look;
 mod measure;
 mod ranks;
@@ -61,6 +63,26 @@ const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
 impl Admitted {
+    pub(crate) fn staffed(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        listed: (&super::Workers, &[WorkerId], Option<&[u32]>),
+        loads: Option<&LoadSnapshot>,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
+        let mut deferred = super::DeferredDrops::default();
+        self.staffed_into(
+            load_limits,
+            pool,
+            listed,
+            loads,
+            (clock, now),
+            &mut deferred,
+        )
+    }
+
     pub(crate) fn untold_counts(&self) -> usize {
         self.untold.len()
     }
@@ -135,8 +157,7 @@ fn room_holding(
     rules: impl FnOnce(&mut Admitted) -> Vec<LoadLimitRule>,
     workers: usize,
 ) -> Room {
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
+    let mut admitted = Admitted::new(1);
     let rules = rules(&mut admitted);
     admitted.admit("batch", (i32::MIN, -1), rules, hold, [0]);
     let load_limits = admitted.load_limits(0, MODEL).expect("the admission is on");
@@ -747,7 +768,7 @@ fn a_host_at_its_share_of_a_worker_is_overloaded_there() {
 }
 
 #[test]
-fn a_stale_report_and_a_worker_that_is_not_ready_are_counted_no_more() {
+fn a_worker_that_is_not_ready_is_counted_no_more() {
     let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1), (1, 1)], start), start);
@@ -761,12 +782,22 @@ fn a_stale_report_and_a_worker_that_is_not_ready_are_counted_no_more() {
         (1.0, 4.0, 1),
         "the worker that is not ready is counted no more"
     );
+}
+
+#[test]
+fn a_load_limit_keeps_reading_an_old_report() {
+    let room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 2);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 1), (1, 4)], start), start);
+    let read = (room.first(), room.overloaded(0), room.overloaded(1));
+    assert_eq!(read, ((5.0, 8.0, 2), false, true));
     room.admitted
-        .swept(&room.clock, start + MAX_AGE + Duration::from_secs(1));
-    assert_eq!(room.first(), (0.0, 0.0, 0), "a stale report counts nobody");
-    assert!(room.overloaded(0));
-    assert!(room.overloaded(1));
-    assert!(room.load_limits.open());
+        .swept(&room.clock, start + Duration::from_secs(7_200));
+    assert_eq!(
+        (room.first(), room.overloaded(0), room.overloaded(1)),
+        read,
+        "two hours on, each report is read as it stands"
+    );
 }
 
 #[test]
@@ -894,10 +925,10 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
         Some(Judged::Passed)
     );
     assert_eq!(passed(&later.admitted), [("batch".to_owned(), 2)]);
-    let mut other = Admitted::new(1, 0);
+    let mut other = Admitted::new(1);
     other.admit("other", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
     other.succeed(&later.admitted);
-    let mut back = Admitted::new(1, 0);
+    let mut back = Admitted::new(1);
     back.admit("batch", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
     back.succeed(&other);
     assert_eq!(passed(&back), [("batch".to_owned(), 0)]);
@@ -1113,6 +1144,24 @@ pub(super) fn run_the_set_step() {
 
 fn between(step: impl FnMut() + 'static) {
     BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(step)));
+}
+
+thread_local! {
+    static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_the_rejudge_step() {
+    if let Some(step) = AT_THE_REJUDGE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(super) fn at_the_rejudge(step: impl FnOnce() + 'static) {
+    AT_THE_REJUDGE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {
+    interleaved::at_the_crossing(step);
 }
 
 #[test]
@@ -1341,12 +1390,14 @@ fn a_pools_first_worker_has_room_under_its_limit_though_over_its_reopen_mark() {
     room.staffed(&room.loads(&[(0, 3)], start), start);
     assert_eq!(room.first(), (3.0, 4.0, 1));
     assert_eq!(judged(), Some(Judged::Passed), "under its limit");
-    let stale = start + MAX_AGE + Duration::from_secs(1);
-    room.admitted.swept(&room.clock, stale);
+    let later = start + Duration::from_secs(1);
+    room.workers[0].set_status(WorkerStatus::NotReady);
+    room.admitted.swept(&room.clock, later);
     assert_eq!(room.first(), (0.0, 0.0, 0));
     assert_eq!(judged(), Some(Judged::WouldHold), "nobody is counted");
-    let fresh = room.loads(&[(0, 3)], stale);
-    room.admitted.reported(&fresh, &room.clock, stale);
+    room.workers[0].set_status(WorkerStatus::Ready);
+    let fresh = room.loads(&[(0, 3)], later);
+    room.admitted.reported(&fresh, &room.clock, later);
     assert_eq!(judged(), Some(Judged::Passed), "under its limit again");
 }
 
@@ -1827,7 +1878,6 @@ fn a_snapshot_in_any_order_keeps_the_listed_workers_it_names() {
 
 #[test]
 fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rules = || {
         vec![load_limit(
@@ -1836,7 +1886,7 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
             Some(&tally),
         )]
     };
-    let mut admitted = Admitted::new(2, max_age);
+    let mut admitted = Admitted::new(2);
     admitted.admit("batch", (i32::MIN, -1), rules(), COUNT_ONLY, [0]);
     admitted.admit("other", (i32::MIN, -1), rules(), COUNT_ONLY, [1]);
     let rooms = [0, 1].map(|admission| admitted.load_limits(admission, MODEL));
@@ -1865,14 +1915,14 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
         [[1.0], [0.0]],
         "the pick stands on its own admission's member"
     );
-    assert!(admitted.sent_booked(key, FIRST, (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((0, key), (FIRST, false), (ids[0], 0), (part, None)));
     assert_eq!(
         loads(),
         [[1.0], [1.0]],
         "the other admission's member takes the send"
     );
     assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
-    assert!(admitted.sent_booked(key, FIRST, (ids[0], 0), (part, None)));
+    assert!(admitted.sent_booked((0, key), (FIRST, false), (ids[0], 0), (part, None)));
     assert_eq!(loads(), [[2.0], [2.0]], "both memberships predate the pick");
     admitted.sent(ids[0], 0, part);
     assert_eq!(loads(), [[3.0], [3.0]], "an unbooked send reaches both");
@@ -1896,6 +1946,7 @@ impl LoadSink for IncrementalSink {
     fn reset(&self) {}
 }
 
+/// A queue depth, beside the value `held` that [`expiring_queued_rule`] ends by its age.
 struct QueuedSample(i32);
 
 impl LoadRecord for QueuedSample {
@@ -1910,11 +1961,17 @@ impl LoadRecord for QueuedSample {
             dp_rank: 0,
             num_running_reqs: 1,
             num_waiting_reqs: self.0,
+            values: vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value: 0.0,
+                age_ms: None,
+            }],
             ..Default::default()
         }
     }
     fn values_sent(&self) -> usize {
-        0
+        1
     }
     fn engine_silence(&self) -> Option<Duration> {
         None
@@ -1924,6 +1981,19 @@ impl LoadRecord for QueuedSample {
     }
     fn prefill_pending(&self) -> Option<u64> {
         None
+    }
+}
+
+/// A queue rule that also sums `held`, named to `admitted` as its one signal: a worker's part
+/// ends when the value is [`MAX_AGE`] old.
+fn expiring_queued_rule(admitted: &mut Admitted, bound: f64) -> LoadLimitRule {
+    use crate::load::signals::SignalColumn;
+
+    let held = SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+    admitted.name_signals(std::slice::from_ref(&held));
+    LoadLimitRule {
+        signals: [(held, 1.0)].into_iter().collect(),
+        ..load_limit(&[(QUEUED, 1.0)], bound, None)
     }
 }
 
@@ -1960,15 +2030,9 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
     monitor.flush_pushed_for_test();
     let initial = monitor.load_snapshot();
 
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
-    admitted.admit(
-        "batch",
-        (i32::MIN, -1),
-        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
-        COUNT_ONLY,
-        [0],
-    );
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
     let load_limits = admitted.load_limits(0, MODEL).expect("admission on");
     let list: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
@@ -2040,7 +2104,7 @@ async fn a_single_worker_load_publish_reads_only_the_changed_worker() {
         assert_eq!(verdicts.overloaded(Role::Single, (id, 0)), Some(true));
     }
 
-    // Publish worker 0's fresh sample well before t3's reports expire (accounting for the 20 ms
+    // Publish worker 0's fresh sample well before t3's values expire (accounting for the 20 ms
     // HTTP pushed-sample margin), then assert refresh() expires worker 1 without restating 0.
     let t4 = t3 + MAX_AGE - Duration::from_millis(50);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t4);
@@ -2122,8 +2186,7 @@ async fn a_worker_restored_by_a_sweep_reads_its_report_at_the_next_unrelated_pub
     monitor.flush_pushed_for_test();
     let s0 = monitor.load_snapshot();
 
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
+    let mut admitted = Admitted::new(1);
     admitted.admit(
         "batch",
         (i32::MIN, -1),
@@ -2213,8 +2276,7 @@ async fn joining_an_empty_or_new_list_does_not_rebuild_existing_workers_url_inde
     monitor.flush_pushed_for_test();
     let initial = monitor.load_snapshot();
 
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
+    let mut admitted = Admitted::new(2);
     admitted.admit(
         "batch-a",
         (i32::MIN, -1),
@@ -2299,8 +2361,7 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
     monitor.flush_pushed_for_test();
     let s0 = monitor.load_snapshot();
 
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
+    let mut admitted = Admitted::new(2);
     admitted.admit(
         "adm-0",
         (i32::MIN, -1),
@@ -2358,7 +2419,7 @@ async fn a_health_flip_mid_restate_leaves_no_membership_stale_across_a_sweep() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
+async fn dropping_a_pool_before_a_join_prunes_the_index_and_defers_deadlines_to_sweep() {
     use std::sync::atomic::AtomicUsize;
 
     const EXISTING: usize = 16;
@@ -2391,22 +2452,11 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     monitor.flush_pushed_for_test();
     let s0 = monitor.load_snapshot();
 
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
-    admitted.admit(
-        "batch-a",
-        (i32::MIN, -1),
-        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
-        COUNT_ONLY,
-        [0],
-    );
-    admitted.admit(
-        "batch-b",
-        (i32::MIN, -1),
-        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
-        COUNT_ONLY,
-        [1],
-    );
+    let mut admitted = Admitted::new(2);
+    let rule_a = expiring_queued_rule(&mut admitted, 5.0);
+    let rule_b = expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("batch-a", (i32::MIN, -1), vec![rule_a], COUNT_ONLY, [0]);
+    admitted.admit("batch-b", (i32::MIN, -1), vec![rule_b], COUNT_ONLY, [1]);
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
     let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
     let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
@@ -2425,9 +2475,15 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
         empty_reads, 0,
         "joining an empty list after a pool drops must not read departing workers' URLs"
     );
+    assert_eq!(
+        admitted.kept.lock().by_url.len(),
+        0,
+        "the join's pass must drop the index entries of the keys it retires"
+    );
+    assert!(index::index_matches_bindings(&admitted));
 
-    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune departed entries
-    // and the old deadline while keeping worker 0's current binding and deadline.
+    // Rejoin worker 0 with a later deadline before the sweep; sweep must prune the old
+    // deadline while keeping worker 0's current binding and deadline.
     let t1 = t0 + Duration::from_secs(1);
     monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(1), t1);
     monitor.flush_pushed_for_test();
@@ -2446,13 +2502,14 @@ async fn dropping_a_pool_before_a_join_defers_index_pruning_to_sweep() {
     admitted.swept(&clock, t2);
     {
         let kept = admitted.kept.lock();
-        assert_eq!(kept.by_url.len(), 1, "sweep must prune departed URLs");
+        assert_eq!(kept.by_url.len(), 1, "only the rejoined worker is indexed");
         assert_eq!(
             kept.expiries.len(),
             1,
             "sweep must prune departed and superseded deadlines"
         );
     }
+    assert!(index::index_matches_bindings(&admitted));
 
     let restates_0 = admitted
         .member_of(&lim_a, 0, (ids_a[0], 0))
@@ -2594,22 +2651,11 @@ async fn retired_pool_deadlines_do_not_trigger_refresh_before_sweep() {
     monitor.flush_pushed_for_test();
     let s0 = monitor.load_snapshot();
 
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
-    admitted.admit(
-        "batch-a",
-        (i32::MIN, -1),
-        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
-        COUNT_ONLY,
-        [0],
-    );
-    admitted.admit(
-        "batch-b",
-        (i32::MIN, -1),
-        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
-        COUNT_ONLY,
-        [1],
-    );
+    let mut admitted = Admitted::new(2);
+    let rule_a = expiring_queued_rule(&mut admitted, 5.0);
+    let rule_b = expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("batch-a", (i32::MIN, -1), vec![rule_a], COUNT_ONLY, [0]);
+    admitted.admit("batch-b", (i32::MIN, -1), vec![rule_b], COUNT_ONLY, [1]);
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
     let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
     let list_a: Arc<[Arc<dyn Worker>]> = workers.clone().into();
@@ -2753,16 +2799,10 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     monitor.flush_pushed_for_test();
     let snapshot = monitor.load_snapshot();
 
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(3, max_age);
+    let mut admitted = Admitted::new(3);
     for (idx, name) in [(0, "batch-a"), (1, "batch-b"), (2, "batch-c")] {
-        admitted.admit(
-            name,
-            (i32::MIN, -1),
-            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
-            COUNT_ONLY,
-            [idx],
-        );
+        let rule = expiring_queued_rule(&mut admitted, 5.0);
+        admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [idx]);
     }
     let lim_a = admitted.load_limits(0, MODEL).expect("admission a");
     let lim_b = admitted.load_limits(1, "model-b").expect("admission b");
@@ -2868,6 +2908,7 @@ async fn a_live_expiry_before_a_retired_batch_does_not_drain_retired_expiries() 
     );
 }
 
+/// A queue depth, the value `brief` and the value `held` of [`QueuedSample`].
 struct SignalSample(i32, f64);
 
 impl LoadRecord for SignalSample {
@@ -2878,21 +2919,22 @@ impl LoadRecord for SignalSample {
         LoadTelemetry::all()
     }
     fn fields(&self) -> SchedulerLoadSnapshot {
+        let stated = |name: &str, value| NamedValue {
+            name: name.into(),
+            unit: "tokens".into(),
+            value,
+            age_ms: None,
+        };
         SchedulerLoadSnapshot {
             dp_rank: 0,
             num_running_reqs: 1,
             num_waiting_reqs: self.0,
-            values: vec![NamedValue {
-                name: "held".into(),
-                unit: "tokens".into(),
-                value: self.1,
-                age_ms: None,
-            }],
+            values: vec![stated("brief", self.1), stated("held", 0.0)],
             ..Default::default()
         }
     }
     fn values_sent(&self) -> usize {
-        1
+        2
     }
     fn engine_silence(&self) -> Option<Duration> {
         None
@@ -2928,18 +2970,22 @@ async fn mixed_age_signal_expiry_does_not_grow_expiries_during_refresh() {
         false,
     ));
 
-    let held_col = SignalColumn::new("held", "tokens", 0, Some(2_000));
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(2, max_age);
-    admitted.name_signals(std::slice::from_ref(&held_col));
+    let brief_col = SignalColumn::new("brief", "tokens", 0, Some(2_000));
+    let held_col = SignalColumn::new("held", "tokens", 1, u32::try_from(MAX_AGE.as_millis()).ok());
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(&[brief_col.clone(), held_col.clone()]);
     let signal_rule = LoadLimitRule {
-        signals: [(held_col, 1.0)].into_iter().collect(),
+        signals: [(brief_col, 1.0)].into_iter().collect(),
         ..load_limit(&[], 10.0, None)
+    };
+    let queued_rule = LoadLimitRule {
+        signals: [(held_col, 1.0)].into_iter().collect(),
+        ..load_limit(&[(QUEUED, 1.0)], 10.0, None)
     };
     admitted.admit(
         "mixed",
         (i32::MIN, -1),
-        vec![load_limit(&[(QUEUED, 1.0)], 10.0, None), signal_rule],
+        vec![queued_rule, signal_rule],
         COUNT_ONLY,
         [0],
     );
@@ -3022,7 +3068,7 @@ async fn mixed_age_signal_expiry_does_not_grow_expiries_during_refresh() {
     assert_eq!(
         counts(&admitted),
         [0, 0, 1],
-        "promoted report deadline must fire on incremental publication"
+        "promoted later deadline must fire on incremental publication"
     );
 
     let t2 = t_exp + Duration::from_secs(1);
@@ -3065,7 +3111,7 @@ async fn mixed_age_signal_expiry_does_not_grow_expiries_during_refresh() {
     assert_eq!(
         counts(&admitted),
         [0, 0, 1],
-        "sweep-promoted report deadline must fire on incremental publication"
+        "sweep-promoted later deadline must fire on incremental publication"
     );
 }
 
@@ -3095,15 +3141,9 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
     monitor.flush_pushed_for_test();
     let s0 = monitor.load_snapshot();
 
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
-    admitted.admit(
-        "follower",
-        (i32::MIN, -1),
-        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
-        COUNT_ONLY,
-        [0],
-    );
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("follower", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
     let lim = admitted.load_limits(0, MODEL).expect("admission");
     let list: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();

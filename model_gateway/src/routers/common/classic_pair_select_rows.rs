@@ -381,6 +381,7 @@ impl Cell {
     }
 
     fn rooms(mut self, admitted: [u16; 3]) -> Self {
+        self.wire = Some("grpc");
         for (decode, admitted) in self.decodes.iter_mut().zip(admitted) {
             decode.rooms = Some(Rooms {
                 window: 2,

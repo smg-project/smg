@@ -224,7 +224,6 @@ MODEL_SPECS: dict[str, dict] = {
         "features": ["chat", "streaming", "function_calling", "multimodal", "moe"],
         "sglang_args": [
             "--context-length=196608",
-            "--attention-backend=fa3",
             "--cuda-graph-max-bs-decode=256",
             "--max-running-requests=300",
             "--mem-fraction-static=0.85",

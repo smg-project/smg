@@ -195,7 +195,7 @@ const SAMPLING_PICKERS: [&str; 2] = ["power-of-two", "power-of-two-count-first"]
 
 /// The most rows the `best` picker's sample may hold: a row joins the
 /// sample after a search of the rows already in it.
-const MAX_SAMPLE: u32 = 64;
+pub(crate) const MAX_SAMPLE: u32 = 64;
 
 /// The side names of the three plans. A binding's `profile` map names a
 /// side of its own plan by one of them, and any other key is unknown.
@@ -475,9 +475,8 @@ pub struct ViewSpec {
     /// positions take on the wire. A name on the deny-list (`authorization`,
     /// `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,
     /// `x-goog-api-key`, the host's tenant header) is refused. Every header a
-    /// sessions rule or a binding's `canary` or `match.header` names must be
-    /// listed here. At most 256: a view names a header by its position in one
-    /// byte.
+    /// binding's `canary` or `match.header` names must be listed here. At most
+    /// 256: a view names a header by its position in one byte.
     #[schemars(length(max = 256), inner(regex(pattern = HEADER_NAME_PATTERN)))]
     #[schemars(extend("uniqueItems" = true))]
     pub headers: Vec<String>,
@@ -500,17 +499,6 @@ pub struct ViewSpec {
     /// at most: one frame of the Decide call carries no more.
     #[schemars(range(min = 1, max = 8190))]
     pub max_block_hashes: u32,
-    /// With this limit in milliseconds set, `least-load`, `resident-work`,
-    /// `least-cost` and the KV-pressure gates of `prefix-affinity` and
-    /// `warmup-slice` treat older reports as missing. A report exactly at
-    /// the limit still counts. Registered stages can use their build context's
-    /// `load_report_reader()` for the same bound or read rows at any age.
-    /// Load limits reject older `load.` readings. A standalone controller's
-    /// worker thresholds can still use them. Plugins interpret report age
-    /// themselves. Omit this field to use reports of any age.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1, max = MAX_LOAD_REPORT_AGE_MS))]
-    pub max_report_age_ms: Option<u64>,
     /// The worker labels a stage may read, each a selector of one label
     /// key: `key` (the worker carries the label, whatever its value) or
     /// `key=value` (it carries the label with that value), split at the
@@ -543,9 +531,8 @@ pub struct ViewSpec {
     #[schemars(extend("uniqueItems" = true))]
     pub engines: Vec<String>,
     /// Where a request's routing key is read from: one definition for the
-    /// spec, and every binding's requests read their key by it. Absent, a
-    /// sessions rule's own headers are the sources of its binding's
-    /// requests, and a request under a binding with no rule carries no key.
+    /// spec, and every binding's requests read their key by it. Absent, no
+    /// request carries a key and no binding may name a sessions rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing_key: Option<RoutingKeySpec>,
 }
@@ -581,7 +568,6 @@ impl Default for ViewSpec {
             block_size: None,
             boundaries: Vec::new(),
             max_block_hashes: 4_096,
-            max_report_age_ms: None,
             labels: Vec::new(),
             zones: Vec::new(),
             engines: Vec::new(),
@@ -618,7 +604,6 @@ impl ViewSpec {
             block_size,
             boundaries,
             max_block_hashes,
-            max_report_age_ms,
             labels,
             zones,
             engines,
@@ -627,7 +612,6 @@ impl ViewSpec {
         *block_size == other.block_size
             && *boundaries == other.boundaries
             && *max_block_hashes == other.max_block_hashes
-            && *max_report_age_ms == other.max_report_age_ms
             && *labels == other.labels
             && *zones == other.zones
             && *engines == other.engines
@@ -1360,24 +1344,11 @@ pub enum RulePlaced {
 
 /// A sticky rule, written under a name in the document's `sessions` block:
 /// a keyed request of a binding that names the rule stays on the worker its
-/// key was first placed on.
+/// key was first placed on. The key comes from `view.routing_key`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SessionsSpec {
-    /// The header whose value is the session key; listed in `view.headers`.
-    /// Left out where the spec names the key's sources under
-    /// `view.routing_key`: a spec names them once.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    #[schemars(extend("pattern" = STICKY_HEADER_PATTERN))]
-    pub sticky_header: String,
-    /// The headers looked up in order for the key, the sticky header among
-    /// them; empty means the sticky header alone. Each listed in
-    /// `view.headers`. Left out under `view.routing_key` too.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(inner(regex(pattern = HEADER_NAME_PATTERN)))]
-    #[schemars(extend("uniqueItems" = true))]
-    pub headers: Vec<String>,
     /// How long an idle key stays pinned, in seconds, before the rule's
     /// next sweep forgets it; above zero (default 14400), `4294967295` for
     /// ever.
@@ -1840,7 +1811,7 @@ fn profile_required(schema: &mut Schema) {
 pub struct AdmissionLoadLimit {
     /// Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared
     /// `signal.<name>` (positive values are clamped to that range), or `load.max_running`.
-    /// The running window comes from the latest fresh report or the registration label.
+    /// The running window comes from the latest report or the registration label.
     /// A worker with neither has capacity under this limit. The engine warns once and
     /// counts it in `smg_policy_admission_load_limit_workers_without_window`. Required.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2327,8 +2298,8 @@ impl AdmissionScheduler {
 }
 
 /// A binding can name an admission with load limits, rate limits or both.
-/// Only load limits with a `sent.` metric require a scheduler. Each model has
-/// its own order and worker counts. The queues share one cap per admission.
+/// Load limits may stand without a scheduler. Each model has its own order
+/// and worker counts. The queues share one cap per admission.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -2363,7 +2334,7 @@ pub struct Admission {
     /// List up to six limits across `single`, `prefill`, `decode` and `encode`.
     /// Each role listed has at least one limit. The schema bounds each list
     /// separately. A worker is overloaded if any limit of its role closes.
-    /// An expired record, or one lacking a required value, closes the limit.
+    /// A record lacking a required value closes the limit.
     /// A worker with no record, joining or withdrawn, is vetoed only by
     /// limits that read no report. Only limits counting sends can hold requests.
     #[serde(
@@ -2381,7 +2352,8 @@ pub struct Admission {
         }
     ))]
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
-    /// Required exactly when a load limit names a `sent.` metric.
+    /// Optional queues for an admission with load limits; when written, each
+    /// non-`encode` role under `load_limits` needs a `sent.` metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An
@@ -2857,11 +2829,10 @@ pub struct SignalSpec {
     #[schemars(length(min = 1, max = 31))]
     #[schemars(extend("pattern" = SIGNAL_UNIT_PATTERN))]
     pub unit: String,
-    /// A value older than this reads as no value: 1 to 3,599,999, the
-    /// bound of the view's `max_report_age_ms`. A store's clock keeps one
-    /// hour, and a sample older than that stands at the clock's origin:
-    /// under a longer limit it would read as fresh. Absent: a value does
-    /// not end by its age.
+    /// A value older than this reads as no value: 1 to 3,599,999.
+    /// A store's clock keeps one hour, and a sample older than that stands
+    /// at the clock's origin: under a longer limit it would read as fresh.
+    /// Absent: a value does not end by its age.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = MAX_LOAD_REPORT_AGE_MS))]
     pub max_age_ms: Option<u32>,
@@ -3379,11 +3350,6 @@ const MODEL_GLOB_PATTERN: &str = r"^(\*[^*]*|[^*]+\*?)$";
 /// `validate::check_header_outside` takes. The deny-lists have no form in a
 /// pattern: a name on one passes the schema and validation refuses it.
 const HEADER_NAME_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]+$";
-
-/// The sticky header as the schema states it: a header name
-/// ([`HEADER_NAME_PATTERN`]), or nothing where the spec names its key's
-/// sources under `view.routing_key`.
-const STICKY_HEADER_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]*$";
 
 /// A label selector as the schema states it: `key`, or `key=value` split
 /// at the first `=`, with no empty side, as `validate::check_view` takes it.

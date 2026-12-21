@@ -621,6 +621,7 @@ impl AppContextBuilder {
         // before that build (`from_config` and the test harness do).
         // This call covers a context assembled without such a constructor.
         liveness::configure_from(router_config.worker_liveness_budgets());
+        crate::rayon_pool::build().map_err(AppContextBuildError::InvalidConfig)?;
         let configured_reasoning_parser = router_config.reasoning_parser.clone();
         let configured_tool_parser = router_config.tool_call_parser.clone();
 
@@ -718,16 +719,20 @@ impl AppContextBuilder {
             .and_then(|follower| follower.http_client_cache())
             .unwrap_or_else(|| Arc::clone(&worker_client_cache));
         let rl = rl_adapter::build_rl_state(&worker_registry, &rl_client_cache, &router_config);
+        let tokenizer_registry = self
+            .tokenizer_registry
+            .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?;
+        let multimodal_config_registry = Arc::new(
+            MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
+        );
         Ok(AppContext {
             gateway_auth,
             client,
             router_config,
             rate_limiter: self.rate_limiter,
             rate_limit_manager: self.rate_limit_manager,
-            tokenizer_registry: self
-                .tokenizer_registry
-                .ok_or(AppContextBuildError::MissingField("tokenizer_registry"))?,
-            multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            tokenizer_registry,
+            multimodal_config_registry,
             media_connector: OnceLock::new(),
             tokenizer_load_failures: Arc::new(TokenizerLoadFailures::new()),
             worker_loaded_tokenizers: Arc::new(DashSet::new()),
@@ -829,6 +834,8 @@ impl AppContextBuilder {
         // registry is built below (the first call wins; `build` keeps its
         // call for a context assembled without this constructor).
         liveness::configure_from(router_config.worker_liveness_budgets());
+        // Ahead of the first work on rayon's pool: the storage hook's compile.
+        crate::rayon_pool::build()?;
         Ok(Self::new_with_connector(connector)
             .with_client(&router_config, request_timeout_secs)?
             .maybe_rate_limiter(&router_config)
@@ -1241,7 +1248,13 @@ impl AppContextBuilder {
                 "Grand Central must be started before the reader of its controller's specs",
             )?;
             let peer = WorkerFollowerSettings::of(address.clone(), tls, name).with_engine(engine);
-            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), || {});
+            let followed_windows =
+                pd_admission::FollowedDecodeWindows::new(registry, config.disable_pd_admission);
+            let followed_registry = Arc::clone(registry);
+            let followed_objects = Arc::clone(&objects);
+            let mut keeper = LinkKeeper::start(peer, store, Arc::clone(&objects), move || {
+                followed_windows.drain(&followed_registry, &followed_objects);
+            });
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             keeper.link().say_breaker_vetoes();
@@ -2837,6 +2850,10 @@ pub(crate) mod testing {
         worker_registry: Arc<WorkerRegistry>,
     ) -> Arc<AppContext> {
         let job_queue = Arc::new(std::sync::OnceLock::new());
+        let tokenizer_registry = Arc::new(llm_tokenizer::registry::TokenizerRegistry::new());
+        let multimodal_config_registry = Arc::new(
+            MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
+        );
 
         Arc::new(AppContext {
             gateway_auth: AuthConfig::new(None),
@@ -2871,8 +2888,8 @@ pub(crate) mod testing {
             workflow_engines: Arc::new(WorkflowEnginesSlot::new()),
             mcp_orchestrator: Arc::new(std::sync::OnceLock::new()),
             mcp_format_registry: openai_bridge::FormatRegistry::new(),
-            tokenizer_registry: Arc::new(llm_tokenizer::registry::TokenizerRegistry::new()),
-            multimodal_config_registry: Arc::new(MultimodalConfigRegistry::new()),
+            tokenizer_registry,
+            multimodal_config_registry,
             media_connector: std::sync::OnceLock::new(),
             tokenizer_load_failures: Arc::default(),
             worker_loaded_tokenizers: Arc::default(),

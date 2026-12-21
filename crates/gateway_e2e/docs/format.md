@@ -56,8 +56,8 @@ Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `health`, 
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
 | `body` | The body of each request. A `null` that is written is sent as `null`. | A short chat for the model `mock-model` |
 | `via` | The gateway the requests go to, by name: one that `gateways` names. Refused with `to` or as `null`. | The first gateway |
-| `cancel` | `{ after_ms }` or `{ after_events }`: when the client drops each request. Not supported yet. | |
-| `ends` | A list of `{ status, code }`: outcomes with which an open request may end by itself. Not supported yet. | |
+| `cancel` | `{ after_ms }` or `{ after_events }`, on an open send to the gateway: when the client drops each request. `after_events` asks for a streamed body (`body.stream: true`). | Requests stay open until the cell ends |
+| `ends` | A list of `{ status, code }`, on an open send: non-success outcomes with which an open request may end by itself (`code` optional, matched against `error.code`, or `x-smg-error-code` when a JSON `error` object omits `code`). | None |
 
 `at_once` may also be a number, the most requests in flight at once; that is not supported yet.
 
@@ -72,7 +72,7 @@ And nothing behind a held send reads a worker's count: an open send that is not 
 A request is decided and placed before its answer and before a worker counts it, so the script's end orders what `expect` reads, except for a held request.
 A held request can be placed after the script's end, and its placement moves the body path, the pick, the send to a worker, a ticket's end and the held gauge.
 So behind a held send, `expect` reads only the counters a decision moves and nothing later does, `COUNTED_AT_DECISION` in `src/metrics.rs`, and an `until` reads every other series.
-A gauge is never on that list: a budget refills and a report ages with no request.
+A gauge is never on that list: a budget refills and a report comes with no request.
 The harness refuses a cell that reads another series there, so a series new to the cells is sorted before it is read.
 
 The step of an open send that is not held ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together, which for pairs means the prefill workers together and the decode workers together.
@@ -82,7 +82,7 @@ So does one whose requests the gateway holds back, since such a request reaches 
 For a send to the gateway, the wait counts on each request reaching one worker, once: for a pair, one worker of each side.
 A request that the gateway tried again at a second worker would be counted twice, and the step could end with another of its requests still on its way.
 So the harness holds the gateway of such a cell to one attempt a request.
-An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
+An open request that ends by itself with no answer at all, with a status that is no success and not listed in `ends`, or with its answer cut, fails the cell.
 A stream is read as the event-stream format reads it: a line ends at a CR, a LF or both, and a line of no text ends an event.
 A stream that stops inside an event, after any field of it, is cut too.
 So is one on `/v1/chat/completions`, `/v1/completions` or `/generate` short of its `data: [DONE]` event, and one on `/v1/messages` short of `message_stop`.
@@ -91,6 +91,13 @@ So does one whose stream holds an event that states an error, as the gateway end
 Such an event's data, its `data:` lines joined, is JSON of the type `error`, or holds an `error` that is not null.
 So is one that holds a choice whose `finish_reason` is `abort`, `error` or `failed`.
 An event whose data is over 64 KiB fails its request too: the harness keeps no more of one.
+When `ends` lists non-success outcomes (`status` in `100..600` outside `200..300`, and an optional non-empty `code`), an open request whose whole answer carries a listed status (and `error.code`, or `x-smg-error-code` when a JSON `error` object omits `code` as on `/v1/messages`, where named) ends cleanly there while the script goes on.
+On a non-held open send to the gateway, listed endings without `x-smg-routed-worker-id` or `x-smg-preempted` are correlated against worker receipts: requests no worker received do not leave the step waiting for a worker count that cannot arrive, while requests a worker already counted (such as upstream `504` timeouts or gRPC worker errors) still wait for every remaining request of the send to be counted.
+Such a send is refused for the request IDs that `attempts` refuses. It fails where an ended request cannot be matched to its receipts, such as by an ID that turns out ambiguous in the run: at once during the request's step, or when the run ends, after the last receipts are read, for a request that ended after its step.
+On a `held` send, the `until` behind it still waits for `smg_policy_admission_requests_total{result="held"}` to rise by all `count` requests (so a refusal given instead of a hold times it out), and `cancel: { after_ms: N }` with `N` shorter than arrival time leaves a step's count short too.
+With `cancel: { after_ms: N }` (`N >= 1`), the client drops each request `N` ms after dispatch if it is still open; a failure before then still fails the cell.
+With `cancel: { after_events: N }` (`N >= 1`), the client validates `N` non-terminal JSON events of the stream (leaving out `[DONE]` and `/v1/messages`'s `message_stop`) and drops the connection there, failing immediately if the route's terminal marker or EOF arrives short of `N` events.
+Once a request cancels or ends by itself, later steps can wait on metrics and read them while the gateway stays up, and `ended_before` / `ended_after` reads when each request ended.
 A cell reads the refusals it expects with a send that is not open.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.
@@ -213,11 +220,15 @@ A header's map may also hold `less_seconds_since`, a mark before the send that l
 Every send whose answers are read has an entry, and every entry states `status`.
 So no other rule passes answers whose status the cell did not name.
 The worker of an answer is the one the gateway names in the answer's `x-smg-routed-worker-id` header.
-For a pair that is the decode worker: `worker`, `one_worker` and `in_turn: false` read the decode side alone, and `received` and `attempts` read both sides.
+For a pair that is the decode worker: `one_worker` and `in_turn: false` read the decode side alone, and `received` and `attempts` read both sides.
+`worker` counts each side of a pair by the worker's name: a decode worker for the answers that name it, and a prefill worker for the answers whose request it received, by the receipts `attempts` counts.
+A request counts once for a prefill worker, however often that worker received it.
 `in_turn: true` holds of each side of a pair: the decode workers by that header, and the prefill workers by each request's receipts, the ones `attempts` counts, in the order sent.
 A request with no prefill receipt, or more than one, even two from the same worker, breaks the prefill workers' turns at its own place.
-Those receipts are matched by request ID: `in_turn: true` on a pair is refused for the request IDs that `attempts` refuses, and fails where a request's ID turns out ambiguous in the run.
-An answer that names none, as a refusal the gateway gives itself, counts for no worker.
+Those receipts are matched by request ID: `in_turn: true` on a pair is refused for the request IDs that `attempts` refuses.
+It and a prefill worker's count fail in the run where a request shares a receipt with another request (or shares an echoed ID), or where an answer has no receipt of its own while a prefill worker's receipt matches no request.
+An answer that names a prefill worker comes from a route that takes one worker and no pair, as `/v1/messages/count_tokens` does: `worker` and `in_turn` read it by that header alone, and read no receipt of it.
+An answer that names none, as a refusal the gateway gives itself, counts for no worker but a prefill worker that received its request.
 A request that got no answer at all fails the cell.
 
 **`received`** holds each worker's own count of the requests the gateway sent it: `received: { idle: 20, busy: 0 }`.
@@ -232,10 +243,10 @@ Nor are `each`, the count of each worker alone, and `fleet`, the workers' count 
 |---|---|
 | `name` | The series' name. |
 | `labels` | Labels a sample must carry. The samples that carry them all are added up. |
-| `is`, `min`, `max` | The value itself, the least value, the greatest value. One at least. |
+| `is`, `min`, `max` | The value itself, the least value, the greatest value. One of these or `rose` at least. |
 | `of` | The gateway or controller replica whose page is read, or `each` gateway alone. Refused as `null`. Unwritten, the first gateway. |
-| `since`, `until` | Marks: the value is read at `until`, and a rise from `since`. Not supported yet. |
-| `rose` | A count, or a map of `min` and `max`: how much the value rose between the marks. Not supported yet. |
+| `since`, `until` | Marks (refused as `null`, and in `until` steps): the value is read at `until` (unwritten, the script's end), and `rose` from `since` (must stand before `until`). No mark reads a controller replica that is killed or frozen. |
+| `rose` | A value, or a map of `min` and `max` (refused as `null` or empty): how much the value rose from `since` to `until` (or the script's end). Requires `since`, and `since` requires `rose`; on a controller replica, cannot span a controller `restart`. A series absent at `since` counts as 0; one absent at both reads rose by 0 when another sample of its metric name appears on either page. |
 
 A label's value is the text written: `band: 0` and `le: 0.50` name the values `0` and `0.50`.
 A label's value may also be `{ not: x }`, any value but `x`; that is not supported yet.

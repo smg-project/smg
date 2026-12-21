@@ -498,6 +498,9 @@ impl Config {
         if let Some(blocks) = kv_blocks {
             cfg.engine.kv_capacity_tokens = blocks * u64::from(cfg.engine.block_size);
         }
+        if cfg.engine.block_size == 0 {
+            return Err("--block-size must be at least 1".to_string());
+        }
         if cfg.http_count == 0 && cfg.grpc_count == 0 && cfg.zmq_count == 0 {
             return Err(format!(
                 "nothing to do: pass --http-count, --grpc-count, and/or --zmq-count\n\n{}",
@@ -554,6 +557,9 @@ impl Config {
         }
         if cfg.zmq_count > 0 && cfg.zmq_handshake.is_none() {
             return Err("--zmq-handshake <ipc://…> is required when --zmq-count > 0".to_string());
+        }
+        if cfg.zmq_count > 0 && cfg.context_length == 0 {
+            return Err("--context-length must be at least 1 when --zmq-count > 0".to_string());
         }
         if cfg.zmq_lockstep && cfg.zmq_count < 2 {
             return Err(
@@ -658,6 +664,16 @@ impl Config {
 
 impl Config {
     pub fn engine_for(&self, worker: &str) -> EngineParams {
+        let mut params = self.engine_params_for(worker);
+        if !worker.starts_with("http:") {
+            params.output_table = crate::script::output_table(self);
+        }
+        params
+    }
+
+    /// The worker's limits and overrides, without the tokenizer's output table (so no tokenizer
+    /// load); spawn an engine from [`Config::engine_for`], which attaches it.
+    pub(crate) fn engine_params_for(&self, worker: &str) -> EngineParams {
         let mut params = self.engine.clone();
         if let Some(&tokens) = self.worker_kv_tokens.get(worker) {
             params
@@ -667,9 +683,6 @@ impl Config {
         }
         if let Some(&scale) = self.worker_pass_time_scale.get(worker) {
             params.pass_time_scale = scale;
-        }
-        if !worker.starts_with("http:") {
-            params.output_table = crate::script::output_table(self);
         }
         params
     }
@@ -2334,5 +2347,53 @@ mod tests {
         let no_period =
             parse(&[&two[..], &["--zmq-lockstep"]].concat()).expect_err("no step period");
         assert!(no_period.contains("--zmq-step-ms"), "{no_period}");
+    }
+
+    #[test]
+    fn block_size_must_be_at_least_one() {
+        let flag = parse(&["--http-count", "1", "--block-size", "0"])
+            .expect_err("zero --block-size is refused");
+        assert!(flag.contains("--block-size"), "{flag}");
+
+        let dir = tempfile::tempdir().expect("tempdir for calibration");
+        let fit = dir.path().join("zero-block.json");
+        std::fs::write(
+            &fit,
+            r#"{"prefill": [16.5, 0.015, 4e-7], "decode": [5.7, 54.0, -25.7], "block_size": 0}"#,
+        )
+        .expect("write calibration");
+        let timing = format!("fit:{}", fit.display());
+        let from_fit = parse(&["--http-count", "1", "--timing", &timing])
+            .expect_err("zero calibration block_size is refused");
+        assert!(from_fit.contains("--block-size"), "{from_fit}");
+
+        let overridden = parse(&[
+            "--http-count",
+            "1",
+            "--timing",
+            &timing,
+            "--block-size",
+            "16",
+        ])
+        .expect("explicit --block-size overrides zero in calibration");
+        assert_eq!(overridden.engine.block_size, 16);
+    }
+
+    #[test]
+    fn zmq_context_length_must_be_at_least_one() {
+        let err = parse(&[
+            "--zmq-handshake",
+            "ipc:///tmp/mock-handshake",
+            "--zmq-count",
+            "1",
+            "--context-length",
+            "0",
+        ])
+        .expect_err("zero --context-length is refused for ZMQ ranks");
+        assert!(err.contains("--context-length"), "{err}");
+
+        let ok = parse(&["--http-count", "1", "--context-length", "0"])
+            .expect("HTTP keeps zero --context-length accepted");
+        assert_eq!(ok.context_length, 0);
     }
 }
