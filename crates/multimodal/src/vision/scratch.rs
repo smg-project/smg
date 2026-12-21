@@ -171,7 +171,7 @@ pub(crate) fn take_f32_shelf_counts() -> (usize, usize) {
 }
 
 pub(crate) fn trim_shelf_if_quiet() -> usize {
-    F32_SHELF.trim_if_quiet()
+    active_f32_shelf().trim_if_quiet()
 }
 
 pub(crate) fn give_f32_to_shelf(v: Vec<f32>) {
@@ -206,7 +206,7 @@ macro_rules! pool_impl {
                     .map(|(at, _)| at);
                 fit.map(|at| kept.swap_remove(at))
             });
-            kept.unwrap_or_else(|| $shelf.take(cap).unwrap_or_default())
+            kept.unwrap_or_else(|| $shelf().take(cap).unwrap_or_default())
         }
 
         /// Take an empty `Vec` with at least `cap` capacity, reusing pooled storage.
@@ -227,7 +227,7 @@ macro_rules! pool_impl {
                 let mut p = p.borrow_mut();
                 let fits = Shelf::<$ty>::bytes(v.capacity()) <= THREAD_BUFFER_BOUND;
                 let Some(kept) = p.as_mut().filter(|_| fits) else {
-                    active_f32_shelf().give(v);
+                    $shelf().give(v);
                     return;
                 };
                 if kept.len() < MAX_THREAD_POOLED {
@@ -257,7 +257,7 @@ pool_impl!(
     held_f32,
     f32,
     F32_LOCAL,
-    F32_SHELF
+    active_f32_shelf
 );
 
 /// Take a zero-filled `Vec<f32>` of exactly `len`, reusing pooled storage.
@@ -290,6 +290,19 @@ pub(crate) fn try_take_f32_cap(cap: usize) -> Result<Vec<f32>, TryReserveError> 
 /// append callers clear.
 pub(crate) fn try_take_f32_from_shelf(cap: usize) -> Result<Vec<f32>, TryReserveError> {
     try_take_f32_from(active_f32_shelf(), cap)
+}
+
+/// Like [`try_take_f32_from_shelf`], also reporting whether the buffer came from the shelf.
+pub(crate) fn try_take_f32_from_shelf_tracked(
+    cap: usize,
+) -> Result<(Vec<f32>, bool), TryReserveError> {
+    let shelf = active_f32_shelf();
+    if let Some(v) = shelf.take(cap) {
+        return Ok((v, true));
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap)?;
+    Ok((v, false))
 }
 
 fn try_take_f32_from(shelf: &Shelf<f32>, cap: usize) -> Result<Vec<f32>, TryReserveError> {
