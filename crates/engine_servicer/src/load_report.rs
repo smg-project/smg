@@ -1,7 +1,23 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
+use engine_zmq_adapter::ZmqEngineClient;
 use engine_zmq_client::ConnectedEngine;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+use tokio::time::Instant as TokioInstant;
+
+pub(crate) type Reported = (Instant, Duration, TokioInstant);
+pub(crate) type SampleMeta = Option<Reported>;
+
+pub(crate) fn client_sample(
+    c: &ZmqEngineClient,
+    r: u32,
+) -> Option<(SchedulerLoadSnapshot, Reported)> {
+    c.rank_load_sample_by_rank(r)
+        .map(|s| (s.snapshot, (s.received_at, s.age, s.measured_at)))
+}
 
 pub(crate) struct RankFigures {
     pub(crate) dp_rank: i32,
@@ -199,22 +215,25 @@ pub(crate) fn rank_entries_verified<L>(
     (loads, aggregate, verified)
 }
 
-/// `Some((entry, true))` when the rank's snapshot came from the engine, `Some((entry, false))` for
-/// a zero-filled managed rank, `None` for any unmanaged rank.
+/// `Some((entry, Some(meta)))` when the rank's snapshot came from the engine, `Some((entry, None))`
+/// for a zero-filled managed rank, `None` for any unmanaged rank.
 pub(crate) fn rank_entry_with_status<L>(
-    load: impl FnOnce(u32) -> Option<SchedulerLoadSnapshot>,
+    load: impl FnOnce(u32) -> Option<(SchedulerLoadSnapshot, Reported)>,
     mut kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: &[i32],
     dp_rank: Option<i32>,
     reported: impl FnOnce(&SchedulerLoadSnapshot, &RankFigures) -> L,
     unreported: impl FnOnce(i32, i32) -> L,
-) -> Option<(L, bool)> {
+) -> Option<(L, SampleMeta)> {
     let rank = dp_rank.or_else(|| ranks.first().copied()).unwrap_or(0);
     let index = u32::try_from(rank).ok()?;
     let kv_capacity = kv_capacity_tokens(rank);
     match load(index) {
-        Some(load) => Some((reported(&load, &RankFigures::of(&load, kv_capacity)), true)),
-        None if ranks.contains(&rank) => Some((unreported(rank, kv_capacity), false)),
+        Some((load, m)) => Some((
+            reported(&load, &RankFigures::of(&load, kv_capacity)),
+            Some(m),
+        )),
+        None if ranks.contains(&rank) => Some((unreported(rank, kv_capacity), None)),
         None => None,
     }
 }

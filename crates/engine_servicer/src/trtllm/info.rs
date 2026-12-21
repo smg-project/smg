@@ -4,7 +4,7 @@ use tonic::Status;
 
 use super::{State, HEALTHY};
 use crate::{
-    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, SampleMeta},
     load_tracker::LoadEstimate,
 };
 
@@ -145,14 +145,14 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(trt::SchedulerLoad, bool)> {
+) -> Option<(trt::SchedulerLoad, SampleMeta)> {
     let client = state.shared.engine().ok()?;
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
-        |index| client.rank_load(index),
+        |i| crate::load_report::client_sample(client, i),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,

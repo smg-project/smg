@@ -83,6 +83,16 @@ use crate::{
 
 const SUPPORTED_TASKS_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Reported load snapshot for one connected rank; prefill work stays un-rebased for the reader.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct RankLoadSample {
+    pub snapshot: SchedulerLoadSnapshot,
+    pub received_at: std::time::Instant,
+    pub age: Duration,
+    pub measured_at: Instant,
+}
+
 /// An unconfigured vLLM wire keeps the engine's `auto` (xgrammar, every kind); the other wires
 /// judged nothing ahead of their engine and keep that, refusing nothing it would enforce.
 pub(crate) fn default_structured_outputs_support(dialect: ZmqDialect) -> StructuredOutputsSupport {
@@ -2082,21 +2092,51 @@ impl ZmqEngineClient {
     /// The load of the connected engine at index `dp_rank`, its prefill work rebased to now; `None`
     /// when no such engine has reported.
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
-        self.engines()
-            .iter()
-            .any(|engine| {
-                #[cfg(test)]
-                self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
-                engine.engine_id.engine_index() == Some(dp_rank)
-            })
+        self.has_engine(dp_rank)
             .then(|| self.relay_load(dp_rank))
             .flatten()
     }
 
+    fn has_engine(&self, dp_rank: u32) -> bool {
+        self.engines().iter().any(|engine| {
+            #[cfg(test)]
+            self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
+            engine.engine_id.engine_index() == Some(dp_rank)
+        })
+    }
+
     fn relay_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        let (mut load, received_at) = self.observed_load(engine_index)?;
+        let sample = self.relay_load_sample(engine_index, engine_index)?;
+        let (mut load, received_at) = (sample.snapshot, sample.received_at);
         load.rebase_prefill_work(received_at, std::time::Instant::now());
         Some(load)
+    }
+
+    fn relay_load_sample(&self, engine_index: u32, dp_rank: u32) -> Option<RankLoadSample> {
+        let idle = !self.has_load_heartbeat();
+        let sample = match &self.backend {
+            ZmqBackend::Vllm(client) => client.engine_load_sample(engine_index, idle),
+            ZmqBackend::TokenSpeed(client) => client.engine_load_sample(engine_index, idle),
+            ZmqBackend::Sglang(client) => client.engine_load_sample(engine_index, idle),
+            ZmqBackend::Trtllm(client) => client.engine_load_sample(engine_index, idle),
+        }?;
+        Some(RankLoadSample {
+            snapshot: Self::snapshot_of(dp_rank, sample.load),
+            received_at: sample.received_at,
+            age: sample.age,
+            measured_at: sample.measured_at,
+        })
+    }
+
+    /// Reported load of the connected engine at `dp_rank` (resolved through TokenSpeed's handshake
+    /// rank table on TokenSpeed) paired with its receipt time, sample age, and measurement instant,
+    /// its prefill work left as sampled for the reader to decay; `None` if disconnected or cold.
+    pub fn rank_load_sample_by_rank(&self, dp_rank: u32) -> Option<RankLoadSample> {
+        let index = match &self.backend {
+            ZmqBackend::TokenSpeed(_) => self.engine_index_of_rank(dp_rank)?,
+            _ => self.has_engine(dp_rank).then_some(dp_rank)?,
+        };
+        self.relay_load_sample(index, dp_rank)
     }
 
     fn engine_index_of_rank(&self, dp_rank: u32) -> Option<u32> {
@@ -2142,6 +2182,25 @@ impl ZmqEngineClient {
             })
     }
 
+    fn snapshot_of(engine_index: u32, load: EngineLoad) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
+            num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
+            num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
+            token_usage: load.kv_cache_usage,
+            active_token_usage: load.active_kv_usage,
+            num_resident_tokens: load
+                .num_resident_tokens
+                .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+            num_waiting_uncached_tokens: load
+                .num_waiting_uncached_tokens
+                .map_or(0, |n| i32::try_from(n).unwrap_or(i32::MAX)),
+            estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: load.estimated_prefill_token_rate,
+            ..Default::default()
+        }
+    }
+
     /// The latest load engine `engine_index` reported, as a [`SchedulerLoadSnapshot`], and its
     /// receipt time; `None` before its first report.
     pub fn observed_load(
@@ -2149,27 +2208,7 @@ impl ZmqEngineClient {
         engine_index: u32,
     ) -> Option<(SchedulerLoadSnapshot, std::time::Instant)> {
         self.engine_load_observation(engine_index)
-            .map(|(load, received_at)| {
-                (
-                    SchedulerLoadSnapshot {
-                        dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
-                        num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
-                        num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
-                        token_usage: load.kv_cache_usage,
-                        active_token_usage: load.active_kv_usage,
-                        num_resident_tokens: load
-                            .num_resident_tokens
-                            .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
-                        num_waiting_uncached_tokens: load
-                            .num_waiting_uncached_tokens
-                            .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
-                        estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
-                        estimated_prefill_token_rate: load.estimated_prefill_token_rate,
-                        ..Default::default()
-                    },
-                    received_at,
-                )
-            })
+            .map(|(load, received_at)| (Self::snapshot_of(engine_index, load), received_at))
     }
 
     /// Keep the KV-transfer samples the engines report from now on, for [`Self::take_kv_transfer`]
@@ -3752,6 +3791,16 @@ mod tests {
                 let (_, received_at) = client.engine_load_observation(index).unwrap();
                 assert_eq!(by_rank.loads[pin].sampled_at, Some(received_at));
             }
+            let sample = client.rank_load_sample_by_rank(0).expect("reported rank 0");
+            assert_eq!(
+                (
+                    sample.snapshot.dp_rank,
+                    sample.snapshot.num_running_reqs,
+                    Some(sample.received_at)
+                ),
+                (0, running_of(count - 1), by_rank.loads[0].sampled_at)
+            );
+            assert!(client.rank_load_sample_by_rank(count).is_none());
             compared_by_both_reads.push((count, compared()));
 
             let last = *listed.last().unwrap();
@@ -5093,7 +5142,17 @@ mod tests {
 
         let loads = client.get_loads();
         assert_eq!(loads.loads.len(), 1);
-        for snapshot in [&loads.loads[0], &client.rank_load(0).expect("rank 0 load")] {
+        client.meta.engines_compared.store(0, Ordering::Relaxed);
+        let sample = client
+            .rank_load_sample_by_rank(0)
+            .expect("rank 0 load sample");
+        assert_eq!(client.meta.engines_compared.load(Ordering::Relaxed), 1);
+        assert_eq!(sample.age, Duration::ZERO);
+        for snapshot in [
+            &loads.loads[0],
+            &sample.snapshot,
+            &client.rank_load(0).expect("rank 0 load"),
+        ] {
             assert_eq!(
                 (snapshot.num_running_reqs, snapshot.num_waiting_reqs),
                 (0, 0)

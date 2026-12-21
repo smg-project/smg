@@ -170,6 +170,9 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
         2 => 128_000,
         _ => 0,
     };
+    let received_at = Instant::now();
+    let measured_at = TokioInstant::now();
+    let reported_meta = (received_at, Duration::from_millis(25), measured_at);
     for dp_rank in [None, Some(0), Some(1), Some(2), Some(3)] {
         let alone = rank_entry_with_status(
             |index| {
@@ -177,6 +180,7 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
                     .iter()
                     .find(|load| u32::try_from(load.dp_rank) == Ok(index))
                     .cloned()
+                    .map(|row| (row, reported_meta))
             },
             capacity,
             &[0, 1, 2],
@@ -198,9 +202,11 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
             "rank {dp_rank:?}"
         );
         assert_eq!(
-            alone.map(|(_, is_reported)| is_reported),
-            entries.first().map(|(_, _, figures)| figures.is_some()),
-            "reported status for rank {dp_rank:?}"
+            alone.map(|(_, meta)| meta),
+            entries
+                .first()
+                .map(|(_, _, figures)| figures.is_some().then_some(reported_meta)),
+            "sample meta for rank {dp_rank:?}"
         );
     }
 }
@@ -229,12 +235,16 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
         "placeholder rank 0 beside a non-zero lone engine must not be verified"
     );
 
+    let received_at = Instant::now();
+    let measured_at = TokioInstant::now();
+    let sample_meta = (received_at, Duration::from_millis(12), measured_at);
     let snapshot = [load(1, 2, 0, 0.4)];
     let lookup = |index: u32| {
         snapshot
             .iter()
             .find(|row| u32::try_from(row.dp_rank) == Ok(index))
             .cloned()
+            .map(|row| (row, sample_meta))
     };
     assert_eq!(
         rank_entry_with_status(
@@ -245,7 +255,7 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
             |_, f| f.dp_rank,
             |r, _| r
         ),
-        Some((1, true))
+        Some((1, Some(sample_meta)))
     );
     assert_eq!(
         rank_entry_with_status(
@@ -256,7 +266,7 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
             |_, f| f.dp_rank,
             |r, _| r
         ),
-        Some((0, false))
+        Some((0, None))
     );
     assert_eq!(
         rank_entry_with_status(
@@ -278,11 +288,11 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
             |_, f| f.dp_rank,
             |r, _| r
         ),
-        Some((1, false))
+        Some((1, None))
     );
     assert_eq!(
         rank_entry_with_status(|_| None, |_| 1_000, &[1], None, |_, f| f.dp_rank, |r, _| r),
-        Some((1, false))
+        Some((1, None))
     );
     assert_eq!(
         rank_entry_with_status(
