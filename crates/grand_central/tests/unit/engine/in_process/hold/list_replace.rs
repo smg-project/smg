@@ -7,7 +7,8 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    engine::{decision::Shed, in_process::task::tests::monitor},
+    engine::{decision::Shed, in_process::task::tests::monitor, EncodeLists, EncoderFacts},
+    store::EncodeHandoff,
     tracking::placement::Placement,
 };
 
@@ -770,4 +771,180 @@ async fn best_fit_list_replace_rearms_when_no_worker_fits_and_places_when_room_o
     );
     assert_eq!(engine.turn(rearmed).await, Turn::Now);
     place_tokens(engine, &list2, &tokens, Some(rearmed)).expect("places once worker has 60 free");
+}
+
+#[tokio::test]
+async fn empty_replacement_report_only_decode_pool_wakes_all_held_pairs() {
+    let load_limits = json!({
+        "prefill": [{
+            "limit": 1,
+            "metrics": [{ "name": "sent.requests" }, { "name": "load.running" }]
+        }],
+        "decode": [{
+            "limit": 1,
+            "metrics": [{ "name": "load.running" }]
+        }],
+        "encode": [{
+            "limit": 1,
+            "metrics": [{ "name": "load.running" }]
+        }]
+    });
+    let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 5_000 }]);
+    let presets =
+        PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").expect("epd presets");
+    let engine = hosted(&queued(holding(presets, 1, load_limits, 8), queues));
+
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    let encoders = side("encoder", WorkerType::Regular, 1);
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let prefill1 = PublishedList::new(Arc::clone(&prefills));
+    let decode1 = PublishedList::new(Arc::clone(&decodes));
+    let encoder1 = PublishedList::new(Arc::clone(&encoders));
+    let t0 = Instant::now();
+    let (_feed, mut channel) = monitor(&reports_for(
+        &[
+            (prefills[0].url(), 1),
+            (decodes[0].url(), 0),
+            (encoders[0].url(), 0),
+        ],
+        t0,
+    ));
+    engine.reported(&Arc::clone(&channel.borrow_and_update()), t0);
+
+    let place_epd = |p: &PublishedList,
+                     d: &PublishedList,
+                     e: &PublishedList,
+                     c: &PartnerClasses,
+                     ticket: Option<Ticket>| {
+        let lists = EncodeLists {
+            pair: PairLists {
+                prefill: p.lent(),
+                decode: d.lent(),
+                classes: c,
+                admission: &Open,
+                prefill_places: None,
+                decode_places: None,
+                prefill_stalled: &[],
+                prefill_held: &[],
+                decode_stalled: &[],
+                decode_held: &[],
+            },
+            encoders: e.lent(),
+            encoders_places: None,
+            encoders_stalled: &[],
+            encoders_held: &[],
+            facts: &[EncoderFacts {
+                class: 1,
+                handoff: EncodeHandoff::Rendezvous,
+                references: false,
+            }],
+            prefill_classes: &[1],
+            prepared_input: false,
+        };
+        engine
+            .place(&request(-100, 0, ticket, WorkerLists::Encode(lists)))
+            .map(|_| ())
+    };
+
+    let Err(Unplaced::Held(first)) = place_epd(&prefill1, &decode1, &encoder1, &classes, None)
+    else {
+        panic!("first pair must be held while prefill is full");
+    };
+    let Err(Unplaced::Held(second)) = place_epd(&prefill1, &decode1, &encoder1, &classes, None)
+    else {
+        panic!("second pair must be held behind first");
+    };
+
+    let prefill2 = replace_slice(&prefills);
+    let empty_encoders = PublishedList::new(pool(0));
+    drop((prefill1, prefills, encoder1, encoders));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    let mut second_turn = pin!(engine.turn(second));
+    assert_eq!(poll_once(second_turn.as_mut()), Poll::Pending);
+
+    let retry_empty_enc = place_epd(&prefill2, &decode1, &empty_encoders, &classes, Some(first));
+    let Err(Unplaced::Held(rearmed)) = retry_empty_enc else {
+        panic!("empty replacement encoder list must keep pair held: {retry_empty_enc:?}");
+    };
+    assert_eq!(rearmed.id, first.id);
+    assert_eq!(poll_once(second_turn.as_mut()), Poll::Pending);
+
+    let prefill3 = replace_slice(prefill2.workers());
+    let empty_decodes = PublishedList::new(pool(0));
+    let empty_classes = PartnerClasses::number(0, [&[][..]]);
+    drop((prefill2, decode1, decodes));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(rearmed).await, Turn::Now);
+
+    let retry_empty_dec = place_epd(
+        &prefill3,
+        &empty_decodes,
+        &empty_encoders,
+        &empty_classes,
+        Some(rearmed),
+    );
+    assert!(
+        matches!(
+            retry_empty_dec,
+            Err(Unplaced::Shed {
+                reason: ShedReason::NoEndpoints,
+                ..
+            })
+        ),
+        "empty replacement report-only decode pool must shed NoEndpoints: {retry_empty_dec:?}"
+    );
+    assert_eq!(
+        poll_once(second_turn.as_mut()),
+        Poll::Ready(Turn::Now),
+        "empty replacement report-only decode pool must wake remaining held pairs immediately"
+    );
+    assert!(matches!(
+        place_epd(
+            &prefill3,
+            &empty_decodes,
+            &empty_encoders,
+            &empty_classes,
+            Some(second),
+        ),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn starved_list_ask_retry_takes_reserved_headroom_after_earlier_request_staffed_list() {
+    for sized in [false, true] {
+        let engine = hosted(&aged_replace_spec(sized));
+        let workers = pool(1);
+        let list1 = PublishedList::new(Arc::clone(&workers));
+        let t0 = Instant::now();
+        let (_feed, mut channel) = monitor(&single_reports(&[1], t0));
+        engine.reported(&Arc::clone(&channel.borrow_and_update()), t0);
+
+        let Decision::Queue(first) = ask_at(engine, &list1, GatewayId::LOCAL, None, t0) else {
+            panic!("sized={sized}: band -100 must be held at load 1");
+        };
+
+        let list2 = replace_slice(&workers);
+        drop((list1, workers));
+        let t30 = t0 + Duration::from_millis(30);
+        engine.sweep(t30);
+
+        let t40 = t0 + Duration::from_millis(40);
+        let Decision::Queue(second) = ask_at(engine, &list2, GatewayId::LOCAL, None, t40) else {
+            panic!("sized={sized}: second low-band arrival at 40ms must staff list2 and queue");
+        };
+        assert_ne!(second.ticket, first.ticket);
+
+        let t60 = t0 + Duration::from_millis(60);
+        let decision = ask_at(engine, &list2, GatewayId::LOCAL, Some(first.ticket), t60);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "sized={sized}: starved retry on cached replacement list must take reserved headroom: {decision:?}"
+        );
+    }
 }

@@ -470,6 +470,7 @@ pub(crate) enum Wait {
 const NOW: u32 = 1;
 /// Waiter state: the close ended the wait; the retry hint is stored above the low byte.
 const CLOSED: u32 = 2;
+/// Waiter state: the longest wait passed; the retry hint is stored above the low byte.
 const LATE: u32 = 3;
 
 #[derive(Debug)]
@@ -2009,6 +2010,23 @@ impl Tickets {
             (Stands::Waiting, ListAsk::Live(_)) => {
                 File::drop_place(&file.turned, t, id);
                 t.list_ask = ListAsk::None;
+                let lent = rooms.number();
+                let ages = room.entries().ages() && lent == file.under && !room.unstaffed();
+                let order = ages
+                    .then(|| file.held.get_mut(adm))
+                    .flatten()
+                    .and_then(|h| Some((h.orders.get_mut(model)?, &mut h.waiting)));
+                if let Some((order, waiting)) = order {
+                    let (tickets, turned) = (&mut file.tickets, &mut file.turned);
+                    File::starved::<false>(tickets, turned, (order, waiting), room, now);
+                    if tickets.get(&id).is_none_or(|t| t.stands != Stands::Waiting) {
+                        room.waits(!order.is_empty());
+                        return Ok(locked);
+                    }
+                }
+                let Some(t) = file.tickets.get_mut(&id) else {
+                    return Ok(locked);
+                };
                 let spare = &mut file.spare_waiters;
                 let fresh = spare.take(Waiter {
                     end: AtomicU32::new(0),
@@ -2020,7 +2038,6 @@ impl Tickets {
                 });
                 spare.keep(std::mem::replace(&mut t.waiter, fresh));
                 room.waits(true);
-                let lent = rooms.number();
                 let seek = file
                     .deferred_for(adm, model, room, lent, now)
                     .and_then(|d| file.claim_deferred_seek(d, lent, room, now).map(|s| (d, s)));

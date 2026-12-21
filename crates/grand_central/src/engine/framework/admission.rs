@@ -984,7 +984,8 @@ impl LoadLimits {
         };
         let stand = u32::try_from(stand).unwrap_or(u32::MAX);
         members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
-        stand == 0 && self.enforced_queue_pools() & (1 << pool) != 0 && self.has_waiters()
+        let required = (FIRST | DECODES) & self.filtered_pools;
+        stand == 0 && required & (1 << pool) != 0 && self.has_waiters()
     }
 }
 
