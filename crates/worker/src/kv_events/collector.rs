@@ -250,6 +250,26 @@ struct Reservation {
     retiring: Vec<PendingRetire>,
     /// Previous `Events` roster retained until `removed_count` finishes and lifts this reservation.
     _retained: Option<Arc<EngineRoster>>,
+    was_connected: bool,
+    pending_upgrade: Option<Weak<dyn Worker>>,
+    drained_members: Vec<Arc<dyn Worker>>,
+}
+
+fn unconnected_members(
+    was_connected: bool,
+    pending_upgrade: Option<&Weak<dyn Worker>>,
+    members: Vec<Arc<dyn Worker>>,
+) -> Vec<Arc<dyn Worker>> {
+    if !was_connected {
+        return members;
+    }
+    let Some(u) = pending_upgrade.filter(|w| w.strong_count() > 0) else {
+        return Vec::new();
+    };
+    members
+        .into_iter()
+        .filter(|w| std::ptr::addr_eq(u.as_ptr(), Arc::as_ptr(w)))
+        .collect()
 }
 
 /// Tracks the state of a slot's live subscription.
@@ -274,6 +294,8 @@ struct WorkerSubscription {
     unavailable: metrics::Gauge,
     /// Set with `SeqCst` when the task starts its open turn, pairing with `stopped` in `stop`/`Drop`.
     started: Arc<AtomicBool>,
+    /// Set with `SeqCst` when the task reaches `Subscribed::Stream`.
+    connected: Arc<AtomicBool>,
     /// Live members still in this slot when `stop`/`Drop` drained it as `Active`, authorizing an
     /// unconnected task's `lift_turn` to retire their inherited stalls with no generation check.
     drained_members: Arc<OnceLock<Vec<Arc<dyn Worker>>>>,
@@ -721,13 +743,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 Self::clear_flags(&handles, &self.avail_lock, &url, None, old.runtime.as_ref());
             }
             if let Some((roster, active_kind, carrier_rt, streamless)) = roster {
-                let _g = self.avail_lock.lock();
-                roster.store(Arc::new(Self::roster(&handles, &self.start(), &key)));
-                if kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Events {
-                    let rt = carrier_rt.as_ref().and_then(Weak::upgrade);
-                    Self::init_events_member(&url, worker, Self::unavail(rt.as_deref()), !swap);
-                }
-                drop(_g);
                 let mut restart =
                     kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Loads;
                 if kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Events {
@@ -737,6 +752,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     handles.set_waiting(&key, &url, enroll == MemberEnroll::Full);
                     self.has_waiting
                         .store(handles.any_waiting(), Ordering::Release);
+                }
+                if !restart {
+                    let _g = self.avail_lock.lock();
+                    roster.store(Arc::new(Self::roster(&handles, &self.start(), &key)));
+                    if kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Events {
+                        let rt = carrier_rt.as_ref().and_then(Weak::upgrade);
+                        Self::init_events_member(&url, worker, Self::unavail(rt.as_deref()), !swap);
+                    }
+                    drop(_g);
                 }
                 #[cfg(test)]
                 if let Some(hook) = self.before_roster_count.lock().take() {
@@ -751,6 +775,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 // Upgrade, resync, or lost reader: retire and reap off-path.
                 drop(roster);
                 if let Some(sub) = Self::begin_removal(&mut handles, &self.start(), &key) {
+                    if let Some(Slot::Removing(res)) = handles.get_mut(&key) {
+                        res.pending_upgrade = Some(Arc::downgrade(worker));
+                    }
                     Self::reap_retired(&self.start(), key, sub);
                 }
                 return;
@@ -955,10 +982,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
     fn roster(handles: &Slots<Slot>, start: &Start<'_, H>, key: &str) -> EngineRoster {
         let workers = handles.workers(key, &|worker| Self::still_held(start, worker));
         EngineRoster::from_entries(workers.iter().map(|w| {
-            let g = handles
-                .member(key, w.url())
-                .and_then(|m| m.unavailable.clone());
-            (w, g)
+            let member = handles.member(key, w.url());
+            let g = member.and_then(|m| m.unavailable.clone());
+            let gate = member.map_or_else(
+                || Arc::new(parking_lot::RwLock::new(true)),
+                |m| Arc::clone(&m.live),
+            );
+            (w, g, gate)
         }))
         .with_retained(handles.events_members(key, &|w| !Self::still_held(start, w)))
     }
@@ -1028,6 +1058,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let reached = Arc::downgrade(&roster);
         let started = Arc::new(AtomicBool::new(false));
         let task_started = Arc::clone(&started);
+        let connected = Arc::new(AtomicBool::new(false));
+        let task_connected_arc = Arc::clone(&connected);
         let drained_members = Arc::new(OnceLock::new());
         let task_drained = Arc::clone(&drained_members);
 
@@ -1048,8 +1080,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let (task_sinks, task_reg) = (&sinks, &registry);
             let (task_freed, task_stopped, task_waiting) = (&freed_places, &stopped, &has_waiting);
             let (skipped, mut shutdown_rx) = (AtomicBool::new(false), shutdown_rx);
-            let (task_skipped, connected) = (&skipped, AtomicBool::new(false));
-            let (task_roster, task_connected) = (&roster, &connected);
+            let (task_skipped, task_connected) = (&skipped, task_connected_arc.as_ref());
+            let task_roster = &roster;
             #[cfg(test)]
             let task_before_lift_turn = &before_lift_turn;
             let result = std::panic::AssertUnwindSafe(async move {
@@ -1299,7 +1331,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     #[cfg(test)]
                     before_lift_turn: &before_lift_turn,
                 };
-                let drained = (!connected.load(Ordering::Relaxed)).then_some(&*task_drained);
+                let drained =
+                    (!task_connected_arc.load(Ordering::Relaxed)).then_some(&*task_drained);
                 let refused = skipped.into_inner().then(|| writer.url());
                 Self::lift_turn(&start, key, id, panicked, drained, refused).await;
             }
@@ -1324,6 +1357,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 join_error,
                 unavailable,
                 started,
+                connected,
                 drained_members,
                 ended: false,
                 streamless: false,
@@ -1573,6 +1607,19 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 handles.retire_cancels.remove(&url);
             }
         }
+        if start.stopped.load(Ordering::Relaxed) {
+            let mut members = held.drained_members;
+            if members.is_empty() {
+                let filed = handles.workers(key, &|w| Self::still_held(start, w));
+                members =
+                    unconnected_members(held.was_connected, held.pending_upgrade.as_ref(), filed);
+                for w in &members {
+                    handles.leave(key, w.url());
+                }
+            }
+            retire_if_unjoined(handles, start.registry, &members, None);
+            return;
+        }
         Self::spawn_slot_task(handles, start, key);
     }
 
@@ -1788,6 +1835,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     let _g = start.avail_lock.lock();
                     roster.swap(Arc::new(EngineRoster::default()))
                 });
+                let was_connected = sub.connected.load(Ordering::SeqCst);
                 if sub.ended || sub.done.has_changed().is_err() {
                     Self::subscription_gone(
                         handles,
@@ -1815,6 +1863,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         departing: Vec::new(),
                         retiring: Vec::new(),
                         _retained: retained.filter(|_| sub.kind == SubscriptionKind::Events),
+                        was_connected,
+                        pending_upgrade: None,
+                        drained_members: Vec::new(),
                     }),
                 );
                 Some(sub)
@@ -1873,9 +1924,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
         handles
             .drain(Slot::is_live_active)
             .into_iter()
-            .map(|(key, slot, members)| {
+            .map(|(key, mut slot, members)| {
                 if let Slot::Active(sub) = &slot {
                     let _ = sub.drained_members.set(members);
+                } else if let Slot::Removing(res) = &mut slot {
+                    res.drained_members = unconnected_members(
+                        res.was_connected,
+                        res.pending_upgrade.as_ref(),
+                        members,
+                    );
                 }
                 (key, slot)
             })
@@ -1892,6 +1949,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
             for (key, slot) in Self::drain_slots(&mut handles) {
                 match slot {
                     Slot::Active(sub) => active.push((sub.worker_url.clone(), sub)),
+                    Slot::Removing(reserved) if reserved.done.has_changed().is_err() => {
+                        retire_if_unjoined(
+                            &handles,
+                            &self.worker_registry,
+                            &reserved.drained_members,
+                            None,
+                        );
+                    }
                     // The task behind a removal under way lifts its own
                     // reservation: the stop waits for its end below.
                     Slot::Removing(reserved) => {
@@ -2004,6 +2069,8 @@ impl<H: KvEventHost> Drop for KvEventCollector<H> {
                 if let Slot::Active(sub) = slot {
                     let _ = sub.shutdown_tx.send(());
                     sub.handle.abort(); // Can't await in Drop, abort as fallback
+                } else if let Slot::Removing(res) = slot {
+                    retire_if_unjoined(&handles, &self.worker_registry, &res.drained_members, None);
                 }
             }
         }
@@ -2290,6 +2357,9 @@ mod tests {
                         departing: Vec::new(),
                         retiring: Vec::new(),
                         _retained: None,
+                        was_connected: false,
+                        pending_upgrade: None,
+                        drained_members: Vec::new(),
                     }),
                 );
                 let _ = sub.shutdown_tx.send(());
@@ -2996,6 +3066,7 @@ mod tests {
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
                 started: Arc::new(AtomicBool::new(true)),
+                connected: Arc::default(),
                 drained_members: Arc::default(),
                 ended: true,
                 streamless: false,
@@ -3070,6 +3141,9 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
+                    was_connected: false,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
                 }),
             );
         }
@@ -3332,6 +3406,9 @@ mod tests {
                 departing: Vec::new(),
                 retiring: Vec::new(),
                 _retained: None,
+                was_connected: false,
+                pending_upgrade: None,
+                drained_members: Vec::new(),
             }),
         );
 
@@ -5356,6 +5433,9 @@ mod tests {
                 departing: Vec::new(),
                 retiring: Vec::new(),
                 _retained: None,
+                was_connected: false,
+                pending_upgrade: None,
+                drained_members: Vec::new(),
             }),
         );
         {
@@ -5418,6 +5498,9 @@ mod tests {
                 departing: Vec::new(),
                 retiring: Vec::new(),
                 _retained: None,
+                was_connected: false,
+                pending_upgrade: None,
+                drained_members: Vec::new(),
             }),
         );
         {
@@ -5495,6 +5578,9 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
+                    was_connected: false,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
                 }),
             );
         }
@@ -5562,6 +5648,9 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
+                    was_connected: false,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
                 }),
             );
         }
@@ -5768,6 +5857,9 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
+                    was_connected: false,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
                 }),
             );
         }
@@ -5907,7 +5999,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_worker_none_http_successor_waits_for_both_events_and_shared_loads_slots() {
+    async fn reconcile_worker_none_http_successor_waits_for_url_and_engine_slots() {
         use std::time::Instant;
 
         use crate::{
@@ -5969,6 +6061,9 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
+                    was_connected: false,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
                 }),
             );
             #[expect(
@@ -6045,6 +6140,7 @@ mod tests {
                         join_error: metrics::Counter::noop(),
                         unavailable: metrics::Gauge::noop(),
                         started: Arc::new(AtomicBool::new(true)),
+                        connected: Arc::default(),
                         drained_members: Arc::default(),
                         ended: false,
                         streamless: false,
@@ -6120,7 +6216,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_stale_events_to_none_during_loads_to_events_preserves_newer_wedged_veto() {
+    async fn dropping_stale_none_during_events_to_loads_preserves_newer_wedged_veto() {
         use std::{
             future::Future,
             task::{Context, Waker},
@@ -6185,6 +6281,9 @@ mod tests {
                     departing: Vec::new(),
                     retiring: Vec::new(),
                     _retained: None,
+                    was_connected: false,
+                    pending_upgrade: None,
+                    drained_members: Vec::new(),
                 }),
             );
             let mut stale_none = Box::pin(collector.reconcile_worker(&worker, |_| None));
@@ -6296,6 +6395,9 @@ mod tests {
                 departing: Vec::new(),
                 retiring: Vec::new(),
                 _retained: None,
+                was_connected: false,
+                pending_upgrade: None,
+                drained_members: Vec::new(),
             }),
         );
 
@@ -7076,6 +7178,7 @@ mod tests {
                     join_error: metrics::Counter::noop(),
                     unavailable: metrics::Gauge::noop(),
                     started: Arc::new(AtomicBool::new(true)),
+                    connected: Arc::default(),
                     drained_members: Arc::default(),
                     ended: false,
                     streamless: false,
@@ -7552,6 +7655,7 @@ mod tests {
                     join_error: metrics::Counter::noop(),
                     unavailable: metrics::Gauge::noop(),
                     started: Arc::new(AtomicBool::new(true)),
+                    connected: Arc::default(),
                     drained_members: Arc::default(),
                     ended: false,
                     streamless: false,

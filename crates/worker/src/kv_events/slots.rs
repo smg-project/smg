@@ -11,10 +11,13 @@ use tokio::sync::watch;
 use super::subscription::SubscriptionKind;
 use crate::{identity::basic::Worker, metrics::writers::Metrics, runtime::WorkerRuntime};
 
+pub(super) type DeliveryGate = Arc<parking_lot::RwLock<bool>>;
+
 pub(super) struct Member {
     pub worker: Weak<dyn Worker>,
     pub runtime: Option<Weak<WorkerRuntime>>,
     pub unavailable: Option<metrics::Gauge>,
+    pub live: DeliveryGate,
     pub model_id: String,
     pub kind: SubscriptionKind,
     pub refused: bool,
@@ -189,6 +192,7 @@ impl<T> Slots<T> {
             runtime: worker.runtime_state().as_ref().map(Arc::downgrade),
             unavailable: (kind == SubscriptionKind::Events)
                 .then(|| Metrics::kv_events_unavailable_gauge(worker.url())),
+            live: Arc::new(parking_lot::RwLock::new(true)),
             model_id,
             kind,
             refused: false,
@@ -205,6 +209,9 @@ impl<T> Slots<T> {
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
         let old = slot.members.insert(worker.url().to_string(), member);
+        if let Some(prev) = &old {
+            *prev.live.write() = false;
+        }
         self.waiting_count -= usize::from(old.as_ref().is_some_and(|m| m.waiting_for_place));
         old
     }
@@ -221,6 +228,7 @@ impl<T> Slots<T> {
         {
             self.waiting_count -= usize::from(std::mem::replace(&mut m.waiting_for_place, false));
             m.refused = true;
+            *m.live.write() = false;
         }
     }
 
@@ -240,6 +248,7 @@ impl<T> Slots<T> {
 
     pub(super) fn leave(&mut self, key: &str, worker_url: &str) -> Option<Member> {
         let left = self.engines.get_mut(key)?.members.remove(worker_url)?;
+        *left.live.write() = false;
         self.waiting_count -= usize::from(left.waiting_for_place);
         self.keys.remove(worker_url);
         self.prune(key);

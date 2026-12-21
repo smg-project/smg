@@ -625,7 +625,7 @@ impl Rounds {
         .await;
         let stream = match subscribed {
             Subscribed::Stream(stream) => {
-                sub.connected.store(true, Ordering::Relaxed);
+                sub.connected.store(true, Ordering::SeqCst);
                 info!(
                     worker_url = %Endpoint::redacted_str(worker_url),
                     start_seq,
