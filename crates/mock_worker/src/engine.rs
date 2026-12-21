@@ -1469,7 +1469,7 @@ async fn run(
         }
 
         let cold_shape_ms = shared.faults.cold_shape_ms.load(Ordering::Relaxed);
-        if let Some(hold) = state.cold_shape_hold(cold_shape_ms) {
+        while let Some(hold) = state.cold_shape_hold(cold_shape_ms) {
             schedule.reset();
             tokio::time::sleep(hold).await;
         }
@@ -1907,7 +1907,9 @@ impl BlockPool {
     }
 }
 
-/// `running` stays in admission order, which is what LIFO preemption relies on.
+/// `running` stays in admission order, which is what LIFO preemption relies on; `waiting` stays
+/// in arrival order (resumed entries first, at `arrival_seq` 0), which the plan-ahead cutoff's
+/// head-of-line stop relies on.
 struct SchedulerState {
     running: Vec<RunningReq>,
     waiting: VecDeque<WaitingReq>,
@@ -2429,6 +2431,9 @@ impl SchedulerState {
                         (cached + restored, 0, 0, Vec::new(), seed as u32)
                     }
                 };
+            if p.prefill_first && p.prefill_plan_ahead {
+                self.longest_run = self.longest_run.max(w.prompt_tokens);
+            }
             self.running.push(RunningReq {
                 request_id,
                 events,
@@ -7310,49 +7315,105 @@ mod tests {
         let _e = push_req(&mut st, &p32, "late_empty", 2, 64, 2);
         assert_eq!(st.cold_shape_hold(100), hold);
         assert_eq!(run_step(&mut st, &p32).0, ["late_empty"]);
+
+        let mut st = SchedulerState::new();
+        let _c0 = push_req(&mut st, &p, "c0", 1, 32, 2);
+        st.cold_shape_hold(0);
+        run_step(&mut st, &p);
+        let rx_p = push_req(&mut st, &p, "planned", 2, 64, 1);
+        assert!(run_step(&mut st, &p).0.is_empty());
+        let _rx_l = push_req(&mut st, &p, "late_96", 3, 96, 1);
+        assert_eq!((st.cold_shape_hold(100), st.longest_run), (hold, 64));
+        drop(rx_p);
+        assert_eq!(run_step(&mut st, &p).0, ["late_96"]);
+        assert_eq!(st.longest_run, 96);
+        let _rx_a = push_req(&mut st, &p, "after_96", 4, 96, 1);
+        assert_eq!(st.cold_shape_hold(100), None);
     }
 
-    #[tokio::test]
-    async fn prefill_plan_ahead_pause_between_passes_keeps_plan() {
-        let t = Duration::from_secs(5);
+    #[tokio::test(start_paused = true)]
+    async fn prefill_plan_ahead_cancellation_during_cold_shape_hold_holds_late_prompt_once() {
+        let ms = Duration::from_millis;
         let engine = Engine::spawn(EngineParams {
             timing: TimingModel::Linear {
-                prefill_tps: 500.0,
+                prefill_tps: 1000.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..plan_ahead(128)
+        });
+        engine.fault_cold_shape_ms(100);
+        let t0 = tokio::time::Instant::now();
+        let (r0, mut rx0) = req("r0", vec![1; 32], 2);
+        engine.submit(r0);
+        tokio::time::sleep(ms(110)).await;
+        let (p1, rx_p1) = req("p1", vec![2; 64], 1);
+        engine.submit(p1);
+        assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(t0.elapsed(), ms(132));
+
+        tokio::time::sleep(ms(3)).await;
+        let (late, mut rx_late) = req("late", vec![3; 96], 1);
+        engine.submit(late);
+        assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx0.recv().await, Some(GenEvent::Done { .. })));
+        assert_eq!(t0.elapsed(), ms(142));
+
+        tokio::time::sleep(ms(50)).await;
+        drop(rx_p1);
+        assert!(matches!(rx_late.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx_late.recv().await, Some(GenEvent::Done { .. })));
+        assert_eq!(
+            t0.elapsed(),
+            ms(438),
+            "late 96-token prompt pays its cold-shape hold after planned prompt cancels"
+        );
+
+        let t_after = tokio::time::Instant::now();
+        let (after, mut rx_after) = req("after", vec![4; 96], 1);
+        engine.submit(after);
+        assert!(matches!(
+            rx_after.recv().await,
+            Some(GenEvent::Token { .. })
+        ));
+        assert!(matches!(rx_after.recv().await, Some(GenEvent::Done { .. })));
+        assert_eq!(
+            t_after.elapsed(),
+            ms(96),
+            "96-token shape already ran and is not charged a second hold"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefill_plan_ahead_pause_between_passes_keeps_plan() {
+        let ms = Duration::from_millis;
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1000.0,
                 decode_base_ms: 80.0,
                 decode_per_req_ms: 0.0,
             },
             ..plan_ahead(100)
         });
-        let (r0, mut rx0) = req("r0", vec![1; 180], 4);
+        let (r0, mut rx0) = req("r0", vec![1; 100], 4);
         engine.submit(r0);
-        tokio::time::timeout(t, async {
-            while engine.load().num_running_reqs == 0 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("chunk 1");
+        tokio::task::yield_now().await;
         engine.pause();
-        let _ = tokio::time::timeout(Duration::from_millis(250), rx0.recv()).await;
-        let (late, mut rxl) = req("late", vec![2; 20], 2);
+        assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+
+        let (late, mut rxl) = req("late", vec![2; 40], 2);
         engine.submit(late);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(ms(500)).await;
         assert!(rx0.try_recv().is_err() && rxl.try_recv().is_err());
+
+        let resumed = tokio::time::Instant::now();
         engine.resume();
-        let (first_id, at_first) = tokio::time::timeout(t, async {
-            tokio::select! {
-                ev = rx0.recv() => { assert!(matches!(ev, Some(GenEvent::Token { .. }))); ("r0", Instant::now()) }
-                ev = rxl.recv() => { assert!(matches!(ev, Some(GenEvent::Token { .. }))); ("late", Instant::now()) }
-            }
-        })
-        .await
-        .expect("planned pass");
-        let late_ev = tokio::time::timeout(t, rxl.recv()).await.expect("late");
-        assert_eq!(first_id, "r0");
-        assert!(
-            matches!(late_ev, Some(GenEvent::Token { .. }))
-                && at_first.elapsed() >= Duration::from_millis(15)
-        );
+        assert!(matches!(rx0.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(resumed.elapsed(), ms(80));
+        assert!(rxl.try_recv().is_err());
+        assert!(matches!(rxl.recv().await, Some(GenEvent::Token { .. })));
+        assert_eq!(resumed.elapsed(), ms(120));
+        assert!(rx0.try_recv().is_err());
     }
 
     #[test]
@@ -7413,11 +7474,14 @@ mod tests {
                         })
                         .collect();
                     arr.sort_by_key(|a| a.0);
-                    for (i, ((ao, fo), (an, fn_))) in
+                    for (i, ((admit_off, first_off), (admit_on, first_on))) in
                         run(&off, &arr).into_iter().zip(run(&on, &arr)).enumerate()
                     {
-                        assert!(an <= ao + 1 && fn_ <= fo + 1, "cache={prefix_cache} budget={budget} seed={seed} req={i}: ({ao},{fo}) -> ({an},{fn_})");
-                        delayed += usize::from(an == ao + 1);
+                        assert!(
+                            admit_on <= admit_off + 1 && first_on <= first_off + 1,
+                            "cache={prefix_cache} budget={budget} seed={seed} req={i}: ({admit_off},{first_off}) -> ({admit_on},{first_on})"
+                        );
+                        delayed += usize::from(admit_on == admit_off + 1);
                     }
                 }
                 assert!(delayed > 0, "cache={prefix_cache} budget={budget}");
