@@ -612,7 +612,7 @@ fn step_as<'m>(
         return passed(load_limits, facts, true, booked, None);
     }
     if ticket.is_none() && load_limits.hold().entries.banded() {
-        let (booked, fits) = under_reserve(load_limits, part, booked_on, keeps, facts);
+        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts);
         if fits {
             let booked = booked.then_some((part, booked_on));
             return passed(load_limits, facts, true, booked, None);
@@ -639,7 +639,7 @@ fn step_as<'m>(
 
 #[cold]
 #[inline(never)]
-fn under_reserve(
+fn by_band(
     load_limits: &LoadLimits,
     part: Part,
     pools: u8,
@@ -650,7 +650,7 @@ fn under_reserve(
     if entries.puts_out() {
         return under_right(load_limits, part, pools, keeps, facts);
     }
-    let level = entries.level_under(facts.priority);
+    let level = entries.lowered_level(facts.priority);
     by_level(load_limits, keeps, level)
 }
 

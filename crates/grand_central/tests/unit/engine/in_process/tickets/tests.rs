@@ -84,6 +84,12 @@ impl InProcess {
     }
 }
 
+impl Tickets {
+    pub(in crate::engine::in_process) fn file_locked(&self) -> bool {
+        self.file.0.is_locked()
+    }
+}
+
 fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: Instant) {
     let mut file = tickets.file.lock();
     let lent = file.under;

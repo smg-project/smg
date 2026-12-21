@@ -5182,6 +5182,22 @@ pub enum ResponseInput {
 /// refusal under its index, each item read by its shape (see `InputItem`).
 impl<'de> Deserialize<'de> for ResponseInput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PushInputItem<'a>(&'a mut Vec<ResponseInputOutputItem>);
+
+        impl<'de> serde::de::DeserializeSeed<'de> for PushInputItem<'_> {
+            type Value = ();
+
+            #[inline(always)]
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<(), D::Error> {
+                let InputItem(item) = InputItem::deserialize(deserializer)?;
+                self.0.push(item);
+                Ok(())
+            }
+        }
+
         struct InputVisitor;
 
         impl<'de> serde::de::Visitor<'de> for InputVisitor {
@@ -5191,10 +5207,20 @@ impl<'de> Deserialize<'de> for ResponseInput {
                 formatter.write_str("a string or an array of input items")
             }
 
+            #[inline(always)]
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                text: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(ResponseInput::Text(text.to_owned()))
+            }
+
+            #[inline(always)]
             fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
                 Ok(ResponseInput::Text(text.to_owned()))
             }
 
+            #[inline(always)]
             fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
                 Ok(ResponseInput::Text(text))
             }
@@ -5204,9 +5230,7 @@ impl<'de> Deserialize<'de> for ResponseInput {
                 mut items: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut read = Vec::new();
-                while let Some(InputItem(item)) = items.next_element()? {
-                    read.push(item);
-                }
+                while items.next_element_seed(PushInputItem(&mut read))?.is_some() {}
                 Ok(ResponseInput::Items(read))
             }
         }
@@ -5959,24 +5983,39 @@ pub fn validate_metadata_pairs<'a>(
     Ok(())
 }
 
-/// The roles an input message may carry.
-const INPUT_MESSAGE_ROLES: [&str; 4] = ["assistant", "system", "developer", "user"];
+#[inline]
+fn is_valid_input_message_role(role: &str) -> bool {
+    let bytes = role.as_bytes();
+    match bytes.len() {
+        4 => bytes == b"user",
+        9 => bytes == b"assistant" || bytes == b"developer",
+        6 => bytes == b"system",
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_input_message_role(role: &str) -> ValidationError {
+    invalid(
+        "invalid_value",
+        format!(
+            "Invalid value: '{role}'. Supported values are: 'assistant', 'system', 'developer', and 'user'."
+        ),
+    )
+}
 
 /// An input message's `role` under the public API's set (`assistant`,
 /// `system`, `developer`, `user`; `invalid_value` otherwise). The Responses
 /// request validates its message items with this rule; a route that stores
 /// message items of its own (the gateway's Conversations routes) validates
 /// them the same way.
+#[inline]
 pub fn validate_input_message_role(role: &str) -> Result<(), ValidationError> {
-    if INPUT_MESSAGE_ROLES.contains(&role) {
+    if is_valid_input_message_role(role) {
         return Ok(());
     }
-    Err(invalid(
-        "invalid_value",
-        format!(
-            "Invalid value: '{role}'. Supported values are: 'assistant', 'system', 'developer', and 'user'."
-        ),
-    ))
+    Err(invalid_input_message_role(role))
 }
 
 #[cold]
@@ -5995,8 +6034,12 @@ fn validate_response_input_items(items: &[ResponseInputOutputItem]) -> Result<()
     if items.is_empty() {
         return Err(empty_input_items_error());
     }
-    for (item_idx, item) in items.iter().enumerate() {
-        validate_input_item(item, item_idx)?;
+    let mut iter = items.iter();
+    while let Some(item) = iter.next() {
+        if !is_valid_input_item(item) {
+            let start_idx = items.len() - iter.len() - 1;
+            return validate_input_items_slow(items, start_idx);
+        }
     }
     Ok(())
 }
@@ -6015,105 +6058,141 @@ fn validate_response_input(input: &ResponseInput) -> Result<(), ValidationError>
     }
 }
 
-/// Validates individual input items have valid content
-fn validate_input_item(
-    item: &ResponseInputOutputItem,
-    item_idx: usize,
-) -> Result<(), ValidationError> {
+#[inline]
+fn is_valid_input_item(item: &ResponseInputOutputItem) -> bool {
     match item {
-        ResponseInputOutputItem::AdditionalTools { role, tools, .. } => {
-            if let Some(role) = role {
-                validate_input_message_role(role)?;
-            }
-            validate_response_tools_at(tools, &format!("input[{item_idx}].tools"))?;
-        }
-        ResponseInputOutputItem::AgentMessage { content, .. } => {
-            if content.is_empty() {
-                return Err(invalid(
-                    "message_content_empty",
-                    "Agent message content cannot be empty",
-                ));
-            }
+        ResponseInputOutputItem::SimpleInputMessage { content, role, .. } => {
+            is_valid_input_message_role(role)
+                && match content {
+                    StringOrContentParts::String(s) => !s.is_empty(),
+                    StringOrContentParts::Array(parts) => !parts.is_empty(),
+                }
         }
         ResponseInputOutputItem::Message { content, role, .. } => {
-            validate_input_message_role(role)?;
-            if content.is_empty() {
-                return Err(invalid(
-                    "message_content_empty",
-                    "Message content cannot be empty",
-                ));
-            }
+            is_valid_input_message_role(role) && !content.is_empty()
         }
-        ResponseInputOutputItem::SimpleInputMessage { content, role, .. } => {
-            validate_input_message_role(role)?;
-            match content {
-                StringOrContentParts::String(s) if s.is_empty() => {
+        ResponseInputOutputItem::AgentMessage { content, .. } => !content.is_empty(),
+        ResponseInputOutputItem::CustomToolCallOutput { output, .. } => match output {
+            CustomToolCallOutputContent::Text(s) => !s.is_empty(),
+            CustomToolCallOutputContent::Parts(parts) => !parts.is_empty(),
+        },
+        ResponseInputOutputItem::AdditionalTools { .. } => false,
+        ResponseInputOutputItem::Reasoning { .. }
+        | ResponseInputOutputItem::FunctionCallOutput { .. }
+        | ResponseInputOutputItem::FunctionToolCall { .. }
+        | ResponseInputOutputItem::McpApprovalRequest { .. }
+        | ResponseInputOutputItem::McpApprovalResponse { .. }
+        | ResponseInputOutputItem::ImageGenerationCall { .. }
+        | ResponseInputOutputItem::Compaction { .. }
+        | ResponseInputOutputItem::ComputerCall { .. }
+        | ResponseInputOutputItem::ComputerCallOutput { .. }
+        | ResponseInputOutputItem::CustomToolCall { .. }
+        | ResponseInputOutputItem::ShellCall { .. }
+        | ResponseInputOutputItem::ShellCallOutput { .. }
+        | ResponseInputOutputItem::ItemReference { .. }
+        | ResponseInputOutputItem::ApplyPatchCall { .. }
+        | ResponseInputOutputItem::ApplyPatchCallOutput { .. }
+        | ResponseInputOutputItem::LocalShellCall { .. }
+        | ResponseInputOutputItem::LocalShellCallOutput { .. }
+        | ResponseInputOutputItem::McpCall { .. }
+        | ResponseInputOutputItem::McpListTools { .. }
+        | ResponseInputOutputItem::ToolSearchCall { .. }
+        | ResponseInputOutputItem::ToolSearchOutput { .. }
+        | ResponseInputOutputItem::WebSearchCall { .. }
+        | ResponseInputOutputItem::Program { .. }
+        | ResponseInputOutputItem::ProgramOutput { .. } => true,
+    }
+}
+
+/// Validates input items on the slow path (`AdditionalTools` and refusals)
+#[inline(never)]
+fn validate_input_items_slow(
+    items: &[ResponseInputOutputItem],
+    start_idx: usize,
+) -> Result<(), ValidationError> {
+    for (offset, item) in items
+        .get(start_idx..)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let item_idx = start_idx + offset;
+        match item {
+            ResponseInputOutputItem::AdditionalTools { role, tools, .. } => {
+                if let Some(role) = role {
+                    validate_input_message_role(role)?;
+                }
+                validate_response_tools_with_prefix(tools, ToolsPrefix::InputItem(item_idx))?;
+            }
+            ResponseInputOutputItem::AgentMessage { content, .. } => {
+                if content.is_empty() {
+                    return Err(invalid(
+                        "message_content_empty",
+                        "Agent message content cannot be empty",
+                    ));
+                }
+            }
+            ResponseInputOutputItem::Message { content, role, .. } => {
+                validate_input_message_role(role)?;
+                if content.is_empty() {
                     return Err(invalid(
                         "message_content_empty",
                         "Message content cannot be empty",
                     ));
                 }
-                StringOrContentParts::Array(parts) if parts.is_empty() => {
+            }
+            ResponseInputOutputItem::SimpleInputMessage { content, role, .. } => {
+                validate_input_message_role(role)?;
+                match content {
+                    StringOrContentParts::String(s) if s.is_empty() => {
+                        return Err(invalid(
+                            "message_content_empty",
+                            "Message content cannot be empty",
+                        ));
+                    }
+                    StringOrContentParts::Array(parts) if parts.is_empty() => {
+                        return Err(invalid(
+                            "message_content_empty",
+                            "Message content parts cannot be empty",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            ResponseInputOutputItem::CustomToolCallOutput { output, .. } => match output {
+                CustomToolCallOutputContent::Text(s) if s.is_empty() => {
                     return Err(invalid(
-                        "message_content_empty",
-                        "Message content parts cannot be empty",
+                        "custom_tool_call_output_empty",
+                        "Custom tool call output cannot be empty",
+                    ));
+                }
+                CustomToolCallOutputContent::Parts(parts) if parts.is_empty() => {
+                    return Err(invalid(
+                        "custom_tool_call_output_empty",
+                        "Custom tool call output parts cannot be empty",
                     ));
                 }
                 _ => {}
-            }
-        }
-        ResponseInputOutputItem::Reasoning { .. } => {
-            // Reasoning content can be empty - no validation needed
-        }
-        ResponseInputOutputItem::FunctionCallOutput { .. } => {}
-        ResponseInputOutputItem::FunctionToolCall { .. } => {}
-        ResponseInputOutputItem::McpApprovalRequest { .. } => {}
-        ResponseInputOutputItem::McpApprovalResponse { .. } => {}
-        ResponseInputOutputItem::ImageGenerationCall { .. } => {}
-        ResponseInputOutputItem::Compaction { .. } => {}
-        ResponseInputOutputItem::ComputerCall { .. } => {}
-        ResponseInputOutputItem::ComputerCallOutput { .. } => {}
-        // No content validation, so a parameterless custom tool with empty input can round-trip on
-        // replay.
-        ResponseInputOutputItem::CustomToolCall { .. } => {}
-        ResponseInputOutputItem::CustomToolCallOutput { output, .. } => match output {
-            CustomToolCallOutputContent::Text(s) if s.is_empty() => {
-                return Err(invalid(
-                    "custom_tool_call_output_empty",
-                    "Custom tool call output cannot be empty",
-                ));
-            }
-            CustomToolCallOutputContent::Parts(parts) if parts.is_empty() => {
-                return Err(invalid(
-                    "custom_tool_call_output_empty",
-                    "Custom tool call output parts cannot be empty",
-                ));
-            }
+            },
             _ => {}
-        },
-        ResponseInputOutputItem::ShellCall { .. } => {}
-        ResponseInputOutputItem::ShellCallOutput { .. } => {
-            // SMG never synthesises a ShellCallOutput (shell calls get 501); content is not
-            // validated so a recorded response, even with an empty chunk list, replays.
         }
-        ResponseInputOutputItem::ItemReference { .. } => {}
-        // Empty diffs for `create_file` / `update_file` are accepted to round-trip items emitted by
-        // upstream providers.
-        ResponseInputOutputItem::ApplyPatchCall { .. } => {}
-        ResponseInputOutputItem::ApplyPatchCallOutput { .. } => {}
-        ResponseInputOutputItem::LocalShellCall { .. } => {}
-        ResponseInputOutputItem::LocalShellCallOutput { .. } => {}
-        // No content validation, so an abridged or in-flight call (output / error absent) can
-        // round-trip.
-        ResponseInputOutputItem::McpCall { .. } => {}
-        ResponseInputOutputItem::McpListTools { .. } => {}
-        ResponseInputOutputItem::ToolSearchCall { .. }
-        | ResponseInputOutputItem::ToolSearchOutput { .. }
-        | ResponseInputOutputItem::WebSearchCall { .. }
-        | ResponseInputOutputItem::Program { .. }
-        | ResponseInputOutputItem::ProgramOutput { .. } => {}
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ToolsPrefix<'a> {
+    Str(&'a str),
+    InputItem(usize),
+}
+
+impl std::fmt::Display for ToolsPrefix<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match *self {
+            Self::Str(prefix) => formatter.write_str(prefix),
+            Self::InputItem(item_idx) => write!(formatter, "input[{item_idx}].tools"),
+        }
+    }
 }
 
 /// A function's place in a tool array (`tools` or `input[i].tools`) as a
@@ -6122,8 +6201,8 @@ fn validate_input_item(
 /// function that passes formats no place.
 #[derive(Clone, Copy)]
 enum FunctionPlace<'a> {
-    Tool(&'a str, usize),
-    Member(&'a str, usize, usize),
+    Tool(ToolsPrefix<'a>, usize),
+    Member(ToolsPrefix<'a>, usize, usize),
 }
 
 impl std::fmt::Display for FunctionPlace<'_> {
@@ -6142,7 +6221,19 @@ impl std::fmt::Display for FunctionPlace<'_> {
 /// custom tool's typed fields check theirs: `async` and `defer_loading` a
 /// boolean, `allowed_callers` an array of strings, `output_schema` an object,
 /// each of them also `null`.
+#[inline]
 fn validate_function_tool_keys(
+    function: &Function,
+    at: FunctionPlace<'_>,
+) -> Result<(), ValidationError> {
+    if function.extra.is_empty() {
+        return Ok(());
+    }
+    validate_function_tool_keys_non_empty(function, at)
+}
+
+#[inline(never)]
+fn validate_function_tool_keys_non_empty(
     function: &Function,
     at: FunctionPlace<'_>,
 ) -> Result<(), ValidationError> {
@@ -6178,6 +6269,7 @@ fn validate_function_tool_keys(
 /// A function's `parameters` are a JSON Schema object, a top-level function's
 /// and a namespace member's alike: the model is handed either as a function of
 /// its own.
+#[inline]
 fn validate_function_parameters(
     function: &Function,
     at: FunctionPlace<'_>,
@@ -6186,18 +6278,24 @@ fn validate_function_parameters(
     if schema.is_object() {
         return Ok(());
     }
-    Err(invalid(
+    Err(invalid_function_parameters_error(at, schema))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_function_parameters_error(at: FunctionPlace<'_>, schema: &Value) -> ValidationError {
+    invalid(
         "invalid_type",
         format!(
             "Invalid type for '{at}.parameters': expected an object, but got {} instead.",
             json_type_name(schema)
         ),
-    ))
+    )
 }
 
 /// Validates ResponseTool structure based on tool type
 fn validate_response_tools(tools: &[ResponseTool]) -> Result<(), ValidationError> {
-    validate_response_tools_at(tools, "tools")
+    validate_response_tools_with_prefix(tools, ToolsPrefix::Str("tools"))
 }
 
 /// Validates a ResponseTool array, naming any refusal under `prefix`
@@ -6206,6 +6304,13 @@ fn validate_response_tools(tools: &[ResponseTool]) -> Result<(), ValidationError
 pub fn validate_response_tools_at(
     tools: &[ResponseTool],
     prefix: &str,
+) -> Result<(), ValidationError> {
+    validate_response_tools_with_prefix(tools, ToolsPrefix::Str(prefix))
+}
+
+fn validate_response_tools_with_prefix(
+    tools: &[ResponseTool],
+    prefix: ToolsPrefix<'_>,
 ) -> Result<(), ValidationError> {
     let mut seen_mcp_labels: HashSet<String> = HashSet::new();
 

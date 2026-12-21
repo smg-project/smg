@@ -297,7 +297,7 @@ fn applied_close_and_lead_taken_prune_empty_entries_and_keep_live_state() {
                 starvation_threshold_ms: 0,
                 queue_size: 4,
                 queue_order: QueueOrder::Fifo,
-                reserved_share: 0.0,
+                limit_percent: 100,
             },
             BandTerms {
                 bands: (-10, -10),
@@ -305,7 +305,7 @@ fn applied_close_and_lead_taken_prune_empty_entries_and_keep_live_state() {
                 starvation_threshold_ms: 0,
                 queue_size: 4,
                 queue_order: QueueOrder::Fifo,
-                reserved_share: 0.0,
+                limit_percent: 100,
             },
         ])
         .over([-100, -10]),
@@ -341,7 +341,7 @@ fn applied_close_and_lead_taken_prune_empty_entries_and_keep_live_state() {
             starvation_threshold_ms: 0,
             queue_size: 4,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         }])
         .over([-10]),
         ..Pool::with_room(0)
@@ -429,7 +429,7 @@ fn starved_ahead_and_fits_behind_prune_emptied_orders() {
             starvation_threshold_ms: 500,
             queue_size: 4,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         }]),
         ..Pool::with_room(0)
     };
@@ -466,7 +466,7 @@ fn starved_ahead_and_fits_behind_prune_emptied_orders() {
                 starvation_threshold_ms: 500,
                 queue_size: 4,
                 queue_order: order,
-                reserved_share: 0.0,
+                limit_percent: 100,
             }]),
             ..Pool::with_room(1)
         };
@@ -584,7 +584,7 @@ fn draining_oversized_orders_rejects_tombstoned_spare() {
             starvation_threshold_ms: 0,
             queue_size: 256,
             queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
+            limit_percent: 100,
         }]),
         ..Pool::with_room(0)
     };
@@ -629,7 +629,7 @@ fn draining_oversized_rings_rejects_tombstoned_spare() {
             starvation_threshold_ms: 0,
             queue_size: 200,
             queue_order: QueueOrder::TenantFair,
-            reserved_share: 0.0,
+            limit_percent: 100,
         }])
         .over([-100]),
         ..Pool::with_room(0)
