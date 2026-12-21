@@ -163,7 +163,7 @@ impl Drop for OutWord<'_> {
         let sent = |dispatch| sent_on_file(found, said, dispatch);
         world
             .front()
-            .lease_said(lease, &said, || stood_on(found), sent);
+            .lease_said(lease, &said, || stood_on(found, said), sent);
     }
 }
 
@@ -188,9 +188,16 @@ fn sent_on_file(found: &Sides, said: Said, dispatch: Dispatch) -> (Side, Option<
     (side, held)
 }
 
-fn stood_on(found: &Sides) -> Target {
+fn stood_on(found: &Sides, said: Said) -> Target {
     let record = &found.record;
-    let own = record.target_at(record.lease.target_index);
+    // `found` stands as before the word: a single's dispatch names its worker by its own index.
+    let single_index = match said {
+        Said::Dispatched(dispatch, _) if found.decode.is_none() => Some(dispatch.target_index),
+        _ => None,
+    };
+    let own = single_index
+        .and_then(|index| record.target_at(index))
+        .or_else(|| record.target_at(record.lease.target_index));
     let (id, dp_rank) = own.unwrap_or((record.target, 0));
     let pair = found.decode.map(|decode| {
         let stands = decode.target_at(decode.target_index);
