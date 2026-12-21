@@ -418,22 +418,39 @@ fn a_request_asked_alone_at_a_sides_phase_walks_the_tree_the_pairs_side_walks() 
         let whole = table.column_tree().expect("the tree of a column");
         assert!(ptr::eq(whole, walks.1), "one tree of the place");
         let key = entry.named.as_ref().map(|(_, key)| key);
-        let (mut column, mut decided, mut seen) = (Column::default(), None, Vec::new());
+        let mut column = Column::default();
+        for (places, want) in [
+            (Some(&[][..]), 0),
+            (Some(&[0][..]), 0),
+            (Some(&[1][..]), 4),
+            (Some(&[0, 2][..]), 0),
+            (Some(&[0, 1, 2][..]), 4),
+        ] {
+            let mut decided = None;
+            walk_side(
+                Some(walks).zip(key),
+                (&bed.workers, places),
+                &paired,
+                &mut column,
+                &mut decided,
+                |_| None,
+                |rows, _| {
+                    assert_eq!(held(rows.rows()), [(0, 0), (0, 4), (0, 0), (0, 0)]);
+                    assert_eq!(rows.deepest(), want);
+                },
+            );
+        }
+        let (mut decided, mut seen) = (None, Vec::new());
         walk_side(
             Some(walks).zip(key),
-            &bed.workers,
+            (&bed.workers, None),
             &paired,
             &mut column,
             &mut decided,
             |decision| decision.pick().map(|_| bed.workers[2].url()),
             |rows, decided| {
                 seen = held(rows.rows());
-                assert_eq!(rows.deepest_among(None), 4);
-                assert_eq!(rows.deepest_among(Some(&[])), 0);
-                assert_eq!(rows.deepest_among(Some(&[0])), 0);
-                assert_eq!(rows.deepest_among(Some(&[1])), 4);
-                assert_eq!(rows.deepest_among(Some(&[0, 2])), 0);
-                assert_eq!(rows.deepest_among(Some(&[0, 1, 2])), 4);
+                assert_eq!(rows.deepest(), 4);
                 *decided = Some(picked(2, bed.ids[2]));
             },
         );

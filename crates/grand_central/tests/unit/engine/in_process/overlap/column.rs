@@ -290,3 +290,79 @@ fn a_list_finds_a_recorded_workers_row_by_its_id() {
     assert_eq!(rows.get(&WorkerId(40)), Some(&ascending[searched].1));
     assert_eq!(rows.len(), 3);
 }
+
+#[test]
+fn a_sides_column_tracks_deepest_overlap_within_eligible_places() {
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let asked = prompt(1_000, 4);
+    let hashes = hashes_of(&asked);
+    store(&index, 0, &hashes[..2]);
+    store(&index, 2, &hashes);
+    let bed = Bed::new(affinity, paired(), 4);
+    let facts = request(&asked, 7, NOW);
+    let list = Asked {
+        affinity: &bed.affinity,
+        spec: &bed.spec,
+        workers: &bed.workers,
+        ids: &bed.ids,
+        model: MODEL,
+        phase: Phase::Prefill,
+        now: NOW,
+    };
+    let fill_deepest = |bed: &Bed, list: &Asked<'_>, facts: &RequestFacts<'_>, places| {
+        bed.pool.with_table(list, |table| {
+            let (mut buffers, mut col) = (Buffers::new(), Column::default());
+            table.fill(facts, None, (true, places), &mut buffers, &mut col, 4);
+            (col.deepest(), held(col.rows()))
+        })
+    };
+    let full = [(2, 0), (0, 0), (4, 0), (0, 0)];
+    for (places, want) in [
+        (None, 4),
+        (Some(&[][..]), 0),
+        (Some(&[1, 3][..]), 0),
+        (Some(&[0][..]), 2),
+        (Some(&[0, 1, 3][..]), 2),
+        (Some(&[0, 2][..]), 4),
+        (Some(&[2][..]), 4),
+    ] {
+        let (deepest, rows) = fill_deepest(&bed, &list, &facts, places);
+        assert_eq!(deepest, want, "index fill with places={places:?}");
+        assert_eq!(rows, full, "filtering deepest must keep full column rows");
+    }
+
+    let (affinity, _, _) = hosted(false);
+    let rec = Bed::new(affinity, paired(), 4);
+    let (column_of, read) = rec.column(&facts, Phase::Prefill);
+    let read = read.expect("the record speaks for the prefills");
+    record_by_column(
+        &rec.pool,
+        Phase::Prefill,
+        &facts,
+        read,
+        &column_of,
+        rec.ids[1],
+    );
+    let rec_list = Asked {
+        affinity: &rec.affinity,
+        spec: &rec.spec,
+        workers: &rec.workers,
+        ids: &rec.ids,
+        model: MODEL,
+        phase: Phase::Prefill,
+        now: NOW,
+    };
+    let rec_full = [(0, 0), (0, 4), (0, 0), (0, 0)];
+    for (places, want) in [
+        (None, 4),
+        (Some(&[][..]), 0),
+        (Some(&[0, 2, 3][..]), 0),
+        (Some(&[1][..]), 4),
+        (Some(&[0, 1, 2][..]), 4),
+    ] {
+        let (deepest, rows) = fill_deepest(&rec, &rec_list, &facts, places);
+        assert_eq!(deepest, want, "record fill with places={places:?}");
+        assert_eq!(rows, rec_full);
+    }
+}

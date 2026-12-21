@@ -149,9 +149,7 @@ A binding that takes one class by a header can name an admission that its neighb
 ## A request's size
 
 **One new metric, by which a load limit sizes a request at the tokens that its worker must compute.**
-Built: the metric on a load limit of the `single` role, in a host's own process and at a controller, as far as [Build order](#build-order) says.
-Built too: the metric on a load limit of the `prefill` or `decode` role, for a pair and for an encode request, in a host's own process.
-Proposed and not built: those two roles at a controller.
+Built: the metric on a load limit of the `single`, `prefill` and `decode` roles, for a single, a pair and an encode request, in a host's own process and at a controller, as far as [Build order](#build-order) says.
 A prompt has two parts, and an answer is a third number.
 
 | Kind | What it is | Ahead of the answer, an estimate | At the request's end, a count |
@@ -219,10 +217,10 @@ Past the read depth the estimate reads high instead: what lies deeper counts as 
 The request's end is counted by its worker's own numbers, which [a limit](rate-limit.md) reads.
 
 **Where the estimate is taken, and how deep it reads.**
-Built, for a match: the model's index of cache events alone, in a host's own process and, on a `single` binding, at a controller.
-Built, for a load limit of the `single` role there: each road of a host's own process, below.
+Built, for a match: the model's index of cache events alone, in a host's own process and at a controller, on `single`, `pd-pair` and `epd` bindings.
+Built, for a load limit of the `single` role in a host's own process: each road of a host's own process, below.
 Built, for a pair's load limit in a host's own process: the three roads that hand a pair its prefills' column, below.
-Built, for a load limit of the `single` role at a controller: the controller's own index of cache events, as far as [Build order](#build-order) says.
+Built, for a load limit of the `single`, `prefill` or `decode` role at a controller: the controller's own index of cache events, as far as [Build order](#build-order) says.
 
 No match takes an estimate from a tree or from the record of sent prefixes.
 
@@ -1373,11 +1371,10 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 ## One fact, three readers
 
 **The estimate is one fact of the request, and a load limit, a match and a rate limit read it by one rule.**
-Built: the fact, the match that reads it and a `single` load limit's reading, as far as [Build order](#build-order) says.
-Built too: the reading of a `prefill` or `decode` load limit, for a pair and for an encode request, in a host's own process.
+Built: the fact, the match that reads it and a `single`, `prefill` or `decode` load limit's reading, in a host's own process and at a controller, as far as [Build order](#build-order) says.
 
 A rate limit's reading is built for a single request in a host's own process: [the rate limit](rate-limit.md#build-order) says how far.
-Proposed and not built: those two roles' reading at a controller, and a rate limit's for a pair, an encode request and a controller's ask.
+Proposed and not built: a rate limit's reading for a pair, an encode request and a controller's ask.
 
 The fact is the request's estimated uncached tokens: its prompt's tokens, less the deepest prefix that the host's record says a worker holds.
 Each reader takes it over the workers that it can send to.

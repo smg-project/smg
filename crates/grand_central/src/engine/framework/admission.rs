@@ -3563,6 +3563,8 @@ impl Engine {
         admissions.any(|of| of.hold.entries.by_tenant())
     }
 
+    /// `every`: each binding that can take the model's requests names an admission.
+    /// `catches`: one of them asks nothing of the request, so every request finds a binding.
     pub(crate) fn admission_for(
         &self,
         model: &str,

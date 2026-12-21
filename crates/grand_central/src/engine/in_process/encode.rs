@@ -542,6 +542,7 @@ impl EncodeLists<'_> {
                 None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
             let placed = RefCell::new(&mut *placed);
+            let places = prefill_cx.places.filter(|_| stepped.sizes());
             let over_columns = |scratch: &mut Scratch,
                                 prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
@@ -629,7 +630,7 @@ impl EncodeLists<'_> {
                     facts,
                     Some(|| listed(prefill, prefill_records)),
                     || listed(decode, decode_records),
-                    &mut buffers.columns,
+                    (&mut buffers.columns, places),
                     &mut buffers.scratch,
                     token_key,
                     // An encode request is hashed at its making.
@@ -646,7 +647,7 @@ impl EncodeLists<'_> {
                 facts,
                 Some(|| listed(prefill, prefill_records)),
                 || listed(decode, decode_records),
-                &mut buffers.columns,
+                (&mut buffers.columns, places),
                 &mut buffers.scratch,
                 token_key,
                 sends,
@@ -749,20 +750,18 @@ impl Loaded<'_, '_> {
             let spec = &self.document.spec;
             let lends: Lends<'_> = &|shadow| maker.shadow_ring(spec, shadow);
             if asks_its_admission(self, lists, &request.facts) {
-                if let Some((limits, road)) = self
-                    .document
-                    .sizes_encode
-                    .then_some(())
-                    .and_then(|()| sized_unleased(self, lists, (request, &items), loads, now))
+                let sized = self.document.sizes_encode;
+                if let Some((limits, road)) = sized
+                    .then(|| sized_unleased(self, lists, (request, &items), loads, now))
+                    .flatten()
                 {
                     let (any, by) = (self.document.any_shadow, (self, limits, road, now));
                     let room = sides.filter(|_| any).map(|s| (s, lends));
                     let d = super::hold::sized_unleased(by, request, (true, asker), |o, r, f| {
                         let (mut d, step) = (undecided(), StepBy(f));
-                        let (tok, s, enc, cnt) = (token_key, sends_to, encoder, counted);
                         decide(
-                            o, lists, r, items, loads, placed, now, tok, s, enc, cnt, room, None,
-                            step, &mut d,
+                            o, lists, r, items, loads, placed, now, token_key, sends_to, encoder,
+                            counted, room, None, step, &mut d,
                         );
                         d
                     });

@@ -945,6 +945,8 @@ impl<'a> PairLists<'a> {
                 classes: Some(self.classes),
                 ..PairPools::default()
             };
+            let p = stated.map_or(cx.places, |s| s[0].places);
+            let places = p.filter(|_| stepped.sizes());
             let over_columns = |scratch: &mut Scratch,
                                 prefill_column: &overlap::Column,
                                 decode_column: &[AffinityFacts],
@@ -1025,7 +1027,7 @@ impl<'a> PairLists<'a> {
                     facts,
                     first,
                     || listed(decode, decode_records),
-                    &mut buffers.columns,
+                    (&mut buffers.columns, places),
                     scratch,
                     token_key,
                     hashed,
@@ -1041,7 +1043,7 @@ impl<'a> PairLists<'a> {
                 facts,
                 first,
                 || listed(decode, decode_records),
-                &mut buffers.columns,
+                (&mut buffers.columns, places),
                 scratch,
                 token_key,
                 &sends_to,

@@ -1435,7 +1435,8 @@ pub(super) fn pair_estimate(
 ) -> u32 {
     let stated = facts.prompt_size();
     let blocks = facts.blocks(own.document.spec.block_size());
-    let share = Overlap::of(prefills.deepest_among(cx.places), true, blocks, false).share();
+    let share = Overlap::of(prefills.deepest(), true, blocks, false).share();
+    let _ = cx;
     load_limits.left(stated, share.held_of(stated))
 }
 
@@ -1534,7 +1535,7 @@ pub(super) fn sized_step<'m>(
 #[cold]
 #[inline(never)]
 pub(super) fn sized_unleased(
-    (own, limits, road, now): (Loaded<'_, '_>, &Arc<LoadLimits>, u8, Instant),
+    (mut own, limits, road, now): (Loaded<'_, '_>, &Arc<LoadLimits>, u8, Instant),
     request: &mut Request<'_>,
     (holds, asker): (bool, Option<&Asker>),
     run: impl FnOnce(
@@ -1555,14 +1556,12 @@ pub(super) fn sized_unleased(
         None
     };
     let (enforces, holds) = (limits.hold().enforce, holds && asker.is_some());
-    let own = if enforces && holds {
+    if enforces && holds {
         match prepare_ticket(own, limits, f, road, None, asker, now) {
-            Ok(o) => o,
+            Ok(o) => own = o,
             Err(d) => return d,
         }
-    } else {
-        own
-    };
+    }
     let (keeps, who) = (limits.hold().keeps(), holds.then_some(asker).flatten());
     let mut taken = (enforces && !holds).then_some(Step::Go);
     let take =

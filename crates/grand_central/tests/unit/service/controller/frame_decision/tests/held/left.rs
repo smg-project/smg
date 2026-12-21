@@ -848,3 +848,109 @@ fn a_pair_sizing_step_ignores_an_ineligible_cached_prefill() {
         "ineligible cached prefill must not reduce sized booking"
     );
 }
+
+#[test]
+fn a_pair_sizing_step_credits_a_shallower_eligible_cached_prefill() {
+    let document = r#"{
+      "apiVersion": "smg.policy/v1",
+      "generation": 1,
+      "view": { "labels": ["tier=fast"] },
+      "profiles": {
+        "p": {
+          "score": [
+            { "least-load": { "mean_prefill_tokens": 64 } },
+            { "prefix-affinity": { "spill": { "uncached_credit": false } } }
+          ],
+          "pick": "best"
+        },
+        "d": { "pick": "round-robin" }
+      },
+      "admissions": {
+        "batch": {
+          "load_limits": {
+            "prefill": [{ "limit": 16384, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+            "decode": [{ "limit": 32768, "metrics": [{ "name": "sent.uncached_tokens" }] }]
+          },
+          "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60000 }]
+          }
+        }
+      },
+      "bindings": [{
+        "plan": "pd-pair",
+        "labels": ["tier=fast"],
+        "profile": { "prefill": "p", "decode": "d" },
+        "admission": "batch"
+      }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let served = Controller::served_catalog(StageRegistry::builtin())
+        .holding_requests()
+        .holding_labels();
+    let spec = AppliedSpec::validate_in(&document, &served, &[]).expect("validates");
+    let store = Arc::new(MemoryStore::new());
+    let workers = WorkerObjects::new(Arc::clone(&store));
+    store.lend_cache_indexes(workers.cache_indexes());
+    let (objects, tables) = (workers.holder(), workers.kv_tables());
+    store.apply(spec).expect("above the unbound start");
+    let add = |name: &str, role: Role, fast: bool| {
+        let key = format!("http://{name}:8000");
+        let labels = if fast {
+            [("tier".to_owned(), "fast".to_owned())].into()
+        } else {
+            Default::default()
+        };
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            engine_kind: "one".to_owned(),
+            incarnation: 1,
+            role,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            labels,
+            dp_size: 1,
+            max_running: Some(4),
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        written_ready(&store, &objects, facts)
+    };
+    let deeper_ineligible = add("p0", Role::Prefill, false);
+    let shallower_eligible = add("p1", Role::Prefill, true);
+    let _cold_eligible = add("p2", Role::Prefill, true);
+    let _decode = add("d0", Role::Decode, true);
+    let head: Vec<u64> = (1..=HEAD).collect();
+    let half = HEAD / 2;
+    assert_eq!(
+        stored_chain(&tables, deeper_ineligible, 1, &head),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        stored_chain(
+            &tables,
+            shallower_eligible,
+            1,
+            &head[..usize::try_from(half).expect("half")]
+        ),
+        BatchOutcome::Applied
+    );
+    MemoryStore::set_term(&store, 1);
+
+    let bed = (Arc::clone(&store), objects);
+    let lease = pair_leased(&bed, pair_prompt_of(1, true, None, false), false);
+    assert_eq!(lease.booked, shallower_eligible);
+    let expected_left = f64::from(
+        (u32::try_from(PROMPT).expect("prompt") - u32::try_from(half).expect("half")) * BLOCK,
+    );
+    assert_eq!(
+        booked_on(&store),
+        (vec![expected_left, WHOLE], 1),
+        "shallower eligible prefill must still receive cache credit when deeper holder is ineligible"
+    );
+}

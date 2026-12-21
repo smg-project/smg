@@ -1891,7 +1891,7 @@ impl Table {
         &self,
         sent: &[TenantId],
         blocks: u32,
-        workers: &[Arc<dyn Worker>],
+        (workers, places): (&[Arc<dyn Worker>], Option<&[u32]>),
         facts: &RequestFacts<'_>,
         column: &mut Column,
     ) {
@@ -1904,7 +1904,7 @@ impl Table {
             self.by_address.rows_at(workers, address, |row| {
                 if let Some(entry) = column.write(row) {
                     entry.predicted_blocks = blocks;
-                    column.deepest = column.deepest.max(blocks);
+                    column.note(row, blocks, places);
                 }
             });
         }
@@ -1985,7 +1985,7 @@ impl Table {
         &self,
         facts: &RequestFacts<'_>,
         pred: Option<&[u64]>,
-        side: bool,
+        (side, places): (bool, Option<&[u32]>),
         buffers: &mut Buffers,
         column: &mut Column,
         rows: usize,
@@ -2021,7 +2021,7 @@ impl Table {
                 let row = self.row_of.get(number as usize).copied().unwrap_or(NONE);
                 if let Some(entry) = column.write(row) {
                     entry.overlap_blocks = blocks;
-                    column.deepest = column.deepest.max(blocks);
+                    column.note(row, blocks, places);
                 }
             }
         }
@@ -2039,7 +2039,7 @@ impl Table {
             };
             if let Some(entry) = column.write(row) {
                 entry.predicted_blocks = blocks;
-                column.deepest = column.deepest.max(blocks);
+                column.note(row, blocks, places);
             }
         }
         Some(PrefixRead { read })
@@ -2129,29 +2129,14 @@ impl Column {
         }
     }
 
-    pub(super) fn deepest_among(&self, places: Option<&[u32]>) -> u32 {
-        if !self.shown || self.deepest == 0 {
-            return 0;
+    pub(super) fn deepest(&self) -> u32 {
+        self.deepest
+    }
+
+    fn note(&mut self, row: u32, blocks: u32, places: Option<&[u32]>) {
+        if blocks > self.deepest && among(places, row) {
+            self.deepest = blocks;
         }
-        let Some(places) = places else {
-            return self.deepest;
-        };
-        let mut best = 0;
-        let check = places.len() > self.wrote.len();
-        let rows = if check { self.wrote.as_slice() } else { places };
-        for &r in rows {
-            let d = self
-                .entries
-                .get(r as usize)
-                .map_or(0, |e| e.overlap_blocks.max(e.predicted_blocks));
-            if d > best && (!check || places.binary_search(&r).is_ok()) {
-                best = d;
-                if best == self.deepest {
-                    break;
-                }
-            }
-        }
-        best
     }
 
     pub(super) fn rest(&mut self) {
@@ -2799,7 +2784,7 @@ fn column(
     };
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
-            table.fill(facts, None, true, buffers, column, workers.len())
+            table.fill(facts, None, (true, None), buffers, column, workers.len())
         })
     })
 }
@@ -2867,7 +2852,7 @@ impl<'p, T: SideKeys<'p>> Entry<'p, T> {
 /// The tree holds no lock across `next`, so the other side's walk runs inside this one's.
 fn walk_side<'w>(
     walks: Option<((&Table, &TokenTree), &TokenKey<'_>)>,
-    workers: &'w [Arc<dyn Worker>],
+    workers: (&'w [Arc<dyn Worker>], Option<&[u32]>),
     facts: &RequestFacts<'_>,
     column: &mut Column,
     decided: &mut Option<Decision>,
@@ -2918,7 +2903,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
-    columns: &mut [Column; 2],
+    (columns, places): (&mut [Column; 2], Option<&[u32]>),
     scratch: &mut S,
     token_key: impl SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
@@ -2973,12 +2958,13 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             .zip(prefill_key.as_ref())
             .map(|(table, key)| table.prefill_hashes(key, listed));
         let prefill_pred = prefill_hashes.as_deref();
-        let fill = |table: Option<&Table>, list: Option<SideList<'_>>, col: &mut Column, pred| {
+        let fill = |table: Option<&Table>, list: Option<SideList<'_>>, c: &mut Column, (p, q)| {
             let (rows, table) = (list?.workers.len(), table?);
-            with_buffers(|b| table.fill(listed, pred, true, b, col, rows))
+            with_buffers(|b| table.fill(listed, p, (true, q), b, c, rows))
         };
-        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column, prefill_pred);
-        let decode_read = fill(decode_unwalked, decode_list, decode_column, None);
+        let p = (prefill_pred, places);
+        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column, p);
+        let decode_read = fill(decode_unwalked, decode_list, decode_column, (None, None));
         let sent = OnceCell::new();
         let sent_for = |decision: &Decision, side| {
             let told = lease_events::stages_hear(decision, side);
@@ -3004,7 +2990,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         let mut decided = None;
         walk_side(
             prefill_walks,
-            prefill_workers,
+            (prefill_workers, places),
             facts,
             prefill_column,
             &mut decided,
@@ -3012,7 +2998,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
             |prefills, decided| {
                 walk_side(
                     decode_walks.zip(key),
-                    decode_workers,
+                    (decode_workers, None),
                     facts,
                     decode_column,
                     decided,
@@ -3076,7 +3062,7 @@ pub(super) fn decide_by_columns<'a, 'p, S>(
     facts: &RequestFacts<'_>,
     prefill: Option<impl Fn() -> SideList<'a>>,
     decode: impl Fn() -> SideList<'a>,
-    columns: &mut [Column; 2],
+    (columns, places): (&mut [Column; 2], Option<&[u32]>),
     scratch: &mut S,
     token_key: impl SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
@@ -3101,9 +3087,9 @@ pub(super) fn decide_by_columns<'a, 'p, S>(
                 prefill_hashes = table
                     .prefill_key(facts, &token_key)
                     .map(|key| table.prefill_hashes(&key, facts));
-                let pred = prefill_hashes.as_deref();
+                let (pred, side) = (prefill_hashes.as_deref(), (true, places));
                 with_buffers(|b| {
-                    table.fill(facts, pred, true, b, prefill_column, list.workers.len())
+                    table.fill(facts, pred, side, b, prefill_column, list.workers.len())
                 })
             })
         }
@@ -3841,7 +3827,8 @@ impl Table {
         decide: impl FnOnce(&mut RequestFacts<'_>) -> Decision,
     ) -> Decision {
         let mut column = mem::take(&mut buffers.column);
-        let read = self.fill(facts, None, false, buffers, &mut column, self.column.len());
+        let n = self.column.len();
+        let read = self.fill(facts, None, (false, None), buffers, &mut column, n);
         let mut decision = decide(&mut RequestFacts {
             affinity: column.rows(),
             ..*facts
@@ -3907,15 +3894,16 @@ impl Table {
             decision
         };
         let mut decided = None;
+        let w = (workers, None);
         sent.match_and_insert_with(&key.tokens, |found| {
             let (matched, _) = tokens_behind(sent, key, found);
             let blocks = self.blocks_of(matched, facts);
-            self.fill_sent(&found.matched_tenants, blocks, workers, facts, &mut column);
+            self.fill_sent(&found.matched_tenants, blocks, w, facts, &mut column);
             let decision = decided.insert(over(&column));
             sent_address(workers, decision, &sends_to)
         });
         let decision = decided.unwrap_or_else(|| {
-            self.fill_sent(&[], 0, workers, facts, &mut column);
+            self.fill_sent(&[], 0, w, facts, &mut column);
             over(&column)
         });
         buffers.column = column;
