@@ -1644,6 +1644,11 @@ impl<G: Generation> WorkerRegistry<G> {
         let intended_status = new_worker.status();
         let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         let mut promote_to_ready = false;
+        let retire_engine = *new_worker.connection_mode() == ConnectionMode::Http
+            || matches!(status_policy, ReplacementStatus::StartAnew { .. })
+            || new_worker.connection_mode() != old_worker.connection_mode()
+            || new_worker.metadata().spec.runtime_type != old_worker.metadata().spec.runtime_type
+            || new_worker.metadata().base_url() != old_worker.metadata().base_url();
         let prepare = || {
             if !new_worker.inherit_shared_state_from(&*old_worker) {
                 tracing::warn!(
@@ -1698,16 +1703,10 @@ impl<G: Generation> WorkerRegistry<G> {
                     }
                 }
             }
-            if !Arc::ptr_eq(&old_worker, &new_worker) {
-                old_worker.abort_background_tasks();
-            }
-            if *new_worker.connection_mode() == ConnectionMode::Http
-                || matches!(status_policy, ReplacementStatus::StartAnew { .. })
-                || new_worker.connection_mode() != old_worker.connection_mode()
-                || new_worker.metadata().spec.runtime_type
-                    != old_worker.metadata().spec.runtime_type
-                || new_worker.metadata().base_url() != old_worker.metadata().base_url()
-            {
+            if retire_engine {
+                if !Arc::ptr_eq(&old_worker, &new_worker) {
+                    old_worker.abort_background_tasks();
+                }
                 liveness::retire_engine_stall(&new_worker, "worker replaced");
             }
         };
@@ -3654,7 +3653,13 @@ mod overload_edge {
         ) {
             let update = self.global_routing_update.lock();
             let left = match &entering {
-                Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
+                Some(worker) => {
+                    let left = self.workers.insert(worker_id.clone(), Arc::clone(worker));
+                    if let Some(old) = left.as_ref().filter(|old| !Arc::ptr_eq(old, worker)) {
+                        old.abort_background_tasks();
+                    }
+                    left
+                }
                 None => self.workers.remove(worker_id).map(|(_, worker)| worker),
             };
             (left, update)

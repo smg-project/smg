@@ -6105,3 +6105,101 @@ async fn start_anew_replacement_retires_inherited_push_marker_before_exposing_re
         "StartAnew must retire inherited push markers before exposing the replacement handle"
     );
 }
+
+#[tokio::test]
+async fn same_backend_grpc_replacement_preserves_recovery_report_before_swap() {
+    use crate::identity::basic::RuntimeType;
+
+    let (registry, monitor) = build_monitor();
+    let make = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(crate::test_support::no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    let blocker = make("grpc://w-same-backend-blocker:8000");
+    let blocker_id = registry.register(Arc::clone(&blocker)).unwrap();
+
+    let url = "grpc://w-same-backend-recovery:8000";
+    let old = make(url);
+    let old_id = registry.register(Arc::clone(&old)).unwrap();
+    let old_rt = old.runtime_state().expect("old runtime");
+
+    let mut wedged = pushed(1);
+    wedged.engine_silence = Some(Duration::from_millis(5_000));
+    wedged.reports_every_step = true;
+    monitor.apply_pushed_load(&old, 0, &wedged, Instant::now());
+    assert_eq!(old.stall_reason(), Some(StallReason::Wedged));
+    assert!(old_rt.engine_stalled());
+    let rev_before = old_rt.revision();
+
+    // Hold global_routing_update so replacement pauses after prepare and before swapping workers.
+    let (reached_rx, resume_tx) = registry.arm_after_worker_leave_pause();
+    let reg_block = Arc::clone(&registry);
+    let blocker_id_bg = blocker_id.clone();
+    let block_handle = std::thread::spawn(move || reg_block.remove(&blocker_id_bg).unwrap());
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocker removal holds global_routing_update");
+
+    let next = make(url);
+    let reg_replace = Arc::clone(&registry);
+    let old_id_bg = old_id.clone();
+    let next_bg = Arc::clone(&next);
+    let replace_handle = std::thread::spawn(move || reg_replace.replace(&old_id_bg, next_bg));
+
+    let prepare_deadline = Instant::now() + Duration::from_secs(5);
+    while old_rt.revision() == rev_before {
+        assert!(
+            Instant::now() < prepare_deadline,
+            "same-backend replacement never entered prepare"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        registry.is_current_handle(&old),
+        "old handle must remain current while replacement waits for global_routing_update"
+    );
+
+    // Deliver recovery report on the still-current old handle while replacement waits to swap.
+    let mut recovered = pushed(1);
+    recovered.engine_silence = None;
+    recovered.reports_every_step = true;
+    monitor.apply_pushed_load(&old, 0, &recovered, Instant::now());
+
+    let _ = resume_tx.send(());
+    block_handle.join().expect("blocker removal completes");
+    assert!(
+        replace_handle
+            .join()
+            .expect("same-backend replacement completes"),
+        "same-backend replacement must succeed"
+    );
+
+    let next_rt = next.runtime_state().expect("next runtime");
+    assert!(Arc::ptr_eq(&old_rt, &next_rt));
+    assert_eq!(
+        next.stall_reason(),
+        None,
+        "recovery report arriving on still-current predecessor during same-backend gRPC replacement must clear Wedged"
+    );
+    assert!(
+        !next_rt.engine_stalled(),
+        "recovery report arriving before swap must clear inherited engine_stalled"
+    );
+
+    // Once swapped, old handle is superseded and late wedged reports on it are ignored.
+    monitor.apply_pushed_load(&old, 0, &wedged, Instant::now());
+    assert_eq!(
+        next.stall_reason(),
+        None,
+        "superseded old handle must not re-wedge the replacement after swap"
+    );
+    assert!(!next_rt.engine_stalled());
+}

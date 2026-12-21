@@ -641,7 +641,7 @@ const OVERLOADED_BIT: u64 = 1 << 3;
 /// Cleared on `Unreachable`: the transport is gone, so the next record speaks for the engine.
 const ENGINE_STALLED_BIT: u64 = 1 << 4;
 const CONTACT_EPOCH_SHIFT: u32 = 5;
-const FAILED_MS_SHIFT: u32 = 21;
+const FAILED_MS_SHIFT: u32 = 26;
 const FLAGS_MASK: u64 = (1 << CONTACT_EPOCH_SHIFT) - 1;
 const NON_FAILED_MASK: u64 = (1 << FAILED_MS_SHIFT) - 1;
 const CONTACT_EPOCH_MASK: u64 = NON_FAILED_MASK & !FLAGS_MASK;
@@ -659,6 +659,14 @@ pub(crate) struct RoutingWriteGuard<'a>(&'a AtomicU64);
 impl Drop for RoutingWriteGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_add(VER_STEP - 1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) struct RequestFailureGuard<'a>(&'a AtomicUsize);
+
+impl Drop for RequestFailureGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -683,9 +691,9 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
-    /// Packed: stall (0..2), request-only (2), overload (3), engine-stalled (4), contact_epoch (5..21), failed_ms (21..64).
+    /// Packed: stall (0..2), request-only (2), overload (3), engine-stalled (4), contact_epoch (5..26), failed_ms (26..64).
     liveness_word: AtomicU64,
-    contact_gen: AtomicU64,
+    queued_request_failures: AtomicUsize,
     /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
     /// outside `publish_lock` and `prefill`.
@@ -1045,7 +1053,7 @@ impl WorkerRuntime {
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
             liveness_word: AtomicU64::new(0),
-            contact_gen: AtomicU64::new(0),
+            queued_request_failures: AtomicUsize::new(0),
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
@@ -1144,19 +1152,27 @@ impl WorkerRuntime {
         })?))
     }
 
-    pub(crate) fn contact_gen(&self) -> u64 {
-        self.contact_gen.load(Ordering::Acquire)
+    /// Registers a queued request failure and returns the `contact_epoch` visible after it.
+    /// `SeqCst` orders the increment before the epoch load so same-ms tokens stop coalescing.
+    pub(crate) fn begin_request_failure(&self) -> (RequestFailureGuard<'_>, u64) {
+        self.queued_request_failures.fetch_add(1, Ordering::SeqCst);
+        let epoch = self.liveness_word.load(Ordering::SeqCst) & CONTACT_EPOCH_MASK;
+        (RequestFailureGuard(&self.queued_request_failures), epoch)
+    }
+
+    pub(crate) fn contact_epoch(&self) -> u64 {
+        self.liveness_word.load(Ordering::Acquire) & CONTACT_EPOCH_MASK
     }
 
     pub(crate) fn note_request_transport_failure(
         &self,
         now: u64,
-        contact_gen: u64,
+        contact_epoch: u64,
         _lock: &MutexGuard<'_, ()>,
     ) -> Option<Option<StallReason>> {
         let now = now.clamp(1, MAX_FAILED_MS) << FAILED_MS_SHIFT;
         let prev = self.update_liveness(|w| {
-            if self.contact_gen.load(Ordering::Acquire) != contact_gen {
+            if (w & CONTACT_EPOCH_MASK) != contact_epoch {
                 return None;
             }
             let mon =
@@ -1478,8 +1494,10 @@ impl WorkerRuntime {
         self.liveness_lock.try_lock()
     }
 
+    /// Advances `contact_epoch` and clears `failed_ms` in one `liveness_word` CAS so a failure
+    /// validated against an older epoch cannot commit after this contact, and a newer failure's
+    /// stamp cannot be erased by it.
     fn bump_contact_and_clear_failure(&self) {
-        self.contact_gen.fetch_add(1, Ordering::AcqRel);
         let _ = self
             .liveness_word
             .try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
@@ -1502,10 +1520,12 @@ impl WorkerRuntime {
 
     /// [`Self::note_token_progress`] at `now` on the gateway clock.
     pub fn note_token_progress_at(&self, now: u64) {
-        // A token within the stamped millisecond returns after one load; otherwise per-token stores
-        // and the notifier would bounce cache lines between cores.
+        // Return after shared loads within the stamped ms so per-token stores do not bounce cache
+        // lines. Read `queued_request_failures` before `liveness_word` so Acquire pairs with the
+        // guard's Release decrement and cannot miss both a queued failure and its veto.
         if self.last_token_ms.load(Ordering::Relaxed) == now
-            && (self.liveness_word.load(Ordering::Relaxed) & (!NON_FAILED_MASK | STALL_MASK)) == 0
+            && self.queued_request_failures.load(Ordering::Acquire) == 0
+            && (self.liveness_word.load(Ordering::Acquire) & (!NON_FAILED_MASK | STALL_MASK)) == 0
         {
             return;
         }
