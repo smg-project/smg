@@ -229,12 +229,10 @@ fn render_message<S: PromptSink>(
     prompt: &mut S,
     index: usize,
     messages: &[Value],
-    override_tools: Option<Option<&[&Value]>>,
     last_user_idx: Option<usize>,
     thinking_mode: ThinkingMode,
 ) -> Result<(), DsEncodingError> {
     let turn = Turn::read(index, messages)?;
-    let tools = override_tools.unwrap_or(turn.tools.as_deref());
 
     // The thinking token after a user or developer message opens the thinking
     // at the last user turn in thinking mode and closes it everywhere else.
@@ -243,9 +241,9 @@ fn render_message<S: PromptSink>(
     match turn.role {
         "system" => {
             prompt.push_str(turn.content);
-            push_tools_and_response_format(prompt, tools, turn.response_format);
+            push_tools_and_response_format(prompt, turn.tools.as_deref(), turn.response_format);
         }
-        "developer" => render_developer(prompt, &turn, tools, opens_thinking)?,
+        "developer" => render_developer(prompt, &turn, opens_thinking)?,
         "user" => render_user(prompt, turn.content, opens_thinking),
         "assistant" => {
             // The turn's thinking goes out in thinking mode after the last
@@ -276,12 +274,11 @@ fn thinking_token(opens_thinking: bool) -> &'static str {
 fn render_developer<S: PromptSink>(
     prompt: &mut S,
     turn: &Turn<'_>,
-    tools: Option<&[&Value]>,
     opens_thinking: bool,
 ) -> Result<(), DsEncodingError> {
     let content = turn.developer_content()?;
     prompt.push_control(USER);
-    push_tools_and_response_format(prompt, tools, turn.response_format);
+    push_tools_and_response_format(prompt, turn.tools.as_deref(), turn.response_format);
     let _ = write!(prompt, "\n\n# The user's message is: {content}");
     prompt.push_control(ASSISTANT);
     prompt.push_control(thinking_token(opens_thinking));
@@ -653,19 +650,25 @@ fn render_into<S: PromptSink>(
             if let Some(tools) = carried {
                 push_tools_and_response_format(prompt, Some(tools), None);
             }
-        } else if full_messages
-            .first()
-            .is_some_and(|m| text(m, "role") != "tool")
-        {
-            render_message(
-                prompt,
-                0,
-                full_messages,
-                Some(carried),
-                last_user_idx,
-                thinking_mode,
-            )?;
-            idx = 1;
+        } else if let Some(first) = full_messages.first() {
+            // Mirrors `render_message`'s system/developer arms inline so the main loop stays single-caller.
+            match text(first, "role") {
+                "system" => {
+                    let turn = Turn::read(0, full_messages)?;
+                    prompt.push_str(turn.content);
+                    push_tools_and_response_format(prompt, carried, turn.response_format);
+                    idx = 1;
+                }
+                "developer" => {
+                    let mut turn = Turn::read(0, full_messages)?;
+                    turn.tools = (!converted.is_empty()).then_some(converted);
+                    let opens_thinking =
+                        equals_last_user(0, last_user_idx) && thinking_mode.is_thinking();
+                    render_developer(prompt, &turn, opens_thinking)?;
+                    idx = 1;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -723,15 +726,8 @@ fn render_into<S: PromptSink>(
             }
             idx = run_end;
         } else {
-            render_message(
-                prompt,
-                idx,
-                full_messages,
-                None,
-                last_user_idx,
-                thinking_mode,
-            )
-            .map_err(remap_err)?;
+            render_message(prompt, idx, full_messages, last_user_idx, thinking_mode)
+                .map_err(remap_err)?;
             idx += 1;
         }
     }
