@@ -12,7 +12,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::{runtime::Builder, sync::mpsc::unbounded_channel, task::yield_now};
+use tokio::{runtime::Builder, sync::mpsc::unbounded_channel};
 
 use super::*;
 
@@ -101,6 +101,20 @@ where
             .enable_time()
             .build()
             .expect("current-thread runtime");
+        rt.block_on(make());
+    });
+}
+
+fn block_paused_in_thread<F>(what: &'static str, make: impl FnOnce() -> F + Send + 'static)
+where
+    F: Future<Output = ()>,
+{
+    run_bounded(what, move || {
+        let rt = Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("paused current-thread runtime");
         rt.block_on(make());
     });
 }
@@ -485,7 +499,6 @@ fn panicking_redial_waker_closes_session_without_spawning_readers() {
                 .expect_err("first waker panic must resume");
             assert_eq!(err.downcast_ref::<&str>(), Some(&"redial waker 1 panic"));
 
-            yield_now().await;
             assert!(
                 controller.is_closed(),
                 "controller stream reader must not spawn on panicking redial ({count})"
@@ -527,4 +540,214 @@ fn run_bounded_propagates_assertion_panic_instead_of_deadlock_error() {
         .or_else(|| err.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("<non-string panic>");
     assert_eq!(msg, "ordinary assertion failure");
+}
+
+#[test]
+fn panicking_redial_waker_schedules_grace_fallback_without_spawning_readers() {
+    block_paused_in_thread("panicking redial grace fallback", || async {
+        let grace = Peer::grace();
+        let mut peer = Peer::patient(8);
+        drop(peer.redial_speaking(8, 3));
+        peer.read_hello().await;
+        let mut counts = peer.link.gateways();
+        assert_eq!(*counts.borrow_and_update(), 0, "welcome stated 0");
+
+        let host = Host::of(holding(true), 2, &peer);
+        let request = host.request();
+        let t1 = held(&host, &mut peer, &request, queued(TICKET)).await;
+        peer.end_session().await;
+        sleep(grace / 2).await;
+        assert_eq!(*counts.borrow(), 0, "inside prior grace period");
+
+        let p1 = Arc::new(PanicWaker {
+            msg: "grace fallback redial panic",
+            ran: AtomicBool::new(false),
+        });
+        let waker1 = Waker::from(Arc::clone(&p1));
+        let mut cx1 = Context::from_waker(&waker1);
+        let mut f1 = pin!(host.engine.turn(t1));
+        assert!(f1.as_mut().poll(&mut cx1).is_pending());
+
+        let (controller, session) = unbounded_channel();
+        let (decide, decisions) = unbounded_channel();
+        let err = catch_unwind(AssertUnwindSafe(|| peer.redial_over(8, session, decisions)))
+            .expect_err("redial waker panic must resume");
+        assert_eq!(
+            err.downcast_ref::<&str>(),
+            Some(&"grace fallback redial panic")
+        );
+        assert!(controller.is_closed(), "controller reader must not spawn");
+        assert!(decide.is_closed(), "decide reader must not spawn");
+        assert!(!host.link.stands(), "session closed on panic");
+        assert_eq!(*counts.borrow(), 0, "still awaiting grace period");
+        assert!(p1.ran.load(Ordering::SeqCst));
+        assert_eq!(f1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+
+        sleep(grace - Duration::from_millis(1)).await;
+        assert_eq!(
+            *counts.borrow(),
+            0,
+            "previous timer invalidated and new grace period not yet elapsed"
+        );
+        assert_eq!(counts.has_changed().ok(), Some(false));
+
+        timeout(Duration::from_secs(1), counts.changed())
+            .await
+            .expect("grace fallback fires after panicked redial")
+            .expect("watch stays open");
+        assert_eq!(*counts.borrow_and_update(), 1, "falls back to one host");
+    });
+
+    block_paused_in_thread("superseded panicked redial grace timer", || async {
+        let grace = Peer::grace();
+        let mut peer2 = Peer::patient(8);
+        drop(peer2.redial_speaking(8, 3));
+        peer2.read_hello().await;
+        let mut counts2 = peer2.link.gateways();
+        assert_eq!(*counts2.borrow_and_update(), 0);
+        let host2 = Host::of(holding(true), 2, &peer2);
+        let req2 = host2.request();
+        let t2 = held(&host2, &mut peer2, &req2, queued(TICKET)).await;
+        peer2.end_session().await;
+
+        let p2 = Arc::new(PanicWaker {
+            msg: "superseded redial panic",
+            ran: AtomicBool::new(false),
+        });
+        let waker2 = Waker::from(Arc::clone(&p2));
+        let mut cx2 = Context::from_waker(&waker2);
+        let mut f2 = pin!(host2.engine.turn(t2));
+        assert!(f2.as_mut().poll(&mut cx2).is_pending());
+
+        let (_c2, s2) = unbounded_channel();
+        let (_d2, dec2) = unbounded_channel();
+        let _ = catch_unwind(AssertUnwindSafe(|| peer2.redial_over(8, s2, dec2)))
+            .expect_err("redial waker panic must resume");
+        assert!(p2.ran.load(Ordering::SeqCst));
+        assert_eq!(f2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+
+        sleep(grace / 2).await;
+        drop(peer2.redial_speaking(8, 3));
+        sleep(grace * 2).await;
+        assert_eq!(
+            *counts2.borrow(),
+            0,
+            "new standing session supersedes panicked redial's grace timer"
+        );
+        assert_eq!(counts2.has_changed().ok(), Some(false));
+    });
+}
+
+#[test]
+fn panicking_reader_waker_closes_session_and_schedules_grace_fallback() {
+    block_paused_in_thread("panicking controller reader waker", || async {
+        let grace = Peer::grace();
+        let mut peer = Peer::patient(8);
+        drop(peer.redial_speaking(8, 3));
+        peer.read_hello().await;
+        let mut counts = peer.link.gateways();
+        assert_eq!(*counts.borrow_and_update(), 0);
+        let host = Host::of(holding(true), 2, &peer);
+        let request = host.request();
+        let t1 = held(&host, &mut peer, &request, queued(TICKET)).await;
+        let t2 = held(&host, &mut peer, &request, queued(TICKET + 1)).await;
+
+        let p1 = Arc::new(PanicWaker {
+            msg: "turns reader panic",
+            ran: AtomicBool::new(false),
+        });
+        let check2 = Arc::new(CheckUnlockedWaker {
+            link: host.link.clone(),
+            woke: AtomicBool::new(false),
+            stands: AtomicBool::new(false),
+        });
+        let waker1 = Waker::from(Arc::clone(&p1));
+        let waker2 = Waker::from(Arc::clone(&check2));
+        let mut cx1 = Context::from_waker(&waker1);
+        let mut cx2 = Context::from_waker(&waker2);
+        let mut f1 = pin!(host.engine.turn(t1));
+        let mut f2 = pin!(host.engine.turn(t2));
+        assert!(f1.as_mut().poll(&mut cx1).is_pending());
+        assert!(f2.as_mut().poll(&mut cx2).is_pending());
+
+        let term = host.link.term_floor() + 1;
+        peer.controller(
+            term,
+            Some(controller_frame::Frame::Turns(proto::Turns {
+                tickets: vec![TICKET, TICKET + 1],
+            })),
+        );
+        timeout(Duration::from_secs(1), host.link.closed())
+            .await
+            .expect("controller reader panic must close session");
+        assert!(!host.link.stands());
+        assert!(matches!(
+            host.link.ended().as_deref(),
+            Some(Error::LinkEnded)
+        ));
+        assert!(p1.ran.load(Ordering::SeqCst));
+        assert!(check2.woke.load(Ordering::SeqCst));
+        assert_eq!(f1.as_mut().poll(&mut cx1), Poll::Ready(Turn::Now));
+        assert_eq!(f2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+
+        sleep(grace - Duration::from_millis(1)).await;
+        assert_eq!(*counts.borrow(), 0);
+        timeout(Duration::from_secs(1), counts.changed())
+            .await
+            .expect("controller reader panic schedules grace fallback")
+            .expect("watch stays open");
+        assert_eq!(*counts.borrow_and_update(), 1);
+    });
+
+    block_paused_in_thread("panicking decide reader waker", || async {
+        let grace = Peer::grace();
+        let mut document = admitting("enforce");
+        let batch = document.admissions.get_mut("batch").expect("the admission");
+        let scheduler = batch.scheduler.as_mut().expect("a scheduler");
+        scheduler.queues[0].timeout_ms = Some(5_000);
+        let mut peer = Peer::patient(1);
+        drop(peer.redial_speaking(1, 3));
+        peer.read_hello().await;
+        let mut counts = peer.link.gateways();
+        assert_eq!(*counts.borrow_and_update(), 0);
+        let host = Host::of(holds(document), 2, &peer);
+        let spent = PlaceRequest {
+            request_id: Some("\u{9}"),
+            ..host.request()
+        };
+        assert_eq!(host.frame(&mut peer, &spent).ticket, None);
+        let asked = host.ask(&host.request()).await;
+        assert!(matches!(asked.unavailable(), Some(Unavailable::NoCredit)));
+        let older = kept_by(asked.place(&host.request()));
+
+        let p_credit = Arc::new(PanicWaker {
+            msg: "credit reader panic",
+            ran: AtomicBool::new(false),
+        });
+        let waker_c = Waker::from(Arc::clone(&p_credit));
+        let mut cx_c = Context::from_waker(&waker_c);
+        let mut f_c = pin!(host.engine.turn(older));
+        assert!(f_c.as_mut().poll(&mut cx_c).is_pending());
+
+        let term = host.link.term_floor() + 1;
+        peer.answer(0, term, Answer::Credit(proto::Credit { window: 1 }));
+        timeout(Duration::from_secs(1), host.link.closed())
+            .await
+            .expect("decide reader panic must close session");
+        assert!(!host.link.stands());
+        assert!(matches!(
+            host.link.ended().as_deref(),
+            Some(Error::LinkEnded)
+        ));
+        assert!(p_credit.ran.load(Ordering::SeqCst));
+        assert_eq!(f_c.as_mut().poll(&mut cx_c), Poll::Ready(Turn::Now));
+
+        sleep(grace - Duration::from_millis(1)).await;
+        assert_eq!(*counts.borrow(), 0);
+        timeout(Duration::from_secs(1), counts.changed())
+            .await
+            .expect("decide reader panic triggers controller reader grace fallback")
+            .expect("watch stays open");
+        assert_eq!(*counts.borrow_and_update(), 1);
+    });
 }

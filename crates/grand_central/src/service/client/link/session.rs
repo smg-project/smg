@@ -1,10 +1,11 @@
 //! What the handles of one link share, and the session the link runs on it.
 
 use std::{
+    any::Any,
     collections::{BTreeSet, VecDeque},
     mem,
     ops::Deref,
-    panic::resume_unwind,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -298,6 +299,42 @@ impl Shared {
         }
     }
 
+    fn awaits_alone(&self, welcome: &Arc<Welcome>) -> bool {
+        let state = self.state.lock();
+        Arc::ptr_eq(&state.welcome, welcome) && *self.gateways.borrow() == 0
+    }
+
+    async fn sleep_alone(shared: Weak<Self>, welcome: Arc<Welcome>) {
+        sleep(Duration::from_millis(u64::from(welcome.grace_period_ms))).await;
+        if let Some(shared) = shared.upgrade() {
+            shared.alone(&welcome);
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the grace timer holds only a weak link and exits after grace_period_ms"
+    )]
+    fn schedule_alone(self: &Arc<Self>, welcome: Arc<Welcome>) {
+        if self.awaits_alone(&welcome) {
+            let shared = Arc::downgrade(self);
+            drop(tokio::spawn(Self::sleep_alone(shared, welcome)));
+        }
+    }
+
+    fn fail_on_panic(
+        self: &Arc<Self>,
+        session: u64,
+        welcome: Option<Arc<Welcome>>,
+        panic: Box<dyn Any + Send>,
+    ) -> ! {
+        contained(|| Self::end(self.state.lock(), session, Error::LinkEnded));
+        if let Some(welcome) = welcome {
+            contained(|| self.schedule_alone(welcome));
+        }
+        resume_unwind(panic);
+    }
+
     pub(super) fn say_breaker(&self) {
         self.says_breaker.store(true, Ordering::Relaxed);
     }
@@ -466,10 +503,9 @@ impl Shared {
         };
         // The line's buffer is freed outside the lock.
         drop(line);
-        // Notify before spawning readers; close the session if a waker panics.
+        // Notify before spawning readers; close and arm grace fallback if a waker panics.
         if let Some(panic) = wakes.flush() {
-            contained(|| Self::end(self.state.lock(), session, Error::LinkEnded));
-            resume_unwind(panic);
+            self.fail_on_panic(session, Some(welcome), panic);
         }
         Some([
             self.reader(
@@ -955,7 +991,11 @@ impl Shared {
                     };
                     let status = match next {
                         Some(Ok(frame)) => {
-                            read(&shared, session, frame);
+                            if let Err(panic) =
+                                catch_unwind(AssertUnwindSafe(|| read(&shared, session, frame)))
+                            {
+                                shared.fail_on_panic(session, welcome, panic);
+                            }
                             continue;
                         }
                         Some(Err(status)) => status,
@@ -968,17 +1008,13 @@ impl Shared {
             let Some(welcome) = welcome else {
                 return;
             };
-            let left = |shared: Arc<Self>| {
-                let state = shared.state.lock();
-                Arc::ptr_eq(&state.welcome, &welcome) && *shared.gateways.borrow() == 0
-            };
-            if !shared.upgrade().is_some_and(left) {
+            if !shared
+                .upgrade()
+                .is_some_and(|shared| shared.awaits_alone(&welcome))
+            {
                 return;
             }
-            sleep(Duration::from_millis(u64::from(welcome.grace_period_ms))).await;
-            if let Some(shared) = shared.upgrade() {
-                shared.alone(&welcome);
-            }
+            Self::sleep_alone(shared, welcome).await;
         })
     }
 
