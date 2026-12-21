@@ -2513,3 +2513,194 @@ async fn on_failure_runs_once_when_workflow_is_cancelled_before_retry() {
         "on_failure must run once when a failed attempt will not be retried due to cancellation"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn short_waiter_timeout_on_cancelled_retrying_workflow_retains_state_and_runs_on_failure() {
+    struct OnRetrying(Arc<Notify>);
+    #[async_trait::async_trait]
+    impl EventSubscriber for OnRetrying {
+        async fn on_event(&self, event: &WorkflowEvent) {
+            if matches!(event, WorkflowEvent::StepRetrying { .. }) {
+                self.0.notify_one();
+            }
+        }
+    }
+
+    struct RetryFailHookStep {
+        on_failure_calls: Arc<AtomicU32>,
+        on_failure_done: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl StepExecutor<TestWorkflowData> for RetryFailHookStep {
+        async fn execute(
+            &self,
+            _context: &mut WorkflowContext<TestWorkflowData>,
+        ) -> WorkflowResult<StepResult> {
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("retry_step"),
+                message: "transient".into(),
+            })
+        }
+
+        async fn on_failure(
+            &self,
+            _context: &WorkflowContext<TestWorkflowData>,
+            _error: &WorkflowError,
+        ) -> WorkflowResult<()> {
+            self.on_failure_calls.fetch_add(1, Ordering::SeqCst);
+            self.on_failure_done.notify_one();
+            Ok(())
+        }
+    }
+
+    let engine = WorkflowEngine::<TestWorkflowData>::new();
+    let retrying = Arc::new(Notify::new());
+    engine
+        .event_bus()
+        .subscribe(Arc::new(OnRetrying(Arc::clone(&retrying))))
+        .await;
+    let on_failure_calls = Arc::new(AtomicU32::new(0));
+    let on_failure_done = Arc::new(Notify::new());
+    let workflow = WorkflowDefinition::new("short_wait_cancel_retry", "Short Wait Cancel Retry")
+        .add_step(
+            StepDefinition::new(
+                "retry_step",
+                "Step cancelled with short waiter timeout during backoff",
+                Arc::new(RetryFailHookStep {
+                    on_failure_calls: Arc::clone(&on_failure_calls),
+                    on_failure_done: Arc::clone(&on_failure_done),
+                }),
+            )
+            .with_retry(RetryPolicy {
+                max_attempts: 3,
+                backoff: BackoffStrategy::Fixed(Duration::from_secs(30)),
+            }),
+        );
+    let instance_id = started(&engine, workflow).await.unwrap();
+    timeout(Duration::from_secs(5), retrying.notified())
+        .await
+        .expect("step entered retry backoff");
+    engine.cancel_workflow(instance_id).await.unwrap();
+
+    let err = engine
+        .wait_for_terminal_state(instance_id, "short cancel wait", Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(err.contains("timeout"), "expected short timeout, got {err}");
+    assert_eq!(
+        engine
+            .state_store()
+            .cleanup_old_workflows(Duration::ZERO)
+            .await,
+        0,
+        "cleanup sweep must retain cancelled state while a step is Retrying"
+    );
+    let pending = engine
+        .get_status(instance_id)
+        .await
+        .expect("cancelled state must remain while retry step settles");
+    assert_eq!(pending.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        pending.step_states[&StepId::new("retry_step")].status,
+        StepStatus::Retrying
+    );
+
+    let state = engine
+        .wait_for_terminal_state(instance_id, "settle cancel", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(state.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        state.step_states[&StepId::new("retry_step")].status,
+        StepStatus::Cancelled
+    );
+    assert_eq!(
+        on_failure_calls.load(Ordering::SeqCst),
+        1,
+        "on_failure must run once after a short waiter timeout on a cancelled retrying workflow"
+    );
+    assert!(matches!(
+        engine.get_status(instance_id).await,
+        Err(WorkflowError::NotFound(_))
+    ));
+
+    let running = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let running_wf = WorkflowDefinition::new("short_wait_cancel_running", "Short Wait Running")
+        .add_step(StepDefinition::new(
+            "held_step",
+            "Step held while cancelled",
+            Arc::new(HeldSucceedingStep {
+                running: Arc::clone(&running),
+                release: Arc::clone(&release),
+            }),
+        ));
+    let running_id = started(&engine, running_wf).await.unwrap();
+    timeout(Duration::from_secs(5), running.notified())
+        .await
+        .expect("held step running");
+    engine.cancel_workflow(running_id).await.unwrap();
+    let err = engine
+        .wait_for_terminal_state(running_id, "short running wait", Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(err.contains("timeout"), "expected short timeout, got {err}");
+    assert_eq!(
+        engine
+            .state_store()
+            .cleanup_old_workflows(Duration::ZERO)
+            .await,
+        0,
+        "cleanup sweep must retain cancelled state while a step is Running"
+    );
+    assert_eq!(
+        engine.get_status(running_id).await.unwrap().status,
+        WorkflowStatus::Cancelled
+    );
+    release.notify_one();
+    for _ in 0..50 {
+        if engine.get_status(running_id).await.unwrap().step_states[&StepId::new("held_step")]
+            .status
+            == StepStatus::Succeeded
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        engine
+            .state_store()
+            .cleanup_old_workflows(Duration::ZERO)
+            .await,
+        1,
+        "settled cancelled workflow is reclaimed by cleanup sweep"
+    );
+
+    let deleted_calls = Arc::new(AtomicU32::new(0));
+    let deleted_done = Arc::new(Notify::new());
+    let deleted_wf = WorkflowDefinition::new("deleted_during_backoff", "Deleted During Backoff")
+        .add_step(
+            StepDefinition::new(
+                "retry_step",
+                "Step whose state is removed during backoff",
+                Arc::new(RetryFailHookStep {
+                    on_failure_calls: Arc::clone(&deleted_calls),
+                    on_failure_done: Arc::clone(&deleted_done),
+                }),
+            )
+            .with_retry(RetryPolicy {
+                max_attempts: 3,
+                backoff: BackoffStrategy::Fixed(Duration::from_secs(30)),
+            }),
+        );
+    let deleted_id = started(&engine, deleted_wf).await.unwrap();
+    timeout(Duration::from_secs(5), retrying.notified())
+        .await
+        .expect("step entered backoff before delete");
+    engine.state_store().delete(deleted_id).await.unwrap();
+    timeout(Duration::from_secs(5), deleted_done.notified())
+        .await
+        .expect("on_failure still runs if state disappears during retry backoff");
+    assert_eq!(deleted_calls.load(Ordering::SeqCst), 1);
+}

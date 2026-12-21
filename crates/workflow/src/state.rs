@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 
 use crate::types::{
-    WorkflowContext, WorkflowData, WorkflowError, WorkflowInstanceId, WorkflowResult,
+    StepStatus, WorkflowContext, WorkflowData, WorkflowError, WorkflowInstanceId, WorkflowResult,
     WorkflowState, WorkflowStatus,
 };
 
@@ -33,7 +33,7 @@ pub trait StateStore<D: WorkflowData>: Send + Sync + Clone {
     /// there is none.
     async fn is_cancelled(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<bool>;
 
-    /// Keeps Running, Pending and Paused workflows; removes the others not updated within `ttl`.
+    /// Keeps active and unsettled cancelled workflows; removes the others not updated within `ttl`.
     async fn cleanup_old_workflows(&self, ttl: Duration) -> usize;
 
     /// A copy of the context of `instance_id` without the rest of its state; errors with `NotFound`
@@ -78,6 +78,14 @@ impl<D: WorkflowData> Default for InMemoryStore<D> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn is_unsettled_cancelled<D: WorkflowData>(state: &WorkflowState<D>) -> bool {
+    state.status == WorkflowStatus::Cancelled
+        && state
+            .step_states
+            .values()
+            .any(|s| matches!(s.status, StepStatus::Running | StepStatus::Retrying))
 }
 
 #[async_trait]
@@ -144,7 +152,8 @@ impl<D: WorkflowData> StateStore<D> for InMemoryStore<D> {
             if matches!(
                 state.status,
                 WorkflowStatus::Running | WorkflowStatus::Pending | WorkflowStatus::Paused
-            ) {
+            ) || is_unsettled_cancelled(state)
+            {
                 return true;
             }
 
@@ -185,7 +194,8 @@ impl<D: WorkflowData> StateStore<D> for InMemoryStore<D> {
             if matches!(
                 state.status,
                 WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
-            ) {
+            ) && !is_unsettled_cancelled(state)
+            {
                 states.remove(&instance_id);
                 return true;
             }

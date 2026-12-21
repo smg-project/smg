@@ -3891,7 +3891,7 @@ mod tests {
         let fifth = unconnected_grpc_worker_at(url);
         registry.register_or_replace(Arc::clone(&fifth));
         drop(slot_guard);
-        tokio::time::timeout(Duration::from_secs(5), done.changed())
+        tokio::time::timeout(Duration::from_secs(5), done.wait_for(|&count| count >= 3))
             .await
             .expect("superseded add's deferred cleanup finished")
             .expect("deferred retire channel open");

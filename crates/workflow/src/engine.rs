@@ -1038,16 +1038,13 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         let mut last_failure: Option<(WorkflowContext<D>, String)> = None;
 
         loop {
-            if self.state_store.is_cancelled(instance_id).await? {
+            let stop = match self.state_store.is_cancelled(instance_id).await {
+                Ok(false) => self.begin_attempt(instance_id, step, attempt).await.err(),
+                Ok(true) => Some(WorkflowError::Cancelled(instance_id)),
+                Err(err) => Some(err),
+            };
+            if let Some(err) = stop {
                 if let Some((context, error)) = last_failure {
-                    self.give_up(step, &context, error).await;
-                }
-                return Err(WorkflowError::Cancelled(instance_id));
-            }
-
-            if let Err(err) = self.begin_attempt(instance_id, step, attempt).await {
-                if let (WorkflowError::Cancelled(_), Some((context, error))) = (&err, last_failure)
-                {
                     self.give_up(step, &context, error).await;
                 }
                 return Err(err);
@@ -1422,7 +1419,9 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             }
             // Check status first so a run that ended during the last sleep beats the timeout.
             if start.elapsed() > timeout_duration {
-                self.state_store.cleanup_if_terminal(instance_id).await;
+                if !(state.status == WorkflowStatus::Cancelled && step_on_its_task) {
+                    self.state_store.cleanup_if_terminal(instance_id).await;
+                }
                 return Err(format!(
                     "Workflow timeout after {}s for {}",
                     timeout_duration.as_secs(),

@@ -994,6 +994,11 @@ mod tests {
         // 1. Retryable timeout followed by a successful retry keeps every rank's wedge.
         {
             let (monitor, hold, rank0, new1, new2, data) = setup().await;
+            let old2_slot = monitor
+                .slot_ids_for_test(new2.url())
+                .await
+                .0
+                .expect("old2 has an active subscription");
             let engine = WorkflowEngine::new();
             let hold = Arc::new(Mutex::new(Some(hold)));
             let observed = Arc::new(Mutex::new(None));
@@ -1055,6 +1060,15 @@ mod tests {
                 assert!(w.runtime_state().unwrap().engine_stalled());
                 assert!(monitor.slot_ids_for_test(w.url()).await.0.is_some());
             }
+            let new2_slot = monitor
+                .slot_ids_for_test(new2.url())
+                .await
+                .0
+                .expect("new2 has an active subscription");
+            assert_ne!(
+                new2_slot, old2_slot,
+                "successful retry must replace old2's subscription with new2's"
+            );
             monitor.stop().await;
         }
 
@@ -1131,10 +1145,19 @@ mod tests {
                 .await
                 .expect("attempt 1 timed out and entered retry backoff");
             engine.cancel_workflow(id).await.unwrap();
-            let state = engine
-                .wait_for_terminal_state(id, "retry_cancelled", Duration::from_secs(5))
+            let state = match engine
+                .wait_for_terminal_state(id, "retry_cancelled_short", Duration::from_millis(50))
                 .await
-                .unwrap();
+            {
+                Ok(state) => state,
+                Err(err) => {
+                    assert!(err.contains("timeout"), "unexpected wait error: {err}");
+                    engine
+                        .wait_for_terminal_state(id, "retry_cancelled", Duration::from_secs(5))
+                        .await
+                        .unwrap()
+                }
+            };
             assert_eq!(state.status, WorkflowStatus::Cancelled);
             assert_eq!(
                 state.step_states[&wfaas::StepId::new("update_policies")].status,
