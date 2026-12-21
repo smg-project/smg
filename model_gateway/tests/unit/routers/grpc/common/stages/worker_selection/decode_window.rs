@@ -1736,7 +1736,7 @@ fn widest_decode_short_of_ignores_inflight_unsupported_runtime_move_when_support
         let stage = pd_stage(Arc::clone(&registry), PdPairingMode::Lenient);
         let trt_only_stage = pd_stage(Arc::clone(&trt_only), PdPairingMode::Lenient);
         let mixed_result = stage.widest_decode_short_of(MODEL, None, |_| 5);
-        let inflight_only = trt_only_stage.widest_decode_short_of(MODEL, None, |_| 5);
+        let inflight_only = trt_only_stage.widest_decode_short_of(MODEL, None, |_| 9);
 
         drop(held);
         writer.join().expect("trtllm window writer thread");
@@ -1750,6 +1750,11 @@ fn widest_decode_short_of_ignores_inflight_unsupported_runtime_move_when_support
         assert_eq!(
             inflight_only, None,
             "unsupported-only fleet must still suppress 400 while its own move is in flight"
+        );
+        assert_eq!(
+            trt_only_stage.widest_decode_short_of(MODEL, None, |_| 9),
+            Some((9, 8)),
+            "unsupported-only fleet must refuse once the in-flight move settles at 8"
         );
         trt_decode.window.set(4);
         assert_eq!(
