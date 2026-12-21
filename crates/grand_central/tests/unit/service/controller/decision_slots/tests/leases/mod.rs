@@ -287,7 +287,7 @@ async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
 async fn a_later_generations_engine_is_not_told_of_a_lease_it_did_not_issue() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let spec = |generation: u64| hearing(&told, generation);
-    let mut bed = bed(Some(spec(1)), true, (2, 8), []);
+    let mut bed = bed(Some(spec(1)), true, (1, 8), []);
     let id = |count: u64| 1 << 32 | count;
     bed.ask(frame(1, 1)).await;
     bed.store.apply(spec(2)).expect("a later generation");

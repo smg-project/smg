@@ -87,7 +87,7 @@ fn leases_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u64)> {
 #[tokio::test]
 async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
     let spec = pair_plan(&StageRegistry::builtin(), "random");
-    let mut bed = bed(Some(spec), true, (2, 8), []);
+    let mut bed = bed(Some(spec), true, (1, 8), []);
     let (prefill, decode) = (side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode));
     let id = |count: u64| 1 << 32 | count;
     let on_file = |bed: &Bed, lease: u64| {
