@@ -187,6 +187,18 @@ impl PolicySpec {
             Some(rule) => {
                 let name = binding.sessions.get_or_insert_with(|| format!("rule_{at}"));
                 self.sessions.insert(name.clone(), rule);
+                if self.view.routing_key.is_none() {
+                    let header = self
+                        .view
+                        .headers
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| MANUAL_SESSION_HEADER.to_owned());
+                    self.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+                        header: Some(header),
+                        ..KeySourceSpec::default()
+                    }]));
+                }
             }
             None => {
                 if let Some(name) = binding.sessions.take() {
@@ -214,6 +226,10 @@ pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
 
 pub(super) fn spec_with_rule(binding: &str, rule: &str) -> PolicySpec {
     let mut document = spec_with_binding(&format!(r#"{{{binding},"sessions":"sticky"}}"#));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-session-id".into()),
+        ..KeySourceSpec::default()
+    }]));
     document.set_rule(
         0,
         Some(serde_json::from_str(rule).expect("a well-formed rule")),
@@ -1181,7 +1197,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
           "apiVersion": "smg.policy/v1",
           "generation": 7,
           "tenants": { "acme": {} },
-          "view": { "headers": ["x-session-id", "x-tenant-tier"], "block_size": 16, "boundaries": [256, 1024], "max_block_hashes": 128 },
+          "view": { "headers": ["x-session-id", "x-tenant-tier"], "block_size": 16, "boundaries": [256, 1024], "max_block_hashes": 128, "routing_key": { "sources": [{ "header": "x-session-id" }] } },
           "index": { "*": { "kind": "hash", "ttl_s": 180, "max_size": 67108864, "sweep_s": 120 } },
           "profiles": {
             "cache_aware": {
@@ -1203,7 +1219,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
             "spare": { "filter": ["not-overloaded"], "pick": "random" }
           },
           "plans": { "pd-pair": { "pairing": "lenient" } },
-          "sessions": { "sticky": { "sticky_header": "x-session-id", "headers": ["x-session-id"], "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },
+          "sessions": { "sticky": { "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },
           "bindings": [
             { "match": { "model": "pd/*", "tenant": "acme", "priority": { "max": -1 },
                          "header": { "name": "x-tenant-tier", "values": ["gold"] },

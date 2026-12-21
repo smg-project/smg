@@ -94,7 +94,7 @@ impl<'a> Made<'_, 'a> {
                     .get_or_init(|| shown(spec, request.headers, |_| None)),
                 Some((from, text)) => self.headers.get_or_init(move || {
                     shown(spec, request.headers, move |name| {
-                        (from == name).then_some(text)
+                        super::short_eq::outlined(from, name).then_some(text)
                     })
                 }),
             };
@@ -264,6 +264,14 @@ impl RequestMaker for Made<'_, '_> {
 
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         self.request.prompt.entry?.token_key(page)
+    }
+
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        self.request.prompt.entry?.prefill_token_key(page)
+    }
+
+    fn event_seed(&self) -> u64 {
+        self.request.prompt.seeds.event
     }
 
     fn text_key(&self) -> Option<TextKey<'_>> {
