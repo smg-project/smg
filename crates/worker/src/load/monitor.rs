@@ -471,6 +471,7 @@ struct PushedFile {
     pusher: Arc<dyn Worker>,
     /// A failure already complete at this push cannot retire it.
     next_completion: u64,
+    revision: u64,
     coverage: RankCoverage,
     samples: Vec<RankSample>,
     queued: bool,
@@ -478,6 +479,8 @@ struct PushedFile {
     /// `dp_rank_mask`), with its receipt or ask instant and policy version.
     set: Option<RankSet>,
 }
+
+static NEXT_PUSH_REVISION: AtomicU64 = AtomicU64::new(1);
 
 fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
     if worker.dp_rank().is_some() {
@@ -626,6 +629,7 @@ struct MergedPoll {
 struct PollMerge {
     carries_capacity: bool,
     replayed_push: bool,
+    revision: u64,
 }
 
 struct PolledWidth {
@@ -684,6 +688,7 @@ impl PushedFile {
             coverage,
             pusher: Arc::clone(pusher),
             next_completion: 0,
+            revision: 0,
             samples: Vec::new(),
             queued: false,
             set: None,
@@ -874,7 +879,7 @@ impl PushedFile {
             row.verdict_excluded = sample.is_excluded();
         }
         self.stamp(&mut load, timestamp);
-        Some(LoadOutcome::report(Arc::new(load)))
+        Some(LoadOutcome::report(Arc::new(load)).with_revision(self.revision))
     }
 
     fn stamp(&mut self, load: &mut WorkerLoadResponse, timestamp: &mut Option<String>) {
@@ -1143,7 +1148,7 @@ fn keep_telemetry(
 
 /// A pushed record is sampled this much before its receipt on top of its own
 /// `age_ms`: the servicer-to-gateway one-way latency.
-const PUSHED_ONE_WAY_MARGIN: Duration = Duration::from_millis(20);
+pub(crate) const PUSHED_ONE_WAY_MARGIN: Duration = Duration::from_millis(20);
 const PUSHED_PUBLISH_WINDOW: Duration = Duration::from_millis(20);
 const POLLED_PUBLISH_WINDOW: Duration = PUSHED_PUBLISH_WINDOW;
 
@@ -1260,6 +1265,19 @@ impl<G: Generation> WorkerMonitor<G> {
         record: &R,
         received_at: Instant,
     ) {
+        self.apply_pushed_load_sent_by(worker, dp_rank, record, received_at, received_at);
+    }
+
+    /// Like [`Self::apply_pushed_load`], keeping `received_at` for poll ordering and receipt
+    /// freshness while bounding `sampled_at` by `received_at.min(sent_by)`.
+    pub fn apply_pushed_load_sent_by<R: LoadRecord>(
+        self: &Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        dp_rank: i32,
+        record: &R,
+        received_at: Instant,
+        sent_by: Instant,
+    ) {
         if dp_rank < 0
             || worker
                 .dp_rank()
@@ -1275,11 +1293,12 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             PUSHED_ONE_WAY_MARGIN
         };
+        let sample_at = received_at.min(sent_by);
         let sampled_at = record
             .age()
             .checked_add(margin)
-            .and_then(|age| received_at.checked_sub(age))
-            .unwrap_or(received_at);
+            .and_then(|age| sample_at.checked_sub(age))
+            .unwrap_or(sample_at);
         let url = worker.url();
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
@@ -1401,6 +1420,7 @@ impl<G: Generation> WorkerMonitor<G> {
         report.sampled_at = Some(sampled_at);
         report.timestamp.clear();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
+        file.revision = NEXT_PUSH_REVISION.fetch_add(1, Ordering::Relaxed);
         // Keep the receipt and its row under the same lock.
         if let Some(classic) = &self.classic {
             let reading = if worker.metadata().overload.is_enabled() {
@@ -1930,7 +1950,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     continue;
                 }
                 let load = Arc::new(load);
-                let mut report = LoadOutcome::report(Arc::clone(&load));
+                let mut report =
+                    LoadOutcome::report(Arc::clone(&load)).with_revision(merge.revision);
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
                 } else if merge.replayed_push {
@@ -2078,9 +2099,15 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                 }
             }
+            let revision = if merged.pushed > 0 {
+                file.as_deref().map_or(0, |f| f.revision)
+            } else {
+                0
+            };
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
+                revision,
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {

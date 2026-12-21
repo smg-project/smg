@@ -148,6 +148,7 @@ pub(crate) enum ReportSample {
     Report {
         width: i32,
         at: Instant,
+        revision: u64,
     },
     Rank {
         id: i32,
@@ -156,16 +157,18 @@ pub(crate) enum ReportSample {
     },
 }
 
-/// Returns whether `report` at `at` differs from `previous` (always, when `previous` is empty), and
-/// leaves `previous` holding its samples.
+/// Returns whether `report` at `at` and `revision` differs from `previous` (always, when
+/// `previous` is empty), and leaves `previous` holding its samples.
 pub(crate) fn report_samples(
     report: &WorkerLoadResponse,
     at: Instant,
+    revision: u64,
     previous: &mut Vec<ReportSample>,
 ) -> bool {
     let header = ReportSample::Report {
         width: report.dp_rank_count,
         at,
+        revision,
     };
     let ranks = || {
         report.loads.iter().map(|rank| ReportSample::Rank {

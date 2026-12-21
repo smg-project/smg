@@ -151,3 +151,56 @@ fn admission_reads_each_change_at_the_last_push_instant_once() {
         assert_eq!(new, expected.is_some(), "publication {step}");
     }
 }
+
+#[tokio::test]
+async fn equal_age_buffered_burst_reports_update_admission_counts_across_publications() {
+    let worker = ready_worker("grpc://burst-equal-age:9000", MODEL);
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("a free address");
+    let monitor = Arc::new(WorkerMonitor::new(
+        registry,
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let mut held = Held::of(&worker);
+    let clock = DecisionClock::new();
+    let burst_start = Instant::now();
+    let t1 = burst_start + Duration::from_millis(20);
+    let t2 = burst_start + Duration::from_millis(80);
+
+    let first = EngineLoad {
+        running_requests: 1,
+        age_ms: 0,
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &first, t1, burst_start);
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+    assert!(held.read(None, Some(&snap1), &clock, &[]));
+    assert_eq!(held.report.expect("first report").0.running, 1);
+
+    let second = EngineLoad {
+        running_requests: 5,
+        age_ms: 0,
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &second, t2, burst_start);
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    assert_eq!(
+        snap1.report(worker.url()).expect("first").1,
+        snap2.report(worker.url()).expect("second").1,
+        "equal-age records in one burst keep the same conservative sampled_at"
+    );
+    assert!(
+        held.read(None, Some(&snap2), &clock, &[]),
+        "second equal-age report in a buffered burst must not be deduplicated"
+    );
+    assert_eq!(held.report.expect("second report").0.running, 5);
+}

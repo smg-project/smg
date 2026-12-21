@@ -5247,7 +5247,8 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
         record_of(&second[0]).age_ms
     );
 
-    // Streams without a LoadSource carry no EngineLoad and still coalesce ready batches in tonic.
+    // A standalone relay without a LoadSource (test-only; production installs LoadFromState)
+    // carries no EngineLoad and still coalesces ready batches in tonic.
     let no_load = start_rank_lab(1, 8).await;
     no_load.relay.preload([
         common::KvEventBatch {

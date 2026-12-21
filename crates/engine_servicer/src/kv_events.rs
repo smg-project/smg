@@ -637,7 +637,9 @@ pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::
 }
 
 /// Returns `Poll::Pending` once so tonic flushes the previous load-bearing frame before polling
-/// and stamping the next queued batch under HTTP/2 backpressure.
+/// and stamping the next queued batch under HTTP/2 backpressure. Production servicers always
+/// install `LoadFromState`, so replay and snapshot bursts flush per batch rather than coalescing
+/// up to tonic's 32 KiB threshold.
 pub(crate) async fn yield_for_flush() {
     let mut yielded = false;
     poll_fn(|cx| {

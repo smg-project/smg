@@ -51,6 +51,13 @@ impl LoadOutcome {
         Self::Report(Reading::new(load, sampled_at, SampleState::Live))
     }
 
+    pub(super) fn with_revision(mut self, revision: u64) -> Self {
+        if let Self::Report(sample) = &mut self {
+            sample.revision = revision;
+        }
+        self
+    }
+
     pub(super) fn replayed(mut self) -> Self {
         if let Self::Report(sample) = &mut self {
             sample.replayed = true;
@@ -82,6 +89,7 @@ enum SampleState {
 pub(super) struct Reading {
     load: Arc<WorkerLoadResponse>,
     sampled_at: Instant,
+    revision: u64,
     /// `None` when unknown or built from synthetic test fixtures without live workers.
     local_at_sample: Option<usize>,
     state: SampleState,
@@ -107,6 +115,7 @@ impl Reading {
         Self {
             load,
             sampled_at,
+            revision: 0,
             local_at_sample: None,
             state,
             busy: state == SampleState::Live && busy,
@@ -431,6 +440,25 @@ impl LoadSnapshot {
     pub fn report(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
         let sample = self.entries.get(url)?.live()?;
         Some((sample.load.as_ref(), sample.sampled_at))
+    }
+
+    /// Monotonic revision of the worker's live report (`0` when unrevised).
+    pub fn report_revision(&self, url: &str) -> u64 {
+        self.entries
+            .get(url)
+            .and_then(LoadEntry::live)
+            .map_or(0, |s| s.revision)
+    }
+
+    /// Monotonic revision of `worker`'s current publication (`0` when absent or unrevised).
+    pub fn report_revision_for(&self, worker: &Arc<dyn Worker>) -> u64 {
+        let entry = self
+            .entries
+            .get(worker.url())
+            .filter(|e| e.matches_worker(worker.as_ref()));
+        entry
+            .and_then(|e| e.sample.as_ref())
+            .map_or(0, |s| s.revision)
     }
 
     /// The live or retained report of `worker`, only if `worker` produced it; a failed poll retains

@@ -1599,9 +1599,13 @@ impl Held {
         columns: &[SignalColumn],
     ) -> bool {
         let snapshots = [given, published].into_iter().flatten();
-        let updates = snapshots.filter_map(|loads| loads.update_for(&self.worker));
-        let newest = updates.max_by_key(|update| update.publication());
-        let Some(update) = newest.filter(|u| u.publication() > self.publication) else {
+        let updates = snapshots.filter_map(|loads| {
+            let update = loads.update_for(&self.worker)?;
+            Some((update, loads.report_revision_for(&self.worker)))
+        });
+        let newest = updates.max_by_key(|(update, _)| update.publication());
+        let Some((update, revision)) = newest.filter(|(u, _)| u.publication() > self.publication)
+        else {
             return false;
         };
         self.publication = update.publication();
@@ -1610,7 +1614,7 @@ impl Held {
             return true;
         };
         let (report, sampled_at) = (sample.load, sample.sampled_at);
-        if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) {
+        if !sample.starting && !report_samples(report, sampled_at, revision, &mut self.samples) {
             return false;
         }
         let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
