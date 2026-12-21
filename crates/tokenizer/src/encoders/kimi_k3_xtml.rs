@@ -1984,6 +1984,7 @@ mod tests {
         fn update(&self, f: impl FnOnce(&mut GateState)) {
             let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             f(&mut g);
+            drop(g);
             self.cv.notify_all();
         }
 
@@ -1994,21 +1995,34 @@ mod tests {
             });
         }
 
-        fn wait_until(&self, what: &str, pred: impl Fn(&GateState) -> bool) -> Result<()> {
+        fn failure(&self) -> Option<String> {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .failure
+                .clone()
+        }
+
+        fn wait_until(
+            &self,
+            what: &str,
+            mut pred: impl FnMut(&mut GateState) -> bool,
+        ) -> Result<()> {
             let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if let Some(err) = &g.failure {
                     return Err(anyhow!("{err}"));
                 }
-                if pred(&g) {
+                if pred(&mut g) {
                     return Ok(());
                 }
                 let rem = self.deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     let msg = format!("{}: timed out waiting for {what}", self.label);
-                    let first = g.failure.get_or_insert(msg).clone();
+                    g.failure = Some(msg.clone());
+                    drop(g);
                     self.cv.notify_all();
-                    return Err(anyhow!("{first}"));
+                    return Err(anyhow!("{msg}"));
                 }
                 g = self
                     .cv
@@ -2031,6 +2045,7 @@ mod tests {
             self.wait_until(&format!("{} threads to arrive", self.n_threads), |g| {
                 g.arrived >= self.n_threads
             })?;
+            // Let peers step from arrive() past slot.get() onto fill_lock before encode returns.
             for _ in 0..16 {
                 thread::yield_now();
             }
@@ -2055,20 +2070,22 @@ mod tests {
                             })
                     })
                     .collect();
-                let ready_res = self
-                    .wait_until(&format!("{} threads ready", self.n_threads), |g| {
-                        g.ready >= self.n_threads
+                let ready_res =
+                    self.wait_until(&format!("{} threads ready", self.n_threads), |g| {
+                        if g.ready >= self.n_threads {
+                            g.released = true;
+                            self.cv.notify_all();
+                            true
+                        } else {
+                            false
+                        }
                     });
-                if ready_res.is_ok() {
-                    self.update(|g| g.released |= g.failure.is_none());
-                }
                 let mut out = Vec::with_capacity(handles.len());
                 let mut first_panic = None;
                 for (idx, h) in handles.into_iter().enumerate() {
                     match h.join() {
                         Ok(v) => out.push(v),
                         Err(p) => {
-                            self.fail(format!("worker {idx} panicked"));
                             let detail = p
                                 .downcast_ref::<&str>()
                                 .copied()
@@ -2098,7 +2115,11 @@ mod tests {
         let p1 = catch_unwind(AssertUnwindSafe(|| {
             g1.run(|idx, gate| {
                 assert!(idx != 0, "boom-before-start");
-                *peer_err.lock().unwrap() = Some(gate.wait_start().unwrap_err().to_string());
+                let e1 = gate.wait_start().unwrap_err().to_string();
+                gate.fail("second-failure");
+                assert_eq!(gate.wait_start().unwrap_err().to_string(), e1);
+                *peer_err.lock().unwrap_or_else(PoisonError::into_inner) = Some(e1);
+                panic!("second-panic");
             })
         }))
         .unwrap_err();
@@ -2107,13 +2128,19 @@ mod tests {
             Some("g1: worker 0 panicked: boom-before-start")
         );
         assert_eq!(
-            peer_err.into_inner().unwrap().as_deref(),
+            peer_err
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref(),
             Some("g1: worker 0 panicked")
         );
+        assert_eq!(g1.failure().as_deref(), Some("g1: worker 0 panicked"));
 
         let g2 = RaceGate::new(2, Duration::ZERO, "g2");
-        let p2 =
-            catch_unwind(AssertUnwindSafe(|| g2.run(|_, gate| gate.wait_start()))).unwrap_err();
+        let p2 = catch_unwind(AssertUnwindSafe(|| {
+            g2.run(|idx, gate| if idx == 0 { gate.wait_start() } else { Ok(()) })
+        }))
+        .unwrap_err();
         assert!(p2
             .downcast_ref::<String>()
             .is_some_and(|s| s.starts_with("g2: timed out waiting for ")));
@@ -2121,7 +2148,7 @@ mod tests {
         let g3 = RaceGate::new(1, Duration::ZERO, "g3");
         g3.update(|g| g.released = true);
         assert!(g3.wait_start().is_ok());
-        assert!(g3.state.lock().unwrap().failure.is_none());
+        assert!(g3.failure().is_none());
     }
 
     #[test]
@@ -2385,16 +2412,14 @@ mod tests {
             let (release_tx, cache_ref, think_ref, response_ref) =
                 (release_tx, &warm_lock_cache, &think, &response);
             let filler = scope.spawn(move || {
-                let mut released = false;
-                let ids = cache_ref
+                cache_ref
                     .get_or_encode(think_ref, |segs| {
                         assert_eq!(segs, think_ref.as_slice());
                         in_fill_tx.send(()).unwrap();
-                        released = release_rx.recv().is_ok();
+                        let _ = release_rx.recv();
                         Ok(vec![300, 10, 302])
                     })
-                    .unwrap();
-                (ids, released)
+                    .unwrap()
             });
             in_fill_rx
                 .recv_timeout(rem())
@@ -2411,10 +2436,9 @@ mod tests {
                 .expect("warm response reader never started");
             let warm_res = warm_rx.recv_timeout(rem());
             let release_res = release_tx.send(());
-            let (filled, released) = filler.join().expect("cold think filler panicked");
+            let filled = filler.join().expect("cold think filler panicked");
             reader.join().expect("warm response reader panicked");
             release_res.expect("cold think fill exited before warm-hit release");
-            assert!(released, "cold think fill did not observe release");
             assert_eq!(
                 warm_res.expect("warm response hit blocked while cold think held fill_lock"),
                 vec![300, 20, 302]
