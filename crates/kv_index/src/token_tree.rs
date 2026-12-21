@@ -69,6 +69,8 @@ enum AncestorLookup {
     Detached,
 }
 
+type ChildWitnesses = HashMap<(usize, TenantKey), Vec<Weak<Node>>, FxBuildHasher>;
+
 #[inline]
 fn page_key_of(tokens: &[TokenId], page_size: usize) -> TokenPageKey {
     debug_assert!(tokens.len() >= page_size);
@@ -858,15 +860,15 @@ impl TokenTree {
                         if tenant.is_none() {
                             MatchStep::Done
                         } else {
-                            let partial = match_len < child_tokens.len();
-                            drop(child_tokens);
-                            if partial {
+                            if match_len < child_tokens.len() {
+                                drop(child_tokens);
                                 MatchStep::PartialMatch {
                                     matched: match_len,
                                     tenant,
                                     node: child,
                                 }
                             } else {
+                                drop(child_tokens);
                                 MatchStep::Continue {
                                     next: child,
                                     advance: match_len,
@@ -1524,6 +1526,8 @@ impl TokenTree {
         self.root_tenants.insert(tenant_id.slot());
     }
 
+    /// Callers holding a `tenant_token_count` guard match `ensure_root_rows_cold` lock order:
+    /// `tenant_token_count` then `root.tenant_last_access_time`.
     fn clear_root_row<Q: Hash + Eq + ?Sized>(&self, tenant: &Q)
     where
         TenantKey: Borrow<Q>,
@@ -1553,8 +1557,6 @@ impl TokenTree {
             *count -= removed;
             self.total_token_count.fetch_sub(removed, Ordering::Relaxed);
             if clear_root_at_zero && *count == 0 {
-                // Lock order matches `ensure_root_rows_cold`: `tenant_token_count` then
-                // `root.tenant_last_access_time`.
                 self.clear_root_row(tenant);
             }
         }
@@ -1634,8 +1636,6 @@ impl TokenTree {
         self.tenant_token_count
             .remove_if(tenant_id.as_ref(), |key, count| {
                 if *count == 0 {
-                    // Lock order matches `ensure_root_rows_cold`: `tenant_token_count` then
-                    // `root.tenant_last_access_time`.
                     self.clear_root_row(tenant_id.as_ref());
                     self.root_tenants.remove(key.slot());
                     true
@@ -1707,8 +1707,8 @@ impl TokenTree {
 
         let mut leaves: Vec<(NodeRef, TenantKey, u64)> = Vec::new();
         let mut leaf_data: Vec<Option<(NodeRef, TenantKey)>> = Vec::new();
-        let mut promoted: HashSet<(usize, TenantKey), FxBuildHasher> =
-            HashSet::with_hasher(FxBuildHasher);
+        let mut promoted = HashSet::with_hasher(FxBuildHasher);
+        let mut witnesses = ChildWitnesses::with_hasher(FxBuildHasher);
         let mut non_shrinking_passes = 0usize;
         let mut passes = 0usize;
 
@@ -1721,7 +1721,8 @@ impl TokenTree {
             leaves.clear();
             leaf_data.clear();
             promoted.clear();
-            self.collect_all_tenant_leaves(&self.root, &mut leaves);
+            witnesses.clear();
+            self.collect_all_tenant_leaves(&self.root, &mut leaves, &mut witnesses);
             if leaves.is_empty() {
                 break;
             }
@@ -1737,8 +1738,6 @@ impl TokenTree {
                 })
                 .collect();
 
-            let can_rescan = passes < Self::MAX_EVICTION_PASSES
-                && non_shrinking_passes + 1 < Self::MAX_NON_SHRINKING_PASSES;
             let mut exhausted = false;
             while self.total_token_size() > max_size {
                 let Some(Reverse((_, idx))) = heap.pop() else {
@@ -1758,7 +1757,10 @@ impl TokenTree {
                         AncestorLookup::Found(parent) => Some(parent),
                         AncestorLookup::Root => None,
                         AncestorLookup::Detached => {
-                            if can_rescan {
+                            if passes < Self::MAX_EVICTION_PASSES
+                                && (non_shrinking_passes + 1 < Self::MAX_NON_SHRINKING_PASSES
+                                    || self.total_token_size() < pass_start)
+                            {
                                 exhausted = true;
                                 break;
                             }
@@ -1775,19 +1777,32 @@ impl TokenTree {
                     continue;
                 };
                 let key = (Arc::as_ptr(&parent) as usize, TenantKey::clone(&tenant));
-                if !promoted.contains(&key)
-                    && !Self::has_child_with_tenant(&parent, &tenant)
-                    && self.is_attached(&parent)
-                {
-                    if let Some(parent_ts) =
-                        parent.tenant_last_access_time.get(&tenant).map(|ts| *ts)
-                    {
-                        promoted.insert(key);
-                        let priority = self.compute_eviction_priority(&parent, parent_ts);
-                        let new_idx = leaf_data.len();
-                        leaf_data.push(Some((parent, tenant)));
-                        heap.push(Reverse((priority, new_idx)));
+                if promoted.contains(&key) {
+                    continue;
+                }
+                if let Some(list) = witnesses.get_mut(&key) {
+                    while list.last().is_some_and(|w| {
+                        w.upgrade().is_none_or(|c| {
+                            !c.tenant_last_access_time.contains_key(&tenant)
+                                || !node_parent_is(&c, &parent)
+                        })
+                    }) {
+                        list.pop();
                     }
+                    if !list.is_empty() {
+                        continue;
+                    }
+                    witnesses.remove(&key);
+                }
+                if Self::has_child_with_tenant(&parent, &tenant) {
+                    continue;
+                }
+                if let Some(parent_ts) = parent.tenant_last_access_time.get(&tenant).map(|ts| *ts) {
+                    promoted.insert(key);
+                    let priority = self.compute_eviction_priority(&parent, parent_ts);
+                    let new_idx = leaf_data.len();
+                    leaf_data.push(Some((parent, tenant)));
+                    heap.push(Reverse((priority, new_idx)));
                 }
             }
 
@@ -1823,31 +1838,6 @@ impl TokenTree {
         );
     }
 
-    fn is_attached(&self, node: &NodeRef) -> bool {
-        let mut current = Arc::clone(node);
-        while !Arc::ptr_eq(&current, &self.root) {
-            let link = |n: &NodeRef| {
-                let _tokens = n.tokens.read();
-                Some((n.parent.read().upgrade()?, (*n.page_key.read())?))
-            };
-            let Some((parent, key)) = link(&current) else {
-                return false;
-            };
-            if parent
-                .children
-                .get(&key)
-                .is_some_and(|c| Arc::ptr_eq(c.value(), &current))
-            {
-                current = parent;
-            } else if link(&current).is_none_or(|(p, k)| Arc::ptr_eq(&p, &parent) && k == key) {
-                return false;
-            } else {
-                std::thread::yield_now();
-            }
-        }
-        true
-    }
-
     fn nearest_tenant_ancestor(&self, node: &NodeRef, tenant: &TenantKey) -> AncestorLookup {
         let mut current = Arc::clone(node);
         loop {
@@ -1858,7 +1848,7 @@ impl TokenTree {
                 return AncestorLookup::Root;
             }
             if parent.tenant_last_access_time.contains_key(tenant) {
-                return if self.is_attached(&parent) {
+                return if walk_to_root(&self.root, &parent, |_| ()).is_some() {
                     AncestorLookup::Found(parent)
                 } else {
                     AncestorLookup::Detached
@@ -1872,11 +1862,10 @@ impl TokenTree {
         &self,
         node: &NodeRef,
         result: &mut Vec<(NodeRef, TenantKey, u64)>,
+        witnesses: &mut ChildWitnesses,
     ) {
         let start = result.len();
         let mut stack = vec![Arc::clone(node)];
-        let mut child_tenants: HashSet<TenantKey, TenantHashBuilder> =
-            HashSet::with_hasher(TenantHashBuilder::default());
         while let Some(node) = stack.pop() {
             let first_child = stack.len();
             stack.extend(node.children.iter().map(|child| Arc::clone(child.value())));
@@ -1899,15 +1888,19 @@ impl TokenTree {
                     .iter()
                     .map(|entry| (TenantKey::clone(entry.key()), *entry.value()))
                     .collect();
-                child_tenants.clear();
+                let node_ptr = Arc::as_ptr(&node) as usize;
                 for child in children {
                     for entry in &child.tenant_last_access_time {
-                        child_tenants.insert(TenantKey::clone(entry.key()));
+                        witnesses
+                            .entry((node_ptr, TenantKey::clone(entry.key())))
+                            .or_default()
+                            .push(Arc::downgrade(child));
                     }
                 }
                 for (tenant, ts) in tenants {
-                    if !child_tenants.contains(&tenant) {
-                        result.push((Arc::clone(&node), tenant, ts));
+                    let key = (node_ptr, tenant);
+                    if !witnesses.contains_key(&key) {
+                        result.push((Arc::clone(&node), key.1, ts));
                     }
                 }
             }
@@ -1926,8 +1919,7 @@ impl TokenTree {
 
 /// Every split holds the parent's child entry across `split_child`, so an unchanged `(parent,
 /// page_key)` link after a missed probe means the node was detached and returns `None`.
-fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
-    let mut edges: Vec<Vec<TokenId>> = Vec::new();
+fn walk_to_root(root: &NodeRef, node: &NodeRef, mut visit: impl FnMut(&NodeRef)) -> Option<()> {
     let mut current = Arc::clone(node);
     while !Arc::ptr_eq(&current, root) {
         let (page_key, parent) = {
@@ -1942,8 +1934,8 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
             .children
             .get(&page_key)
             .filter(|child| Arc::ptr_eq(child.value(), &current))
-            .map(|_| current.tokens.read().clone());
-        let Some(edge) = edge else {
+            .map(|_| visit(&current));
+        let Some(()) = edge else {
             let same_link = {
                 let _tokens = current.tokens.read();
                 current
@@ -1959,9 +1951,14 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
             std::thread::yield_now();
             continue;
         };
-        edges.push(edge);
         current = parent;
     }
+    Some(())
+}
+
+fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
+    let mut edges: Vec<Vec<TokenId>> = Vec::new();
+    walk_to_root(root, node, |n| edges.push(n.tokens.read().clone()))?;
     let mut path = Vec::with_capacity(edges.iter().map(Vec::len).sum());
     for edge in edges.iter().rev() {
         path.extend_from_slice(edge);

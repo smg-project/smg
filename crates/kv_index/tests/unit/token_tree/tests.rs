@@ -1819,7 +1819,8 @@ fn a_collection_that_waits_below_the_root_leaves_its_edges_free() {
         let held = parent.tenant_last_access_time.get_mut("tenant1").unwrap();
         let collector = scope.spawn(|| {
             let mut leaves = Vec::new();
-            tree.collect_all_tenant_leaves(&tree.root, &mut leaves);
+            let mut witnesses = HashMap::with_hasher(FxBuildHasher);
+            tree.collect_all_tenant_leaves(&tree.root, &mut leaves, &mut witnesses);
             leaves
         });
         while Arc::strong_count(&child) == handles && Instant::now() < until {
@@ -3806,20 +3807,22 @@ fn evict_by_size_does_not_exit_early_on_in_flight_credit_under_size_guard() {
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while !writer_done.load(Ordering::Acquire) && Instant::now() < deadline {
-            if matches!(
-                tree.tenant_token_count.try_get(&t1),
-                dashmap::try_result::TryResult::Locked
-            ) {
+            if tree.total_token_size() == 5 * PAGE_SIZE {
                 break;
             }
             thread::yield_now();
         }
+        assert_eq!(
+            tree.total_token_size(),
+            5 * PAGE_SIZE,
+            "writer never published global credit under the size guard"
+        );
         assert!(
             matches!(
                 tree.tenant_token_count.try_get(&t1),
                 dashmap::try_result::TryResult::Locked
             ),
-            "writer never reached restore_root_row under the size guard"
+            "writer released size guard before restore_root_row unblocked"
         );
 
         let evictor = scope.spawn(|| tree.evict_tenant_by_size(max_size));
@@ -3931,11 +3934,11 @@ fn match_and_evict_do_not_resurrect_or_promote_detached_ancestor() {
         tree.detach_empty_ancestors(&x_node);
         p_hold.tenant_last_access_time.remove("t1");
         tree.detach_empty_ancestors(&p_hold);
-        tree.sub_tenant_tokens(&tenant("t1"), 2 * PAGE_SIZE);
 
         p_hold.touch_tenant(&t1, next_timestamp(), false);
         tree.insert_tokens(&q1, "t1");
         tree.insert_tokens(&q2, "t1");
+        tree.sub_tenant_tokens(&tenant("t1"), 2 * PAGE_SIZE);
 
         drop(x_guard);
         evictor.join().unwrap();
@@ -4026,4 +4029,95 @@ fn evict_by_size_drains_remaining_candidates_when_detached_hits_pass_cap() {
         "final pass must drain remaining live candidates instead of leaving Q live"
     );
     assert_eq!(tree.match_prefix_with_counts(&q).matched_token_count, 0);
+}
+
+#[test]
+fn evict_by_size_rescans_on_detached_when_pass_shrank_after_non_shrinking_streak() {
+    let tree = TokenTree::new();
+    let s1 = make_tokens(300_000, 1);
+    let a1 = make_tokens(300_100, 1);
+    let b1 = make_tokens(300_200, 1);
+    tree.insert_tokens(&s1, "t0");
+    tree.insert_tokens(&a1, "t0");
+    tree.insert_tokens(&b1, "t0");
+    let (s1_key, _) = root_child_for(&tree, &s1);
+    let (_, a1_node) = root_child_for(&tree, &a1);
+
+    let s2 = make_tokens(301_000, 1);
+    let a2 = make_tokens(301_100, 1);
+    let b2 = make_tokens(301_200, 1);
+    let s3 = make_tokens(302_000, 1);
+    let g = make_tokens(302_100, 1);
+    let mut gp = g.clone();
+    gp.extend(make_tokens(302_200, 1));
+    let mut gpx = gp.clone();
+    gpx.extend(make_tokens(302_300, 1));
+    let q = make_tokens(302_400, 1);
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let a1_guard = a1_node.tokens.write();
+        let evictor = scope.spawn(|| {
+            tree.evict_tenant_by_size(PAGE_SIZE);
+            done.store(true, Ordering::Release);
+        });
+        assert!(
+            wait_until_detached(&tree, s1_key, &done),
+            "evictor did not reach pass 1"
+        );
+        tree.insert_tokens(&s2, "t0");
+        tree.insert_tokens(&a2, "t0");
+        tree.insert_tokens(&b2, "t0");
+        let (s2_key, _) = root_child_for(&tree, &s2);
+        let (_, a2_node) = root_child_for(&tree, &a2);
+        let a2_guard = a2_node.tokens.write();
+        drop(a1_guard);
+
+        assert!(
+            wait_until_detached(&tree, s2_key, &done),
+            "evictor did not reach pass 2"
+        );
+        tree.insert_tokens(&s3, "t0");
+        tree.insert_tokens(&g, "t1");
+        tree.insert_tokens(&gp, "t1");
+        tree.insert_tokens(&gpx, "t1");
+        tree.insert_tokens(&q, "t1");
+        let (s3_key, _) = root_child_for(&tree, &s3);
+        let (_, g_node) = root_child_for(&tree, &g);
+        let p_key = page_key_of(&gp[PAGE_SIZE..], PAGE_SIZE);
+        let p_node = Arc::clone(g_node.children.get(&p_key).expect("child P").value());
+        let x_key = page_key_of(&gpx[2 * PAGE_SIZE..], PAGE_SIZE);
+        let x_node = Arc::clone(p_node.children.get(&x_key).expect("child X").value());
+        let x_guard = x_node.tokens.write();
+        drop(a2_guard);
+
+        assert!(
+            wait_until_detached(&tree, s3_key, &done),
+            "evictor did not reach pass 3"
+        );
+        x_node.tenant_last_access_time.remove("t1");
+        tree.detach_empty_ancestors(&x_node);
+        p_node.tenant_last_access_time.remove("t1");
+        tree.detach_empty_ancestors(&p_node);
+        tree.sub_tenant_tokens(&tenant("t1"), 2 * PAGE_SIZE);
+        drop(p_node);
+        assert!(
+            x_node.parent.read().upgrade().is_none(),
+            "parent P must be freed before unblocking X"
+        );
+        drop(x_guard);
+        evictor.join().unwrap();
+    });
+
+    assert_eq!(tree.total_token_size(), PAGE_SIZE);
+    assert_eq!(
+        tree.match_prefix_with_counts(&q).matched_token_count,
+        PAGE_SIZE,
+        "newer leaf Q must survive when shrinking pass rescans on detached ancestor"
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&g).matched_token_count,
+        0,
+        "older ancestor G must be evicted ahead of newer leaf Q"
+    );
 }
