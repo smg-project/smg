@@ -1025,7 +1025,7 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
             stopped: &stopped,
             avail_lock: &avail_lock,
         };
-        KvEventCollector::<RecordingHost>::lift_turn(&start, &task_key, id, false).await;
+        KvEventCollector::<RecordingHost>::lift_turn(&start, &task_key, id, false, None).await;
         drop(done_tx);
     });
     {
@@ -1045,6 +1045,7 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
                 done,
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
+                started: Arc::new(AtomicBool::new(true)),
                 ended: false,
             }),
         );
@@ -1117,6 +1118,7 @@ async fn a_mid_join_retirement_reaps_an_aborted_task_and_restarts_the_stream() {
                 done,
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
+                started: Arc::new(AtomicBool::new(true)),
                 ended: false,
             }),
         );
@@ -1183,6 +1185,7 @@ async fn a_cancelled_same_slot_add_behind_an_exiting_task_files_nothing() {
                 done,
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
+                started: Arc::new(AtomicBool::new(true)),
                 ended: false,
             }),
         );
@@ -1246,6 +1249,7 @@ async fn an_add_behind_an_unfinished_handle_retries_and_logs_its_join_error() {
                 done,
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
+                started: Arc::new(AtomicBool::new(true)),
                 ended: false,
             }),
         );

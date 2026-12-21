@@ -136,7 +136,9 @@ impl<T> Slots<T> {
         task
     }
 
-    /// Empty every slot: the members are dropped and the tasks handed out.
+    /// Empty every slot: the members are dropped and the tasks handed out. Members of a slot whose
+    /// task passes `active` get a generation bump, so no guard armed before the drain clears a
+    /// stall that task's stream may still set; the other members keep their count.
     pub(super) fn drain(&mut self, mut active: impl FnMut(&T) -> bool) -> Vec<(String, T)> {
         self.keys.clear();
         self.retire_cancels.clear();
