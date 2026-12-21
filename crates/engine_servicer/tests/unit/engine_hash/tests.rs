@@ -205,6 +205,42 @@ fn setting_names_parse() {
     assert_eq!(EngineHash::VllmSha256Cbor.as_str(), "vllm-sha256-cbor");
 }
 
+#[test]
+fn cbor_encodes_i128_bignums_canonically_for_vllm_block() {
+    let encode = |value: i128| {
+        let mut out = Vec::new();
+        cbor::int(&mut out, value);
+        out
+    };
+    assert_eq!(encode(i128::from(u64::MAX)), hex("1bffffffffffffffff"));
+    assert_eq!(encode(1i128 << 64), hex("c249010000000000000000"));
+    assert_eq!(encode(-(1i128 << 64)), hex("3bffffffffffffffff"));
+    assert_eq!(encode(-(1i128 << 64) - 1), hex("c349010000000000000000"));
+    assert_eq!(
+        encode(i128::MAX),
+        hex("c2507fffffffffffffffffffffffffffffff")
+    );
+    assert_eq!(
+        encode(i128::MIN),
+        hex("c3507fffffffffffffffffffffffffffffff")
+    );
+
+    let block_at = |offset: i128| {
+        vllm_block(
+            None,
+            &[1, 2, 3, 4],
+            Some(&[VllmExtraKey::Mm {
+                identifier: "img".into(),
+                offset,
+            }]),
+        )
+    };
+    assert_ne!(block_at(1i128 << 64), block_at(i128::from(u64::MAX)));
+    assert_ne!(block_at(-(1i128 << 64) - 1), block_at(-(1i128 << 64)));
+    assert_ne!(block_at(i128::MAX), block_at(1i128 << 64));
+    assert_ne!(block_at(i128::MIN), block_at(-(1i128 << 64) - 1));
+}
+
 const VECTOR_E: &str = "0d7b0d8344b79ad5e183b117cacc04aeb415bfdfa968fd28f611bc6971f4abba";
 const VECTOR_F: &str = "b81a4631bec909b72bcd0081cc2d7c87bcce5652c48318f9615e4aa3370c1d69";
 const VECTOR_G: &str = "024cf74ecdb93c6049fe59a66321192aab04701a75ac3e86619395104df937c4";

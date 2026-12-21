@@ -2336,3 +2336,219 @@ fn multimodal_extra_key_offset_verifies_original_and_clamps_proto() {
         ))
     );
 }
+
+#[test]
+fn ungrouped_eviction_preserves_eligible_kindless_groups_against_shared_budget() {
+    use crate::kv_state::LiveState;
+
+    let kindless = |hashes: &[i64], group: u32| {
+        with(
+            with(
+                store(hashes, None, &[1, 2, 3, 4]),
+                "group_idx",
+                json!(group),
+            ),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let bad_window = |hashes: &[i64], group: u32| {
+        with(
+            with(
+                window(hashes, None, &[1, 2, 3, 4]),
+                "group_idx",
+                json!(group),
+            ),
+            "parent_block_hash",
+            json!("bad"),
+        )
+    };
+    let ungrouped_remove = |hashes: &[i64]| with(remove(hashes), "group_idx", Value::Null);
+
+    for suppressed_group in [2u32, 3u32] {
+        let (batches, normalizer) = normalize_all(vec![
+            one(vec![
+                kindless(&[1], 2),
+                kindless(&[1], 3),
+                ungrouped_remove(&[1]),
+            ]),
+            one(vec![bad_window(&[9], suppressed_group)]),
+            one(vec![remove_in(&[1], suppressed_group)]),
+        ]);
+        assert_eq!(
+            batches[2].events.len(),
+            1,
+            "group {suppressed_group}: {:?}",
+            batches[2].events
+        );
+        assert_eq!(removed(&batches[2].events[0]).block_hashes, vec![1]);
+        let mut state = LiveState::new();
+        for batch in &batches {
+            state.apply(batch);
+        }
+        assert_eq!(state.blocks(), 0, "group {suppressed_group}");
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(DropReason::NonMainAttentionGroup),
+            0
+        );
+    }
+
+    let (shared, shared_norm) = normalize_all(vec![
+        one(vec![
+            kindless(&[1], 2),
+            kindless(&[1], 3),
+            ungrouped_remove(&[1]),
+        ]),
+        one(vec![
+            store(&[1], None, &[1, 2, 3, 4]),
+            bad_window(&[9], 2),
+            bad_window(&[9], 3),
+        ]),
+        one(vec![remove_in(&[1], 2), remove_in(&[1], 3)]),
+    ]);
+    assert_eq!(shared[2].events.len(), 1, "{:?}", shared[2].events);
+    assert_eq!(removed(&shared[2].events[0]).block_hashes, vec![1]);
+    let mut shared_state = LiveState::new();
+    for batch in &shared {
+        shared_state.apply(batch);
+    }
+    assert_eq!(shared_state.copies(Some(0), KvCacheTier::Device, 1), 1);
+    assert_eq!(
+        shared_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+
+    let (capped, capped_norm) = normalize_all(vec![
+        one(vec![
+            kindless(&[1], 2),
+            kindless(&[1], 3),
+            store(&[1], None, &[1, 2, 3, 4]),
+        ]),
+        one(vec![bad_window(&[9], 2)]),
+        one(vec![remove_in(&[1], 2), remove_in(&[1], 2)]),
+    ]);
+    assert_eq!(capped[2].events.len(), 1, "{:?}", capped[2].events);
+    let mut capped_state = LiveState::new();
+    for batch in &capped {
+        capped_state.apply(batch);
+    }
+    assert_eq!(capped_state.copies(Some(0), KvCacheTier::Device, 1), 2);
+    assert_eq!(
+        capped_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+}
+
+#[test]
+fn backfilled_window_advertisement_routes_fallback_removal_to_main_lane() {
+    use crate::kv_state::{LiveState, SnapshotChunks};
+
+    let kindless_g2 = |hashes: &[i64], tokens: &[u32]| {
+        with(
+            with(store(hashes, None, tokens), "group_idx", json!(2)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let window_g2 =
+        |hashes: &[i64], tokens: &[u32]| with(window(hashes, None, tokens), "group_idx", json!(2));
+    let snapshot_hashes = |state: &LiveState| -> Vec<i64> {
+        let mut hashes: Vec<i64> = SnapshotChunks::at(state.snapshot(), 1, 2.0, 0)
+            .flat_map(|chunk| chunk.events)
+            .filter_map(|event| match event.data {
+                Some(kv_cache_event::Data::Stored(s)) => Some(s.blocks),
+                _ => None,
+            })
+            .flatten()
+            .map(|b| b.block_hash)
+            .collect();
+        hashes.sort_unstable();
+        hashes
+    };
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![kindless_g2(&[1], &[1, 2, 3, 4])]),
+        one(vec![
+            kindless_g2(&[2], &[5, 6, 7, 8]),
+            remove_in(&[1], 2),
+            window_g2(&[3], &[9, 10, 11, 12]),
+        ]),
+    ]);
+    assert_eq!(batches[1].events.len(), 3, "{:?}", batches[1].events);
+    assert_eq!(removed(&batches[1].events[1]).block_hashes, vec![1]);
+    assert_eq!(removed(&batches[1].events[1]).group_idx, None);
+    let mut state = LiveState::new();
+    for batch in &batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 1), 0);
+    assert_eq!(state.group_copies(Some(0), KvCacheTier::Device, 2, 2), 1);
+    assert_eq!(state.group_copies(Some(0), KvCacheTier::Device, 2, 3), 1);
+    assert_eq!(state.entries(), 2);
+    assert_eq!(state.blocks(), 2);
+    assert_eq!(snapshot_hashes(&state), vec![2, 3]);
+    assert!(normalizer.counts().dropped.is_empty());
+
+    let (hybrid, hybrid_norm) = normalize_all(vec![
+        one(vec![
+            store(&[100], None, &[1, 2, 3, 4]),
+            kindless_g2(&[1], &[1, 2, 3, 4]),
+        ]),
+        one(vec![
+            kindless_g2(&[2], &[5, 6, 7, 8]),
+            remove_in(&[1], 2),
+            window_g2(&[3], &[9, 10, 11, 12]),
+        ]),
+    ]);
+    assert_eq!(hybrid[1].events.len(), 3, "{:?}", hybrid[1].events);
+    assert_eq!(removed(&hybrid[1].events[1]).block_hashes, vec![1]);
+    assert_eq!(removed(&hybrid[1].events[1]).group_idx, None);
+    let mut hybrid_state = LiveState::new();
+    for batch in &hybrid {
+        hybrid_state.apply(batch);
+    }
+    assert_eq!(hybrid_state.copies(Some(0), KvCacheTier::Device, 1), 0);
+    assert_eq!(hybrid_state.copies(Some(0), KvCacheTier::Device, 100), 1);
+    assert_eq!(snapshot_hashes(&hybrid_state), vec![2, 3, 100]);
+    assert!(hybrid_norm.counts().dropped.is_empty());
+
+    let (mixed, _) = normalize_all(vec![
+        one(vec![kindless_g2(&[1], &[1, 2, 3, 4])]),
+        one(vec![
+            kindless_g2(&[2], &[5, 6, 7, 8]),
+            remove_in(&[1, 2], 2),
+            window_g2(&[3], &[9, 10, 11, 12]),
+        ]),
+    ]);
+    let mut mixed_state = LiveState::new();
+    for batch in &mixed {
+        mixed_state.apply(batch);
+    }
+    assert_eq!(mixed_state.copies(Some(0), KvCacheTier::Device, 1), 0);
+    assert_eq!(
+        mixed_state.group_copies(Some(0), KvCacheTier::Device, 2, 2),
+        0
+    );
+    assert_eq!(snapshot_hashes(&mixed_state), vec![3]);
+
+    let (pre_store, _) = normalize_all(vec![
+        one(vec![
+            store(&[100], None, &[1, 2, 3, 4]),
+            kindless_g2(&[1], &[1, 2, 3, 4]),
+        ]),
+        one(vec![remove_in(&[1], 2), window_g2(&[3], &[9, 10, 11, 12])]),
+    ]);
+    assert_eq!(removed(&pre_store[1].events[0]).group_idx, None);
+    let mut pre_state = LiveState::new();
+    for batch in &pre_store {
+        pre_state.apply(batch);
+    }
+    assert_eq!(pre_state.copies(Some(0), KvCacheTier::Device, 1), 0);
+    assert_eq!(snapshot_hashes(&pre_state), vec![3, 100]);
+}

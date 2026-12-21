@@ -501,32 +501,43 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
-        self.kindless_copies: dict[tuple[int, int], dict[int, int]] = {}
+        self.kindless_copies: dict[tuple[int, int], tuple[int, dict[int, int]]] = {}
+
+    def add_kindless(self, tier: int, group: int, block_hash: int, max_copies: int) -> None:
+        key = (tier, block_hash)
+        budget, by_group = self.kindless_copies.get(key, (0, {}))
+        budget = min(budget + 1, max_copies)
+        if budget > 0:
+            by_group[group] = min(by_group.get(group, 0) + 1, budget)
+            self.kindless_copies[key] = (budget, by_group)
 
     def take_kindless(self, tier: int, group: int, block_hash: int) -> bool:
-        by_group = self.kindless_copies.get((tier, block_hash))
-        if not by_group or not by_group.get(group):
+        key = (tier, block_hash)
+        entry = self.kindless_copies.get(key)
+        if not entry or not entry[1].get(group):
             return False
+        budget, by_group = entry[0] - 1, entry[1]
+        if budget <= 0:
+            del self.kindless_copies[key]
+            return True
         by_group[group] -= 1
         if not by_group[group]:
             del by_group[group]
-            if not by_group:
-                del self.kindless_copies[(tier, block_hash)]
+        self.kindless_copies[key] = (budget, {g: min(c, budget) for g, c in by_group.items()})
         return True
 
     def cap_kindless(self, tier: int, block_hash: int, remaining: int) -> None:
-        by_group = self.kindless_copies.get((tier, block_hash))
-        if not by_group:
+        key = (tier, block_hash)
+        entry = self.kindless_copies.get(key)
+        if not entry or entry[0] <= remaining:
             return
-        excess = sum(by_group.values()) - remaining
-        for group in list(by_group) if excess > 0 else ():
-            drop = min(by_group[group], excess)
-            by_group[group] -= drop
-            excess -= drop
-            if not by_group[group]:
-                del by_group[group]
-            if excess <= 0:
-                break
+        if remaining <= 0:
+            del self.kindless_copies[key]
+        else:
+            self.kindless_copies[key] = (
+                remaining,
+                {g: min(c, remaining) for g, c in entry[1].items()},
+            )
 
 
 class Normalizer:
@@ -683,11 +694,11 @@ class Normalizer:
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.group_idx is not None and event.kv_cache_spec_kind is None:
-            kindless = self.ranks[rank].kindless_copies
+            rank_state = self.ranks[rank]
             for block_hash in event.block_hashes:
-                by_group = kindless.setdefault((tier, block_hash), {})
-                if sum(by_group.values()) < blocks_state[block_hash][2]:
-                    by_group[event.group_idx] = by_group.get(event.group_idx, 0) + 1
+                rank_state.add_kindless(
+                    tier, event.group_idx, block_hash, blocks_state[block_hash][2]
+                )
         if event.bigrams:
             self.counts.bigram_stores += 1
         if self.hash_check is not None:
