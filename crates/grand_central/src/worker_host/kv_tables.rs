@@ -1,5 +1,5 @@
-//! Lock order is holder, table, lane; production drops the table lock before locking a lane, and no
-//! path reverses that order.
+//! Lock order is holder, table, lane, live; production drops the table lock before locking a lane,
+//! and no path reverses that order.
 
 #[cfg(feature = "controller")]
 use std::sync::atomic::AtomicUsize;
@@ -39,7 +39,9 @@ const INDEX_SHARDS: usize = 8;
 const SHARD_WORKERS: usize = INDEX_WORKERS / INDEX_SHARDS;
 const WORDS_PER_SHARD: usize = SHARD_WORKERS / 64;
 const SHARD_BAND: usize = 8;
-const _: () = assert!(INDEX_WORKERS == INDEX_SHARDS * SHARD_WORKERS && WORDS_PER_SHARD == 2);
+const _: () = assert!(
+    INDEX_WORKERS == INDEX_SHARDS * SHARD_WORKERS && WORDS_PER_SHARD == 2 && INDEX_SHARDS <= 64
+);
 
 fn to_sharded(dense: u32) -> Option<u32> {
     let shard = dense as usize / SHARD_WORKERS;
@@ -70,13 +72,6 @@ struct DenseSharded {
 }
 
 impl DenseSharded {
-    fn new() -> Self {
-        Self {
-            index: ShardedChainIndex::new(INDEX_SHARDS, SHARD_WORKERS),
-            live: Mutex::new([0u64; INDEX_WORKERS / 64]),
-        }
-    }
-
     fn intern_worker(&self, name: &str) -> Option<u32> {
         let mut live = self.live.lock();
         if let Some(id) = self.index.worker_id(name) {
@@ -116,6 +111,7 @@ impl DenseSharded {
         let Some(id) = to_sharded(worker) else {
             return;
         };
+        // Cleared ahead of `live` so bulk block removal never holds the leaf lock.
         self.index.apply_cleared(id, &mut map);
         let mut live = self.live.lock();
         self.index.remove_worker(id, map);
@@ -126,11 +122,6 @@ impl DenseSharded {
         to_sharded(worker).map_or(0, |id| self.index.worker_block_count(id))
     }
 
-    #[cfg(any(feature = "controller", test))]
-    fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
     #[cfg(feature = "controller")]
     fn ids_reused(&self) -> u64 {
         (0..INDEX_SHARDS)
@@ -138,37 +129,9 @@ impl DenseSharded {
             .sum()
     }
 
-    #[cfg(feature = "controller")]
-    fn entry_count(&self) -> usize {
-        self.index.entry_count()
-    }
-
-    #[cfg(feature = "controller")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "forwards CacheIndex::deepest_into beside its groups"
-    )]
-    fn deepest_into(
-        &self,
-        groups: &GroupViews,
-        block_hashes: &[u64],
-        block_size: u32,
-        within: &[u64],
-        cap: usize,
-        below: &mut dyn FnMut(u32) -> u32,
-        kept: &mut Vec<(u32, u32)>,
-    ) {
-        overlap::deepest_sharded_within_groups(
-            &self.index,
-            WORDS_PER_SHARD,
-            groups,
-            block_hashes,
-            block_size,
-            within,
-            cap,
-            below,
-            kept,
-        );
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
     }
 
     #[cfg(test)]
@@ -415,7 +378,10 @@ struct Index {
 impl Index {
     fn new() -> Self {
         Self {
-            chain: DenseSharded::new(),
+            chain: DenseSharded {
+                index: ShardedChainIndex::new(INDEX_SHARDS, SHARD_WORKERS),
+                live: Mutex::new([0u64; INDEX_WORKERS / 64]),
+            },
             groups: GroupViews::new(),
         }
     }
@@ -437,7 +403,7 @@ pub(super) struct LentIndex {
 #[cfg(feature = "controller")]
 impl LentIndex {
     pub(super) fn is_empty(&self) -> bool {
-        self.index.chain.is_empty()
+        self.index.chain.index.is_empty()
     }
 
     pub(super) fn number_of(&self, row: WorkerId) -> Option<u32> {
@@ -463,7 +429,9 @@ impl LentIndex {
         below: &mut dyn FnMut(u32) -> u32,
         kept: &mut Vec<(u32, u32)>,
     ) {
-        self.index.chain.deepest_into(
+        overlap::deepest_sharded_within_groups(
+            &self.index.chain.index,
+            WORDS_PER_SHARD,
             &self.index.groups,
             block_hashes,
             block_size,
@@ -887,7 +855,7 @@ impl KvTables {
         };
         indexes
             .into_iter()
-            .map(|(model, index)| (model, index.chain.entry_count()))
+            .map(|(model, index)| (model, index.chain.index.entry_count()))
             .collect()
     }
 

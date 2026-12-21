@@ -334,19 +334,80 @@ fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
     }
     assert_eq!(index.worker_blocks(1_024), 0);
     assert_eq!(index.worker_blocks(u32::MAX), 0);
+    assert_eq!(bed.tables.index_entries(), [(MODEL.into(), 20)]);
 
     let mask_of = |ids: &[u32]| {
-        let mut mask = vec![0u64; 16];
+        let top = ids.iter().copied().max().map_or(0, |id| id as usize + 1);
+        let mut mask = vec![0u64; top.div_ceil(64)];
         for &id in ids {
             mask[id as usize / 64] |= 1u64 << (id % 64);
         }
         mask
     };
+    let deepest_ids = [nums[0], nums[18], nums[36], nums[54]];
+
+    // Short slice (3 words): shard 1 has only 1 word, exercising `.min(within.len())`.
+    let short_ids = [nums[0], nums[1], nums[8]];
+    let short_mask = mask_of(&short_ids);
+    assert_eq!(short_mask.len(), 3);
     let mut kept = Vec::new();
-    index.deepest_into(&[11, 22, 33], 4, &mask_of(&nums), 6, &mut |_| 0, &mut kept);
-    assert_eq!(kept.len(), 6);
-    assert_eq!(kept.iter().filter(|&&(_, d)| d == 3).count(), 4);
-    assert_eq!(kept.iter().filter(|&&(_, d)| d == 2).count(), 2);
+    index.deepest_into(&[11, 22, 33], 4, &short_mask, 4, &mut |_| 0, &mut kept);
+    kept.sort_unstable();
+    let mut short_expected = vec![(nums[0], 3), (nums[1], 2), (nums[8], 2)];
+    short_expected.sort_unstable();
+    assert_eq!(kept, short_expected);
+
+    for draw_last in [false, true] {
+        let mut one = Vec::new();
+        index.deepest_into(
+            &[11, 22, 33],
+            4,
+            &mask_of(&nums),
+            1,
+            &mut |n| if draw_last { n - 1 } else { 0 },
+            &mut one,
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].1, 3);
+        assert!(deepest_ids.contains(&one[0].0));
+        assert!(
+            one.capacity() <= 8,
+            "bounded cap=1 buffer: {}",
+            one.capacity()
+        );
+    }
+
+    index.deepest_into(&[999], 4, &mask_of(&nums), 4, &mut |_| 0, &mut kept);
+    assert!(kept.is_empty());
+
+    assert_eq!(
+        stored_chain(&bed.tables, rows[10], 2, &[77, 88]),
+        BatchOutcome::Applied
+    );
+    index.deepest_into(&[77, 88], 4, &mask_of(&nums), 4, &mut |_| 0, &mut kept);
+    assert_eq!(kept, [(nums[10], 2)]);
+
+    for draw_last in [false, true] {
+        index.deepest_into(
+            &[11, 22, 33],
+            4,
+            &mask_of(&nums),
+            6,
+            &mut |n| if draw_last { n - 1 } else { 0 },
+            &mut kept,
+        );
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept.iter().filter(|&&(_, d)| d == 3).count(), 4);
+        assert_eq!(kept.iter().filter(|&&(_, d)| d == 2).count(), 2);
+        for &id in &deepest_ids {
+            assert!(kept.contains(&(id, 3)), "missing depth-3 worker {id}");
+        }
+        let mut ids: Vec<u32> = kept.iter().map(|&(w, _)| w).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 6);
+        assert!(ids.iter().all(|id| nums.contains(id)));
+    }
 
     let tied: Vec<u32> = nums
         .iter()
@@ -421,6 +482,21 @@ fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
     let mut all_three = vec![(nums[0], 3), (nums[8], 2), (nums[18], 1)];
     all_three.sort_unstable();
     assert_eq!(kept, all_three);
+
+    index.deepest_into(
+        &[11, 22, 33],
+        4,
+        &mask_of(&nums),
+        6,
+        &mut |n| n - 1,
+        &mut kept,
+    );
+    assert_eq!(kept.len(), 6);
+    assert_eq!(kept.iter().filter(|&&(_, d)| d == 3).count(), 3);
+    assert_eq!(kept.iter().filter(|&&(_, d)| d == 2).count(), 3);
+    for id in [nums[0], nums[36], nums[54]] {
+        assert!(kept.contains(&(id, 3)), "missing depth-3 worker {id}");
+    }
 
     index.deepest_into(&[11, 22, 33], 4, &mask_of(&nums), 0, &mut |_| 0, &mut kept);
     assert!(kept.is_empty());

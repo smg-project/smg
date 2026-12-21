@@ -1825,3 +1825,35 @@ mod summary {
         }
     }
 }
+
+#[test]
+fn pick_shard_follows_band_and_least_loaded_order() {
+    let live_with = |counts: [usize; super::INDEX_SHARDS]| {
+        let mut live = [0u64; INDEX_WORKERS / 64];
+        for (shard, count) in counts.into_iter().enumerate() {
+            let base = shard * super::WORDS_PER_SHARD;
+            let lo = count.min(64);
+            let hi = count.saturating_sub(64);
+            live[base] = if lo == 64 { u64::MAX } else { (1u64 << lo) - 1 };
+            live[base + 1] = if hi == 64 { u64::MAX } else { (1u64 << hi) - 1 };
+        }
+        live
+    };
+    let cases = [
+        ([0; 8], Some(0)),
+        ([7, 0, 0, 0, 0, 0, 0, 0], Some(0)),
+        ([8, 0, 0, 0, 0, 0, 0, 0], Some(1)),
+        ([8, 8, 8, 7, 0, 0, 0, 0], Some(3)),
+        ([8; 8], Some(0)),
+        ([9, 8, 8, 8, 8, 8, 8, 8], Some(1)),
+        ([128, 128, 128, 128, 128, 127, 128, 128], Some(5)),
+        ([128; 8], None),
+    ];
+    for (counts, expected) in cases {
+        assert_eq!(
+            super::pick_shard(&live_with(counts)),
+            expected,
+            "{counts:?}"
+        );
+    }
+}

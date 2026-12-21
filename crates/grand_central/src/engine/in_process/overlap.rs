@@ -15,8 +15,6 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
-#[cfg(feature = "controller")]
-use kv_index::ShardedChainIndex;
 use kv_index::{
     chain_prefix_hash, hash_token_head, live_holders_in, record_in, ChainIndex, ContentHash,
     GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
@@ -173,13 +171,118 @@ pub fn deepest_within_groups(
 }
 
 #[cfg(feature = "controller")]
+const SHARDED_CUT_WORDS: usize = 16;
+
+#[cfg(feature = "controller")]
+struct TopCap<'a> {
+    cap: usize,
+    kept: &'a mut Vec<(u32, u32)>,
+    cut_depth: u32,
+    cut_count: u32,
+    cut_mask: u16,
+    cut_words: [u64; SHARDED_CUT_WORDS],
+}
+
+#[cfg(feature = "controller")]
+impl TopCap<'_> {
+    fn new(cap: usize, kept: &mut Vec<(u32, u32)>) -> TopCap<'_> {
+        kept.clear();
+        TopCap {
+            cap,
+            kept,
+            cut_depth: 0,
+            cut_count: 0,
+            cut_mask: 0,
+            cut_words: [0; SHARDED_CUT_WORDS],
+        }
+    }
+
+    #[inline]
+    fn add_cut(&mut self, worker: u32) {
+        let (idx, bit) = (worker as usize / 64, 1u64 << (worker % 64));
+        if self.cut_words[idx] & bit == 0 {
+            self.cut_words[idx] |= bit;
+            self.cut_mask |= 1u16 << idx;
+            self.cut_count += 1;
+        }
+    }
+
+    fn raise_cut(&mut self) {
+        let Some(min_depth) = self.kept.iter().map(|&(_, depth)| depth).min() else {
+            return;
+        };
+        self.cut_words = [0; SHARDED_CUT_WORDS];
+        (self.cut_mask, self.cut_count, self.cut_depth) = (0, 0, min_depth);
+        let mut write = 0;
+        for read in 0..self.kept.len() {
+            let (worker, depth) = self.kept[read];
+            if depth == min_depth {
+                self.add_cut(worker);
+            } else {
+                self.kept[write] = (worker, depth);
+                write += 1;
+            }
+        }
+        self.kept.truncate(write);
+    }
+
+    #[inline]
+    fn record(&mut self, bounded: bool, worker: u32, depth: u32) {
+        if !bounded {
+            self.kept.push((worker, depth));
+            return;
+        }
+        if depth > self.cut_depth {
+            self.kept.push((worker, depth));
+            if self.kept.len() == self.cap {
+                self.raise_cut();
+            }
+        } else if depth == self.cut_depth && depth != 0 {
+            self.add_cut(worker);
+        }
+    }
+
+    fn finish(mut self, below: &mut dyn FnMut(u32) -> u32) {
+        let room = self.cap.saturating_sub(self.kept.len());
+        let draw = self.cut_count as usize > room;
+        for _ in 0..room.min(self.cut_count as usize) {
+            let mut nth = if draw && self.cut_count > 1 {
+                below(self.cut_count).min(self.cut_count - 1)
+            } else {
+                0
+            };
+            let mut mask = self.cut_mask;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let word = self.cut_words[idx];
+                let ones = word.count_ones();
+                if nth < ones {
+                    let bit = (0..nth).fold(word, |w, _| w & (w - 1)).trailing_zeros();
+                    let next = word & !(1u64 << bit);
+                    self.cut_words[idx] = next;
+                    self.cut_mask &= !(u16::from(next == 0) << idx);
+                    self.cut_count -= 1;
+                    self.kept.push(((idx * 64) as u32 + bit, self.cut_depth));
+                    break;
+                }
+                nth -= ones;
+            }
+        }
+    }
+}
+
+/// [`deepest_within_groups`] over a sharded index whose caller numbers workers densely: worker
+/// `local` of shard `s` is `s * words_per_shard * 64 + local` in `within`, `groups` and `kept`
+/// (at most 64 shards).
+#[cfg(feature = "controller")]
 #[inline]
 #[expect(
     clippy::too_many_arguments,
     reason = "the lookup's own arguments, beside the sharded index and its groups"
 )]
 pub(crate) fn deepest_sharded_within_groups(
-    index: &ShardedChainIndex,
+    index: &kv_index::ShardedChainIndex,
     words_per_shard: usize,
     groups: &GroupViews,
     block_hashes: &[u64],
@@ -189,6 +292,7 @@ pub(crate) fn deepest_sharded_within_groups(
     below: &mut dyn FnMut(u32) -> u32,
     kept: &mut Vec<(u32, u32)>,
 ) {
+    debug_assert!(words_per_shard > 0 && index.shards() <= 64);
     let mut active = 0u64;
     for shard in 0..index.shards().min(64) {
         let base = shard * words_per_shard;
@@ -204,35 +308,57 @@ pub(crate) fn deepest_sharded_within_groups(
         kept.clear();
         return;
     }
-    if active.count_ones() == 1 {
-        let shard = active.trailing_zeros() as usize;
-        let base = shard * words_per_shard;
-        let slice = &within[base..(base + words_per_shard).min(within.len())];
-        if shard == 0 {
-            deepest_within_groups(
-                index.shard(0),
-                groups,
-                block_hashes,
-                block_size,
-                slice,
-                cap,
-                below,
-                kept,
-            );
+    if groups.is_empty() {
+        let single = active.count_ones() == 1;
+        let holding = if single {
+            1
+        } else {
+            index.shards_holding_head(block_hashes[0])
+        };
+        if holding == 0 {
+            kept.clear();
             return;
         }
-        if groups.is_empty() {
-            index
-                .shard(shard)
-                .deepest_into(block_hashes, |hash| *hash, slice, cap, below, kept);
-            let offset = (base * 64) as u32;
-            for (worker, _) in kept.iter_mut() {
-                *worker += offset;
+        if holding == 1 {
+            let (mut mask, mut found, mut probe) = (active, false, Vec::new());
+            kept.clear();
+            while mask != 0 {
+                let shard = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let base = shard * words_per_shard;
+                let slice = &within[base..(base + words_per_shard).min(within.len())];
+                let (dst, want) = if found {
+                    (&mut probe, 1)
+                } else {
+                    (&mut *kept, cap)
+                };
+                index.shard(shard).deepest_into(
+                    block_hashes,
+                    |h| *h,
+                    slice,
+                    want,
+                    &mut *below,
+                    dst,
+                );
+                if found && !probe.is_empty() {
+                    found = false;
+                    break;
+                }
+                if !found && !kept.is_empty() {
+                    if base != 0 {
+                        let offset = (base * 64) as u32;
+                        kept.iter_mut().for_each(|(w, _)| *w += offset);
+                    }
+                    found = true;
+                }
             }
-            return;
+            if single || found || probe.is_empty() {
+                return;
+            }
         }
     }
-    kept.clear();
+    let use_top = groups.is_empty() && within.len() <= SHARDED_CUT_WORDS;
+    let mut top = TopCap::new(cap, kept);
     let mut mask = active;
     while mask != 0 {
         let shard = mask.trailing_zeros() as usize;
@@ -242,17 +368,21 @@ pub(crate) fn deepest_sharded_within_groups(
         let offset = (base * 64) as u32;
         index.shard(shard).score_into(
             block_hashes,
-            |hash| *hash,
+            |h| *h,
             false,
             |local, depth| {
                 if is_set(slice, local as usize) {
-                    kept.push((offset + local, depth));
+                    top.record(use_top, offset + local, depth);
                 }
             },
         );
     }
-    let groups = (!groups.is_empty()).then_some(groups);
-    keep_within_groups(groups, block_hashes, block_size, cap, below, kept);
+    if use_top {
+        top.finish(below);
+    } else {
+        let groups = (!groups.is_empty()).then_some(groups);
+        keep_within_groups(groups, block_hashes, block_size, cap, below, kept);
+    }
 }
 
 /// [`deepest_within_groups`] over `holders` a host scored by an index of its own, each a worker's
