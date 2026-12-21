@@ -5370,3 +5370,89 @@ async fn overdue_load_tick_runs_ahead_of_continuously_nonempty_live_receiver() {
         "live rank 0 batches must keep flowing once the overdue tick re-arms"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn slow_subscriber_sees_live_events_and_failure_between_overdue_heartbeat_rounds() {
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: [0, 1]
+            .into_iter()
+            .map(|rank| RankSource {
+                rank,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            })
+            .collect(),
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: Duration::from_millis(20),
+        heartbeat_interval: Duration::from_millis(80),
+        heartbeat_backoff: Duration::from_millis(200),
+    });
+    relay.set_load_source(Arc::new(RankedLoads));
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+
+    let initial_0 = read(&mut stream).await;
+    let initial_1 = read(&mut stream).await;
+    assert_eq!((initial_0.dp_rank, initial_1.dp_rank), (Some(0), Some(1)));
+
+    let rank0_batch = |seq| common::KvEventBatch {
+        sequence_number: seq,
+        timestamp: 1.0,
+        events: Vec::new(),
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+    };
+    emit_batch(&relay, &rank0_batch(1));
+    emit_batch(&relay, &rank0_batch(2));
+    let _ = relay.live.send(Live::Failed("publisher lost".to_string()));
+
+    let mut live_seqs = Vec::new();
+    let mut quiet_rank_heartbeats = 0_usize;
+    let mut failure = None;
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let next = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("slow subscriber read timed out");
+        match next {
+            Some(Ok(batch)) => {
+                if batch.dp_rank == Some(1) && load_only_marker(&batch) {
+                    assert_eq!(record_of(&batch).running_requests, 2);
+                    quiet_rank_heartbeats += 1;
+                } else if batch.dp_rank == Some(0) && !load_only_marker(&batch) {
+                    live_seqs.push(batch.sequence_number);
+                }
+            }
+            Some(Err(status)) => {
+                failure = Some(status);
+                break;
+            }
+            None => panic!("stream ended without publisher failure"),
+        }
+    }
+
+    assert_eq!(
+        live_seqs,
+        [1, 2],
+        "slow subscriber must receive queued live KV batches between overdue heartbeat rounds"
+    );
+    assert!(
+        quiet_rank_heartbeats >= 2,
+        "overdue heartbeats for quiet rank 1 must still arrive between live turns"
+    );
+    let err = failure.expect("slow subscriber must observe queued publisher failure");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("publisher lost"), "{err}");
+}

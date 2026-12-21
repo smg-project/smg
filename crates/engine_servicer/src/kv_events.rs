@@ -1651,6 +1651,7 @@ impl KvEventRelay {
                 .collect(),
             next_tick: tokio::time::Instant::now() + self.config.load_tick,
             due: VecDeque::new(),
+            prefer_live: false,
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
         };
@@ -1893,6 +1894,7 @@ struct Subscriber {
     /// keep the other ranks' records waiting.
     next_tick: tokio::time::Instant,
     due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
+    prefer_live: bool,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
 }
@@ -2092,15 +2094,25 @@ impl Subscriber {
                     continue;
                 };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
+                self.prefer_live = false;
                 return Some(self.emit(batch));
             }
             let waited = if self.source.is_some() {
                 let next_tick = self.next_tick;
-                tokio::select! {
-                    biased;
-                    () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
-                    () = tokio::time::sleep_until(next_tick) => Waited::Tick,
-                    received = self.rx.recv() => Waited::Live(received),
+                if self.prefer_live {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        received = self.rx.recv() => Waited::Live(received),
+                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
+                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                        received = self.rx.recv() => Waited::Live(received),
+                    }
                 }
             } else {
                 Waited::Live(self.rx.recv().await)
@@ -2112,6 +2124,7 @@ impl Subscriber {
                     // batches arrive meanwhile.
                     self.next_tick = tokio::time::Instant::now() + self.load_tick;
                     self.queue_due_records();
+                    self.prefer_live = !self.due.is_empty() || self.load_tick.is_zero();
                     continue;
                 }
                 Waited::Live(received) => received,
@@ -2135,6 +2148,7 @@ impl Subscriber {
                         continue;
                     };
                     self.sent.insert(live.rank, live.sequence);
+                    self.prefer_live = false;
                     return Some(self.emit(batch));
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,

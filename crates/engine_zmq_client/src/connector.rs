@@ -1081,14 +1081,14 @@ impl<P: EngineProtocol> ClientInner<P> {
         }
     }
 
-    /// The caller holds `registry` with `closed` set, so `is_alive()` never reads false before
-    /// `closed()` turns true.
+    /// Sends `closed()` before releasing `routing`, so a load read that finds the routing closed
+    /// finds `closed()` true too. The caller holds `registry` with `closed` set, so `is_alive()`
+    /// never reads false before `closed()` turns true.
     fn close_routing(&self) {
         let mut routing = self.routing.lock();
         routing.closed = true;
         routing.ranks.clear();
         routing.load.clear();
-        drop(routing);
         self.closed_tx.send_replace(true);
     }
 
