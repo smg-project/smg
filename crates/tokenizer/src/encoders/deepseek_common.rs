@@ -183,17 +183,11 @@ thread_local! {
 #[inline]
 pub(super) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
     let obj = msg.as_object()?;
+    #[cfg(test)]
     if obj.len() <= SMALL_OBJECT_MAX {
-        #[cfg(test)]
         SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
-        for (k, v) in obj {
-            if k == key {
-                return Some(v);
-            }
-        }
-        return None;
     }
-    obj.get(key)
+    crate::small_map::get(obj, key, SMALL_OBJECT_MAX)
 }
 
 /// Mirrors V4's `find_last_user_index`: returns `None` if no user/developer

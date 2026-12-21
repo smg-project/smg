@@ -448,6 +448,433 @@ fn a_tool_result_of_text_parts_reaches_a_parts_template_as_one_text() {
     );
 }
 
+fn reset_small_map_counts() {
+    crate::small_map::LINEAR_LOOKUPS.with(|n| n.set(0));
+    crate::small_map::HASHED_LOOKUPS.with(|n| n.set(0));
+}
+
+fn small_map_counts() -> (usize, usize) {
+    (
+        crate::small_map::LINEAR_LOOKUPS.with(std::cell::Cell::get),
+        crate::small_map::HASHED_LOOKUPS.with(std::cell::Cell::get),
+    )
+}
+
+fn padded_map(
+    width: usize,
+    pos: usize,
+    targets: &[(&str, JsonValue)],
+) -> serde_json::Map<String, JsonValue> {
+    let pad = width.saturating_sub(targets.len());
+    let before = match pos {
+        0 => 0,
+        1 => pad / 2,
+        _ => pad,
+    };
+    let mut map = serde_json::Map::with_capacity(width);
+    for i in 0..before {
+        map.insert(format!("pad{i:02}"), serde_json::json!(i));
+    }
+    for (k, v) in targets {
+        map.insert((*k).to_string(), v.clone());
+    }
+    for i in before..pad {
+        map.insert(format!("pad{i:02}"), serde_json::json!(i));
+    }
+    map
+}
+
+#[test]
+fn small_map_get_matches_whole_keys_only() {
+    let mut empty = serde_json::Map::new();
+    reset_small_map_counts();
+    assert_eq!(small_map_get(&empty, "role"), None);
+    assert_eq!(small_map_get_mut(&mut empty, "role"), None);
+    assert_eq!(small_map_counts(), (2, 0));
+
+    let mut lookalikes = serde_json::Map::new();
+    lookalikes.insert("role ".to_string(), serde_json::json!("tool"));
+    lookalikes.insert("roles".to_string(), serde_json::json!("tool"));
+    lookalikes.insert("Role".to_string(), serde_json::json!("tool"));
+    lookalikes.insert(format!("role{}", marks::START), serde_json::json!("tool"));
+    lookalikes.insert(format!("role{}", marks::END), serde_json::json!("tool"));
+    lookalikes.insert("rol".to_string(), serde_json::json!("tool"));
+    assert_eq!(small_map_get(&lookalikes, "role"), None);
+    assert_eq!(small_map_get_mut(&mut lookalikes, "role"), None);
+
+    let mut two_fields = serde_json::Map::new();
+    two_fields.insert("role".to_string(), serde_json::json!("user"));
+    two_fields.insert("content".to_string(), serde_json::json!("hello"));
+    assert_eq!(
+        small_map_get(&two_fields, "content").and_then(JsonValue::as_str),
+        Some("hello")
+    );
+    let first_slot = small_map_get_mut(&mut two_fields, "role").unwrap();
+    assert_eq!(first_slot.as_str(), Some("user"));
+    *first_slot = serde_json::json!("assistant");
+    let last_slot = small_map_get_mut(&mut two_fields, "content").unwrap();
+    assert_eq!(last_slot.as_str(), Some("hello"));
+    *last_slot = serde_json::json!("updated");
+    assert_eq!(
+        small_map_get(&two_fields, "role").and_then(JsonValue::as_str),
+        Some("assistant")
+    );
+    assert_eq!(
+        small_map_get(&two_fields, "content").and_then(JsonValue::as_str),
+        Some("updated")
+    );
+
+    let parsed: JsonValue =
+        serde_json::from_str(r#"{"role":"user","role":"developer","content":"x"}"#).unwrap();
+    let parsed_map = parsed.as_object().unwrap();
+    assert_eq!(parsed_map.len(), 2);
+    assert_eq!(
+        small_map_get(parsed_map, "role").and_then(JsonValue::as_str),
+        Some("developer")
+    );
+}
+
+#[test]
+fn small_map_lookup_threshold_pins_linear_and_hashed_paths() {
+    for (width, expect_linear) in [
+        (0usize, true),
+        (MESSAGE_PRESCAN_LINEAR_MAX - 1, true),
+        (MESSAGE_PRESCAN_LINEAR_MAX, true),
+        (MESSAGE_PRESCAN_LINEAR_MAX + 1, false),
+    ] {
+        if width == 0 {
+            let mut empty = serde_json::Map::new();
+            reset_small_map_counts();
+            assert_eq!(small_map_get(&empty, "content"), None, "width=0 get");
+            assert_eq!(
+                small_map_get_mut(&mut empty, "content"),
+                None,
+                "width=0 get_mut"
+            );
+            assert_eq!(small_map_counts(), (2, 0), "width=0 counts");
+            continue;
+        }
+        for pos in 0..3 {
+            let expected = format!("v{width}_{pos}");
+            let mut map = padded_map(
+                width,
+                pos,
+                &[
+                    ("role", serde_json::json!("user")),
+                    ("content", serde_json::json!(expected)),
+                ],
+            );
+
+            reset_small_map_counts();
+            assert_eq!(
+                small_map_get(&map, "content").and_then(JsonValue::as_str),
+                Some(expected.as_str()),
+                "width={width} pos={pos} get hit"
+            );
+            assert_eq!(
+                small_map_get(&map, "missing"),
+                None,
+                "width={width} pos={pos} get miss"
+            );
+            assert_eq!(
+                small_map_counts(),
+                if expect_linear { (2, 0) } else { (0, 2) },
+                "width={width} pos={pos} expect_linear={expect_linear} get counts"
+            );
+
+            reset_small_map_counts();
+            let updated = format!("u{width}_{pos}");
+            let slot = small_map_get_mut(&mut map, "content")
+                .unwrap_or_else(|| panic!("width={width} pos={pos} get_mut missing content"));
+            assert_eq!(
+                slot.as_str(),
+                Some(expected.as_str()),
+                "width={width} pos={pos} get_mut value"
+            );
+            *slot = serde_json::json!(updated);
+            assert_eq!(
+                small_map_get_mut(&mut map, "missing"),
+                None,
+                "width={width} pos={pos} get_mut miss"
+            );
+            assert_eq!(
+                small_map_counts(),
+                if expect_linear { (2, 0) } else { (0, 2) },
+                "width={width} pos={pos} expect_linear={expect_linear} get_mut counts"
+            );
+            assert_eq!(
+                map.get("content").and_then(JsonValue::as_str),
+                Some(updated.as_str()),
+                "width={width} pos={pos} mutated slot"
+            );
+            assert_eq!(
+                map.get("role").and_then(JsonValue::as_str),
+                Some("user"),
+                "width={width} pos={pos} preserved role"
+            );
+        }
+    }
+}
+
+#[test]
+fn needs_text_part_wrap_handles_non_objects_wrong_types_and_wide_messages() {
+    for non_obj in [
+        JsonValue::Null,
+        serde_json::json!("plain"),
+        serde_json::json!(42),
+        serde_json::json!(["a"]),
+    ] {
+        assert!(
+            !needs_text_part_wrap(&non_obj),
+            "non_obj={non_obj:?} must not wrap"
+        );
+    }
+
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": "user"})
+    ));
+    assert!(needs_text_part_wrap(
+        &serde_json::json!({"role": "user", "content": "tool"})
+    ));
+    assert!(needs_text_part_wrap(
+        &serde_json::json!({"role": 123, "content": "ok"})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": 123, "content": [{"type": "text", "text": "a"}]})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "user", "content": 99})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": [{"type": 1, "text": "a"}]})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": [{"type": "thinking", "text": "a"}]})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": [{"type": "text", "text": 1}]})
+    ));
+    assert!(!needs_text_part_wrap(
+        &serde_json::json!({"role": "tool", "content": ["raw"]})
+    ));
+
+    for (width, expect_linear) in [
+        (MESSAGE_PRESCAN_LINEAR_MAX, true),
+        (MESSAGE_PRESCAN_LINEAR_MAX + 1, false),
+    ] {
+        let part1 = JsonValue::Object(padded_map(
+            width,
+            0,
+            &[
+                ("type", serde_json::json!("text")),
+                ("text", serde_json::json!("joined1")),
+            ],
+        ));
+        let part2 = JsonValue::Object(padded_map(
+            width,
+            2,
+            &[
+                ("type", serde_json::json!("text")),
+                ("text", serde_json::json!("joined2")),
+            ],
+        ));
+        let non_text_part = JsonValue::Object(padded_map(
+            width,
+            1,
+            &[
+                ("type", serde_json::json!("thinking")),
+                ("text", serde_json::json!("skip")),
+            ],
+        ));
+
+        let neg_non_text = JsonValue::Object(padded_map(
+            width,
+            0,
+            &[
+                ("role", serde_json::json!("tool")),
+                ("content", JsonValue::Array(vec![non_text_part])),
+            ],
+        ));
+        let neg_tool_str = JsonValue::Object(padded_map(
+            width,
+            1,
+            &[
+                ("role", serde_json::json!("tool")),
+                ("content", serde_json::json!("plain")),
+            ],
+        ));
+        let neg_user_parts = JsonValue::Object(padded_map(
+            width,
+            2,
+            &[
+                ("role", serde_json::json!("user")),
+                ("content", JsonValue::Array(vec![part1.clone()])),
+            ],
+        ));
+
+        reset_small_map_counts();
+        assert!(
+            !needs_text_part_wrap(&neg_non_text),
+            "width={width} non-text tool part must not wrap"
+        );
+        assert!(
+            !needs_text_part_wrap(&neg_tool_str),
+            "width={width} tool string must not wrap"
+        );
+        assert!(
+            !needs_text_part_wrap(&neg_user_parts),
+            "width={width} user parts must not wrap"
+        );
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (7, 0) } else { (0, 7) },
+            "width={width} expect_linear={expect_linear} negative scan counts"
+        );
+
+        let mut msgs = vec![
+            JsonValue::Object(padded_map(
+                width,
+                0,
+                &[
+                    ("content", serde_json::json!("hi")),
+                    ("role", serde_json::json!("user")),
+                ],
+            )),
+            JsonValue::Object(padded_map(
+                width,
+                2,
+                &[
+                    ("role", serde_json::json!("tool")),
+                    ("content", JsonValue::Array(vec![part1, part2])),
+                ],
+            )),
+            JsonValue::Null,
+        ];
+
+        reset_small_map_counts();
+        assert!(
+            needs_text_part_wrap(&msgs[0]),
+            "width={width} user string must wrap"
+        );
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (2, 0) } else { (0, 2) },
+            "width={width} user needs_text_part_wrap counts"
+        );
+
+        reset_small_map_counts();
+        assert!(
+            needs_text_part_wrap(&msgs[1]),
+            "width={width} tool text parts must wrap"
+        );
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (6, 0) } else { (0, 6) },
+            "width={width} tool needs_text_part_wrap counts"
+        );
+
+        reset_small_map_counts();
+        wrap_string_content_in_place(&mut msgs);
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (12, 0) } else { (0, 12) },
+            "width={width} wrap_string_content_in_place counts"
+        );
+        assert_eq!(
+            msgs[0].get("content"),
+            Some(&serde_json::json!([{"type": "text", "text": "hi"}])),
+            "width={width} wrapped user content"
+        );
+        assert_eq!(
+            msgs[1].get("content"),
+            Some(&serde_json::json!("joined1\njoined2")),
+            "width={width} joined tool parts"
+        );
+        assert_eq!(msgs[2], JsonValue::Null, "width={width} null preserved");
+    }
+}
+
+#[test]
+fn small_map_and_scanners_match_map_get_across_widths_and_positions() {
+    let ref_needs_wrap = |msg: &JsonValue| -> bool {
+        let tool = msg.get("role").and_then(JsonValue::as_str) == Some("tool");
+        match msg.get("content") {
+            Some(JsonValue::String(_)) => !tool,
+            Some(JsonValue::Array(parts)) => {
+                tool && parts.iter().all(|p| {
+                    p.get("type").and_then(JsonValue::as_str) == Some("text")
+                        && p.get("text").is_some_and(JsonValue::is_string)
+                })
+            }
+            _ => false,
+        }
+    };
+
+    for width in 0..=24 {
+        let expect_linear = width <= MESSAGE_PRESCAN_LINEAR_MAX;
+        for pos in 0..3 {
+            let mut map = if width == 0 {
+                serde_json::Map::new()
+            } else {
+                padded_map(
+                    width,
+                    pos,
+                    &[("target", serde_json::json!(width * 10 + pos))],
+                )
+            };
+            reset_small_map_counts();
+            assert_eq!(
+                small_map_get(&map, "target"),
+                map.get("target"),
+                "width={width} pos={pos} get parity"
+            );
+            assert_eq!(
+                small_map_get(&map, "absent"),
+                map.get("absent"),
+                "width={width} pos={pos} miss parity"
+            );
+            assert_eq!(
+                small_map_counts(),
+                if expect_linear { (2, 0) } else { (0, 2) },
+                "width={width} pos={pos} oracle get counts"
+            );
+
+            let expected_mut = map.get("target").cloned();
+            reset_small_map_counts();
+            assert_eq!(
+                small_map_get_mut(&mut map, "target").cloned(),
+                expected_mut,
+                "width={width} pos={pos} get_mut parity"
+            );
+            assert_eq!(
+                small_map_counts(),
+                if expect_linear { (1, 0) } else { (0, 1) },
+                "width={width} pos={pos} oracle get_mut counts"
+            );
+
+            if width >= 2 {
+                for (role, content) in [
+                    ("user", serde_json::json!("hi")),
+                    ("tool", serde_json::json!("hi")),
+                    ("tool", serde_json::json!([{"type": "text", "text": "ok"}])),
+                    ("tool", serde_json::json!([{"type": "image", "text": "no"}])),
+                ] {
+                    let msg = JsonValue::Object(padded_map(
+                        width,
+                        pos,
+                        &[("role", serde_json::json!(role)), ("content", content)],
+                    ));
+                    assert_eq!(
+                        needs_text_part_wrap(&msg),
+                        ref_needs_wrap(&msg),
+                        "width={width} pos={pos} role={role} scanner parity"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A configuration that ships its templates as a named list is read as
 /// transformers reads it: `default` renders a plain request, `tool_use`
 /// one that declares tools; a string stays the one template; a replacement
@@ -4682,6 +5109,178 @@ fn a_root_and_a_developer_message_merge_root_first_without_either_branch() {
         rendered,
         "<sys>Answer in French.\n\nBe brief.</sys><usr>hi</usr>"
     );
+}
+
+#[test]
+fn role_rewriters_and_consolidate_handle_wide_non_object_and_wrong_typed_messages() {
+    let mut marked_role_sys = serde_json::Map::new();
+    marked_role_sys.insert(format!("role{}", marks::END), serde_json::json!("system"));
+    marked_role_sys.insert("content".to_string(), serde_json::json!("ignored"));
+
+    let lookalikes = vec![
+        JsonValue::Null,
+        serde_json::json!("not-an-object"),
+        serde_json::json!({"role": 7, "content": "developer"}),
+        serde_json::json!({"role ": "developer", "content": "a"}),
+        serde_json::json!({"roles": "root", "content": "b"}),
+        serde_json::json!({"Role": "developer", "content": "c"}),
+        serde_json::json!({"role ": "system", "content": "d"}),
+        JsonValue::Object(marked_role_sys),
+        serde_json::json!({"role": "user", "content": "developer"}),
+        serde_json::json!({"role": "user", "content": "root"}),
+        serde_json::json!({"role": "user", "content": "system"}),
+    ];
+    assert!(developer_messages_as_system(&lookalikes).is_none());
+    assert!(root_messages_as_system(&lookalikes).is_none());
+    assert_eq!(consolidate_system_messages(lookalikes.clone()), lookalikes);
+
+    let mut lookalike_content = serde_json::Map::new();
+    lookalike_content.insert("role".to_string(), serde_json::json!("system"));
+    lookalike_content.insert("content ".to_string(), serde_json::json!("bad-space"));
+    lookalike_content.insert(
+        format!("content{}", marks::START),
+        serde_json::json!("bad-mark"),
+    );
+
+    let mut lookalike_part = serde_json::Map::new();
+    lookalike_part.insert("type".to_string(), serde_json::json!("text"));
+    lookalike_part.insert("text ".to_string(), serde_json::json!("bad-space"));
+    lookalike_part.insert(format!("text{}", marks::END), serde_json::json!("bad-mark"));
+
+    let consolidate_lookalikes = vec![
+        serde_json::json!({"role": "user", "content": "hi"}),
+        JsonValue::Object(lookalike_content),
+        serde_json::json!({
+            "role": "system",
+            "content": [
+                JsonValue::Object(lookalike_part),
+                {"type": "text", "text": "real-part"}
+            ]
+        }),
+    ];
+    reset_small_map_counts();
+    let merged_lookalikes = consolidate_system_messages(consolidate_lookalikes);
+    assert_eq!(
+        small_map_counts(),
+        (4, 0),
+        "consolidate lookalikes must use linear path"
+    );
+    assert_eq!(
+        merged_lookalikes,
+        vec![
+            serde_json::json!({"role": "system", "content": "real-part"}),
+            serde_json::json!({"role": "user", "content": "hi"}),
+        ]
+    );
+
+    for (width, expect_linear) in [
+        (MESSAGE_PRESCAN_LINEAR_MAX, true),
+        (MESSAGE_PRESCAN_LINEAR_MAX + 1, false),
+    ] {
+        let wide_part = JsonValue::Object(padded_map(
+            width,
+            1,
+            &[
+                ("type", serde_json::json!("text")),
+                ("text", serde_json::json!("part-text")),
+            ],
+        ));
+        let wrong_part = JsonValue::Object(padded_map(
+            width,
+            0,
+            &[
+                ("type", serde_json::json!("text")),
+                ("text", serde_json::json!(42)),
+            ],
+        ));
+
+        let dev_msgs = vec![
+            JsonValue::Object(padded_map(
+                width,
+                0,
+                &[
+                    ("role", serde_json::json!("user")),
+                    ("content", serde_json::json!("hello")),
+                ],
+            )),
+            JsonValue::Object(padded_map(
+                width,
+                1,
+                &[
+                    ("role", serde_json::json!("developer")),
+                    (
+                        "content",
+                        JsonValue::Array(vec![
+                            wide_part,
+                            wrong_part,
+                            serde_json::json!("raw-str"),
+                            JsonValue::Null,
+                        ]),
+                    ),
+                ],
+            )),
+            JsonValue::Object(padded_map(
+                width,
+                2,
+                &[
+                    ("role", serde_json::json!("system")),
+                    ("content", serde_json::json!(123)),
+                ],
+            )),
+        ];
+        reset_small_map_counts();
+        let rewritten_dev = developer_messages_as_system(&dev_msgs).unwrap();
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (4, 0) } else { (0, 4) },
+            "width={width} expect_linear={expect_linear} developer consolidate counts"
+        );
+        assert_eq!(rewritten_dev.len(), 2, "width={width} dev len");
+        assert_eq!(
+            rewritten_dev[0],
+            serde_json::json!({"role": "system", "content": "part-text\nraw-str"}),
+            "width={width} dev merged system"
+        );
+        assert_eq!(rewritten_dev[1], dev_msgs[0], "width={width} dev user");
+
+        let root_msgs = vec![
+            JsonValue::Null,
+            JsonValue::Object(padded_map(
+                width,
+                0,
+                &[
+                    ("role", serde_json::json!("root")),
+                    ("content", serde_json::json!("root-rule")),
+                ],
+            )),
+            JsonValue::Object(padded_map(
+                width,
+                2,
+                &[
+                    ("role", serde_json::json!("system")),
+                    ("content", serde_json::json!("sys-rule")),
+                ],
+            )),
+        ];
+        reset_small_map_counts();
+        let rewritten_root = root_messages_as_system(&root_msgs).unwrap();
+        assert_eq!(
+            small_map_counts(),
+            if expect_linear { (2, 0) } else { (0, 2) },
+            "width={width} expect_linear={expect_linear} root consolidate counts"
+        );
+        assert_eq!(rewritten_root.len(), 2, "width={width} root len");
+        assert_eq!(
+            rewritten_root[0],
+            serde_json::json!({"role": "system", "content": "root-rule\n\nsys-rule"}),
+            "width={width} root merged system"
+        );
+        assert_eq!(
+            rewritten_root[1],
+            JsonValue::Null,
+            "width={width} root null"
+        );
+    }
 }
 
 /// A template handed one string a message, with a branch for a developer
