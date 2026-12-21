@@ -727,3 +727,78 @@ fn wake_all_respects_first_fit_reach_when_another_order_needs_refresh() {
         );
     }
 }
+
+#[test]
+fn wake_all_resolves_observable_orders_in_one_pass() {
+    struct CountingRooms {
+        spec: Spec,
+        lookups: Cell<u32>,
+    }
+
+    impl Rooms for CountingRooms {
+        type Room<'a>
+            = &'a Pool
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.lookups.set(self.lookups.get() + 1);
+            self.spec.room(admission, model, pools)
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let make_pool = || Pool {
+        terms: Terms {
+            queue_size: 8,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default()
+        .with("m0", "m0", make_pool())
+        .with("m1", "m1", make_pool());
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let t0 = held(tickets.admit(
+        &Asked {
+            admission: "m0",
+            model: "m0",
+            ..asked(-100, 1)
+        },
+        &spec.0[&("m0", "m0")],
+        &spec,
+        now,
+    ));
+    let t1 = held(tickets.admit(
+        &Asked {
+            admission: "m1",
+            model: "m1",
+            ..asked(-100, 2)
+        },
+        &spec.0[&("m1", "m1")],
+        &spec,
+        now,
+    ));
+
+    spec.0[&("m0", "m0")].free.set(1);
+    spec.0[&("m1", "m1")].free.set(1);
+    let wrapped = CountingRooms {
+        spec,
+        lookups: Cell::new(0),
+    };
+    tickets.reported(&wrapped, now);
+    assert_eq!(
+        wrapped.lookups.get(),
+        2,
+        "observable wake_all must resolve each waiting order once, not twice"
+    );
+    assert_eq!(stands(&tickets, t0), Some(Wait::Now));
+    assert_eq!(stands(&tickets, t1), Some(Wait::Now));
+}

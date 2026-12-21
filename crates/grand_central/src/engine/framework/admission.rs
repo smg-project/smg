@@ -2037,11 +2037,11 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
 type Unobservable = FxHashMap<u64, FxHashMap<Key, Arc<Since>>>;
 
 fn unindex_unobservable(map: &mut Unobservable, room: u64, key: Key) {
-    if let Some(members) = map.get_mut(&room) {
-        members.remove(&key);
-        if members.is_empty() {
-            map.remove(&room);
-        }
+    let empty = map
+        .get_mut(&room)
+        .is_some_and(|m| m.remove(&key).is_some() && m.is_empty());
+    if empty {
+        map.remove(&room);
     }
 }
 
@@ -2049,9 +2049,8 @@ fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
     for m in held.of.iter().filter(|m| m.pool == 0) {
         let room = m.load_limits.number();
         if m.unobservable {
-            map.entry(room)
-                .or_default()
-                .insert(key, Arc::clone(&m.since));
+            let members = map.entry(room).or_default();
+            members.insert(key, Arc::clone(&m.since));
         } else {
             unindex_unobservable(map, room, key);
         }
@@ -2101,6 +2100,8 @@ fn rebind_held(
 ) -> Arc<dyn Worker> {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
+    #[cfg(test)]
+    tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
     if held.filed != incoming.filed {
@@ -2649,20 +2650,10 @@ impl Admitted {
             }
         }
         if stale_gen != 0 {
-            let is_room = |k: &&Known| std::ptr::eq(&*k.load_limits, load_limits);
-            if let Some(known) = kept.known.iter().find(is_room) {
-                let mut seen = FxHashSet::default();
-                for (pool, lists) in known.lists.iter().enumerate() {
-                    for &(_, key) in lists.iter().flat_map(|(_, keys)| keys.iter()) {
-                        if seen.insert((pool, key)) {
-                            let of = kept.workers.get(&key).into_iter().flat_map(|h| &h.of);
-                            for m in of.filter(|m| !m.unobservable && m.pool == pool) {
-                                if std::ptr::eq(&*m.load_limits, load_limits) {
-                                    reopened |= m.since.rejudged();
-                                }
-                            }
-                        }
-                    }
+            let stale = |m: &&Member| !m.unobservable && std::ptr::eq(&*m.load_limits, load_limits);
+            for held in kept.workers.values() {
+                for m in held.of.iter().filter(stale) {
+                    reopened |= m.since.rejudged();
                 }
             }
         }
@@ -2853,7 +2844,12 @@ impl Admitted {
                     let at = at_of(&member.load_limits);
                     at.is_some_and(|at| standing.contains(&(at, member.pool, *key)))
                 };
-                let leave = held.leaving(stands);
+                for member in held.leaving(stands) {
+                    if member.unobservable {
+                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
+                    }
+                    member.since.gone();
+                }
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -2874,12 +2870,6 @@ impl Admitted {
                             *last_cursor = LoadCursor::default();
                         }
                     }
-                }
-                for member in leave {
-                    if member.unobservable {
-                        unindex_unobservable(unobservable, member.load_limits.number(), *key);
-                    }
-                    member.since.gone();
                 }
             }
             for (key, held) in workers.extract_if(|_, held| !held.in_a_pool()) {

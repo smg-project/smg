@@ -8477,7 +8477,13 @@ async fn recheck_unobservable_in_flight_skips_unrelated_models_and_duplicate_ran
 
 #[tokio::test]
 async fn sweep_across_reload_during_unlocked_refresh_does_not_leak_new_room_booking() {
-    use crate::tracking::lease::DISPATCH_TTL;
+    use crate::{
+        engine::{
+            framework::admission::Part,
+            in_process::tickets::{Admitted, Asked},
+        },
+        tracking::lease::DISPATCH_TTL,
+    };
 
     let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
     let spec1 = random_spec(1, limits.clone(), 4);
@@ -8505,13 +8511,48 @@ async fn sweep_across_reload_during_unlocked_refresh_does_not_leak_new_room_book
     let Err(Unplaced::Held(t2)) = place(None) else {
         panic!("t2 must hold");
     };
+    let doc1 = engine.in_force();
+    let room1 = Rooms::room(&*doc1, "batch", MODEL, FIRST).expect("gen-1 room");
+    let far = Instant::now() + Duration::from_secs(60) + DISPATCH_TTL;
+    let Admitted::Held {
+        id: live_id,
+        max_wait_micros: live_wait,
+        ..
+    } = engine.tickets.admit(
+        &Asked {
+            admission: "batch",
+            model: MODEL,
+            band: -100,
+            part: Part::default(),
+            pools: FIRST,
+            seed: 99,
+            tenant: 0,
+            ticket: None,
+            wait_left: None,
+            minted_under: 0,
+            holds: true,
+            gateway: GatewayId::LOCAL,
+            held_tokens: 0,
+        },
+        &*room1,
+        &*doc1,
+        far,
+    )
+    else {
+        panic!("live ticket must hold");
+    };
+    let t_live = Ticket {
+        id: live_id,
+        max_wait_micros: live_wait,
+    };
     let mut turn1 = pin!(engine.turn(t1));
     let mut turn2 = pin!(engine.turn(t2));
+    let mut turn_live = pin!(engine.turn(t_live));
     let mut noop_cx = Context::from_waker(Waker::noop());
     assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
     assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+    assert!(turn_live.as_mut().poll(&mut noop_cx).is_pending());
 
-    let doc1 = engine.in_force();
     let g_hook = Arc::clone(&g);
     let members_hook = PublishedList::new(Arc::from([Arc::clone(&custom)]));
     at_the_unobservable_recheck(move |_| {
@@ -8534,17 +8575,21 @@ async fn sweep_across_reload_during_unlocked_refresh_does_not_leak_new_room_book
         engine.tickets.reported(&*doc2, Instant::now());
     });
 
-    let far = Instant::now() + Duration::from_secs(60) + DISPATCH_TTL;
     engine.tickets.sweep(&*doc1, far);
 
-    let r1 = turn1.as_mut().poll(&mut noop_cx);
-    let r2 = turn2.as_mut().poll(&mut noop_cx);
-    let survivor = match (r1, r2) {
-        (Poll::Ready(Turn::Now), _) => t1,
-        (_, Poll::Ready(Turn::Now)) => t2,
-        other => panic!("surviving ticket must keep its gen-2 turn, got {other:?}"),
-    };
-    drop(place(Some(survivor)).expect("surviving gen-2 turn must place cleanly"));
+    assert!(
+        turn1.as_mut().poll(&mut noop_cx).is_pending()
+            && turn2.as_mut().poll(&mut noop_cx).is_pending(),
+        "stale tickets detached before unlock must not be booked on gen-2 room"
+    );
+    assert!(
+        matches!(
+            turn_live.as_mut().poll(&mut noop_cx),
+            Poll::Ready(Turn::Now)
+        ),
+        "non-stale ticket must keep its gen-2 turn across reload"
+    );
+    drop(place(Some(t_live)).expect("surviving gen-2 turn must place cleanly"));
     assert_eq!(
         stood(engine).1,
         0,
@@ -8717,7 +8762,7 @@ async fn incremental_unobservable_index_tracks_rebind_and_departure() {
 
     // Rebind same URL back to an unobservable worker: must re-index.
     let unobs2 = smg_worker::test_support::without_runtime_state(ready_worker(url, MODEL));
-    let members3 = PublishedList::new(Arc::from([unobs2]));
+    let members3 = PublishedList::new(Arc::from([Arc::clone(&unobs2)]));
     drop(
         engine
             .place(&request(
@@ -8737,7 +8782,7 @@ async fn incremental_unobservable_index_tracks_rebind_and_departure() {
         "rebound unobservable worker must be re-indexed"
     );
 
-    // Drop all lists and sweep: departed worker must be unindexed.
+    // Drop all lists and sweep while keeping `unobs2` alive: departed worker must be unindexed.
     drop((members1, members2, members3));
     engine.sweep(Instant::now());
     reads.store(0, Ordering::SeqCst);
@@ -8747,4 +8792,127 @@ async fn incremental_unobservable_index_tracks_rebind_and_departure() {
         0,
         "departed unobservable worker must be unindexed on sweep"
     );
+    drop(unobs2);
+}
+
+#[tokio::test]
+async fn sweep_does_not_grant_fresh_turn_to_second_expired_waiter() {
+    use crate::tracking::lease::DISPATCH_TTL;
+
+    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let spec = random_spec(1, limits, 4);
+    let engine = counting_hosted(&spec);
+    let raw = pool(1);
+    let custom = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&custom)]));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs room"));
+    let g = Placed::from(Arc::clone(&custom)).guard(None);
+    let Err(Unplaced::Held(t1)) = place(None) else {
+        panic!("t1 must hold");
+    };
+    let Err(Unplaced::Held(t2)) = place(None) else {
+        panic!("t2 must hold");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut turn2 = pin!(engine.turn(t2));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(turn1.as_mut().poll(&mut noop_cx).is_pending());
+    assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+
+    // Free the slot without waking either waiter, so both expired waiters are still waiting.
+    drop(g);
+    assert!(
+        turn1.as_mut().poll(&mut noop_cx).is_pending()
+            && turn2.as_mut().poll(&mut noop_cx).is_pending(),
+        "dropping guard on unobservable worker must leave both waiters waiting before sweep"
+    );
+    let doc = engine.in_force();
+    let far = Instant::now() + Duration::from_secs(60) + DISPATCH_TTL;
+    engine.tickets.sweep(&*doc, far);
+
+    assert!(
+        turn1.as_mut().poll(&mut noop_cx).is_pending(),
+        "first expired waiter must not receive a fresh turn during sweep"
+    );
+    assert!(
+        turn2.as_mut().poll(&mut noop_cx).is_pending(),
+        "second expired waiter must not receive a fresh turn during sweep"
+    );
+    assert_eq!(
+        stood(engine).1,
+        0,
+        "sweep must not leave a fresh booking on an expired waiter"
+    );
+    drop(place(None).expect("fresh request must place immediately after expired waiters swept"));
+}
+
+#[tokio::test]
+async fn let_go_across_reload_during_unlocked_refresh_does_not_leak_new_room_booking() {
+    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let spec1 = random_spec(1, limits.clone(), 4);
+    let spec2 = random_spec(2, limits, 4);
+    let engine = counting_hosted(&spec1);
+    let raw = pool(1);
+    let custom = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&custom)]));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs gen 1"));
+    let g = Arc::new(parking_lot::Mutex::new(Some(
+        Placed::from(Arc::clone(&custom)).guard(None),
+    )));
+    let Err(Unplaced::Held(_t1)) = place(None) else {
+        panic!("t1 must hold");
+    };
+    let Err(Unplaced::Held(_t2)) = place(None) else {
+        panic!("t2 must hold");
+    };
+
+    let doc1 = engine.in_force();
+    let g_hook = Arc::clone(&g);
+    let members_hook = PublishedList::new(Arc::from([Arc::clone(&custom)]));
+    at_the_unobservable_recheck(move |_| {
+        drop(g_hook.lock().take());
+        engine
+            .apply(counting_validated(&spec2))
+            .expect("gen 2 applies during unlocked let_go refresh");
+        let doc2 = engine.in_force();
+        match engine.place(&request(
+            -100,
+            0,
+            None,
+            WorkerLists::Single(members_hook.lent()),
+        )) {
+            Ok(placed) => drop(placed),
+            Err(Unplaced::Held(extra)) => engine.give_up(extra, ReleaseReason::ClientGone),
+            Err(other) => panic!("unexpected gen-2 staffing result: {other:?}"),
+        }
+        engine.tickets.reported(&*doc2, Instant::now());
+    });
+
+    assert!(engine
+        .tickets
+        .let_go(GatewayId::LOCAL, &*doc1, Instant::now()));
+    assert_eq!(
+        stood(engine).1,
+        0,
+        "gen-2 room must not have a leaked booking after old-spec let_go finishes"
+    );
+    drop(place(None).expect("fresh request must place without hitting leaked booking"));
 }
