@@ -4,10 +4,11 @@
 filter = 'binary(=serial_tests) | binary(=sigterm) | binary(=signal_cleanup)'
 threads-required = 'num-test-threads'
 
-# Renderer tests share temporary files when populating the tokenizer cache.
+# Keep cache writers and the DeepSeek vocabulary reader together. The
+# renderer tests publish tokenizer.json before its sibling config.json.
 [test-groups.tokenizer-cache]
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = 'binary(=render_tests)'
+filter = 'binary(=render_tests) | test(=huggingface::tests::segment::the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments)'
 test-group = 'tokenizer-cache'
