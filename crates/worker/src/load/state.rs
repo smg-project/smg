@@ -38,7 +38,7 @@ pub type LoadReceiver = watch::Receiver<Arc<LoadSnapshot>>;
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
     Start,
-    Report(Reading),
+    Report(Reading, Option<LocalBaseline>),
     Empty,
     Failed,
 }
@@ -46,11 +46,11 @@ pub(super) enum LoadOutcome {
 impl LoadOutcome {
     pub(super) fn report(load: Arc<WorkerLoadResponse>) -> Self {
         let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
-        Self::Report(Reading::new(load, sampled_at, SampleState::Live))
+        Self::Report(Reading::new(load, sampled_at, SampleState::Live), None)
     }
 
     pub(super) fn replayed(mut self) -> Self {
-        if let Self::Report(sample) = &mut self {
+        if let Self::Report(sample, _) = &mut self {
             sample.replayed = true;
         }
         self
@@ -58,7 +58,7 @@ impl LoadOutcome {
 
     /// A failure can reach the publisher ahead of a buffered report.
     pub(super) fn retired(mut self) -> Self {
-        if let Self::Report(sample) = &mut self {
+        if let Self::Report(sample, _) = &mut self {
             sample.replayed = false;
             sample.retain(Some(Instant::now()));
         }
@@ -80,8 +80,7 @@ enum SampleState {
 pub(super) struct Reading {
     load: Arc<WorkerLoadResponse>,
     sampled_at: Instant,
-    /// `None` when unknown or built from synthetic test fixtures without live workers.
-    local_at_sample: Option<usize>,
+    baseline_slot: Option<NonZeroU32>,
     state: SampleState,
     busy: bool,
     replayed: bool,
@@ -99,7 +98,7 @@ impl Reading {
         Self {
             load,
             sampled_at,
-            local_at_sample: None,
+            baseline_slot: None,
             state,
             busy,
             replayed: false,
@@ -276,6 +275,100 @@ impl DecodeCounts {
     }
 }
 
+/// Slots per copy-on-write page in [`LoadSnapshot::local_baseline_pages`].
+pub const LOCAL_BASELINE_PAGE: usize = 256;
+
+/// Reconciled local in-flight count at a worker report's sample instant
+/// (the latest busy DP rank's instant when any DP rank reports work).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalBaseline {
+    pub local_at_sample: u32,
+    pub sampled_at: Instant,
+}
+
+/// One worker's scored report with its one-based column positions in
+/// [`LoadSnapshot::decode_pages`] and [`LoadSnapshot::local_baseline_pages`].
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ScoredLoad<'a> {
+    pub sample: LoadSample<'a>,
+    pub decode_slot: Option<NonZeroU32>,
+    pub baseline_slot: Option<NonZeroU32>,
+}
+
+/// Vacant positions link to the next vacant position in `local_pages` (zero ends the list)
+/// and hold `None` in `sampled_pages`.
+#[derive(Clone, Default)]
+struct LocalBaselines {
+    local_pages: Arc<Vec<Arc<[u32; LOCAL_BASELINE_PAGE]>>>,
+    sampled_pages: Arc<Vec<Arc<[Option<Instant>; LOCAL_BASELINE_PAGE]>>>,
+    used: u32,
+    free: Option<NonZeroU32>,
+}
+
+#[inline]
+fn baseline_pos(slot: NonZeroU32) -> (usize, usize) {
+    let i = (slot.get() - 1) as usize;
+    (i / LOCAL_BASELINE_PAGE, i % LOCAL_BASELINE_PAGE)
+}
+
+fn write_cell<T: Copy + PartialEq>(
+    pages: &mut Arc<Vec<Arc<[T; LOCAL_BASELINE_PAGE]>>>,
+    (page, offset): (usize, usize),
+    blank: T,
+    value: T,
+) {
+    if pages.get(page).is_some_and(|p| p[offset] == value) {
+        return;
+    }
+    let pages = Arc::make_mut(pages);
+    if page == pages.len() {
+        pages.push(Arc::new([blank; LOCAL_BASELINE_PAGE]));
+    }
+    Arc::make_mut(&mut pages[page])[offset] = value;
+}
+
+impl LocalBaselines {
+    fn alloc(&mut self) -> Option<NonZeroU32> {
+        if let Some(slot) = self.free {
+            let (page, offset) = baseline_pos(slot);
+            let next = self.local_pages.get(page).map_or(0, |p| p[offset]);
+            self.free = NonZeroU32::new(next);
+            return Some(slot);
+        }
+        self.used = self.used.checked_add(1)?;
+        NonZeroU32::new(self.used)
+    }
+
+    fn update(&mut self, slot: Option<NonZeroU32>, b: LocalBaseline) -> Option<NonZeroU32> {
+        let slot = slot.or_else(|| self.alloc())?;
+        let pos = baseline_pos(slot);
+        write_cell(&mut self.local_pages, pos, 0, b.local_at_sample);
+        write_cell(&mut self.sampled_pages, pos, None, Some(b.sampled_at));
+        Some(slot)
+    }
+
+    fn remove(&mut self, entry: &LoadEntry) {
+        let Some(slot) = entry.sample.as_ref().and_then(|s| s.baseline_slot) else {
+            return;
+        };
+        let pos = baseline_pos(slot);
+        let next = self.free.map_or(0, NonZeroU32::get);
+        write_cell(&mut self.sampled_pages, pos, None, None);
+        write_cell(&mut self.local_pages, pos, 0, next);
+        self.free = Some(slot);
+    }
+
+    #[inline]
+    fn get(&self, slot: NonZeroU32) -> Option<LocalBaseline> {
+        let (page, offset) = baseline_pos(slot);
+        Some(LocalBaseline {
+            local_at_sample: self.local_pages.get(page)?[offset],
+            sampled_at: self.sampled_pages.get(page)?[offset]?,
+        })
+    }
+}
+
 /// Must be a power of two.
 const DELTA_HISTORY: usize = 8;
 
@@ -398,6 +491,7 @@ impl<'a> Iterator for ChangedKeysIter<'a> {
 pub struct LoadSnapshot {
     entries: PersistentMap<LoadEntry>,
     counts: DecodeCounts,
+    baselines: LocalBaselines,
     stream: u64,
     sequence: u64,
     delta_len: u8,
@@ -441,11 +535,11 @@ impl LoadSnapshot {
         let sample = entry
             .live()
             .filter(|_| entry.matches_worker(worker.as_ref()))?;
-        Some((
-            sample.load.as_ref(),
-            sample.sampled_at,
-            sample.local_at_sample,
-        ))
+        let local_at_sample = sample
+            .baseline_slot
+            .and_then(|slot| self.baselines.get(slot))
+            .map(|b| b.local_at_sample as usize);
+        Some((sample.load.as_ref(), sample.sampled_at, local_at_sample))
     }
 
     /// After a failed poll, only a report with running or waiting work remains eligible, until an
@@ -461,6 +555,20 @@ impl LoadSnapshot {
     /// are one-based offsets into this snapshot's pages.
     pub fn decode_pages(&self) -> &[Arc<[u32; 256]>] {
         &self.counts.pages
+    }
+
+    /// Borrow the reconciled local-load baseline column once. Positions from
+    /// [`Self::scored_with_baseline_for`] are one-based offsets into this snapshot's pages.
+    #[inline]
+    pub fn local_baseline_pages(&self) -> &[Arc<[u32; LOCAL_BASELINE_PAGE]>] {
+        &self.baselines.local_pages
+    }
+
+    /// Reconciled local count and baseline instant for a one-based slot from
+    /// [`Self::scored_with_baseline_for`].
+    #[inline]
+    pub fn local_baseline(&self, slot: NonZeroU32) -> Option<LocalBaseline> {
+        self.baselines.get(slot)
     }
 
     /// A sufficient condition for any subset to have comparable decoder
@@ -510,12 +618,24 @@ impl LoadSnapshot {
     /// number and its decode position in [`Self::decode_pages`].
     #[inline]
     pub fn scored_for(&self, worker: &dyn Worker) -> Option<(LoadSample<'_>, Option<NonZeroU32>)> {
+        let scored = self.scored_with_baseline_for(worker)?;
+        Some((scored.sample, scored.decode_slot))
+    }
+
+    /// [`Self::scored_for`] with the worker's one-based baseline position in
+    /// [`Self::local_baseline_pages`] and [`Self::local_baseline`].
+    #[inline]
+    pub fn scored_with_baseline_for(&self, worker: &dyn Worker) -> Option<ScoredLoad<'_>> {
         let entry = self
             .entries
             .get(worker.url())
             .filter(|entry| entry.matches_worker(worker))?;
         let scored = entry.sample.as_ref().filter(|s| s.scored())?;
-        Some((entry.update().sample()?, scored.decode_slot))
+        Some(ScoredLoad {
+            sample: entry.update().sample()?,
+            decode_slot: scored.decode_slot,
+            baseline_slot: scored.baseline_slot,
+        })
     }
 
     /// [`Self::report_for`] with the report's publication number and whether
@@ -633,6 +753,7 @@ impl LoadSnapshot {
         let published_at = Instant::now();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
+        let mut baselines = LocalBaselines::default();
         let entries = loads
             .into_iter()
             .map(|(url, load)| {
@@ -644,6 +765,9 @@ impl LoadSnapshot {
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
                 if let Some(worker) = source.upgrade() {
                     sample.measure_decode(worker.as_ref(), &mut counts);
+                    sample.baseline_slot =
+                        reconcile_local_at_sample(worker.as_ref(), &sample.load, at)
+                            .and_then(|b| baselines.update(None, b));
                 } else {
                     sample.unmeasured_decode = true;
                     counts.unmeasured += 1;
@@ -659,6 +783,7 @@ impl LoadSnapshot {
         Arc::new(Self {
             entries,
             counts,
+            baselines,
             ..Self::default()
         })
     }
@@ -750,15 +875,17 @@ impl TestFeed {
             .collect();
         let published_at = Instant::now();
         let publication = next_publication();
+        let mut baselines = LocalBaselines::default();
         let entries = loads
             .iter()
             .map(|(url, load)| {
                 let sampled_at = load.sampled_at.unwrap_or(published_at);
                 let mut sample =
                     Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
-                sample.local_at_sample = by_url
+                sample.baseline_slot = by_url
                     .get(url.as_str())
-                    .and_then(|w| reconcile_local_at_sample(w, load, sampled_at));
+                    .and_then(|w| reconcile_local_at_sample(w.as_ref(), load, sampled_at))
+                    .and_then(|b| baselines.update(None, b));
                 let entry = LoadEntry {
                     source: LoadSnapshot::no_source(),
                     publication,
@@ -769,6 +896,7 @@ impl TestFeed {
             .collect();
         self.0.send_replace(Arc::new(LoadSnapshot {
             entries,
+            baselines,
             ..LoadSnapshot::default()
         }));
     }
@@ -885,10 +1013,10 @@ impl<G: Generation> LoadState<G> {
     /// Runs outside the writer lock.
     fn read_baselines(outcomes: &mut [(Arc<dyn Worker>, LoadOutcome)]) {
         for (worker, outcome) in outcomes {
-            if let LoadOutcome::Report(report) = outcome {
+            if let LoadOutcome::Report(report, baseline) = outcome {
                 worker.enable_load_timeline();
-                report.local_at_sample =
-                    reconcile_local_at_sample(worker, &report.load, report.sampled_at);
+                *baseline =
+                    reconcile_local_at_sample(worker.as_ref(), &report.load, report.sampled_at);
             }
         }
     }
@@ -916,7 +1044,7 @@ impl<G: Generation> LoadState<G> {
                     let idle = Arc::new(idle_load(worker.as_ref()));
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
-                LoadOutcome::Report(mut report) => {
+                LoadOutcome::Report(mut report, fresh) => {
                     let earlier = snapshot
                         .entries
                         .get(url)
@@ -930,10 +1058,12 @@ impl<G: Generation> LoadState<G> {
                     }
                     report.measure_decode(worker.as_ref(), &mut snapshot.counts);
                     worker.record_running_window(&report.load);
-                    if let Some(earlier) = earlier {
-                        report.local_at_sample =
-                            resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
-                    }
+                    let prev_slot = earlier.and_then(|old| old.baseline_slot);
+                    let resolved = earlier.map_or(fresh, |old| {
+                        resolve_local_at_sample(old, &snapshot.baselines, &report.load, fresh)
+                    });
+                    report.baseline_slot = resolved
+                        .and_then(|baseline| snapshot.baselines.update(prev_slot, baseline));
                     Some(report)
                 }
                 LoadOutcome::Empty => {
@@ -969,6 +1099,7 @@ impl<G: Generation> LoadState<G> {
                         let was_scored = old.is_scored();
                         if let Some(key) = snapshot.entries.key(url) {
                             snapshot.counts.remove(old);
+                            snapshot.baselines.remove(old);
                             snapshot.entries.remove(url);
                             if was_scored {
                                 touched.push(Arc::clone(&key));
@@ -980,6 +1111,7 @@ impl<G: Generation> LoadState<G> {
                 }
             };
             let now_scored = sample.as_ref().is_some_and(Reading::scored);
+            let kept_baseline_slot = sample.as_ref().and_then(|s| s.baseline_slot);
             let entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 publication,
@@ -988,6 +1120,9 @@ impl<G: Generation> LoadState<G> {
             let mut was_scored = false;
             snapshot.entries.upsert(url, entry, |old| {
                 snapshot.counts.remove(old);
+                if old.sample.as_ref().and_then(|s| s.baseline_slot) != kept_baseline_slot {
+                    snapshot.baselines.remove(old);
+                }
                 was_scored = old.is_scored();
             });
             if let Some(key) = snapshot.entries.key(url) {
@@ -1038,6 +1173,7 @@ impl<G: Generation> LoadState<G> {
                 let was_scored = entry.is_scored();
                 if let Some(key) = snapshot.entries.key(url) {
                     snapshot.counts.remove(entry);
+                    snapshot.baselines.remove(entry);
                     if snapshot.entries.remove(url) {
                         if was_scored {
                             cleared.push(Arc::clone(&key));
@@ -1074,6 +1210,7 @@ impl<G: Generation> LoadState<G> {
                     }
                 } else {
                     snapshot.counts.remove(entry);
+                    snapshot.baselines.remove(entry);
                     if entry.is_scored() {
                         touched.push(Arc::clone(key));
                     }
@@ -1097,6 +1234,7 @@ impl<G: Generation> LoadState<G> {
             if !snapshot.entries.is_empty() {
                 snapshot.entries = PersistentMap::default();
                 snapshot.counts = DecodeCounts::default();
+                snapshot.baselines = LocalBaselines::default();
                 changed.record_all();
             }
         });
@@ -1205,41 +1343,46 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
 
 fn row_is_busy(row: &SchedulerLoadSnapshot) -> bool {
     !row.verdict_excluded
+        && !row.is_placeholder
         && (row.num_running_reqs > 0
             || row.num_waiting_reqs > 0
             || row.num_waiting_uncached_tokens > 0)
 }
 
 fn reconcile_local_at_sample(
-    worker: &Arc<dyn Worker>,
+    worker: &dyn Worker,
     load: &WorkerLoadResponse,
     sampled_at: Instant,
-) -> Option<usize> {
-    let mut busy_window: Option<(Instant, Instant)> = None;
-    let mut all_busy_zero = true;
+) -> Option<LocalBaseline> {
+    let mut latest: Option<(Instant, usize)> = None;
     if load.ranks_are_dp_ranks() {
         for row in load.loads.iter().filter(|r| row_is_busy(r)) {
             let at = row.sampled_at.unwrap_or(sampled_at);
-            busy_window = Some(match busy_window {
-                Some((lo, hi)) => (lo.min(at), hi.max(at)),
-                None => (at, at),
-            });
-            if all_busy_zero && worker.load_at_window(at, at) != Some(0) {
-                all_busy_zero = false;
+            if latest.is_some_and(|(prev, _)| at == prev) {
+                continue;
+            }
+            let local = worker.load_at_window(at, at)?;
+            if latest.is_none_or(|(prev, _)| at > prev) {
+                latest = Some((at, local));
             }
         }
     }
-    let (start, end) = busy_window.unwrap_or((sampled_at, sampled_at));
-    worker
-        .load_at_window(start, end)
-        .or_else(|| (busy_window.is_some() && all_busy_zero).then_some(0))
+    let (at, local) = match latest {
+        Some(pair) => pair,
+        None => (sampled_at, worker.load_at_window(sampled_at, sampled_at)?),
+    };
+    Some(LocalBaseline {
+        local_at_sample: u32::try_from(local).unwrap_or(u32::MAX),
+        sampled_at: at,
+    })
 }
 
 fn resolve_local_at_sample(
     old: &Reading,
+    baselines: &LocalBaselines,
     new: &WorkerLoadResponse,
-    fresh: Option<usize>,
-) -> Option<usize> {
+    fresh: Option<LocalBaseline>,
+) -> Option<LocalBaseline> {
     if old.load.loads.is_empty()
         || new.loads.is_empty()
         || !new.ranks_are_dp_ranks()
@@ -1261,7 +1404,9 @@ fn resolve_local_at_sample(
             Some(or)
                 if nr.sampled_at.is_some()
                     && nr.sampled_at == or.sampled_at
-                    && nr.verdict_excluded == or.verdict_excluded =>
+                    && nr.verdict_excluded == or.verdict_excluded
+                    && nr.is_placeholder == or.is_placeholder
+                    && row_is_busy(nr) == row_is_busy(or) =>
             {
                 kept_older = true;
             }
@@ -1271,7 +1416,7 @@ fn resolve_local_at_sample(
         }
     }
     if kept_older {
-        old.local_at_sample
+        old.baseline_slot.and_then(|slot| baselines.get(slot))
     } else {
         fresh
     }
@@ -1287,9 +1432,12 @@ mod tests {
         LoadOutcome::{Empty, Failed, Start},
         *,
     };
-    use crate::test_support::{
-        no_health_check, ready_worker, render_with_recorder, BasicWorkerBuilder, Members,
-        WorkerRegistry,
+    use crate::{
+        model_card::ModelCard,
+        test_support::{
+            no_health_check, ready_worker, render_with_recorder, BasicWorkerBuilder, Members,
+            WorkerRegistry,
+        },
     };
 
     type LoadState = super::LoadState<Members>;
@@ -1371,7 +1519,7 @@ mod tests {
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://d1:8080")
                 .worker_type(WorkerType::Decode)
-                .model(crate::model_card::ModelCard::new("m"))
+                .model(ModelCard::new("m"))
                 .health_config(no_health_check())
                 .build(),
         );
@@ -2459,8 +2607,8 @@ mod tests {
                 &w2,
                 dp_report(Some(t2_a), &[(0, 5, Some(t2_a)), (1, 10, Some(t2_b))])
             ),
-            Some(None),
-            "merged busy ranks spanning load change yield unknown baseline"
+            Some(Some(10)),
+            "merged busy ranks spanning load change keep latest busy baseline"
         );
 
         let (_r3, s3, w3) = setup_timeline_worker("http://w3:8080");
@@ -2577,5 +2725,540 @@ mod tests {
         let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
         assert!(synthetic.changed().is_none());
         assert!(synthetic.changed_since(c1).is_none());
+    }
+
+    fn publish_scored_baseline(
+        state: &LoadState,
+        worker: &Arc<dyn Worker>,
+        report: Arc<WorkerLoadResponse>,
+    ) -> Option<LocalBaseline> {
+        state.publish(vec![(Arc::clone(worker), LoadOutcome::report(report))]);
+        let snap = state.snapshot();
+        let scored = snap.scored_with_baseline_for(worker.as_ref())?;
+        let slot = scored.baseline_slot?;
+        let baseline = snap.local_baseline(slot)?;
+        let idx = (slot.get() - 1) as usize;
+        assert_eq!(
+            snap.local_baseline_pages()[idx / LOCAL_BASELINE_PAGE][idx % LOCAL_BASELINE_PAGE],
+            baseline.local_at_sample
+        );
+        Some(baseline)
+    }
+
+    #[test]
+    fn falling_and_rising_dp_busy_windows_keep_latest_busy_local_baseline() {
+        let (_r0, s0, w0) = setup_timeline_worker("http://w-single:8080");
+        adjust_load(&w0, 4);
+        let ts0 = tick();
+        assert_eq!(
+            publish_scored_baseline(&s0, &w0, dp_report(Some(ts0), &[(0, 0, Some(ts0))])),
+            Some(LocalBaseline {
+                local_at_sample: 4,
+                sampled_at: ts0,
+            })
+        );
+        adjust_load(&w0, 2);
+        let ts1 = tick();
+        assert_eq!(
+            publish_scored_baseline(&s0, &w0, dp_report(Some(ts1), &[(0, 6, Some(ts1))])),
+            Some(LocalBaseline {
+                local_at_sample: 6,
+                sampled_at: ts1,
+            })
+        );
+
+        let (_r1, s1, w1) = setup_timeline_worker("http://w-rise:8080");
+        let t0 = tick();
+        let _ = tick();
+        adjust_load(&w1, 1);
+        let t1 = tick();
+        let _ = tick();
+        adjust_load(&w1, 8);
+        let rising = LocalBaseline {
+            local_at_sample: 1,
+            sampled_at: t1,
+        };
+        assert_eq!(
+            publish_scored_baseline(
+                &s1,
+                &w1,
+                dp_report(Some(t0), &[(0, 5, Some(t0)), (1, 5, Some(t1))])
+            ),
+            Some(rising),
+            "0->1 movement between busy ranks keeps latest busy baseline 1"
+        );
+        assert_eq!(
+            publish_scored_baseline(
+                &s1,
+                &w1,
+                dp_report(Some(t0), &[(1, 5, Some(t1)), (0, 5, Some(t0))])
+            ),
+            Some(rising)
+        );
+        assert_eq!(w1.load() - rising.local_at_sample as usize, 8);
+
+        let (_r2, s2, w2) = setup_timeline_worker("http://w-fall:8080");
+        adjust_load(&w2, 10);
+        let td0 = tick();
+        let _ = tick();
+        adjust_load(&w2, -9);
+        let td1 = tick();
+        let _ = tick();
+        adjust_load(&w2, 8);
+        let falling = LocalBaseline {
+            local_at_sample: 1,
+            sampled_at: td1,
+        };
+        assert_eq!(
+            publish_scored_baseline(
+                &s2,
+                &w2,
+                dp_report(Some(td0), &[(0, 10, Some(td0)), (1, 1, Some(td1))])
+            ),
+            Some(falling),
+            "10->1 falling window keeps latest busy baseline 1 so 8 arrivals stay visible"
+        );
+        assert_eq!(
+            publish_scored_baseline(
+                &s2,
+                &w2,
+                dp_report(Some(td0), &[(1, 1, Some(td1)), (0, 10, Some(td0))])
+            ),
+            Some(falling)
+        );
+        assert_eq!(w2.load() - falling.local_at_sample as usize, 8);
+    }
+
+    #[test]
+    fn placeholder_and_idle_ranks_do_not_advance_baseline_sampled_at() {
+        let (_r, state, worker) = setup_timeline_worker("http://w-ph:8080");
+        adjust_load(&worker, 2);
+        let t0 = tick();
+        let _ = tick();
+        adjust_load(&worker, 5);
+        let t1 = tick();
+        let expected_t0 = Some(LocalBaseline {
+            local_at_sample: 2,
+            sampled_at: t0,
+        });
+
+        assert_eq!(
+            publish_scored_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t1), &[(0, 5, Some(t0)), (1, 0, Some(t1))])
+            ),
+            expected_t0
+        );
+
+        let placeholder = Arc::new(WorkerLoadResponse {
+            sampled_at: Some(t1),
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 5,
+                    sampled_at: Some(t0),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 10,
+                    is_placeholder: true,
+                    sampled_at: Some(t1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            publish_scored_baseline(&state, &worker, placeholder),
+            expected_t0,
+            "placeholder rank must not count as a busy sample"
+        );
+
+        let excluded = Arc::new(WorkerLoadResponse {
+            sampled_at: Some(t1),
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 5,
+                    sampled_at: Some(t0),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 10,
+                    verdict_excluded: true,
+                    sampled_at: Some(t1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            publish_scored_baseline(&state, &worker, excluded),
+            expected_t0
+        );
+
+        let waiting_only = Arc::new(WorkerLoadResponse {
+            sampled_at: Some(t0),
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 0,
+                    sampled_at: Some(t0),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 0,
+                    num_waiting_reqs: 3,
+                    sampled_at: Some(t1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            publish_scored_baseline(&state, &worker, waiting_only),
+            Some(LocalBaseline {
+                local_at_sample: 7,
+                sampled_at: t1,
+            })
+        );
+
+        let rollup = Arc::new(WorkerLoadResponse {
+            sampled_at: Some(t0),
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                worker: Some("http://downstream:8080".into()),
+                dp_rank: 0,
+                num_running_reqs: 5,
+                sampled_at: Some(t1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            publish_scored_baseline(&state, &worker, rollup),
+            expected_t0
+        );
+
+        let (_r2, s2, w2) = setup_timeline_worker("http://w-keep-ts:8080");
+        adjust_load(&w2, 3);
+        let tk0 = tick();
+        let _ = tick();
+        assert_eq!(
+            publish_scored_baseline(
+                &s2,
+                &w2,
+                dp_report(Some(tk0), &[(0, 8, Some(tk0)), (1, 0, Some(tk0))])
+            ),
+            Some(LocalBaseline {
+                local_at_sample: 3,
+                sampled_at: tk0,
+            })
+        );
+        adjust_load(&w2, 4);
+        let tk1 = tick();
+        assert_eq!(
+            publish_scored_baseline(
+                &s2,
+                &w2,
+                dp_report(Some(tk1), &[(0, 8, Some(tk0)), (1, 0, Some(tk1))])
+            ),
+            Some(LocalBaseline {
+                local_at_sample: 3,
+                sampled_at: tk0,
+            })
+        );
+    }
+
+    #[test]
+    fn baseline_column_slots_and_scored_for_delegation_parity() {
+        let (registry, state) = setup();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://d-bl:8080")
+                .worker_type(WorkerType::Decode)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker.enable_load_timeline();
+        adjust_load(&worker, 3);
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        start_idle(&state, &worker);
+        let starting = state.snapshot();
+        assert!(starting.scored_for(worker.as_ref()).is_none());
+        assert!(starting.scored_with_baseline_for(worker.as_ref()).is_none());
+
+        let t0 = tick();
+        let mut load0 = one_rank_load_reqs_only(0, 0.5, 10.0);
+        load0.sampled_at = Some(t0);
+        load0.loads[0].active_token_usage = Some(0.5);
+        load0.loads[0].max_total_num_tokens = 128_000;
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(load0)),
+        )]);
+        let live = state.snapshot();
+        let (sf_sample, sf_decode) = live.scored_for(worker.as_ref()).expect("scored");
+        let sb = live
+            .scored_with_baseline_for(worker.as_ref())
+            .expect("scored with baseline");
+        assert_eq!(sb.sample.publication, sf_sample.publication);
+        assert_eq!(sb.sample.sampled_at, sf_sample.sampled_at);
+        assert_eq!(sb.sample.starting, sf_sample.starting);
+        assert_eq!(sb.decode_slot, sf_decode);
+        let slot0 = sb.baseline_slot.expect("baseline slot");
+        assert_eq!(slot0.get(), 1);
+        assert_eq!(
+            live.local_baseline(slot0),
+            Some(LocalBaseline {
+                local_at_sample: 3,
+                sampled_at: t0,
+            })
+        );
+        assert_eq!(live.local_baseline_pages()[0][0], 3);
+        assert_eq!(live.report_for_worker(&worker).map(|r| r.2), Some(Some(3)));
+
+        let replacement = ready_worker(worker.url(), "m");
+        assert!(live.scored_for(replacement.as_ref()).is_none());
+        assert!(live
+            .scored_with_baseline_for(replacement.as_ref())
+            .is_none());
+
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let kept = state.snapshot();
+        let (kf_sample, kf_decode) = kept.scored_for(worker.as_ref()).expect("kept");
+        let kb = kept
+            .scored_with_baseline_for(worker.as_ref())
+            .expect("kept baseline");
+        assert_eq!(kb.sample.publication, kf_sample.publication);
+        assert_eq!(kb.decode_slot, kf_decode);
+        assert_eq!(kb.baseline_slot, Some(slot0));
+        assert_eq!(
+            kept.local_baseline(slot0),
+            Some(LocalBaseline {
+                local_at_sample: 3,
+                sampled_at: t0,
+            })
+        );
+
+        state.backdate_sample_for_test(worker.url(), KEPT_REPORT_LIFE);
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let aged = state.snapshot();
+        assert!(aged.scored_for(worker.as_ref()).is_none());
+        assert!(aged.scored_with_baseline_for(worker.as_ref()).is_none());
+
+        state.publish(vec![(Arc::clone(&worker), Empty)]);
+        let withdrawn = state.snapshot();
+        assert!(withdrawn
+            .scored_with_baseline_for(worker.as_ref())
+            .is_none());
+        assert_eq!(withdrawn.local_baseline(slot0), None);
+        assert_eq!(
+            withdrawn.local_baseline(NonZeroU32::new(9_999).unwrap()),
+            None
+        );
+
+        adjust_load(&worker, 4);
+        let t1 = tick();
+        let mut load1 = one_rank_load(0, 0.25, 10.0);
+        load1.sampled_at = Some(t1);
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(load1)),
+        )]);
+        let reused = state.snapshot();
+        let slot1 = reused
+            .scored_with_baseline_for(worker.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("reused slot");
+        assert_eq!(slot1, slot0);
+        assert_eq!(
+            live.local_baseline(slot0),
+            Some(LocalBaseline {
+                local_at_sample: 3,
+                sampled_at: t0,
+            })
+        );
+        assert_eq!(
+            reused.local_baseline(slot1),
+            Some(LocalBaseline {
+                local_at_sample: 7,
+                sampled_at: t1,
+            })
+        );
+
+        adjust_load(&worker, 2);
+        let t2 = tick();
+        let mut load2 = one_rank_load(0, 0.3, 10.0);
+        load2.sampled_at = Some(t2);
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(load2)),
+        )]);
+        let updated = state.snapshot();
+        let slot2 = updated
+            .scored_with_baseline_for(worker.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("in-place slot");
+        assert_eq!(slot2, slot1);
+        assert_eq!(
+            reused.local_baseline(slot1),
+            Some(LocalBaseline {
+                local_at_sample: 7,
+                sampled_at: t1,
+            })
+        );
+        assert_eq!(
+            updated.local_baseline(slot2),
+            Some(LocalBaseline {
+                local_at_sample: 9,
+                sampled_at: t2,
+            })
+        );
+
+        state.clear();
+        assert!(state.snapshot().local_baseline_pages().is_empty());
+        assert_eq!(state.snapshot().local_baseline(slot1), None);
+        assert_eq!(
+            reused.local_baseline(slot1),
+            Some(LocalBaseline {
+                local_at_sample: 7,
+                sampled_at: t1,
+            })
+        );
+
+        let mut page_outcomes = Vec::with_capacity(LOCAL_BASELINE_PAGE + 2);
+        let mut page_workers = Vec::with_capacity(LOCAL_BASELINE_PAGE + 2);
+        for i in 0..=LOCAL_BASELINE_PAGE {
+            let w = ready_worker(&format!("http://page-{i}:8080"), "m");
+            w.enable_load_timeline();
+            adjust_load(&w, (i % 7) as isize);
+            registry.register(Arc::clone(&w)).unwrap();
+            let mut rep = one_rank_load(0, 0.1, 1.0);
+            rep.sampled_at = Some(Instant::now());
+            page_outcomes.push((Arc::clone(&w), LoadOutcome::report(Arc::new(rep))));
+            page_workers.push(w);
+        }
+        state.publish(page_outcomes);
+        let paged = state.snapshot();
+        assert_eq!(paged.local_baseline_pages().len(), 2);
+        let last_worker = page_workers.last().unwrap();
+        let last_slot = paged
+            .scored_with_baseline_for(last_worker.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("second page slot");
+        assert_eq!(last_slot.get() as usize, LOCAL_BASELINE_PAGE + 1);
+        assert_eq!(
+            paged.local_baseline(last_slot).map(|b| b.local_at_sample),
+            Some((LOCAL_BASELINE_PAGE % 7) as u32)
+        );
+        assert_eq!(
+            paged.local_baseline_pages()[1][0],
+            (LOCAL_BASELINE_PAGE % 7) as u32
+        );
+
+        let from_src = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![(
+                last_worker.url().to_string(),
+                (*dp_report(Some(Instant::now()), &[(0, 1, None)])).clone(),
+            )],
+            |_| Some(Arc::clone(last_worker)),
+        );
+        let src_slot = from_src
+            .scored_with_baseline_for(last_worker.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("from_loads_with_sources baseline slot");
+        assert_eq!(
+            from_src.local_baseline(src_slot).map(|b| b.local_at_sample),
+            Some((LOCAL_BASELINE_PAGE % 7) as u32)
+        );
+
+        let mut feed_rx = None;
+        let feed = TestFeed::attached_to(|rx| feed_rx = rx);
+        let mut feed_loads = HashMap::new();
+        feed_loads.insert(
+            last_worker.url().to_string(),
+            (*dp_report(Some(Instant::now()), &[(0, 1, None)])).clone(),
+        );
+        feed.publish_with_workers(&[Arc::clone(last_worker)], &feed_loads);
+        let feed_snap = feed_rx.unwrap().borrow().clone();
+        let feed_slot = feed_snap
+            .scored_with_baseline_for(last_worker.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("TestFeed baseline slot");
+        assert_eq!(
+            feed_snap
+                .local_baseline(feed_slot)
+                .map(|b| b.local_at_sample),
+            Some((LOCAL_BASELINE_PAGE % 7) as u32)
+        );
+    }
+
+    #[test]
+    fn busy_rank_predating_retained_history_yields_none_baseline() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w-evict:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        let before_enable = Instant::now();
+        let _ = tick();
+        worker.enable_load_timeline();
+        let _ = tick();
+        assert_eq!(
+            publish_scored_baseline(
+                &state,
+                &worker,
+                dp_report(Some(before_enable), &[(0, 5, Some(before_enable))])
+            ),
+            None
+        );
+
+        adjust_load(&worker, 2);
+        let t_old = tick();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while worker.load_at_window(t_old, t_old).is_some() && Instant::now() < deadline {
+            worker.increment_load();
+            worker.decrement_load();
+        }
+        assert_eq!(worker.load_at_window(t_old, t_old), None);
+        let t_new = tick();
+
+        assert_eq!(
+            publish_scored_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t_old), &[(0, 5, Some(t_old)), (1, 5, Some(t_new))])
+            ),
+            None,
+            "any busy rank predating retained history must yield None"
+        );
+        assert_eq!(
+            publish_scored_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t_old), &[(1, 5, Some(t_new)), (0, 5, Some(t_old))])
+            ),
+            None
+        );
+        assert_eq!(
+            publish_scored_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t_old), &[(0, 0, Some(t_old)), (1, 5, Some(t_new))])
+            ),
+            Some(LocalBaseline {
+                local_at_sample: 2,
+                sampled_at: t_new,
+            }),
+            "an evicted idle rank must not hide a retained busy rank's baseline"
+        );
     }
 }
