@@ -115,7 +115,7 @@ pub struct CreateMessageRequest {
     pub output_format: Option<Box<OutputFormat>>,
 
     /// Additional fields not explicitly defined above (e.g. beta features like
-    /// context_management). Captured and forwarded to backends.
+    /// `context_management`), preserved across JSON serialization.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -937,7 +937,7 @@ pub fn continues_final_assistant(messages: &[InputMessage]) -> bool {
 
 /// Text content block
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct TextBlock {
     /// The text content
     pub text: String,
@@ -947,6 +947,149 @@ pub struct TextBlock {
 
     /// Citations for this text block
     pub citations: Option<Vec<Citation>>,
+}
+
+const _: fn(&TextBlock) = |b| {
+    let TextBlock {
+        text: _,
+        cache_control: _,
+        citations: _,
+    } = b;
+};
+
+macro_rules! block_key_seed {
+    ($seed:ident -> $en:ident { $($idx:literal : $pat:literal => $var:ident),+ $(,)? }) => {
+        enum $en { $($var,)+ Ignore }
+        struct $seed;
+        impl<'de> de::DeserializeSeed<'de> for $seed {
+            type Value = $en;
+            #[inline(always)]
+            fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<$en, D::Error> {
+                deserializer.deserialize_identifier(self)
+            }
+        }
+        impl Visitor<'_> for $seed {
+            type Value = $en;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("field identifier")
+            }
+            #[inline(always)]
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<$en, E> {
+                Ok(match v {
+                    $($idx => $en::$var,)+
+                    _ => $en::Ignore,
+                })
+            }
+            #[inline(always)]
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<$en, E> {
+                Ok(match v {
+                    $($pat => $en::$var,)+
+                    _ => $en::Ignore,
+                })
+            }
+            #[inline(always)]
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<$en, E> {
+                Ok(match v {
+                    $(b if b == $pat.as_bytes() => $en::$var,)+
+                    _ => $en::Ignore,
+                })
+            }
+        }
+    };
+}
+
+#[cold]
+#[inline(never)]
+fn block_dup<E: de::Error>(field: &'static str) -> E {
+    de::Error::duplicate_field(field)
+}
+
+#[cold]
+#[inline(never)]
+fn block_missing<E: de::Error>(field: &'static str) -> E {
+    de::Error::missing_field(field)
+}
+
+block_key_seed!(TextKeySeed -> TextField {
+    0: "text" => Text,
+    1: "cache_control" => CacheControl,
+    2: "citations" => Citations,
+});
+
+impl<'de> Deserialize<'de> for TextBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const FIELDS: &[&str] = &["text", "cache_control", "citations"];
+        struct TextBlockVisitor;
+
+        impl<'de> Visitor<'de> for TextBlockVisitor {
+            type Value = TextBlock;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("struct TextBlock")
+            }
+
+            #[inline(never)]
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TextBlock, A::Error> {
+                let text = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(0, &"struct TextBlock with 3 elements")
+                })?;
+                let cache_control = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(1, &"struct TextBlock with 3 elements")
+                })?;
+                let citations = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(2, &"struct TextBlock with 3 elements")
+                })?;
+                Ok(TextBlock {
+                    text,
+                    cache_control,
+                    citations,
+                })
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<TextBlock, A::Error> {
+                let mut seen = 0u8;
+                let mut text = None;
+                let mut cache_control = None;
+                let mut citations = None;
+
+                while let Some(field) = map.next_key_seed(TextKeySeed)? {
+                    match field {
+                        TextField::Text => {
+                            if text.is_some() {
+                                return Err(block_dup("text"));
+                            }
+                            text = Some(map.next_value()?);
+                        }
+                        TextField::CacheControl => {
+                            if seen & 1 != 0 {
+                                return Err(block_dup("cache_control"));
+                            }
+                            seen |= 1;
+                            cache_control = map.next_value()?;
+                        }
+                        TextField::Citations => {
+                            if seen & 2 != 0 {
+                                return Err(block_dup("citations"));
+                            }
+                            seen |= 2;
+                            citations = map.next_value()?;
+                        }
+                        TextField::Ignore => {
+                            map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(TextBlock {
+                    text: text.ok_or_else(|| block_missing("text"))?,
+                    cache_control,
+                    citations,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("TextBlock", FIELDS, TextBlockVisitor)
+    }
 }
 
 /// Image content block
@@ -969,10 +1112,14 @@ pub enum ImageSource {
     /// that decode it, never re-encoded into a data URL.
     Base64 {
         media_type: String,
+        #[serde(deserialize_with = "crate::common::deserialize_arc_string")]
         data: Arc<String>,
     },
     /// A URL or `data:` URL, shared with its readers.
-    Url { url: Arc<String> },
+    Url {
+        #[serde(deserialize_with = "crate::common::deserialize_arc_string")]
+        url: Arc<String>,
+    },
     /// A file uploaded through the public API's Files API, by its id.
     File { file_id: String },
 }
@@ -1030,7 +1177,7 @@ impl<'de> Deserialize<'de> for DocumentContent {
 }
 
 /// Tool use block (in assistant messages)
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ToolUseBlock {
     /// Unique identifier for this tool use
     pub id: String,
@@ -1046,9 +1193,115 @@ pub struct ToolUseBlock {
     pub cache_control: Option<CacheControl>,
 }
 
+const _: fn(&ToolUseBlock) = |b| {
+    let ToolUseBlock {
+        id: _,
+        name: _,
+        input: _,
+        cache_control: _,
+    } = b;
+};
+
+block_key_seed!(ToolUseKeySeed -> ToolUseField {
+    0: "id" => Id,
+    1: "name" => Name,
+    2: "input" => Input,
+    3: "cache_control" => CacheControl,
+});
+
+impl<'de> Deserialize<'de> for ToolUseBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const FIELDS: &[&str] = &["id", "name", "input", "cache_control"];
+        struct ToolUseBlockVisitor;
+
+        impl<'de> Visitor<'de> for ToolUseBlockVisitor {
+            type Value = ToolUseBlock;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("struct ToolUseBlock")
+            }
+
+            #[inline(never)]
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ToolUseBlock, A::Error> {
+                let id = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(0, &"struct ToolUseBlock with 4 elements")
+                })?;
+                let name = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(1, &"struct ToolUseBlock with 4 elements")
+                })?;
+                let input = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(2, &"struct ToolUseBlock with 4 elements")
+                })?;
+                let cache_control = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(3, &"struct ToolUseBlock with 4 elements")
+                })?;
+                Ok(ToolUseBlock {
+                    id,
+                    name,
+                    input,
+                    cache_control,
+                })
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ToolUseBlock, A::Error> {
+                let mut seen_cc = false;
+                let mut id = None;
+                let mut name = None;
+                let mut input = None;
+                let mut cache_control = None;
+
+                while let Some(field) = map.next_key_seed(ToolUseKeySeed)? {
+                    match field {
+                        ToolUseField::Id => {
+                            if id.is_some() {
+                                return Err(block_dup("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        ToolUseField::Name => {
+                            if name.is_some() {
+                                return Err(block_dup("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        ToolUseField::Input => {
+                            if input.is_some() {
+                                return Err(block_dup("input"));
+                            }
+                            input = Some(map.next_value()?);
+                        }
+                        ToolUseField::CacheControl => {
+                            if seen_cc {
+                                return Err(block_dup("cache_control"));
+                            }
+                            seen_cc = true;
+                            cache_control = map.next_value()?;
+                        }
+                        ToolUseField::Ignore => {
+                            map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(ToolUseBlock {
+                    id: id.ok_or_else(|| block_missing("id"))?,
+                    name: name.ok_or_else(|| block_missing("name"))?,
+                    input: input.ok_or_else(|| block_missing("input"))?,
+                    cache_control,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("ToolUseBlock", FIELDS, ToolUseBlockVisitor)
+    }
+}
+
 /// Tool result block (in user messages)
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ToolResultBlock {
     /// The ID of the tool use this is a result for
     pub tool_use_id: String,
@@ -1061,6 +1314,114 @@ pub struct ToolResultBlock {
 
     /// Cache control for this block
     pub cache_control: Option<CacheControl>,
+}
+
+const _: fn(&ToolResultBlock) = |b| {
+    let ToolResultBlock {
+        tool_use_id: _,
+        content: _,
+        is_error: _,
+        cache_control: _,
+    } = b;
+};
+
+block_key_seed!(ToolResultKeySeed -> ToolResultField {
+    0: "tool_use_id" => ToolUseId,
+    1: "content" => Content,
+    2: "is_error" => IsError,
+    3: "cache_control" => CacheControl,
+});
+
+impl<'de> Deserialize<'de> for ToolResultBlock {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const FIELDS: &[&str] = &["tool_use_id", "content", "is_error", "cache_control"];
+        struct ToolResultBlockVisitor;
+
+        impl<'de> Visitor<'de> for ToolResultBlockVisitor {
+            type Value = ToolResultBlock;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("struct ToolResultBlock")
+            }
+
+            #[inline(never)]
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ToolResultBlock, A::Error> {
+                let tool_use_id = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(0, &"struct ToolResultBlock with 4 elements")
+                })?;
+                let content = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(1, &"struct ToolResultBlock with 4 elements")
+                })?;
+                let is_error = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(2, &"struct ToolResultBlock with 4 elements")
+                })?;
+                let cache_control = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(3, &"struct ToolResultBlock with 4 elements")
+                })?;
+                Ok(ToolResultBlock {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    cache_control,
+                })
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ToolResultBlock, A::Error> {
+                let mut seen = 0u8;
+                let mut tool_use_id = None;
+                let mut content = None;
+                let mut is_error = None;
+                let mut cache_control = None;
+
+                while let Some(field) = map.next_key_seed(ToolResultKeySeed)? {
+                    match field {
+                        ToolResultField::ToolUseId => {
+                            if tool_use_id.is_some() {
+                                return Err(block_dup("tool_use_id"));
+                            }
+                            tool_use_id = Some(map.next_value()?);
+                        }
+                        ToolResultField::Content => {
+                            if seen & 1 != 0 {
+                                return Err(block_dup("content"));
+                            }
+                            seen |= 1;
+                            content = map.next_value()?;
+                        }
+                        ToolResultField::IsError => {
+                            if seen & 2 != 0 {
+                                return Err(block_dup("is_error"));
+                            }
+                            seen |= 2;
+                            is_error = map.next_value()?;
+                        }
+                        ToolResultField::CacheControl => {
+                            if seen & 4 != 0 {
+                                return Err(block_dup("cache_control"));
+                            }
+                            seen |= 4;
+                            cache_control = map.next_value()?;
+                        }
+                        ToolResultField::Ignore => {
+                            map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(ToolResultBlock {
+                    tool_use_id: tool_use_id.ok_or_else(|| block_missing("tool_use_id"))?,
+                    content,
+                    is_error,
+                    cache_control,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("ToolResultBlock", FIELDS, ToolResultBlockVisitor)
+    }
 }
 
 /// Tool result content (string or blocks)
@@ -2519,6 +2880,12 @@ impl ListModelsQuery {
         }
         query.finish()
     }
+
+    fn is_active(&self) -> bool {
+        self.lifecycle
+            .as_deref()
+            .is_none_or(|stage| stage == "active")
+    }
 }
 
 /// List of models response
@@ -2538,35 +2905,53 @@ impl ListModelsResponse {
         cards: impl IntoIterator<Item = ModelCard>,
         query: &ListModelsQuery,
     ) -> Result<Self, String> {
+        if !query.is_active() {
+            return Self::page_of_with(&[], query, |_| None);
+        }
+        let cursor = query.after_id.as_deref().or(query.before_id.as_deref());
+        let mut cursor_pos = None;
         let mut seen = HashSet::new();
-        let entries: Vec<ModelInfo> = cards
-            .into_iter()
-            .filter(|card| seen.insert(card.id.clone()))
-            .map(|card| ModelInfo::from_model_card(&card))
-            .collect();
-        Self::page_of(&entries, query)
+        let mut entries = Vec::new();
+        for card in cards {
+            if seen.insert(card.id.clone()) {
+                if cursor == Some(card.id.as_str()) {
+                    cursor_pos = Some(entries.len());
+                }
+                entries.push(ModelInfo::from_model_card(&card));
+            }
+        }
+        Self::page_of_with(&entries, query, |_| cursor_pos)
     }
 
     /// Pages deduplicated `entries` by `query` (`limit`, `after_id`, `before_id`, `lifecycle`).
     /// Served models are `active`, so other lifecycles yield an empty page; an unknown cursor
     /// returns the refusal message. Only the requested slice is copied.
     pub fn page_of(entries: &[ModelInfo], query: &ListModelsQuery) -> Result<Self, String> {
-        let active = query
-            .lifecycle
-            .as_deref()
-            .is_none_or(|stage| stage == "active");
-        let entries = if active { entries } else { &[] };
+        Self::page_of_with(entries, query, |id| {
+            entries.iter().position(|entry| entry.id == id)
+        })
+    }
+
+    /// Like [`Self::page_of`], resolving a cursor id to its row index through `position_of`.
+    /// Returns an unknown-cursor error when `position_of` misses or points past or away from `id`.
+    pub fn page_of_with(
+        entries: &[ModelInfo],
+        query: &ListModelsQuery,
+        position_of: impl FnOnce(&str) -> Option<usize>,
+    ) -> Result<Self, String> {
+        let entries = if query.is_active() { entries } else { &[] };
         let position = |field: &str, id: &str| {
-            entries
-                .iter()
-                .position(|entry| entry.id == id)
+            (!entries.is_empty())
+                .then_some(id)
+                .and_then(position_of)
+                .filter(|&index| entries.get(index).is_some_and(|entry| entry.id == id))
                 .ok_or_else(|| format!("{field}: no model {id:?} in the list"))
         };
         let limit = query.limit();
         let (start, end, has_more) = match (&query.after_id, &query.before_id) {
             (Some(after), _) => {
                 let start = position("after_id", after)? + 1;
-                let end = entries.len().min(start + limit);
+                let end = entries.len().min(start.saturating_add(limit));
                 (start, end, end < entries.len())
             }
             (None, Some(before)) => {
@@ -5334,6 +5719,180 @@ mod tests {
         );
     }
 
+    #[test]
+    fn page_of_with_resolves_cursors_through_index_without_scanning() {
+        let make = |ids: &[String]| -> (Vec<ModelInfo>, HashMap<String, usize>) {
+            let entries: Vec<ModelInfo> = ids
+                .iter()
+                .map(|id| ModelInfo::from_model_card(&ModelCard::new(id)))
+                .collect();
+            let index: HashMap<String, usize> = entries
+                .iter()
+                .enumerate()
+                .map(|(row, entry)| (entry.id.clone(), row))
+                .collect();
+            (entries, index)
+        };
+        let ids_of = |res: Result<ListModelsResponse, String>| {
+            res.map(|page| {
+                (
+                    page.data.into_iter().map(|m| m.id).collect::<Vec<_>>(),
+                    page.has_more,
+                    page.first_id,
+                    page.last_id,
+                )
+            })
+        };
+
+        let listed: Vec<String> = ["m-a", "m-b", "m-c", "alias-a", "alias-z"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (entries, index) = make(&listed);
+        let queries = [
+            ("", 0usize),
+            ("limit=2", 0),
+            ("limit=5", 0),
+            ("after_id=m-a&limit=2", 1),
+            ("after_id=m-c&limit=2", 1),
+            ("after_id=alias-a&limit=2", 1),
+            ("after_id=alias-z&limit=2", 1),
+            ("before_id=m-a&limit=2", 1),
+            ("before_id=alias-a&limit=2", 1),
+            ("before_id=alias-z&limit=2", 1),
+            ("before_id=alias-z&limit=10", 1),
+            ("after_id=missing&limit=1", 1),
+            ("before_id=missing&limit=1", 1),
+            ("lifecycle=retired", 0),
+            ("lifecycle=retired&after_id=m-a", 0),
+            ("lifecycle=deprecated&before_id=alias-a", 0),
+        ];
+        for (raw, expected_probes) in queries {
+            let query = ListModelsQuery::parse(Some(raw)).expect("valid query");
+            let mut probes = 0usize;
+            let indexed = ListModelsResponse::page_of_with(&entries, &query, |id| {
+                probes += 1;
+                index.get(id).copied()
+            });
+            assert_eq!(probes, expected_probes, "query={raw}");
+            assert_eq!(
+                ids_of(indexed),
+                ids_of(ListModelsResponse::page_of(&entries, &query)),
+                "query={raw}"
+            );
+        }
+
+        let both = ListModelsQuery {
+            limit: Some(2),
+            after_id: Some("m-b".to_owned()),
+            before_id: Some("alias-z".to_owned()),
+            lifecycle: None,
+        };
+        let mut probes = 0usize;
+        let indexed = ListModelsResponse::page_of_with(&entries, &both, |id| {
+            probes += 1;
+            index.get(id).copied()
+        });
+        assert_eq!(probes, 1);
+        assert_eq!(
+            ids_of(indexed),
+            ids_of(ListModelsResponse::page_of(&entries, &both))
+        );
+
+        let after_mb = ListModelsQuery::parse(Some("after_id=m-b&limit=1")).expect("parses");
+        let empty_probes = &mut 0usize;
+        assert_eq!(
+            ListModelsResponse::page_of_with(&[], &after_mb, |_| {
+                *empty_probes += 1;
+                Some(0)
+            })
+            .expect_err("empty list rejects cursor"),
+            "after_id: no model \"m-b\" in the list"
+        );
+        assert_eq!(*empty_probes, 0);
+
+        for bad_pos in [None, Some(0), Some(entries.len() + 3)] {
+            assert_eq!(
+                ListModelsResponse::page_of_with(&entries, &after_mb, |_| bad_pos)
+                    .expect_err("unindexed or mismatched row must fail"),
+                "after_id: no model \"m-b\" in the list"
+            );
+        }
+
+        let large: Vec<String> = (0..2048).map(|i| format!("model-{i:04}")).collect();
+        let (large_entries, large_index) = make(&large);
+        for raw in [
+            "after_id=missing&limit=1",
+            "before_id=missing&limit=1",
+            "after_id=model-2046&limit=2",
+            "before_id=model-2047&limit=2",
+        ] {
+            let query = ListModelsQuery::parse(Some(raw)).expect("parses");
+            let mut map_probes = 0usize;
+            let by_map = ListModelsResponse::page_of_with(&large_entries, &query, |id| {
+                map_probes += 1;
+                large_index.get(id).copied()
+            });
+            assert_eq!(map_probes, 1, "query={raw}");
+            let by_bsearch = ListModelsResponse::page_of_with(&large_entries, &query, |id| {
+                large_entries
+                    .binary_search_by(|entry| entry.id.as_str().cmp(id))
+                    .ok()
+            });
+            assert_eq!(
+                ids_of(by_map),
+                ids_of(by_bsearch),
+                "map and binary search match for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_model_cards_deduplicates_unsorted_cards_and_honors_cursors() {
+        let cards = || {
+            vec![
+                ModelCard::new("m-b").with_display_name("First B"),
+                ModelCard::new("m-a").with_display_name("Only A"),
+                ModelCard::new("m-b").with_display_name("Second B"),
+                ModelCard::new("alias-a").with_display_name("Alias A"),
+            ]
+        };
+        let after_b = ListModelsQuery::parse(Some("after_id=m-b&limit=2")).expect("parses");
+        let page = ListModelsResponse::from_model_cards(cards(), &after_b).expect("page");
+        let ids: Vec<&str> = page.data.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m-a", "alias-a"]);
+        assert!(!page.has_more);
+        assert_eq!(page.first_id.as_deref(), Some("m-a"));
+        assert_eq!(page.last_id.as_deref(), Some("alias-a"));
+
+        let before_b = ListModelsQuery::parse(Some("before_id=m-b&limit=2")).expect("parses");
+        let empty = ListModelsResponse::from_model_cards(cards(), &before_b).expect("empty");
+        assert!(empty.data.is_empty());
+        assert!(!empty.has_more);
+        assert!(empty.first_id.is_none() && empty.last_id.is_none());
+
+        let before_alias =
+            ListModelsQuery::parse(Some("before_id=alias-a&limit=2")).expect("parses");
+        let shifted = ListModelsResponse::from_model_cards(cards(), &before_alias).expect("page");
+        let shifted_ids: Vec<&str> = shifted.data.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(shifted_ids, ["m-b", "m-a"]);
+        assert!(!shifted.has_more);
+        assert_eq!(shifted.first_id.as_deref(), Some("m-b"));
+        assert_eq!(shifted.last_id.as_deref(), Some("m-a"));
+
+        let retired = ListModelsQuery::parse(Some("lifecycle=retired")).expect("parses");
+        let none = ListModelsResponse::from_model_cards(cards(), &retired).expect("empty");
+        assert!(none.data.is_empty() && !none.has_more);
+
+        let retired_cursor =
+            ListModelsQuery::parse(Some("lifecycle=retired&after_id=m-b")).expect("parses");
+        assert_eq!(
+            ListModelsResponse::from_model_cards(cards(), &retired_cursor)
+                .expect_err("retired rejects cursor"),
+            "after_id: no model \"m-b\" in the list"
+        );
+    }
+
     /// The owned conversion and the borrowed one read the same chat tools: the
     /// custom tools in order, each a function whose parameters are the input
     /// schema with the client's keys in their order, the other kinds left out.
@@ -5686,5 +6245,107 @@ mod tests {
         assert!(make(json!(next_turn))
             .routing_text()
             .starts_with(&make(json!(forty(40))).routing_text()));
+    }
+
+    #[test]
+    fn content_blocks_direct_deserialize_covers_maps_seqs_duplicates_and_nesting() {
+        let tb: TextBlock = serde_json::from_str(
+            r#"{"\u0074ext":"hi","cache_control":{"type":"ephemeral"},"zz":1,"citations":[{"type":"char_location","cited_text":"c","document_index":0,"document_title":null,"start_char_index":0,"end_char_index":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(tb.text, "hi");
+        assert!(tb.cache_control.is_some());
+        assert_eq!(tb.citations.as_ref().map(Vec::len), Some(1));
+        let tb_seq: TextBlock = serde_json::from_str(r#"["seq",null,null]"#).unwrap();
+        assert_eq!(tb_seq.text, "seq");
+        assert!(tb_seq.cache_control.is_none() && tb_seq.citations.is_none());
+        let sr: SearchResultTextBlock =
+            serde_json::from_str(r#"{"type":"text","text":"flat"}"#).unwrap();
+        assert_eq!(sr.text.text, "flat");
+        for (bad, needle) in [
+            ("{}", "missing field `text`"),
+            (r#"{"text":"a","text":"b"}"#, "duplicate field `text`"),
+            (
+                r#"{"text":"a","cache_control":null,"cache_control":null}"#,
+                "duplicate field `cache_control`",
+            ),
+            (
+                r#"{"text":"a","citations":null,"citations":null}"#,
+                "duplicate field `citations`",
+            ),
+            (r#"["only"]"#, "struct TextBlock with 3 elements"),
+        ] {
+            let err = serde_json::from_str::<TextBlock>(bad).unwrap_err();
+            assert!(err.to_string().contains(needle), "{bad}: {err}");
+        }
+
+        let tu: ToolUseBlock = serde_json::from_str(
+            r#"{"cache_control":{"type":"ephemeral"},"input":{"k":1},"name":"fn","\u0069d":"tu_1","zz":[1]}"#,
+        )
+        .unwrap();
+        assert_eq!(tu.id, "tu_1");
+        assert_eq!(tu.name, "fn");
+        assert_eq!(tu.input, json!({"k": 1}));
+        assert!(tu.cache_control.is_some());
+        let tu_seq: ToolUseBlock = serde_json::from_str(r#"["tu_2","fn",null,null]"#).unwrap();
+        assert_eq!(tu_seq.id, "tu_2");
+        assert_eq!(tu_seq.input, Value::Null);
+        for (bad, needle) in [
+            (r#"{"id":"a","name":"b"}"#, "missing field `input`"),
+            (
+                r#"{"id":"a","id":"b","name":"n","input":{}}"#,
+                "duplicate field `id`",
+            ),
+            (
+                r#"{"id":"a","name":"n","input":{},"cache_control":null,"cache_control":null}"#,
+                "duplicate field `cache_control`",
+            ),
+            (r#"["a","b",{}]"#, "struct ToolUseBlock with 4 elements"),
+        ] {
+            let err = serde_json::from_str::<ToolUseBlock>(bad).unwrap_err();
+            assert!(err.to_string().contains(needle), "{bad}: {err}");
+        }
+
+        let tr: ToolResultBlock = serde_json::from_str(
+            r#"{"\u0074ool_use_id":"tu_1","content":[{"type":"text","text":"nested"}],"is_error":true,"cache_control":{"type":"ephemeral"},"zz":0}"#,
+        )
+        .unwrap();
+        assert_eq!(tr.tool_use_id, "tu_1");
+        assert_eq!(tr.is_error, Some(true));
+        assert!(matches!(tr.content, Some(ToolResultContent::Blocks(ref b)) if b.len() == 1));
+        let tr_seq: ToolResultBlock = serde_json::from_str(r#"["tu_2","ok",false,null]"#).unwrap();
+        assert_eq!(tr_seq.tool_use_id, "tu_2");
+        assert!(matches!(tr_seq.content, Some(ToolResultContent::String(ref s)) if s == "ok"));
+        for (bad, needle) in [
+            ("{}", "missing field `tool_use_id`"),
+            (
+                r#"{"tool_use_id":"a","tool_use_id":"b"}"#,
+                "duplicate field `tool_use_id`",
+            ),
+            (
+                r#"{"tool_use_id":"a","content":null,"content":null}"#,
+                "duplicate field `content`",
+            ),
+            (
+                r#"{"tool_use_id":"a","is_error":null,"is_error":null}"#,
+                "duplicate field `is_error`",
+            ),
+            (
+                r#"["a","ok",false]"#,
+                "struct ToolResultBlock with 4 elements",
+            ),
+        ] {
+            let err = serde_json::from_str::<ToolResultBlock>(bad).unwrap_err();
+            assert!(err.to_string().contains(needle), "{bad}: {err}");
+        }
+
+        for bad in [
+            r#"{"type":"text","text":"hi","zz":"\udc00"}"#,
+            r#"{"type":"tool_use","id":"a","name":"n","input":{},"zz":"\udc00"}"#,
+            r#"{"type":"tool_result","tool_use_id":"a","zz":"\udc00"}"#,
+        ] {
+            let err = serde_json::from_str::<InputContentBlock>(bad).unwrap_err();
+            assert!(err.is_syntax(), "{bad}: {err}");
+        }
     }
 }

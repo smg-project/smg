@@ -1,30 +1,20 @@
 {
   "family": "chat_completions",
   "spec": "OpenAI Chat Completions",
-  "read_on": "2026-12-17",
+  "read_on": "2026-12-19",
   "reference_pages": [
-    "https://platform.openai.com/docs/api-reference/chat/create",
-    "https://platform.openai.com/docs/api-reference/chat/object",
-    "https://platform.openai.com/docs/api-reference/chat/streaming"
+    "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+    "https://developers.openai.com/api/reference/resources/chat",
+    "https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events"
   ],
   "departures": [
-    {
-      "id": "unknown_fields_forwarded",
-      "field": "*",
-      "today": "Unknown top-level request fields are accepted and preserved in the passthrough map.",
-      "documented": "Unknown top-level parameters are refused with 400 unknown_parameter.",
-      "kind": "by_design",
-      "source": "https://platform.openai.com/docs/api-reference/chat/create",
-      "reason": "Accepted by design so callers can pass provider- and backend-specific extension fields through the gateway.",
-      "case_ids": ["request_unknown_top_level_field_forwarded"]
-    },
     {
       "id": "service_tier_values_unchecked",
       "field": "service_tier",
       "today": "Any string value for service_tier is accepted.",
-      "documented": "Only the documented tier strings (auto, default, flex, scale, priority) are valid.",
+      "documented": "service_tier is optional and accepts auto, default, flex, scale, priority, fast, or null (default auto).",
       "kind": "by_design",
-      "source": "https://platform.openai.com/docs/api-reference/chat/create",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "reason": "Accepted by design so deployments and upstream providers can define custom service tiers without protocol rejections.",
       "case_ids": ["request_service_tier_arbitrary_value_accepted"]
     },
@@ -34,7 +24,7 @@
       "today": "Any string-to-string map is accepted without pair count or key/value length bounds.",
       "documented": "At most 16 key-value pairs, keys up to 64 characters, values up to 512 characters.",
       "kind": "by_design",
-      "source": "https://platform.openai.com/docs/api-reference/chat/create",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "reason": "Accepted by design to avoid breaking callers that attach larger metadata maps when routing to self-hosted or non-OpenAI backends.",
       "case_ids": [
         "request_metadata_beyond_documented_bounds_accepted",
@@ -46,9 +36,9 @@
       "id": "reasoning_effort_values_unchecked",
       "field": "reasoning_effort",
       "today": "Any string or JSON number is accepted for reasoning_effort.",
-      "documented": "Only the documented named string levels (none, minimal, low, medium, high, xhigh) are valid.",
+      "documented": "reasoning_effort is optional and accepts none, minimal, low, medium, high, xhigh, max, or null (default medium).",
       "kind": "by_design",
-      "source": "https://platform.openai.com/docs/api-reference/chat/create",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "reason": "Accepted by design so callers can pass backend-specific string levels or numeric reasoning budgets.",
       "case_ids": [
         "request_reasoning_effort_arbitrary_string_accepted",
@@ -56,74 +46,100 @@
       ]
     },
     {
-      "id": "empty_tools_list_accepted",
-      "field": "tools",
-      "today": "An empty tools array is accepted and normalized to tool_choice none.",
-      "documented": "The tools array lists at least one tool when provided.",
-      "kind": "by_design",
-      "source": "https://platform.openai.com/docs/api-reference/chat/create",
-      "reason": "Accepted by design for compatibility with clients and SDKs that serialize an empty tools array when no tools are active.",
-      "case_ids": ["request_empty_tools_normalizes_tool_choice_none"]
-    },
-    {
       "id": "top_p_zero_refused",
       "field": "top_p",
       "today": "top_p: 0.0 is refused with 400 decimal_below_min_value (enforcing 0.0 < top_p <= 1.0).",
       "documented": "OpenAI's published Chat Completions specification declares top_p with inclusive bounds [0, 1].",
       "kind": "by_design",
-      "source": "https://platform.openai.com/docs/api-reference/chat/create",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "reason": "Refused by design because serving backends reject top_p <= 0.0 and treat zero as unset on wire formats, so the gateway enforces (0.0, 1.0].",
       "case_ids": ["request_top_p_zero_refused"]
     },
     {
-      "id": "generic_profile_accepts_both_token_limits",
+      "id": "openai_profile_refuses_both_token_limits",
       "field": "max_tokens, max_completion_tokens",
-      "today": "Under the generic provider profile, requests setting both max_tokens and max_completion_tokens are accepted (max_completion_tokens takes precedence); under the OpenAI provider profile (e.g. gpt-4o), the pair is refused with 400 invalid_parameter_combination.",
-      "documented": "Setting both max_tokens and max_completion_tokens is refused with 400 invalid_parameter_combination.",
+      "today": "Under ProviderProfile::OpenAi (OpenAI-named models such as gpt-4o), setting both max_tokens and max_completion_tokens is refused by the entry check with 400 invalid_parameter_combination, while ProviderProfile::Generic accepts both and resolves them to max_completion_tokens via ChatCompletionRequest::output_token_cap.",
+      "documented": "The Create chat completion page lists max_tokens (deprecated in favor of max_completion_tokens) and max_completion_tokens as separate optional integer-or-null parameters and states no mutual-exclusion refusal when both are set.",
       "kind": "by_design",
-      "source": "https://platform.openai.com/docs/api-reference/chat/create",
-      "reason": "Accepted by design on non-OpenAI models so callers keep backend precedence (max_completion_tokens over max_tokens), while OpenAI-named models enforce mutual exclusion.",
-      "case_ids": ["request_both_token_limits_generic_profile_accepted"]
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Refused by design under ProviderProfile::OpenAi (validate_single_token_limit in crates/protocols/src/profile/openai.rs) to mirror the live OpenAI API for OpenAI-named models, while the generic profile accepts the pair and prefers max_completion_tokens.",
+      "case_ids": ["request_both_token_limits_openai_profile_refused"]
+    },
+    {
+      "id": "token_limit_zero_refused",
+      "field": "max_completion_tokens, max_tokens",
+      "today": "max_completion_tokens: 0 and max_tokens: 0 are refused by the entry check with 400 integer_below_min_value (enforcing range min = 1).",
+      "documented": "The Create chat completion page and published OpenAPI schema declare max_completion_tokens and max_tokens as optional integer-or-null parameters with no minimum bound.",
+      "kind": "by_design",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Refused by design via #[validate(range(min = 1))] on ChatCompletionRequest.max_tokens and max_completion_tokens in crates/protocols/src/chat.rs (the shared positive output-token floor across Chat and Responses).",
+      "case_ids": [
+        "request_max_completion_tokens_zero_refused",
+        "request_max_tokens_zero_refused"
+      ]
     },
     {
       "id": "stream_chunk_omits_service_tier",
       "field": "ChatCompletionStreamResponse.service_tier",
-      "today": "Stream chunks carry no service_tier field, whereas unary completions always write service_tier default.",
-      "documented": "Every chat.completion.chunk carries service_tier.",
+      "today": "ChatCompletionStreamResponse has no service_tier field and never emits service_tier on stream chunks, whereas ChatCompletionResponse always writes service_tier (defaulting to default).",
+      "documented": "CreateChatCompletionStreamResponse declares optional service_tier (auto, default, flex, scale, priority, fast, or null) and states that when the service_tier parameter is set, the response body includes service_tier.",
       "kind": "undecided",
-      "source": "https://platform.openai.com/docs/api-reference/chat/streaming",
-      "reason": "Omitted today while the published streaming chunk reference includes service_tier; kept as-is until whether to add the field to stream chunks is decided.",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events",
+      "reason": "Omitted from ChatCompletionStreamResponse today while the streaming chunk reference declares optional service_tier included when requested; kept as-is until whether to add the field to stream chunks is decided.",
       "case_ids": ["stream_opening_chunk_shape"]
+    },
+    {
+      "id": "json_schema_name_bounds_unchecked",
+      "field": "response_format.json_schema.name",
+      "today": "The entry check accepts any non-empty response_format.json_schema.name string without checking character set or the 64-character maximum under every profile (JsonSchemaFormat.name is String and validate_json_schema_shape in crates/protocols/src/common.rs checks only is_empty()).",
+      "documented": "The Create chat completion page states response_format.json_schema.name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64 (the published OpenAPI schema declares it as a required string with no pattern or maxLength).",
+      "kind": "undecided",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Accepted today by the entry check while the published Create page states a character set and 64-character maximum; kept as-is until whether to enforce those bounds is decided.",
+      "case_ids": [
+        "request_json_schema_name_outside_charset_accepted",
+        "request_json_schema_name_over_64_chars_accepted"
+      ]
     },
     {
       "id": "store_and_web_search_options_passthrough",
       "field": "store, web_search_options",
       "today": "Both store and web_search_options are accepted into the passthrough map and read by nothing on the serving path.",
-      "documented": "store persists the completion and web_search_options runs web search (or unsupported models refuse them).",
+      "documented": "store controls whether to store the chat completion for later retrieval, model distillation, or evals, and web_search_options searches the web for relevant results to use in a response.",
       "kind": "undecided",
-      "source": "https://platform.openai.com/docs/api-reference/chat/create",
-      "reason": "Accepted today into the passthrough map while the reference expects persistence, web search, or refusal on unsupported models; kept until the behavior change is decided.",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Accepted today into the passthrough map while the reference documents store for storing completions and web_search_options for web search; kept until whether to change this behavior is decided.",
       "case_ids": ["request_store_and_web_search_options_passthrough"]
     },
     {
       "id": "allowed_tools_error_param_omits_nested_key",
       "field": "tool_choice.allowed_tools",
       "today": "Refusals for invalid tool_choice.allowed_tools.mode and undeclared tool_choice.allowed_tools.tools report error.param as tool_choice.mode and tool_choice.tools (while their error messages name tool_choice.allowed_tools.*).",
-      "documented": "error.param names the invalid field path in the request (tool_choice.allowed_tools.mode and tool_choice.allowed_tools.tools).",
+      "documented": "The Create chat completion schema nests mode and tools under tool_choice.allowed_tools (tool_choice.allowed_tools.mode and tool_choice.allowed_tools.tools); the reference states no error.param path format for allowed_tools refusals.",
       "kind": "undecided",
-      "source": "https://platform.openai.com/docs/api-reference/chat/create",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
       "reason": "Existing validator error.param values are kept as-is until changing the reported parameter path is decided.",
       "case_ids": [
         "request_allowed_tools_invalid_mode_refused",
         "request_allowed_tools_undeclared_tool_refused"
       ]
+    },
+    {
+      "id": "json_schema_name_empty_refused",
+      "field": "response_format.json_schema.name",
+      "today": "validate_json_schema_shape refuses response_format.json_schema.name: \"\" with 400 json_schema_name_empty (error.param: response_format) across all profiles.",
+      "documented": "The Create chat completion page and published OpenAPI schema declare response_format.json_schema.name as a required string with no minLength or pattern, stating it must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64.",
+      "kind": "undecided",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "reason": "Refused today by validate_json_schema_shape without a recorded rationale while the OpenAPI schema sets no minLength on response_format.json_schema.name; kept as-is until whether to keep this refusal is decided.",
+      "case_ids": ["request_cross_field_response_format_empty_schema_name_refused"]
     }
   ],
   "request_cases": [
     {
       "id": "request_n_valid_bounds",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "n",
       "body": {
         "model": "m",
@@ -138,8 +154,8 @@
     },
     {
       "id": "request_n_zero_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "n",
       "body": {
         "model": "m",
@@ -157,8 +173,8 @@
     },
     {
       "id": "request_n_above_max_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "n",
       "body": {
         "model": "m",
@@ -176,8 +192,8 @@
     },
     {
       "id": "request_logit_bias_valid",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "logit_bias",
       "body": {
         "model": "m",
@@ -192,8 +208,8 @@
     },
     {
       "id": "request_logit_bias_invalid_key_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "logit_bias",
       "body": {
         "model": "m",
@@ -211,8 +227,8 @@
     },
     {
       "id": "request_logit_bias_duplicate_numeric_key_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "logit_bias",
       "body": {
         "model": "m",
@@ -230,8 +246,8 @@
     },
     {
       "id": "request_logit_bias_above_max_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "logit_bias",
       "body": {
         "model": "m",
@@ -249,8 +265,8 @@
     },
     {
       "id": "request_logit_bias_below_min_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "logit_bias",
       "body": {
         "model": "m",
@@ -268,8 +284,8 @@
     },
     {
       "id": "request_allowed_tools_valid",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "tool_choice",
       "body": {
         "model": "m",
@@ -297,8 +313,8 @@
     },
     {
       "id": "request_allowed_tools_invalid_mode_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "tool_choice",
       "departure": "allowed_tools_error_param_omits_nested_key",
       "body": {
@@ -326,8 +342,8 @@
     },
     {
       "id": "request_allowed_tools_undeclared_tool_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "tool_choice",
       "departure": "allowed_tools_error_param_omits_nested_key",
       "body": {
@@ -355,8 +371,8 @@
     },
     {
       "id": "request_refusal_content_part_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "messages[].content[].refusal",
       "body": {
         "model": "m",
@@ -379,8 +395,8 @@
     },
     {
       "id": "request_function_role_null_content_preserved",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "messages[].content (role=function)",
       "body": {
         "model": "m",
@@ -401,8 +417,8 @@
     },
     {
       "id": "request_cross_field_top_logprobs_without_logprobs_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "top_logprobs",
       "body": {
         "model": "m",
@@ -420,8 +436,8 @@
     },
     {
       "id": "request_cross_field_stream_options_without_stream_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "stream_options",
       "body": {
         "model": "m",
@@ -439,8 +455,8 @@
     },
     {
       "id": "request_cross_field_tool_choice_requires_tools_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "tool_choice",
       "body": {
         "model": "m",
@@ -458,8 +474,8 @@
     },
     {
       "id": "request_cross_field_tool_choice_unknown_function_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "tool_choice",
       "body": {
         "model": "m",
@@ -478,9 +494,10 @@
     },
     {
       "id": "request_cross_field_response_format_empty_schema_name_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "response_format",
+      "departure": "json_schema_name_empty_refused",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -500,8 +517,8 @@
     },
     {
       "id": "request_missing_model_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "model",
       "body": {
         "messages": [{"role": "user", "content": "hi"}]
@@ -516,8 +533,8 @@
     },
     {
       "id": "request_missing_messages_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "messages",
       "body": {
         "model": "m"
@@ -532,8 +549,8 @@
     },
     {
       "id": "request_empty_messages_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "messages",
       "body": {
         "model": "m",
@@ -549,8 +566,8 @@
     },
     {
       "id": "request_messages_wrong_type_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "messages",
       "body": {
         "model": "m",
@@ -566,8 +583,8 @@
     },
     {
       "id": "request_malformed_json_refused_in_envelope",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "body",
       "raw_body": "{\"model\":\"m\",",
       "expect": {
@@ -580,8 +597,8 @@
     },
     {
       "id": "request_wrong_content_type_refused_in_envelope",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "content-type",
       "content_type": "text/plain",
       "body": {
@@ -598,8 +615,8 @@
     },
     {
       "id": "request_all_documented_roles_and_parts_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "messages",
       "body": {
         "model": "m",
@@ -654,8 +671,8 @@
     },
     {
       "id": "request_documented_typed_fields_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "frequency_penalty, logprobs, top_logprobs, max_completion_tokens, modalities, parallel_tool_calls, presence_penalty, prompt_cache_key, response_format, safety_identifier, seed, stop, stream, stream_options, temperature, top_p, verbosity",
       "body": {
         "model": "m",
@@ -702,8 +719,8 @@
     },
     {
       "id": "request_max_tokens_alone_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "max_tokens",
       "body": {
         "model": "m",
@@ -718,9 +735,10 @@
     },
     {
       "id": "request_both_token_limits_openai_profile_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "max_tokens, max_completion_tokens",
+      "departure": "openai_profile_refuses_both_token_limits",
       "body": {
         "model": "gpt-4o",
         "messages": [{"role": "user", "content": "hi"}],
@@ -734,14 +752,13 @@
         "code": "invalid_parameter_combination",
         "param": null
       },
-      "note": "OpenAI-named models enforce the public API refusal of setting both max_tokens and max_completion_tokens."
+      "note": "Under ProviderProfile::OpenAi, validate_single_token_limit refuses setting both max_tokens and max_completion_tokens with 400 invalid_parameter_combination."
     },
     {
       "id": "request_both_token_limits_generic_profile_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "max_tokens, max_completion_tokens",
-      "departure": "generic_profile_accepts_both_token_limits",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -759,8 +776,8 @@
     },
     {
       "id": "request_frequency_penalty_out_of_range_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "frequency_penalty",
       "body": {
         "model": "m",
@@ -777,8 +794,8 @@
     },
     {
       "id": "request_presence_penalty_out_of_range_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "presence_penalty",
       "body": {
         "model": "m",
@@ -795,9 +812,10 @@
     },
     {
       "id": "request_max_completion_tokens_zero_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "max_completion_tokens",
+      "departure": "token_limit_zero_refused",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -813,9 +831,10 @@
     },
     {
       "id": "request_max_tokens_zero_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "max_tokens",
+      "departure": "token_limit_zero_refused",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -831,8 +850,8 @@
     },
     {
       "id": "request_temperature_out_of_range_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "temperature",
       "body": {
         "model": "m",
@@ -849,8 +868,8 @@
     },
     {
       "id": "request_top_p_negative_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "top_p",
       "body": {
         "model": "m",
@@ -868,8 +887,8 @@
     },
     {
       "id": "request_top_p_zero_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "top_p",
       "departure": "top_p_zero_refused",
       "body": {
@@ -888,8 +907,8 @@
     },
     {
       "id": "request_top_logprobs_above_max_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "top_logprobs",
       "body": {
         "model": "m",
@@ -907,8 +926,8 @@
     },
     {
       "id": "request_stop_above_four_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "stop",
       "body": {
         "model": "m",
@@ -925,8 +944,8 @@
     },
     {
       "id": "request_verbosity_unsupported_value_refused",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "verbosity",
       "body": {
         "model": "m",
@@ -943,8 +962,8 @@
     },
     {
       "id": "request_deprecated_functions_and_function_call_normalized",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "functions, function_call",
       "body": {
         "model": "m",
@@ -963,8 +982,8 @@
     },
     {
       "id": "request_documented_passthrough_fields_preserved",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "audio, prediction, prompt_cache_retention, user",
       "body": {
         "model": "m",
@@ -981,10 +1000,9 @@
     },
     {
       "id": "request_unknown_top_level_field_forwarded",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "*",
-      "departure": "unknown_fields_forwarded",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -993,12 +1011,13 @@
       "expect": {
         "outcome": "accept",
         "passthrough_keys": ["x_unmodeled_field"]
-      }
+      },
+      "note": "Unknown top-level keys are accepted and preserved in the flattened other map across JSON serialization; the published schema sets no additionalProperties restriction."
     },
     {
       "id": "request_service_tier_arbitrary_value_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "service_tier",
       "departure": "service_tier_values_unchecked",
       "body": {
@@ -1013,8 +1032,8 @@
     },
     {
       "id": "request_metadata_beyond_documented_bounds_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "metadata",
       "departure": "metadata_limits_unchecked",
       "body": {
@@ -1036,8 +1055,8 @@
     },
     {
       "id": "request_metadata_key_over_64_chars_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "metadata",
       "departure": "metadata_limits_unchecked",
       "body": {
@@ -1057,8 +1076,8 @@
     },
     {
       "id": "request_metadata_value_over_512_chars_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "metadata",
       "departure": "metadata_limits_unchecked",
       "body": {
@@ -1077,9 +1096,59 @@
       "note": "513-character metadata value exceeds the documented 512-character limit."
     },
     {
+      "id": "request_json_schema_name_outside_charset_accepted",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-20",
+      "field": "response_format.json_schema.name",
+      "departure": "json_schema_name_bounds_unchecked",
+      "body": {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "my schema!",
+            "schema": {"type": "object"}
+          }
+        }
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/response_format/json_schema/name": "my schema!"
+        }
+      },
+      "note": "Space and punctuation fall outside the documented a-z, A-Z, 0-9, underscore, and dash character set."
+    },
+    {
+      "id": "request_json_schema_name_over_64_chars_accepted",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-20",
+      "field": "response_format.json_schema.name",
+      "departure": "json_schema_name_bounds_unchecked",
+      "body": {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "schema": {"type": "object"}
+          }
+        }
+      },
+      "expect": {
+        "outcome": "accept",
+        "re_serialized": {
+          "/response_format/json_schema/name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "note": "65-character schema name exceeds the documented 64-character maximum under ProviderProfile::OpenAi."
+    },
+    {
       "id": "request_reasoning_effort_arbitrary_string_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "reasoning_effort",
       "departure": "reasoning_effort_values_unchecked",
       "body": {
@@ -1094,8 +1163,8 @@
     },
     {
       "id": "request_reasoning_effort_numeric_accepted",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "reasoning_effort",
       "departure": "reasoning_effort_values_unchecked",
       "body": {
@@ -1110,10 +1179,9 @@
     },
     {
       "id": "request_empty_tools_normalizes_tool_choice_none",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "tools",
-      "departure": "empty_tools_list_accepted",
       "body": {
         "model": "m",
         "messages": [{"role": "user", "content": "hi"}],
@@ -1126,8 +1194,8 @@
     },
     {
       "id": "request_store_and_web_search_options_passthrough",
-      "page": "https://platform.openai.com/docs/api-reference/chat/create",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "read_on": "2026-12-19",
       "field": "store, web_search_options",
       "departure": "store_and_web_search_options_passthrough",
       "body": {
@@ -1146,8 +1214,8 @@
   "response_cases": [
     {
       "id": "response_unary_text_shape",
-      "page": "https://platform.openai.com/docs/api-reference/chat/object",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat",
+      "read_on": "2026-12-19",
       "fixture": "unary_text",
       "required_kinds": {
         "/id": "string",
@@ -1183,8 +1251,8 @@
     },
     {
       "id": "response_unary_forced_tool_call_shape",
-      "page": "https://platform.openai.com/docs/api-reference/chat/object",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat",
+      "read_on": "2026-12-19",
       "fixture": "unary_forced_tool_call",
       "required_kinds": {
         "/service_tier": "string",
@@ -1210,8 +1278,8 @@
   "stream_cases": [
     {
       "id": "stream_opening_chunk_shape",
-      "page": "https://platform.openai.com/docs/api-reference/chat/streaming",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events",
+      "read_on": "2026-12-19",
       "fixture": "stream_opening",
       "departure": "stream_chunk_omits_service_tier",
       "required_kinds": {
@@ -1235,8 +1303,8 @@
     },
     {
       "id": "stream_tool_call_delta_chunk_shape",
-      "page": "https://platform.openai.com/docs/api-reference/chat/streaming",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events",
+      "read_on": "2026-12-19",
       "fixture": "stream_tool_call_delta",
       "required_kinds": {
         "/choices/0/delta/tool_calls": "array",
@@ -1253,8 +1321,8 @@
     },
     {
       "id": "stream_finish_chunk_shape",
-      "page": "https://platform.openai.com/docs/api-reference/chat/streaming",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events",
+      "read_on": "2026-12-19",
       "fixture": "stream_finish",
       "required_kinds": {
         "/choices/0/delta": "object",
@@ -1269,8 +1337,8 @@
     },
     {
       "id": "stream_final_usage_chunk_shape",
-      "page": "https://platform.openai.com/docs/api-reference/chat/streaming",
-      "read_on": "2026-12-17",
+      "page": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events",
+      "read_on": "2026-12-19",
       "fixture": "stream_final_usage",
       "required_kinds": {
         "/choices": "array",

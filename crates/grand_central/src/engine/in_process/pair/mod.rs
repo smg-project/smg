@@ -31,8 +31,8 @@ use crate::{
         demands::{Demands, UnmetDemand},
         framework::{
             admission::LoadLimits, limits::Charged, pair_classes::PartnerClasses, prefill_row,
-            written, Apart, Engine, FollowsBy, Issuing, PairPools, PrefillHolders, Scratch,
-            ShedOver, UNWRITTEN_ROOM,
+            written, Apart, DecodeOrigin, Engine, FollowsBy, Issuing, PairPools, PrefillHolders,
+            Scratch, ShedOver, UNWRITTEN_ROOM,
         },
         in_process::lists::LentList,
         lease_events,
@@ -901,6 +901,7 @@ impl<'a> PairLists<'a> {
                     None
                 },
                 decode_places: decode_records.places_by_id(),
+                classes: Some(self.classes),
                 ..PairPools::default()
             };
             let over_columns = |scratch: &mut Scratch,
@@ -1015,6 +1016,7 @@ impl<'a> PairLists<'a> {
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
                 buffers.scratch.no_whole_sides();
+                buffers.scratch.set_decode_turn(None);
                 decide(&mut buffers, room);
                 // Clear `Turnless` before issue. An issue stage may place another request here.
                 buffers.scratch.turnless([false; 2]);
@@ -1140,6 +1142,7 @@ thread_local! {
     pub(super) static BUFFERS: RefCell<Buffers> = RefCell::new(Buffers::default());
 
     static SAID_APART: Cell<Option<ShedOver>> = const { Cell::new(None) };
+    static SAID_APART_TURN: Cell<Option<DecodeOrigin>> = const { Cell::new(None) };
 }
 
 pub(super) struct Turnless(());
@@ -1170,6 +1173,7 @@ impl Drop for Turnless {
 #[inline(never)]
 pub(super) fn said_apart(scratch: &Scratch) {
     SAID_APART.set(scratch.shed_over());
+    SAID_APART_TURN.set(scratch.decode_turn());
 }
 
 /// Read only after a pair or encode saturation shed or an encode shed under the places name, before
@@ -1179,6 +1183,20 @@ pub(super) fn shed_over() -> Option<ShedOver> {
         Ok(buffers) => buffers.scratch.shed_over(),
         Err(_) => SAID_APART.get(),
     })
+}
+
+pub(super) fn decode_turn() -> Option<DecodeOrigin> {
+    BUFFERS.with(|buffers| match buffers.try_borrow() {
+        Ok(buffers) => buffers.scratch.decode_turn(),
+        Err(_) => SAID_APART_TURN.get(),
+    })
+}
+
+fn restore_decode_turn(turn: Option<DecodeOrigin>) {
+    BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
+        Ok(mut buffers) => buffers.scratch.set_decode_turn(turn),
+        Err(_) => SAID_APART_TURN.set(turn),
+    });
 }
 
 /// Missing classes default to zero, which pairs with nobody.
@@ -1340,7 +1358,9 @@ fn issue_caught(
     let (lease, decode, session) = first_sides(facts, decision, id)?;
     let engine = own.document.spec.engine();
     let told = first_told(decision, later);
+    let saved = decode_turn();
     own.word_caught(|| tell_first(engine, &lease, &decode, decision, told));
+    restore_decode_turn(saved);
     Some((lease, session))
 }
 

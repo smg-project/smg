@@ -139,6 +139,7 @@ A spec source adds the four spec series.
 | `smg_engine_cache_hit_rate` | Prefix cache hit rate (0.0–1.0) with the same labels. Averages across downstream rows sharing a rank. |
 | `smg_engine_kv_capacity_tokens` | KV cache capacity in tokens with the same labels. Absent until every row of the rank reports a positive token capacity. |
 | `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
+| `smg_worker_stalled` | Liveness veto on a worker, by `worker` and `reason` (`unreachable` or `wedged`): 1 while this replica leads and routing skips the worker, absent otherwise. |
 | `smg_grand_central_circuit_breakers_open` | Workers whose circuit breaker on this controller is open and inside its timeout. A filter that reads the breaker, such as `healthy`, keeps them out of a decision. |
 | `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
@@ -655,7 +656,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   It reads 0 under a load limit whose `limit` is not `load.max_running`.
 
 - `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` is the workers the load limit counts.
-  Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
+  Zero means no worker qualified: none is ready, a needed report field or fresh signal is missing, or a `limit` signal reads 0 or less.
+  An `encode` limit also reads 0 with no encode worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
   `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under a queue that ages.

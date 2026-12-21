@@ -287,6 +287,8 @@ async def test_load_tick_reads_sglang_snapshots_once_across_all_ranks():
         "grpc": grpc,
         "resolved_server_args": lambda args: args,
         "dp_rank_count": transport.dp_rank_count,
+        "dp_rank_mask": load_record_mod.dp_rank_mask,
+        "stamp_dp_ranks": load_record_mod.stamp_dp_ranks,
         "stream_load_records": load_record_mod.stream_load_records,
         "load_record": sglang_loads.load_record,
         "load_record_lookup": getattr(sglang_loads, "load_record_lookup", None),
@@ -373,6 +375,8 @@ async def test_load_tick_reads_sglang_snapshots_once_across_all_ranks():
     for batch in first_tick:
         if "dp_rank_count" in batch.load.DESCRIPTOR.fields_by_name:
             assert batch.load.dp_rank_count == num_ranks
+        if "dp_rank_mask" in batch.load.DESCRIPTOR.fields_by_name:
+            assert batch.load.dp_rank_mask == (1 << num_ranks) - 1
         expected = servicer._load_record(batch.dp_rank)
         got = common_pb2.EngineLoad()
         got.CopyFrom(batch.load)

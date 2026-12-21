@@ -20,16 +20,16 @@ pub(crate) use smg_external_router::error::{
 };
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
-pub(crate) use smg_grand_central::tracking::{
-    CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
+pub(crate) use smg_grand_central::{
+    engine::Preemptible,
+    tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
 };
 use smg_grand_central::{
     engine::{
         Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
         IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
-        PairLists, PairSide, Phase, PlaceRequest, Preemptible, References,
-        Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket,
-        Turn, Unplaced, WorkerLists,
+        PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
+        RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -60,9 +60,9 @@ use crate::{
     policies::{
         as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
-        policy_filters_unavailable_workers, policy_reads_hash_ring, CacheNamespace,
-        LoadBalancingPolicy, NamedList, PolicyRegistry, SelectWorkerInfo, UnderController,
-        WorkerRole,
+        policy_filters_unavailable_workers, policy_misses_only_on_availability,
+        policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry,
+        SelectWorkerInfo, UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -1099,6 +1099,9 @@ fn single_ask<'k, const REALTIME: bool>(
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let since = Instant::now();
     let asks = |request: &mut PlaceRequest<'_>| {
+        if request.asked_again {
+            request.attempt = request.attempt.max(1);
+        }
         apply_demands(request, asking.demands);
         engine.place_asked_with_cancel(
             &under.link,
@@ -1211,18 +1214,27 @@ fn select_among(
     }
 }
 
+fn target_worker_index(headers: Option<&HeaderMap>) -> Option<usize> {
+    header_utils::extract_target_worker(headers)?
+        .parse::<usize>()
+        .ok()
+}
+
 fn target_declined(keeps_target: bool, headers: Option<&HeaderMap>, len: usize) -> bool {
-    keeps_target
-        && header_utils::extract_target_worker(headers)
-            .and_then(|s| s.parse::<usize>().ok())
-            .is_none_or(|i| i >= len)
+    keeps_target && target_worker_index(headers).is_none_or(|i| i >= len)
 }
 
 #[derive(Clone, Copy)]
 enum FallbackMode<'a> {
     Retry,
-    Declined,
+    Targeted(&'a Arc<dyn Worker>),
     Resolve { tried: &'a [String] },
+}
+
+#[derive(Clone, Copy)]
+struct Fallback<'a> {
+    mode: FallbackMode<'a>,
+    read: overload::VetoRead,
 }
 
 fn select_pass(
@@ -1304,8 +1316,12 @@ fn select_pass(
         FallbackMode::Retry
     };
     if available.is_empty() {
+        let fallback = Fallback {
+            mode,
+            read: overload::VetoRead::Published,
+        };
         return veto_fallback(
-            registry, policies, &policy, model_id, candidates, &mut info, mode,
+            registry, policies, &policy, model_id, candidates, &mut info, fallback,
         );
     }
     // The name goes with the list itself: whatever narrowed the candidates handed on a list at
@@ -1313,16 +1329,35 @@ fn select_pass(
     info.named = whole.filter(|named| std::ptr::eq(&named.list[..], available));
 
     let Some(idx) = policies.select_worker_for_model(&policy, model_id, available, &info) else {
-        if target_declined(keeps_target, inputs.headers, available.len()) {
-            return Err(Miss::TargetDeclined);
+        if keeps_target {
+            let Some(targeted) =
+                target_worker_index(inputs.headers).and_then(|idx| available.get(idx))
+            else {
+                return Err(Miss::TargetDeclined);
+            };
+            let fallback = Fallback {
+                mode: FallbackMode::Targeted(targeted),
+                read: overload::VetoRead::Live,
+            };
+            return veto_fallback(
+                registry, policies, &policy, model_id, candidates, &mut info, fallback,
+            );
         }
-        let mode = if policy_filters_unavailable_workers(policy.as_ref()) || info.overload_lifted {
-            mode
+        if !(policy_misses_only_on_availability(policy.as_ref()) || info.overload_lifted) {
+            return Err(Miss::Declined);
+        }
+        // Recover by the read the policy judged by: the allowlisted policies and a lifted veto
+        // read `routing_state()`, the rest read live facts, so a lagging publish cannot hand
+        // recovery a worker the policy just rejected.
+        let read = if !policy_filters_unavailable_workers(policy.as_ref()) && !info.overload_lifted
+        {
+            overload::VetoRead::Live
         } else {
-            FallbackMode::Declined
+            overload::VetoRead::Published
         };
+        let fallback = Fallback { mode, read };
         return veto_fallback(
-            registry, policies, &policy, model_id, candidates, &mut info, mode,
+            registry, policies, &policy, model_id, candidates, &mut info, fallback,
         );
     };
     let selected = available[idx].clone();
@@ -1354,7 +1389,7 @@ fn veto_fallback(
     model_id: &str,
     candidates: &[Arc<dyn Worker>],
     info: &mut SelectWorkerInfo<'_>,
-    mode: FallbackMode<'_>,
+    fallback: Fallback<'_>,
 ) -> Result<Arc<dyn Worker>, Miss> {
     use overload::VetoOutcome;
     let outcome = overload::evaluate_veto_miss(
@@ -1363,10 +1398,20 @@ fn veto_fallback(
         STAGE_SELECTION,
         registry.overload_shed_enabled(),
         info.overload_lifted,
-        matches!(mode, FallbackMode::Resolve { .. }),
+        matches!(
+            fallback.mode,
+            FallbackMode::Resolve { .. } | FallbackMode::Targeted(_)
+        ),
+        fallback.read,
     );
-    let selected = match (outcome, mode) {
+    let selected = match (outcome, fallback.mode) {
         (VetoOutcome::Steered(w), _) => w,
+        (VetoOutcome::AvailableNow(picked, _), FallbackMode::Targeted(targeted)) => {
+            match picked.into_iter().find(|w| Arc::ptr_eq(w, targeted)) {
+                Some(worker) => worker,
+                None => return Err(Miss::TargetDeclined),
+            }
+        }
         (VetoOutcome::AvailableNow(mut picked, any_unvetoed), FallbackMode::Resolve { tried }) => {
             let keeps_target = strict_target(policy.as_ref(), info.headers);
             if !tried.is_empty() && !keeps_target {
@@ -1395,9 +1440,7 @@ fn veto_fallback(
         }
         (VetoOutcome::AllOverloaded, _) => return Err(Miss::AllOverloaded),
         (VetoOutcome::AvailableNow(..), FallbackMode::Retry) => return Err(Miss::AvailableNow),
-        (VetoOutcome::Unavailable, _) | (VetoOutcome::AvailableNow(..), FallbackMode::Declined) => {
-            return Err(Miss::Declined);
-        }
+        (VetoOutcome::Unavailable, _) => return Err(Miss::Declined),
     };
     Metrics::record_worker_selection(
         metrics_labels::WORKER_REGULAR,
@@ -1742,14 +1785,11 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
             };
             match (put_out, polled) {
                 (Poll::Ready(put_out), _) => {
-                    let word = put_out.refusal();
-                    let answer = word.and_then(|word| refusal_answer(word, None));
-                    let answer = answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)));
-                    Poll::Ready(Watched::from_answer(answer))
+                    Poll::Ready(Watched::from_answer(preemption_answer(put_out)))
                 }
                 (Poll::Pending, Poll::Ready(mut ended)) => {
                     if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
-                        BodyDuties::hand(answer, |duties| duties.placed = Some(wait));
+                        attach_preemptible(answer, wait);
                     }
                     Poll::Ready(ended)
                 }
@@ -1764,6 +1804,39 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
     }
 
     PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work })
+}
+
+pub(crate) fn preemption_answer(put_out: Unplaced) -> Response {
+    let word = put_out.refusal();
+    let answer = word.and_then(|word| refusal_answer(word, None));
+    answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN)))
+}
+
+pub(crate) fn take_preemptible() -> Option<Preemptible> {
+    PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten()
+}
+
+pub(crate) fn restore_preemptible(wait: Preemptible) -> Result<(), Preemptible> {
+    let mut slot = Some(wait);
+    let _ = PUT_OUT.try_with(|(closed, kept)| {
+        closed.set(true);
+        kept.set(slot.take());
+    });
+    slot.map_or(Ok(()), Err)
+}
+
+pub(crate) fn attach_preemptible(answer: &mut Response, wait: Preemptible) {
+    BodyDuties::hand(answer, |duties| duties.placed = Some(wait));
+}
+
+pub(crate) fn poll_preemptible(
+    wait: &Preemptible,
+    cx: &mut std::task::Context<'_>,
+) -> Option<Response> {
+    match std::pin::pin!(wait.preempted()).poll(cx) {
+        std::task::Poll::Ready(put_out) => Some(preemption_answer(put_out)),
+        std::task::Poll::Pending => None,
+    }
 }
 
 /// Called ahead of work no later ask takes back. `false` where an arrival put the request out

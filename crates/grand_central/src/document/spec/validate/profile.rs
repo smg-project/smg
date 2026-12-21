@@ -935,7 +935,7 @@ pub(super) fn accounting_of(profile: &ProfileSpec) -> u32 {
 
 type BuiltProfile = (Profile, bool, Option<Arc<DispatchCredit>>);
 
-/// The build reads only block size, boundaries, block-hash bound and report age limit, no header;
+/// The build reads only block size, boundaries and block-hash bound, no header;
 /// `AppliedSpec::keep_from` relies on that.
 pub(super) fn check_profile(
     name: &str,

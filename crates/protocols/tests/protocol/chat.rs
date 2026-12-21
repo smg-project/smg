@@ -1,5 +1,6 @@
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage},
+    common::{FunctionCallResponse, ToolCall},
     profile::ProviderProfile,
     validated::Normalizable,
 };
@@ -421,4 +422,580 @@ fn deprecated_tool_fields_normalize_as_their_replacements_under_every_profile() 
             }
         }
     }
+}
+
+/// A function declared with both an empty name and non-object parameters is
+/// refused for its empty name first; once named, the parameters rule refuses
+/// the non-object schema, and an object schema passes.
+#[test]
+fn an_unnamed_function_is_refused_for_its_name_before_its_parameters() {
+    let tool = |name: &str, parameters: Value| json!({"type": "function", "function": {"name": name, "parameters": parameters}});
+    let valid_params = json!({"type": "object", "properties": {}});
+    for (tools, at) in [
+        (json!([tool("", json!("not-an-object"))]), 0),
+        (
+            json!([
+                tool("f", valid_params.clone()),
+                tool("", json!("not-an-object"))
+            ]),
+            1,
+        ),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools
+        }))
+        .unwrap();
+        let errors = req.validate().unwrap_err();
+        let error = &errors.field_errors()["__all__"][0];
+        let field = format!("tools[{at}].function.name");
+        assert_eq!(error.code, "empty_string", "{field}");
+        assert_eq!(error.params["field"], field.as_str(), "{field}");
+        assert_eq!(
+            error.message.as_deref(),
+            Some(
+                format!(
+                    "Invalid '{field}': empty string. Expected a string with minimum length 1, \
+                     but got an empty string instead."
+                )
+                .as_str()
+            ),
+            "{field}"
+        );
+    }
+
+    let named_bad_params: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool("f", json!("not-an-object"))]
+    }))
+    .unwrap();
+    let errors = named_bad_params.validate().unwrap_err();
+    let error = &errors.field_errors()["__all__"][0];
+    assert_eq!(error.code, "invalid_type");
+    assert_eq!(error.params["field"], "tools[0].function.parameters");
+
+    let valid: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [tool("f", valid_params)]
+    }))
+    .unwrap();
+    assert!(valid.validate().is_ok());
+}
+
+#[test]
+fn tool_call_and_function_call_response_custom_deserialize_cover_all_fields_and_errors() {
+    let reordered = r#"{
+        "function": {"arguments": {"z": 1, "a": 2}, "name": "get_weather", "extra_fn": [1, 2]},
+        "type": "function",
+        "extra_tc": {"ignored": true},
+        "id": "call_1"
+    }"#;
+    let call: ToolCall = serde_json::from_str(reordered).expect("reordered tool call parses");
+    assert_eq!(call.id, "call_1");
+    assert_eq!(call.tool_type, "function");
+    assert_eq!(call.function.name, "get_weather");
+    assert_eq!(call.function.arguments.as_deref(), Some(r#"{"z":1,"a":2}"#));
+
+    let from_val: ToolCall =
+        serde_json::from_value(serde_json::from_str::<Value>(reordered).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_string(&from_val).unwrap(),
+        serde_json::to_string(&call).unwrap()
+    );
+
+    let big_obj = (0..20)
+        .map(|i| format!(r#""k{i}":{i}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let big_body = format!(r#"{{"name":"big","arguments":{{{big_obj},"k0":99,"k19":199}}}}"#);
+    let big: FunctionCallResponse = serde_json::from_str(&big_body).unwrap();
+    let expected_big = format!(
+        "{{{}}}",
+        (0..20)
+            .map(|i| format!(
+                r#""k{i}":{}"#,
+                if i == 0 {
+                    99
+                } else if i == 19 {
+                    199
+                } else {
+                    i
+                }
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(big.arguments.as_deref(), Some(expected_big.as_str()));
+
+    let escaped: ToolCall = serde_json::from_str(
+        r#"{"\u0069d":"c2","\u0074ype":"function","fun\u0063tion":{"\u006eame":"f","ar\u0067uments":"{\"k\":\"v\"}"}}"#,
+    )
+    .expect("escaped keys parse");
+    assert_eq!(escaped.id, "c2");
+    assert_eq!(escaped.function.name, "f");
+    assert_eq!(escaped.function.arguments.as_deref(), Some(r#"{"k":"v"}"#));
+
+    let seq_fcr: FunctionCallResponse = serde_json::from_str(r#"["f"]"#).unwrap();
+    assert_eq!(seq_fcr.name, "f");
+    assert_eq!(seq_fcr.arguments, None);
+    let seq_tc: ToolCall =
+        serde_json::from_str(r#"["c3","function",{"name":"f","arguments":{"z":1,"a":2}}]"#)
+            .unwrap();
+    assert_eq!(seq_tc.id, "c3");
+    assert_eq!(seq_tc.tool_type, "function");
+    assert_eq!(
+        seq_tc.function.arguments.as_deref(),
+        Some(r#"{"z":1,"a":2}"#)
+    );
+
+    for (body, expected) in [
+        ("{}", "missing field `name`"),
+        (r#"{"arguments":"{}"}"#, "missing field `name`"),
+        ("[]", "struct FunctionCallResponse with 2 elements"),
+        (r#"{"name":"a","name":"b"}"#, "duplicate field `name`"),
+        (
+            r#"{"name":"a","arguments":null,"arguments":"{}"}"#,
+            "duplicate field `arguments`",
+        ),
+        (
+            r#"{"name":"a","arguments":"{}","arguments":null}"#,
+            "duplicate field `arguments`",
+        ),
+        (
+            r#"{"name":"a","arguments":null,"arguments":null}"#,
+            "duplicate field `arguments`",
+        ),
+        (
+            r#"{"name":"a","arguments":[1,2]}"#,
+            "expected a JSON string or an object",
+        ),
+        (
+            r#"{"name":"a","arguments":["\uD800"]}"#,
+            "unexpected end of hex escape",
+        ),
+        (
+            r#"{"name":"a","arguments":true}"#,
+            "expected a JSON string or an object",
+        ),
+        (
+            r#"{"name":"a","arguments":-7}"#,
+            "invalid type: a number, expected a JSON string or an object",
+        ),
+        (
+            r#"{"name":"a","arguments":1.5}"#,
+            "invalid type: a number, expected a JSON string or an object",
+        ),
+    ] {
+        let err = serde_json::from_str::<FunctionCallResponse>(body)
+            .expect_err(body)
+            .to_string();
+        assert!(err.contains(expected), "{body}: {err}");
+    }
+
+    for (body, expected) in [
+        ("{}", "missing field `id`"),
+        (r#"{"id":"c1"}"#, "missing field `type`"),
+        (
+            r#"{"id":"c1","type":"function"}"#,
+            "missing field `function`",
+        ),
+        (r#"["c1","function"]"#, "struct ToolCall with 3 elements"),
+        (
+            r#"{"id":"c1","id":"c2","type":"function","function":{"name":"f"}}"#,
+            "duplicate field `id`",
+        ),
+        (
+            r#"{"id":"c1","type":"a","type":"b","function":{"name":"f"}}"#,
+            "duplicate field `type`",
+        ),
+        (
+            r#"{"id":"c1","type":"function","function":{"name":"f"},"function":{"name":"g"}}"#,
+            "duplicate field `function`",
+        ),
+    ] {
+        let err = serde_json::from_str::<ToolCall>(body)
+            .expect_err(body)
+            .to_string();
+        assert!(err.contains(expected), "{body}: {err}");
+    }
+
+    let strict_surrogate = r#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}","bad":"\uD800"}}]}]}"#;
+    let err = serde_json::from_str::<ChatCompletionRequest>(strict_surrogate)
+        .expect_err("lone surrogate in ignored tool_call field must fail")
+        .to_string();
+    assert!(err.contains("unexpected end of hex escape"), "{err}");
+}
+
+#[test]
+fn validate_tool_choice_fast_path_and_non_trivial_choices_hold() {
+    for body in [
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tool_choice": "auto"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tool_choice": "none"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [], "tool_choice": "auto"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "auto"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "required"}),
+        json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": {"type": "function", "function": {"name": "f"}}}),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(req.validate().is_ok(), "{body}");
+    }
+
+    for (body, code) in [
+        (
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}),
+            "tool_choice_requires_tools",
+        ),
+        (
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [], "tool_choice": "required"}),
+            "tool_choice_requires_tools",
+        ),
+        (
+            json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": {"type": "function", "function": {"name": "missing"}}}),
+            "tool_choice_function_not_found",
+        ),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        let errs = req.validate().expect_err("invalid tool_choice refused");
+        assert!(
+            errs.field_errors()
+                .values()
+                .flat_map(|v| v.iter())
+                .any(|e| e.code == code),
+            "{body}: {errs:?}"
+        );
+    }
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn chat_tool_call_arguments_and_tool_choice_preserve_validated_json_envelopes() {
+    use axum::{
+        body::{to_bytes, Body},
+        extract::FromRequest,
+        http::{Request, StatusCode},
+    };
+    use openai_protocol::validated::ValidatedJson;
+
+    async fn extract_err(body: &'static str) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = ValidatedJson::<ChatCompletionRequest>::from_request(req, &())
+            .await
+            .err()
+            .expect("request should be refused");
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    let (status, err) = extract_err(
+        r#"{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":[1,2]}}]}]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "invalid_type");
+
+    let (status, err) = extract_err(
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "tool_choice_requires_tools");
+}
+
+/// Custom `Deserialize` for `ChatCompletionRequest` reads all 52 known fields,
+/// wire defaults, explicit nulls, escaped keys, and unknown keys in `other`
+/// while preserving missing-field, duplicate-field, and non-map refusals.
+#[test]
+fn chat_completion_request_deserialize_covers_all_fields_defaults_and_refusals() {
+    // Minimal request gets exact wire defaults (true for the three reasoning/special-token bools).
+    let minimal: ChatCompletionRequest =
+        serde_json::from_str(r#"{"\u006dodel":"m","messages":[{"role":"user","content":"hi"}]}"#)
+            .expect("escaped known key deserializes");
+    assert_eq!(minimal.model, "m");
+    assert_eq!(minimal.messages.len(), 1);
+    assert!(!minimal.logprobs);
+    assert!(!minimal.stream);
+    assert!(!minimal.no_stop_trim);
+    assert!(!minimal.ignore_eos);
+    assert!(!minimal.continue_final_message);
+    assert!(!minimal.return_hidden_states);
+    assert!(!minimal.return_prompt_text);
+    assert!(minimal.skip_special_tokens);
+    assert!(minimal.separate_reasoning);
+    assert!(minimal.stream_reasoning);
+    assert!(minimal.other.is_empty());
+
+    // Explicit `null` on all null-defaulted bools and `reasoning_effort` maps to wire defaults.
+    let nulled: ChatCompletionRequest = serde_json::from_str(
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],
+            "logprobs":null,"stream":null,"no_stop_trim":null,"ignore_eos":null,
+            "continue_final_message":null,"return_hidden_states":null,"return_prompt_text":null,
+            "skip_special_tokens":null,"separate_reasoning":null,"stream_reasoning":null,
+            "reasoning_effort":null,"temperature":null}"#,
+    )
+    .expect("explicit nulls map to wire defaults");
+    assert!(!nulled.logprobs && !nulled.stream && !nulled.no_stop_trim && !nulled.ignore_eos);
+    assert!(
+        !nulled.continue_final_message
+            && !nulled.return_hidden_states
+            && !nulled.return_prompt_text
+    );
+    assert!(nulled.skip_special_tokens && nulled.separate_reasoning && nulled.stream_reasoning);
+    assert_eq!(nulled.reasoning_effort, None);
+    assert_eq!(nulled.temperature, None);
+
+    // Every one of the 52 known fields plus unknown keys in `other` round-trips across
+    // `from_str`, `from_slice`, and `from_value`.
+    let full_text = r#"{
+        "messages": [{"role": "user", "content": "hi"}],
+        "model": "m",
+        "frequency_penalty": 0.5,
+        "function_call": "auto",
+        "functions": [{"name": "f", "parameters": {"type": "object"}}],
+        "logit_bias": {"1": 2.0},
+        "logprobs": true,
+        "max_tokens": 16,
+        "max_completion_tokens": 32,
+        "metadata": {"k": "v"},
+        "modalities": ["text"],
+        "return_audio": true,
+        "n": 2,
+        "parallel_tool_calls": false,
+        "presence_penalty": -0.25,
+        "prompt_cache_key": "pk",
+        "reasoning_effort": 3,
+        "thinking": {"type": "enabled", "effort": "high"},
+        "response_format": {"type": "json_object"},
+        "safety_identifier": "sid",
+        "seed": 42,
+        "service_tier": "auto",
+        "stop": ["END"],
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "temperature": 0.75,
+        "tool_choice": "auto",
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "top_logprobs": 3,
+        "top_p": 0.9,
+        "verbosity": "low",
+        "top_k": 40,
+        "min_p": 0.05,
+        "min_tokens": 1,
+        "repetition_penalty": 1.1,
+        "regex": "[a-z]+",
+        "ebnf": "root ::= \"a\"",
+        "stop_token_ids": [1, 2],
+        "no_stop_trim": true,
+        "ignore_eos": true,
+        "continue_final_message": true,
+        "add_generation_prompt": false,
+        "skip_special_tokens": false,
+        "lora_path": "adapter",
+        "session_params": {"id": "s1"},
+        "separate_reasoning": false,
+        "stream_reasoning": false,
+        "chat_template_kwargs": {"enable_thinking": true},
+        "return_hidden_states": true,
+        "return_prompt_text": true,
+        "sampling_seed": 99,
+        "rid": "req_1",
+        "ext_first": {"nested": [1, 2]},
+        "ext_second": "tail"
+    }"#;
+    let full: Value = serde_json::from_str(full_text).unwrap();
+    let from_str: ChatCompletionRequest = serde_json::from_str(full_text).unwrap();
+    let from_slice: ChatCompletionRequest = serde_json::from_slice(full_text.as_bytes()).unwrap();
+    let from_value: ChatCompletionRequest = serde_json::from_value(full.clone()).unwrap();
+    let ser_str = serde_json::to_value(&from_str).unwrap();
+    assert_eq!(ser_str, serde_json::to_value(&from_slice).unwrap());
+    assert_eq!(ser_str, serde_json::to_value(&from_value).unwrap());
+    // Independently assert every one of the 52 known fields and 2 unknown keys survived
+    // deserialization against the raw input JSON (accounting for `reasoning_effort: 3 -> "3"`).
+    let ser_obj = ser_str
+        .as_object()
+        .expect("serialized request is an object");
+    for (key, expected) in full.as_object().expect("input is an object") {
+        let actual = ser_obj
+            .get(key)
+            .unwrap_or_else(|| panic!("field `{key}` dropped during deserialization"));
+        if key == "reasoning_effort" {
+            assert_eq!(actual, &json!("3"), "field `{key}`");
+        } else if let (Some(a), Some(e)) = (actual.as_f64(), expected.as_f64()) {
+            assert_eq!(a as f32, e as f32, "field `{key}`");
+        } else {
+            assert_eq!(actual, expected, "field `{key}`");
+        }
+    }
+    assert_eq!(
+        from_str.modalities.as_deref(),
+        Some(&["text".to_string()][..])
+    );
+    assert_eq!(from_str.reasoning_effort.as_deref(), Some("3"));
+    assert!(
+        !from_str.skip_special_tokens && !from_str.separate_reasoning && !from_str.stream_reasoning
+    );
+    assert_eq!(
+        from_str
+            .other
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["ext_first", "ext_second"]
+    );
+
+    // Duplicate unknown keys keep the last value while preserving insertion (not sorted) order.
+    let dup_unknown: ChatCompletionRequest = serde_json::from_str(
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"z":1,"a":2,"z":3}"#,
+    )
+    .expect("duplicate unknown keys keep last value");
+    assert_eq!(
+        dup_unknown
+            .other
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["z", "a"]
+    );
+    assert_eq!(dup_unknown.other["z"], json!(3));
+
+    // Optional key before `messages` and `model` exercises the second loop's required-field arms.
+    let opt_first: ChatCompletionRequest = serde_json::from_str(
+        r#"{"stream":true,"messages":[{"role":"user","content":"hi"}],"model":"m"}"#,
+    )
+    .expect("optional key before required fields parses");
+    assert!(opt_first.stream);
+    assert_eq!(opt_first.model, "m");
+    assert_eq!(opt_first.messages.len(), 1);
+
+    // Duplicate known keys (including null-then-value, bools, and required keys after optional
+    // keys in the second loop) are refused.
+    for (body, field) in [
+        (r#"{"model":"a","model":"b","messages":[]}"#, "model"),
+        (r#"{"model":"a","messages":[],"messages":[]}"#, "messages"),
+        (
+            r#"{"model":"a","messages":[],"temperature":null,"temperature":0.5}"#,
+            "temperature",
+        ),
+        (
+            r#"{"model":"a","messages":[],"logprobs":false,"logprobs":true}"#,
+            "logprobs",
+        ),
+        (
+            r#"{"temperature":1,"model":"a","messages":[],"messages":[]}"#,
+            "messages",
+        ),
+        (
+            r#"{"temperature":1,"model":"a","model":"b","messages":[]}"#,
+            "model",
+        ),
+    ] {
+        let err = serde_json::from_str::<ChatCompletionRequest>(body)
+            .expect_err("duplicate known key must fail")
+            .to_string();
+        assert!(
+            err.contains(&format!("duplicate field `{field}`")),
+            "{body}: {err}"
+        );
+    }
+
+    // Missing required fields check `messages` before `model` in both loops, and non-maps name
+    // the struct.
+    assert!(serde_json::from_str::<ChatCompletionRequest>("{}")
+        .unwrap_err()
+        .to_string()
+        .contains("missing field `messages`"));
+    assert!(
+        serde_json::from_str::<ChatCompletionRequest>(r#"{"messages":[]}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("missing field `model`")
+    );
+    assert!(
+        serde_json::from_str::<ChatCompletionRequest>(r#"{"temperature":1,"messages":[]}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("missing field `model`")
+    );
+    assert!(
+        serde_json::from_str::<ChatCompletionRequest>(r#"{"temperature":1,"model":"m"}"#)
+            .unwrap_err()
+            .to_string()
+            .contains("missing field `messages`")
+    );
+    for bad in ["[]", "\"text\"", "123", "null"] {
+        let err = serde_json::from_str::<ChatCompletionRequest>(bad)
+            .expect_err("non-map must fail")
+            .to_string();
+        assert!(
+            err.contains("expected struct ChatCompletionRequest"),
+            "{bad}: {err}"
+        );
+    }
+
+    // Invalid `reasoning_effort` keeps exact custom error wording.
+    assert!(serde_json::from_str::<ChatCompletionRequest>(
+        r#"{"model":"m","messages":[],"reasoning_effort":true}"#
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("reasoning_effort must be a string, number, or null"));
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn chat_completion_request_entry_check_preserves_refusal_paths() {
+    use axum::{
+        body::{to_bytes, Body},
+        extract::FromRequest,
+        http::{Request, StatusCode},
+    };
+    use openai_protocol::validated::ValidatedJson;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let reject = |body: &'static str| -> Value {
+        let req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("request");
+        let resp = rt
+            .block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+                req,
+                &(),
+            ))
+            .err()
+            .expect("must refuse");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = rt.block_on(to_bytes(resp.into_body(), usize::MAX)).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+
+    let bad_temp =
+        reject(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":"hot"}"#);
+    assert_eq!(bad_temp["error"]["code"], "invalid_type");
+    assert_eq!(bad_temp["error"]["param"], "temperature");
+
+    let bad_meta =
+        reject(r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"metadata":{"k":5}}"#);
+    assert_eq!(bad_meta["error"]["code"], "invalid_type");
+    assert_eq!(bad_meta["error"]["param"], "metadata.k");
+
+    let bad_effort = reject(
+        r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"reasoning_effort":true}"#,
+    );
+    assert_eq!(bad_effort["error"]["code"], "json_parse_error");
+    assert_eq!(bad_effort["error"]["param"], "reasoning_effort");
+
+    let missing_model = reject(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+    assert_eq!(missing_model["error"]["code"], "missing_required_parameter");
+    assert_eq!(missing_model["error"]["param"], "model");
 }

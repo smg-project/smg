@@ -32,7 +32,8 @@ use smg_worker::{
 
 const MODEL: &str = "served-model";
 
-const SCRAPE_LIMITS: [(usize, usize); 3] = [(8, 537), (64, 2_927), (512, 21_410)];
+/// Workers, and the most allocation calls one scrape may make: far below one call a series.
+const SCRAPE_LIMITS: [(usize, usize); 3] = [(8, 225), (64, 325), (512, 450)];
 
 // Match the apply and lag buckets in the gateway's `start_prometheus`.
 const KV_EVENT_APPLY_BUCKETS: &[f64] = &[

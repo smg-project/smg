@@ -542,12 +542,23 @@ impl WorkerModels {
         }
     }
 
-    /// Find a model by ID (checks aliases via `ModelCard::matches`).
+    /// Find a model by ID, preferring an exact canonical ID match over aliases.
     pub fn find(&self, id: &str) -> Option<&ModelCard> {
         match self {
             Self::Wildcard => None,
             Self::Single(card) => card.matches(id).then_some(card.as_ref()),
-            Self::Multi(cards) => cards.iter().find(|m| m.matches(id)),
+            Self::Multi(cards) => {
+                let mut alias_match = None;
+                for card in cards {
+                    if card.id == id {
+                        return Some(card);
+                    }
+                    if alias_match.is_none() && card.aliases.iter().any(|a| a == id) {
+                        alias_match = Some(card);
+                    }
+                }
+                alias_match
+            }
         }
     }
 
@@ -1188,6 +1199,18 @@ pub trait GrpcSendPolicy: Send + Sync {
     fn check(&self) -> Result<(), &'static str>;
 }
 
+/// Source attached to a `tonic::Status` when a [`GrpcSendPolicy`] refuses a call before send.
+#[derive(Debug, Clone, Copy)]
+pub struct GrpcPolicyRefusal(pub &'static str);
+
+impl std::fmt::Display for GrpcPolicyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for GrpcPolicyRefusal {}
+
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
 #[derive(Clone, Default)]
 #[non_exhaustive]
@@ -1709,7 +1732,7 @@ pub struct FlushCacheResult {
     pub failed: Vec<(String, String)>,
     pub total_workers: usize,
     pub http_workers: usize,
-    /// gRPC workers, and direct-ZMQ engines whose wire carries the flush.
+    /// gRPC workers, and direct-ZMQ workers that were not skipped (including ones whose connection failed).
     #[serde(default)]
     pub grpc_workers: usize,
     /// Workers skipped because their transport has no cache-flush RPC
@@ -1746,7 +1769,9 @@ pub struct ProfileOptions {
 /// Result from profile start/stop operations across workers
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ProfileResult {
+    /// Workers whose profiling operation succeeded, named by `redacted_url()` (display string, not a registry key).
     pub successful: Vec<String>,
+    /// Workers whose profiling operation failed, as `(redacted_url, error)` pairs (display string, not a registry key).
     pub failed: Vec<(String, String)>,
     pub total_workers: usize,
     pub message: String,
@@ -2127,6 +2152,13 @@ pub trait LoadRecord {
     fn dp_rank_count(&self) -> Option<u32> {
         None
     }
+
+    /// Bitmask of managed global DP ranks (`0 <= r < 64`) of the sender when
+    /// the record states it (`dp_rank_mask`), or `None` when the sender predates
+    /// the field or manages any rank past 63.
+    fn managed_rank_mask(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2350,23 +2382,26 @@ impl WorkerLoadResponse {
         self.sum_active_kv_tokens()
     }
 
-    /// Active KV comparable at a single decode worker's configured drain rate.
-    /// Grouped and pinned ranks may share capacity. TokenSpeed measures allocator
-    /// blocks whose token equivalents depend on packing and state reservations.
+    /// Active KV comparable at one decode rank's configured drain rate. Grouped
+    /// multi-rank workers aggregate ranks behind one endpoint; TokenSpeed uses
+    /// allocator blocks whose token equivalents depend on packing.
     ///
-    /// Returns `None` for those workers, unverified or incomplete reports,
-    /// excluded ranks, negative running counts, missing capacity and ratios
-    /// outside [0, 1] or non-finite. Native HTTP polls lack verified coverage
-    /// and metrics scrapes lack capacity. A push needs verified rank coverage.
-    /// Legacy usage must agree with running work. Both zero means `Some(0)`.
-    /// Explicit active usage can measure zero or a transfer before decode.
+    /// Returns `None` for those workers, mismatched [`WorkerSpec::dp_rank`],
+    /// unverified or incomplete reports, excluded ranks, negative running
+    /// counts, missing capacity, and non-finite or out-of-range ratios. Native
+    /// HTTP polls lack verified coverage and metrics scrapes lack capacity. Legacy
+    /// usage must agree with running work (`0.0` when idle gives `Some(0)`);
+    /// explicit active usage can measure zero or a transfer before decode.
     pub fn decode_active_kv_tokens(&self, spec: &WorkerSpec) -> Option<u32> {
         let [rank] = self.loads.as_slice() else {
             return None;
         };
+        let rank_matches = match spec.dp_rank {
+            Some(expected) => usize::try_from(rank.dp_rank) == Ok(expected),
+            None => spec.dp_size.unwrap_or(1) == 1,
+        };
         if spec.runtime_type == RuntimeType::TokenSpeed
-            || spec.dp_rank.is_some()
-            || spec.dp_size.unwrap_or(1) != 1
+            || !rank_matches
             || rank.verdict_excluded
             || rank.num_running_reqs < 0
         {
@@ -3583,10 +3618,81 @@ mod active_kv_and_rank_coverage_tests {
         assert_eq!(load.decode_active_kv_tokens(&spec), None);
         spec.runtime_type = RuntimeType::Vllm;
         spec.dp_rank = Some(0);
+        spec.dp_size = Some(4);
+        assert_eq!(load.decode_active_kv_tokens(&spec), Some(75_000));
+        spec.dp_rank = Some(1);
         assert_eq!(load.decode_active_kv_tokens(&spec), None);
         spec.dp_rank = None;
         spec.dp_size = Some(2);
         assert_eq!(load.decode_active_kv_tokens(&spec), None);
+    }
+
+    #[test]
+    fn decode_active_kv_measures_pinned_dp_ranks_and_rejects_mismatches() {
+        let whole = WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: vec![
+                rank(0, 128_000, 83_200, 0.70, Some(0.65)),
+                rank(1, 128_000, 3_840, 0.20, Some(0.03)),
+                rank(2, 128_000, 32_000, 0.40, Some(0.25)),
+                rank(3, 128_000, 0, 0.10, Some(0.0)),
+            ],
+            ..Default::default()
+        };
+        let expected = [83_200, 3_840, 32_000, 0];
+        for (dp_rank, tokens) in expected.into_iter().enumerate() {
+            let mut spec = WorkerSpec::new(format!("grpc://decode:50051@{dp_rank}"));
+            spec.dp_rank = Some(dp_rank);
+            spec.dp_size = Some(4);
+            let projected = whole.clone().for_dp_rank(Some(dp_rank)).unwrap();
+            assert_eq!(projected.decode_active_kv_tokens(&spec), Some(tokens));
+            // An unprojected multi-rank response stays rejected even for a pinned worker.
+            assert_eq!(whole.decode_active_kv_tokens(&spec), None);
+        }
+
+        // Global rank IDs beyond local dp_size (e.g. multi-frontend vLLM) still match by rank.
+        let mut global_spec = WorkerSpec::new("grpc://decode:50051@2");
+        global_spec.runtime_type = RuntimeType::Vllm;
+        global_spec.dp_rank = Some(2);
+        global_spec.dp_size = Some(2);
+        let projected_rank2 = whole.clone().for_dp_rank(Some(2)).unwrap();
+        assert_eq!(
+            projected_rank2.decode_active_kv_tokens(&global_spec),
+            Some(32_000)
+        );
+
+        // Wrong rank, unprojected dp_rank_count, placeholder, unverified, excluded, fleet rollup,
+        // and TokenSpeed all stay rejected on pinned DP workers.
+        let mut mismatch_spec = global_spec.clone();
+        mismatch_spec.dp_rank = Some(1);
+        assert_eq!(
+            projected_rank2.decode_active_kv_tokens(&mismatch_spec),
+            None
+        );
+
+        let mut wide_count = projected_rank2.clone();
+        wide_count.dp_rank_count = 4;
+        assert_eq!(wide_count.decode_active_kv_tokens(&global_spec), None);
+
+        let mut placeholder = projected_rank2.clone();
+        placeholder.loads[0].is_placeholder = true;
+        assert_eq!(placeholder.decode_active_kv_tokens(&global_spec), None);
+
+        let mut unverified = projected_rank2.clone();
+        unverified.dp_rank_count_unverified = true;
+        assert_eq!(unverified.decode_active_kv_tokens(&global_spec), None);
+
+        let mut excluded = projected_rank2.clone();
+        excluded.loads[0].verdict_excluded = true;
+        assert_eq!(excluded.decode_active_kv_tokens(&global_spec), None);
+
+        let mut rollup = projected_rank2.clone();
+        rollup.loads[0].worker = Some("grpc://downstream:50051".to_string());
+        assert_eq!(rollup.decode_active_kv_tokens(&global_spec), None);
+
+        let mut tokenspeed = global_spec;
+        tokenspeed.runtime_type = RuntimeType::TokenSpeed;
+        assert_eq!(projected_rank2.decode_active_kv_tokens(&tokenspeed), None);
     }
 
     fn rank(

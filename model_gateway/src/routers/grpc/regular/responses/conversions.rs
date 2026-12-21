@@ -89,10 +89,18 @@ impl ConversionError {
 ///   `top_k`, `min_p`, `repetition_penalty`) → their chat twins; the three the Responses
 ///   request keeps as plain values cross only when set
 /// - Response-specific fields (previous_response_id, conversation) are handled by router
+pub(crate) fn responses_to_chat_mapped(
+    req: &ResponsesRequest,
+    input_item_indices: &[Option<usize>],
+) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), ConversionError> {
+    responses_to_chat_with_tools_mapped(req, None, input_item_indices)
+}
+
+#[cfg(test)]
 pub(crate) fn responses_to_chat(
     req: &ResponsesRequest,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    responses_to_chat_with_tools(req, None)
+    responses_to_chat_mapped(req, &[]).map(|(request, _)| request)
 }
 
 /// Incremental parity requires each carry to start at a flush boundary (`!keeps_pending_results`)
@@ -101,6 +109,7 @@ pub(crate) fn responses_to_chat(
 #[derive(Default)]
 pub(super) struct FoldedInput {
     messages: Vec<ChatMessage>,
+    input_indices: Vec<Option<usize>>,
     items: usize,
     started: bool,
     /// The fold met no image: each turn hands its messages to the request and keeps nothing; a turn
@@ -111,32 +120,48 @@ pub(super) struct FoldedInput {
 impl FoldedInput {
     /// A request still held elsewhere is left to its holder, and the next turn folds from the
     /// start.
-    pub(super) fn take_back(&mut self, request: Arc<ChatCompletionRequest>) {
+    pub(super) fn take_back(
+        &mut self,
+        request: Arc<ChatCompletionRequest>,
+        input_indices: Arc<Vec<Option<usize>>>,
+    ) {
         if !self.lent {
             return;
         }
-        if let Some(request) = Arc::into_inner(request) {
+        if let (Some(request), Some(input_indices)) =
+            (Arc::into_inner(request), Arc::into_inner(input_indices))
+        {
             self.messages = request.messages;
+            self.input_indices = input_indices;
             self.started = true;
         }
     }
 }
 
-pub(super) fn responses_to_chat_in_tool_loop(
+pub(super) fn responses_to_chat_in_tool_loop_mapped(
     req: &ResponsesRequest,
     mcp_chat_tools: &[Tool],
     folded: &mut FoldedInput,
-) -> Result<ChatCompletionRequest, ConversionError> {
+    input_item_indices: &[Option<usize>],
+) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), ConversionError> {
     let ResponseInput::Items(items) = &req.input else {
-        return responses_to_chat_with_tools(req, Some(mcp_chat_tools));
+        return responses_to_chat_with_tools_mapped(req, Some(mcp_chat_tools), input_item_indices);
     };
     if !folded.started || items.len() < folded.items {
         folded.messages.clear();
+        folded.input_indices.clear();
         folded.items = 0;
         folded.started = true;
         push_instructions(&mut folded.messages, req);
+        folded.input_indices.resize(folded.messages.len(), None);
     }
-    if let Err(err) = fold_items(&mut folded.messages, &items[folded.items..]) {
+    if let Err(err) = fold_items(
+        &mut folded.messages,
+        &mut folded.input_indices,
+        &items[folded.items..],
+        folded.items,
+        input_item_indices,
+    ) {
         folded.started = false;
         return Err(err);
     }
@@ -145,9 +170,12 @@ pub(super) fn responses_to_chat_in_tool_loop(
         folded.lent = true;
         folded.started = false;
         let messages = std::mem::take(&mut folded.messages);
-        return chat_request_over(req, messages, Some(mcp_chat_tools));
+        let input_indices = std::mem::take(&mut folded.input_indices);
+        return chat_request_over(req, messages, Some(mcp_chat_tools))
+            .map(|request| (request, input_indices));
     }
     chat_request_over(req, folded.messages.clone(), Some(mcp_chat_tools))
+        .map(|request| (request, folded.input_indices.clone()))
 }
 
 /// Only an image part of a user message counts; other media or roles lend their messages as a loop
@@ -170,13 +198,16 @@ fn push_instructions(messages: &mut Vec<ChatMessage>, req: &ResponsesRequest) {
     }
 }
 
-fn responses_to_chat_with_tools(
+fn responses_to_chat_with_tools_mapped(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
-) -> Result<ChatCompletionRequest, ConversionError> {
+    input_item_indices: &[Option<usize>],
+) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), ConversionError> {
     let mut messages = Vec::new();
+    let mut input_indices = Vec::new();
 
     push_instructions(&mut messages, req);
+    input_indices.resize(messages.len(), None);
 
     match &req.input {
         ResponseInput::Text(text) => {
@@ -185,13 +216,20 @@ fn responses_to_chat_with_tools(
                 content: MessageContent::Text(text.clone()),
                 name: None,
             });
+            input_indices.push(None);
         }
         ResponseInput::Items(items) => {
-            fold_items(&mut messages, items)?;
+            fold_items(
+                &mut messages,
+                &mut input_indices,
+                items,
+                0,
+                input_item_indices,
+            )?;
         }
     }
 
-    chat_request_over(req, messages, mcp_chat_tools)
+    chat_request_over(req, messages, mcp_chat_tools).map(|request| (request, input_indices))
 }
 
 fn chat_request_over(
@@ -231,14 +269,39 @@ fn chat_request_over(
 /// current assistant turn; flush them before tool outputs or later turns.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
+    input_indices: &mut Vec<Option<usize>>,
     items: &[ResponseInputOutputItem],
+    start_index: usize,
+    input_item_indices: &[Option<usize>],
 ) -> Result<(), ConversionError> {
     let mut pending_results = Vec::new();
+    let mut pending_indices = Vec::new();
     let mut client_call_open = false;
-    for item in items {
-        push_item(messages, &mut pending_results, &mut client_call_open, item)?;
+    for (offset, item) in items.iter().enumerate() {
+        let input_index = input_item_indices
+            .get(start_index + offset)
+            .copied()
+            .flatten();
+        if !keeps_pending_results(item) {
+            let flushed = !pending_results.is_empty();
+            messages.append(&mut pending_results);
+            input_indices.append(&mut pending_indices);
+            if flushed || !continues_assistant_turn(item) {
+                client_call_open = false;
+            }
+        }
+        let inserted_front =
+            push_item(messages, &mut pending_results, &mut client_call_open, item)?;
+        if inserted_front {
+            input_indices.insert(0, input_index);
+        } else {
+            input_indices.resize(messages.len(), input_index);
+        }
+        pending_indices.resize(pending_results.len(), input_index);
     }
     messages.append(&mut pending_results);
+    input_indices.append(&mut pending_indices);
+    debug_assert_eq!(messages.len(), input_indices.len());
     Ok(())
 }
 
@@ -271,14 +334,7 @@ fn push_item(
     pending_results: &mut Vec<ChatMessage>,
     client_call_open: &mut bool,
     item: &ResponseInputOutputItem,
-) -> Result<(), ConversionError> {
-    if !keeps_pending_results(item) {
-        let flushed = !pending_results.is_empty();
-        messages.append(pending_results);
-        if flushed || !continues_assistant_turn(item) {
-            *client_call_open = false;
-        }
-    }
+) -> Result<bool, ConversionError> {
     match item {
         ResponseInputOutputItem::AdditionalTools { .. }
         | ResponseInputOutputItem::ToolSearchCall { .. }
@@ -297,17 +353,17 @@ fn push_item(
                 }
             })?;
             // User role: another agent's message must not gain system or developer authority.
-            push_role_message(messages, "user", MessageContent::Text(text))?;
+            return push_role_message(messages, "user", MessageContent::Text(text));
         }
         ResponseInputOutputItem::SimpleInputMessage { content, role, .. } => {
             let content = match content {
                 StringOrContentParts::String(s) => MessageContent::Text(s.clone()),
                 StringOrContentParts::Array(parts) => response_parts_to_message_content(parts)?,
             };
-            push_role_message(messages, role, content)?;
+            return push_role_message(messages, role, content);
         }
         ResponseInputOutputItem::Message { role, content, .. } => {
-            push_role_message(messages, role, response_parts_to_message_content(content)?)?;
+            return push_role_message(messages, role, response_parts_to_message_content(content)?);
         }
         ResponseInputOutputItem::FunctionToolCall {
             call_id,
@@ -453,10 +509,10 @@ fn push_item(
             ));
         }
     }
-    Ok(())
+    Ok(false)
 }
 
-fn unsupported(warning: Option<&'static str>) -> Result<(), ConversionError> {
+fn unsupported<T>(warning: Option<&'static str>) -> Result<T, ConversionError> {
     if let Some(warning) = warning {
         warn!(function = "responses_to_chat", "{warning}");
     }
@@ -656,10 +712,10 @@ fn push_role_message(
     messages: &mut Vec<ChatMessage>,
     role: &str,
     content: MessageContent,
-) -> Result<(), ConversionError> {
+) -> Result<bool, ConversionError> {
     if role != "developer" {
         push_chat_message(messages, role_to_chat_message(role, content));
-        return Ok(());
+        return Ok(false);
     }
     if let MessageContent::Parts(parts) = &content {
         if let Some(part) = parts.iter().find_map(unfoldable_part_name) {
@@ -677,6 +733,7 @@ fn push_role_message(
         }) => {
             existing.push_str("\n\nDeveloper instructions:\n");
             existing.push_str(&text);
+            return Ok(false);
         }
         _ => messages.insert(
             0,
@@ -687,7 +744,7 @@ fn push_role_message(
             },
         ),
     }
-    Ok(())
+    Ok(true)
 }
 
 fn unfoldable_part_name(part: &ContentPart) -> Option<&'static str> {
