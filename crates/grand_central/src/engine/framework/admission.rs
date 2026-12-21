@@ -54,6 +54,7 @@ mod bands;
 pub(crate) mod booked;
 pub(crate) mod edges;
 pub(crate) mod put_out;
+mod table;
 mod worker;
 
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
@@ -586,7 +587,7 @@ pub(crate) struct LoadLimits {
     counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     takes_ends: bool,
-    /// One plus all listed workers per pool, including uncounted ones. Zero before first use.
+    /// Pool state: 0 before first use, 1 listed empty, 2 staffed; [`UNLISTED`] bit when dropped.
     members: [AtomicU32; POOLS],
     floor: u32,
     hold: Hold,
@@ -986,8 +987,7 @@ impl LoadLimits {
             }
             return;
         };
-        let stand = u32::try_from(stand).unwrap_or(u32::MAX);
-        members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
+        members.store(1 + u32::from(stand != 0), Relaxed);
     }
 }
 
@@ -1983,6 +1983,8 @@ struct Kept {
     latest: Option<Arc<LoadSnapshot>>,
     last_cursor: LoadCursor,
     known: Vec<Known>,
+    known_by_number: FxHashMap<u64, usize>,
+    known_by_model: Vec<FxHashMap<Box<str>, usize>>,
     workers: FxHashMap<Key, Held>,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
@@ -2097,7 +2099,8 @@ enum Update<'a> {
     Sweep,
 }
 
-type Senders = FxHashMap<Key, Arc<[Arc<Since>]>>;
+type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
+type ListedSet = table::PersistentMap<WorkerId, ()>;
 
 #[derive(Debug)]
 struct Admission {
@@ -2140,7 +2143,7 @@ pub(crate) struct Admitted {
     takes_ends: bool,
     reads_in_flight: bool,
     reads_window: bool,
-    listed: ArcSwap<FxHashSet<WorkerId>>,
+    listed: ArcSwap<ListedSet>,
     /// Publish additions before advancing this generation and both before reading send counts.
     /// A reader of the previous generation placed before entry. Removals leave it unchanged.
     listed_born: AtomicU64,
@@ -2253,12 +2256,12 @@ impl Admitted {
         if new.is_empty() {
             return;
         }
-        let mut next = FxHashSet::clone(&listed);
-        next.extend(new);
+        let mut next = ListedSet::clone(&listed);
+        new.into_iter().for_each(|id| next.insert(id, ()));
         self.relist(next);
     }
 
-    fn relist(&self, next: FxHashSet<WorkerId>) {
+    fn relist(&self, next: ListedSet) {
         self.listed.store(Arc::new(next));
         self.listed_born.fetch_add(1, SeqCst);
     }
@@ -2515,9 +2518,17 @@ impl Admitted {
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
         let of = self.admissions.get(admission)?;
         let mut kept = self.kept.lock();
-        let named = |known: &&Known| known.admission == admission && *known.model == *model;
-        if let Some(known) = kept.known.iter().find(named) {
-            return Some(Arc::clone(&known.load_limits));
+        if kept.known.len() <= 8 {
+            let named = |known: &&Known| known.admission == admission && *known.model == *model;
+            if let Some(known) = kept.known.iter().find(named) {
+                return Some(Arc::clone(&known.load_limits));
+            }
+        } else if let Some(&idx) = kept
+            .known_by_model
+            .get(admission)
+            .and_then(|m| m.get(model))
+        {
+            return Some(Arc::clone(&kept.known[idx].load_limits));
         }
         let counts = of.counts.load_full();
         let made = |own: &Weak<LoadLimits>| {
@@ -2543,6 +2554,11 @@ impl Admitted {
         if of.hold.follows() {
             load_limits.share_among(of.part.load(Relaxed));
         }
+        let idx = kept.known.len();
+        kept.known_by_number.insert(load_limits.number(), idx);
+        let len = kept.known_by_model.len().max(admission + 1);
+        kept.known_by_model.resize_with(len, FxHashMap::default);
+        kept.known_by_model[admission].insert(model.into(), idx);
         kept.known.push(Known {
             admission,
             model: model.into(),
@@ -2569,15 +2585,13 @@ impl Admitted {
         let mut kept = self.kept.lock();
         let Kept {
             known,
+            known_by_number,
             workers: held,
             by_url,
             expiries,
             ..
         } = &mut *kept;
-        let Some(known) = known
-            .iter_mut()
-            .find(|known| Arc::ptr_eq(&known.load_limits, load_limits))
-        else {
+        let Some(&known_idx) = known_by_number.get(&load_limits.number()) else {
             return false;
         };
         let ranks = workers
@@ -2613,7 +2627,7 @@ impl Admitted {
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
         let listed = Arc::downgrade(workers);
-        let standing = &mut known.lists[pool];
+        let standing = &mut known[known_idx].lists[pool];
         if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
             standing.push((listed, keys));
         }
@@ -2628,7 +2642,7 @@ impl Admitted {
         let _kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
-        for members in self.senders.load().values() {
+        self.senders.load().for_each(&mut |_, members| {
             for since in &**members {
                 if !std::ptr::eq(&*since.load_limits, load_limits) {
                     continue;
@@ -2639,7 +2653,7 @@ impl Admitted {
                     reopened |= since.rejudged();
                 }
             }
-        }
+        });
         if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
             reopened = true;
         }
@@ -2777,10 +2791,12 @@ impl Admitted {
             latest,
             last_cursor,
             known,
+            known_by_number,
             workers,
             by_url,
             expiries,
             share_changed,
+            ..
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
@@ -2808,10 +2824,8 @@ impl Admitted {
                     known.load_limits.staff(pool, stand, unasked);
                 }
             }
-            let at_of = |load_limits: &Arc<LoadLimits>| {
-                let mut known = known.iter();
-                known.position(|known| Arc::ptr_eq(&known.load_limits, load_limits))
-            };
+            let at_of =
+                |load_limits: &Arc<LoadLimits>| known_by_number.get(&load_limits.number()).copied();
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
                 .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
@@ -2861,7 +2875,9 @@ impl Admitted {
             }
             let mut senders = Senders::default();
             for (key, held) in workers.iter() {
-                senders.extend(held.senders(*key));
+                held.senders(*key)
+                    .filter(|(k, _)| k == key || !workers.contains_key(k))
+                    .for_each(|(k, v)| senders.insert(k, v));
             }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining
@@ -3173,7 +3189,7 @@ impl Admitted {
                 let _kept = self.kept.lock();
                 let listed = self.listed.load_full();
                 if listed.contains(gone) {
-                    let mut left = FxHashSet::clone(&listed);
+                    let mut left = ListedSet::clone(&listed);
                     left.remove(gone);
                     self.listed.store(Arc::new(left));
                 }
@@ -3187,8 +3203,14 @@ impl Admitted {
                 let stays = |id: &WorkerId| sorted.binary_search(&id.0).is_ok();
                 let _kept = self.kept.lock();
                 let listed = self.listed.load_full();
-                if !listed.iter().all(stays) {
-                    let left: FxHashSet<WorkerId> = listed.iter().copied().filter(stays).collect();
+                let (mut left, mut changed) = (ListedSet::clone(&listed), false);
+                listed.for_each(&mut |id, &()| {
+                    if !stays(id) {
+                        left.remove(id);
+                        changed = true;
+                    }
+                });
+                if changed {
                     self.listed.store(Arc::new(left));
                 }
             }
@@ -3220,7 +3242,7 @@ impl Admitted {
         let stood = standing.listed.load_full();
         if !stood.is_empty() {
             let _kept = self.kept.lock();
-            self.relist(FxHashSet::clone(&stood));
+            self.relist(ListedSet::clone(&stood));
         }
     }
 

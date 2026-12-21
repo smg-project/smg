@@ -3185,3 +3185,148 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
         restates
     );
 }
+
+#[test]
+fn sweep_preserves_pinned_rank_sender_over_wide_binding() {
+    let mut admitted = Admitted::new(2);
+    for (idx, name) in [(0, "adm-a"), (1, "adm-b")] {
+        admitted.admit(
+            name,
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [idx],
+        );
+    }
+    let lim_a = admitted.load_limits(0, MODEL).expect("adm-a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("adm-b");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let mut live_lists = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..32 {
+        let url = format!("http://sweep-pin-{i}:8000");
+        let wide = ranked(&url, None, Some(4));
+        let pinned2 = ranked(&url, Some(2), None);
+        let id = worker_id(&*wide);
+        let l_wide: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wide)]);
+        let l_pin: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&pinned2)]);
+        admitted.staffed(&lim_a, 0, (&l_wide, &[id], None), None, &clock, now);
+        admitted.staffed(&lim_b, 0, (&l_pin, &[id], None), None, &clock, now);
+        live_lists.push((l_wide, l_pin));
+        ids.push(id);
+    }
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    for id in ids {
+        let member_b = admitted
+            .member_of(&lim_b, 0, (id, 2))
+            .expect("sweep must keep pinned rank 2 owner over wide binding");
+        assert!(admitted.member_of(&lim_a, 0, (id, 0)).is_some());
+        admitted.sent(
+            id,
+            2,
+            Part {
+                tokens: 1,
+                uncached: 0,
+            },
+        );
+        assert_eq!(member_b.load.sent.requests.load(Relaxed), 1);
+    }
+    drop(live_lists);
+}
+
+#[test]
+fn members_state_normalizes_to_empty_and_staffed() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "pool",
+        (i32::MIN, -1),
+        vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("pool");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    assert_eq!(limits.members[0].load(Relaxed), 0);
+    assert!(!limits.unstaffed());
+
+    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    admitted.staffed(&limits, 0, (&empty, &[], None), None, &clock, now);
+    assert_eq!(limits.members[0].load(Relaxed), 1);
+    assert!(limits.unstaffed());
+
+    let list_a: Arc<[Arc<dyn Worker>]> = (0..4)
+        .map(|i| ready_worker(&format!("http://mem-a-{i}:8000"), MODEL))
+        .collect();
+    let ids_a: Vec<_> = list_a.iter().map(|w| worker_id(&**w)).collect();
+    let list_b: Arc<[Arc<dyn Worker>]> = (0..2)
+        .map(|i| ready_worker(&format!("http://mem-b-{i}:8000"), MODEL))
+        .collect();
+    let ids_b: Vec<_> = list_b.iter().map(|w| worker_id(&**w)).collect();
+
+    admitted.staffed(&limits, 0, (&list_a, &*ids_a, None), None, &clock, now);
+    admitted.staffed(&limits, 0, (&list_b, &*ids_b, None), None, &clock, now);
+    let after_join = limits.members[0].load(Relaxed);
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    let after_sweep = limits.members[0].load(Relaxed);
+    assert_eq!(after_join, after_sweep);
+    assert_eq!(after_join, 2);
+    assert!(!limits.unstaffed());
+}
+
+#[test]
+fn load_limits_indexes_models_past_inline_scan_threshold() {
+    let mut admitted = Admitted::new(2);
+    for (idx, name) in [(0, "adm-a"), (1, "adm-b")] {
+        admitted.admit(
+            name,
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [idx],
+        );
+    }
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let mut created = Vec::new();
+    for adm in 0..2 {
+        for m in 0..6 {
+            let model = format!("indexed-model-{adm}-{m}");
+            let lim = admitted.load_limits(adm, &model).expect("load limits");
+            created.push((adm, model, lim));
+        }
+    }
+    assert_eq!(created.len(), 12);
+
+    let mut lists = Vec::new();
+    for (i, (adm, model, lim)) in created.iter().enumerate() {
+        let again = admitted.load_limits(*adm, model).expect("cached limits");
+        assert!(Arc::ptr_eq(lim, &again));
+        let worker = ready_worker(&format!("http://idx-w-{i}:8000"), model);
+        let id = worker_id(&*worker);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([worker]);
+        admitted.staffed(lim, 0, (&list, &[id], None), None, &clock, now);
+        lists.push((list, id));
+    }
+
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    for ((_, _, lim), (_, id)) in created.iter().zip(&lists) {
+        assert!(admitted.member_of(lim, 0, (*id, 0)).is_some());
+        assert_eq!(lim.members[0].load(Relaxed), 2);
+    }
+    {
+        let kept = admitted.kept.lock();
+        assert_eq!(kept.known_by_number.len(), 12);
+        for (adm, model, lim) in &created {
+            let idx = kept.known_by_number[&lim.number()];
+            assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
+            assert_eq!(kept.known_by_model[*adm][model.as_str()], idx);
+        }
+    }
+    drop(lists);
+}
