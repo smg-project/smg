@@ -2519,3 +2519,106 @@ async fn shared_events_slot_preserves_member_lifecycle_on_stop_and_kind_switch()
     assert_eq!(collector.slot_ids(ranks[2].url()).await.0, loads_slot);
     collector.stop().await;
 }
+
+#[traced_test]
+#[tokio::test]
+async fn restarting_a_shared_loads_rank_keeps_its_connection_and_first_record() {
+    #[derive(Default)]
+    struct LoadAndConnectSink {
+        connected: parking_lot::Mutex<Vec<usize>>,
+        records: parking_lot::Mutex<Vec<(usize, i32, u32)>>,
+    }
+
+    impl LoadAndConnectSink {
+        fn clear(&self) {
+            self.connected.lock().clear();
+            self.records.lock().clear();
+        }
+    }
+
+    impl PushedLoadSink for LoadAndConnectSink {
+        fn push_load(
+            self: Arc<Self>,
+            worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            record: &EngineLoad,
+            _received_at: Instant,
+        ) {
+            self.records
+                .lock()
+                .push((object(worker), dp_rank, record.running_requests));
+        }
+
+        fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+            self.connected.lock().push(object(worker));
+        }
+    }
+
+    let base = "grpc://shared-loads-restart:9000";
+    let engine = FedEngine::default();
+    let collector = new_collector();
+    let sink = Arc::new(LoadAndConnectSink::default());
+    collector.set_load_sink(&sink);
+    let ranks = [engine.rank(base, 0), engine.rank(base, 1)];
+    for worker in &ranks {
+        collector
+            .on_worker_added(worker, SubscriptionKind::Loads)
+            .await;
+    }
+    wait_until("initial shared loads stream opens", || {
+        engine.calls() == 1 && !sink.connected.lock().is_empty()
+    })
+    .await;
+    assert_eq!(reach(&collector, ranks[0].url()).await, objects(&ranks));
+    engine.send(1, 1);
+    wait_until("initial stream drains", || {
+        sink.records.lock().contains(&(object(&ranks[1]), 1, 1))
+    })
+    .await;
+
+    sink.clear();
+    engine.set_cached(&[(0, 77), (1, 88)]);
+    let mut restart =
+        std::pin::pin!(collector.restart_worker_stream(&ranks[0], SubscriptionKind::Loads));
+    {
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            std::future::Future::poll(restart.as_mut(), &mut cx).is_pending(),
+            "restart waits for the old shared loads task to exit"
+        );
+    }
+
+    wait_until(
+        "replacement stream connects and delivers cached sibling record",
+        || engine.calls() == 2 && sink.records.lock().contains(&(object(&ranks[1]), 1, 88)),
+    )
+    .await;
+    restart.await;
+
+    let connected = sink.connected.lock().clone();
+    assert!(
+        connected.contains(&object(&ranks[0])),
+        "restarting rank receives stream_connected from replacement stream: {connected:?}"
+    );
+    assert!(
+        connected.contains(&object(&ranks[1])),
+        "sibling rank receives stream_connected: {connected:?}"
+    );
+    let got = sink.records.lock().clone();
+    assert!(
+        got.contains(&(object(&ranks[0]), 0, 77)),
+        "restarting rank receives first cached record from replacement stream: {got:?}"
+    );
+    assert!(
+        got.contains(&(object(&ranks[1]), 1, 88)),
+        "sibling rank receives first cached record: {got:?}"
+    );
+    assert_eq!(reach(&collector, ranks[0].url()).await, objects(&ranks));
+    assert!(
+        !logs_contain("fresh snapshot"),
+        "loads-only restart must not log fresh snapshot"
+    );
+    assert!(logs_contain("Restarting KV event subscription"));
+    assert!(logs_contain("Loads"));
+    collector.stop().await;
+}

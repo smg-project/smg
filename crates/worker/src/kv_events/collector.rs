@@ -1107,43 +1107,83 @@ impl<H: KvEventHost> KvEventCollector<H> {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
         }
         self.finish_removal(&key, settled).await;
+        self.forget_if_unfiled(worker).await;
     }
 
     /// Ends an active subscription held by `worker` while it remains registered.
     pub async fn stop_worker_stream(&self, worker: &Arc<dyn Worker>) {
-        self.leave_held(worker, None).await;
-    }
-
-    /// Restarts an active `kind` subscription held by `worker`, or starts one if none runs.
-    pub async fn restart_worker_stream(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
-        self.leave_held(worker, Some(kind)).await;
-        self.on_worker_added(worker, kind).await;
-    }
-
-    async fn leave_held(&self, worker: &Arc<dyn Worker>, kind: Option<SubscriptionKind>) {
         let url = worker.url();
         let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
-            let (start, stopped) = (self.start(), self.stopped.load(Ordering::Relaxed));
-            let Some(k) = handles.key_of(url).filter(|k| match kind {
-                Some(w) => {
-                    !stopped && Self::still_held(&start, worker) && handles.holds_kind(k, worker, w)
-                }
-                None => handles.holds(k, worker),
-            }) else {
+            let Some(key) = handles
+                .key_of(url)
+                .filter(|k| handles.holds(k, worker))
+                .map(str::to_owned)
+            else {
                 return;
             };
-            let key = k.to_owned();
             let left = handles.leave(&key, url).map(|m| (url, m));
-            let settled = Self::settle(&mut handles, &start, &key, left);
+            let settled = Self::settle(&mut handles, &self.start(), &key, left);
             (key, settled)
         };
         if matches!(settled, Settled::Stop(_)) {
-            let msg = match kind {
-                Some(_) => "Restarting KV event subscription for a fresh snapshot",
-                None => "Ending the KV event subscription of a worker whose stream was turned off",
-            };
-            info!(worker_url = %Endpoint::redacted_str(url), "{msg}");
+            info!(
+                worker_url = %Endpoint::redacted_str(url),
+                "Ending the KV event subscription of a worker whose stream was turned off"
+            );
+        }
+        self.finish_removal(&key, settled).await;
+        self.forget_if_unfiled(worker).await;
+    }
+
+    async fn forget_if_unfiled(&self, worker: &Arc<dyn Worker>) {
+        let Some(state) = worker.runtime_state() else {
+            return;
+        };
+        let handles = self.worker_handles.lock().await;
+        if handles.key_of(worker.url()).is_none() {
+            state.forget_load_records();
+        }
+    }
+
+    /// Restarts an active `kind` subscription held by `worker`, or starts one if none runs.
+    /// Same-kind restarts keep `worker` in its slot while replacing the task, so a dropped call
+    /// still starts the replacement and an intervening [`Self::stop_worker_stream`] prevents it.
+    /// Absent or kind-switching calls delegate to [`Self::on_worker_added`] (separate lock turns;
+    /// do not overlap lifecycle calls for the same worker).
+    pub async fn restart_worker_stream(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
+        let url = worker.url();
+        let restart = {
+            let mut handles = self.worker_handles.lock().await;
+            let start = self.start();
+            if self.stopped.load(Ordering::Relaxed) || !Self::still_held(&start, worker) {
+                return;
+            }
+            handles
+                .key_of(url)
+                .filter(|k| handles.holds_kind(k, worker, kind))
+                .map(str::to_owned)
+                .map(|key| {
+                    let settled = Self::settle(&mut handles, &start, &key, None);
+                    (key, settled)
+                })
+        };
+        let Some((key, settled)) = restart else {
+            self.on_worker_added(worker, kind).await;
+            return;
+        };
+        if let Settled::Stop(sub) = &settled {
+            match sub.kind {
+                SubscriptionKind::Events => info!(
+                    worker_url = %Endpoint::redacted_str(url),
+                    "Restarting KV event subscription for a fresh snapshot"
+                ),
+                SubscriptionKind::Loads => info!(
+                    worker_url = %Endpoint::redacted_str(url),
+                    kind = ?sub.kind,
+                    "Restarting KV event subscription"
+                ),
+            }
         }
         self.finish_removal(&key, settled).await;
     }
@@ -1760,6 +1800,8 @@ mod tests {
             .await;
         let events_id = collector.slot_ids(url).await.0.expect("events stream");
         wait_until("events stream opens", || host.calls().len() >= 2).await;
+        let rt = worker.runtime_state().expect("runtime");
+        rt.note_load_record();
 
         collector.stop_worker_stream(&other).await;
         assert_eq!(
@@ -1767,6 +1809,7 @@ mod tests {
             Some(events_id),
             "different worker object does not stop active stream"
         );
+        assert!(rt.pushes_load_records());
         assert!(!logs_contain("whose stream was turned off"));
 
         collector.stop_worker_stream(&worker).await;
@@ -1774,11 +1817,12 @@ mod tests {
         assert!(logs_contain("whose stream was turned off"));
         assert!(host.calls().contains(&"model_left unknown".to_string()));
         assert!(
-            !worker
-                .runtime_state()
-                .and_then(|s| s.kv_event_totals())
-                .is_some_and(|t| t.events_subscribed),
+            !rt.kv_event_totals().is_some_and(|t| t.events_subscribed),
             "stop_worker_stream clears events_subscribed"
+        );
+        assert!(
+            !rt.pushes_load_records(),
+            "stop_worker_stream clears pushed-loads mark"
         );
 
         collector.stop_worker_stream(&worker).await;
@@ -1819,6 +1863,36 @@ mod tests {
         assert_ne!(switched, restarted);
         assert!(logs_contain("switching stream kind"));
 
+        collector
+            .restart_worker_stream(&worker, SubscriptionKind::Loads)
+            .await;
+        let loads_restarted = collector
+            .slot_ids(url)
+            .await
+            .0
+            .expect("restarted loads stream");
+        assert_ne!(loads_restarted, switched);
+        logs_assert(|lines: &[&str]| {
+            let snapshots = lines
+                .iter()
+                .filter(|line| line.contains("for a fresh snapshot"))
+                .count();
+            let loads = lines
+                .iter()
+                .filter(|line| {
+                    line.contains("Restarting KV event subscription")
+                        && line.contains("Loads")
+                        && !line.contains("switching stream kind")
+                })
+                .count();
+            match (snapshots, loads) {
+                (1, 1) => Ok(()),
+                other => Err(format!(
+                    "{other:?} snapshot/loads restart logs; expected (1, 1)"
+                )),
+            }
+        });
+
         let replacement = unconnected_grpc_worker_at(url);
         registry.register_or_replace(Arc::clone(&replacement));
         collector
@@ -1826,7 +1900,7 @@ mod tests {
             .await;
         assert_eq!(
             collector.slot_ids(url).await.0,
-            Some(switched),
+            Some(loads_restarted),
             "stale worker replaced in registry must not leave or restart active stream"
         );
 
@@ -1835,6 +1909,195 @@ mod tests {
             .restart_worker_stream(&replacement, SubscriptionKind::Events)
             .await;
         assert_eq!(collector.slot_ids(url).await, (None, None));
+    }
+
+    struct GatedRestartSink {
+        gate: parking_lot::Mutex<Option<RemoveGate>>,
+    }
+
+    impl KvEventSink for GatedRestartSink {
+        type Batch = KvEventBatch;
+        type Id = ();
+
+        fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+            BatchOutcome::Skipped
+        }
+
+        fn reconnected(&self, (): ()) {}
+
+        fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+
+        fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+            None
+        }
+
+        fn removed(&self, (): ()) {}
+
+        fn removed_count(&self, (): ()) -> usize {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            0
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+
+    struct GatedRestartHost {
+        sink: Arc<GatedRestartSink>,
+        opens: AtomicUsize,
+        model_lefts: AtomicUsize,
+    }
+
+    impl GatedRestartHost {
+        fn new(gate: RemoveGate) -> Arc<Self> {
+            Arc::new(Self {
+                sink: Arc::new(GatedRestartSink {
+                    gate: parking_lot::Mutex::new(Some(gate)),
+                }),
+                opens: AtomicUsize::new(0),
+                model_lefts: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl KvEventHost for GatedRestartHost {
+        type Sink = GatedRestartSink;
+        type Ticket = ();
+
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+        fn open(
+            &self,
+            (): (),
+            _: &Arc<dyn Worker>,
+            _: &str,
+        ) -> Option<KvEventFeed<GatedRestartSink>> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Some((Arc::clone(&self.sink), ()))
+        }
+
+        fn model_left(&self, _: &str) {
+            self.model_lefts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_restart_worker_stream_still_starts_replacement_stream() {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((entered_tx, release_rx));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let url = "grpc://127.0.0.1:83";
+        let worker = unconnected_grpc_worker_at(url);
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        wait_until("initial events stream opens", || {
+            host.opens.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let before = collector.slot_ids(url).await.0.expect("events stream");
+
+        {
+            let mut restart =
+                std::pin::pin!(collector.restart_worker_stream(&worker, SubscriptionKind::Events));
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                std::future::Future::poll(restart.as_mut(), &mut cx).is_pending(),
+                "restart waits for old task cleanup"
+            );
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("old task enters sink removal")
+                .expect("entered channel");
+        }
+        assert_eq!(collector.slot_ids(url).await, (None, Some(before)));
+
+        let _ = release_tx.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while collector.slot_ids(url).await.1.is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for restart reservation to lift"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (after, removing) = collector.slot_ids(url).await;
+        assert!(
+            after.is_some() && after != Some(before),
+            "dropped restart must still start a replacement stream: ({after:?}, {removing:?})"
+        );
+        wait_until("replacement stream opens", || {
+            host.opens.load(Ordering::Relaxed) == 2
+        })
+        .await;
+        assert_eq!(host.model_lefts.load(Ordering::Relaxed), 0);
+        assert!(worker
+            .runtime_state()
+            .and_then(|s| s.kv_event_totals())
+            .is_some_and(|t| t.events_subscribed));
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn intervening_stop_worker_stream_prevents_restart_from_restarting_stream() {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((entered_tx, release_rx));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let url = "grpc://127.0.0.1:84";
+        let worker = unconnected_grpc_worker_at(url);
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        wait_until("initial events stream opens", || {
+            host.opens.load(Ordering::Relaxed) == 1
+        })
+        .await;
+
+        let mut restart =
+            std::pin::pin!(collector.restart_worker_stream(&worker, SubscriptionKind::Events));
+        {
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                std::future::Future::poll(restart.as_mut(), &mut cx).is_pending(),
+                "restart waits for old task cleanup"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("old task enters sink removal")
+            .expect("entered channel");
+
+        let mut stop = std::pin::pin!(collector.stop_worker_stream(&worker));
+        let stop_done = {
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            std::future::Future::poll(stop.as_mut(), &mut cx).is_ready()
+        };
+        let _ = release_tx.send(());
+        if !stop_done {
+            stop.await;
+        }
+        restart.await;
+
+        assert_eq!(
+            collector.slot_ids(url).await,
+            (None, None),
+            "intervening stop must not be undone by in-flight restart"
+        );
+        assert_eq!(host.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(host.model_lefts.load(Ordering::Relaxed), 1);
+        assert!(!worker
+            .runtime_state()
+            .and_then(|s| s.kv_event_totals())
+            .is_some_and(|t| t.events_subscribed));
+        collector.stop().await;
     }
 
     #[traced_test]
@@ -2863,6 +3126,50 @@ mod tests {
                 "open unknown grpc://127.0.0.1:14",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn restart_worker_stream_restarts_an_ended_skipped_slot() {
+        let host = Arc::new(RecordingHost {
+            refuses_open: true,
+            ..Default::default()
+        });
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let url = "grpc://127.0.0.1:85";
+        let refused = unconnected_grpc_worker_at(url);
+        collector
+            .on_worker_added(&refused, SubscriptionKind::Events)
+            .await;
+        wait_until("the host skips the open", || host.calls().len() == 2).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !collector.task_ended(url).await {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for skipped task to end"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let before = collector.slot_ids(url).await.0.expect("ended slot");
+
+        collector
+            .restart_worker_stream(&refused, SubscriptionKind::Events)
+            .await;
+        let after = collector.slot_ids(url).await.0.expect("restarted slot");
+        assert_ne!(after, before);
+        wait_until("restarted skipped slot asks to open again", || {
+            host.calls().len() == 4
+        })
+        .await;
+        assert_eq!(
+            host.calls(),
+            [
+                "enroll unknown grpc://127.0.0.1:85",
+                "open unknown grpc://127.0.0.1:85",
+                "enroll unknown grpc://127.0.0.1:85",
+                "open unknown grpc://127.0.0.1:85",
+            ]
+        );
+        collector.stop().await;
     }
 
     #[tokio::test]
