@@ -15,6 +15,7 @@ use std::{
 
 use axum::http::{header::RETRY_AFTER, StatusCode};
 use futures::Stream;
+use llm_tokenizer::TokenizerRegistry;
 use openai_protocol::{messages::CountMessageTokensRequest, UNKNOWN_MODEL_ID};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -55,8 +56,8 @@ use crate::{
     server::health::ProbeState,
     tenant::TenantKey,
     workflow::{
-        tokenizer_registration::test_support::tokenizer_dir, JobQueue, JobQueueConfig,
-        TokenizerLoadFailure, WorkflowEngines,
+        tokenizer_registration::test_support::tokenizer_dir, Job, JobQueue, JobQueueConfig,
+        TokenizerConfigRequest, TokenizerLoadFailure, WorkflowEngines,
     },
 };
 
@@ -593,6 +594,231 @@ async fn register_worker_grpc_precedence_and_wildcard_behavior() {
             app_plain.tokenizer_load_failures.get(UNKNOWN_MODEL_ID),
             Some(TokenizerLoadFailure::NoSource)
         );
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served.expect("controller stops");
+}
+
+fn model_entry<'a>(body: &'a Value, model: &str) -> &'a Value {
+    body["models"]
+        .as_array()
+        .expect("models array")
+        .iter()
+        .find(|entry| entry["model"] == model)
+        .unwrap_or_else(|| panic!("model {model} missing from {body}"))
+}
+
+#[tokio::test]
+async fn register_worker_grpc_multi_model_loads_serves_and_releases_every_model() {
+    let (controller, gateway_addr, control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let dir_a = chat_tokenizer_dir();
+    let dir_b = chat_tokenizer_dir();
+    let model_a = dir_a.path().to_str().expect("utf-8 path").to_owned();
+    let model_b = dir_b.path().to_str().expect("utf-8 path").to_owned();
+    let unserved = RefusedAddress::reserve();
+    let worker_url = format!("grpc://{}", unserved.addr());
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, state) = start_followed_gateway(gateway_addr, None).await;
+        let mut control = GrandCentralClient::connect(format!("http://{control_addr}"))
+            .await
+            .expect("connect control");
+
+        let row = register_grpc_worker(
+            &mut control,
+            &worker_url,
+            vec![model_a.clone(), model_b.clone()],
+            HashMap::new(),
+            true,
+        )
+        .await;
+        wait_for_healthy_workers(&app, 1).await;
+        wait_for_readiness_ok(&app, &state).await;
+
+        assert!(
+            app.tokenizer_registry.contains(&model_a),
+            "primary model tokenizer missing"
+        );
+        assert!(
+            app.tokenizer_registry.contains(&model_b),
+            "secondary model tokenizer missing"
+        );
+        let (status, body) = readiness_answer(&state).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(model_entry(&body, &model_a)["ready"], true);
+        assert_eq!(model_entry(&body, &model_b)["ready"], true);
+
+        let router = GrpcRouter::new(&app, Mode::Regular).expect("regular router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for model in [&model_a, &model_b] {
+            let response = router
+                .route_messages_count_tokens(None, &tenant, count_request(model), model)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "model {model} failed");
+        }
+
+        let mut removal = DeregisterWorkerRequest::default();
+        removal.worker_id = row.id;
+        removal.revision = row.revision;
+        removal.drain = false;
+        control
+            .deregister_worker(operator(removal))
+            .await
+            .expect("deregister worker");
+        tokio::time::timeout(WAIT, async {
+            while app.tokenizer_registry.contains(&model_a)
+                || app.tokenizer_registry.contains(&model_b)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both model tokenizers released on deregister");
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served.expect("controller stops");
+}
+
+#[tokio::test]
+async fn register_worker_grpc_multi_model_holds_readiness_until_secondary_model_is_ready() {
+    const SECONDARY: &str = "/nonexistent/secondary-model";
+    let (controller, gateway_addr, control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let dir_a = chat_tokenizer_dir();
+    let model_a = dir_a.path().to_str().expect("utf-8 path").to_owned();
+    let unserved = RefusedAddress::reserve();
+    let worker_url = format!("grpc://{}", unserved.addr());
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, state) = start_followed_gateway(gateway_addr, None).await;
+        let mut control = GrandCentralClient::connect(format!("http://{control_addr}"))
+            .await
+            .expect("connect control");
+
+        let row = register_grpc_worker(
+            &mut control,
+            &worker_url,
+            vec![model_a.clone(), SECONDARY.to_owned()],
+            HashMap::new(),
+            true,
+        )
+        .await;
+        wait_for_healthy_workers(&app, 1).await;
+
+        tokio::time::timeout(WAIT, async {
+            while !app.tokenizer_registry.contains(&model_a) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("primary model tokenizer loaded");
+
+        state.recompute(
+            &app.worker_registry,
+            &app.tokenizer_registry,
+            &app.router_config,
+        );
+        let (status, body) = readiness_answer(&state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={body}");
+        assert_eq!(model_entry(&body, &model_a)["ready"], true);
+        assert_eq!(model_entry(&body, SECONDARY)["ready"], false);
+        assert_eq!(
+            model_entry(&body, SECONDARY)["reason"],
+            "tokenizer_not_ready"
+        );
+
+        let failure = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(failure) = app.tokenizer_load_failures.get(SECONDARY) {
+                    break failure;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("secondary model failure recorded");
+        assert!(
+            matches!(failure, TokenizerLoadFailure::Failed(_)),
+            "expected Failed for secondary model, got {failure:?}"
+        );
+
+        state.recompute(
+            &app.worker_registry,
+            &app.tokenizer_registry,
+            &app.router_config,
+        );
+        let (status, body) = readiness_answer(&state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={body}");
+        assert_eq!(model_entry(&body, SECONDARY)["ready"], false);
+
+        let router = GrpcRouter::new(&app, Mode::Regular).expect("regular router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let ok_response = router
+            .route_messages_count_tokens(None, &tenant, count_request(&model_a), &model_a)
+            .await;
+        assert_eq!(ok_response.status(), StatusCode::OK);
+        let err_response = router
+            .route_messages_count_tokens(None, &tenant, count_request(SECONDARY), SECONDARY)
+            .await;
+        assert_eq!(err_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&err_response),
+            "tokenizer_load_failed"
+        );
+        assert!(err_response.headers().get(RETRY_AFTER).is_none());
+
+        app.worker_job_queue
+            .get()
+            .expect("job queue")
+            .submit(Job::AddTokenizer {
+                config: Box::new(TokenizerConfigRequest {
+                    id: TokenizerRegistry::generate_id(),
+                    name: SECONDARY.to_owned(),
+                    source: model_a.clone(),
+                    chat_template_path: None,
+                    cache_config: None,
+                    fail_on_duplicate: false,
+                    for_worker: true,
+                }),
+            })
+            .await
+            .expect("submit secondary tokenizer");
+        wait_for_readiness_ok(&app, &state).await;
+        let ready_secondary = router
+            .route_messages_count_tokens(None, &tenant, count_request(SECONDARY), SECONDARY)
+            .await;
+        assert_eq!(ready_secondary.status(), StatusCode::OK);
+
+        let mut removal = DeregisterWorkerRequest::default();
+        removal.worker_id = row.id;
+        removal.revision = row.revision;
+        removal.drain = false;
+        control
+            .deregister_worker(operator(removal))
+            .await
+            .expect("deregister worker");
+        tokio::time::timeout(WAIT, async {
+            while app.tokenizer_registry.contains(&model_a)
+                || app.tokenizer_registry.contains(SECONDARY)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both tokenizers released on deregister");
         stop.send(()).expect("stop controller");
     };
     let (served, ()) = tokio::join!(serve, run);

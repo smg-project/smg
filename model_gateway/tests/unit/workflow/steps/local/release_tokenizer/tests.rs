@@ -193,29 +193,51 @@ async fn an_operators_tokenizer_under_a_workers_model_stays() {
     );
 }
 
-/// Release checks only the primary model because registration loads only under that name.
+/// Release checks every advertised model ID and keeps only canonically served models.
 #[tokio::test]
-async fn a_model_a_worker_only_lists_keeps_its_entry() {
+async fn removing_a_multi_model_worker_releases_every_unserved_model_tokenizer() {
     let app_context = app_context();
     let endpoint: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("http://e:8000")
-            .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+            .models(vec![
+                ModelCard::new("a"),
+                ModelCard::new("b"),
+                ModelCard::new("c"),
+                ModelCard::new("d"),
+            ])
+            .label("tokenizer_path", "/tok/shared")
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let peer: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://p:8000")
+            .model(ModelCard::new("c").with_alias("d"))
             .label("tokenizer_path", "/tok/shared")
             .connection_mode(ConnectionMode::Grpc)
             .build(),
     );
     app_context.worker_registry.register(Arc::clone(&endpoint));
-    worker_tokenizer(&app_context, "a", "/tok/shared").await;
-    worker_tokenizer(&app_context, "b", "/tok/shared").await;
+    app_context.worker_registry.register(peer);
+    for model in ["a", "b", "c", "d"] {
+        worker_tokenizer(&app_context, model, "/tok/shared").await;
+    }
 
     remove(&app_context, endpoint).await;
     assert!(
         !app_context.tokenizer_registry.contains("a"),
-        "no worker serves the primary any more"
+        "primary model is no longer served"
     );
     assert!(
-        app_context.tokenizer_registry.contains("b"),
-        "a listed model's entry is not the endpoint's to release"
+        !app_context.tokenizer_registry.contains("b"),
+        "unserved secondary model is released"
+    );
+    assert!(
+        app_context.tokenizer_registry.contains("c"),
+        "secondary model still served by peer stays"
+    );
+    assert!(
+        !app_context.tokenizer_registry.contains("d"),
+        "secondary model left only as an alias is released"
     );
 }
 

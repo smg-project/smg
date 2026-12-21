@@ -8,13 +8,13 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use crate::{
     app_context::AppContext,
+    routers::common::snapshot::WorkerRegistry,
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
-/// Registration autoloads tokenizers only for the gRPC pipeline, under primary model IDs.
-/// After registry removal, check the primary ID even for HTTP workers. Either kind of worker
-/// can be the last to serve a model. A worker that merely lists it can keep its entry alive
-/// but removing that worker alone doesn't trigger a check for it.
+/// Registration autoloads tokenizers only for the gRPC pipeline, under each advertised canonical
+/// model ID. After registry removal, check every registered, advertised, and primary model ID
+/// even for HTTP workers: either kind of worker can be the last to serve a model.
 /// Release unserved models' worker-loaded tokenizers and multimodal configs so they don't
 /// accumulate. Startup and operator entries stay. A later registration can reload a tokenizer.
 pub struct ReleaseTokenizerStep;
@@ -61,11 +61,13 @@ impl ReleaseTokenizerStep {
     fn candidates(app_context: &AppContext, removed: &[&Arc<dyn Worker>]) -> Vec<(String, String)> {
         let mut asked: HashSet<String> = HashSet::new();
         let mut candidates = Vec::new();
-        for worker in removed {
-            let model_id = worker.model_id().to_string();
-            if !asked.insert(model_id.clone())
-                || app_context.worker_registry.contains_model(&model_id)
-            {
+        let workers = &app_context.worker_registry;
+        let models = removed
+            .iter()
+            .copied()
+            .flat_map(WorkerRegistry::policy_model_ids);
+        for model_id in models {
+            if !asked.insert(model_id.clone()) || workers.contains_canonical_model(&model_id) {
                 continue;
             }
             let Some(entry) = app_context.tokenizer_registry.get_by_name(&model_id) else {
@@ -96,7 +98,8 @@ impl ReleaseTokenizerStep {
         else {
             return false;
         };
-        if app_context.worker_registry.contains_model(model_id) {
+        let workers = &app_context.worker_registry;
+        if workers.contains_canonical_model(model_id) {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "a put-back of a tokenizer a racing registration still needs; nothing waits for it at shutdown, and one cut short is redone by the next start's registration"
@@ -152,7 +155,8 @@ impl ReleaseTokenizerStep {
     /// in `worker_loaded_tokenizers` before publishing the name. This puts the ownership
     /// record in place before [`Self::release`] can remove the published entry.
     pub(crate) fn release_if_unserved(app_context: &Arc<AppContext>, model_id: &str) {
-        if app_context.worker_registry.contains_model(model_id) {
+        let workers = &app_context.worker_registry;
+        if workers.contains_canonical_model(model_id) {
             return;
         }
         let Some(entry) = app_context.tokenizer_registry.get_by_name(model_id) else {

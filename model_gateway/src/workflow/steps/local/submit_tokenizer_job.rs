@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
 use openai_protocol::UNKNOWN_MODEL_ID;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
+use smg_worker::{
+    identity::basic::ConnectionMode, registry::worker_model_ids, workflow::WorkerKind,
+};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -15,7 +17,7 @@ use crate::{
     },
 };
 
-/// Queues a tokenizer load for the model of each new local gRPC or ZMQ worker, unless tokenizer
+/// Queues a tokenizer load for each model of each new local gRPC or ZMQ worker, unless tokenizer
 /// autoload is off.
 pub struct SubmitTokenizerJobStep;
 
@@ -55,24 +57,20 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             }
         };
 
-        let chat_template = context
-            .data
-            .config
-            .models
-            .primary()
-            .and_then(|m| m.chat_template.clone())
-            .or_else(|| app_context.router_config.chat_template.clone());
-
+        let default_tpl = app_context.router_config.chat_template.as_deref();
+        let cfg_models = &context.data.config.models;
         for worker in workers {
-            submit_tokenizer_job(
-                app_context,
-                job_queue,
-                worker.model_id(),
-                labels,
-                chat_template.clone(),
-                None,
-            )
-            .await;
+            let cards = worker.models();
+            for model_id in worker_model_ids(worker) {
+                let card = cfg_models
+                    .find(&model_id)
+                    .or_else(|| cards.iter().find(|m| m.id == model_id));
+                let tpl = card
+                    .and_then(|m| m.chat_template.as_deref())
+                    .or(default_tpl)
+                    .map(str::to_owned);
+                submit_tokenizer_job(app_context, job_queue, &model_id, labels, tpl, None).await;
+            }
         }
 
         Ok(StepResult::Success)
@@ -149,10 +147,10 @@ pub(crate) async fn submit_tokenizer_job(
     }
 }
 
-/// Some workers report only `model_id`, and imported workers may declare their model in
-/// `WorkerSpec.models` with no labels. Use `labels["model_id"]` and then `fallback_model_id`
-/// (ignoring empty values and `UNKNOWN_MODEL_ID`) after path labels and router flags.
-/// If loading that ID fails, the gateway may fetch a gRPC worker's bundle.
+/// Some workers report only `model_id`, and imported workers may declare their models only in
+/// `WorkerSpec.models`. After the path labels and router flags, use `labels["model_id"]`, then
+/// `fallback_model_id` unless it is blank or `UNKNOWN_MODEL_ID`. If loading that ID fails, the
+/// gateway may fetch a gRPC worker's bundle; for ZMQ it must load the ID as a path or Hub ID.
 fn tokenizer_source<'a>(
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
