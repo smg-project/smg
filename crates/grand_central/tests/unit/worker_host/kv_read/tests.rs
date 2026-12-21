@@ -357,25 +357,24 @@ fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
     short_expected.sort_unstable();
     assert_eq!(kept, short_expected);
 
-    for draw_last in [false, true] {
+    let all_mask = mask_of(&nums);
+    let mut winners = Vec::with_capacity(deepest_ids.len());
+    for pick in 0..4u32 {
         let mut one = Vec::new();
-        index.deepest_into(
-            &[11, 22, 33],
-            4,
-            &mask_of(&nums),
-            1,
-            &mut |n| if draw_last { n - 1 } else { 0 },
-            &mut one,
-        );
+        index.deepest_into(&[11, 22, 33], 4, &all_mask, 1, &mut |_| pick, &mut one);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].1, 3);
-        assert!(deepest_ids.contains(&one[0].0));
         assert!(
             one.capacity() <= 8,
             "bounded cap=1 buffer: {}",
             one.capacity()
         );
+        winners.push(one[0].0);
     }
+    winners.sort_unstable();
+    let mut expected_deepest = deepest_ids;
+    expected_deepest.sort_unstable();
+    assert_eq!(winners, expected_deepest);
 
     index.deepest_into(&[999], 4, &mask_of(&nums), 4, &mut |_| 0, &mut kept);
     assert!(kept.is_empty());
