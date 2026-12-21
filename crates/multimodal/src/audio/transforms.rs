@@ -1408,8 +1408,8 @@ fn limbs_to_f64x4_avx2(p00: __m256i, p01: __m256i, p10: __m256i, p11: __m256i) -
     }
 }
 
-/// Inlined (~490 B/site) so phase loops hoist carry/conversion constants and keep ymm
-/// accumulators live while [`i128x4_to_f64x4_cold`] stays out of line.
+/// Inlined so phase loops hoist carry/conversion constants and keep ymm accumulators live,
+/// while [`i128x4_to_f64x4_cold`] stays out of line.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline]
