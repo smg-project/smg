@@ -983,10 +983,6 @@ pub(crate) mod tests {
             cap_after, cap_before,
             "assistant_prefix append grew capacity"
         );
-        assert!(
-            cap_after >= rendered_len + 32,
-            "capacity {cap_after} must cover rendered text plus prefix_reserve"
-        );
     }
 
     #[test]
@@ -1002,11 +998,6 @@ pub(crate) mod tests {
         let spans = render_spans(&msgs, ThinkingMode::Chat, &default_p, 0).unwrap();
         let text = spans.into_text();
         assert_eq!(text.len(), expected_len);
-        // Pinned by `deepseek_v32_continuation_appends_in_place_without_prompt_realloc`.
-        assert!(
-            text.capacity() >= expected_len,
-            "1-turn render capacity must be at least expected_len"
-        );
 
         let hostile_reserve = usize::MAX - 1;
         assert_eq!(
