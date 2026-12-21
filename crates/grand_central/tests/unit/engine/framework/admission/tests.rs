@@ -229,6 +229,7 @@ impl Room {
         let load_limits = &self.load_limits;
         self.admitted
             .record(Key::Seed(seed), load_limits, part, FIRST, &target)
+            .0
     }
 
     fn send(&self, tally: &DispatchCredit, worker: usize, tokens: u32, at: Instant) {
@@ -1908,7 +1909,7 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
         ..Target::default()
     };
     let key = Key::Seed(7);
-    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
+    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked).0);
     staff(&rooms[1]);
     assert_eq!(
         loads(),
@@ -1921,7 +1922,7 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
         [[1.0], [1.0]],
         "the other admission's member takes the send"
     );
-    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked));
+    assert!(admitted.record(key, &rooms[0], part, FIRST, &picked).0);
     assert!(admitted.sent_booked((0, key), (FIRST, false), (ids[0], 0), (part, None)));
     assert_eq!(loads(), [[2.0], [2.0]], "both memberships predate the pick");
     admitted.sent(ids[0], 0, part);

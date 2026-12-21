@@ -518,14 +518,15 @@ impl Booking {
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         named: (WorkerId, u16),
-    ) {
+    ) -> bool {
         let Some(member) = member_among(senders, load_limits, pool, named) else {
-            return;
+            return false;
         };
-        member.picked(self.part, self.left_in(pool));
+        let reopened = member.picked_quiet(self.part, self.left_in(pool));
         if let Some(on) = self.on.get_mut(pool) {
             *on = Some(Arc::clone(member));
         }
+        reopened
     }
 
     fn take_pools(&mut self, pools: u8) -> (u8, bool) {
@@ -541,18 +542,25 @@ impl Booking {
     }
 
     fn ends(&mut self, pools: u8) {
+        let _ = self.ends_with(pools, true);
+    }
+
+    fn ends_with(&mut self, pools: u8, owe: bool) -> bool {
         let (ending, release_first_in_flight) = self.take_pools(pools);
+        let mut reopened = false;
         for (pool, member) in self.on.iter().enumerate() {
             if ending & (1 << pool) != 0 {
                 if let Some(member) = member {
-                    member.unpicked(
+                    reopened |= member.unpicked_with(
                         self.part,
                         self.left_in(pool),
                         pool == 0 && release_first_in_flight,
+                        owe,
                     );
                 }
             }
         }
+        reopened
     }
 
     fn take_ending(&mut self, pools: u8) -> Ending {
@@ -665,11 +673,22 @@ struct Ending {
 
 impl Ending {
     fn unpick(self) {
+        let _ = self.unpick_with(true);
+    }
+
+    fn unpick_with(self, owe: bool) -> bool {
+        let mut reopened = false;
         for (pool, entry) in self.on.into_iter().enumerate() {
             if let Some((member, left)) = entry {
-                member.unpicked(self.part, left, pool == 0 && self.release_first_in_flight);
+                reopened |= member.unpicked_with(
+                    self.part,
+                    left,
+                    pool == 0 && self.release_first_in_flight,
+                    owe,
+                );
             }
         }
+        reopened
     }
 }
 
@@ -745,12 +764,13 @@ impl Standing {
     /// ([`Admitted::record`]): the answer is whether it is kept. A key
     /// that keeps one already makes none.
     #[inline(always)]
-    fn record(&mut self, key: Key, made: impl FnOnce() -> Booking) -> bool {
+    fn record(&mut self, key: Key, made: impl FnOnce() -> (Booking, bool)) -> (bool, bool) {
         match self.booked.entry(key) {
-            Entry::Occupied(_) => false,
+            Entry::Occupied(_) => (false, false),
             Entry::Vacant(free) => {
-                free.insert(made());
-                true
+                let (booking, reopened) = made();
+                free.insert(booking);
+                (true, reopened)
             }
         }
     }
@@ -921,7 +941,7 @@ impl Admitted {
         part: Part,
         pools: u8,
         picked: &Target,
-    ) -> bool {
+    ) -> (bool, bool) {
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -933,7 +953,7 @@ impl Admitted {
         part: Part,
         pools: u8,
         picked: &Target,
-    ) -> Booking {
+    ) -> (Booking, bool) {
         let left = if load_limits.sized() {
             i64::from(Left(part).whole().uncached)
         } else {
@@ -949,14 +969,15 @@ impl Admitted {
             in_flight: None,
         };
         let senders = self.senders.load();
+        let mut reopened = false;
         if pools & FIRST_POOL != 0 {
-            booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
+            reopened |= booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
         }
         if let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) {
             let decode = (pair.decode_id, pair.decode_dp_rank);
-            booking.put(&senders, load_limits, 1, decode);
+            reopened |= booking.put(&senders, load_limits, 1, decode);
         }
-        booking
+        (booking, reopened)
     }
 
     pub(super) fn members_of(
@@ -1031,8 +1052,13 @@ impl Admitted {
     /// it again, and a key that keeps no booking ends nothing: a lease of
     /// another document's engine, or a request that booked none. What
     /// the limits charged the request stands until its own end.
+    #[cfg(any(test, feature = "controller"))]
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
         self.bookings().unbook(key, pools);
+    }
+
+    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> bool {
+        self.bookings().unbook_quiet(key, pools)
     }
 
     #[cfg(feature = "controller")]
@@ -1063,6 +1089,10 @@ impl Bookings {
         self.end(key, pools, false);
     }
 
+    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> bool {
+        self.end_with(key, pools, false, false)
+    }
+
     /// [`Self::unbook`], by a word that is the release of the decode alone
     /// where `released`. Behind a decode call such a release may be the
     /// call's own, of a side it issued and could send to nobody: the
@@ -1075,21 +1105,25 @@ impl Bookings {
     /// reads it takes it out. Read by one find and removed by a second,
     /// the end of a booking hashed its key and probed the map twice.
     fn end(&self, key: Key, pools: u8, released: bool) {
+        let _ = self.end_with(key, pools, released, true);
+    }
+
+    fn end_with(&self, key: Key, pools: u8, released: bool, owe: bool) -> bool {
         let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
-            return;
+            return false;
         };
         let booking = record.get_mut();
         let asked = booking.asked && released;
         if booking.pools & !pools == 0 && !asked {
             let mut booking = record.remove();
             drop(kept);
-            booking.ends(pools);
+            booking.ends_with(pools, owe)
         } else {
             booking.asked = asked;
             let ending = booking.take_ending(pools);
             drop(kept);
-            ending.unpick();
+            ending.unpick_with(owe)
         }
     }
 
@@ -1245,15 +1279,15 @@ impl Admitted {
         }
     }
 
-    /// Returns `(booked, charged_stored)`.
+    /// Returns `(booked, charged_stored, reopened)`.
     pub(crate) fn record_charged(
         &self,
         key: Key,
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let mut kept = self.bookings.of(key).lock();
-        let booked = kept.record(key, || self.put_on(load_limits, part, pools, picked));
+        let (booked, reopened) = kept.record(key, || self.put_on(load_limits, part, pools, picked));
         let stored = if charged.any() {
             match kept.charged.entry(key) {
                 Entry::Occupied(_) => false,
@@ -1265,7 +1299,7 @@ impl Admitted {
         } else {
             false
         };
-        (booked, stored)
+        (booked, stored, reopened)
     }
 
     pub(crate) fn stands_chosen(&self, key: Key) {

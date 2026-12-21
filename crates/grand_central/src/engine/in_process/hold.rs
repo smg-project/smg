@@ -194,12 +194,16 @@ impl Drop for RollbackBooking<'_> {
 impl Booking<'_> {
     /// Return the turn before waking the next ticket.
     #[inline(always)]
-    fn end(self, own: Loaded<'_, '_>) {
+    fn end(self, own: Loaded<'_, '_>, reopened: bool) {
         if self.flags != 0 {
-            return self.end_turn(own);
+            return self.end_turn(own, reopened);
         }
-        if self.load_limits.prices_sends() {
-            own.wake_owed(own.document);
+        debug_assert!(
+            self.load_limits.prices_sends(),
+            "booked only where sends are priced"
+        );
+        if reopened && self.load_limits.has_waiters() {
+            own.wake_one(own.document, self.load_limits, self.load_limits.model());
         }
     }
 
@@ -212,10 +216,10 @@ impl Booking<'_> {
 
     #[cold]
     #[inline(never)]
-    fn end_turn(mut self, own: Loaded<'_, '_>) {
+    fn end_turn(mut self, own: Loaded<'_, '_>, mut reopened: bool) {
         if self.turn.is_none() {
-            if self.pools != 0 && self.load_limits.prices_sends() {
-                own.wake_owed(own.document);
+            if reopened && self.load_limits.has_waiters() {
+                own.wake_one(own.document, self.load_limits, self.load_limits.model());
             }
             return self.finish_paid(false);
         }
@@ -229,7 +233,7 @@ impl Booking<'_> {
             held: false,
         };
         if let Some(admitted) = admitted {
-            let _ = admitted.recheck_unobservable_in_flight(load_limits);
+            reopened |= admitted.recheck_unobservable_in_flight(load_limits);
         }
         hold.held = unobservable && load_limits.begin_unbook_hold();
         let Some(model) = self.turn.take() else {
@@ -237,10 +241,10 @@ impl Booking<'_> {
         };
         let released = load_limits.unbook_quiet(self.pools);
         if let Some(admitted) = admitted {
-            let _ = admitted.recheck_unobservable_in_flight(load_limits);
+            reopened |= admitted.recheck_unobservable_in_flight(load_limits);
         }
         let lifted = hold.finish();
-        if (released || lifted || load_limits.prices_sends()) && load_limits.has_waiters() {
+        if (released || lifted || reopened) && load_limits.has_waiters() {
             own.wake_one(own.document, load_limits, &model);
         }
         self.finish_paid(false);
@@ -268,10 +272,14 @@ impl Booking<'_> {
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
+        let mut reopened = false;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
             let picked = pick.targets.first().filter(|_| heard != 0);
-            let kept = picked
-                .is_some_and(|on| admitted.record(key, self.load_limits, self.part, heard, on));
+            let kept = picked.is_some_and(|on| {
+                let (kept, woke) = admitted.record(key, self.load_limits, self.part, heard, on);
+                reopened |= woke;
+                kept
+            });
             if kept {
                 if pick.targets.book() {
                     if to_send {
@@ -289,13 +297,13 @@ impl Booking<'_> {
                 } else {
                     // A pick that takes no word tells no end: its record
                     // goes, and its part comes off its workers with it.
-                    admitted.unbook(key, heard);
+                    reopened |= admitted.unbook_quiet(key, heard);
                 }
             }
         }
         // A ticket's turn ends here on every pool, behind the part that
         // the pick's workers took: the request is placed, or goes nowhere.
-        self.end(own);
+        self.end(own, reopened);
         if let Some(mut rollback) = rollback {
             rollback.armed = false;
         }
@@ -328,6 +336,7 @@ impl Booking<'_> {
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
+        let mut reopened = false;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
             rollback = Some(RollbackBooking {
                 admitted,
@@ -349,14 +358,15 @@ impl Booking<'_> {
                         rollback.charged_unrecorded = None;
                     }
                 }
-                self.end(own);
+                self.end(own, false);
                 if let Some(mut rollback) = rollback {
                     rollback.armed = false;
                 }
                 return;
             };
-            let (booked, stored) =
+            let (booked, stored, woke) =
                 admitted.record_charged(key, (self.load_limits, self.part, heard, &on), charged);
+            reopened |= woke;
             if stored {
                 if let Some(rollback) = rollback.as_mut() {
                     rollback.charged_stored = true;
@@ -372,13 +382,13 @@ impl Booking<'_> {
                         rollback.pools = heard;
                     }
                 } else {
-                    admitted.unbook(key, heard);
+                    reopened |= admitted.unbook_quiet(key, heard);
                 }
             }
         }
         // A ticket's turn ends here on every pool, behind the part that
         // the pick's workers took: the request is placed, or goes nowhere.
-        self.end(own);
+        self.end(own, reopened);
         if let Some(mut rollback) = rollback {
             rollback.armed = false;
         }
@@ -392,7 +402,7 @@ impl Booking<'_> {
             .map(|leased| Key::Lease(leased.lease.id.0));
         match key {
             Some(key) => self.keep(own, on, key, &mut of.decision),
-            None => self.end(own),
+            None => self.end(own, false),
         }
     }
 
@@ -486,7 +496,7 @@ pub(super) fn keep_pair_charged(
         .map(|leased| Key::Lease(leased.lease.id.0))
     else {
         if let Some(booking) = booking {
-            booking.end(own);
+            booking.end(own, false);
         }
         return;
     };

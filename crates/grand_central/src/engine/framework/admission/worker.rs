@@ -465,6 +465,7 @@ struct RecheckStep {
     cleared: u64,
     added: u64,
     deferred: bool,
+    resized: bool,
 }
 
 impl Since {
@@ -483,20 +484,30 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn picked(&self, part: Part, left: i64) {
+        let _ = self.picked_with::<true>(part, left);
+    }
+
+    #[inline(always)]
+    pub(super) fn picked_quiet(&self, part: Part, left: i64) -> bool {
+        self.picked_with::<false>(part, left)
+    }
+
+    #[inline(always)]
+    fn picked_with<const OWE: bool>(&self, part: Part, left: i64) -> bool {
         self.load.on.add(part, left);
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
         }
         if self.unobservable {
-            self.judged_unobservable(part, left);
+            self.judged_unobservable::<OWE>(part, left)
         } else {
-            self.judged();
+            self.judged_with::<OWE>()
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn judged_unobservable(&self, part: Part, left: i64) {
+    fn judged_unobservable<const OWE: bool>(&self, part: Part, left: i64) -> bool {
         struct UndoOnUnwind<'a> {
             since: &'a Since,
             part: Part,
@@ -517,8 +528,9 @@ impl Since {
             left,
             armed: true,
         };
-        self.judged();
+        let reopened = self.judged_with::<OWE>();
         rollback.armed = false;
+        reopened
     }
 
     #[inline(always)]
@@ -557,11 +569,21 @@ impl Since {
     }
 
     pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
+        let _ = self.unpicked_with(part, left, release_in_flight, true);
+    }
+
+    pub(super) fn unpicked_with(
+        &self,
+        part: Part,
+        left: i64,
+        release_in_flight: bool,
+        owe: bool,
+    ) -> bool {
         self.load.on.less(one(part, left));
         if release_in_flight && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
         }
-        self.rejudged();
+        self.stabilize(true, owe)
     }
 
     /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
@@ -587,10 +609,15 @@ impl Since {
     /// owes a wake.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
+        self.judged_with::<true>()
+    }
+
+    #[inline(always)]
+    fn judged_with<const OWE: bool>(&self) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
-                return self.stabilize(false);
+                return self.stabilize(false, OWE);
             }
         }
         false
@@ -661,7 +688,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
-        self.stabilize(true)
+        self.stabilize(true, true)
     }
 
     /// Rechecks an unobservable `sent.in_flight` member (no `WorkerRuntime`
@@ -672,11 +699,11 @@ impl Since {
     #[inline(never)]
     pub(super) fn recheck_unobservable(&self) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
-        let cleared = self.stabilize(false);
+        let cleared = self.stabilize(false, true);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
         if after == i64::MAX {
-            return self.stabilize(false);
+            return self.stabilize(false, true);
         }
         if cleared {
             return true;
@@ -692,14 +719,16 @@ impl Since {
     /// marks (revalidated on live `sent.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
+    fn stabilize(&self, notify_resized: bool, owe: bool) -> bool {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
+        let mut resized = false;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, &mut pending);
+            let step = self.rejudged_step(notify, owe, &mut pending);
             notify = false;
+            resized |= step.resized;
             if step.deferred {
                 break;
             }
@@ -718,13 +747,20 @@ impl Since {
         let flushed = pending.flush();
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
-            self.load_limits.owe();
+            if owe {
+                self.load_limits.owe();
+            }
             return true;
         }
-        false
+        resized
     }
 
-    fn rejudged_step(&self, notify_resized: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
+    fn rejudged_step(
+        &self,
+        notify_resized: bool,
+        owe: bool,
+        pending: &mut PendingFree<'_>,
+    ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
@@ -737,6 +773,7 @@ impl Since {
                         cleared: 0,
                         added: 0,
                         deferred: true,
+                        resized: false,
                     };
                 }
                 was = self.load.over.load(SeqCst);
@@ -780,13 +817,21 @@ impl Since {
                     }
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
-                if notify_resized {
-                    let _ = load_limits.resized(self.pool);
-                }
+                let resized = if notify_resized {
+                    if owe {
+                        let _ = load_limits.resized(self.pool);
+                        false
+                    } else {
+                        load_limits.sized_pool(self.pool) && load_limits.has_waiters()
+                    }
+                } else {
+                    false
+                };
                 return RecheckStep {
                     cleared: 0,
                     added: 0,
                     deferred: false,
+                    resized,
                 };
             }
             #[cfg(test)]
@@ -811,6 +856,7 @@ impl Since {
                         cleared,
                         added,
                         deferred: false,
+                        resized: false,
                     };
                 }
                 Err(now) => was = now,
