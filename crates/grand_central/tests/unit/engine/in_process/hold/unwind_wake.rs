@@ -55,6 +55,25 @@ impl Wake for PanickingWake {
     }
 }
 
+struct PanicFirstWake {
+    panic_next: AtomicBool,
+    woken: AtomicU32,
+}
+
+impl Wake for PanicFirstWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !self.panic_next.swap(false, Ordering::SeqCst),
+            "simulated waker panic on first dropped-band ticket"
+        );
+    }
+}
+
 #[derive(Debug)]
 struct TriggerPanicFilter {
     name: &'static str,
@@ -472,10 +491,45 @@ async fn stage_panic_during_in_flight_ticketed_placement_wakes_only_its_own_orde
         let admitted = doc.spec.engine().admitted().expect("admitted");
         assert!(!admitted.takes_owed());
 
+        let watch_active = Arc::new(AtomicBool::new(true));
+        let rechecks = Arc::new(AtomicU32::new(0));
+        let saw_file_locked = Arc::new(AtomicBool::new(false));
+        fn watch_rechecks(
+            engine: &'static InProcess,
+            active: Arc<AtomicBool>,
+            rechecks: Arc<AtomicU32>,
+            saw_file_locked: Arc<AtomicBool>,
+        ) {
+            at_the_unobservable_recheck(move |_| {
+                if active.load(Ordering::SeqCst) {
+                    rechecks.fetch_add(1, Ordering::SeqCst);
+                    if engine.tickets.file_locked() {
+                        saw_file_locked.store(true, Ordering::SeqCst);
+                    }
+                    watch_rechecks(engine, active, rechecks, saw_file_locked);
+                }
+            });
+        }
+        watch_rechecks(
+            engine,
+            Arc::clone(&watch_active),
+            Arc::clone(&rechecks),
+            Arc::clone(&saw_file_locked),
+        );
+
         armed.store(true, Ordering::SeqCst);
         assert_eq!(
             place_a(Some(t2)).err(),
             Some(Unplaced::Refused(DecisionRefused::Faulted))
+        );
+        watch_active.store(false, Ordering::SeqCst);
+        assert!(
+            rechecks.load(Ordering::SeqCst) >= 1,
+            "unobservable recovery wake_one must run recheck"
+        );
+        assert!(
+            !saw_file_locked.load(Ordering::SeqCst),
+            "unobservable recovery wake_one must not hold Tickets::file during recheck"
         );
         assert_eq!(
             turn3.as_mut().poll(&mut noop_cx),
@@ -1100,7 +1154,7 @@ async fn panicking_waker_during_spec_apply_does_not_leave_turned_ticket_in_order
         p1.sent(Side::Single);
 
         let gw = GatewayId(9);
-        let (local_dropped, remote_dropped_id) = if remote_dropped {
+        let ask_remote = || {
             let mut asks = Asks::of(stated(), Some(&members));
             asks.request.facts.priority = -10;
             let asker = Asker {
@@ -1120,12 +1174,18 @@ async fn panicking_waker_during_spec_apply_does_not_leave_turned_ticket_in_order
             else {
                 panic!("remote dropped ticket must queue");
             };
-            (None, Some(q.ticket))
+            q.ticket
+        };
+        let (local_dropped, remote_dropped_ids) = if remote_dropped {
+            (None, Some([ask_remote(), ask_remote()]))
         } else {
-            let Err(Unplaced::Held(t)) = place(-10, None) else {
-                panic!("local dropped ticket must queue");
+            let Err(Unplaced::Held(t_a)) = place(-10, None) else {
+                panic!("first local dropped ticket must queue");
             };
-            (Some(t), None)
+            let Err(Unplaced::Held(t_b)) = place(-10, None) else {
+                panic!("second local dropped ticket must queue");
+            };
+            (Some([t_a, t_b]), None)
         };
         let Err(Unplaced::Held(t_kept)) = place(-100, None) else {
             panic!("kept ticket must queue behind dropped band");
@@ -1134,11 +1194,20 @@ async fn panicking_waker_during_spec_apply_does_not_leave_turned_ticket_in_order
         let mut noop_cx = Context::from_waker(Waker::noop());
         let bad_waker = Waker::from(Arc::new(PanickingWake));
         let mut bad_cx = Context::from_waker(&bad_waker);
-        let mut turn_dropped = local_dropped.map(|t| Box::pin(engine.turn(t)));
+        let first_wake = Arc::new(PanicFirstWake {
+            panic_next: AtomicBool::new(true),
+            woken: AtomicU32::new(0),
+        });
+        let first_waker = Waker::from(Arc::clone(&first_wake));
+        let mut first_cx = Context::from_waker(&first_waker);
+        let mut turns_dropped = local_dropped
+            .map(|[t_a, t_b]| [Box::pin(engine.turn(t_a)), Box::pin(engine.turn(t_b))]);
         let turns = remote_dropped.then(|| engine.tickets.turned_of(gw));
         let mut told = turns.as_ref().map(|t| Box::pin(t.told()));
-        if let Some(turn_dropped) = turn_dropped.as_mut() {
-            assert!(turn_dropped.as_mut().poll(&mut bad_cx).is_pending());
+        if let Some(turns_dropped) = turns_dropped.as_mut() {
+            for turn in turns_dropped {
+                assert!(turn.as_mut().poll(&mut first_cx).is_pending());
+            }
         }
         if let Some(told) = told.as_mut() {
             assert!(told.as_mut().poll(&mut bad_cx).is_pending());
@@ -1153,30 +1222,45 @@ async fn panicking_waker_during_spec_apply_does_not_leave_turned_ticket_in_order
         assert_eq!(
             engine.tickets.waiting().iter().map(|(_, n)| *n).sum::<u32>(),
             1,
-            "remote_dropped={remote_dropped}: turned ticket must be unlinked before waker notification"
+            "remote_dropped={remote_dropped}: turned tickets must be unlinked before waker notification"
         );
-        if let Some(turn_dropped) = turn_dropped.as_mut() {
+        if let Some(turns_dropped) = turns_dropped.as_mut() {
             assert_eq!(
-                turn_dropped.as_mut().poll(&mut noop_cx),
-                Poll::Ready(Turn::Now)
+                first_wake.woken.load(Ordering::SeqCst),
+                2,
+                "both dropped-band local waiters must be notified before resuming first panic"
             );
+            for turn in turns_dropped {
+                assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+            }
         }
-        if let Some(id) = remote_dropped_id {
+        if let Some(ids) = remote_dropped_ids {
+            let turns = turns.as_ref().expect("turns");
+            let mut listed = turns.take_unless(|| false).expect("listed");
+            listed.sort_unstable();
+            let mut expected = ids.to_vec();
+            expected.sort_unstable();
             assert_eq!(
-                turns
-                    .as_ref()
-                    .expect("turns")
-                    .take_unless(|| false)
-                    .expect("listed"),
-                vec![id]
+                listed, expected,
+                "both dropped-band tickets on the same gateway must be listed before waker panic"
             );
-            assert!(engine
-                .tickets
-                .give_up(id, &*engine.in_force(), Instant::now()));
-        } else if let Some(t) = local_dropped {
-            assert!(engine
-                .tickets
-                .give_up(t.id, &*engine.in_force(), Instant::now()));
+            let mut told_again = pin!(turns.told());
+            assert_eq!(
+                told_again.as_mut().poll(&mut noop_cx),
+                Poll::Ready(()),
+                "second dropped-band gateway grant must still notify after first waker panics"
+            );
+            for id in ids {
+                assert!(engine
+                    .tickets
+                    .give_up(id, &*engine.in_force(), Instant::now()));
+            }
+        } else if let Some(tickets) = local_dropped {
+            for t in tickets {
+                assert!(engine
+                    .tickets
+                    .give_up(t.id, &*engine.in_force(), Instant::now()));
+            }
         }
 
         p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
