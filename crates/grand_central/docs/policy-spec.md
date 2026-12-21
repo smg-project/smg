@@ -161,10 +161,15 @@ Some fields have rules of their own:
   Where the engine hashes the text itself, that window is four bytes for each token of the block size.
 
 - **`block_size` under a controller.**
-  Set it to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
-  With another size no block of a prompt matches the controller's index of cache events, for any stage.
+  Omitted, a gateway there hashes by the model's size as its controller told it last, or by 16 tokens.
+  Set, it wins: with another size than the workers' no block of a prompt matches the controller's index of cache events, for any stage.
 
-- **A `block_size` that is not a model's size of record.**
+- **Prefix rings with `block_size` omitted.**
+  Validation checks `prefix_tokens` and `boundaries` against 16.
+  Under a larger told size, a block-keyed ring with smaller `prefix_tokens` and reached boundaries yields zero blocks and scores every worker 0.
+  Setting `block_size` explicitly keeps those keys.
+
+- **A set `block_size` that is not a model's size of record.**
   The controller's leader writes one warning for each such model, with both sizes.
   That size is its workers' widest stored block, or their widest registration before one is stored.
   The check reads the spec whole, not each model's binding.
@@ -1310,7 +1315,7 @@ It reads the frame's block hashes in its own index of cache events, over its own
 - It refuses a key by `view.routing_key` where the spec names the block, and by the binding's `sessions` where it does not.
 
 - A block is of the size the frame states, which is its gateway's.
-  Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16.
+  With `view.block_size` unset, a gateway uses the size its controller told last, else 16; an explicit `view.block_size` wins.
   With another size no block matches the controller's index, and the estimate is the whole prompt.
 
 - A gateway that decides a request itself, where no answer comes in time, estimates it by its own index.
