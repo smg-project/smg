@@ -657,9 +657,6 @@ impl LoadLimits {
             filtered_pools |= pool;
             if rule.reads_request() {
                 request_pools |= pool;
-                if hold.entries.sizes_tickets() {
-                    pools[rule.pool].sizing.get_or_insert_with(Box::default);
-                }
             }
             if rule.reads_report() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
@@ -1849,7 +1846,11 @@ impl Held {
             }
             if let Some(lock) = load.room_lock.as_deref() {
                 let _guard = lock.lock();
-                since.store_rooms(&rooms);
+                if load.rejudge.load(SeqCst) {
+                    since.invalidate_rooms();
+                } else {
+                    since.store_rooms(&rooms);
+                }
             }
             if !ready {
                 member.parts.fill(None);

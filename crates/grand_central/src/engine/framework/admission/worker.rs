@@ -43,6 +43,8 @@ pub(crate) struct Verdicts<'a> {
 #[derive(Debug)]
 pub(crate) struct RequestVerdicts<'a>(Verdicts<'a>, u32, u32);
 
+type Rooms = [[f64; BandEntries::LEVELS]; super::put_out::RULES];
+
 #[derive(Debug)]
 pub(crate) enum WorkerVerdicts<'a> {
     Plain(Verdicts<'a>),
@@ -606,6 +608,19 @@ impl Since {
             self.moved_by(booked, sent);
         } else {
             self.load.sent.add(sent.0, sent.1);
+            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+                self.refreshed_room();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refreshed_room(&self) {
+        if self.load.over.load(SeqCst) & OVER_MASK != 0 {
+            self.rejudged();
+        } else if self.publish_request_room() {
+            let _ = self.load_limits.resized(self.pool);
         }
     }
 
@@ -659,42 +674,54 @@ impl Since {
     /// owes a wake.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
+        self.judged_with(true)
+    }
+
+    #[inline(always)]
+    fn judged_with(&self, publish: bool) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
                 return self.stabilize(false);
             }
         }
-        if self.load.room_lock.is_some() {
+        if publish && self.load.room_lock.is_some() {
             self.publish_request_room();
         }
         false
     }
 
-    pub(super) fn store_rooms(&self, rooms: &[[f64; BandEntries::LEVELS]; super::put_out::RULES]) {
-        for ((rule, stated), src) in self.load_limits.readings(&self.load).zip(rooms) {
-            if let (true, Some(dst)) = (rule.pool == self.pool, stated.room.as_deref()) {
-                dst.iter()
-                    .zip(src)
-                    .for_each(|(s, v)| s.store(v.to_bits(), Release));
+    pub(super) fn store_rooms(&self, rooms: &Rooms) -> bool {
+        let mut up = false;
+        for ((rule, st), src) in self.load_limits.readings(&self.load).zip(rooms) {
+            if let (true, Some(dst)) = (rule.pool == self.pool, st.room.as_deref()) {
+                dst.iter().zip(src).for_each(|(s, &v)| {
+                    up |= v > f64::from_bits(s.load(Relaxed));
+                    s.store(v.to_bits(), Release);
+                });
             }
         }
+        up
+    }
+
+    pub(super) fn invalidate_rooms(&self) {
+        self.store_rooms(&[[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES]);
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn publish_request_room(&self) {
+    pub(super) fn publish_request_room(&self) -> bool {
         let Some(lock) = self.load.room_lock.as_deref() else {
-            return;
+            return false;
         };
         let _guard = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
-        let levels = entries.levels();
         loop {
             let turn = self.load.restating.load(SeqCst);
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
-                    return;
+                    self.invalidate_rooms();
+                    return false;
                 }
                 continue;
             }
@@ -705,11 +732,12 @@ impl Since {
                 if skip || limits.counts_nothing(rule) {
                     continue;
                 }
-                let mut live = (held, 0.0);
-                if rule.reads_sends() {
-                    live = rule.live(&self.load, turn, held, stated);
-                }
-                for (lvl, slot) in row[..levels].iter_mut().enumerate() {
+                let live = if rule.reads_sends() {
+                    rule.live(&self.load, turn, held, stated)
+                } else {
+                    (held, 0.0)
+                };
+                for (lvl, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
                 }
             }
@@ -838,9 +866,6 @@ impl Since {
                 break;
             }
         }
-        if self.load.room_lock.is_some() {
-            self.publish_request_room();
-        }
         let flushed = pending.flush();
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
@@ -855,30 +880,47 @@ impl Since {
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
         loop {
+            let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
                 if self.load.leave_to_restate(turn) {
+                    if room_guard.is_some() {
+                        self.invalidate_rooms();
+                    }
                     return RecheckStep {
                         cleared: 0,
                         added: 0,
                         deferred: true,
                     };
                 }
+                drop(room_guard);
                 was = self.load.over.load(SeqCst);
                 continue;
             }
             let mut next = was;
+            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let rules = load_limits.readings(&self.load);
-            for (at, (rule, stated)) in rules.enumerate() {
+            for (at, ((rule, stated), row)) in rules.zip(&mut rooms).enumerate() {
                 let counts = was & uncounted_bit(at) == 0;
-                if rule.pool != self.pool || !rule.reads_sends() || !counts {
+                let track = stated.room.is_some() && !load_limits.counts_nothing(rule);
+                if rule.pool != self.pool || !counts || (!rule.reads_sends() && !track) {
                     continue;
                 }
                 let (held, cap) = stated.read();
-                let (held, added) = rule.live(&self.load, turn, held, stated);
-                for level in 0..entries.levels() {
+                let (held, added) = if rule.reads_sends() {
+                    rule.live(&self.load, turn, held, stated)
+                } else {
+                    (held, 0.0)
+                };
+                for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
+                    if track && !cap.is_infinite() {
+                        *slot = load_limits.room_of(over, held, added);
+                    }
+                    if !rule.reads_sends() {
+                        continue;
+                    }
                     let bit = over_bit(at, level);
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
@@ -894,8 +936,12 @@ impl Since {
             }
             if self.load.restating.load(SeqCst) != turn {
                 // A restate began inside the reads: judge again.
+                drop(room_guard);
                 was = self.load.over.load(SeqCst);
                 continue;
+            }
+            if let Some(_guard) = room_guard {
+                self.store_rooms(&rooms);
             }
             if next == was {
                 if self.load.load_panicked.load(SeqCst) {
@@ -907,7 +953,6 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 if notify_resized {
-                    self.publish_request_room();
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {
@@ -961,7 +1006,7 @@ impl Since {
                         self.load_limits.moved(self.pool, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
-                            self.judged();
+                            self.judged_with(false);
                         }
                     }
                     if was != read {

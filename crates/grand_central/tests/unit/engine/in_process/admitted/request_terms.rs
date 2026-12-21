@@ -722,3 +722,106 @@ async fn enforced_first_fit_and_best_fit_queues_honor_request_metrics() {
     placed40.sent(Side::Single);
     drop((a, b, placed40));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn fractional_share_mixed_send_and_request_rule_admits_fitting_ticket_in_first_fit_and_best_fit(
+) {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::{Ticket, Turn},
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut cx = Context::from_waker(Waker::noop());
+    let tokens40 = vec![1_u32; 40];
+    let tokens30 = vec![1_u32; 30];
+    let tokens10 = vec![1_u32; 10];
+    let tokens5 = vec![1_u32; 5];
+
+    for order in ["first-fit", "best-fit"] {
+        let doc = cap_spec(
+            json!({
+                "share": 0.5,
+                "load_limits": {
+                    "single": [{
+                        "limit": 100,
+                        "metrics": [
+                            { "name": "sent.tokens" },
+                            { "name": "request.max_output_tokens" }
+                        ]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 4000,
+                        "order": order
+                    }]
+                }
+            }),
+            json!({}),
+        );
+        let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place_tok = |tokens: &[u32], max_out: u32, ticket: Option<Ticket>| {
+            engine
+                .place(&PlaceRequest {
+                    priority: -100,
+                    ticket,
+                    prompt: Prompt {
+                        tokens: Some(tokens),
+                        ..Prompt::NONE
+                    },
+                    max_output_tokens: max_out,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+                })
+                .map(Placement::kept)
+        };
+
+        let mut a = place_tok(&tokens40, 0, None).expect("40 tokens fit under share 0.5 (80/100)");
+        a.sent(Side::Single);
+        let mut b = place_tok(&tokens10, 0, None).expect("10 more tokens fill 50/50 share ceiling");
+        b.sent(Side::Single);
+
+        let Err(Unplaced::Held(t_over)) = place_tok(&tokens5, 25, None) else {
+            panic!("{order}: 25-token output head must wait while full");
+        };
+        let Err(Unplaced::Held(t_fit)) = place_tok(&tokens30, 5, None) else {
+            panic!("{order}: fitting 30-prompt/5-output ticket must wait while full");
+        };
+        let mut placed_fit = {
+            let mut wait_over = pin!(engine.turn(t_over));
+            let mut wait_fit = pin!(engine.turn(t_fit));
+            assert!(wait_over.as_mut().poll(&mut cx).is_pending());
+            assert!(wait_fit.as_mut().poll(&mut cx).is_pending());
+
+            b.ended(Side::Single, ok);
+            assert!(
+                wait_over.as_mut().poll(&mut cx).is_pending(),
+                "{order}: 25-token output exceeds share-adjusted room 20"
+            );
+            assert_eq!(
+                wait_fit.as_mut().poll(&mut cx),
+                Poll::Ready(Turn::Now),
+                "{order}: 30-prompt/5-output ticket satisfies 80+5<100 and 40+30<=100"
+            );
+            place_tok(&tokens30, 5, Some(t_fit)).expect("fitting ticket places after turn")
+        };
+        placed_fit.sent(Side::Single);
+        drop((a, b, placed_fit));
+    }
+}

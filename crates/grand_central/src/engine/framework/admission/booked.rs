@@ -260,6 +260,7 @@ impl LoadLimits {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Measure {
     pub(crate) room: f64,
+    pub(crate) request_room: f64,
     pub(crate) whole: f64,
     pub(crate) request: f64,
     pub(crate) token: f64,
@@ -271,6 +272,7 @@ pub(crate) struct Measure {
 impl Measure {
     pub(crate) const NONE: Self = Self {
         room: 0.0,
+        request_room: f64::INFINITY,
         whole: 0.0,
         request: 0.0,
         token: 0.0,
@@ -293,27 +295,35 @@ impl Measure {
 
     #[inline(always)]
     pub(crate) fn full(&self) -> bool {
-        self.pool != 0 && self.room <= 0.0
+        self.pool != 0 && (self.room <= 0.0 || self.request_room <= 0.0)
     }
 
     /// None where the part cannot fit there; a part within a rounding of either bound leaves none
     /// where it fits.
     #[inline(always)]
     pub(crate) fn left_by(&self, part: Part, pools: u8) -> Option<f64> {
+        let mut req_left = f64::INFINITY;
         let asked = if pools & self.pool == 0 {
+            req_left = self.request_room;
             0.0
         } else {
             let p = Left(part).whole();
             let req = self.request_terms.load_of(part.tokens, p.output);
-            if req > 0.0 && req >= self.room {
+            if req > 0.0 && req >= self.request_room {
                 return None;
             }
+            if req > 0.0 {
+                req_left = self.request_room - req;
+            }
             let whole = self.request + f64::from(p.tokens) * self.token;
-            (whole + f64::from(p.uncached) * self.uncached).max(req)
+            whole + f64::from(p.uncached) * self.uncached
         };
+        if self.room.is_infinite() {
+            return Some(req_left.min(self.request_room));
+        }
         let left = self.room - asked;
         if left >= 0.0 && asked <= self.whole {
-            return Some(left);
+            return Some(left.min(req_left));
         }
         let rounding = Self::ROUNDING * (self.whole + asked);
         (-left <= rounding || asked > self.whole - rounding).then_some(0.0)
@@ -429,7 +439,11 @@ impl LoadLimits {
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
         let members = self.pools.get(rule.pool)?.sizing.as_ref()?.lock();
         let mut whole = f64::INFINITY;
-        let mut best = None;
+        let mut best: Option<(f64, f64, f64)> = None;
+        let mut keep = |s: f64, q: f64, m: f64| {
+            let r = s.min(q) / m;
+            best = Some(best.map_or((s, q, r), |(a, b, c)| (a.max(s), b.max(q), c.max(r))));
+        };
         for member in members.values().filter_map(Weak::upgrade) {
             if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
                 continue;
@@ -441,15 +455,17 @@ impl LoadLimits {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
-            if rule.reads_request() {
-                let room = stated.room(level);
-                if room == f64::INFINITY {
+            let req = if rule.reads_request() {
+                stated.room(level)
+            } else {
+                f64::INFINITY
+            };
+            if !rule.reads_sends() {
+                if req == f64::INFINITY {
                     return None;
                 }
                 whole = whole.min(cap);
-                best = best
-                    .filter(|&(most, _)| most >= room)
-                    .or(Some((room, mark)));
+                keep(f64::INFINITY, req, mark);
                 continue;
             }
             let ((used, _), added) = rule.live(&member, turn, held, stated);
@@ -460,13 +476,12 @@ impl LoadLimits {
                 mark - load
             };
             whole = whole.min(cap);
-            if best.is_none_or(|(most, _)| room > most) {
-                best = Some((room, mark));
-            }
+            keep(room, req, mark);
         }
-        let (room, mark) = best?;
+        let (room, request_room, ratio) = best?;
         let measure = Measure {
             room,
+            request_room,
             whole,
             request: rule.terms.sent_requests + rule.terms.in_flight,
             token: rule.terms.sent_tokens,
@@ -474,7 +489,7 @@ impl LoadLimits {
             request_terms: rule.request_terms,
             pool: 1 << rule.pool,
         };
-        Some((room / mark, measure))
+        Some((ratio, measure))
     }
 
     #[inline(never)]
@@ -482,11 +497,12 @@ impl LoadLimits {
         if self.waiting_for_count() || self.closed() & crossed_for(level) != 0 {
             return Measure::FULL;
         }
-        let rules = self
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| rule.reads_sends() || rule.reads_request());
+        let enforced = self.enforced_queue_pools();
+        let rules = self.rules.iter().enumerate().filter(|(_, rule)| {
+            enforced & (1 << rule.pool) != 0
+                && !self.counts_nothing(rule)
+                && (rule.reads_sends() || rule.reads_request())
+        });
         let measures = rules.filter_map(|(at, rule)| self.room_on(level, at, rule));
         let tightest = measures.min_by(|a, b| a.0.total_cmp(&b.0));
         tightest.map_or(Measure::NONE, |(_, measure)| measure)

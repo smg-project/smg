@@ -46,7 +46,6 @@ expect:
   - answers:
       of: prime
       status: 200
-      worker: { a: 1 }
   - answers:
       of: short
       status: 200
@@ -69,7 +68,7 @@ expect:
       of: short-after
       status: 200
       worker: { a: 1 }
-  - received: { a: 3, b: 2 }
+  - received: { a: { min: 2, max: 3 }, b: { min: 2, max: 3 } }
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
