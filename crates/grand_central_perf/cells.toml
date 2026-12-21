@@ -280,6 +280,12 @@ program = "in_process"
 args = "--cell consistent_hashing --workers {workers} --callers 1 --decisions {count} --entry decide_at --upkeep-thread 0"
 
 [[cell]]
+name = "consistent-hashing-ring"
+part = "A keyed decision under the `consistent_hashing` preset at the engine's own entry, placed on the scorer's own ring."
+program = "in_process"
+args = "--cell consistent_hashing_ring --workers {workers} --callers 1 --decisions {count} --entry decide_at --upkeep-thread 0"
+
+[[cell]]
 name = "consistent-hashing-no-key"
 part = "The `consistent_hashing` preset with a request that carries no routing key: `place` checks headers and places it on the short path."
 program = "in_process"

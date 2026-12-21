@@ -108,7 +108,7 @@ A cell is one line of one of Grand Central's own bench programs.
 | `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
 | `sessions-no-key` | That document with a request that carries no session header. |
 | `sessions-ruled` | A returning sticky session under `session-affinity` and `least-load` (`best`) with a route `admits` rule. |
-| `consistent-hashing`, `consistent-hashing-no-key` | A keyed decision on the `consistent_hashing` preset's ring, and an unkeyed one through `place`. |
+| `consistent-hashing`, `consistent-hashing-ring`, `consistent-hashing-no-key` | A keyed decision on the host's lent ring, one on the scorer's own ring, and an unkeyed one through `place`. |
 | `consistent-hashing-by-header`, `consistent-hashing-by-header-no-key` | The same keyed and unkeyed ring decisions behind a binding matching the session-key header. |
 | `random`, `round-robin`, `passthrough` | A plain decision under each of those presets, which one pick of its picker decides. |
 | `least-load` | A plain decision under the `least_load` preset, which reads every worker's report. |

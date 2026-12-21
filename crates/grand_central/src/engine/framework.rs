@@ -41,7 +41,9 @@ use crate::{
     },
     load::signals::SignalCells,
     policies::{
-        consistent_hashing::LentRing, prefix_hash::HeadRule, random::Random,
+        consistent_hashing::{LentRing, Ring},
+        prefix_hash::HeadRule,
+        random::Random,
         round_robin::RoundRobin,
     },
     stages::{
@@ -317,6 +319,29 @@ pub trait Scorer: Lifecycle + Debug {
     ) -> usize {
         let _ = most;
         self.own_by_place(facts, rows, place_of, keep)
+    }
+
+    /// Walk by place using an optional pre-indexed host `ring`; defaults to
+    /// [`Self::own_by_place_most`], which walks a lent ring only.
+    fn own_by_place_in(
+        &self,
+        facts: &RequestFacts<'_>,
+        ring: Option<&Arc<Ring>>,
+        rows: usize,
+        most: usize,
+        place_of: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        let _ = ring;
+        if facts.ring.is_none() || facts.ring_positions.is_empty() {
+            return 0;
+        }
+        self.own_by_place_most(facts, rows, most, place_of, keep)
+    }
+
+    /// Whether `id` is fenced against routing on an unlent host ring.
+    fn fences_worker(&self, _id: WorkerId) -> bool {
+        false
     }
 
     /// How this scorer's values lie ([`ScoreSpread`]), asked once when the engine is built.
