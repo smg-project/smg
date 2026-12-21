@@ -1421,10 +1421,10 @@ where
         if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
             return poll_offload(this, bytes, typed::<T>, cx);
         }
-        if std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
-            || std::any::TypeId::of::<T>()
-                == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        if let Some(poll_fn) = direct_poll_chat_fn::<T>() {
+            return poll_fn(bytes);
+        }
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
         {
             return typed_poll_direct(bytes);
         }
@@ -1908,10 +1908,26 @@ where
 #[cfg(feature = "axum")]
 #[cold]
 #[inline(never)]
-fn poll_stock_ready<T: DeserializeOwned + Validate + Normalizable + 'static>(
+pub(crate) fn poll_stock_ready<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
     std::task::Poll::Ready(stock(bytes))
+}
+
+#[cfg(feature = "axum")]
+type DirectPollFn<T> = fn(Bytes) -> std::task::Poll<Result<ValidatedJson<T>, Response>>;
+
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn direct_poll_chat_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
+) -> Option<DirectPollFn<T>> {
+    let mut out: Option<DirectPollFn<T>> = None;
+    if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<Option<DirectPollFn<crate::chat::ChatCompletionRequest>>>()
+    {
+        *slot = Some(crate::chat::typed_poll_chat::<Bytes>);
+    }
+    out
 }
 
 /// In-place `Poll::Ready` fill path for request types exposing `wire_default` and
@@ -1922,19 +1938,6 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
     let mut out: std::task::Poll<Result<ValidatedJson<T>, Response>> = std::task::Poll::Pending;
-    if let Some(chat_out) = (&mut out as &mut dyn std::any::Any).downcast_mut::<std::task::Poll<
-        Result<ValidatedJson<crate::chat::ChatCompletionRequest>, Response>,
-    >>() {
-        return match try_fill_poll_in_place(
-            bytes,
-            chat_out,
-            crate::chat::ChatCompletionRequest::wire_default,
-            |req, de| req.deserialize_into(de),
-        ) {
-            Ok(()) => out,
-            Err(bytes) => poll_stock_ready(bytes),
-        };
-    }
     if let Some(gen_out) = (&mut out as &mut dyn std::any::Any)
         .downcast_mut::<std::task::Poll<Result<ValidatedJson<crate::generate::GenerateRequest>, Response>>>(
         )
@@ -2052,7 +2055,7 @@ fn stock<T: DeserializeOwned + Validate + Normalizable + 'static>(
 
 #[cfg(feature = "axum")]
 #[cold]
-fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
+pub(crate) fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
     let (param, code) = first_violation(validation_errors);
     rejection(
         StatusCode::BAD_REQUEST,
@@ -2064,7 +2067,7 @@ fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
 
 #[cfg(feature = "axum")]
 #[inline]
-fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
+pub(crate) fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
     let validated = if let Some(chat) =
         (data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
     {
@@ -6064,6 +6067,96 @@ mod pool_tests {
                 .await
                 .unwrap_or_default();
             assert_eq!(db, sb);
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_poll_chat_hot_and_cold_spill_matches_stock_parity() {
+        use crate::chat::ChatCompletionRequest;
+
+        let run_chat = |body: &'static [u8]| async move {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+        };
+
+        let accepted: &[&[u8]] = &[
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.7,"top_p":0.9,"max_tokens":16,"max_completion_tokens":32,"stream":true}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"Return JSON."}],"response_format":{"type":"json_object"}}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1,"stop":["END"],"seed":42,"user":"u1","frequency_penalty":0.1}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"lora_path":"a","rid":"r1","extra_b":2}"#,
+            br#"{"extra_a":1,"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"extra_b":2}"#,
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"kimi-k2","messages":[{"role":"user","content":"hi"}]}"#,
+        ];
+        for body in accepted {
+            let Ok(ValidatedJson(direct)) = run_chat(body).await else {
+                panic!(
+                    "direct chat read failed for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            let Ok(ValidatedJson(stock_req)) =
+                stock::<ChatCompletionRequest>(Bytes::from_static(body))
+            else {
+                panic!(
+                    "stock chat read failed for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            assert_eq!(
+                serde_json::to_value(&direct).expect("serialize direct"),
+                serde_json::to_value(&stock_req).expect("serialize stock"),
+                "accepted body mismatch for {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+
+        let rejected: &[&[u8]] = &[
+            br#"{"model":"m","messages":[]}"#,
+            br#"{"model":"m","messages":[{"role":"root","content":"hi"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":2.5}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":true}}"#,
+            br#"{"extra_a":1,"model":"m","messages":[{"role":"user","content":"hi"}],"model":"dup"}"#,
+            br#"{"model":"m","lora_path":"a","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"temperature":0.6}"#,
+            br#"{"model":"m","lora_path":"a"}"#,
+            br#"{"extra_a":1,"messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":10,"max_completion_tokens":20}"#,
+            br#"{"model":"gpt-4o","messages":[{"role":"tool","tool_call_id":"call_1","content":"ok"}]}"#,
+        ];
+        for body in rejected {
+            let Err(direct_err) = run_chat(body).await else {
+                panic!(
+                    "direct chat read must fail for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            let Err(stock_err) = stock::<ChatCompletionRequest>(Bytes::from_static(body)) else {
+                panic!(
+                    "stock chat read must fail for {}",
+                    String::from_utf8_lossy(body)
+                );
+            };
+            assert_eq!(direct_err.status(), stock_err.status());
+            let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            assert_eq!(
+                db,
+                sb,
+                "rejection body mismatch for {}",
+                String::from_utf8_lossy(body)
+            );
         }
     }
 }

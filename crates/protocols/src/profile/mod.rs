@@ -694,9 +694,13 @@ const ALL_CHAT_EXTENSIONS_ARE_KIMI: () = {
 };
 
 #[inline]
-fn strip_foreign_chat_extensions(req: &mut ChatCompletionRequest, active: ProviderProfile) {
+pub(crate) fn strip_foreign_chat_extensions_parts(
+    model: &str,
+    messages: &mut [ChatMessage],
+    active: ProviderProfile,
+) {
     let () = ALL_CHAT_EXTENSIONS_ARE_KIMI;
-    let mut tail = req.messages.as_mut_slice();
+    let mut tail = messages;
     while let Some((first, rest)) = tail.split_first_mut() {
         let populated = match first {
             ChatMessage::System { ext, .. } => !ext.is_empty(),
@@ -708,11 +712,16 @@ fn strip_foreign_chat_extensions(req: &mut ChatCompletionRequest, active: Provid
             }
         };
         if populated {
-            drop_foreign_chat_extensions(&req.model, active, first, rest);
+            drop_foreign_chat_extensions(model, active, first, rest);
             return;
         }
         tail = rest;
     }
+}
+
+#[inline]
+fn strip_foreign_chat_extensions(req: &mut ChatCompletionRequest, active: ProviderProfile) {
+    strip_foreign_chat_extensions_parts(&req.model, &mut req.messages, active);
 }
 
 #[inline]
