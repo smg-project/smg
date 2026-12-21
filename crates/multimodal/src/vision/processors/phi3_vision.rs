@@ -7,7 +7,10 @@ use ndarray::{Array3, IxDyn};
 
 use crate::{
     buffer_pool,
-    encoder_inputs::{f16c_kernel_runs, write_floats, EncoderDtype, EncoderInput, PixelNorm},
+    encoder_inputs::{
+        f16c_kernel_runs, write_bf16_strided_rows, write_bf16_tile_rows, write_floats,
+        EncoderDtype, EncoderInput, PixelNorm,
+    },
     pixel_convert::WireWriter,
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -421,6 +424,8 @@ impl Phi3VisionProcessor {
             write_float_tiles_under_white_rows(
                 &planes, w, columns, image_rows, self.white, dtype, tile_slot,
             );
+        } else if dtype == EncoderDtype::BFloat16 {
+            write_bf16_tile_rows(&planes, h, w, tile, columns, tiles, tile_slot);
         } else {
             // Kept apart from the banded walk on purpose: that one adds a clamp of each tile's rows
             // and six empty fills a tile, which a canvas with no band does not need.
@@ -549,9 +554,13 @@ fn write_float_tiles_under_white_rows(
             let (above, rest) = block.split_at_mut((first - rows.start) * run_bytes);
             let (among, below) = rest.split_at_mut((last - first) * run_bytes);
             fill_words(above, *word, dtype);
-            for (y, run) in (first..last).zip(among.chunks_exact_mut(run_bytes)) {
-                let start = y * width + grid_x * tile;
-                write_floats(run, &plane[start..start + tile], dtype);
+            if dtype == EncoderDtype::BFloat16 {
+                write_bf16_strided_rows(among, plane, width, grid_x * tile, tile, first..last);
+            } else {
+                for (y, run) in (first..last).zip(among.chunks_exact_mut(run_bytes)) {
+                    let start = y * width + grid_x * tile;
+                    write_floats(run, &plane[start..start + tile], dtype);
+                }
             }
             fill_words(below, *word, dtype);
         }
