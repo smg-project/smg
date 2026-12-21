@@ -104,3 +104,175 @@ fn deepseek_v41_chat_direct_spans_and_prefix_take_two_allocations() {
     .join()
     .expect("v41 pin thread");
 }
+
+#[test]
+fn deepseek_v41_image_fallback_clones_json_schema_once() {
+    use std::collections::HashMap;
+
+    use serde_json::{Map, Value};
+
+    let (_dir, tok) = load_v41_tokenizer();
+    std::thread::spawn(move || {
+        let make_kwargs = |n_props: usize| {
+            let mut props = Map::new();
+            for i in 0..n_props {
+                props.insert(
+                    format!("field_{i:02}"),
+                    json!({ "type": "string", "description": format!("desc-{i:02}") }),
+                );
+            }
+            let mut m = HashMap::new();
+            m.insert(
+                "response_format".to_string(),
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "resp",
+                        "schema": { "type": "object", "properties": Value::Object(props) }
+                    }
+                }),
+            );
+            m
+        };
+        let kwargs = make_kwargs(40);
+        let img_msgs = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": "https://example.invalid/i.png"}}
+            ]
+        })];
+        let text_msgs = vec![json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "describe"}]
+        })];
+        let mk = || ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            template_kwargs: Some(&kwargs),
+            ..ChatTemplateParams::default()
+        };
+        let _ = tok
+            .apply_chat_template_with_encoding(&img_msgs, mk(), None)
+            .expect("warm img");
+        let _ = tok
+            .apply_chat_template_with_encoding(&text_msgs, mk(), None)
+            .expect("warm text");
+        let (img_out, img_calls) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&img_msgs, mk(), None)
+                .expect("img json_schema")
+        });
+        let (text_out, text_calls) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&text_msgs, mk(), None)
+                .expect("text json_schema")
+        });
+        assert!(img_out.text.contains("field_39") && text_out.text.contains("field_39"));
+        // Resolving a 40-property `json_schema` twice on the image fallback adds a full
+        // second deep-clone's worth of map and string allocations above the direct road.
+        assert!(
+            img_calls <= text_calls + 40,
+            "image fallback cloned 40-property json_schema twice ({img_calls} vs direct {text_calls})"
+        );
+    })
+    .join()
+    .expect("v41 json_schema fallback pin thread");
+}
+
+#[test]
+fn deepseek_v41_marked_road_tool_calls_reuse_scratch() {
+    use llm_tokenizer::encoders::deepseek_v41;
+
+    let (_dir, tok) = load_v41_tokenizer();
+    std::thread::spawn(move || {
+        let plain_msgs = vec![
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": "a"}),
+        ];
+        let tc_msgs = vec![
+            json!({"role": "user", "content": "q"}),
+            json!({
+                "role": "assistant",
+                "content": "a",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": {"query": "hello", "limit": 5}}
+                }]
+            }),
+        ];
+        let p = deepseek_v41::EncodeParams::default();
+        let _ = deepseek_v41::encode_messages(&tc_msgs, deepseek_v41::ThinkingMode::Chat, &p)
+            .expect("warm tc");
+        let (_, plain_calls) = allocations_during(|| {
+            deepseek_v41::encode_messages(&plain_msgs, deepseek_v41::ThinkingMode::Chat, &p)
+                .expect("plain")
+        });
+        let (tc_out, tc_calls) = allocations_during(|| {
+            deepseek_v41::encode_messages(&tc_msgs, deepseek_v41::ThinkingMode::Chat, &p)
+                .expect("tc")
+        });
+        assert!(tc_out.contains("name=\"search\"") && tc_out.contains("name=\"query\""));
+        let img_tc = vec![
+            json!({
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/i.png"}}]
+            }),
+            json!({
+                "role": "assistant",
+                "content": "a",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f1", "arguments": {"a": "x".repeat(512)}}},
+                    {"id": "c2", "type": "function", "function": {"name": "f2", "arguments": {"b": "y".repeat(512)}}}
+                ]
+            }),
+        ];
+        let img_big_tc = vec![
+            json!({
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "https://example.invalid/i.png"}}]
+            }),
+            json!({
+                "role": "assistant",
+                "content": "a",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f1", "arguments": {"a": "x".repeat(8_192)}}},
+                    {"id": "c2", "type": "function", "function": {"name": "f2", "arguments": {"b": "y".repeat(8_192)}}}
+                ]
+            }),
+        ];
+        let chat = || ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(false),
+            ..ChatTemplateParams::default()
+        };
+        let _ = tok
+            .apply_chat_template_with_encoding(&img_big_tc, chat(), None)
+            .expect("warm big img tc");
+        let (_, small_img_calls) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&img_tc, chat(), None)
+                .expect("small img tc")
+        });
+        let (big_img_out, big_img_calls) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&img_big_tc, chat(), None)
+                .expect("big img tc")
+        });
+        assert!(big_img_out.text.len() > 16_000);
+        // Without `marked_buf()`, a nested empty `PromptScratchHold` allocates and doubles
+        // a fresh buffer on every marked tool_calls render; writing into the warm prompt
+        // buffer holds exact counts for both `encode_messages` and the image fallback.
+        assert_eq!(
+            tc_calls, 26,
+            "warm encode_messages with tool_calls must write into marked_buf() (plain={plain_calls})"
+        );
+        assert_eq!(
+            small_img_calls, 124,
+            "warm image fallback with tool_calls must write into marked_buf()"
+        );
+        assert_eq!(
+            big_img_calls, small_img_calls,
+            "16 KB vs 1 KB marked fallback tool_calls must add no nested scratch growths"
+        );
+    })
+    .join()
+    .expect("v41 marked tool_calls scratch pin thread");
+}

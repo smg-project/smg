@@ -1187,6 +1187,7 @@ pub(crate) mod tests {
         V41_SPAN_CALLS.with(std::cell::Cell::get)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "test helper")]
     fn assert_v41_spans_match_flatten(
         label: &str,
         msgs: &[Value],

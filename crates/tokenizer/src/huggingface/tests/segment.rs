@@ -496,8 +496,10 @@ fn segment_ids(tok: &HuggingFaceTokenizer, messages: &[Value]) -> Vec<u32> {
             match apply_deepseek_v41_spans(Cow::Borrowed(messages), &chat_params(), table, 0)
                 .expect("the direct span rendering")
             {
-                Ok((spans, _)) => marks::segments_from_spans(spans.text(), spans.controls()),
-                Err(msgs) => {
+                SpanRender::Direct { spans, .. } => {
+                    marks::segments_from_spans(spans.text(), spans.controls())
+                }
+                SpanRender::Fallback(msgs) => {
                     let marked = tok
                         .render_marked(msgs, chat_params())
                         .map(|(marked, _)| marked)
@@ -1502,6 +1504,19 @@ fn deepseek_v41_direct_spans_bypass_flatten_and_preserve_security_line() {
         );
         assert_eq!(out_b.text, out_o.text, "{label}: bor/own text");
         assert!(!marks::has_marks(&out_b.text), "{label}: marks leaked");
+        let flat_fb = v41
+            .apply_chat_template(&msgs, params(false, false))
+            .unwrap_or_else(|e| panic!("{label} apply_chat_template: {e}"));
+        assert_eq!(flat_fb, out_b.text, "{label}: apply_chat_template text");
+        assert!(
+            !marks::has_marks(&flat_fb),
+            "{label}: apply_chat_template leaked marks"
+        );
+        assert_eq!(
+            flat_fb.matches("<｜deepseek_image｜>").count(),
+            1,
+            "{label}: apply_chat_template image token count"
+        );
         let ids_b = ids_of(&v41, out_b);
         let ids_o = ids_of(&v41, out_o);
         assert_eq!(ids_b, ids_o, "{label}: bor/own ids");
@@ -1511,7 +1526,7 @@ fn deepseek_v41_direct_spans_bypass_flatten_and_preserve_security_line() {
             None,
             None,
             deepseek_v41::ThinkingMode::Chat,
-            &deepseek_v41::EncodeParams::default(),
+            deepseek_v41::EncodeParams::default(),
         )
         .unwrap_or_else(|e| panic!("{label} ref: {e}"));
         let ref_segs = marks::segments(&ref_m).unwrap_or_else(|e| panic!("{label} ref segs: {e}"));
@@ -1529,7 +1544,7 @@ fn deepseek_v41_direct_spans_bypass_flatten_and_preserve_security_line() {
         )
         .unwrap_or_else(|e| panic!("{label} direct spans err: {e}"));
         assert!(
-            direct_spans.is_err(),
+            matches!(direct_spans, SpanRender::Fallback(_)),
             "{label}: apply_deepseek_v41_spans must decline"
         );
         let direct_wrapper = v41
@@ -1680,7 +1695,7 @@ fn deepseek_v41_direct_spans_seeded_multiturn_tools_images_parity() {
     };
     let pick = |r: &mut u64| baits[next(r) as usize % baits.len()];
     let (mut from_text, mut deferred, mut direct_hits, mut fallback_hits) = (0usize, 0, 0, 0);
-    let (mut direct_marked_cont, mut fb_marked_cont) = (0usize, 0);
+    let (mut direct_marked_cont, mut fb_marked_cont, mut cont_after_tool) = (0usize, 0, 0);
     let (mut direct_bor, mut direct_own, mut fb_bor, mut fb_own) = (0usize, 0, 0, 0);
     let (mut direct_chat, mut direct_think, mut fb_chat, mut fb_think) = (0usize, 0, 0, 0);
     // 26 shape slots: every V4.1 role, part type, content_blocks variant, tools, rf, tasks, cont, marked keys.
@@ -1803,9 +1818,19 @@ fn deepseek_v41_direct_spans_seeded_multiturn_tools_images_parity() {
             }
         };
         let ends_asst = next(&mut rng) % 2 == 0;
-        let with_tool_turn = !ends_asst && next(&mut rng) % 5 == 0;
+        let with_tool_turn = next(&mut rng) % 5 == 0;
         let marked_asst = ends_asst && next(&mut rng) % 3 == 0;
-        if ends_asst || with_tool_turn {
+        if with_tool_turn {
+            shape_hits[18] += 1;
+            msgs.push(json!({
+                "role": "assistant",
+                "reasoning_content": payload(&mut rng),
+                "content": payload(&mut rng),
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": {"k": payload(&mut rng)}}}]
+            }));
+            msgs.push(json!({"role": "tool", "tool_call_id": "c1", "content": payload(&mut rng)}));
+        }
+        if ends_asst {
             let mut a = serde_json::Map::new();
             if marked_asst {
                 shape_hits[17] += 1;
@@ -1815,19 +1840,7 @@ fn deepseek_v41_direct_spans_seeded_multiturn_tools_images_parity() {
             }
             a.insert("reasoning_content".into(), json!(payload(&mut rng)));
             a.insert("content".into(), json!(payload(&mut rng)));
-            if with_tool_turn {
-                a.insert(
-                    "tool_calls".into(),
-                    json!([{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": {"k": payload(&mut rng)}}}]),
-                );
-            }
             msgs.push(Value::Object(a));
-            if with_tool_turn {
-                shape_hits[18] += 1;
-                msgs.push(
-                    json!({"role": "tool", "tool_call_id": "c1", "content": payload(&mut rng)}),
-                );
-            }
         }
         if !ends_asst && next(&mut rng) % 11 == 0 {
             shape_hits[19] += 1;
@@ -1856,6 +1869,9 @@ fn deepseek_v41_direct_spans_seeded_multiturn_tools_images_parity() {
         let cont = ends_asst && next(&mut rng) % 2 == 0;
         if cont {
             shape_hits[25] += 1;
+            if with_tool_turn {
+                cont_after_tool += 1;
+            }
         }
         let thinking = next(&mut rng) % 2 == 0;
         let owned = next(&mut rng) % 2 == 0;
@@ -1926,10 +1942,14 @@ fn deepseek_v41_direct_spans_seeded_multiturn_tools_images_parity() {
             PromptEncoding::Deferred(_) => deferred += 1,
         }
         let mut ref_msgs = msgs.clone();
-        let expected_cont = cont && (took_direct || !marked_asst);
-        if expected_cont {
-            if let Some(obj) = ref_msgs.last_mut().and_then(Value::as_object_mut) {
-                obj.insert("wo_eos".into(), json!(true));
+        if cont {
+            if let Some(last) = ref_msgs.last_mut() {
+                if let Cow::Owned(mut stripped) = marks::without_marks(std::slice::from_ref(last)) {
+                    *last = stripped.swap_remove(0);
+                }
+                if let Some(obj) = last.as_object_mut() {
+                    obj.insert("wo_eos".into(), json!(true));
+                }
             }
         }
         let mode = if thinking {
@@ -1945,27 +1965,29 @@ fn deepseek_v41_direct_spans_seeded_multiturn_tools_images_parity() {
             req_tools.as_deref(),
             ref_rf,
             mode,
-            &deepseek_v41::EncodeParams::default(),
+            deepseek_v41::EncodeParams::default(),
         )
         .unwrap_or_else(|e| panic!("v41 ref {case}: {e}"));
         let want_gen = ends_with_generation_header(&ref_m);
         assert_eq!(out.generation_prompt, want_gen, "v41 case {case} gen flag");
-        assert_eq!(
-            out.continued_final_message, expected_cont,
-            "v41 case {case} cont"
-        );
+        assert_eq!(out.continued_final_message, cont, "v41 case {case} cont");
         if took_direct {
-            let (sp, sp_cont) = apply_deepseek_v41_spans(
+            let SpanRender::Direct {
+                spans: sp,
+                continued_final_message: sp_cont,
+            } = apply_deepseek_v41_spans(
                 Cow::Borrowed(&msgs),
                 &mk(),
                 deepseek_v41::EffortTable::Rescaled,
                 0,
             )
             .unwrap_or_else(|e| panic!("v41 case {case} spans: {e}"))
-            .unwrap_or_else(|_| panic!("v41 case {case} spans unexpectedly declined"));
+            else {
+                panic!("v41 case {case} spans unexpectedly declined");
+            };
             let (flat_text, flat_controls) =
                 marks::flatten(&ref_m).unwrap_or_else(|e| panic!("v41 case {case} flatten: {e}"));
-            assert_eq!(sp_cont, expected_cont, "v41 case {case} span cont");
+            assert_eq!(sp_cont, cont, "v41 case {case} span cont");
             assert_eq!(sp.text(), flat_text, "v41 case {case} span text");
             assert_eq!(
                 sp.controls(),
@@ -1992,6 +2014,7 @@ fn deepseek_v41_direct_spans_seeded_multiturn_tools_images_parity() {
             && fallback_hits > 0
             && direct_marked_cont > 0
             && fb_marked_cont > 0
+            && cont_after_tool > 0
             && direct_bor > 0
             && direct_own > 0
             && fb_bor > 0
@@ -2004,6 +2027,224 @@ fn deepseek_v41_direct_spans_seeded_multiturn_tools_images_parity() {
     );
     for (idx, &n) in shape_hits.iter().enumerate() {
         assert!(n > 0, "seeded shape slot {idx} had 0 hits");
+    }
+}
+
+#[test]
+fn deepseek_v41_direct_and_fallback_agree_on_all_continuation_and_merge_shapes() {
+    let mut added_v41: Vec<&str> = ADDED.to_vec();
+    added_v41.extend([
+        "<｜deepseek_image｜>",
+        "<｜ref｜>",
+        "<｜/ref｜>",
+        "<｜action｜>",
+    ]);
+    let v41 = v41_like(&added_v41);
+
+    // Every marked continuation shape is rendered both directly and forced through the
+    // marked fallback via an earlier turn carrying `content_blocks: []` (which renders
+    // identically to an empty user text while triggering `may_carry_image`).
+    let shapes: [(&str, Value, bool); 5] = [
+        (
+            "marked_role_key",
+            json!({"ro\u{FDD0}le": "assistant", "content": "tail"}),
+            true,
+        ),
+        (
+            "marked_role_value",
+            json!({"role": "assi\u{FDD0}stant", "content": "tail"}),
+            true,
+        ),
+        (
+            "colliding_role_user",
+            json!({"role": "assistant", "role\u{FDD1}": "user", "content": "tail"}),
+            false,
+        ),
+        (
+            "colliding_role_assistant",
+            json!({"role": "user", "ro\u{FDD0}le": "assistant", "content": "tail"}),
+            true,
+        ),
+        (
+            "marked_wo_eos_false",
+            json!({"role": "assistant", "content": "tail", "wo_eos": false, "wo_eos\u{FDD0}": false}),
+            true,
+        ),
+    ];
+    for (label, final_msg, want_cont) in shapes {
+        let direct_msgs = vec![json!({"role": "user", "content": "q"}), final_msg.clone()];
+        let fb_msgs = vec![
+            json!({"role": "user", "content": "q", "content_blocks": [{"type": "text", "text": "q"}]}),
+            final_msg,
+        ];
+        for thinking in [false, true] {
+            let mk = || ChatTemplateParams {
+                add_generation_prompt: false,
+                continue_final_message: true,
+                thinking: Some(thinking),
+                ..Default::default()
+            };
+            let d0 = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
+            let f0 = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
+            let direct_b = v41
+                .apply_chat_template_with_encoding(&direct_msgs, mk(), None)
+                .unwrap_or_else(|e| panic!("{label} direct bor: {e}"));
+            let direct_o = v41
+                .apply_chat_template_with_encoding_owned(direct_msgs.clone(), mk(), None)
+                .unwrap_or_else(|e| panic!("{label} direct own: {e}"));
+            assert_eq!(
+                marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - d0,
+                2,
+                "{label}: direct shape must take direct spans"
+            );
+            assert_eq!(
+                marks::FLATTEN_CALLS.with(std::cell::Cell::get),
+                f0,
+                "{label}: direct shape must skip flatten"
+            );
+
+            let d1 = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
+            let f1 = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
+            let fb_b = v41
+                .apply_chat_template_with_encoding(&fb_msgs, mk(), None)
+                .unwrap_or_else(|e| panic!("{label} fb bor: {e}"));
+            let fb_o = v41
+                .apply_chat_template_with_encoding_owned(fb_msgs.clone(), mk(), None)
+                .unwrap_or_else(|e| panic!("{label} fb own: {e}"));
+            assert_eq!(
+                marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get),
+                d1,
+                "{label}: content_blocks turn must force fallback"
+            );
+            assert_eq!(
+                marks::FLATTEN_CALLS.with(std::cell::Cell::get) - f1,
+                2,
+                "{label}: fallback must run marks::flatten"
+            );
+
+            assert_eq!(
+                direct_b.text, fb_b.text,
+                "{label} think={thinking}: direct vs fallback text"
+            );
+            assert_eq!(
+                direct_o.text, fb_o.text,
+                "{label} think={thinking}: owned text"
+            );
+            assert_eq!(
+                direct_b.continued_final_message, want_cont,
+                "{label}: direct continued"
+            );
+            assert_eq!(
+                fb_b.continued_final_message, want_cont,
+                "{label}: fallback continued"
+            );
+            assert_eq!(
+                direct_b.generation_prompt, fb_b.generation_prompt,
+                "{label}: generation_prompt"
+            );
+            if want_cont {
+                assert!(
+                    !direct_b.text.ends_with("<｜end▁of▁sentence｜>"),
+                    "{label}: continued assistant must omit EOS"
+                );
+            } else {
+                assert!(
+                    direct_b.generation_prompt,
+                    "{label}: colliding user turn must emit generation header"
+                );
+            }
+            let direct_ids = ids_of(&v41, direct_b);
+            assert_eq!(direct_ids, ids_of(&v41, fb_b), "{label}: borrowed ids");
+            assert_eq!(
+                direct_ids,
+                ids_of(&v41, direct_o),
+                "{label}: direct owned ids"
+            );
+            assert_eq!(
+                direct_ids,
+                ids_of(&v41, fb_o),
+                "{label}: fallback owned ids"
+            );
+        }
+    }
+
+    // Continuation after a merged tool turn and after thinking-drop on a developer turn.
+    let tool_def = vec![json!({
+        "type": "function",
+        "function": {"name": "lookup", "description": "Find", "parameters": {"type": "object"}}
+    })];
+    let merge_cases = [
+        (
+            "after_merged_tool_turn",
+            vec![
+                json!({"role": "user", "content": "ask"}),
+                json!({
+                    "role": "assistant",
+                    "reasoning_content": "plan",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": {"q": "x"}}}]
+                }),
+                json!({"role": "tool", "tool_call_id": "c1", "content": "result"}),
+                json!({"role": "assistant", "reasoning_content": "final", "content": "partial"}),
+            ],
+        ),
+        (
+            "after_drop_thinking_developer",
+            vec![
+                json!({"role": "user", "content": "u1"}),
+                json!({"role": "assistant", "reasoning_content": "old", "content": "a1"}),
+                json!({"role": "developer", "content": "dev-drop"}),
+                json!({"role": "user", "content": "u2"}),
+                json!({"role": "assistant", "reasoning_content": "keep", "content": "partial"}),
+            ],
+        ),
+    ];
+    for (label, msgs) in merge_cases {
+        for tools in [None, Some(tool_def.as_slice())] {
+            let mk = || ChatTemplateParams {
+                add_generation_prompt: false,
+                continue_final_message: true,
+                thinking: Some(true),
+                tools,
+                ..Default::default()
+            };
+            let d0 = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
+            let out_b = v41
+                .apply_chat_template_with_encoding(&msgs, mk(), None)
+                .unwrap_or_else(|e| panic!("{label} bor: {e}"));
+            let out_o = v41
+                .apply_chat_template_with_encoding_owned(msgs.clone(), mk(), None)
+                .unwrap_or_else(|e| panic!("{label} own: {e}"));
+            assert_eq!(
+                marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - d0,
+                2,
+                "{label}: must use direct spans"
+            );
+            let mut stamped = msgs.clone();
+            stamped
+                .last_mut()
+                .and_then(Value::as_object_mut)
+                .expect("trailing assistant")
+                .insert("wo_eos".into(), json!(true));
+            let ref_m = deepseek_v41::render_messages(
+                Cow::Owned(stamped),
+                tools,
+                None,
+                deepseek_v41::ThinkingMode::Thinking,
+                deepseek_v41::EncodeParams::default(),
+            )
+            .unwrap_or_else(|e| panic!("{label} ref: {e}"));
+            assert!(out_b.continued_final_message && out_o.continued_final_message);
+            assert!(!out_b.text.ends_with("<｜end▁of▁sentence｜>"));
+            assert_eq!(out_b.text, marks::strip(&ref_m), "{label} bor text");
+            assert_eq!(out_o.text, out_b.text, "{label} own text");
+            let ref_ids = v41
+                .core
+                .encode_segments(&marks::segments(&ref_m).expect("ref segs"))
+                .expect("ref ids");
+            assert_eq!(ids_of(&v41, out_b), ref_ids, "{label} bor ids");
+            assert_eq!(ids_of(&v41, out_o), ref_ids, "{label} own ids");
+        }
     }
 }
 
@@ -2028,14 +2269,15 @@ fn a_control_token_the_vocabulary_lacks_is_text_as_the_flat_encode_made_it() {
     // The spelling is encoded with the text around it, as one plain
     // region between the controls the vocabulary has (the reminder
     // follows the user turn's assistant header and think token).
-    let (spans, _) = apply_deepseek_v41_spans(
+    let SpanRender::Direct { spans, .. } = apply_deepseek_v41_spans(
         Cow::Borrowed(&messages),
         &chat_params(),
         deepseek_v41::EffortTable::Rescaled,
         0,
     )
-    .expect("the direct span rendering")
-    .expect("non-image messages take direct spans");
+    .expect("the direct span rendering") else {
+        panic!("non-image messages take direct spans");
+    };
     let segments = marks::segments_from_spans(spans.text(), spans.controls());
     let joined = tok
         .core
@@ -2273,12 +2515,12 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
             match apply_deepseek_v41_spans(Cow::Owned(messages), &params, effort_table, 0)
                 .unwrap_or_else(|e| panic!("case {}: {e}", case.name))
             {
-                Ok((spans, _)) => {
+                SpanRender::Direct { spans, .. } => {
                     let segments = marks::segments_from_spans(spans.text(), spans.controls());
                     let controls = spans.controls().to_vec();
                     (spans.into_text(), controls, segments)
                 }
-                Err(msgs) => {
+                SpanRender::Fallback(msgs) => {
                     let marked = tok
                         .render_marked(msgs, params)
                         .map(|(marked, _)| marked)
