@@ -4,16 +4,14 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
-#[cfg(test)]
-use kv_index::request_prefix_hashes;
 use kv_index::{
-    chain_prefix_hash, ApplyError, ChainBlockMap, ChainIndexStats, ContentHash, GroupCap,
-    GroupViews, OverlapScores, SequenceHash, ShardedChainIndex, StoredBlock, WorkerGroups,
-    WorkerIdExhausted, SHARD_SHIFT,
+    chain_prefix_hash, ApplyError, ChainBlockMap, ChainIndex, ChainIndexStats, ContentHash,
+    GroupCap, GroupViews, OverlapScores, SequenceHash, StoredBlock, WorkerGroups,
+    WorkerIdExhausted,
 };
 use parking_lot::Mutex;
 #[cfg(test)]
@@ -27,39 +25,20 @@ const SHARDS: usize = 8;
 const SHARD_WORKERS: usize = CHAIN_INDEX_MAX_WORKERS / SHARDS;
 const SHARD_WORDS: usize = SHARD_WORKERS / 64;
 const MAX_WORDS: usize = CHAIN_INDEX_MAX_WORKERS / 64;
-// Keep <= 8 workers on shard 0 so small fleets fault one 8 MiB arena chunk and walk one shard.
+// Fill shard 0 to 8 before building later shards: small fleets pay one shard (~220 KiB + arena).
 const SHARD_BAND: usize = 8;
-const _: () = assert!(SHARDS * SHARD_WORKERS == CHAIN_INDEX_MAX_WORKERS && SHARD_WORDS == 2);
-const _: () = assert!(SHARDS <= u8::BITS as usize);
+const _: () = assert!(SHARDS <= 8 && SHARD_WORDS == 2 && SHARDS * 128 == CHAIN_INDEX_MAX_WORKERS);
 
 thread_local! {
     static GROUP_PREFIXES: Cell<Vec<SequenceHash>> = const { Cell::new(Vec::new()) };
 }
 
-fn to_sharded(dense: u32) -> Option<u32> {
-    let s = dense as usize / SHARD_WORKERS;
-    (s < SHARDS).then(|| ((s as u32) << SHARD_SHIFT) | (dense % SHARD_WORKERS as u32))
-}
-
-fn from_sharded(id: u32) -> u32 {
-    ShardedChainIndex::shard_of(id) as u32 * SHARD_WORKERS as u32 + ShardedChainIndex::local_id(id)
-}
-
 fn shard_count(live: &[u64; MAX_WORDS], s: usize) -> usize {
-    let b = s * SHARD_WORDS;
-    (live[b].count_ones() + live[b + 1].count_ones()) as usize
+    (live[s * SHARD_WORDS].count_ones() + live[s * SHARD_WORDS + 1].count_ones()) as usize
 }
 
-fn shard_within(within: &[u64], s: usize) -> &[u64] {
-    let b = s * SHARD_WORDS;
-    &within[b.min(within.len())..(b + SHARD_WORDS).min(within.len())]
-}
-
-fn for_each_shard(mut mask: u8, mut visit: impl FnMut(usize)) {
-    while mask != 0 {
-        visit(mask.trailing_zeros() as usize);
-        mask &= mask - 1;
-    }
+fn within_s(within: &[u64], s: usize) -> &[u64] {
+    &within[(s * SHARD_WORDS).min(within.len())..(s * SHARD_WORDS + SHARD_WORDS).min(within.len())]
 }
 
 fn prefixes_to<T: Copy>(p: &mut Vec<SequenceHash>, h: &[T], f: impl Fn(T) -> ContentHash, d: u32) {
@@ -86,11 +65,10 @@ impl TopCap {
     }
 
     fn push(&mut self, kept: &mut Vec<(u32, u32)>, cap: usize, w: u32, d: u32) {
-        if d == 0 || d < self.cut {
-            return;
-        }
-        if d == self.cut {
-            self.add(w);
+        if d <= self.cut {
+            if d > 0 && d == self.cut {
+                self.add(w);
+            }
             return;
         }
         kept.push((w, d));
@@ -124,129 +102,81 @@ impl TopCap {
     }
 }
 
-// Intern/removal serialize under `live`, so `live` mirrors shard registries (shard selection never
-// picks a full shard; `inspect_err` rollback only fires if bypassed). `active` sets a shard's bit
-// before intern and clears it after its last removal, so lookups never skip a live shard.
-struct DenseSharded {
-    index: ShardedChainIndex,
-    live: Mutex<[u64; MAX_WORDS]>,
-    active: AtomicU8,
+/// The gateway's KV index: one per model, written by the workers' event subscriptions and read by
+/// the cache-aware policy.
+pub enum KvIndex {
+    Chain(ChainBackend),
+    #[cfg(test)]
+    Reference(reference::ReferenceBackend),
 }
 
-impl DenseSharded {
-    fn new() -> Self {
-        Self {
-            index: ShardedChainIndex::new(SHARDS, SHARD_WORKERS),
-            live: Mutex::new([0u64; MAX_WORDS]),
-            active: AtomicU8::new(0),
-        }
+type Slots = Box<[OnceLock<ChainIndex>; SHARDS]>;
+// Intern/removal serialize under `live` (.1), mirroring shard registries. Shard 0 is eager; shards
+// 1..7 build under `live` before setting their `active` (.2) bit and clear it after last removal.
+struct Shards(Slots, Mutex<[u64; MAX_WORDS]>, AtomicU8);
+
+impl Shards {
+    fn at(&self, w: u32) -> Option<(&ChainIndex, u32)> {
+        let s = w as usize / SHARD_WORKERS;
+        Some((self.0.get(s)?.get()?, w % SHARD_WORKERS as u32))
     }
 
-    fn intern_worker(&self, worker: &str) -> Result<u32, WorkerIdExhausted> {
-        if let Some(id) = self.worker_id(worker) {
-            return Ok(id);
-        }
-        let mut live = self.live.lock();
-        if let Some(id) = self.worker_id(worker) {
-            return Ok(id);
-        }
-        let c = |s| shard_count(&live, s);
-        let s = (0..SHARDS)
-            .filter(|&s| c(s) < SHARD_WORKERS)
-            .min_by_key(|&s| (c(s) >= SHARD_BAND, if c(s) < SHARD_BAND { s } else { c(s) }))
-            .ok_or(WorkerIdExhausted)?;
-        self.active.fetch_or(1u8 << s, Ordering::Release);
-        let id = self.index.intern_worker_in(s, worker).inspect_err(|_| {
-            if shard_count(&live, s) == 0 {
-                self.active.fetch_and(!(1u8 << s), Ordering::Release);
+    fn live(&self) -> impl Iterator<Item = (usize, &ChainIndex)> {
+        let iter = self.0.iter().enumerate();
+        iter.filter_map(|(s, c)| Some((s, c.get()?)))
+    }
+
+    fn for_active(&self, mut mask: u8, mut visit: impl FnMut(usize, &ChainIndex)) {
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(idx) = self.0[s].get() {
+                visit(s, idx);
             }
-        })?;
-        let dense = from_sharded(id);
-        live[dense as usize / 64] |= 1u64 << (dense % 64);
-        Ok(dense)
-    }
-
-    fn worker_id(&self, worker: &str) -> Option<u32> {
-        self.index.worker_id(worker).map(from_sharded)
-    }
-
-    fn apply_stored(
-        &self,
-        w: u32,
-        b: &[StoredBlock],
-        p: Option<SequenceHash>,
-        m: &mut ChainBlockMap,
-    ) -> Result<(), ApplyError> {
-        self.index
-            .apply_stored(to_sharded(w).ok_or(ApplyError::WorkerNotTracked)?, b, p, m)
-    }
-
-    fn apply_removed(&self, w: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        if let Some(id) = to_sharded(w) {
-            self.index.apply_removed(id, hashes, map);
-        }
-    }
-
-    fn apply_cleared(&self, w: u32, map: &mut ChainBlockMap) {
-        if let Some(id) = to_sharded(w) {
-            self.index.apply_cleared(id, map);
-        }
-    }
-
-    fn remove_worker(&self, worker: u32, mut map: ChainBlockMap) {
-        let Some(id) = to_sharded(worker) else {
-            return;
-        };
-        self.index.apply_cleared(id, &mut map);
-        let mut live = self.live.lock();
-        self.index.remove_worker(id, map);
-        live[worker as usize / 64] &= !(1u64 << (worker % 64));
-        let s = worker as usize / SHARD_WORKERS;
-        if shard_count(&live, s) == 0 {
-            self.active.fetch_and(!(1u8 << s), Ordering::Release);
         }
     }
 
     fn score_into(&self, hashes: &[ContentHash], early: bool, mut report: impl FnMut(u32, u32)) {
-        for_each_shard(self.active.load(Ordering::Acquire), |s| {
-            let (idx, off) = (self.index.shard(s), (s * SHARD_WORKERS) as u32);
+        self.for_active(self.2.load(Ordering::Acquire), |s, idx| {
+            let off = (s * SHARD_WORKERS) as u32;
             idx.score_into(hashes, |c| c.0, early, |l, d| report(off + l, d));
         });
+    }
+
+    fn ids_reused(&self) -> u64 {
+        self.live().map(|(_, i)| i.ids_reused()).sum()
     }
 
     fn deepest_into(
         &self,
         groups: &GroupViews,
         (hashes, bs): (&[u64], usize),
-        within: &[u64],
-        cap: usize,
+        (within, cap): (&[u64], usize),
         below: &mut dyn FnMut(u32) -> u32,
         kept: &mut Vec<(u32, u32)>,
     ) {
         kept.clear();
         let mut mask = 0u8;
-        for_each_shard(self.active.load(Ordering::Acquire), |s| {
-            if shard_within(within, s).iter().any(|&v| v != 0) && !self.index.shard(s).is_empty() {
-                mask |= 1u8 << s;
-            }
+        self.for_active(self.2.load(Ordering::Acquire), |s, idx| {
+            mask |= u8::from(within_s(within, s).iter().any(|&v| v != 0) && !idx.is_empty()) << s;
         });
         if mask == 0 || cap == 0 || hashes.is_empty() {
             return;
         }
         let no_groups = groups.is_empty();
         if mask.count_ones() == 1 && no_groups {
-            let s = mask.trailing_zeros() as usize;
-            let (idx, w) = (self.index.shard(s), shard_within(within, s));
-            idx.deepest_into(hashes, |h| *h, w, cap, below, kept);
-            kept.iter_mut()
-                .for_each(|(w, _)| *w += (s * SHARD_WORKERS) as u32);
+            self.for_active(mask, |s, idx| {
+                let (w, off) = (within_s(within, s), (s * SHARD_WORKERS) as u32);
+                idx.deepest_into(hashes, |h| *h, w, cap, &mut *below, kept);
+                kept.iter_mut().for_each(|(w, _)| *w += off);
+            });
             return;
         }
         let (table, mut top) = ((!no_groups).then(|| groups.read()), TopCap::default());
         let mut prefixes = GROUP_PREFIXES.try_with(Cell::take).unwrap_or_default();
         prefixes.clear();
-        for_each_shard(mask, |s| {
-            let (w, off) = (shard_within(within, s), (s * SHARD_WORKERS) as u32);
+        self.for_active(mask, |s, idx| {
+            let (w, off) = (within_s(within, s), (s * SHARD_WORKERS) as u32);
             let (w0, w1) = (*w.first().unwrap_or(&0), *w.get(1).unwrap_or(&0));
             let report = |l, mut d| {
                 if (if l < 64 { w0 } else { w1 }) & (1u64 << (l & 63)) == 0 || d < top.cut {
@@ -258,71 +188,57 @@ impl DenseSharded {
                 }
                 top.push(kept, cap, off + l, d);
             };
-            self.index
-                .shard(s)
-                .score_into(hashes, |h| *h, false, report);
+            idx.score_into(hashes, |h| *h, false, report);
         });
         let _ = GROUP_PREFIXES.try_with(|slot| slot.set(prefixes));
         top.finish(kept, cap, below);
     }
-
-    fn worker_block_count(&self, w: u32) -> usize {
-        to_sharded(w).map_or(0, |id| self.index.worker_block_count(id))
-    }
-
-    fn ids_reused(&self) -> u64 {
-        (0..SHARDS).map(|s| self.index.shard(s).ids_reused()).sum()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
-    fn current_size(&self) -> usize {
-        self.index.current_size()
-    }
-
-    fn entry_count(&self) -> usize {
-        self.index.entry_count()
-    }
-
-    fn stats(&self) -> ChainIndexStats {
-        self.index.stats()
-    }
-
-    fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
-        let map = |(w, p, c, s)| (from_sharded(w), p, c, s);
-        self.index.debug_blocks().into_iter().map(map).collect()
-    }
-}
-
-/// The gateway's KV index: one per model, written by the workers' event subscriptions and read by
-/// the cache-aware policy.
-pub enum KvIndex {
-    Chain(ChainBackend),
-    #[cfg(test)]
-    Reference(reference::ReferenceBackend),
 }
 
 pub struct ChainBackend {
-    index: DenseSharded,
+    index: Shards,
     groups: GroupViews,
 }
 
 impl ChainBackend {
     fn new() -> Self {
+        let slots = Box::new([const { OnceLock::new() }; SHARDS]);
+        let _ = slots[0].set(ChainIndex::with_max_workers(SHARD_WORKERS));
         Self {
-            index: DenseSharded::new(),
+            index: Shards(slots, Mutex::new([0u64; MAX_WORDS]), AtomicU8::new(0)),
             groups: GroupViews::new(),
         }
     }
 
     fn intern_worker(&self, worker: &str) -> Result<u32, WorkerIdExhausted> {
-        self.index.intern_worker(worker)
+        if let Some(id) = self.worker_id(worker) {
+            return Ok(id);
+        }
+        let mut live = self.index.1.lock();
+        if let Some(id) = self.worker_id(worker) {
+            return Ok(id);
+        }
+        let c = |s| shard_count(&live, s);
+        let s = (0..SHARDS)
+            .filter(|&s| c(s) < SHARD_WORKERS)
+            .min_by_key(|&s| (c(s) >= SHARD_BAND, if c(s) < SHARD_BAND { s } else { c(s) }))
+            .ok_or(WorkerIdExhausted)?;
+        let idx = self.index.0[s].get_or_init(|| ChainIndex::with_max_workers(SHARD_WORKERS));
+        self.index.2.fetch_or(1u8 << s, Ordering::Release);
+        let local = idx.intern_worker(worker).inspect_err(|_| {
+            if shard_count(&live, s) == 0 {
+                self.index.2.fetch_and(!(1u8 << s), Ordering::Release);
+            }
+        })?;
+        let dense = (s * SHARD_WORKERS) as u32 + local;
+        live[dense as usize / 64] |= 1u64 << (dense % 64);
+        Ok(dense)
     }
 
     fn worker_id(&self, worker: &str) -> Option<u32> {
-        self.index.worker_id(worker)
+        self.index
+            .live()
+            .find_map(|(s, i)| i.worker_id(worker).map(|l| (s * SHARD_WORKERS) as u32 + l))
     }
 
     fn apply_stored(
@@ -332,21 +248,35 @@ impl ChainBackend {
         parent: Option<SequenceHash>,
         held: &mut WorkerBlocks,
     ) -> Result<(), ApplyError> {
-        self.index
-            .apply_stored(worker, blocks, parent, held.chain())
+        let (idx, l) = self.index.at(worker).ok_or(ApplyError::WorkerNotTracked)?;
+        idx.apply_stored(l, blocks, parent, held.chain())
     }
 
     fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut WorkerBlocks) {
-        self.index.apply_removed(worker, hashes, held.chain());
+        if let Some((idx, l)) = self.index.at(worker) {
+            idx.apply_removed(l, hashes, held.chain());
+        }
     }
 
     fn apply_cleared(&self, worker: u32, held: &mut WorkerBlocks) {
-        self.index.apply_cleared(worker, held.chain());
+        if let Some((idx, l)) = self.index.at(worker) {
+            idx.apply_cleared(l, held.chain());
+        }
     }
 
     fn remove_worker(&self, worker: u32, held: WorkerBlocks) {
-        self.index
-            .remove_worker(worker, held.chain.unwrap_or_default());
+        let Some((idx, local)) = self.index.at(worker) else {
+            return;
+        };
+        let mut map = held.chain.unwrap_or_default();
+        idx.apply_cleared(local, &mut map);
+        let mut live = self.index.1.lock();
+        idx.remove_worker(local, map);
+        live[worker as usize / 64] &= !(1u64 << (worker % 64));
+        let s = worker as usize / SHARD_WORKERS;
+        if shard_count(&live, s) == 0 {
+            self.index.2.fetch_and(!(1u8 << s), Ordering::Release);
+        }
     }
 
     #[inline]
@@ -359,28 +289,53 @@ impl ChainBackend {
     }
 
     fn worker_block_count(&self, worker: u32) -> usize {
-        self.index.worker_block_count(worker)
+        self.index
+            .at(worker)
+            .map_or(0, |(i, l)| i.worker_block_count(l))
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.index.live().all(|(_, i)| i.is_empty())
     }
 
     fn current_size(&self) -> usize {
-        self.index.current_size()
+        self.index.live().map(|(_, i)| i.current_size()).sum()
     }
 
     fn entry_count(&self) -> usize {
-        self.index.entry_count()
+        self.index.live().map(|(_, i)| i.entry_count()).sum()
     }
 
     fn stats(&self) -> ChainIndexStats {
-        self.index.stats()
+        let mut t = ChainIndexStats::default();
+        macro_rules! add {
+            (sum => [$($f:ident),+]) => {
+                for (_, idx) in self.index.live() {
+                    let ChainIndexStats { $($f,)+ max_partials } = idx.stats();
+                    $(t.$f += $f;)+
+                    t.max_partials = t.max_partials.max(max_partials);
+                }
+            };
+        }
+        add!(sum => [
+            runs_allocated, runs_free, runs_live, blocks_live, arena_bytes, arena_free_bytes,
+            arena_chunk_bytes, header_bytes, slab_bytes, engine_conflicts, cap_refusals,
+            landing_mismatches, moved_hashes, splits_by_branch, splits_by_hole,
+            splits_by_mid_run_store, splits_by_prefix_holders, runs_died, partial_entries,
+            child_entries, child_tombstones
+        ]);
+        t
     }
 
     fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
-        self.index.debug_blocks()
+        let mut out = BTreeSet::new();
+        for (s, i) in self.index.live() {
+            for (w, p, c, h) in i.debug_blocks() {
+                out.insert(((s * SHARD_WORKERS) as u32 + w, p, c, h));
+            }
+        }
+        out
     }
 }
 
@@ -575,9 +530,9 @@ impl KvIndex {
         match self {
             Self::Chain(chain) => chain.index.score_into(h, early, f),
             #[cfg(test)]
-            Self::Reference(reference) => {
+            Self::Reference(r) => {
                 let mut f = f;
-                for (w, s) in reference.find_matches(h, early).scores {
+                for (w, s) in r.find_matches(h, early).scores {
                     f(w, s);
                 }
             }
@@ -742,10 +697,10 @@ impl CacheIndex for KvIndex {
     ) {
         match self {
             Self::Chain(chain) => {
-                let req = (block_hashes, block_size as usize);
+                let (req, cap) = ((block_hashes, block_size as usize), (within, cap));
                 chain
                     .index
-                    .deepest_into(&chain.groups, req, within, cap, below, kept);
+                    .deepest_into(&chain.groups, req, cap, below, kept);
             }
             #[cfg(test)]
             Self::Reference(reference) => {

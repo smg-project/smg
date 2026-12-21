@@ -664,8 +664,8 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_kv_index_engine_conflicts",
-        "Stored blocks whose engine hash differed from the one the chain index holds for \
-         the block, a fleet whose engines do not name content alike (cumulative), by model"
+        "Stored blocks whose engine hash differed from the one their chain index shard holds, \
+         summed across shards (cumulative; cross-shard disagreements are not counted), by model"
     );
     describe_gauge!(
         "smg_kv_index_cap_refusals",

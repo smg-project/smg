@@ -1,4 +1,4 @@
-use kv_index::compute_content_hash;
+use kv_index::{compute_content_hash, request_prefix_hashes};
 
 use super::*;
 
@@ -464,70 +464,211 @@ fn multi_shard_group_capped_deepest_matches_reference() {
 }
 
 #[test]
-fn dense_sharded_active_mask_tracks_shards_and_rolls_back_failed_intern() {
+fn chain_backend_lazy_shards_and_active_mask_roll_back_failed_intern() {
     let blocks = chain(&[&[1, 2, 3, 4]]);
     let contents: Vec<ContentHash> = blocks.iter().map(|b| b.content_hash).collect();
-    let sharded = DenseSharded::new();
-    assert_eq!(sharded.active.load(Ordering::Acquire), 0);
+    let backend = ChainBackend::new();
+    assert_eq!(backend.index.2.load(Ordering::Acquire), 0);
+    assert!(backend.index.0[0].get().is_some());
+    assert!(backend.index.0[1..].iter().all(|c| c.get().is_none()));
+    let s0_slab = backend.stats().slab_bytes;
+    assert!(s0_slab > 0);
 
     let mut shard0_ids = Vec::with_capacity(SHARD_BAND);
     for at in 0..SHARD_BAND {
-        let id = sharded.intern_worker(&format!("grpc://w{at}")).unwrap();
+        let id = backend.intern_worker(&format!("grpc://w{at}")).unwrap();
         assert_eq!(id, at as u32);
-        assert_eq!(sharded.active.load(Ordering::Acquire), 1u8 << 0);
+        assert_eq!(backend.index.2.load(Ordering::Acquire), 1u8 << 0);
+        assert!(backend.index.0[0].get().is_some());
+        assert!(backend.index.0[1..].iter().all(|c| c.get().is_none()));
         shard0_ids.push(id);
     }
+    assert_eq!(backend.stats().slab_bytes, s0_slab);
 
-    let w8 = sharded.intern_worker("grpc://w8").unwrap();
+    let w8 = backend.intern_worker("grpc://w8").unwrap();
     assert_eq!(w8, SHARD_WORKERS as u32);
     assert_eq!(
-        sharded.active.load(Ordering::Acquire),
+        backend.index.2.load(Ordering::Acquire),
         (1u8 << 0) | (1u8 << 1)
     );
-    let mut map8 = ChainBlockMap::default();
-    sharded.apply_stored(w8, &blocks, None, &mut map8).unwrap();
+    assert!(backend.index.0[1].get().is_some());
+    assert!(backend.index.0[2..].iter().all(|c| c.get().is_none()));
+    assert!(backend.stats().slab_bytes > s0_slab);
+    let mut held8 = WorkerBlocks::default();
+    backend.apply_stored(w8, &blocks, None, &mut held8).unwrap();
     let mut seen = Vec::new();
-    sharded.score_into(&contents, false, |w, d| seen.push((w, d)));
+    backend
+        .index
+        .score_into(&contents, false, |w, d| seen.push((w, d)));
     assert_eq!(seen, vec![(w8, 1)]);
 
-    sharded.remove_worker(w8, map8);
-    assert_eq!(sharded.active.load(Ordering::Acquire), 1u8 << 0);
+    backend.remove_worker(w8, held8);
+    assert_eq!(backend.index.2.load(Ordering::Acquire), 1u8 << 0);
 
+    let s1 = backend.index.0[1].get().expect("shard 1 built");
     for i in 0..SHARD_WORKERS {
-        sharded
-            .index
-            .intern_worker_in(1, &format!("grpc://raw-empty-s1-{i}"))
+        s1.intern_worker(&format!("grpc://raw-empty-s1-{i}"))
             .unwrap();
     }
-    assert!(sharded.intern_worker("grpc://overflow-empty-s1").is_err());
-    assert_eq!(sharded.active.load(Ordering::Acquire), 1u8 << 0);
+    assert!(backend.intern_worker("grpc://overflow-empty-s1").is_err());
+    assert_eq!(backend.index.2.load(Ordering::Acquire), 1u8 << 0);
 
     for id in shard0_ids.iter().copied().take(SHARD_BAND - 1) {
-        sharded.remove_worker(id, ChainBlockMap::default());
-        assert_eq!(sharded.active.load(Ordering::Acquire), 1u8 << 0);
+        backend.remove_worker(id, WorkerBlocks::default());
+        assert_eq!(backend.index.2.load(Ordering::Acquire), 1u8 << 0);
     }
-    sharded.remove_worker(shard0_ids[SHARD_BAND - 1], ChainBlockMap::default());
-    assert_eq!(sharded.active.load(Ordering::Acquire), 0);
+    backend.remove_worker(shard0_ids[SHARD_BAND - 1], WorkerBlocks::default());
+    assert_eq!(backend.index.2.load(Ordering::Acquire), 0);
 
-    let partial = DenseSharded::new();
+    let partial = ChainBackend::new();
     for at in 0..SHARD_BAND {
         partial.intern_worker(&format!("grpc://p{at}")).unwrap();
     }
     let live_s1 = partial.intern_worker("grpc://p8").unwrap();
     assert_eq!(live_s1, SHARD_WORKERS as u32);
     assert_eq!(
-        partial.active.load(Ordering::Acquire),
+        partial.index.2.load(Ordering::Acquire),
         (1u8 << 0) | (1u8 << 1)
     );
+    let ps1 = partial.index.0[1].get().expect("partial shard 1 built");
     for i in 0..(SHARD_WORKERS - 1) {
-        partial
-            .index
-            .intern_worker_in(1, &format!("grpc://raw-live-s1-{i}"))
+        ps1.intern_worker(&format!("grpc://raw-live-s1-{i}"))
             .unwrap();
     }
     assert!(partial.intern_worker("grpc://overflow-live-s1").is_err());
     assert_eq!(
-        partial.active.load(Ordering::Acquire),
+        partial.index.2.load(Ordering::Acquire),
         (1u8 << 0) | (1u8 << 1)
     );
+}
+
+#[test]
+fn multi_shard_deepest_into_respects_second_mask_word() {
+    let blocks = chain(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]]);
+    let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
+    let index = KvIndex::chain();
+    let mut ids = Vec::with_capacity(513);
+    for at in 0..513usize {
+        ids.push(index.intern_worker(&format!("grpc://w2-{at}")).unwrap());
+    }
+    assert!(ids.contains(&0));
+    assert!(ids.contains(&64));
+    assert!(ids.contains(&128));
+
+    for (worker, depth) in [(0u32, 1usize), (64, 3), (128, 2)] {
+        let mut held = WorkerBlocks::default();
+        index
+            .apply_stored(worker, &blocks[..depth], None, &mut held)
+            .unwrap();
+    }
+
+    let mut kept = Vec::new();
+    index.deepest_into(&request, 4, &naming(&[64, 128]), 1, &mut |_| 0, &mut kept);
+    assert_eq!(kept, vec![(64, 3)]);
+
+    index.deepest_into(&request, 4, &naming(&[0, 128]), 1, &mut |_| 0, &mut kept);
+    assert_eq!(kept, vec![(128, 2)]);
+
+    index.deepest_into(&request, 4, &naming(&[64]), 1, &mut |_| 0, &mut kept);
+    assert_eq!(kept, vec![(64, 3)]);
+}
+
+#[test]
+fn engine_conflicts_counts_within_shard_only() {
+    let blocks = chain(&[&[1, 2, 3, 4], &[5, 6, 7, 8]]);
+    let contents: Vec<ContentHash> = blocks.iter().map(|b| b.content_hash).collect();
+    let index = KvIndex::chain();
+    let mut ids = Vec::new();
+    for at in 0..9usize {
+        ids.push(index.intern_worker(&format!("grpc://ec-{at}")).unwrap());
+    }
+    let (w0, w1, w8) = (ids[0], ids[1], ids[8]);
+    assert_eq!((w0, w1, w8), (0, 1, SHARD_WORKERS as u32));
+
+    let with_seq = |base: u64| -> Vec<StoredBlock> {
+        contents
+            .iter()
+            .enumerate()
+            .map(|(i, &content_hash)| StoredBlock {
+                seq_hash: SequenceHash(base + i as u64),
+                content_hash,
+            })
+            .collect()
+    };
+
+    let (mut h0, mut h1, mut h8) = (
+        WorkerBlocks::default(),
+        WorkerBlocks::default(),
+        WorkerBlocks::default(),
+    );
+    index
+        .apply_stored(w0, &with_seq(1000), None, &mut h0)
+        .unwrap();
+    index
+        .apply_stored(w8, &with_seq(2000), None, &mut h8)
+        .unwrap();
+    assert_eq!(index.chain_stats().unwrap().engine_conflicts, 0);
+
+    index
+        .apply_stored(w1, &with_seq(3000), None, &mut h1)
+        .unwrap();
+    assert_eq!(index.chain_stats().unwrap().engine_conflicts, 2);
+
+    let mut matched: Vec<_> = index
+        .find_matches(&contents, false)
+        .scores
+        .into_iter()
+        .collect();
+    matched.sort_unstable();
+    assert_eq!(matched, vec![(w0, 2), (w1, 2), (w8, 2)]);
+}
+
+#[test]
+fn score_into_never_duplicates_worker_during_partial_clear_and_restore() {
+    use std::sync::atomic::AtomicBool;
+
+    let blocks = chain(&[
+        &[1, 2, 3, 4],
+        &[5, 6, 7, 8],
+        &[9, 10, 11, 12],
+        &[13, 14, 15, 16],
+    ]);
+    let contents: Vec<ContentHash> = blocks.iter().map(|b| b.content_hash).collect();
+    let index = Arc::new(KvIndex::chain());
+    let w0 = index.intern_worker("grpc://full").unwrap();
+    let w1 = index.intern_worker("grpc://pin-partial").unwrap();
+    let w2 = index.intern_worker("grpc://churn-partial").unwrap();
+
+    let mut h0 = WorkerBlocks::default();
+    let mut h1 = WorkerBlocks::default();
+    let mut h2 = WorkerBlocks::default();
+    index.apply_stored(w0, &blocks, None, &mut h0).unwrap();
+    index.apply_stored(w1, &blocks[..2], None, &mut h1).unwrap();
+    index.apply_stored(w2, &blocks[..1], None, &mut h2).unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_idx = Arc::clone(&index);
+    let reader_done = Arc::clone(&done);
+    let reader_contents = contents.clone();
+    let reader = std::thread::spawn(move || {
+        while !reader_done.load(Ordering::Acquire) {
+            let mut seen = 0u64;
+            reader_idx.score_into(&reader_contents, false, |w, d| {
+                let bit = 1u64 << w;
+                assert_eq!(seen & bit, 0, "duplicate worker {w} at depth {d}");
+                seen |= bit;
+                assert!(d > 0);
+            });
+        }
+    });
+
+    for round in 0..4_000usize {
+        index.apply_cleared(w2, &mut h2);
+        let depth = if round % 2 == 0 { 1 } else { 3 };
+        index
+            .apply_stored(w2, &blocks[..depth], None, &mut h2)
+            .unwrap();
+    }
+    done.store(true, Ordering::Release);
+    reader.join().unwrap();
 }

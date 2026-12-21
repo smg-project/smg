@@ -503,7 +503,7 @@ impl WordArena {
 
     #[inline]
     pub(super) fn partials_shape(&self, table: u32) -> (usize, usize) {
-        let header = self.word(table).load(Ordering::Relaxed);
+        let header = self.word(table).load(Ordering::Acquire);
         (header as u32 as usize, (header >> 32) as usize)
     }
 

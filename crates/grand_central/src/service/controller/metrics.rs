@@ -293,7 +293,7 @@ impl HeldKv {
             ),
             (
                 KV_INDEX_ENTRIES,
-                "Distinct entries in the KV index, by model: distinct blocks on a chain",
+                "Distinct entries in the KV index, by model: distinct blocks per shard, summed (content held on two shards counts twice)",
             ),
             (
                 KV_EVENT_DEGRADED_RANKS,
