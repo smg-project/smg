@@ -1056,12 +1056,12 @@ fn a_reentrant_explain_id_header_read_during_sampling_keeps_outer_pair_decode_tu
     lists.prefills[1].set_status(WorkerStatus::NotReady);
     let fired = Cell::new(0_u32);
     let nested = || {
-        fired.set(fired.get() + 1);
         let req = PlaceRequest::of(
             "nested-non-rr",
             WorkerLists::Pair(inner.under(&inner_classes, &Open)),
         );
         assert!(engine.place(&req).is_ok());
+        fired.set(fired.get() + 1);
     };
     let reads = Reads(&nested);
     let request = PlaceRequest {
@@ -1071,5 +1071,10 @@ fn a_reentrant_explain_id_header_read_during_sampling_keeps_outer_pair_decode_tu
     };
     let taken = twelve(engine, &lists, &request);
     assert!(fired.get() >= 12, "explain-id header callback ran");
+    assert_eq!(
+        (engine.faults(), engine.unheard()),
+        (0, 0),
+        "nested placement panicked under sampling"
+    );
     assert!(in_turn(&taken, 3), "outer decode turns broken: {taken:?}");
 }

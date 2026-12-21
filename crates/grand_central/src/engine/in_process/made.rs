@@ -944,6 +944,8 @@ impl Made<'_, '_> {
         AskFlags::of(self.request.passed, self.turnless)
     }
 
+    /// Call right after the decision and before any host callback that can place on this
+    /// thread (such as sampling's explain-ID read), which rewrites `pair::shed_over`.
     #[inline(always)]
     pub(super) fn note_shed_over(
         &self,
