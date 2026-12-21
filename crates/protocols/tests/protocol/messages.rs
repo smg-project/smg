@@ -1982,6 +1982,149 @@ fn messages_direct_serialize_preserves_non_json_option_and_enum_data_model() {
 }
 
 #[test]
+fn create_message_request_in_place_deserialize_and_max_tokens_parity() {
+    let base_msg = r#"[{"role":"user","content":"hi"}]"#;
+
+    // Boundary u32 values (0 and u32::MAX) across both fast and optional paths.
+    for (label, raw, expected_max, expected_temp) in [
+        (
+            "fast_zero",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":0}}"#),
+            0u32,
+            None,
+        ),
+        (
+            "fast_u32_max",
+            format!(
+                r#"{{"model":"m","messages":{base_msg},"max_tokens":{}}}"#,
+                u32::MAX
+            ),
+            u32::MAX,
+            None,
+        ),
+        (
+            "opt_before_max_tokens",
+            format!(
+                r#"{{"temperature":0.5,"model":"m","messages":{base_msg},"max_tokens":{}}}"#,
+                u32::MAX
+            ),
+            u32::MAX,
+            Some(0.5),
+        ),
+        (
+            "null_optional_fields",
+            format!(
+                r#"{{"model":"m","messages":{base_msg},"max_tokens":64,"temperature":null,"stream":null,"system":null}}"#
+            ),
+            64,
+            None,
+        ),
+    ] {
+        let from_str: CreateMessageRequest = serde_json::from_str(&raw).expect(label);
+        assert_eq!(from_str.max_tokens, expected_max, "{label}");
+        assert_eq!(from_str.temperature, expected_temp, "{label}");
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        let from_val: CreateMessageRequest = serde_json::from_value(val).expect(label);
+        assert_eq!(from_val.max_tokens, expected_max, "{label} from_value");
+        assert_eq!(from_val.temperature, expected_temp, "{label} from_value");
+    }
+
+    // Unknown fields preserved both before and after optional fields.
+    let unknown_raw = format!(
+        r#"{{"extra_a":1,"model":"m","messages":{base_msg},"temperature":0.2,"extra_b":"x","max_tokens":16}}"#
+    );
+    let unknown_req: CreateMessageRequest = serde_json::from_str(&unknown_raw).unwrap();
+    assert_eq!(unknown_req.other.get("extra_a"), Some(&json!(1)));
+    assert_eq!(unknown_req.other.get("extra_b"), Some(&json!("x")));
+    assert_eq!(unknown_req.max_tokens, 16);
+
+    // Exact error parity for invalid max_tokens, missing fields (in order), and duplicate fields.
+    for (label, raw, expected_substr) in [
+        (
+            "max_tokens_null",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":null}}"#),
+            "invalid type: null, expected u32",
+        ),
+        (
+            "max_tokens_negative",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":-1}}"#),
+            "invalid value: integer `-1`, expected u32",
+        ),
+        (
+            "max_tokens_overflow",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":4294967296}}"#),
+            "invalid value: integer `4294967296`, expected u32",
+        ),
+        (
+            "max_tokens_string_after_opt",
+            format!(
+                r#"{{"temperature":0.5,"model":"m","messages":{base_msg},"max_tokens":"100"}}"#
+            ),
+            r#"invalid type: string "100", expected u32"#,
+        ),
+        (
+            "max_tokens_float",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":1.5}}"#),
+            "invalid type: floating point `1.5`, expected u32",
+        ),
+        (
+            "missing_model_first",
+            "{}".to_string(),
+            "missing field `model`",
+        ),
+        (
+            "missing_messages_second",
+            r#"{"model":"m"}"#.to_string(),
+            "missing field `messages`",
+        ),
+        (
+            "missing_max_tokens_third",
+            format!(r#"{{"model":"m","messages":{base_msg}}}"#),
+            "missing field `max_tokens`",
+        ),
+        (
+            "missing_max_tokens_after_opt",
+            format!(r#"{{"temperature":0.5,"model":"m","messages":{base_msg}}}"#),
+            "missing field `max_tokens`",
+        ),
+        (
+            "dup_model_fast",
+            format!(r#"{{"model":"a","model":"b","messages":{base_msg},"max_tokens":8}}"#),
+            "duplicate field `model`",
+        ),
+        (
+            "dup_messages_after_opt",
+            format!(
+                r#"{{"model":"m","messages":{base_msg},"temperature":0.5,"messages":{base_msg},"max_tokens":8}}"#
+            ),
+            "duplicate field `messages`",
+        ),
+        (
+            "dup_max_tokens_after_opt",
+            format!(
+                r#"{{"model":"m","max_tokens":8,"temperature":0.5,"max_tokens":9,"messages":{base_msg}}}"#
+            ),
+            "duplicate field `max_tokens`",
+        ),
+        (
+            "dup_optional",
+            format!(
+                r#"{{"model":"m","messages":{base_msg},"max_tokens":8,"temperature":0.1,"temperature":0.2}}"#
+            ),
+            "duplicate field `temperature`",
+        ),
+    ] {
+        let err = serde_json::from_str::<CreateMessageRequest>(&raw)
+            .expect_err(label)
+            .to_string();
+        assert!(
+            err.contains(expected_substr),
+            "{label}: expected `{expected_substr}` in `{err}`"
+        );
+    }
+}
+
+#[test]
 fn input_content_blocks_direct_derived_parity_strict_nested_and_forged_size_hint() {
     use openai_protocol::messages::InputContent;
     use serde::{de, Deserialize};
