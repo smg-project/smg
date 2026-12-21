@@ -2840,7 +2840,21 @@ impl MemoryStore {
     #[cfg(feature = "controller")]
     #[cold]
     pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64) -> bool {
-        let at = self.acting();
+        let own = self.acting();
+        if self.asked_again_in(own, gateway, request) {
+            return true;
+        }
+        for at in 0..self.files.len() {
+            if at != own && self.asked_again_in(at, gateway, request) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "controller")]
+    #[cold]
+    fn asked_again_in(&self, at: usize, gateway: GatewayId, request: u64) -> bool {
         let mut leases = self.files[at].take();
         if !self.applied(at, &mut leases) {
             return false;

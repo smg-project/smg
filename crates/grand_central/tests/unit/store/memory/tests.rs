@@ -630,3 +630,79 @@ fn the_side_an_issue_replaced_is_read_under_its_place_and_key_while_its_issue_st
     assert_eq!(decodes.lay(key(2), laid(0, LeaseState::ISSUED)), at);
     assert_eq!(decodes.replaced_side(at, &key(2)), None, "never issued");
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn asked_again_falls_back_across_files_and_skips_dispatched_missing_or_busy() {
+    let store = Arc::new(MemoryStore::new().with_decision_slots(4));
+    let notified = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&notified);
+    store.tell_through(move |_, _, found, _, by| {
+        heard.lock().push((found.record.lease.id, by));
+    });
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let gateway = GatewayId(7);
+    let issue_on = |slot: u8, request: u64| {
+        let _acting = DecisionSlot::new(slot).enter();
+        let record = LeaseRecord {
+            lease: Lease::default(),
+            gateway,
+            request,
+            target: WorkerId(1),
+            picked: PickRecord::default(),
+            decode: None,
+            untold: false,
+            term: 1,
+            issued_at: now,
+            dispatch_deadline: now + Duration::from_secs(5),
+            state: LeaseState::ISSUED,
+        };
+        store
+            .issue_decided(record, |_| {})
+            .expect("the lease is filed")
+            .id
+    };
+
+    let cross_id = issue_on(2, 101);
+    let own_id = issue_on(0, 102);
+    let dispatched_id = issue_on(3, 103);
+    let busy_id = issue_on(1, 104);
+    assert!(store.dispatched(gateway, dispatched_id, Dispatch::default(), now));
+
+    let _acting = DecisionSlot::new(0).enter();
+    assert!(store.asked_again(gateway, 101));
+    assert_eq!(MemoryStore::get(&store, gateway, cross_id), None);
+    assert!(store.asked_again(gateway, 102));
+    assert_eq!(MemoryStore::get(&store, gateway, own_id), None);
+    assert!(!store.asked_again(gateway, 103));
+    assert!(MemoryStore::get(&store, gateway, dispatched_id).is_some());
+    assert!(!store.asked_again(gateway, 999));
+    assert_eq!(
+        *notified.lock(),
+        [
+            (cross_id, Some(DecisionSlot::new(2))),
+            (own_id, Some(DecisionSlot::new(0))),
+        ]
+    );
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let busy_store = Arc::clone(&store);
+    let worker = std::thread::spawn(move || {
+        let _slot = DecisionSlot::new(1).enter();
+        let _at_work = busy_store.at_work();
+        ready_tx.send(()).expect("signal active worker");
+        done_rx.recv().expect("wait for release");
+    });
+    ready_rx.recv().expect("worker entered file 1");
+    assert!(!store.asked_again(gateway, 104));
+    done_tx.send(()).expect("release worker");
+    worker.join().expect("worker exits cleanly");
+    assert!(store.asked_again(gateway, 104));
+    assert_eq!(MemoryStore::get(&store, gateway, busy_id), None);
+    assert_eq!(
+        notified.lock().last(),
+        Some(&(busy_id, Some(DecisionSlot::new(1))))
+    );
+}

@@ -463,7 +463,7 @@ impl Deref for Files {
 impl MemoryStore {
     /// The frames a file's ring holds: past them a hand waits until a holder applied before it
     /// writes its own.
-    pub const HANDOVER: usize = 1_024;
+    pub const HANDOVER: usize = 4_096;
 
     pub(crate) fn file_of(&self, lease: LeaseId) -> usize {
         let files = self.files.len();

@@ -542,7 +542,7 @@ fn deciding(bed: &Bed) -> Deciding {
 
 #[tokio::test]
 async fn the_deciders_do_not_start_over_a_store_made_for_another_count() {
-    let bed = leading([]);
+    let bed = bed(Some(preset("random", 1)), true, (2, 8), []);
     assert_eq!(bed.store.decision_slots(), 2);
     let refused = DecisionSlots::start(3, 8, &bed.reads).err();
     let refused = refused.expect("two files of leases, three deciders");
@@ -550,7 +550,7 @@ async fn the_deciders_do_not_start_over_a_store_made_for_another_count() {
 }
 
 fn leading(steps: impl IntoIterator<Item = Step>) -> Bed {
-    bed(Some(preset("random", 1)), true, (2, 8), steps)
+    bed(Some(preset("random", 1)), true, (1, 8), steps)
 }
 
 pub(crate) fn frame_for(model: &str, id: u8, seed: u64) -> proto::DecideRequest {
@@ -1240,18 +1240,18 @@ pub(crate) fn a_frame_under_the_second_files_watch(
     place
 }
 
-fn a_model_each(deciders: &DecisionSlots, count: usize) -> Vec<String> {
-    let mut models: Vec<Option<String>> = vec![None; count];
-    for name in (0_u32..).map(|at| format!("model-{at}")) {
-        if models.iter().all(Option::is_some) {
+fn a_request_each(deciders: &DecisionSlots, gateway: GatewayId, count: usize) -> Vec<u8> {
+    let mut ids: Vec<Option<u8>> = vec![None; count];
+    for id in 1..=u8::MAX {
+        if ids.iter().all(Option::is_some) {
             break;
         }
-        let taker = &mut models[deciders.of(&name)];
+        let taker = &mut ids[deciders.of(gateway, &[id])];
         if taker.is_none() {
-            *taker = Some(name);
+            *taker = Some(id);
         }
     }
-    models.into_iter().flatten().collect()
+    ids.into_iter().flatten().collect()
 }
 
 type SeenRows = Vec<(u32, u32)>;
@@ -1323,31 +1323,86 @@ fn a_job_holds_its_frame_by_one_pointer() {
 }
 
 #[tokio::test]
-async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_handed_over() {
+async fn a_models_requests_shard_across_deciders_with_retry_affinity() {
+    assert_eq!(super::shard_of(GATEWAY, &[1], 0), 0);
+    assert_eq!(super::shard_of(GATEWAY, &[1], 1), 0);
+    let across_gateways: BTreeSet<usize> = (0_u64..64)
+        .map(|gateway| super::shard_of(GatewayId(gateway), &[1], 8))
+        .collect();
+    assert!(
+        across_gateways.len() > 1,
+        "different gateways spread across shards: {across_gateways:?}"
+    );
+    for gateway in [GatewayId(0), GatewayId(u64::MAX)] {
+        let across_requests: BTreeSet<usize> = (0_u8..64)
+            .map(|id| super::shard_of(gateway, &[id], 8))
+            .collect();
+        assert!(
+            across_requests.len() > 1,
+            "different request ids spread across shards for {gateway:?}: {across_requests:?}"
+        );
+    }
+
     let mut bed = bed(Some(preset("random", 1)), true, (4, 64), []);
     for id in 1..=48 {
         assert_eq!(bed.submit(frame(id, u64::from(id))), None);
     }
-    for id in 1..=48 {
-        assert_eq!(bed.answer().await.request_id, [id]);
+    let mut seen = BTreeSet::new();
+    for _ in 1..=48 {
+        let answer = bed.answer().await;
+        seen.insert(answer.request_id[0]);
     }
-    let own = format!("decide-{}", bed.deciders.of(MODEL));
+    assert_eq!(seen.len(), 48);
     let readers = mem::take(&mut *bed.script.readers.lock());
     assert_eq!(readers.len(), 96, "two reads a decision");
-    assert!(readers.iter().all(|reader| *reader == own), "{readers:?}");
-    let other = (0..64)
-        .map(|index| format!("model-{index}"))
-        .find(|model| bed.deciders.of(model) != bed.deciders.of(MODEL))
-        .expect("some model of sixty-four has another key");
-    for gateway in [GATEWAY, OTHER] {
-        let frame = frame_for(&other, 1, 1);
-        assert_eq!(bed.submit_at(frame, gateway, Duration::ZERO), None);
-        bed.answer().await;
-    }
-    let theirs = format!("decide-{}", bed.deciders.of(&other));
+    let threads: BTreeSet<String> = readers.into_iter().collect();
+    assert_eq!(
+        threads.len(),
+        4,
+        "one model spreads across all four deciders"
+    );
+
+    let target_slot = bed.deciders.of(GATEWAY, &[99]);
+    let own = format!("decide-{target_slot}");
+    let first = bed.ask(frame(99, 99)).await;
+    let first_lease = lease_of(&first).id;
+    assert_eq!(bed.store.file_of(LeaseId(first_lease)), target_slot);
+    let repeat = bed.ask(again(frame(99, 99))).await;
+    assert_ne!(lease_of(&repeat).id, first_lease);
+    assert_eq!(bed.store.get(GATEWAY, LeaseId(first_lease)), None);
+    assert_eq!(asked_again(&bed), [0, 1]);
     let readers = mem::take(&mut *bed.script.readers.lock());
     assert!(
-        !readers.is_empty() && readers.iter().all(|reader| *reader == theirs),
+        !readers.is_empty() && readers.iter().all(|reader| *reader == own),
+        "{readers:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_decode_call_routes_to_its_leases_file_even_when_its_request_id_hashes_elsewhere() {
+    let mut document = PolicySpec::pair_presets("random", "random").expect("pair preset");
+    document.generation = 1;
+    let spec = applied(&document);
+    let mut bed = bed(Some(spec), true, (4, 16), []);
+    let prefill = bed.ask(pair_frame(1, true)).await;
+    let lease_id = sides_of(&prefill)[0].0;
+    assert!(bed.store.dispatched(
+        GATEWAY,
+        LeaseId(lease_id),
+        sent(Side::Prefill),
+        bed.script.taken
+    ));
+    let lease_file = bed.store.file_of(LeaseId(lease_id));
+    let home = format!("decide-{lease_file}");
+    let call_id = (2..=u8::MAX)
+        .find(|&req| bed.deciders.of(GATEWAY, &[req]) != lease_file)
+        .expect("some request id hashes to a different shard");
+    bed.script.readers.lock().clear();
+    let decode = bed.ask(call(call_id, lease_id)).await;
+    assert_eq!(sides_of(&decode), [(lease_id, proto::Side::Decode, 0)]);
+    let readers = mem::take(&mut *bed.script.readers.lock());
+    assert!(
+        !readers.is_empty() && readers.iter().all(|reader| *reader == home),
         "{readers:?}"
     );
 }
@@ -1484,7 +1539,7 @@ fn constrained(
 
 #[tokio::test]
 async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (2, 8), []);
     let store = Arc::clone(&bed.store);
     let part = |counts: &DecideStats, index| {
         let part = counts.part(index);
@@ -1492,23 +1547,18 @@ async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
         (read(&part.undialed), read(&part.hashes_cut))
     };
     let cap = store.deciding(|world| world.spec().max_block_hashes());
-    let mut id = 0;
-    for decider in 0..2 {
-        let model = (0..)
-            .map(|n| format!("model-{n}"))
-            .find(|model| bed.deciders.of(model) == decider)
-            .expect("a model on each decider");
-        ready(
-            &store,
-            &bed.reads.objects,
-            &format!("m{decider}"),
-            &model,
-            Role::Single,
-            WireModes::HTTP,
-        );
+    let ids = a_request_each(&bed.deciders, GATEWAY, 2);
+    ready(
+        &store,
+        &bed.reads.objects,
+        "m0",
+        "wired",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    for (decider, &id) in ids.iter().enumerate() {
         for seed in 0..=decider {
-            id += 1;
-            let mut frame = constrained(frame_for(&model, id, seed as u64), 0b010, None);
+            let mut frame = constrained(frame_for("wired", id, seed as u64), 0b010, None);
             if seed == 0 {
                 frame
                     .facts

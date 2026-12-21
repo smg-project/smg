@@ -1,5 +1,5 @@
 //! The decision slots: the threads the controller's decisions run on, each behind one bounded
-//! queue; a model's decisions all run on one decider, so they have one writer.
+//! queue; requests shard by gateway and request ID, and decode calls follow their lease's file.
 
 use std::{
     array, io, mem,
@@ -52,6 +52,7 @@ use crate::{
     },
     tracking::lease::{Lease, LeaseId, ReleaseReason, DISPATCH_TTL},
     worker_host::{Members, Objects},
+    Draw,
 };
 
 #[derive(Debug, Default)]
@@ -271,9 +272,8 @@ pub(crate) fn past_mark(id: LeaseId) -> bool {
     (id.0 & u64::from(u32::MAX)) >= u64::from(TERM_MARK)
 }
 
-pub(crate) fn decider_of(model: &str, deciders: usize) -> usize {
-    let deciders = u64::try_from(deciders.max(1)).unwrap_or(1);
-    usize::try_from(fingerprint(model.as_bytes()) % deciders).unwrap_or(0)
+pub(crate) fn shard_of(gateway: GatewayId, request_id: &[u8], deciders: usize) -> usize {
+    Draw::new(fingerprint(request_id) ^ gateway.0).below(deciders)
 }
 
 #[derive(Debug, Default)]
@@ -594,8 +594,8 @@ impl DecisionSlots {
             .max_by_key(|record| record.at)
     }
 
-    pub(crate) fn of(&self, model: &str) -> usize {
-        decider_of(model, self.queues.len())
+    pub(crate) fn of(&self, gateway: GatewayId, request_id: &[u8]) -> usize {
+        shard_of(gateway, request_id, self.queues.len())
     }
 
     pub(crate) fn now(&self) -> Instant {
@@ -614,14 +614,14 @@ impl DecisionSlots {
         &self.reads.counts
     }
 
-    /// A decode call goes to the decider whose file holds its lease, else to its model's; `Some` is
+    /// A decode call goes to its lease's file, else the `(gateway, request_id)` shard; `Some` is
     /// the request back with why it took no place, for its submitter to answer.
     pub(crate) fn submit(&self, job: Job) -> Option<(Refused, Job)> {
         let home = job.request.decode_of().and_then(|lease| {
             let file = self.reads.store.file_of(lease);
             self.queues.get(file)
         });
-        let queue = home.unwrap_or_else(|| &self.queues[self.of(job.request.model())]);
+        let queue = home.unwrap_or_else(|| &self.queues[self.of(job.gateway, job.request.id())]);
         match queue.try_send(job) {
             Ok(()) => None,
             Err(TrySendError::Full(job)) => Some((Refused::Full, job)),
