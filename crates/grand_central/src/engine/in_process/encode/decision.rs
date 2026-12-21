@@ -4,7 +4,7 @@ use smg_worker::load::state::LoadSnapshot;
 
 use super::{splits, EncodeLists};
 use crate::engine::{
-    decision::{Decision, Target, DECODE_LATER, WIRES},
+    decision::{Decision, Target, ADMISSION_LIMIT, DECODE_LATER, WIRES},
     decision_engine::{DecideOutcome, Request},
     demands::Demands,
     framework::{
@@ -301,9 +301,13 @@ fn asked_with_encoders<'m>(
         let three = [pair[0], pair[1], encoders];
         return asked_over(own, facts, &three, entry, loads, now);
     }
+    let step = asked_over(own, facts, pair, entry, loads, now);
+    if matches!(&step, Step::Answer(Decision::Shed(s)) if s.emptied_by == ADMISSION_LIMIT) {
+        return step;
+    }
     let place = (facts.model, facts.phase);
     super::super::admitted::encoders_asked_over(own, encoders, place, loads, now);
-    asked_over(own, facts, pair, entry, loads, now)
+    step
 }
 
 #[inline(always)]

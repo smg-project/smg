@@ -131,6 +131,7 @@ static ROOMS: AtomicU64 = AtomicU64::new(0);
 struct Pool {
     free: Cell<u32>,
     booked: Cell<u32>,
+    books: Cell<u32>,
     by_tokens: Cell<bool>,
     largest: Cell<u32>,
     looks: Cell<u32>,
@@ -161,6 +162,7 @@ impl Pool {
             unbooking: Cell::new(false),
             free: Cell::new(free),
             booked: Cell::new(0),
+            books: Cell::new(0),
             by_tokens: Cell::new(false),
             largest: Cell::new(u32::MAX),
             looks: Cell::new(0),
@@ -204,6 +206,7 @@ impl Room for Pool {
     }
 
     fn book(&self, part: Part, _: u8, band: Option<i32>) -> bool {
+        self.books.set(self.books.get() + 1);
         if self.loses.get() != 0 {
             self.loses.set(self.loses.get() - 1);
             return false;
@@ -969,7 +972,7 @@ fn a_turns_booking_is_its_own_documents() {
 }
 
 #[test]
-fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
+fn between_two_lists_one_tickets_wake_has_the_next_list_asked_without_passing_unbooked() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     let second = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
@@ -980,22 +983,141 @@ fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
     spec.pool().unlisted.set(true);
     tickets.sweep(&spec, now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now));
-    assert_eq!(stands(&tickets, second), None, "one turn a word");
+    assert_eq!(stands(&tickets, second), None, "one ask a word");
     assert_eq!(spec.pool().booked.get(), 0);
-    assert!(spec.pool().waits.get(), "two wait still");
+    assert!(spec.pool().waits.get(), "tickets still wait");
+    assert!(!tickets.turned_for(first, MODEL, 1), "list ask is no turn");
+    assert!(
+        tickets
+            .local_charged((first, ADMISSION, MODEL, 1))
+            .is_some(),
+        "list-ask retry keeps its charge"
+    );
     tickets.reported(&spec, now);
     assert_eq!(stands(&tickets, second), None, "the word was taken");
+
+    // Retrying while room is still full re-arms on the same ticket rather than passing unbooked.
     let again = Asked {
         ticket: Some(first),
         ..asked(-100, 1)
     };
-    let answer = tickets.admit(&again, spec.pool(), &spec, now);
-    assert_eq!(answer, Admitted::Passed { booked: None });
+    let answer = tickets.admit(&again, spec.pool(), &spec, now + Duration::from_secs(2));
+    assert_eq!(
+        answer,
+        Admitted::Held {
+            id: first,
+            max_wait_micros: 8_000_000,
+            filed: false,
+        }
+    );
+    assert_eq!(stands(&tickets, first), None, "re-armed on a fresh waiter");
 
+    // A second unlisted wake skips an already-asked ticket and wakes the next waiting one.
+    spec.pool().unlisted.set(true);
+    tickets.reported(&spec, now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
     spec.pool().unlisted.set(true);
     tickets.reported(&spec, now);
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     assert_eq!(stands(&tickets, third), None);
+
+    // Once room opens, staffing books a real turn instead of passing unbooked.
+    spec.pool().free.set(1);
+    tickets.staffed(&spec, now + Duration::from_secs(3));
+    let passed = tickets.admit(&again, spec.pool(), &spec, now + Duration::from_secs(3));
+    assert_eq!(
+        passed,
+        Admitted::Passed {
+            booked: Some((PART, 1)),
+        }
+    );
+}
+
+#[test]
+fn an_asked_ticket_tracks_deadline_close_waited_race_and_rearmed_untaken() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let late = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let behind = held(tickets.admit(
+        &asked(-100, 2),
+        spec.pool(),
+        &spec,
+        now + Duration::from_secs(5),
+    ));
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now + Duration::from_secs(9));
+    assert_eq!(stands(&tickets, late), Some(Wait::Now));
+
+    // Past the original deadline, newly opened room goes to the next ticket and late expires.
+    let past = now + TERMS.queue_timeout + Duration::from_secs(1);
+    spec.pool().free.set(1);
+    tickets.reported(&spec, past);
+    assert_eq!(stands(&tickets, late), Some(Wait::Late));
+    assert_eq!(stands(&tickets, behind), Some(Wait::Now));
+    assert_eq!(spec.pool().booked.get(), 1);
+    let retry_late = Asked {
+        ticket: Some(late),
+        ..asked(-100, 1)
+    };
+    assert!(tickets.local_charged((late, ADMISSION, MODEL, 1)).is_some());
+    assert_eq!(
+        tickets.admit(&retry_late, spec.pool(), &spec, past),
+        Admitted::Held {
+            id: late,
+            max_wait_micros: 0,
+            filed: false,
+        }
+    );
+    assert!(matches!(tickets.waited(late, &spec, past), Waited::Hint(_)));
+    assert!(tickets.waiter(late).is_none());
+
+    // Closing while a ticket is Asked refuses its retry even when room opens, without recharging.
+    let (tickets2, spec2) = (Tickets::default(), Spec::of(0));
+    let id = held(tickets2.admit(&asked(-100, 3), spec2.pool(), &spec2, now));
+    spec2.pool().unlisted.set(true);
+    tickets2.sweep(&spec2, now);
+    assert_eq!(stands(&tickets2, id), Some(Wait::Now));
+    assert_eq!(tickets2.close(&spec2, now), Some(1));
+    assert!(tickets2.local_charged((id, ADMISSION, MODEL, 1)).is_some());
+    spec2.pool().free.set(1);
+    let retry_closed = Asked {
+        ticket: Some(id),
+        ..asked(-100, 3)
+    };
+    assert!(matches!(
+        tickets2.admit(&retry_closed, spec2.pool(), &spec2, now),
+        Admitted::Closed { returned: true, .. }
+    ));
+    assert!(tickets2.waiter(id).is_none());
+
+    // Re-armed ticket keeps taken=true so give_up_untaken does not discard a live re-armed ticket.
+    let (tickets3, spec3) = (Tickets::default(), Spec::of(0));
+    let rearm = held(tickets3.admit(&asked(-100, 4), spec3.pool(), &spec3, now));
+    spec3.pool().unlisted.set(true);
+    tickets3.sweep(&spec3, now);
+    let retry_rearm = Asked {
+        ticket: Some(rearm),
+        ..asked(-100, 4)
+    };
+    assert!(matches!(
+        tickets3.admit(&retry_rearm, spec3.pool(), &spec3, now),
+        Admitted::Held { id, filed: false, .. } if id == rearm
+    ));
+    assert!(tickets3.give_up_untaken(rearm, &spec3, now));
+    assert!(
+        tickets3.waiter(rearm).is_some(),
+        "re-armed live ticket must survive give_up_untaken"
+    );
+
+    // Timeout racing with an Asked wake still ends the ticket via waited().
+    let (tickets4, spec4) = (Tickets::default(), Spec::of(0));
+    let racing = held(tickets4.admit(&asked(-100, 5), spec4.pool(), &spec4, now));
+    spec4.pool().unlisted.set(true);
+    tickets4.sweep(&spec4, now);
+    assert!(matches!(
+        tickets4.waited(racing, &spec4, now + TERMS.queue_timeout),
+        Waited::Hint(_)
+    ));
+    assert!(tickets4.waiter(racing).is_none());
 }
 
 #[test]

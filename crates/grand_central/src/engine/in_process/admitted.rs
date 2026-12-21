@@ -65,7 +65,11 @@ pub(super) fn encoders_asked_over(
     now: Instant,
 ) {
     let loads = loads.map(|loads| &**loads);
-    let _word = members.load_limits(own, place, LoadLimits::ENCODERS, loads, now);
+    let mut staffed = None;
+    let _ = members.load_limits(own, place, LoadLimits::ENCODERS, loads, now, &mut staffed);
+    if let Some(drops) = staffed {
+        drops.finish(|| own.object.tickets.staffed(own.document, now));
+    }
 }
 
 impl PoolMembers {
@@ -111,10 +115,11 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
+        staffed: &mut Option<Box<admission::DeferredDrops>>,
     ) -> Option<(&Arc<LoadLimits>, bool)> {
         let (named, word) = match self.load_limits.get(pool)?.get() {
             Some(found) => found,
-            None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
+            None => self.load_limits_first(own, (model, phase), pool, loads, now, staffed)?,
         };
         let (load_limits, every) = word.as_ref().filter(|_| str_eq(named, model))?;
         Some((load_limits, *every))
@@ -129,6 +134,7 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
+        staffed: &mut Option<Box<admission::DeferredDrops>>,
     ) -> Option<&(Box<str>, LoadLimitsWord)> {
         let mut drops = admission::DeferredDrops::default();
         let mut reopened = false;
@@ -146,10 +152,7 @@ impl PoolMembers {
             .load_limits
             .get(pool)?
             .get_or_init(|| (model.into(), find()));
-        if reopened {
-            own.object.tickets.reported(own.document, now);
-        }
-        drop(drops);
+        admission::DeferredDrops::record(staffed, reopened, drops);
         Some(entry)
     }
 
@@ -309,12 +312,16 @@ impl<'d> Loaded<'_, 'd> {
         let place = (facts.model, facts.phase);
         // Every list is asked: a list's first ask enters its workers.
         let mut found = None;
+        let mut staffed = None;
         for (pool, members) in pools.iter().enumerate() {
             if pool == LoadLimits::ENCODERS && !pools[0].may_gate_encoders() {
                 break;
             }
-            let word = members.load_limits(self, place, pool, loads, now);
+            let word = members.load_limits(self, place, pool, loads, now, &mut staffed);
             found = found.or(word);
+        }
+        if let Some(drops) = staffed {
+            drops.finish(|| self.object.tickets.staffed(self.document, now));
         }
         let (limits, every) = found?;
         if !every {
@@ -474,7 +481,7 @@ fn charge_telling(
             .is_some_and(|id| tickets.own_for(id, asker.gateway, named, model, pools)),
         None => {
             let carried = late.and_then(Made::ticket);
-            carried.is_some_and(|ticket| tickets.turned_for(ticket.id, model, pools))
+            carried.is_some_and(|t| tickets.local_charged((t.id, named, model, pools)).is_some())
         }
     };
     if charged {
@@ -556,8 +563,10 @@ fn charge_at(
         }),
         None => {
             let carried = late.and_then(Made::ticket);
-            let under =
-                carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools));
+            let under = carried.and_then(|t| {
+                let (tickets, name) = (&own.tickets, admitted.limited_of(at)?.2);
+                Some(tickets.local_charged((t.id, name, facts.model, pools))?.0)
+            });
             under.map(|under| (under, true))
         }
     };
@@ -644,7 +653,8 @@ pub(super) fn charge_looking<'d>(
     // profile, and the part still stands in the cached budget.
     let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
     let turn = turn.and_then(|(place, ticket)| {
-        let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+        let (tickets, name) = (&own.tickets, admitted.limited_of(at)?.2);
+        let (under, cached) = tickets.local_charged((ticket.id, name, facts.model, pools))?;
         let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
         Some(turned(under, Rooms::number(own.document), again).holding(cached))
     });

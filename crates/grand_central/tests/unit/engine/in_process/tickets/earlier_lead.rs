@@ -870,3 +870,15 @@ fn a_request_whose_turn_came_starved_before_a_take_is_never_put_out() {
         assert_eq!(ends, [TicketEnd::Turn], "{case}");
     }
 }
+
+#[test]
+fn lead_taken_clears_waits_for_rooms_with_only_waiting_tickets() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let _first = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    assert!(spec.pool().waits.get());
+    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(
+        !spec.pool().waits.get(),
+        "lead_taken must clear room.waits for rooms containing only waiting tickets"
+    );
+}

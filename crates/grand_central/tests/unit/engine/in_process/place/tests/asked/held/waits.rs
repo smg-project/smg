@@ -218,3 +218,66 @@ async fn a_cancellation_racing_shutdown_releases_the_ticket_once() {
     );
     assert!(silent(&mut peer), "no extra release leaves");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_zero_budget_controller_queue_stays_late_across_turn_replay_and_reconnect() {
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(holding(false), 2, &peer);
+
+    let first = held(&host, &mut peer, &host.request(), queued(TICKET)).await;
+    turned(&host, &peer, &[TICKET]).await;
+    turned(&host, &peer, &[TICKET]).await;
+    let retry_first = PlaceRequest {
+        ticket: Some(first),
+        ..host.request()
+    };
+    let expired_first = held(
+        &host,
+        &mut peer,
+        &retry_first,
+        queued_for(TICKET, Duration::ZERO),
+    )
+    .await;
+    assert_eq!(
+        host.engine.turn(expired_first).await,
+        Turn::Waited {
+            retry_after_secs: 1
+        },
+        "buffered turn replay must not revive a zero-budget controller ticket"
+    );
+    assert_eq!(
+        report(&mut peer).await,
+        given_up(TICKET, Reason::Expired),
+        "expired ticket must release as Expired"
+    );
+
+    let second = held(&host, &mut peer, &host.request(), queued(TICKET + 1)).await;
+    turned(&host, &peer, &[TICKET + 1]).await;
+    let retry_second = PlaceRequest {
+        ticket: Some(second),
+        ..host.request()
+    };
+    let expired_second = held(
+        &host,
+        &mut peer,
+        &retry_second,
+        queued_for(TICKET + 1, Duration::ZERO),
+    )
+    .await;
+    peer.end_session().await;
+    drop(peer.redial_speaking(8, 3));
+    peer.read_hello().await;
+    assert_eq!(
+        host.engine.turn(expired_second).await,
+        Turn::Waited {
+            retry_after_secs: 1
+        },
+        "reconnect asks_again must not revive a zero-budget controller ticket"
+    );
+    assert_eq!(
+        report(&mut peer).await,
+        given_up(TICKET + 1, Reason::Expired),
+        "expired ticket after reconnect must release as Expired"
+    );
+}

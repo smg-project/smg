@@ -1495,6 +1495,19 @@ pub(super) fn prepare_ticket<'e, 'd>(
                 trace,
             }))
         }
+        tickets::TicketState::Closed(retry_after_secs) => Err(Decision::Shed(Shed {
+            reason: ShedReason::PolicyDeclined,
+            emptied_by: ADMISSION_CLOSED,
+            retry_after_secs,
+            wait_allowed: false,
+            amount: None,
+            side: None,
+            trace: Trace {
+                seed: facts.seed,
+                generation: own.document.spec.generation(),
+                ..Trace::default()
+            },
+        })),
     }
 }
 

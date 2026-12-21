@@ -322,7 +322,7 @@ fn between_two_lists_a_starved_ticket_keeps_its_place_in_the_order() {
     let (tickets, now) = (Tickets::default(), Instant::now());
     let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     let high = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
-    spec.pool().free.set(2);
+    spec.pool().free.set(1);
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, high), Some(Wait::Now), "the order's first");
@@ -331,7 +331,14 @@ fn between_two_lists_a_starved_ticket_keeps_its_place_in_the_order() {
 
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, low), Some(Wait::Now), "the next list");
-    assert_eq!(spec.pool().booked.get(), 1);
+    assert_eq!(spec.pool().booked.get(), 1, "starved ticket takes the slot");
+    assert!(
+        matches!(
+            tickets.admit(&again(-10, high), spec.pool(), &spec, now + AGE),
+            Admitted::Held { id, filed: false, .. } if id == high
+        ),
+        "high re-arms when the single slot went to the starved ticket"
+    );
 }
 
 #[test]
@@ -703,4 +710,42 @@ fn a_starved_turn_given_up_after_close_unbooks_without_recounting() {
         closed_ends,
         "give_up after close must not recount the ticket end"
     );
+}
+
+#[test]
+fn starved_sole_list_ask_retry_books_and_clears_waits() {
+    let spec = ageing(&[entry((-100, -100), 500)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now + Duration::from_millis(100));
+    assert_eq!(stands(&tickets, low), Some(Wait::Now));
+    assert!(spec.pool().waits.get());
+
+    spec.pool().free.set(1);
+    let at_age = now + AGE;
+    let room_num = spec.pool().number();
+    assert!(matches!(
+        tickets.inspect_ticket(
+            (low, GatewayId::LOCAL, LeaseId::OWN),
+            (ADMISSION, MODEL, 1),
+            spec.pool(),
+            &spec,
+            at_age,
+        ),
+        TicketState::Reserved(n) if n == room_num
+    ));
+    assert!(
+        !spec.pool().waits.get(),
+        "booking the sole starved list-ask ticket must clear waits"
+    );
+    assert!(
+        tickets.waiting().is_empty(),
+        "booking the sole starved list-ask ticket must prune empty held entries"
+    );
+    assert_eq!(spec.pool().booked.get(), 1);
+    assert!(matches!(
+        tickets.admit(&again(-100, low), spec.pool(), &spec, at_age),
+        Admitted::Passed { booked: Some(_) }
+    ));
 }

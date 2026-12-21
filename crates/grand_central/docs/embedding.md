@@ -598,9 +598,9 @@ A load limit that reads a `load.` name is fed by the engine's own task: a host t
    The wait arms one timer and ends by itself.
    A wait dropped before it ends gives the ticket up.
 
-3. At `Turn::Now` the host places the request again within five seconds, with the ticket in `PlaceRequest::ticket`.
-   The request passes on the room its turn booked, or is shed as any request is.
-   At `Turn::Waited` and at `Turn::Closed` the host refuses the request, with the retry hint.
+3. At `Turn::Now` the host places the request again within five seconds, with `PlaceRequest::ticket`.
+   It passes on booked room, returns `Unplaced::Held` if a list-ask wake found none, or is shed.
+   At `Turn::Waited` or `Turn::Closed` the host refuses it with the hint.
 
 4. The host gives up a ticket whose client left, with `InProcess::give_up`.
    It calls `InProcess::close_admission` as the first step of its shutdown.
@@ -631,9 +631,9 @@ The controller tells the turn, and the longest wait runs on the host's clock.
 A host that does not say the word is issued no ticket: its controller sheds the request where it would hold it, under `admission`, with a retry hint.
 
 A wait can end at `Turn::Now` with no turn told: the host then asks again all the same.
-It ends so where a session stands on the link, since a controller that took the lead knows no ticket until it is asked with one.
-An ask that states a ticket and gets no answer keeps the ticket: `Asked::place` answers `Unplaced::Held` again.
-That wait ends behind a `Busy` answer's retry time, or one second on at the latest where no time was named.
+It ends so on a list-ask wake or when a link session stands under a new leader that knows no ticket yet.
+An ask that states a ticket and gets no answer keeps it, and `Asked::place` answers `Unplaced::Held` again.
+That wait ends behind a `Busy` retry time, or one second on where none was named.
 The wait a host gives an ask sets no pace.
 
 An answer that comes behind its ask's wait is not taken: a pick's lease is given back, and its request would ask again as a new arrival.

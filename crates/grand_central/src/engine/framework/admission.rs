@@ -2039,9 +2039,26 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
 /// Registrations a whole pass replaced or retired. Declare it before the `kept` guard and drop
 /// it after ticket wakes so destructors run unlocked and cannot skip wakes.
 #[derive(Default)]
-pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>);
+pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>, Vec<Arc<LoadLimits>>, bool);
 
 impl DeferredDrops {
+    pub(crate) fn record(slot: &mut Option<Box<Self>>, woke: bool, mut other: Self) {
+        if woke || !other.0.is_empty() || !other.1.is_empty() {
+            let kept = slot.get_or_insert_with(Default::default);
+            kept.2 |= woke;
+            kept.0.append(&mut other.0);
+            kept.1.append(&mut other.1);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn finish(self, wake: impl FnOnce()) {
+        if self.2 || self.1.iter().any(|l| l.has_waiters() && l.unstaffed()) {
+            wake();
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn drain_drop(&mut self) {
@@ -2806,6 +2823,9 @@ impl Admitted {
                     standing.extend(keys.map(|(_, key)| (at, pool, *key)));
                     let stand = (!lists.is_empty()).then(|| standing.len() - before);
                     known.load_limits.staff(pool, stand, unasked);
+                }
+                if !is_sweep && known.load_limits.has_waiters() && known.load_limits.unstaffed() {
+                    deferred.1.push(Arc::clone(&known.load_limits));
                 }
             }
             let at_of = |load_limits: &Arc<LoadLimits>| {
