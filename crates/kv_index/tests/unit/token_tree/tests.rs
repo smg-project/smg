@@ -1,10 +1,35 @@
 use std::{
+    cell::RefCell,
     sync::{atomic::AtomicBool, Arc},
     thread,
     time::{Duration, Instant},
 };
 
 use super::*;
+
+thread_local! {
+    static AFTER_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn after_snapshot_hook() {
+    AFTER_SNAPSHOT_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+fn with_after_snapshot_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AFTER_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    AFTER_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let _reset = Reset;
+    f()
+}
 
 fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
     let body = &body;
@@ -3545,12 +3570,6 @@ fn concurrent_seqlock_reads_beside_splits_and_removals() {
 
 #[test]
 fn prefix_lookup_after_split_and_suffix_eviction_retries_without_resurrecting() {
-    struct MarkDone<'a>(&'a AtomicBool);
-    impl Drop for MarkDone<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
     let full = make_tokens(88_000, 2);
     let prefix = &full[..PAGE_SIZE];
     let p1_key = page_key_of(&full, PAGE_SIZE);
@@ -3576,105 +3595,312 @@ fn prefix_lookup_after_split_and_suffix_eviction_retries_without_resurrecting() 
         );
     }
 
-    let mut observed_post_snapshot_race = false;
-    for attempt in 0..32usize {
-        let tree = TokenTree::new();
-        let a = intern_tenant(&format!("split-resurrect-a-{attempt}"));
-        let b = intern_tenant(&format!("split-resurrect-b-{attempt}"));
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::new());
+        let a = intern_tenant(if fused {
+            "no-resurrect-fused-a"
+        } else {
+            "no-resurrect-a"
+        });
+        let b = intern_tenant(if fused {
+            "no-resurrect-fused-b"
+        } else {
+            "no-resurrect-b"
+        });
         tree.insert_tokens(&full, a.as_ref());
         tree.insert_tokens(&full, b.as_ref());
         let child = Arc::clone(tree.root.children.get(&p1_key).unwrap().value());
         *child.last_tenant.write() = Some(TenantKey::clone(&a));
 
-        let intermediate = Arc::new(Node::new(prefix, PAGE_SIZE, Some((&tree.root, p1_key))));
-        intermediate.touch_tenant(&a, 10, false);
-        intermediate.children.insert(p2_key, Arc::clone(&child));
-
-        let reader_done = AtomicBool::new(false);
-        let result = thread::scope(|scope| {
-            let entry = match child.tenant_last_access_time.entry(TenantKey::clone(&a)) {
-                Entry::Occupied(e) => e,
-                Entry::Vacant(_) => panic!("expected tenant a on child"),
-            };
-            let tree_ref = &tree;
-            let done_ref = &reader_done;
-            let reader = scope.spawn(move || {
-                let _done = MarkDone(done_ref);
-                tree_ref.match_prefix_with_counts(prefix)
-            });
-            while Arc::strong_count(&child) < 3 && !reader_done.load(Ordering::Acquire) {
-                thread::yield_now();
-            }
-            for _ in 0..512 {
-                thread::yield_now();
-            }
-            child.version.fetch_add(1, Ordering::Relaxed);
-            fence(Ordering::Release);
-            child.base.store(PAGE_SIZE, Ordering::Release);
-            child.set_parent(&intermediate, p2_key);
-            child.version.fetch_add(1, Ordering::Release);
-            tree.root.children.insert(p1_key, Arc::clone(&intermediate));
-            entry.remove();
-            reader.join().unwrap()
-        });
-        assert_eq!(result.matched_token_count, PAGE_SIZE);
+        let fired = Arc::new(AtomicUsize::new(0));
+        let hook_fired = Arc::clone(&fired);
+        let hook_child = Arc::clone(&child);
+        let hook_a = TenantKey::clone(&a);
+        let result = with_after_snapshot_hook(
+            move || {
+                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
+                    hook_child.tenant_last_access_time.remove(&hook_a);
+                }
+            },
+            || {
+                if fused {
+                    tree.match_and_insert_with(&full, |_| None)
+                } else {
+                    tree.match_prefix_with_counts(&full)
+                }
+            },
+        );
+        assert_eq!(fired.load(Ordering::Acquire), 1);
+        assert_eq!(result.matched_token_count, 2 * PAGE_SIZE);
+        assert_eq!(result.tenant.as_ref(), b.as_ref());
         assert!(!child.tenant_last_access_time.contains_key(&a));
-        if result.tenant.as_ref() == b.as_ref() {
-            observed_post_snapshot_race = true;
-            break;
-        }
     }
-    assert!(observed_post_snapshot_race);
 
     for (idx, (fused, query)) in [(false, prefix), (true, prefix), (true, full.as_slice())]
         .into_iter()
         .enumerate()
     {
-        for attempt in 0..4usize {
-            let tree = TokenTree::new();
-            let a = intern_tenant(&format!("split-evict-retry-{idx}-{attempt}"));
-            tree.insert_tokens(&full, a.as_ref());
-            let child = Arc::clone(tree.root.children.get(&p1_key).unwrap().value());
-            *child.last_tenant.write() = Some(TenantKey::clone(&a));
+        let tree = Arc::new(TokenTree::new());
+        let a = intern_tenant(&format!("split-evict-retry-{idx}"));
+        tree.insert_tokens(&full, a.as_ref());
+        let child = Arc::clone(tree.root.children.get(&p1_key).unwrap().value());
+        *child.last_tenant.write() = Some(TenantKey::clone(&a));
 
-            let intermediate = Arc::new(Node::new(prefix, PAGE_SIZE, Some((&tree.root, p1_key))));
-            intermediate.touch_tenant(&a, 20, false);
+        let intermediate = Arc::new(Node::new(prefix, PAGE_SIZE, Some((&tree.root, p1_key))));
+        intermediate.touch_tenant(&a, 20, false);
 
-            let reader_done = AtomicBool::new(false);
-            let result = thread::scope(|scope| {
-                let entry = match child.tenant_last_access_time.entry(TenantKey::clone(&a)) {
-                    Entry::Occupied(e) => e,
-                    Entry::Vacant(_) => panic!("expected tenant a on child"),
-                };
-                let tree_ref = &tree;
-                let done_ref = &reader_done;
-                let reader = scope.spawn(move || {
-                    let _done = MarkDone(done_ref);
-                    if fused {
-                        tree_ref.match_and_insert_with(query, |_| None)
-                    } else {
-                        tree_ref.match_prefix_with_counts(query)
-                    }
-                });
-                while Arc::strong_count(&child) < 3 && !reader_done.load(Ordering::Acquire) {
-                    thread::yield_now();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let hook_fired = Arc::clone(&fired);
+        let hook_tree = Arc::clone(&tree);
+        let hook_child = Arc::clone(&child);
+        let hook_inter = Arc::clone(&intermediate);
+        let hook_a = TenantKey::clone(&a);
+        let result = with_after_snapshot_hook(
+            move || {
+                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
+                    hook_child.version.fetch_add(1, Ordering::Relaxed);
+                    fence(Ordering::Release);
+                    hook_child.base.store(PAGE_SIZE, Ordering::Release);
+                    hook_child.set_parent(&hook_inter, p2_key);
+                    hook_child.version.fetch_add(1, Ordering::Release);
+                    hook_tree
+                        .root
+                        .children
+                        .insert(p1_key, Arc::clone(&hook_inter));
+                    hook_child.tenant_last_access_time.remove(&hook_a);
                 }
-                for _ in 0..512 {
-                    thread::yield_now();
+            },
+            || {
+                if fused {
+                    tree.match_and_insert_with(query, |_| None)
+                } else {
+                    tree.match_prefix_with_counts(query)
                 }
-                child.version.fetch_add(1, Ordering::Relaxed);
-                fence(Ordering::Release);
-                child.base.store(PAGE_SIZE, Ordering::Release);
-                child.set_parent(&intermediate, p2_key);
-                child.version.fetch_add(1, Ordering::Release);
-                tree.root.children.insert(p1_key, Arc::clone(&intermediate));
-                entry.remove();
-                reader.join().unwrap()
-            });
-            assert_eq!(result.matched_token_count, PAGE_SIZE);
-            assert_eq!(result.tenant.as_ref(), a.as_ref());
-            assert!(child.tenant_last_access_time.is_empty());
+            },
+        );
+        assert_eq!(fired.load(Ordering::Acquire), 2);
+        assert_eq!(result.matched_token_count, PAGE_SIZE);
+        assert_eq!(result.tenant.as_ref(), a.as_ref());
+        assert!(child.tenant_last_access_time.is_empty());
+    }
+}
+
+#[test]
+fn partial_hit_revalidates_parent_after_sampling_tenant_and_holders() {
+    let p = make_tokens(91_000, 1);
+    let q = make_tokens(92_000, 1);
+    let r = make_tokens(93_000, 1);
+    let s = make_tokens(94_000, 1);
+    let mut pq = p.clone();
+    pq.extend_from_slice(&q);
+    let mut pr = p.clone();
+    pr.extend_from_slice(&r);
+    let mut ps = p.clone();
+    ps.extend_from_slice(&s);
+
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::new());
+        tree.insert_tokens(&pq, "a");
+        let fired = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_fired = Arc::clone(&fired);
+        let pq_hook = pq.clone();
+        let pr_hook = pr.clone();
+        let res = with_after_snapshot_hook(
+            move || {
+                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
+                    hook_tree.insert_tokens(&pr_hook, "b");
+                    hook_tree.insert_tokens(&pq_hook, "c");
+                    hook_tree.remove_tenant_all(&tenant("a"));
+                }
+            },
+            || {
+                if fused {
+                    tree.match_and_insert_with(&pr, |_| None)
+                } else {
+                    tree.match_prefix_with_counts(&pr)
+                }
+            },
+        );
+        assert!(fired.load(Ordering::Acquire) >= 2);
+        assert_eq!(res.matched_token_count, 2 * PAGE_SIZE);
+        assert_eq!(res.tenant.as_ref(), "b");
+        assert_eq!(res.matched_tenants, vec![tenant("b")]);
+    }
+
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::new());
+        tree.insert_tokens(&pq, "a");
+        let fired = Arc::new(AtomicUsize::new(0));
+        let hook_tree = Arc::clone(&tree);
+        let hook_fired = Arc::clone(&fired);
+        let pr_hook = pr.clone();
+        let res = with_after_snapshot_hook(
+            move || {
+                if hook_fired.fetch_add(1, Ordering::AcqRel) == 0 {
+                    hook_tree.insert_tokens(&pr_hook, "b");
+                }
+            },
+            || {
+                if fused {
+                    tree.match_and_insert_with(&ps, |_| None)
+                } else {
+                    tree.match_prefix_with_counts(&ps)
+                }
+            },
+        );
+        assert!(fired.load(Ordering::Acquire) >= 2);
+        assert_eq!(res.matched_token_count, PAGE_SIZE);
+        assert!(res.matched_tenants.contains(&tenant("a")));
+        assert!(res.matched_tenants.contains(&tenant("b")));
+    }
+}
+
+#[test]
+fn attach_and_credit_serializes_with_concurrent_purge() {
+    struct MarkDone<'a>(&'a AtomicBool);
+    impl Drop for MarkDone<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
         }
+    }
+    let p = make_tokens(77_000, 1);
+    let q = make_tokens(78_000, 1);
+    let r = make_tokens(79_000, 1);
+    let p_key = page_key_of(&p, PAGE_SIZE);
+    let q_key = page_key_of(&q, PAGE_SIZE);
+    let r_key = page_key_of(&r, PAGE_SIZE);
+
+    for use_replay in [true, false] {
+        let tree = TokenTree::new();
+        let a_name = if use_replay { "replay-a" } else { "insert-a" };
+        let b_name = if use_replay { "replay-b" } else { "insert-b" };
+        let a_id = tenant(a_name);
+        tree.insert_tokens(&p, a_name);
+        tree.insert_tokens(&p, b_name);
+        tree.insert_tokens(&q, b_name);
+        let p_node = Arc::clone(tree.root.children.get(&p_key).unwrap().value());
+        let q_node = Arc::clone(tree.root.children.get(&q_key).unwrap().value());
+        assert!(p_node.tenant_last_access_time.contains_key(b_name));
+
+        let writer_done = AtomicBool::new(false);
+        let purger_done = AtomicBool::new(false);
+        let p_removed = AtomicBool::new(false);
+        let q_removed = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let size_guard = tree.tenant_token_count.get_mut(a_name).unwrap();
+            let writer = scope.spawn(|| {
+                let _done = MarkDone(&writer_done);
+                if use_replay {
+                    tree.match_and_insert(&q, a_name);
+                } else {
+                    tree.insert_tokens(&q, a_name);
+                }
+            });
+            while !q_node.tenant_last_access_time.contains_key(a_name) {
+                assert!(!writer_done.load(Ordering::Acquire));
+                thread::yield_now();
+            }
+            assert!(q_node.write_lock.try_lock().is_none());
+
+            let purger = scope.spawn(|| {
+                let _done = MarkDone(&purger_done);
+                let taken_p = tree.remove_tenant_and_cleanup(&p_node, &a_id).0;
+                p_removed.store(true, Ordering::Release);
+                let taken_q = tree.remove_tenant_and_cleanup(&q_node, &a_id).0;
+                q_removed.store(true, Ordering::Release);
+                taken_p + taken_q
+            });
+            while !p_removed.load(Ordering::Acquire) {
+                assert!(!purger_done.load(Ordering::Acquire));
+                thread::yield_now();
+            }
+            assert!(!q_removed.load(Ordering::Acquire));
+
+            drop(size_guard);
+            writer.join().unwrap();
+            let taken = purger.join().unwrap();
+            assert_eq!(taken, 2 * PAGE_SIZE);
+            tree.sub_tenant_tokens(&a_id, taken);
+            tree.drop_count_at_zero(&a_id);
+        });
+        assert_eq!(tree.tenant_token_size(&a_id), 0);
+        assert!(!tree.get_tenant_token_counts().contains_key(a_name));
+        assert_eq!(tree.total_token_size(), 2 * PAGE_SIZE);
+        assert!(!q_node.tenant_last_access_time.contains_key(a_name));
+    }
+
+    {
+        let tree = TokenTree::new();
+        let a_name = "vacant-a";
+        let a_id = tenant(a_name);
+        tree.insert_tokens(&p, a_name);
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let size_guard = tree.tenant_token_count.get_mut(a_name).unwrap();
+            let writer = scope.spawn(|| {
+                let _done = MarkDone(&done);
+                tree.insert_tokens(&r, a_name);
+            });
+            while !matches!(
+                tree.root.children.try_get(&r_key),
+                dashmap::try_result::TryResult::Locked
+            ) {
+                assert!(!done.load(Ordering::Acquire));
+                thread::yield_now();
+            }
+            drop(size_guard);
+            writer.join().unwrap();
+        });
+        assert_eq!(tree.tenant_token_size(&a_id), 2 * PAGE_SIZE);
+        tree.remove_tenant_all(&a_id);
+        assert_eq!(tree.tenant_token_size(&a_id), 0);
+        assert!(!tree.get_tenant_token_counts().contains_key(a_name));
+        assert_eq!(tree.total_token_size(), 0);
+    }
+
+    {
+        let tree = TokenTree::with_policy(EvictionPolicy::Lfu);
+        tree.insert_tokens(&p, "lfu-a");
+        tree.insert_tokens(&p, "lfu-b");
+        let node = Arc::clone(tree.root.children.get(&p_key).unwrap().value());
+        *node.last_tenant.write() = Some(intern_tenant("lfu-a"));
+        let ts_before = *node.tenant_last_access_time.get("lfu-b").unwrap();
+        let hits_before = node.hit_count.load(Ordering::Relaxed);
+        tree.match_and_insert(&p, "lfu-b");
+        let ts_after = *node.tenant_last_access_time.get("lfu-b").unwrap();
+        let hits_after = node.hit_count.load(Ordering::Relaxed);
+        assert!(ts_after > ts_before);
+        assert_eq!(hits_after, hits_before + 2);
+        assert_eq!(tree.tenant_token_size(&tenant("lfu-b")), PAGE_SIZE);
+    }
+
+    {
+        let tree = TokenTree::new();
+        let a_id = tenant("stress-a");
+        let b_id = tenant("stress-b");
+        tree.insert_tokens(&q, "stress-b");
+        for round in 0..200usize {
+            let p_round = make_tokens(80_000 + round as u32 * 32, 1);
+            tree.insert_tokens(&p_round, "stress-a");
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    tree.match_and_insert(&q, "stress-a");
+                });
+                scope.spawn(|| {
+                    tree.remove_tenant_all(&a_id);
+                });
+            });
+            assert_eq!(
+                tree.tenant_token_size(&a_id),
+                reachable_tokens(&tree, "stress-a")
+            );
+            tree.remove_tenant_all(&a_id);
+            assert_eq!(tree.tenant_token_size(&a_id), 0);
+            assert!(!tree.get_tenant_token_counts().contains_key("stress-a"));
+        }
+        assert_eq!(tree.tenant_token_size(&b_id), PAGE_SIZE);
+        assert_eq!(tree.total_token_size(), PAGE_SIZE);
     }
 }
 

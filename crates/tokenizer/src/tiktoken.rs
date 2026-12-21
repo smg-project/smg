@@ -1295,7 +1295,7 @@ impl TiktokenTokenizer {
             if let (Some(matcher), Some(kept)) = (&self.controls, &self.kept) {
                 segments = marks::with_kept(segments, matcher, kept);
             }
-            let mut pieces: Vec<(Option<TokenIdType>, String)> = Vec::with_capacity(segments.len());
+            let mut pieces = Vec::with_capacity(segments.len());
             for (idx, seg) in segments.into_iter().enumerate() {
                 if !seg.allow_special {
                     pieces.push((None, seg.text));
@@ -1310,7 +1310,7 @@ impl TiktokenTokenizer {
                 let is_added = id.is_some_and(|id| {
                     self.added_texts
                         .get(&id)
-                        .is_some_and(|added| added == &seg.text)
+                        .is_some_and(|added| added == seg.text.as_str())
                 });
                 if let Some(id) = id.filter(|_| is_added || specials.contains(&seg.text)) {
                     pieces.push((Some(id), seg.text));
@@ -4569,6 +4569,55 @@ mod tests {
         assert_eq!(ids.token_ids().iter().filter(|&&id| id == 300).count(), 4);
         let flat = tokenizer.encode(&rendered.text, false).unwrap();
         assert_eq!(flat.token_ids().iter().filter(|&&id| id == 300).count(), 5);
+    }
+
+    #[test]
+    fn kimi_k3_apply_chat_template_with_encoding_and_controls_matches_plain_render() {
+        let tokenizer = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
+        let messages = vec![serde_json::json!({
+            "role": "user",
+            "content": "pre <|open|> mid \u{FDD0}<|open|>\u{FDD1} post"
+        })];
+        let params = || ChatTemplateParams {
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+        let plain = tokenizer
+            .apply_chat_template_with_encoding(&messages, params(), None)
+            .unwrap();
+        let PromptEncoding::Deferred(plain_job) = plain.encoding else {
+            panic!("K3 must defer its encode");
+        };
+        let plain_ids = plain_job.run().unwrap();
+        for spans in [
+            vec![],
+            vec![ControlSpan {
+                message: 0,
+                range: 4..12,
+            }],
+            vec![ControlSpan {
+                message: 99,
+                range: 0..1,
+            }],
+        ] {
+            let via_controls = tokenizer
+                .apply_chat_template_with_encoding_and_controls(
+                    messages.clone(),
+                    params(),
+                    None,
+                    &spans,
+                )
+                .unwrap();
+            assert_eq!(via_controls.text, plain.text);
+            assert_eq!(
+                via_controls.unbilled_prompt_tokens,
+                plain.unbilled_prompt_tokens
+            );
+            let PromptEncoding::Deferred(job) = via_controls.encoding else {
+                panic!("K3 must defer its encode");
+            };
+            assert_eq!(job.run().unwrap().token_ids(), plain_ids.token_ids());
+        }
     }
 
     #[test]

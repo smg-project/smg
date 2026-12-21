@@ -563,6 +563,9 @@ impl HistogramFn for TimedSamples {
 
 const STRIPES: usize = 8;
 
+/// A sample over the ninth of more than nine ascending bounds halves the rest instead of scanning.
+const SCANNED_BOUNDS: usize = 9;
+
 const LINE_WORDS: usize = 8;
 
 #[derive(Debug, Default)]
@@ -592,6 +595,7 @@ fn thread_number() -> usize {
 #[derive(Debug)]
 struct BucketCells {
     bounds: Box<[f64]>,
+    halve_above: f64,
     /// The first word of a stripe is the sum of its samples, as the bits of an `f64`; behind it
     /// stand one count a bound and one for samples over every bound.
     lines: Box<[Line]>,
@@ -602,10 +606,15 @@ struct BucketCells {
 impl BucketCells {
     fn new(bounds: impl Iterator<Item = f64>, stripes: usize) -> Self {
         let bounds: Box<[f64]> = bounds.collect();
+        let halve_above = match bounds.get(SCANNED_BOUNDS - 1) {
+            Some(&ninth) if bounds.len() > SCANNED_BOUNDS && bounds.is_sorted() => ninth,
+            _ => f64::INFINITY,
+        };
         let stripes = stripes.max(1).next_power_of_two();
         let stripe_lines = (bounds.len() + 2).div_ceil(LINE_WORDS);
         Self {
             bounds,
+            halve_above,
             lines: (0..stripes * stripe_lines)
                 .map(|_| Line::default())
                 .collect(),
@@ -638,11 +647,14 @@ impl BucketCells {
 
 impl HistogramFn for BucketCells {
     fn record(&self, value: f64) {
-        let cell = self
-            .bounds
-            .iter()
-            .position(|bound| value <= *bound)
-            .unwrap_or(self.bounds.len());
+        let cell = if value > self.halve_above {
+            SCANNED_BOUNDS + self.bounds[SCANNED_BOUNDS..].partition_point(|bound| *bound < value)
+        } else {
+            self.bounds
+                .iter()
+                .position(|bound| value <= *bound)
+                .unwrap_or(self.bounds.len())
+        };
         let stripe = thread_number() & self.last_stripe;
         if let Some(count) = self.word(stripe, 1 + cell) {
             count.fetch_add(1, Ordering::Relaxed);
@@ -816,11 +828,24 @@ mod tests {
     const WORKER_A: &str = "grpc://[fd00::a]:50051";
     const WORKER_B: &str = "grpc://[fd00::b]:50051";
 
+    /// The gateway's default bounds of a `*_duration_seconds` family.
+    const DURATION_BOUNDS: [f64; 29] = [
+        0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0,
+        60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 480.0, 900.0, 1200.0, 1800.0, 2700.0, 3600.0,
+        5400.0, 7200.0,
+    ];
+
     fn store() -> Arc<WorkerSeries> {
-        let overrides = HashMap::from([(
-            Matcher::Full(String::from("apply_seconds")),
-            vec![0.001, 0.01],
-        )]);
+        let overrides = HashMap::from([
+            (
+                Matcher::Full(String::from("apply_seconds")),
+                vec![0.001, 0.01],
+            ),
+            (
+                Matcher::Full(String::from("apply_duration_seconds")),
+                DURATION_BOUNDS.to_vec(),
+            ),
+        ]);
         Arc::new(WorkerSeries::new(DistributionBuilder::new(
             parse_quantiles(&[0.5, 1.0]),
             None,
@@ -1103,15 +1128,21 @@ mod tests {
             .collect()
     }
 
-    fn exporter_alone(samples: &[f64]) -> String {
+    fn exporter_alone(name: &'static str, samples: &[f64]) -> String {
         let recorder = PrometheusBuilder::new()
             .set_buckets_for_metric(Matcher::Full(String::from("apply_seconds")), &[0.001, 0.01])
+            .and_then(|builder| {
+                builder.set_buckets_for_metric(
+                    Matcher::Full(String::from("apply_duration_seconds")),
+                    &DURATION_BOUNDS,
+                )
+            })
             .unwrap_or_else(|error| panic!("the buckets: {error}"))
             .build_recorder();
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
-            metrics::describe_histogram!("apply_seconds", "Time of an apply");
-            let series = histogram!("apply_seconds", "model" => "m");
+            metrics::describe_histogram!(name, "Time of an apply");
+            let series = histogram!(name, "model" => "m");
             for sample in samples {
                 series.record(*sample);
             }
@@ -1139,7 +1170,7 @@ mod tests {
                 }
             });
             assert!(!exporter.contains("apply_seconds"), "{exporter}");
-            let alone = exporter_alone(samples);
+            let alone = exporter_alone("apply_seconds", samples);
             assert_eq!(
                 family(&stored, "apply_seconds"),
                 family(&alone, "apply_seconds"),
@@ -1169,7 +1200,10 @@ mod tests {
         assert!(!exporter.contains("apply_seconds"), "{exporter}");
         assert_eq!(
             family(&stored, "apply_seconds"),
-            family(&exporter_alone(&[under, between, over]), "apply_seconds"),
+            family(
+                &exporter_alone("apply_seconds", &[under, between, over]),
+                "apply_seconds"
+            ),
             "{stored}"
         );
         assert_eq!(
@@ -1278,7 +1312,7 @@ mod tests {
                 }
             });
         });
-        let alone = exporter_alone(&samples.repeat(threads));
+        let alone = exporter_alone("apply_seconds", &samples.repeat(threads));
         assert_eq!(
             family(&stored, "apply_seconds"),
             family(&alone, "apply_seconds"),
@@ -1286,5 +1320,54 @@ mod tests {
         );
         let count = format!("apply_seconds_count{{model=\"m\"}} {}", 3 * threads);
         assert!(stored.lines().any(|line| line == count), "{stored}");
+    }
+
+    /// Halving or scanning, each sample counts in the cell a scan of the bounds in order gives.
+    #[test]
+    fn each_sample_counts_at_the_first_bound_it_is_no_greater_than() {
+        let mut shuffled = DURATION_BOUNDS;
+        shuffled.swap(10, 20);
+        for bounds in [
+            &DURATION_BOUNDS[..],
+            &shuffled,
+            &DURATION_BOUNDS[..10],
+            &[0.001, 0.01],
+        ] {
+            let samples = bounds
+                .iter()
+                .flat_map(|bound| [bound.next_down(), *bound, bound.next_up()])
+                .chain([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, 1e9]);
+            for sample in samples {
+                let cells = BucketCells::new(bounds.iter().copied(), 1);
+                cells.record(sample);
+                let first = bounds.iter().position(|bound| sample <= *bound);
+                let cell = first.unwrap_or(bounds.len());
+                assert_eq!(cells.count(cell), 1, "{sample} in {bounds:?}");
+            }
+        }
+    }
+
+    /// The cells read as the exporter writes at the default duration bounds. Under callgrind in the
+    /// release profile, each road's outermost `HistogramFn::record`, inclusive, over its 256 calls
+    /// is one record.
+    #[test]
+    fn one_thread_at_the_default_duration_bounds_reads_as_the_exporter_writes() {
+        // One sample between bounds, two on a bound, one over every bound; every partial sum is exact.
+        let samples = [0.015_625, 1.0, 60.0, 8_192.0].repeat(64);
+        let series = store();
+        assert!(series.keep_histograms());
+        let (_, stored) = scrape(&series, || {
+            metrics::describe_histogram!("apply_duration_seconds", "Time of an apply");
+            let histogram = histogram!("apply_duration_seconds", "model" => "m");
+            for sample in &samples {
+                histogram.record(*sample);
+            }
+        });
+        let alone = exporter_alone("apply_duration_seconds", &samples);
+        assert_eq!(
+            family(&stored, "apply_duration_seconds"),
+            family(&alone, "apply_duration_seconds"),
+            "{stored}"
+        );
     }
 }
