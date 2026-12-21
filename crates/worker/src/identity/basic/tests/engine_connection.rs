@@ -835,9 +835,17 @@ async fn a_keyed_grpcs_worker_rejects_plaintext_dial_target_downgrades() {
             .engine_connector(Arc::clone(&tls) as Arc<dyn EngineConnector>)
             .build(),
     );
+    assert_eq!(keyless.url(), "grpcs://engine:50051@0");
+    assert_eq!(keyless.base_url(), "grpc://engine:50051");
     assert_eq!(
         <BasicWorkerBuilder>::check_replacement_key(keyless.as_ref(), "next-key"),
         Err(KEYED_GRPC_TLS_DOWNGRADE)
+    );
+    assert_eq!(
+        EngineDial::for_worker(keyless.as_ref())
+            .expect("keyless grpcs:// worker with grpc:// base still dials")
+            .api_key(),
+        None
     );
     assert_eq!(tls.connects(), 0);
 }
