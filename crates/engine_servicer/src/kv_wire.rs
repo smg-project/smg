@@ -85,13 +85,19 @@ pub struct EventTail {
     pub group_mask: Option<u64>,
 }
 
-/// Eagle publishers can send `(token, next token)` pairs instead of plain IDs.
+/// Plain or Eagle `(token, next)` token IDs; `Wide*` variants hold spans with any value above `u32::MAX`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireTokens {
     Ids(Vec<u32>),
     Bigrams(Vec<(u32, u32)>),
     WideIds(Vec<u64>),
     WideBigrams(Vec<(u64, u64)>),
+}
+
+struct NarrowTokens {
+    ids: Vec<u32>,
+    bigram_words: Option<Vec<u32>>,
+    wide_cut: bool,
 }
 
 impl WireTokens {
@@ -104,12 +110,10 @@ impl WireTokens {
         }
     }
 
-    fn take_tokens(
-        self,
-        start: usize,
-        width: usize,
-        allow_prefix: bool,
-    ) -> (Vec<u32>, Option<Vec<u32>>, bool) {
+    /// Narrow tokens from `start`, cut at the last whole block before the first value above
+    /// `u32::MAX` (or empty unless `allow_prefix`). When `wide_cut` is set, the caller must
+    /// truncate `block_hashes` to `ids.len() / width`.
+    fn take_tokens(self, start: usize, width: usize, allow_prefix: bool) -> NarrowTokens {
         let cap = u64::from(u32::MAX);
         let end = |w: Option<usize>, len| match w {
             None => len,
@@ -117,23 +121,36 @@ impl WireTokens {
             Some(p) => (p / width) * width,
         };
         match self {
-            Self::Ids(mut v) => (if start > 0 { v.split_off(start) } else { v }, None, false),
+            Self::Ids(mut v) => NarrowTokens {
+                ids: if start > 0 { v.split_off(start) } else { v },
+                bigram_words: None,
+                wide_cut: false,
+            },
             Self::Bigrams(v) => {
                 let s = &v[start..];
-                let b = s.iter().flat_map(|&(t, n)| [t, n]).collect();
-                (s.iter().map(|&(t, _)| t).collect(), Some(b), false)
+                NarrowTokens {
+                    ids: s.iter().map(|&(t, _)| t).collect(),
+                    bigram_words: Some(s.iter().flat_map(|&(t, n)| [t, n]).collect()),
+                    wide_cut: false,
+                }
             }
             Self::WideIds(v) => {
                 let w = v[start..].iter().position(|&x| x > cap);
                 let s = &v[start..start + end(w, v.len() - start)];
-                (s.iter().map(|&x| x as u32).collect(), None, w.is_some())
+                NarrowTokens {
+                    ids: s.iter().map(|&x| x as u32).collect(),
+                    bigram_words: None,
+                    wide_cut: w.is_some(),
+                }
             }
             Self::WideBigrams(v) => {
                 let w = v[start..].iter().position(|&(a, b)| (a | b) > cap);
                 let s = &v[start..start + end(w, v.len() - start)];
-                let ids = s.iter().map(|&(a, _)| a as u32).collect();
-                let b = s.iter().flat_map(|&(a, b)| [a as u32, b as u32]).collect();
-                (ids, Some(b), w.is_some())
+                NarrowTokens {
+                    ids: s.iter().map(|&(a, _)| a as u32).collect(),
+                    bigram_words: Some(s.iter().flat_map(|&(a, b)| [a as u32, b as u32]).collect()),
+                    wide_cut: w.is_some(),
+                }
             }
         }
     }
@@ -222,8 +239,8 @@ impl<'de> Deserialize<'de> for Loose {
                 Loose::deserialize(deserializer)
             }
 
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Loose, E> {
-                Ok(Loose::Unsigned(u64::from(value)))
+            fn visit_bool<E: de::Error>(self, _value: bool) -> Result<Loose, E> {
+                Ok(Loose::Other)
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<Loose, E> {
@@ -466,9 +483,16 @@ impl Fields {
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
                     return WireEvent::Malformed("block_size");
                 };
+                let parent_block_hash = match self.parent_block_hash {
+                    None | Some(Loose::Nil) => None,
+                    Some(hash) => match hash.block_hash() {
+                        Some(hash) => Some(hash),
+                        None => return WireEvent::Malformed("parent_block_hash"),
+                    },
+                };
                 WireEvent::BlockStored(WireStored {
                     block_hashes,
-                    parent_block_hash: self.parent_block_hash.and_then(|hash| hash.block_hash()),
+                    parent_block_hash,
                     token_ids,
                     block_size,
                     lora_id: self.lora_id.and_then(Loose::signed),
@@ -650,6 +674,7 @@ pub enum DropReason {
     Placeholder,
     Malformed,
     WideToken,
+    WideTokenTruncated,
 }
 
 impl DropReason {
@@ -662,7 +687,8 @@ impl DropReason {
         | Self::SelfReferencingHashes
         | Self::Placeholder
         | Self::Malformed
-        | Self::WideToken => 9,
+        | Self::WideToken
+        | Self::WideTokenTruncated => 10,
     };
 
     pub(crate) const ALL: [Self; Self::COUNT] = {
@@ -676,6 +702,7 @@ impl DropReason {
             Self::Placeholder,
             Self::Malformed,
             Self::WideToken,
+            Self::WideTokenTruncated,
         ];
         let mut i = 0;
         while i < all.len() {
@@ -696,6 +723,7 @@ impl DropReason {
             Self::Placeholder => "placeholder",
             Self::Malformed => "malformed",
             Self::WideToken => "wide_token",
+            Self::WideTokenTruncated => "wide_token_truncated",
         }
     }
 }
@@ -1202,15 +1230,18 @@ impl Normalizer {
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
         }
-        let (token_ids, bigram_words, wide_dropped) =
-            stored
-                .token_ids
-                .take_tokens(start, width, stored.parent_block_hash.is_none());
-        if wide_dropped {
+        let NarrowTokens {
+            ids: token_ids,
+            bigram_words,
+            wide_cut,
+        } = stored
+            .token_ids
+            .take_tokens(start, width, stored.parent_block_hash.is_none());
+        if wide_cut {
             if token_ids.is_empty() {
                 return Err(self.drop(DropReason::WideToken, event_id));
             }
-            self.record_drop(DropReason::WideToken, event_id, "prefix-truncated");
+            self.record_drop(DropReason::WideTokenTruncated, event_id, "prefix-truncated");
             stored.block_hashes.truncate(token_ids.len() / width);
         }
         let bigrams = bigram_words.is_some();

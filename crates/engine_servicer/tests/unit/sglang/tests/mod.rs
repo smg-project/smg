@@ -3591,7 +3591,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_e2e_request_latency_seconds Seconds from a request's arrival at the servicer to the end of its stream.
 # HELP smg_servicer_generation_tokens_total Generated tokens streamed to callers.
 # HELP smg_servicer_inter_token_latency_seconds Seconds between consecutive output chunks of a choice, per token when a chunk carries several (servicer clock; sampled above a pending-observation bound).
-# HELP smg_servicer_kv_events_dropped_total KV cache events not forwarded whole, by reason (wide_token counts both wholly dropped and prefix-truncated stores).
+# HELP smg_servicer_kv_events_dropped_total KV cache events not forwarded whole, by reason (wide_token_truncated forwarded its leading u32 prefix).
 # HELP smg_servicer_metrics_dropped_total Observations the pressure sampler dropped, by family.
 # HELP smg_servicer_metrics_scrape_seconds How long the last scrape took to render.
 # HELP smg_servicer_metrics_scrapes_total Scrapes answered, by HTTP status code.
@@ -3644,6 +3644,7 @@ smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="unknow
 smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="unknown_type"} 0
 smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="unsupported_ownership"} 0
 smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="wide_token"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="wide_token_truncated"} 0
 smg_servicer_metrics_dropped_total{model="served",wire="sglang",family="inter_token_latency"} 0
 smg_servicer_metrics_scrape_seconds{model="served",wire="sglang"} <v>
 smg_servicer_metrics_scrapes_total{model="served",wire="sglang",code="200"} 0
@@ -3822,6 +3823,15 @@ async fn kv_event_drops_render_on_metrics_scrape_by_reason() {
         },
         {
             "type": "BlockStored",
+            "block_hashes": [15],
+            "parent_block_hash": null,
+            "token_ids": [pad, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        },
+        {
+            "type": "BlockStored",
             "block_hashes": [20],
             "parent_block_hash": null,
             "token_ids": [1, -2, 3, 4],
@@ -3865,6 +3875,14 @@ async fn kv_event_drops_render_on_metrics_scrape_by_reason() {
             &body,
             "smg_servicer_kv_events_dropped_total",
             "wire=\"sglang\",reason=\"wide_token\"",
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_kv_events_dropped_total",
+            "wire=\"sglang\",reason=\"wide_token_truncated\"",
         ),
         1.0
     );

@@ -4940,7 +4940,8 @@ async fn relay_exports_kv_event_drops_by_reason_and_keeps_them_monotonic_across_
             .and_then(|line| line.rsplit(' ').next())
             .and_then(|value| value.parse::<u64>().ok())
     };
-    assert_eq!(metric(&body, "wide_token"), Some(3));
+    assert_eq!(metric(&body, "wide_token"), Some(2));
+    assert_eq!(metric(&body, "wide_token_truncated"), Some(1));
     assert_eq!(metric(&body, "malformed"), Some(1));
     assert_eq!(metric(&body, "unknown_type"), Some(0));
 
@@ -4961,7 +4962,8 @@ async fn relay_exports_kv_event_drops_by_reason_and_keeps_them_monotonic_across_
     wait_relayed(&lab.relay, 3).await;
     assert_eq!(lab.relay.counts().publisher_restarts, 1);
     let after_restart = metrics.render(Snapshot::default());
-    assert_eq!(metric(&after_restart, "wide_token"), Some(4));
+    assert_eq!(metric(&after_restart, "wide_token"), Some(3));
+    assert_eq!(metric(&after_restart, "wide_token_truncated"), Some(1));
     assert_eq!(metric(&after_restart, "malformed"), Some(1));
 }
 

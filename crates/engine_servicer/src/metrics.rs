@@ -906,8 +906,8 @@ fn describe(registrar: &Registrar) {
     );
     registrar.describe_counter(
         names::KV_EVENTS_DROPPED_TOTAL,
-        "KV cache events not forwarded whole, by reason (wide_token counts both wholly dropped and \
-         prefix-truncated stores).",
+        "KV cache events not forwarded whole, by reason (wide_token_truncated forwarded its \
+         leading u32 prefix).",
     );
     registrar.describe_counter(
         names::METRICS_DROPPED_TOTAL,

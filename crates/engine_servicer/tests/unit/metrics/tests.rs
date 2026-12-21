@@ -584,6 +584,7 @@ fn kv_events_dropped_counts_each_reason_independently() {
     }
 
     metrics.kv_events_dropped(DropReason::WideToken, 2);
+    metrics.kv_events_dropped(DropReason::WideTokenTruncated, 3);
     metrics.kv_events_dropped(DropReason::Malformed, 1);
     let after = metrics.render(snapshot());
     assert_eq!(
@@ -593,6 +594,14 @@ fn kv_events_dropped_counts_each_reason_independently() {
             "reason=\"wide_token\""
         ),
         Some(2.0)
+    );
+    assert_eq!(
+        sample(
+            &after,
+            names::KV_EVENTS_DROPPED_TOTAL,
+            "reason=\"wide_token_truncated\""
+        ),
+        Some(3.0)
     );
     assert_eq!(
         sample(

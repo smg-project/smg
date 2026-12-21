@@ -802,6 +802,7 @@ def test_wide_token_stores_forward_root_u32_prefix_and_drop_wide_tail():
             _store([31], [1, pad, "bad", 4]),
             _store([32], [pad, [1, 2]]),
             _store([34], [True, 2, pad, 4]),
+            _store([35], [[True, 2], [2, 3], [3, pad], [4, 5]]),
             _store(
                 [40, 41],
                 [[1, 2], [2, 3], [3, 4], [4, 5], [5, pad], [pad, 7], [7, 8], [8, 9]],
@@ -843,8 +844,9 @@ def test_wide_token_stores_forward_root_u32_prefix_and_drop_wide_tail():
     assert counts.forwarded_stored == 3
     assert counts.bigram_stores == 1
     assert counts.dropped == {
-        "wide_token": 6,
-        "malformed": 4,
+        "wide_token": 3,
+        "wide_token_truncated": 3,
+        "malformed": 5,
         "self_referencing_hashes": 1,
         "unaligned_blocks": 1,
         "non_main_attention_group": 1,
@@ -876,7 +878,7 @@ def test_wide_token_prefix_verifies_sglang_hash_and_counts_duplicate_prefix():
     assert normalizer.counts.hash_checked == 2
     assert normalizer.counts.hash_mismatch == 0
     assert normalizer.counts.hash_unverifiable == 1
-    assert normalizer.counts.dropped == {"wide_token": 2}
+    assert normalizer.counts.dropped == {"wide_token_truncated": 2}
 
 
 def test_wide_token_non_root_stores_drop_whole_even_with_live_parent():
@@ -917,7 +919,7 @@ def test_wide_token_non_root_stores_drop_whole_even_with_live_parent():
         for e in batches[0].events
     ]
     assert forwarded == [(None, [10]), (10, [14]), (None, [20])]
-    assert counts.dropped == {"wide_token": 4}
+    assert counts.dropped == {"wide_token": 3, "wide_token_truncated": 1}
 
 
 def test_wide_token_debug_log_distinguishes_truncation_from_complete_drop(caplog):
@@ -936,10 +938,41 @@ def test_wide_token_debug_log_distinguishes_truncation_from_complete_drop(caplog
                 )
             ]
         )
-    assert counts.dropped == {"wide_token": 3}
+    assert counts.dropped == {"wide_token": 2, "wide_token_truncated": 1}
     messages = [record.getMessage() for record in caplog.records]
-    assert sum("prefix-truncated: wide_token" in msg for msg in messages) == 1, messages
+    assert sum("prefix-truncated: wide_token_truncated" in msg for msg in messages) == 1, messages
     assert sum("not forwarded: wide_token" in msg for msg in messages) == 2, messages
+
+
+def test_unreadable_parent_block_hash_is_malformed_not_root():
+    wide = 1 << 32
+    absent_parent = _store([60, 61], [7, wide], block_size=1)
+    absent_parent.pop("parent_block_hash")
+    payload = _batch(
+        [
+            _store([10, 11], [7, wide], block_size=1, parent_block_hash="bad"),
+            _store([15, 16], [7, wide], block_size=1, parent_block_hash=True),
+            ["BlockStored", [12, 13], "bad", [7, wide], 1, None, "GPU"],
+            _store([14], [1, 2, 3, 4], parent_block_hash="bad"),
+            _store([20, 21], [7, wide], block_size=1, parent_block_hash=0),
+            _store([30], [1, 2, 3, 4], parent_block_hash=0),
+            _store([50, 51], [7, wide], block_size=1, parent_block_hash=None),
+            absent_parent,
+        ]
+    )
+    batches, counts = _normalize([payload])
+    events = batches[0].events
+    assert len(events) == 3
+    zero_parent = events[0].stored
+    assert zero_parent.HasField("parent_block_hash")
+    assert zero_parent.parent_block_hash == 0
+    assert [b.block_hash for b in zero_parent.blocks] == [30]
+    for event, want_hash in ((events[1], 50), (events[2], 60)):
+        assert not event.stored.HasField("parent_block_hash")
+        assert [(b.block_hash, list(b.token_ids)) for b in event.stored.blocks] == [
+            (want_hash, [7])
+        ]
+    assert counts.dropped == {"malformed": 4, "wide_token": 1, "wide_token_truncated": 2}
 
 
 # ---------------------------------------------------------------------------

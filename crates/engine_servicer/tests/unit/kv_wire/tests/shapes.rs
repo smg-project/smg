@@ -1300,8 +1300,16 @@ fn root_wide_token_prefix_indexes_and_non_root_wide_stores_drop() {
             normalizer
                 .counts()
                 .dropped(super::super::DropReason::WideToken),
-            3,
-            "{}: root truncated plus both non-root wide stores count under wide_token",
+            2,
+            "{}: both non-root wide stores count under wide_token",
+            layout.name()
+        );
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(super::super::DropReason::WideTokenTruncated),
+            1,
+            "{}: root truncated store counts under wide_token_truncated",
             layout.name()
         );
     }

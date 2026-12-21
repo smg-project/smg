@@ -1326,7 +1326,8 @@ fn wide_token_stores_forward_root_u32_prefix_and_drop_wide_tail() {
     assert_eq!(from_array.blocks[0].token_ids, vec![10, 11, 12, 13]);
     let counts = normalizer.counts();
     assert_eq!(counts.forwarded_stored, 3);
-    assert_eq!(counts.dropped(DropReason::WideToken), 5);
+    assert_eq!(counts.dropped(DropReason::WideToken), 3);
+    assert_eq!(counts.dropped(DropReason::WideTokenTruncated), 2);
     assert_eq!(counts.dropped(DropReason::Malformed), 3);
 }
 
@@ -1426,7 +1427,8 @@ fn wide_token_bigrams_hash_check_lanes_and_structural_gates() {
     assert_eq!(counts.hash_checked, 3);
     assert_eq!(counts.hash_mismatch, 1);
     assert_eq!(counts.hash_unverifiable, 1);
-    assert_eq!(counts.dropped(DropReason::WideToken), 5);
+    assert_eq!(counts.dropped(DropReason::WideToken), 2);
+    assert_eq!(counts.dropped(DropReason::WideTokenTruncated), 3);
     assert_eq!(counts.dropped(DropReason::SelfReferencingHashes), 1);
     assert_eq!(counts.dropped(DropReason::UnalignedBlocks), 1);
     assert_eq!(counts.dropped(DropReason::UnsupportedOwnership), 1);
@@ -1462,7 +1464,11 @@ fn wide_token_bigrams_hash_check_lanes_and_structural_gates() {
         stored(&tail_batches[0].events[2]).blocks[0].token_ids,
         vec![5, 6, 7, 8]
     );
-    assert_eq!(tail_norm.counts().dropped(DropReason::WideToken), 2);
+    assert_eq!(tail_norm.counts().dropped(DropReason::WideToken), 1);
+    assert_eq!(
+        tail_norm.counts().dropped(DropReason::WideTokenTruncated),
+        1
+    );
     assert_eq!(tail_norm.counts().tail_aligned_stores, 3);
     assert_eq!(tail_norm.counts().window_only_stores, 3);
 }
@@ -1495,6 +1501,7 @@ fn full_attention_mismatched_span_is_unaligned_even_with_leading_wide_token() {
     let counts = normalizer.counts();
     assert_eq!(counts.dropped(DropReason::UnalignedBlocks), 3);
     assert_eq!(counts.dropped(DropReason::WideToken), 0);
+    assert_eq!(counts.dropped(DropReason::WideTokenTruncated), 0);
     assert_eq!(counts.tail_aligned_stores, 0);
 }
 
@@ -1515,7 +1522,11 @@ fn wide_token_debug_log_distinguishes_truncation_from_complete_drop() {
             json!([5, 6, 7, 8, pad, 10, 11, 12]),
         ),
     ])]);
-    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 3);
+    assert_eq!(normalizer.counts().dropped(DropReason::WideToken), 2);
+    assert_eq!(
+        normalizer.counts().dropped(DropReason::WideTokenTruncated),
+        1
+    );
     let truncated = logs.lines_containing("KV event prefix-truncated");
     let dropped = logs.lines_containing("KV event not forwarded");
     assert_eq!(
@@ -1523,9 +1534,92 @@ fn wide_token_debug_log_distinguishes_truncation_from_complete_drop() {
         1,
         "truncated={truncated:?} dropped={dropped:?}"
     );
+    assert!(
+        truncated[0].contains("wide_token_truncated"),
+        "truncated={truncated:?}"
+    );
     assert_eq!(
         dropped.len(),
         2,
         "truncated={truncated:?} dropped={dropped:?}"
     );
+    assert!(
+        dropped.iter().all(|line| line.contains("wide_token")),
+        "dropped={dropped:?}"
+    );
+}
+
+#[test]
+fn unreadable_parent_block_hash_is_malformed_not_root() {
+    let wide: u64 = 1 << 32;
+    let mixed_w1 = |hashes: &[i64], parent: Value| {
+        with(
+            with(
+                with(store(hashes, None, &[]), "block_size", json!(1)),
+                "parent_block_hash",
+                parent,
+            ),
+            "token_ids",
+            json!([7, wide]),
+        )
+    };
+    let mut absent_parent = mixed_w1(&[60, 61], Value::Null);
+    absent_parent
+        .as_object_mut()
+        .expect("map")
+        .remove("parent_block_hash");
+    let array_bad_parent = json!(["BlockStored", [12, 13], "bad", [7, wide], 1, null, "GPU"]);
+    let narrow_bad_parent = with(
+        store(&[14], None, &[1, 2, 3, 4]),
+        "parent_block_hash",
+        json!("bad"),
+    );
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        mixed_w1(&[10, 11], json!("bad")),
+        mixed_w1(&[15, 16], json!(true)),
+        array_bad_parent,
+        narrow_bad_parent,
+        mixed_w1(&[20, 21], json!(0)),
+        store(&[30], Some(0), &[1, 2, 3, 4]),
+        mixed_w1(&[50, 51], Value::Null),
+        absent_parent,
+    ])]);
+    assert_eq!(batches[0].events.len(), 3, "{:?}", batches[0].events);
+    let zero_parent = stored(&batches[0].events[0]);
+    assert_eq!(zero_parent.parent_block_hash, Some(0));
+    assert_eq!(zero_parent.blocks[0].block_hash, 30);
+    for (event, want_hash) in [(&batches[0].events[1], 50), (&batches[0].events[2], 60)] {
+        let forwarded = stored(event);
+        assert_eq!(forwarded.parent_block_hash, None);
+        assert_eq!(forwarded.blocks.len(), 1);
+        assert_eq!(forwarded.blocks[0].block_hash, want_hash);
+        assert_eq!(forwarded.blocks[0].token_ids, vec![7]);
+    }
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::Malformed), 4);
+    assert_eq!(counts.dropped(DropReason::WideToken), 1);
+    assert_eq!(counts.dropped(DropReason::WideTokenTruncated), 2);
+}
+
+#[test]
+fn boolean_tokens_are_malformed_in_scalar_and_bigram_stores() {
+    let wide: u64 = 1 << 32;
+    let w2 = |hashes: &[i64], tokens: Value| {
+        with(
+            with(store(hashes, None, &[]), "block_size", json!(2)),
+            "token_ids",
+            tokens,
+        )
+    };
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        w2(&[10, 11], json!([true, 2, wide, 4])),
+        w2(&[12, 13], json!([false, 2, 3, 4])),
+        w2(&[14, 15], json!([[true, 2], [2, 3], [wide, 4], [4, 5]])),
+        w2(&[16, 17], json!([[1, false], [2, 3], [3, wide], [4, 5]])),
+    ])]);
+    assert!(batches[0].events.is_empty(), "{:?}", batches[0].events);
+    let counts = normalizer.counts();
+    assert_eq!(counts.dropped(DropReason::Malformed), 4);
+    assert_eq!(counts.dropped(DropReason::WideToken), 0);
+    assert_eq!(counts.dropped(DropReason::WideTokenTruncated), 0);
 }
