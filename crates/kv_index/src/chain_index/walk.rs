@@ -120,17 +120,18 @@ impl ChainIndex {
             loop {
                 let (run, coverage) = self.slab.run_and_coverage(run_id);
                 let (window, version) = run.snapshot();
+                if version & HOT_DIRECT != 0 {
+                    self.switch_hot_to_combined(run_id);
+                    continue;
+                }
                 if (version >> 32) as u32 != expected {
                     break;
                 }
                 let len = window.len as usize;
                 let available = len.min(content_hashes.len() - position);
                 let hashes = self.arena.words(window.block + window.base, available);
-                let matched = content_hashes[position..position + available]
-                    .iter()
-                    .zip(hashes)
-                    .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
-                    .count();
+                let req = &content_hashes[position..position + available];
+                let matched = match_prefix(req, hashes, &hash_of);
                 let mut held = [0u64; MAX_WORDS];
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
@@ -231,6 +232,18 @@ impl ChainIndex {
             walked
         })
     }
+}
+
+#[inline(never)]
+fn match_prefix<T>(req: &[T], hashes: &[AtomicU64], hash_of: &impl Fn(&T) -> u64) -> usize {
+    let (mut i, n) = (0, req.len().min(hashes.len()));
+    while i + 1 < n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed) {
+        if hash_of(&req[i + 1]) != hashes[i + 1].load(Ordering::Relaxed) {
+            return i + 1;
+        }
+        i += 2;
+    }
+    i + usize::from(i + 1 == n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed))
 }
 
 /// Every word of one score comes before the next score or the next single worker.

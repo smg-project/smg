@@ -155,16 +155,21 @@ impl Run {
     }
 
     pub(super) fn begin_update(&self) {
-        // SeqCst against the inserters' `inflight` increment: either they see the odd version and
-        // back off, or the writer sees their count and waits (see `wait_inflight`).
-        self.version.fetch_add(1, Ordering::SeqCst);
-        // A release fence ahead of every store of the step, so a reader that sees one of them fails
-        // its version check; the increment alone orders nothing for that reader.
+        // SeqCst against inserters' `inflight` and active writers' `active_runs`.
+        let v = self.version.load(Ordering::Relaxed);
+        self.version
+            .store((v & !SEQ_MASK) + ((v + 1) & SEQ_MASK), Ordering::SeqCst);
         fence(Ordering::Release);
     }
 
     pub(super) fn end_update(&self) {
-        self.version.fetch_add(1, Ordering::Release);
+        self.end_update_flags(0, 0);
+    }
+
+    pub(super) fn end_update_flags(&self, clear: u64, set: u64) {
+        let v = self.version.load(Ordering::Relaxed);
+        let next = (v & !(SEQ_MASK + clear)) + set + ((v + 1) & SEQ_MASK);
+        self.version.store(next, Ordering::Release);
     }
 
     pub(super) fn reincarnate(
@@ -174,7 +179,9 @@ impl Run {
         parent: u32,
         window: Window,
     ) {
-        self.version.fetch_add((1 << 32) | 1, Ordering::Acquire);
+        let v = self.version.load(Ordering::Relaxed);
+        let next = ((v >> 32).wrapping_add(1) << 32) + ((v + 1) & SEQ_MASK);
+        self.version.store(next, Ordering::SeqCst);
         fence(Ordering::Release);
         self.start.store(start as u32, Ordering::Relaxed);
         writer.parent.store(parent, Ordering::Relaxed);
@@ -225,7 +232,7 @@ impl<'a> Coverage<'a> {
     }
 
     #[inline]
-    fn cell(self, index: usize) -> Option<&'a AtomicU64> {
+    pub(super) fn cell(self, index: usize) -> Option<&'a AtomicU64> {
         debug_assert!(index < self.words);
         let base = self.chunk.base.len() >> RUN_CHUNK_BITS;
         if index < base {
@@ -239,7 +246,7 @@ impl<'a> Coverage<'a> {
     }
 
     #[inline]
-    fn cell_or_make(self, index: usize) -> &'a AtomicU64 {
+    pub(super) fn cell_or_make(self, index: usize) -> &'a AtomicU64 {
         debug_assert!(index < self.words);
         let base = self.chunk.base.len() >> RUN_CHUNK_BITS;
         if index < base {
@@ -286,6 +293,7 @@ pub(super) struct RunSlab {
     pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
     pub(super) live_words: AtomicUsize,
+    pub(super) hot: OnceLock<Box<HotPool>>,
 }
 
 impl RunSlab {
@@ -297,6 +305,7 @@ impl RunSlab {
             free: SegQueue::new(),
             words,
             live_words: AtomicUsize::new(0),
+            hot: OnceLock::new(),
         }
     }
 
