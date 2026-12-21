@@ -5328,6 +5328,11 @@ pub(crate) mod tests {
             Bf16Steps {
                 factor: 1.0 / 255.0,
                 mean: [0.5; 3],
+                std: [0.5, 0.5, 0.3],
+            },
+            Bf16Steps {
+                factor: 1.0 / 255.0,
+                mean: [0.5; 3],
                 std: [0.0, 0.5, 0.5],
             },
             Bf16Steps {
@@ -5359,11 +5364,20 @@ pub(crate) mod tests {
             not(all(target_feature = "avx2", target_feature = "f16c"))
         )))]
         {
+            let src: Vec<u8> = (0u8..=255).collect();
             for steps in declined {
-                assert!(
-                    StepsWriter::new(&steps, EncoderDtype::Float16).is_some(),
-                    "table fallback must accept {steps:?}"
-                );
+                let table = steps.table_f32();
+                let writer = StepsWriter::new(&steps, EncoderDtype::Float16)
+                    .expect("table fallback must accept declined norm");
+                for (ch, ch_table) in table.iter().enumerate() {
+                    let mut dst = vec![0xA5u8; 512];
+                    writer.write_run(&mut dst, &src, ch);
+                    assert_eq!(
+                        dst,
+                        table_words(ch_table, &src, EncoderDtype::Float16),
+                        "table fallback ch={ch} {steps:?}"
+                    );
+                }
             }
         }
     }
