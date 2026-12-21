@@ -2262,7 +2262,11 @@ impl Leases {
         {
             record.picked = record.picked.counting_issue(false);
         }
-        let pair = found.decode.map(|side| (side, counts.of_side(&side)));
+        let pair = found.decode.map(|side| {
+            #[cfg(feature = "controller")]
+            let side = side.replayed(dispatch.side, dispatch.target_index);
+            (side, counts.of_side(&side))
+        });
         let booked = counts.of(record.target);
         let said = (kept.canary, kept.prefill_row);
         self.file_as(*key, record, booked, pair, kept.keyed, said);
@@ -2307,6 +2311,10 @@ impl Leases {
             }
         } else {
             decode.side.state = LeaseState::ISSUED;
+            #[cfg(feature = "controller")]
+            {
+                decode.side = decode.side.replayed(dispatch.side, dispatch.target_index);
+            }
             decode.booked = counts.of(decode.side.target);
             book_decode(decode, held.keyed);
         }

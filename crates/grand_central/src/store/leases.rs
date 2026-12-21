@@ -67,6 +67,8 @@ impl PickRecord {
     const UNTAKEN: u8 = 1 << 1;
     #[cfg(feature = "controller")]
     const ISSUE_COUNTED: u8 = 1 << 2;
+    #[cfg(feature = "controller")]
+    const REPLAYED: u8 = 1 << 3;
 
     /// What a record keeps of the pick `targets`.
     pub fn of(targets: &Targets) -> Self {
@@ -181,6 +183,22 @@ impl DecodeSide {
         if self.target_at(index).is_none() {
             self.picked.leave_untaken();
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn replayed(mut self, side: Side, index: u8) -> Self {
+        if side == Side::Decode && index == 0 && !self.untold {
+            self.picked.marks |= PickRecord::REPLAYED;
+        }
+        self
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn replayed_at(self) -> Option<Instant> {
+        if let LeaseState::Dispatched { at } = self.state {
+            return (self.picked.marks & PickRecord::REPLAYED != 0).then_some(at);
+        }
+        None
     }
 
     /// A dispatch on the side settles its session's claim by the side's own verdict, never the

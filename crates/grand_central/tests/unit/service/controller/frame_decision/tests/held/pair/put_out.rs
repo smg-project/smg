@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::{
     super::put_out::{counted_out, granting, pass, session_of, tries, turned},
     *,
@@ -857,4 +859,276 @@ fn a_replayed_deferred_decode_after_relabel_can_be_evicted() {
         [ticket],
         "ending the replayed decode reopens d1 for the waiting ticket"
     );
+}
+
+#[derive(Debug)]
+struct PanicOnReplay(Arc<AtomicBool>);
+
+impl Lifecycle for PanicOnReplay {
+    fn on_decision_issued(&self, lease: &Lease, _: &Decision) {
+        assert!(
+            !(lease.side == Side::Decode && self.0.load(Ordering::Relaxed)),
+            "simulated panic in decode issue replay callback"
+        );
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::LEASE
+    }
+}
+
+impl Picker for PanicOnReplay {
+    fn name(&self) -> &'static str {
+        "panic-on-replay"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+#[test]
+fn a_late_fallback_decode_replay_that_panics_on_issue_does_not_bind_first_worker() {
+    for panics in [true, false] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut document = PolicySpec::pair_presets(TURNS, TURNS).expect("the pair");
+        document.generation = 1;
+        document
+            .profiles
+            .get_mut("decode")
+            .expect("decode profile")
+            .pick = "panic-on-replay".into();
+        let written = serde_json::json!({
+            "load_limits": {
+                "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+                "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "size": 8,
+                "queues": [
+                    { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+                    { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+                ],
+            },
+        });
+        let admission = serde_json::from_value(written).expect("well-formed admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let mut catalog = StageRegistry::builtin().holding_requests();
+        let flag = Arc::clone(&armed);
+        catalog
+            .picker("panic-on-replay", move || {
+                Box::new(PanicOnReplay(Arc::clone(&flag)))
+            })
+            .expect("a free name");
+        let spec =
+            AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates");
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store.apply(spec).expect("above the unbound start");
+        for name in ["p0", "p1"] {
+            side_member(&store, &objects, name, Role::Prefill, None);
+        }
+        let decodes =
+            ["d0", "d1", "d2"].map(|name| side_member(&store, &objects, name, Role::Decode, None));
+        MemoryStore::set_term(&store, 1);
+        let bed = (store, objects);
+        let (store, objects) = &bed;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let (moved, _) = pair_of(&bed, 1, true);
+        send(&bed, &hand, &moved, proto::Side::Prefill);
+        call_decode(&bed, moved.id, 128);
+        let sides = store.sides(GATEWAY, moved.id).expect("pair on file");
+        let decode = sides.decode.expect("decode side");
+        let (first, _) = decode.target_at(0).expect("first decode");
+        let (second, _) = decode.target_at(1).expect("second decode");
+        assert_ne!(first, second, "two distinct decode targets");
+        let third = decodes
+            .into_iter()
+            .find(|&id| id != first && id != second)
+            .expect("unused third decode worker");
+        stand(objects, store, third, WorkerStatus::NotReady);
+        pass(store);
+
+        let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+        let ended = store.expire(after_ttl);
+        assert_eq!(
+            ended.len(),
+            1,
+            "deferred decode expires while prefill stays live"
+        );
+        pass(store);
+
+        armed.store(panics, Ordering::Relaxed);
+        let fallback = sent(&moved, proto::Side::Decode, 1);
+        lifecycle::dispatched(store, &hand, &fallback, after_ttl).expect("the frame reads");
+        armed.store(false, Ordering::Relaxed);
+        assert_eq!(
+            store.stats().lifecycle_faults,
+            u64::from(panics),
+            "panics={panics}"
+        );
+        let committed = store
+            .sides(GATEWAY, moved.id)
+            .expect("pair on file")
+            .decode
+            .expect("decode side");
+        assert_eq!(committed.target, second, "store committed fallback target");
+        completed(store, &hand, &prefill_ended(&moved)).expect("the prefill ends");
+
+        if panics {
+            stand(objects, store, second, WorkerStatus::NotReady);
+            pass(store);
+            let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+            assert!(
+                session.take_named().is_empty(),
+                "panicked late fallback replay must not advertise target 0 as reclaimable"
+            );
+        } else {
+            stand(objects, store, first, WorkerStatus::NotReady);
+            pass(store);
+            let ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+            assert_eq!(
+                session.take_named(),
+                [moved.id.0],
+                "non-panicking late fallback replay binds fallback worker via OutWord"
+            );
+            let last = given_up(&moved, proto::Side::Decode, second);
+            completed(store, &hand, &last).expect("the frame reads");
+            assert_eq!(counted_out(store), Some(1), "fallback replay counted once");
+            assert_eq!(
+                turned(store, GATEWAY),
+                [ticket],
+                "ending fallback replay frees fallback worker"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_replayed_deferred_decode_after_dp_resize_frees_surviving_rank_on_eviction() {
+    use crate::{
+        store::{LeaseState, MembershipChange, Registrant},
+        tracking::lease::ReleaseReason,
+    };
+
+    for by_release in [false, true] {
+        let document = PolicySpec::pair_presets(TURNS, "least_load").expect("the pair");
+        let limits = serde_json::json!({
+            "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        });
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(granting(document, limits, true))
+            .expect("above the unbound start");
+        for name in ["p0", "p1"] {
+            side_member(&store, &objects, name, Role::Prefill, None);
+        }
+        let d0_facts = ranked_decode_facts("d0", 2, 0);
+        let d1_facts = ranked_decode_facts("d1", 2, 0);
+        let d0 = written_ready(&store, &objects, d0_facts.clone());
+        let _d1 = written_ready(&store, &objects, d1_facts.clone());
+        MemoryStore::set_term(&store, 1);
+        let bed = (store, objects);
+        let (store, objects) = &bed;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let (moved, _) = pair_of(&bed, 1, true);
+        let sides = store.sides(GATEWAY, moved.id).expect("pair on file");
+        let decode = sides.decode.expect("decode side");
+        let (first, second) = (
+            decode.target_at(0).expect("first decode").0,
+            decode.target_at(1).expect("second decode").0,
+        );
+        send(&bed, &hand, &moved, proto::Side::Prefill);
+        let current = call_decode_away(&bed, moved.id, 128, (first, second));
+        assert_eq!(current, second, "deferred call moved decode to second");
+        pass(store);
+
+        let sides = store.sides(GATEWAY, moved.id).expect("pair on file");
+        let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+        let ended = store.expire(after_ttl);
+        assert_eq!(
+            ended.len(),
+            1,
+            "deferred decode expires while prefill stays live"
+        );
+        let sides = store
+            .sides(GATEWAY, moved.id)
+            .expect("prefill keeps pair on file");
+        assert!(
+            matches!(sides.record.state, LeaseState::Dispatched { .. }),
+            "prefill remains live"
+        );
+        assert_eq!(
+            sides.decode.expect("decode side").state,
+            LeaseState::Released(ReleaseReason::Abandoned),
+            "expired deferred decode stands abandoned"
+        );
+        pass(store);
+
+        let base_facts = if second == d0 { d0_facts } else { d1_facts };
+        let resized = WorkerFacts {
+            dp_size: 1,
+            dp_rank: 0,
+            ..base_facts
+        };
+        let change = objects.upsert(store, resized, Registrant::Control);
+        assert_eq!(change, Some(MembershipChange::Resized { id: second }));
+        stand(objects, store, first, WorkerStatus::NotReady);
+        pass(store);
+
+        let (probe, probe_decode) = filed_pair_frame(&bed, pair_frame(2, true));
+        assert!(
+            probe_decode.is_none(),
+            "chosen probe joins replacement worker load without charging rank credit"
+        );
+        let drop_probe = a_released(probe.id.0);
+        lifecycle::released(store, &hand, &drop_probe).expect("the frame reads");
+        pass(store);
+
+        let late = sent(&moved, proto::Side::Decode, 0);
+        lifecycle::dispatched(store, &hand, &late, after_ttl).expect("the frame reads");
+        completed(store, &hand, &prefill_ended(&moved)).expect("the prefill ends");
+        pass(store);
+
+        let ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+        assert_eq!(
+            session.take_named(),
+            [moved.id.0],
+            "by_release={by_release}: blocked arrival evicts replayed decode after DP resize"
+        );
+        if by_release {
+            let released = abandoned_decode(&moved);
+            lifecycle::released(store, &hand, &released).expect("the frame reads");
+        } else {
+            let last = given_up(&moved, proto::Side::Decode, second);
+            completed(store, &hand, &last).expect("the frame reads");
+        }
+        assert_eq!(
+            counted_out(store),
+            Some(1),
+            "by_release={by_release}: replayed decode eviction counted once"
+        );
+        assert_eq!(
+            turned(store, GATEWAY),
+            [ticket],
+            "by_release={by_release}: ending replayed decode after DP resize frees surviving rank"
+        );
+    }
 }

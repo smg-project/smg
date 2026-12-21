@@ -61,6 +61,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         return tell_again(world, found, said, at, listed);
     }
     let booked = found.record.picked.booked();
+    let replayed = found.decode.and_then(DecodeSide::replayed_at);
     let hearers = Hearers {
         issuing: issuing(world, &found.record.lease),
         sends: world.spec().engine(),
@@ -76,6 +77,7 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         // to the pick's first target then counts nothing. A pair's record never says so.
         single_issued: found.decode.is_none() && found.record.picked.issue_counted(),
         booked_by_lease: booked,
+        decode_at: replayed.map(|at| world.micros(at)),
     };
     let lease = (found.record.lease.generation, found.record.lease.id);
     // A release behind a dispatch ends a send: the counts hear it first.
@@ -195,9 +197,7 @@ fn stood_on(found: &Sides, said: Said) -> Target {
     let (id, dp_rank) = own.unwrap_or((record.target, 0));
     // `found` stands as before the word: a decode's dispatch names its worker by its own index.
     let decode_index = match said {
-        Said::Dispatched(dispatch, _) if dispatch.side == Side::Decode => {
-            Some(dispatch.target_index)
-        }
+        Said::Dispatched(d, _) if d.side == Side::Decode => Some(d.target_index),
         _ => None,
     };
     let pair = found.decode.map(|decode| {
@@ -397,7 +397,7 @@ fn tell_again(
     listed: &impl Fn(WorkerId, u16) -> bool,
 ) {
     let engine = issuing(world, &found.record.lease);
-    let again = issued_again(world, engine, found, at, listed);
+    let again = issued_again(world, engine, found, said, at, listed);
     tell(world, &again, said, listed);
 }
 
@@ -405,10 +405,15 @@ fn issued_again(
     world: &StoreSnapshot,
     engine: Option<Stood<'_>>,
     found: &Sides,
+    said: Said,
     at: Instant,
     listed: &impl Fn(WorkerId, u16) -> bool,
 ) -> Sides {
     let again = found.issued_again();
+    let index_zero = matches!(
+        said,
+        Said::Dispatched(d, _) if d.side == Side::Decode && d.target_index == 0
+    );
     // The counts first, whoever hears: a stage that unwinds below leaves
     // the decode counted, and its dispatch enters no count.
     again.with_issues(|lease, decision| {
@@ -422,11 +427,9 @@ fn issued_again(
             };
             let counts = world.spec().engine();
             counts.decode_issued(&issued, &target, || listed(target.id, target.dp_rank));
-            if again.record.picked.booked() && counts.puts_out() {
-                if let (Some(admitted), Some(first)) = (
-                    counts.admitted(),
-                    decision.pick().and_then(|pick| pick.targets.first()),
-                ) {
+            if index_zero && again.record.picked.booked() && counts.puts_out() {
+                let first = decision.pick().and_then(|pick| pick.targets.first());
+                if let (Some(admitted), Some(first)) = (counts.admitted(), first) {
                     admitted.counted_decode(issued.id.0, first, issued.tokens);
                 }
             }
