@@ -63,7 +63,19 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
     let b2 = make(1990, 1490, 5);
     let c = make(1980, 1480, 3);
     let d = make(1970, 1470, 7);
-    let one_px = make(1999, 1500, 6);
+    let one_px_w = make(1999, 1500, 6);
+    let one_px_h = make(2000, 1499, 8);
+    let solo = make(1960, 1460, 9);
+    let solo_a = make(1950, 1450, 10);
+    let solo_b = make(1940, 1440, 11);
+    let solo_c = make(1930, 1430, 12);
+    let mid_rgb = make(1200, 900, 13);
+    let mid_luma = DynamicImage::ImageLuma8(GrayImage::from_fn(1200, 900, |x, y| {
+        Luma([((x * 7 + y * 13) & 0xff) as u8])
+    }));
+    let mid_luma_b = DynamicImage::ImageLuma8(GrayImage::from_fn(1190, 890, |x, y| {
+        Luma([((x * 11 + y * 17) & 0xff) as u8])
+    }));
     // Owned-RGB conversion (`Rgba8` -> `Rgb8`) allocates inside `pil_rgb_bytes` right after a run,
     // catching any retained `reuse_buf` or `resize_scratch.mid` if run-end teardown is removed.
     let mid_rgba = DynamicImage::ImageRgba8(RgbaImage::from_fn(1200, 900, |x, y| {
@@ -71,6 +83,14 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
             (x * 3) as u8,
             (y * 5) as u8,
             ((x + y) * 7) as u8,
+            ((x ^ y) & 0xff) as u8,
+        ])
+    }));
+    let mid_rgba_c = DynamicImage::ImageRgba8(RgbaImage::from_fn(1180, 880, |x, y| {
+        Rgba([
+            (x * 5) as u8,
+            (y * 3) as u8,
+            ((x + y) * 11) as u8,
             ((x ^ y) & 0xff) as u8,
         ])
     }));
@@ -100,11 +120,37 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
         })
     };
 
+    // First-seen lone images, one-off triples, and 1-px height breaks must take the one-off road
+    // (`Found::Not`, then `Found::Again` on the second call) rather than eagerly promoting a
+    // `ClipBicubic` kernel into `KEPT_KERNELS` on the first call (which makes call 2 drop ~500 KiB).
+    let (_, _, _, solo_1) = measure(&[&solo]);
+    let (_, _, _, solo_2) = measure(&[&solo]);
+    let (_, _, _, abc_1) = measure(&[&solo_a, &solo_b, &solo_c]);
+    let (_, _, _, abc_2) = measure(&[&solo_a, &solo_b, &solo_c]);
+    let (ah_bytes, _, _, ah_1) = measure(&[&a, &one_px_h]);
+    let (_, _, _, ah_2) = measure(&[&a, &one_px_h]);
+    assert!(
+        solo_2.bytes >= solo_1.bytes,
+        "lone image [solo] must not build/promote a shared run kernel on first call: first={solo_1:?} second={solo_2:?}"
+    );
+    assert!(
+        abc_2.bytes >= abc_1.bytes,
+        "one-off [solo_a, solo_b, solo_c] must not build/promote shared run kernels: first={abc_1:?} second={abc_2:?}"
+    );
+    assert!(
+        ah_2.bytes >= ah_1.bytes,
+        "1-px height break [2000x1500, 2000x1499] must not start a shared run: first={ah_1:?} second={ah_2:?}"
+    );
+
     let (a_bytes, _, _, _) = measure(&[&a]);
     let (a2_bytes, _, _, _) = measure(&[&a2]);
     let (b_bytes, _, _, _) = measure(&[&b]);
     let (b2_bytes, _, _, _) = measure(&[&b2]);
-    let (one_px_bytes, _, _, _) = measure(&[&one_px]);
+    let (one_px_w_bytes, _, _, _) = measure(&[&one_px_w]);
+    let (one_px_h_bytes, _, _, _) = measure(&[&one_px_h]);
+    let (mid_rgb_bytes, _, _, _) = measure(&[&mid_rgb]);
+    let (mid_luma_bytes, _, _, _) = measure(&[&mid_luma]);
+    let (mid_rgba_bytes, _, _, _) = measure(&[&mid_rgba]);
 
     let (_, one_off_peak, _, one_off_count) = measure(&[&a, &b, &c]);
     let (_, four_one_off_peak, _, four_one_off_count) = measure(&[&a, &b, &c, &d]);
@@ -115,9 +161,20 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
     let (baa_bytes, baa_peak, baa_kept, baa_count) = measure(&[&b, &a, &a2]);
     let (aba_bytes, aba_peak, aba_kept, aba_count) = measure(&[&a, &b, &a2]);
     let (aabb_bytes, aabb_peak, aabb_kept, aabb_count) = measure(&[&a, &a2, &b, &b2]);
-    let (one_px_pair_bytes, _, _, _) = measure(&[&a, &a2, &one_px]);
+    let (one_px_w_pair_bytes, _, _, _) = measure(&[&a, &a2, &one_px_w]);
+    let (one_px_h_pair_bytes, _, _, _) = measure(&[&a, &a2, &one_px_h]);
     let (_, one_off_rgba_peak, _, _) = measure(&[&a, &c, &mid_rgba]);
     let (_, aab_rgba_peak, aab_rgba_kept, _) = measure(&[&a, &a2, &mid_rgba]);
+    let (_, color_one_off_peak, _, color_one_off_count) =
+        measure(&[&mid_rgb, &mid_luma_b, &mid_rgba_c]);
+    let (color_run_bytes, color_run_peak, color_run_kept, color_run_count) =
+        measure(&[&mid_rgb, &mid_luma, &mid_rgba]);
+
+    assert_eq!(
+        ah_bytes,
+        [a_bytes.as_slice(), one_px_h_bytes.as_slice()].concat(),
+        "[2000x1500, 2000x1499] bytes must match single-image calls"
+    );
 
     assert_eq!(
         aaa_bytes,
@@ -151,14 +208,34 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
         "[A, A2, B, B2] bytes must match single-image calls"
     );
     assert_eq!(
-        one_px_pair_bytes,
+        one_px_w_pair_bytes,
         [
             a_bytes.as_slice(),
             a2_bytes.as_slice(),
-            one_px_bytes.as_slice()
+            one_px_w_bytes.as_slice()
         ]
         .concat(),
-        "1-pixel size change must break the run and match single-image calls"
+        "1-pixel width change must break the run and match single-image calls"
+    );
+    assert_eq!(
+        one_px_h_pair_bytes,
+        [
+            a_bytes.as_slice(),
+            a2_bytes.as_slice(),
+            one_px_h_bytes.as_slice()
+        ]
+        .concat(),
+        "1-pixel height change must break the run and match single-image calls"
+    );
+    assert_eq!(
+        color_run_bytes,
+        [
+            mid_rgb_bytes.as_slice(),
+            mid_luma_bytes.as_slice(),
+            mid_rgba_bytes.as_slice(),
+        ]
+        .concat(),
+        "[Rgb8, Luma8, Rgba8] equal-size run must match single-image calls"
     );
 
     #[cfg(target_arch = "x86_64")]
@@ -189,6 +266,11 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
             aabb_count.large < aabc_count.large && aabb_count.bytes < aabc_count.bytes,
             "[A, A2, B, B2] must reuse within both adjacent runs: aabb={aabb_count:?} aabc={aabc_count:?} four={four_one_off_count:?}"
         );
+        assert!(
+            color_run_count.large < color_one_off_count.large
+                && color_run_count.bytes < color_one_off_count.bytes,
+            "[Rgb8, Luma8, Rgba8] equal-size run must share across color types: run={color_run_count:?} one_off={color_one_off_count:?}"
+        );
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -198,6 +280,7 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
             ("[B, A, A2]", baa_count, one_off_count),
             ("[A, B, A2]", aba_count, one_off_count),
             ("[A, A2, B, B2]", aabb_count, four_one_off_count),
+            ("[Rgb8, Luma8, Rgba8]", color_run_count, color_one_off_count),
         ] {
             assert_eq!(
                 count.large, base.large,
@@ -235,6 +318,10 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
         aab_rgba_peak <= one_off_rgba_peak + 512 * 1024,
         "[A, A2, Rgba8] peak {aab_rgba_peak} exceeded [A, C, Rgba8] {one_off_rgba_peak} by > 512 KiB"
     );
+    assert!(
+        color_run_peak <= color_one_off_peak + 512 * 1024,
+        "[Rgb8, Luma8, Rgba8] peak {color_run_peak} exceeded one-off {color_one_off_peak} by > 512 KiB"
+    );
     assert_eq!(
         (
             aaa_kept,
@@ -242,9 +329,10 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
             baa_kept,
             aba_kept,
             aabb_kept,
-            aab_rgba_kept
+            aab_rgba_kept,
+            color_run_kept
         ),
-        (0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0, 0, 0),
         "no scratch or reuse buffer may remain held after any batch"
     );
 
