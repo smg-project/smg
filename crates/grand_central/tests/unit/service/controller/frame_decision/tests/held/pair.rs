@@ -69,14 +69,14 @@ fn pair_answered((store, objects): &Bed, frame: proto::DecideRequest, older: boo
     decided.expect("the engine decides").0
 }
 
-fn filed_frame(
+fn filed_frame_at(
     (store, objects): &Bed,
     frame: proto::DecideRequest,
     term: u64,
+    at: Instant,
 ) -> Result<Option<(Lease, Option<Lease>)>, LeaseRefused> {
     let request = Checked::new(frame).expect("a frame the record holds");
-    let now = Instant::now();
-    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let taken = taken_at(&request, GATEWAY, (at, at), None);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
     store.deciding(|world| {
@@ -84,6 +84,14 @@ fn filed_frame(
         let (decision, booked) = decided.expect("the engine decides");
         issue_pair(store, world, objects, &taken, term, &decision, booked)
     })
+}
+
+fn filed_frame(
+    bed: &Bed,
+    frame: proto::DecideRequest,
+    term: u64,
+) -> Result<Option<(Lease, Option<Lease>)>, LeaseRefused> {
+    filed_frame_at(bed, frame, term, Instant::now())
 }
 
 /// The first lease is the prefill's. The second is present only if the decode was issued.

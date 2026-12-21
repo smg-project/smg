@@ -1134,18 +1134,7 @@ fn a_replayed_deferred_decode_after_dp_resize_frees_surviving_rank_on_eviction()
 }
 
 fn file_pair_at(bed: &Bed, n: u8, later: bool, at: Instant) -> (Lease, Option<Lease>) {
-    let (store, objects) = bed;
-    let request = Checked::new(pair_frame(n, later)).expect("a frame the record holds");
-    let taken = taken_at(&request, GATEWAY, (at, at), None);
-    let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let loads = Arc::new(LoadSnapshot::default());
-    store
-        .deciding(|world| {
-            let (decision, booked) =
-                decide_pair(store, world, objects, &taken, &mut frames, &loads, &own)
-                    .expect("the engine decides");
-            issue_pair(store, world, objects, &taken, 1, &decision, booked)
-        })
+    filed_frame_at(bed, pair_frame(n, later), 1, at)
         .expect("the store files the leases")
         .expect("a pick")
 }
