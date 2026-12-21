@@ -13,7 +13,7 @@ use crate::{
             overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
             placement::{
                 MODEL_NOT_FOUND_CODE, NO_AVAILABLE_WORKERS_CODE, NO_MEDIA_REF_CAPABLE_WORKER_CODE,
-                NO_PLAN_BOUND_CODE,
+                NO_PLAN_BOUND_CODE, PREEMPTED_CODE,
             },
         },
         error::{extract_error_code_from_response, is_admission_refusal},
@@ -52,7 +52,7 @@ pub(crate) fn error_type_from_status(status: StatusCode) -> &'static str {
 /// The codes of the refusals the gateway answers on its own ahead of any
 /// worker, each paced by a `Retry-After`: every worker of the model
 /// unavailable (unhealthy or behind an open circuit breaker), the overload
-/// shed, a wait past the selection queue's bound. The gateway's other
+/// shed, a wait past the selection queue's bound, or preemption. The gateway's other
 /// self-made 503s, `no_compatible_pd_pair` and `no_media_ref_capable_worker`,
 /// are left out on purpose: they are configuration and capability
 /// mismatches that no wait clears (no `Retry-After`), not the capacity
@@ -64,6 +64,7 @@ const GATEWAY_REFUSAL_CODES: &[&str] = &[
     NO_AVAILABLE_WORKERS_CODE,
     WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
     SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
+    PREEMPTED_CODE,
 ];
 
 /// A media failure counts as the request's error whatever its status: a host a client names must
@@ -105,7 +106,9 @@ pub(crate) fn error_reason_for_response(response: &Response) -> &'static str {
         NO_AVAILABLE_WORKERS_CODE | "no_workers" | "no_prefill_servers" => {
             REASON_NO_AVAILABLE_WORKERS
         }
-        WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE | PD_PREFILL_QUEUE_FULL => REASON_OVERLOAD_SHED,
+        WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE | PD_PREFILL_QUEUE_FULL | PREEMPTED_CODE => {
+            REASON_OVERLOAD_SHED
+        }
         // A wait past an admission bound inside the gateway: the selection
         // queue's or the prefill admission queue's.
         SELECTION_QUEUE_TIMEOUT_ERROR_CODE | PD_PREFILL_QUEUE_TIMEOUT => {

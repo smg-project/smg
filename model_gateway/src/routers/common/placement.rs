@@ -55,7 +55,7 @@ use crate::{
     observability::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
-        metrics::{metrics_labels, Metrics},
+        metrics::{intern_model_label, metrics_labels, Metrics},
     },
     policies::{
         as_consistent_hashing,
@@ -77,6 +77,7 @@ use crate::{
             },
         },
         error,
+        grpc::utils::{error_reason_for_response, error_type_for_response},
     },
 };
 
@@ -1688,8 +1689,53 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
     }
 }
 
+struct WatchedRoute {
+    router_type: &'static str,
+    backend_type: &'static str,
+    connection_mode: &'static str,
+    model: Arc<str>,
+    endpoint: &'static str,
+}
+
 tokio::task_local! {
     static PUT_OUT: (std::cell::Cell<bool>, std::cell::Cell<Option<Preemptible>>);
+    static WATCHED_ROUTE: std::cell::Cell<Option<WatchedRoute>>;
+}
+
+pub(crate) fn note_router_request(
+    router_type: &'static str,
+    backend_type: &'static str,
+    connection_mode: &'static str,
+    model_id: &str,
+    endpoint: &'static str,
+) {
+    let _ = WATCHED_ROUTE.try_with(|route| {
+        route.set(Some(WatchedRoute {
+            router_type,
+            backend_type,
+            connection_mode,
+            model: intern_model_label(model_id),
+            endpoint,
+        }));
+    });
+}
+
+pub(crate) fn clear_router_request() {
+    let _ = WATCHED_ROUTE.try_with(|route| route.set(None));
+}
+
+fn record_preempted_error(answer: &Response) {
+    if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        Metrics::record_router_error(
+            route.router_type,
+            route.backend_type,
+            route.connection_mode,
+            &route.model,
+            route.endpoint,
+            error_type_for_response(answer),
+            error_reason_for_response(answer),
+        );
+    }
 }
 
 #[inline(always)]
@@ -1786,7 +1832,9 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
             };
             match (put_out, polled) {
                 (Poll::Ready(put_out), _) => {
-                    Poll::Ready(Watched::from_answer(preemption_answer(put_out)))
+                    let answer = preemption_answer(put_out);
+                    record_preempted_error(&answer);
+                    Poll::Ready(Watched::from_answer(answer))
                 }
                 (Poll::Pending, Poll::Ready(mut ended)) => {
                     if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
@@ -1804,7 +1852,10 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
         }
     }
 
-    PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work })
+    WATCHED_ROUTE.scope(
+        Cell::new(None),
+        PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work }),
+    )
 }
 
 pub(crate) fn preemption_answer(put_out: Unplaced) -> Response {

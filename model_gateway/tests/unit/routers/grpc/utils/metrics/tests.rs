@@ -103,6 +103,8 @@ fn a_failure_of_the_requests_media_counts_as_the_requests_error_whatever_its_sta
 
 #[test]
 fn a_response_names_the_reason_behind_its_class() {
+    use std::num::NonZeroU16;
+
     use metrics_labels::*;
     use smg_grpc_client::constraint_failed_status;
 
@@ -165,6 +167,10 @@ fn a_response_names_the_reason_behind_its_class() {
         ),
         (
             overload::shed_pd_admission("decode-1", "m", 4, 2),
+            REASON_OVERLOAD_SHED,
+        ),
+        (
+            placement::preempted(Some(NonZeroU16::MIN)),
             REASON_OVERLOAD_SHED,
         ),
         (
@@ -275,6 +281,8 @@ fn a_response_names_the_reason_behind_its_class() {
 
 #[test]
 fn a_gateway_capacity_refusal_counts_as_unavailable() {
+    use std::num::NonZeroU16;
+
     use crate::routers::{
         common::{overload, placement},
         error,
@@ -284,6 +292,7 @@ fn a_gateway_capacity_refusal_counts_as_unavailable() {
         placement::no_available_workers("every worker is down"),
         overload::shed_pd_admission("decode-1", "m", 4, 2),
         error::service_unavailable(SELECTION_QUEUE_TIMEOUT_ERROR_CODE, "waited too long"),
+        placement::preempted(Some(NonZeroU16::MIN)),
     ];
     for refusal in &refusals {
         let code = extract_error_code_from_response(refusal);
@@ -338,5 +347,27 @@ fn a_gateway_capacity_refusal_counts_as_unavailable() {
             "{}",
             extract_error_code_from_response(&response)
         );
+    }
+}
+
+#[test]
+fn a_policy_preempted_response_counts_as_unavailable_and_overload_shed() {
+    use std::num::NonZeroU16;
+
+    use crate::routers::common::placement;
+
+    for retry_after in [Some(NonZeroU16::MIN), None] {
+        let response = placement::preempted(retry_after);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(extract_error_code_from_response(&response), PREEMPTED_CODE);
+        assert_eq!(
+            error_type_for_response(&response),
+            metrics_labels::ERROR_UNAVAILABLE
+        );
+        assert_eq!(
+            error_reason_for_response(&response),
+            metrics_labels::REASON_OVERLOAD_SHED
+        );
+        assert_eq!(error_type_for_status(response.status()), "server_error");
     }
 }

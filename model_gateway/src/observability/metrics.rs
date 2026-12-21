@@ -38,7 +38,7 @@ use smg_worker::metrics::{
 use crate::{
     config::{ConfigError, ConfigResult},
     policies::selection_tag::PickClass,
-    routers::grpc::regular::symphony::telemetry as symphony_telemetry,
+    routers::{common::placement, grpc::regular::symphony::telemetry as symphony_telemetry},
 };
 
 mod handles {
@@ -1350,6 +1350,13 @@ impl Metrics {
         endpoint: &'static str,
         streaming: &'static str,
     ) {
+        placement::note_router_request(
+            router_type,
+            backend_type,
+            connection_mode,
+            model_id,
+            endpoint,
+        );
         RouterMetrics::record_router_request(
             router_type,
             backend_type,
@@ -1385,6 +1392,7 @@ impl Metrics {
         error_type: &'static str,
         reason: &'static str,
     ) {
+        placement::clear_router_request();
         RouterMetrics::record_router_error(
             router_type,
             backend_type,
