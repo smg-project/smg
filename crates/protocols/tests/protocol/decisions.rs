@@ -1,10 +1,15 @@
 use openai_protocol::{
     common::GenerationRequest,
     decisions::{
-        DecisionAnswer, DecisionChoice, DecisionQuestion, DecisionResponse, DecisionValue,
-        DecisionsRequest,
+        DecisionAnswer, DecisionChoice, DecisionChoiceProbability, DecisionInputTokensDetails,
+        DecisionOutputTokensDetails, DecisionQuestion, DecisionResponse, DecisionScoreProbability,
+        DecisionUsage, DecisionValue, DecisionsRequest,
     },
     validated::Normalizable,
+};
+use serde::{
+    ser::{Impossible, SerializeSeq, SerializeStruct},
+    Serialize, Serializer,
 };
 use serde_json::{json, Value};
 use validator::Validate;
@@ -388,6 +393,98 @@ fn json_schema_distinguishes_optional_non_null_fields_from_required_nullable_nam
 }
 
 #[test]
+fn direct_deserializer_handles_tag_order_duplicates_escapes_and_all_paths() {
+    for valid in [
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"q","x":1,"type":"predicate","y":2}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"choices":[1,2],"x":3,"type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"\u0074ype":"predicate","\u0069nstructions":"q","choices":[1,2]}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"choices":[{"value":true}],"name":"c","type":"choice","instructions":"pick"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"levels":[{"label":"hi"}],"type":"score","instructions":"rate","x":1,"x":2}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"q"}],"k":1,"k":2}"#,
+    ] {
+        let from_str: DecisionsRequest = serde_json::from_str(valid).unwrap();
+        let from_slice: DecisionsRequest = serde_json::from_slice(valid.as_bytes()).unwrap();
+        let val: Value = serde_json::from_str(valid).unwrap();
+        let from_val: DecisionsRequest = serde_json::from_value(val).unwrap();
+        assert_eq!(
+            serde_json::to_string(&from_str).unwrap(),
+            serde_json::to_string(&from_slice).unwrap(),
+            "{valid}"
+        );
+        assert_eq!(
+            serde_json::to_string(&from_str).unwrap(),
+            serde_json::to_string(&from_val).unwrap(),
+            "{valid}"
+        );
+        #[cfg(feature = "axum")]
+        {
+            use axum::{body::Body, extract::FromRequest, http::Request};
+            use openai_protocol::validated::ValidatedJson;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let req = Request::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(valid))
+                .unwrap();
+            let ValidatedJson(from_vj) = rt
+                .block_on(ValidatedJson::<DecisionsRequest>::from_request(req, &()))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&from_str).unwrap(),
+                serde_json::to_string(&from_vj).unwrap(),
+                "ValidatedJson wire order {valid}"
+            );
+        }
+    }
+
+    for invalid in [
+        r#"{"model":"m","model":"n","input":"hi","questions":[{"type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","safety_identifier":null,"safety_identifier":"s","input":"hi","questions":[{"type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate","type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate","type":"score","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"a","type":"predicate","instructions":"b"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"a","name":null,"type":"predicate"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"a"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":123,"instructions":"a"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":"a","type":"bogus"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"choice","instructions":"pick"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"score","instructions":"rate"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":123}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"choices":"bad","instructions":"pick","type":"choice"}]}"#,
+        r#"{"model":"m","input":[{"bad":1}],"questions":[{"type":"predicate","instructions":"q"}]}"#,
+        r#"{"model":"m","input":"hi","questions":[{"instructions":123,"type":"bogus"}]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<DecisionsRequest>(invalid).is_err(),
+            "str accepted {invalid}"
+        );
+        assert!(
+            serde_json::from_slice::<DecisionsRequest>(invalid.as_bytes()).is_err(),
+            "slice accepted {invalid}"
+        );
+        #[cfg(feature = "axum")]
+        {
+            use axum::{body::Body, extract::FromRequest, http::Request};
+            use openai_protocol::validated::ValidatedJson;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let req = Request::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(invalid))
+                .unwrap();
+            assert!(
+                rt.block_on(ValidatedJson::<DecisionsRequest>::from_request(req, &()))
+                    .is_err(),
+                "ValidatedJson accepted {invalid}"
+            );
+        }
+    }
+}
+
+#[test]
 fn validation_counts_unicode_scalars_and_collects_multi_field_errors() {
     for (id, ok) in [
         ("é".repeat(128), true),
@@ -419,4 +516,498 @@ fn validation_counts_unicode_scalars_and_collects_multi_field_errors() {
     assert_eq!(fields["safety_identifier"][0].code, "length");
     assert_eq!(fields["input"][0].code, "invalid_image_url");
     assert!(!fields.contains_key("questions"));
+}
+
+#[derive(Debug, PartialEq)]
+enum SerEvent {
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F64(u64),
+    Str(String),
+    None,
+    Some,
+    StartSeq(Option<usize>),
+    EndSeq,
+    StartStruct(&'static str, usize),
+    Field(&'static str),
+    SkipField(&'static str),
+    EndStruct,
+}
+
+#[derive(Debug)]
+struct RecordError(String);
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+impl serde::ser::Error for RecordError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+struct EventRecorder(Vec<SerEvent>);
+
+impl EventRecorder {
+    fn record<T: Serialize>(value: &T) -> Vec<SerEvent> {
+        let mut recorder = Self(Vec::new());
+        assert!(value.serialize(&mut recorder).is_ok());
+        recorder.0
+    }
+}
+
+impl<'a> Serializer for &'a mut EventRecorder {
+    type Ok = ();
+    type Error = RecordError;
+    type SerializeSeq = &'a mut EventRecorder;
+    type SerializeTuple = Impossible<(), RecordError>;
+    type SerializeTupleStruct = Impossible<(), RecordError>;
+    type SerializeTupleVariant = Impossible<(), RecordError>;
+    type SerializeMap = Impossible<(), RecordError>;
+    type SerializeStruct = &'a mut EventRecorder;
+    type SerializeStructVariant = Impossible<(), RecordError>;
+
+    fn serialize_bool(self, v: bool) -> Result<(), RecordError> {
+        self.0.push(SerEvent::Bool(v));
+        Ok(())
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), RecordError> {
+        Err(RecordError("unexpected i8".into()))
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), RecordError> {
+        Err(RecordError("unexpected i16".into()))
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), RecordError> {
+        Err(RecordError("unexpected i32".into()))
+    }
+    fn serialize_i64(self, v: i64) -> Result<(), RecordError> {
+        self.0.push(SerEvent::I64(v));
+        Ok(())
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), RecordError> {
+        Err(RecordError("unexpected u8".into()))
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), RecordError> {
+        Err(RecordError("unexpected u16".into()))
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), RecordError> {
+        Err(RecordError("unexpected u32".into()))
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), RecordError> {
+        self.0.push(SerEvent::U64(v));
+        Ok(())
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), RecordError> {
+        Err(RecordError("unexpected f32".into()))
+    }
+    fn serialize_f64(self, v: f64) -> Result<(), RecordError> {
+        self.0.push(SerEvent::F64(v.to_bits()));
+        Ok(())
+    }
+    fn serialize_char(self, _: char) -> Result<(), RecordError> {
+        Err(RecordError("unexpected char".into()))
+    }
+    fn serialize_str(self, v: &str) -> Result<(), RecordError> {
+        self.0.push(SerEvent::Str(v.to_owned()));
+        Ok(())
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), RecordError> {
+        Err(RecordError("unexpected bytes".into()))
+    }
+    fn serialize_none(self) -> Result<(), RecordError> {
+        self.0.push(SerEvent::None);
+        Ok(())
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<(), RecordError> {
+        self.0.push(SerEvent::Some);
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), RecordError> {
+        Err(RecordError("unexpected unit".into()))
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), RecordError> {
+        Err(RecordError("unexpected unit_struct".into()))
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), RecordError> {
+        Err(RecordError("unexpected unit_variant".into()))
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), RecordError> {
+        Err(RecordError("unexpected newtype_struct".into()))
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), RecordError> {
+        Err(RecordError("unexpected newtype_variant".into()))
+    }
+    fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, RecordError> {
+        self.0.push(SerEvent::StartSeq(len));
+        Ok(self)
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, RecordError> {
+        Err(RecordError("unexpected tuple".into()))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, RecordError> {
+        Err(RecordError("unexpected tuple_struct".into()))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, RecordError> {
+        Err(RecordError("unexpected tuple_variant".into()))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, RecordError> {
+        Err(RecordError("unexpected map".into()))
+    }
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, RecordError> {
+        self.0.push(SerEvent::StartStruct(name, len));
+        Ok(self)
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, RecordError> {
+        Err(RecordError("unexpected struct_variant".into()))
+    }
+}
+
+impl SerializeSeq for &mut EventRecorder {
+    type Ok = ();
+    type Error = RecordError;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), RecordError> {
+        value.serialize(&mut **self)
+    }
+
+    fn end(self) -> Result<(), RecordError> {
+        self.0.push(SerEvent::EndSeq);
+        Ok(())
+    }
+}
+
+impl SerializeStruct for &mut EventRecorder {
+    type Ok = ();
+    type Error = RecordError;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), RecordError> {
+        self.0.push(SerEvent::Field(key));
+        value.serialize(&mut **self)
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), RecordError> {
+        self.0.push(SerEvent::SkipField(key));
+        Ok(())
+    }
+
+    fn end(self) -> Result<(), RecordError> {
+        self.0.push(SerEvent::EndStruct);
+        Ok(())
+    }
+}
+
+fn full_decision_response() -> DecisionResponse {
+    DecisionResponse {
+        model: "decision-model".into(),
+        answers: vec![
+            DecisionAnswer::Predicate {
+                name: Some("positive".into()),
+                probability: 0.97,
+            },
+            DecisionAnswer::Predicate {
+                name: None,
+                probability: 0.0,
+            },
+            DecisionAnswer::Choice {
+                name: Some("route".into()),
+                choice: DecisionValue::String("fast".into()),
+                confidence: 0.875,
+                probabilities: vec![
+                    DecisionChoiceProbability {
+                        value: DecisionValue::String("fast".into()),
+                        probability: 0.875,
+                    },
+                    DecisionChoiceProbability {
+                        value: DecisionValue::Boolean(true),
+                        probability: 0.125,
+                    },
+                ],
+            },
+            DecisionAnswer::Choice {
+                name: None,
+                choice: DecisionValue::Boolean(false),
+                confidence: 1.0,
+                probabilities: vec![],
+            },
+            DecisionAnswer::Score {
+                name: Some("quality".into()),
+                score: 2.5,
+                confidence: 0.75,
+                probabilities: vec![
+                    DecisionScoreProbability {
+                        value: -1,
+                        label: "low".into(),
+                        probability: 0.25,
+                    },
+                    DecisionScoreProbability {
+                        value: 2,
+                        label: "high".into(),
+                        probability: 0.75,
+                    },
+                ],
+            },
+            DecisionAnswer::Refusal {
+                name: Some("blocked".into()),
+            },
+            DecisionAnswer::Refusal { name: None },
+        ],
+        usage: DecisionUsage {
+            input_tokens: 42,
+            output_tokens: 7,
+            total_tokens: 49,
+            input_tokens_details: DecisionInputTokensDetails {
+                cached_tokens: 12,
+                cache_write_tokens: 3,
+            },
+            output_tokens_details: DecisionOutputTokensDetails {
+                reasoning_tokens: 5,
+            },
+        },
+    }
+}
+
+#[test]
+fn decision_response_direct_serialize_preserves_serde_data_model_events() {
+    use SerEvent::{
+        Bool, EndSeq, EndStruct, Field, None as EvNone, Some as EvSome, StartSeq, StartStruct, Str,
+        F64, I64, U64,
+    };
+
+    let response = full_decision_response();
+    let expected = vec![
+        StartStruct("DecisionResponse", 3),
+        Field("model"),
+        Str("decision-model".into()),
+        Field("answers"),
+        StartSeq(Some(7)),
+        StartStruct("DecisionAnswer", 3),
+        Field("type"),
+        Str("predicate".into()),
+        Field("name"),
+        EvSome,
+        Str("positive".into()),
+        Field("probability"),
+        F64(0.97_f64.to_bits()),
+        EndStruct,
+        StartStruct("DecisionAnswer", 3),
+        Field("type"),
+        Str("predicate".into()),
+        Field("name"),
+        EvNone,
+        Field("probability"),
+        F64(0.0_f64.to_bits()),
+        EndStruct,
+        StartStruct("DecisionAnswer", 5),
+        Field("type"),
+        Str("choice".into()),
+        Field("name"),
+        EvSome,
+        Str("route".into()),
+        Field("choice"),
+        Str("fast".into()),
+        Field("confidence"),
+        F64(0.875_f64.to_bits()),
+        Field("probabilities"),
+        StartSeq(Some(2)),
+        StartStruct("DecisionChoiceProbability", 2),
+        Field("value"),
+        Str("fast".into()),
+        Field("probability"),
+        F64(0.875_f64.to_bits()),
+        EndStruct,
+        StartStruct("DecisionChoiceProbability", 2),
+        Field("value"),
+        Bool(true),
+        Field("probability"),
+        F64(0.125_f64.to_bits()),
+        EndStruct,
+        EndSeq,
+        EndStruct,
+        StartStruct("DecisionAnswer", 5),
+        Field("type"),
+        Str("choice".into()),
+        Field("name"),
+        EvNone,
+        Field("choice"),
+        Bool(false),
+        Field("confidence"),
+        F64(1.0_f64.to_bits()),
+        Field("probabilities"),
+        StartSeq(Some(0)),
+        EndSeq,
+        EndStruct,
+        StartStruct("DecisionAnswer", 5),
+        Field("type"),
+        Str("score".into()),
+        Field("name"),
+        EvSome,
+        Str("quality".into()),
+        Field("score"),
+        F64(2.5_f64.to_bits()),
+        Field("confidence"),
+        F64(0.75_f64.to_bits()),
+        Field("probabilities"),
+        StartSeq(Some(2)),
+        StartStruct("DecisionScoreProbability", 3),
+        Field("value"),
+        I64(-1),
+        Field("label"),
+        Str("low".into()),
+        Field("probability"),
+        F64(0.25_f64.to_bits()),
+        EndStruct,
+        StartStruct("DecisionScoreProbability", 3),
+        Field("value"),
+        I64(2),
+        Field("label"),
+        Str("high".into()),
+        Field("probability"),
+        F64(0.75_f64.to_bits()),
+        EndStruct,
+        EndSeq,
+        EndStruct,
+        StartStruct("DecisionAnswer", 2),
+        Field("type"),
+        Str("refusal".into()),
+        Field("name"),
+        EvSome,
+        Str("blocked".into()),
+        EndStruct,
+        StartStruct("DecisionAnswer", 2),
+        Field("type"),
+        Str("refusal".into()),
+        Field("name"),
+        EvNone,
+        EndStruct,
+        EndSeq,
+        Field("usage"),
+        StartStruct("DecisionUsage", 5),
+        Field("input_tokens"),
+        U64(42),
+        Field("output_tokens"),
+        U64(7),
+        Field("total_tokens"),
+        U64(49),
+        Field("input_tokens_details"),
+        StartStruct("DecisionInputTokensDetails", 2),
+        Field("cached_tokens"),
+        U64(12),
+        Field("cache_write_tokens"),
+        U64(3),
+        EndStruct,
+        Field("output_tokens_details"),
+        StartStruct("DecisionOutputTokensDetails", 1),
+        Field("reasoning_tokens"),
+        U64(5),
+        EndStruct,
+        EndStruct,
+        EndStruct,
+    ];
+    assert_eq!(EventRecorder::record(&response), expected);
+    assert!(!expected
+        .iter()
+        .any(|event| matches!(event, SerEvent::SkipField(_))));
+}
+
+#[test]
+fn decision_response_direct_serialize_matches_exact_json_and_roundtrips() {
+    let response = full_decision_response();
+    let expected_json = concat!(
+        r#"{"model":"decision-model","answers":["#,
+        r#"{"type":"predicate","name":"positive","probability":0.97},"#,
+        r#"{"type":"predicate","name":null,"probability":0.0},"#,
+        r#"{"type":"choice","name":"route","choice":"fast","confidence":0.875,"probabilities":[{"value":"fast","probability":0.875},{"value":true,"probability":0.125}]},"#,
+        r#"{"type":"choice","name":null,"choice":false,"confidence":1.0,"probabilities":[]},"#,
+        r#"{"type":"score","name":"quality","score":2.5,"confidence":0.75,"probabilities":[{"value":-1,"label":"low","probability":0.25},{"value":2,"label":"high","probability":0.75}]},"#,
+        r#"{"type":"refusal","name":"blocked"},"#,
+        r#"{"type":"refusal","name":null}"#,
+        r#"],"usage":{"input_tokens":42,"output_tokens":7,"total_tokens":49,"input_tokens_details":{"cached_tokens":12,"cache_write_tokens":3},"output_tokens_details":{"reasoning_tokens":5}}}"#
+    );
+
+    let wire = serde_json::to_string(&response).unwrap();
+    assert_eq!(wire, expected_json);
+    assert_eq!(serde_json::to_vec(&response).unwrap(), wire.as_bytes());
+    let pretty = serde_json::to_string_pretty(&response).unwrap();
+    let value = serde_json::to_value(&response).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&pretty).unwrap(),
+        value,
+        "pretty JSON must match to_value"
+    );
+
+    let roundtripped: DecisionResponse = serde_json::from_str(&wire).unwrap();
+    assert_eq!(serde_json::to_string(&roundtripped).unwrap(), expected_json);
+    assert_eq!(
+        EventRecorder::record(&roundtripped),
+        EventRecorder::record(&response)
+    );
+
+    let empty = DecisionResponse {
+        model: "m".into(),
+        answers: vec![],
+        usage: DecisionUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            input_tokens_details: DecisionInputTokensDetails {
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            output_tokens_details: DecisionOutputTokensDetails {
+                reasoning_tokens: 0,
+            },
+        },
+    };
+    let empty_wire = serde_json::to_string(&empty).unwrap();
+    assert_eq!(
+        empty_wire,
+        r#"{"model":"m","answers":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}"#
+    );
+    let empty_back: DecisionResponse = serde_json::from_str(&empty_wire).unwrap();
+    assert_eq!(serde_json::to_string(&empty_back).unwrap(), empty_wire);
 }
