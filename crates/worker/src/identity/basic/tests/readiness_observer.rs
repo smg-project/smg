@@ -2,7 +2,7 @@ use std::{
     cell::Cell,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Weak,
     },
     thread,
     time::Duration,
@@ -17,7 +17,7 @@ use crate::{
     registry::{Generation, RoutingSnapshot, WorkerRegistry},
     runtime::{
         PoolRoutingSummary, PublishedRouting, ReadinessObserverGuard, WorkerReadinessObserver,
-        AVAILABLE_CODE, CIRCUIT_OPEN_CODE,
+        WorkerRuntime, AVAILABLE_CODE, CIRCUIT_OPEN_CODE,
     },
     test_support::{no_health_check, BasicWorkerBuilder},
     worker::WorkerStatus,
@@ -877,4 +877,172 @@ fn basic_worker_readiness_observer_serializes_nested_publishes_without_self_dead
     handle
         .join()
         .expect("serialized observer test thread panicked");
+}
+
+#[test]
+fn basic_worker_readiness_observer_nested_with_publish_lock_does_not_deadlock() {
+    const DRAINING_CODE: u8 = 5;
+
+    #[derive(Debug)]
+    struct ReadOuterSpy {
+        outer: Arc<BasicWorker>,
+        calls: AtomicUsize,
+        observed: Mutex<Vec<bool>>,
+    }
+
+    impl WorkerReadinessObserver for ReadOuterSpy {
+        fn on_readiness_changed(&self) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.observed
+                .lock()
+                .push(self.outer.routing_state().eligible_ignoring_overload());
+        }
+    }
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let worker_a = worker_with_breaker("http://nested-a:8000", Duration::from_secs(60));
+        let worker_b = worker_with_breaker("http://nested-b:8000", Duration::from_secs(60));
+        worker_a.set_status(WorkerStatus::Ready);
+        worker_b.set_status(WorkerStatus::Ready);
+        let rt_a = worker_a.runtime_state().expect("worker A runtime");
+        let rt_b = worker_b.runtime_state().expect("worker B runtime");
+
+        let spy_a = WorkerSpy::new(&worker_a);
+        let spy_b = Arc::new(ReadOuterSpy {
+            outer: Arc::clone(&worker_a),
+            calls: AtomicUsize::new(0),
+            observed: Mutex::new(Vec::new()),
+        });
+        let _guard_a = rt_a
+            .register_readiness_observer(Arc::clone(&spy_a) as Arc<dyn WorkerReadinessObserver>);
+        let _guard_b = rt_b
+            .register_readiness_observer(Arc::clone(&spy_b) as Arc<dyn WorkerReadinessObserver>);
+
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt_a.with_publish_lock(|| {
+                rt_a.mark_published_stale();
+                rt_b.with_publish_lock(|| {
+                    let _ = rt_b.swap_published_state(DRAINING_CODE);
+                    panic!("inner publish panic");
+                });
+            });
+        }))
+        .expect_err("inner with_publish_lock must unwind");
+        assert_eq!(
+            err.downcast_ref::<&str>().copied(),
+            Some("inner publish panic")
+        );
+        assert_eq!(spy_b.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::mem::take(&mut *spy_b.observed.lock()), vec![true]);
+        assert_eq!(spy_a.calls(), 2);
+        assert_eq!(spy_a.take_observed(), vec![true, true]);
+
+        rt_a.with_publish_lock(|| {
+            rt_a.mark_published_stale();
+            rt_b.with_publish_lock(|| {
+                let _ = rt_b.swap_published_state(AVAILABLE_CODE);
+            });
+        });
+        assert_eq!(spy_b.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(std::mem::take(&mut *spy_b.observed.lock()), vec![true]);
+        assert_eq!(spy_a.calls(), 4);
+        assert_eq!(spy_a.take_observed(), vec![true, true]);
+        let _ = tx.send(());
+    });
+
+    assert!(
+        !matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "nested with_publish_lock deadlocked on outer worker publish_lock"
+    );
+    handle
+        .join()
+        .expect("nested with_publish_lock test thread panicked");
+}
+
+#[test]
+fn basic_worker_readiness_observer_cutoff_skips_observer_registered_after_transition() {
+    #[derive(Debug, Default)]
+    struct Counter(AtomicUsize);
+
+    impl WorkerReadinessObserver for Counter {
+        fn on_readiness_changed(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReregisteringObserver {
+        worker: Arc<BasicWorker>,
+        rt: Arc<WorkerRuntime>,
+        weak: Weak<Self>,
+        guard: Mutex<Option<ReadinessObserverGuard>>,
+        calls: AtomicUsize,
+    }
+
+    impl WorkerReadinessObserver for ReregisteringObserver {
+        fn on_readiness_changed(&self) {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert!(n < 4, "re-registered observer looped on its own transition");
+            if n == 0 {
+                drop(self.guard.lock().take());
+                assert!(self.worker.set_stall(None));
+                let next = self
+                    .rt
+                    .register_readiness_observer(self.weak.upgrade().expect("observer alive"));
+                *self.guard.lock() = Some(next);
+            }
+        }
+    }
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = worker_with_breaker("http://cutoff-obs:8000", Duration::from_secs(60));
+    worker.set_status(WorkerStatus::Ready);
+    let worker_dyn: Arc<dyn Worker> = Arc::clone(&worker) as Arc<dyn Worker>;
+    registry
+        .register(Arc::clone(&worker_dyn))
+        .expect("register worker");
+    let rt = worker.runtime_state().expect("basic worker runtime");
+
+    let standing = Arc::new(Counter::default());
+    let _standing_guard =
+        rt.register_readiness_observer(Arc::clone(&standing) as Arc<dyn WorkerReadinessObserver>);
+
+    let rereg = Arc::new_cyclic(|weak| ReregisteringObserver {
+        worker: Arc::clone(&worker),
+        rt: Arc::clone(&rt),
+        weak: weak.clone(),
+        guard: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    *rereg.guard.lock() = Some(
+        rt.register_readiness_observer(Arc::clone(&rereg) as Arc<dyn WorkerReadinessObserver>),
+    );
+
+    assert!(worker.set_stall(Some(StallReason::Wedged)));
+    assert_eq!(standing.0.load(Ordering::SeqCst), 2);
+    assert_eq!(rereg.calls.load(Ordering::SeqCst), 1);
+
+    assert!(worker.set_stall(Some(StallReason::Wedged)));
+    assert_eq!(standing.0.load(Ordering::SeqCst), 3);
+    assert_eq!(rereg.calls.load(Ordering::SeqCst), 2);
+
+    drop(rereg.guard.lock().take());
+
+    let late = Arc::new(Counter::default());
+    let mut late_guard = None;
+    let res = registry.with_current_worker(&worker_dyn, || {
+        assert!(worker.set_stall(None));
+        late_guard = Some(
+            rt.register_readiness_observer(Arc::clone(&late) as Arc<dyn WorkerReadinessObserver>),
+        );
+        assert!(worker.set_stall(Some(StallReason::Wedged)));
+    });
+    assert!(res.is_some());
+    assert_eq!(standing.0.load(Ordering::SeqCst), 5);
+    assert_eq!(late.0.load(Ordering::SeqCst), 1);
+    drop(late_guard);
 }
