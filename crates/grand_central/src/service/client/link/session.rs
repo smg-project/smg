@@ -62,6 +62,8 @@ use crate::{
 #[derive(Debug)]
 pub(super) struct Shared {
     state: Mutex<State>,
+    // `State::session` while it is open or seated, else 0: updated under `state`'s lock on
+    // seat, unseat and close (`State::close` zeroes it before detaching `open`); read unlocked.
     current_session: AtomicU64,
     dialing: AsyncMutex<()>,
     spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
@@ -340,7 +342,10 @@ impl Shared {
     ) -> (SessionPlace<'_>, u64) {
         let (stop, stopped) = watch::channel(());
         let mut state = self.state.lock();
-        let before = (state.close(Error::Redialed), state.seated.take());
+        let before = (
+            state.close(&self.current_session, Error::Redialed),
+            state.seated.take(),
+        );
         if self.says_breaker.load(Ordering::Relaxed) {
             let breaker = gateway_veto::Kind::Breaker;
             state.vetoes.retain(|(_, kind), _| *kind != breaker);
@@ -568,11 +573,10 @@ impl Shared {
     /// The end that takes the queues writes why: a later end finds none, and its cause is dropped.
     pub(super) fn end(&self, mut state: MutexGuard<'_, State>, session: u64, why: Error) {
         let open = if state.session == session {
-            state.close(why)
+            state.close(&self.current_session, why)
         } else {
             None
         };
-        self.sync_current(&state);
         drop(state);
         drop(open);
     }
@@ -737,7 +741,10 @@ impl Shared {
         if !matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
             return Ok(());
         }
-        let gone = (state.close(Error::FrameQueueFull), state.seated.take());
+        let gone = (
+            state.close(&self.current_session, Error::FrameQueueFull),
+            state.seated.take(),
+        );
         self.sync_current(&state);
         drop(state);
         drop(gone);
@@ -776,8 +783,7 @@ impl Shared {
             return;
         };
         if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send((frame, None)) {
-            let full = state.close(Error::FrameQueueFull);
-            self.sync_current(&state);
+            let full = state.close(&self.current_session, Error::FrameQueueFull);
             drop(state);
             drop(full);
         }
@@ -828,8 +834,7 @@ impl Shared {
         match open.reports.try_send((frame, single.then(Instant::now))) {
             Ok(()) => state.left(lease),
             Err(mpsc::error::TrySendError::Full((frame, _))) => {
-                let full = state.close(Error::FrameQueueFull);
-                self.sync_current(&state);
+                let full = state.close(&self.current_session, Error::FrameQueueFull);
                 state.wait(frame, single);
                 drop(state);
                 drop(full);

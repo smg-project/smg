@@ -17,6 +17,9 @@ apiVersion: smg.policy/v1
 generation: 1
 view:
   headers: [x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 index:
   "*": { sweep_s: 90 }
 profiles:
@@ -34,8 +37,6 @@ profiles:
       best: { sample: 16 }
 sessions:
   sticky:
-    sticky_header: x-smg-routing-key
-    headers: [x-smg-routing-key]
     ttl_s: 600
     sweep_s: 90
     assignment: delegate

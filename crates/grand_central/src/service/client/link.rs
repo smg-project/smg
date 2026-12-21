@@ -1,6 +1,11 @@
 use std::{
     collections::{hash_map::Entry, BTreeSet, VecDeque},
-    sync::Arc,
+    future::{poll_fn, Future},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    task::Poll,
     time::Duration,
 };
 
@@ -18,7 +23,7 @@ use self::{
     session::{Pending, Shared},
 };
 use super::{
-    dial_leader, fit, kept_alive, Answer, Decide, Error, Session, Stub, VetoRefused, Watch,
+    answered, dial_leader, fit, kept_alive, Answer, Error, Session, Stub, VetoRefused, Watch,
     ANSWER_WAIT,
 };
 use crate::{
@@ -99,6 +104,46 @@ fn lane_of(request_id: &[u8], count: usize) -> usize {
         return 0;
     }
     usize::try_from(fingerprint(request_id) % lanes).unwrap_or(0)
+}
+
+async fn open_decides<T, Fut>(
+    count: usize,
+    wait: Duration,
+    mut open: impl FnMut() -> Fut,
+) -> Result<Vec<T>, Error>
+where
+    Fut: Future<Output = Result<T, Error>>,
+{
+    let mut pending: Vec<_> = (0..count).map(|_| Some(Box::pin(open()))).collect();
+    let mut opened: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    let mut remaining = count;
+    answered(
+        "the decide stream's open",
+        wait,
+        poll_fn(|cx| {
+            for (slot, out) in pending.iter_mut().zip(&mut opened) {
+                let Some(fut) = slot.as_mut() else {
+                    continue;
+                };
+                if let Poll::Ready(result) = fut.as_mut().poll(cx) {
+                    *slot = None;
+                    match result {
+                        Ok(stream) => {
+                            *out = Some(stream);
+                            remaining -= 1;
+                        }
+                        Err(err) => return Poll::Ready(Err(err)),
+                    }
+                }
+            }
+            if remaining == 0 {
+                Poll::Ready(Ok(opened.iter_mut().filter_map(Option::take).collect()))
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await?
 }
 
 /// A host's session and decide streams, shared by its requests through clones.
@@ -187,14 +232,16 @@ impl Link {
                 .inspect_err(|why| shared.refused(why))?;
         // Kept now: a decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways, &welcome.hashing);
-        let count = decide_streams(&welcome);
-        let mut decides = Vec::with_capacity(count);
-        for _ in 0..count {
+        let decides = open_decides(decide_streams(&welcome), ANSWER_WAIT, || {
+            let mut stub = stub.clone();
             let (request, queued) = mpsc::unbounded_channel();
             let requests = shared.decide_requests(session, queued);
-            let stream = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
-            decides.push((request, stream));
-        }
+            async move {
+                let stream = stub.decide(requests).await?.into_inner();
+                Ok((request, stream))
+            }
+        })
+        .await?;
         match shared.start(session, welcome, term, controller, decides) {
             Some(_) => Ok(()),
             None => Err(shared.unstarted(session)),
@@ -626,7 +673,9 @@ impl State {
     }
 
     /// Takes the open session's queues and waiters for the caller to drop outside the lock.
-    fn close(&mut self, why: Error) -> Option<Open> {
+    fn close(&mut self, current: &AtomicU64, why: Error) -> Option<Open> {
+        self.open.as_ref()?;
+        current.store(0, Ordering::Release);
         let mut open = self.open.take()?;
         self.hand_back(open.unread.as_mut());
         self.refused(&why);

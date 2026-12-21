@@ -709,6 +709,103 @@ async fn chat_tool_call_arguments_and_tool_choice_preserve_validated_json_envelo
     assert_eq!(err["error"]["code"], "tool_choice_requires_tools");
 }
 
+#[test]
+fn message_content_deserialize_covers_strings_parts_and_indexed_errors() {
+    use openai_protocol::chat::{ChatMessage, MessageContent};
+
+    let borrowed: MessageContent =
+        serde_json::from_str(r#""plain text""#).expect("borrowed string deserializes");
+    assert_eq!(borrowed, MessageContent::Text("plain text".to_string()));
+
+    let escaped: MessageContent =
+        serde_json::from_str(r#""line1\n\"line2\"""#).expect("escaped string deserializes");
+    assert_eq!(
+        escaped,
+        MessageContent::Text("line1\n\"line2\"".to_string())
+    );
+
+    let owned: MessageContent =
+        serde_json::from_value(json!("owned text")).expect("owned string deserializes");
+    assert_eq!(owned, MessageContent::Text("owned text".to_string()));
+
+    let empty: MessageContent = serde_json::from_str("[]").expect("empty array deserializes");
+    match empty {
+        MessageContent::Parts(parts) => {
+            assert!(parts.is_empty());
+            assert_eq!(parts.capacity(), 0);
+        }
+        MessageContent::Text(_) => panic!("expected empty parts"),
+    }
+
+    let multi: MessageContent = serde_json::from_str(
+        r#"[
+            {"type":"text","text":"hi"},
+            {"type":"image_url","image_url":{"url":"https://example.com/a.png","detail":"auto"}},
+            {"type":"vendor_part","payload":{"k":1}}
+        ]"#,
+    )
+    .expect("multi-part array deserializes");
+    assert!(matches!(multi, MessageContent::Parts(ref parts) if parts.len() == 3));
+
+    let assistant_null: ChatMessage =
+        serde_json::from_str(r#"{"role":"assistant","content":null}"#)
+            .expect("assistant null content deserializes");
+    assert!(matches!(
+        assistant_null,
+        ChatMessage::Assistant { content: None, .. }
+    ));
+
+    for bad in ["null", "true", "42", "-7", "1.5", "{}"] {
+        let err = serde_json::from_str::<MessageContent>(bad)
+            .expect_err("non-string non-array must fail")
+            .to_string();
+        assert!(
+            err.contains("expected a string or a list of content parts"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+
+    for malformed in [
+        r#"[{"type":"text","text":1e400}]"#,
+        r#"[{"type":"text","text":"\udc00"}]"#,
+        r#"[{"type":"text","text":"ok"}, 1e400]"#,
+    ] {
+        assert!(
+            serde_json::from_str::<MessageContent>(malformed).is_err(),
+            "malformed JSON must fail: {malformed}"
+        );
+    }
+
+    let dup_err = serde_json::from_str::<MessageContent>(
+        r#"[{"type":"text","text":"a"},{"type":"text","text":"x","text":"y"}]"#,
+    )
+    .expect_err("duplicate key inside part must fail")
+    .to_string();
+    assert!(
+        dup_err.starts_with("duplicate field `text`") && dup_err.contains(", in `content[1]`"),
+        "unexpected duplicate-field error: {dup_err}"
+    );
+
+    let scalar_err =
+        serde_json::from_str::<MessageContent>(r#"[{"type":"text","text":"ok"}, 123]"#)
+            .expect_err("non-object part must fail")
+            .to_string();
+    assert!(
+        scalar_err.contains(", in `content[1]`"),
+        "unexpected scalar-part error: {scalar_err}"
+    );
+
+    let missing_err = serde_json::from_str::<MessageContent>(
+        r#"[{"type":"image_url","image_url":{"detail":"high"}}]"#,
+    )
+    .expect_err("missing url field must fail")
+    .to_string();
+    assert!(
+        missing_err.starts_with("missing field `content[0].image_url.url`"),
+        "unexpected missing-field error: {missing_err}"
+    );
+}
+
 /// Custom `Deserialize` for `ChatCompletionRequest` reads all 52 known fields,
 /// wire defaults, explicit nulls, escaped keys, and unknown keys in `other`
 /// while preserving missing-field, duplicate-field, and non-map refusals.

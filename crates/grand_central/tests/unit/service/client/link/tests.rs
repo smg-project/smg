@@ -1795,11 +1795,21 @@ async fn is_current_session_tracks_seat_start_unseat_and_close() {
     peer.read_hello().await;
     let session = peer.link.shared.state().session;
     assert!(peer.link.shared.is_current_session(session));
+    let mut buffered = Box::pin(peer.link.ask(request(1), WAIT));
+    assert!(poll(buffered.as_mut()).is_pending());
     for _ in 0..FRAME_QUEUE {
         peer.link.queue_frame(gone(7));
     }
     closes(&peer.link, || peer.link.queue_frame(gone(8))).await;
     assert!(!peer.link.shared.is_current_session(session));
+    assert!(matches!(
+        poll(pin!(peer.requests.next())),
+        Poll::Ready(None)
+    ));
+    assert!(matches!(
+        within(buffered).await,
+        Err(DecisionUnavailable::Ended)
+    ));
 
     let mut peer = Peer::patient(1);
     peer.read_hello().await;
@@ -1810,6 +1820,98 @@ async fn is_current_session_tracks_seat_start_unseat_and_close() {
     }
     closes(&peer.link, || peer.link.spec_ack(7, Ok(()))).await;
     assert!(!peer.link.shared.is_current_session(session));
+
+    let mut peer = Peer::new(1);
+    let old_session = peer.link.shared.state().session;
+    let mut redialed_ask = Box::pin(peer.link.ask(request(2), WAIT));
+    assert!(poll(redialed_ask.as_mut()).is_pending());
+    let next_seat = seated(&peer.link);
+    assert!(!peer.link.shared.is_current_session(old_session));
+    assert!(peer.link.shared.is_current_session(next_seat.session()));
+    assert!(matches!(
+        poll(pin!(peer.requests.next())),
+        Poll::Ready(None)
+    ));
+    assert!(matches!(
+        within(redialed_ask).await,
+        Err(DecisionUnavailable::Ended)
+    ));
+    drop(next_seat);
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_decides_opens_lanes_concurrently_under_one_deadline() {
+    let started = Instant::now();
+    let mut next_lane = 0usize;
+    let opened = open_decides(4, ANSWER_WAIT, || {
+        let lane = next_lane;
+        next_lane += 1;
+        async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(lane)
+        }
+    })
+    .await
+    .expect("four 3s opens finish inside one 5s deadline");
+    assert_eq!(opened, vec![0, 1, 2, 3]);
+    assert_eq!(started.elapsed(), Duration::from_secs(3));
+
+    let started = Instant::now();
+    let kept = Arc::new(());
+    let mut next_lane = 0usize;
+    let timed_out = open_decides(4, ANSWER_WAIT, || {
+        let lane = next_lane;
+        next_lane += 1;
+        let hold = Arc::clone(&kept);
+        async move {
+            let delay = if lane == 3 {
+                ANSWER_WAIT + Duration::from_secs(1)
+            } else {
+                Duration::from_secs(1)
+            };
+            tokio::time::sleep(delay).await;
+            Ok(hold)
+        }
+    })
+    .await;
+    assert!(
+        matches!(
+            timed_out,
+            Err(Error::NoAnswer {
+                what: "the decide stream's open",
+                wait,
+            }) if wait == ANSWER_WAIT
+        ),
+        "{timed_out:?}"
+    );
+    assert_eq!(started.elapsed(), ANSWER_WAIT);
+    assert_eq!(Arc::strong_count(&kept), 1);
+
+    let started = Instant::now();
+    let kept = Arc::new(());
+    let mut next_lane = 0usize;
+    let failed = open_decides(4, ANSWER_WAIT, || {
+        let lane = next_lane;
+        next_lane += 1;
+        let hold = Arc::clone(&kept);
+        async move {
+            match lane {
+                0 => Ok(hold),
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Err(Status::unavailable("down").into())
+                }
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(hold)
+                }
+            }
+        }
+    })
+    .await;
+    assert!(matches!(failed, Err(Error::Status(_))), "{failed:?}");
+    assert_eq!(started.elapsed(), Duration::from_millis(100));
+    assert_eq!(Arc::strong_count(&kept), 1);
 }
 
 #[test]

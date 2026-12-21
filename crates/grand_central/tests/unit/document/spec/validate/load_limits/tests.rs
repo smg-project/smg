@@ -3,9 +3,13 @@ use serde_json::{json, Value};
 use super::SECOND_TALLY;
 use crate::{
     document::spec::{
-        AcrossRanks, Admission, AdmissionMode, AppliedSpec, PolicySpec, SignalSpec, SpecError,
+        AcrossRanks, Admission, AdmissionMode, AppliedSpec, KeySourceSpec, PolicySpec,
+        RoutingKeySpec, SignalSpec, SpecError,
     },
-    engine::framework::{limits::Answer, ADMISSIONS},
+    engine::{
+        framework::{limits::Answer, ADMISSIONS},
+        view::Phase,
+    },
     stages::registry::StageRegistry,
 };
 
@@ -281,8 +285,12 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
 
     let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
     let mut kept = limiting(single(), requests, 1.0);
-    let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
+    let rule = json!({ "rule_placed": "untold" });
     kept.view.headers = vec!["x-session-id".to_owned()];
+    kept.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-session-id".to_owned()),
+        ..KeySourceSpec::default()
+    }]));
     kept.set_rule(
         0,
         Some(serde_json::from_value(rule).expect("a well-formed rule")),
@@ -351,8 +359,12 @@ fn an_admission_of_load_limits_and_rate_limits_is_turned_on_with_both() {
 #[test]
 fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
     let keeps = |mut document: PolicySpec, binding: usize| {
-        let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
+        let rule = json!({ "rule_placed": "untold" });
         document.view.headers = vec!["x-session-id".to_owned()];
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some("x-session-id".to_owned()),
+            ..KeySourceSpec::default()
+        }]));
         let rule = serde_json::from_value(rule).expect("a well-formed rule");
         document.set_rule(binding, Some(rule));
         document
@@ -717,4 +729,342 @@ fn scheduled_in_flight_alone_allows_distinct_profile_sent_timings() {
     same_model.bindings[0].matcher.prompt_tokens =
         serde_json::from_value(json!({ "max": 100 })).expect("bounds");
     assert!(AppliedSpec::validate_in(&same_model, &counting, &[]).is_ok());
+}
+
+#[test]
+fn a_smallest_first_queue_asks_for_prompt_size_while_unsized_orders_do_not() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .stating_tenants();
+    let validate_ordered = |mut document: PolicySpec, queues: Value| {
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": sends(),
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": queues,
+            },
+        }))
+        .expect("a well-formed admission");
+        document.generation = 1;
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
+    };
+
+    for (order, sized) in [
+        ("smallest-first", true),
+        ("fifo", false),
+        ("tenant-fair", false),
+        ("first-fit", false),
+        ("best-fit", false),
+    ] {
+        let mut queue = json!({ "size": 8, "timeout_ms": 1000, "order": order });
+        if order != "fifo" {
+            queue["starvation_threshold_ms"] = json!(500);
+        }
+        let applied = validate_ordered(single(), json!([queue]));
+        assert_eq!(applied.needs().prompt_size, sized, "{order}");
+        assert_eq!(
+            applied.engine().needs_for_phase(Phase::Single).prompt_size,
+            sized,
+            "{order} single phase"
+        );
+    }
+
+    let second_queue = json!([
+        { "priority": 0, "size": 8, "timeout_ms": 1000, "order": "fifo" },
+        {
+            "priority": -1,
+            "size": 8,
+            "timeout_ms": 1000,
+            "starvation_threshold_ms": 500,
+            "order": "smallest-first",
+        },
+    ]);
+    let applied = validate_ordered(single(), second_queue);
+    assert!(applied.needs().prompt_size);
+    assert!(applied.engine().needs_for_phase(Phase::Single).prompt_size);
+
+    let mut unnamed = single();
+    unnamed.generation = 1;
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": sends(),
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{
+                "size": 8,
+                "timeout_ms": 1000,
+                "starvation_threshold_ms": 500,
+                "order": "smallest-first",
+            }],
+        },
+    }))
+    .expect("a well-formed admission");
+    unnamed.admissions.insert("unused".to_owned(), admission);
+    let applied = AppliedSpec::validate_in(&unnamed, &catalog, &[]).expect("validates");
+    assert!(!applied.needs().prompt_size);
+    assert!(!applied.engine().needs_for_phase(Phase::Single).prompt_size);
+
+    for (name, limits, sized) in [
+        ("count-only request limit", sends(), false),
+        (
+            "count-only token limit",
+            json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] }),
+            true,
+        ),
+    ] {
+        let mut count_only = single();
+        count_only.generation = 1;
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": limits,
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{
+                    "size": 8,
+                    "timeout_ms": 1000,
+                    "starvation_threshold_ms": 500,
+                    "order": "smallest-first",
+                }],
+            },
+        }))
+        .expect("a well-formed admission");
+        count_only.admissions.insert("batch".to_owned(), admission);
+        count_only.bindings[0].admission = Some("batch".to_owned());
+        let applied = AppliedSpec::validate_in(&count_only, &catalog, &[]).expect("validates");
+        assert_eq!(applied.needs().prompt_size, sized, "{name}");
+        assert_eq!(
+            applied.engine().needs_for_phase(Phase::Single).prompt_size,
+            sized,
+            "{name} single phase"
+        );
+    }
+}
+
+#[test]
+fn sized_admissions_set_prompt_size_for_each_covered_phase_alone() {
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .stating_tenants();
+    let validate_doc = |written: Value| {
+        let document: PolicySpec = serde_json::from_value(written).expect("a policy spec");
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
+    };
+    let queue_admission = |role: &str, metric: &str, order: &str| {
+        let mut queue = json!({ "size": 8, "timeout_ms": 1000, "order": order });
+        if order != "fifo" {
+            queue["starvation_threshold_ms"] = json!(500);
+        }
+        json!({
+            "load_limits": { role: [{ "limit": 100, "metrics": [{ "name": metric }] }] },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [queue],
+            },
+        })
+    };
+
+    for (name, admission) in [
+        (
+            "sent.tokens",
+            queue_admission("single", "sent.tokens", "fifo"),
+        ),
+        (
+            "first-fit + sent.tokens",
+            queue_admission("single", "sent.tokens", "first-fit"),
+        ),
+        (
+            "best-fit + sent.tokens",
+            queue_admission("single", "sent.tokens", "best-fit"),
+        ),
+        (
+            "sent.uncached_tokens",
+            queue_admission("single", "sent.uncached_tokens", "fifo"),
+        ),
+        (
+            "smallest-first",
+            queue_admission("single", "sent.requests", "smallest-first"),
+        ),
+        (
+            "token rate limit",
+            json!({ "rate_limits": [{ "by": "admission", "tokens_per_minute": 1000 }] }),
+        ),
+    ] {
+        let applied = validate_doc(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": { "pick": "round-robin" } },
+            "admissions": { "gate": admission },
+            "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }],
+        }));
+        assert!(applied.needs().prompt_size, "single {name}");
+        assert!(
+            applied.engine().needs_for_phase(Phase::Single).prompt_size,
+            "single phase {name}"
+        );
+    }
+
+    for (name, admission) in [
+        (
+            "smallest-first",
+            queue_admission("prefill", "sent.requests", "smallest-first"),
+        ),
+        (
+            "first-fit + sent.tokens",
+            queue_admission("prefill", "sent.tokens", "first-fit"),
+        ),
+        (
+            "best-fit + sent.tokens",
+            queue_admission("prefill", "sent.tokens", "best-fit"),
+        ),
+        (
+            "prefill uncached",
+            queue_admission("prefill", "sent.uncached_tokens", "fifo"),
+        ),
+        (
+            "decode uncached",
+            queue_admission("decode", "sent.uncached_tokens", "fifo"),
+        ),
+        (
+            "token rate limit",
+            json!({ "rate_limits": [{ "by": "admission", "tokens_per_minute": 1000 }] }),
+        ),
+    ] {
+        let applied = validate_doc(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": { "p": { "pick": "round-robin" } },
+            "admissions": { "gate": admission },
+            "bindings": [
+                {
+                    "match": { "model": "pd/*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "p", "decode": "p" },
+                    "admission": "gate",
+                },
+                { "match": { "model": "*" }, "profile": "p" },
+            ],
+        }));
+        let engine = applied.engine();
+        assert!(applied.needs().prompt_size, "pair {name}");
+        assert!(
+            engine.needs_for_phase(Phase::Prefill).prompt_size,
+            "pair prefill {name}"
+        );
+        assert!(
+            engine.needs_for_phase(Phase::Decode).prompt_size,
+            "pair decode {name}"
+        );
+        assert!(
+            !engine.needs_for_phase(Phase::Single).prompt_size,
+            "pair single untouched {name}"
+        );
+        assert!(
+            !engine.needs_for_phase(Phase::Encode).prompt_size,
+            "pair encode untouched {name}"
+        );
+        assert!(
+            !engine.needs_for_phase(Phase::Decode).loads,
+            "pair decode loads untouched {name}"
+        );
+    }
+
+    let epd = validate_doc(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "pick": "round-robin" } },
+        "admissions": { "gate": queue_admission("prefill", "sent.requests", "smallest-first") },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "epd",
+            "profile": { "encode": "p", "prefill": "p", "decode": "p" },
+            "admission": "gate",
+        }],
+    }));
+    let engine = epd.engine();
+    assert!(epd.needs().prompt_size);
+    assert!(engine.needs_for_phase(Phase::Prefill).prompt_size);
+    assert!(engine.needs_for_phase(Phase::Decode).prompt_size);
+    assert!(engine.needs_for_phase(Phase::Encode).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Single).prompt_size);
+
+    let pair_ahead = validate_doc(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "pick": "round-robin" } },
+        "admissions": { "gate": queue_admission("single", "sent.requests", "smallest-first") },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+            },
+            { "match": { "model": "*" }, "profile": "p", "admission": "gate" },
+        ],
+    }));
+    let engine = pair_ahead.engine();
+    assert!(pair_ahead.needs().prompt_size);
+    assert!(engine.needs_for_phase(Phase::Single).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Prefill).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Decode).prompt_size);
+
+    let conditional_pair = validate_doc(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "headers": ["x-tier"] },
+        "profiles": { "p": { "pick": "round-robin" } },
+        "admissions": { "gate": queue_admission("prefill", "sent.requests", "smallest-first") },
+        "bindings": [
+            {
+                "match": {
+                    "model": "*",
+                    "header": { "name": "x-tier", "values": ["vip"] },
+                },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+            },
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+                "admission": "gate",
+            },
+        ],
+    }));
+    let engine = conditional_pair.engine();
+    assert!(conditional_pair.needs().prompt_size);
+    assert!(engine.needs_for_phase(Phase::Prefill).prompt_size);
+    assert!(engine.needs_for_phase(Phase::Decode).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Single).prompt_size);
+
+    let conditional_then_catchall = validate_doc(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "headers": ["x-tier"] },
+        "profiles": { "p": { "pick": "round-robin" } },
+        "admissions": { "gate": queue_admission("single", "sent.requests", "smallest-first") },
+        "bindings": [
+            {
+                "match": {
+                    "model": "*",
+                    "header": { "name": "x-tier", "values": ["vip"] },
+                },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+            },
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "p", "decode": "p" },
+            },
+            { "match": { "model": "*" }, "profile": "p", "admission": "gate" },
+        ],
+    }));
+    let engine = conditional_then_catchall.engine();
+    assert!(conditional_then_catchall.needs().prompt_size);
+    assert!(engine.needs_for_phase(Phase::Single).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Prefill).prompt_size);
+    assert!(!engine.needs_for_phase(Phase::Decode).prompt_size);
 }
