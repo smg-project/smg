@@ -2480,16 +2480,15 @@ async fn controller_http_pair_sent_tokens_holds_on_prefill_and_decode() {
             let (p2, _) = tagged_prompt("second", 65, false);
             let fut2 = chat_saying(&router, "test-tenant", None, MODEL, &p2);
             tokio::pin!(fut2);
-            let held = tokio::select! {
+            tokio::select! {
                 biased;
-                () = tokio::time::sleep(Duration::from_millis(200)) => true,
+                () = wait_controller_held(admin, 1) => {}
                 res = &mut fut1 => panic!("first finished early: {}", res.status()),
                 res = &mut fut2 => panic!(
                     "second must be held under controller sent.tokens on {role}, got {}",
                     res.status()
                 ),
-            };
-            assert!(held);
+            }
             assert_eq!(controller_held(admin).await, 1, "role={role}");
             assert_eq!(gated.seen(), vec!["first"], "role={role}");
 

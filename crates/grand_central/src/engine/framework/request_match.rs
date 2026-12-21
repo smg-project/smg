@@ -390,6 +390,8 @@ impl Engine {
         for phase in PHASES {
             let mut needs = self.phase_needs[slot(phase)];
             let mut keyed = self.keyed[slot(phase)];
+            #[cfg(feature = "in-process")]
+            let mut admission_open = true;
             for (at, (entry, asks)) in self.bindings.iter().zip(&asked).enumerate() {
                 let binding = &entry.binding;
                 if !binding.covers(phase) {
@@ -401,8 +403,11 @@ impl Engine {
                 let (own, marks) = self.place_reads(entry, index, phase);
                 needs = needs.or(own).or(asks.needs(phase));
                 #[cfg(feature = "in-process")]
-                {
+                if admission_open {
                     needs.prompt_size |= self.admitted_sizes_prompt_at(at);
+                    if binding.model == "*" && asks.asks_nothing() {
+                        admission_open = false;
+                    }
                 }
                 #[cfg(not(feature = "in-process"))]
                 let _ = at;
@@ -416,10 +421,16 @@ impl Engine {
         // its needs too.
         let mut decode_rings = vec![None; self.bindings.len()];
         let mut reads_one = false;
+        #[cfg(feature = "in-process")]
+        let mut pair_admission_open = true;
         for (at, (entry, asks)) in self.bindings.iter().zip(&asked).enumerate() {
             let binding = &entry.binding;
             let pairs = matches!(binding.plan, Plan::PdPair | Plan::Epd { .. });
             if !pairs || !binding.covers(Phase::Prefill) {
+                #[cfg(feature = "in-process")]
+                if binding.covers(Phase::Prefill) && binding.model == "*" && asks.asks_nothing() {
+                    pair_admission_open = false;
+                }
                 continue;
             }
             for side in PAIR_SIDES {
@@ -431,7 +442,7 @@ impl Engine {
                         reads_one = true;
                     }
                     #[cfg(feature = "in-process")]
-                    let admitted_sizes = self.admitted_sizes_prompt_at(at);
+                    let admitted_sizes = pair_admission_open && self.admitted_sizes_prompt_at(at);
                     let needs = &mut self.phase_needs[slot(side)];
                     *needs = needs.or(own).or(asks.needs(side));
                     #[cfg(feature = "in-process")]
@@ -439,6 +450,10 @@ impl Engine {
                         needs.prompt_size |= admitted_sizes;
                     }
                 }
+            }
+            #[cfg(feature = "in-process")]
+            if binding.model == "*" && asks.asks_nothing() {
+                pair_admission_open = false;
             }
         }
         self.needs = PHASES.iter().fold(self.needs, |all, &phase| {

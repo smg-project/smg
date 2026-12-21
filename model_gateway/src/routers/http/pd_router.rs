@@ -2550,6 +2550,12 @@ impl PDRouter {
         self.policy_registry.pair_needs_request_text()
     }
 
+    fn count_tokens_needs_request_text(&self) -> bool {
+        self.policy_registry
+            .single_phase_needs_request_text()
+            .unwrap_or_else(|| self.policies_need_request_text())
+    }
+
     fn count_tokens_routing_text(
         body: CountMessageTokensRequest,
         policies_need_text: bool,
@@ -3540,7 +3546,7 @@ impl RouterTrait for PDRouter {
         let (placed, body) = loop {
             let (request_text, kept) = Self::count_tokens_routing_text(
                 body,
-                hinted.is_none() && self.policies_need_request_text(),
+                hinted.is_none() && self.count_tokens_needs_request_text(),
             );
             let selected = placement::select_single(
                 &self.worker_registry,

@@ -3341,4 +3341,62 @@ fn admission_prompt_size_needs_propagate_to_bound_phases() {
         (true, true, false, false),
         "a single-only sized admission behind a catch-all pd-pair binding leaves pair phases unsized"
     );
+
+    let quiet_pair_over_matched_sized_single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"profile":"p","admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&quiet_pair_over_matched_sized_single),
+        (true, true, false, false),
+        "request-matched single admission behind an unconditional wildcard pair leaves pair phases unsized"
+    );
+
+    let conditional_then_quiet_pair_over_sized_single = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*"},"profile":"p","admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&conditional_then_quiet_pair_over_sized_single),
+        (true, true, false, false),
+        "fallthrough past a conditional pair stops at the unconditional wildcard pair"
+    );
+
+    let quiet_pair_over_matched_sized_pair = parse(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"headers":["x-tier"]},
+            "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                    "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+            "bindings":[
+                {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+                {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}
+            ]}"#,
+    );
+    assert_eq!(
+        sizes(&quiet_pair_over_matched_sized_pair),
+        (true, false, false, false),
+        "unreachable matched pair admission behind an unconditional wildcard pair leaves pair phases unsized"
+    );
 }

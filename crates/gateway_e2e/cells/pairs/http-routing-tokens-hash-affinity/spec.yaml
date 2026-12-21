@@ -1,6 +1,7 @@
-# Under a pd-pair binding with a hash index on the prefill side, HTTP requests
-# carry token ids in x-smg-routing-tokens so the prefill scorer keys and matches
-# the 16-token boundary rather than dropping the header and hashing text.
+# Under a pd-pair binding with a hash index on the prefill side, each request
+# names its token ids in the x-smg-routing-tokens header. Mock workers send no
+# cache events, so the index is the gateway's record of where it sent each
+# prefix, keyed at the 16-token boundary.
 apiVersion: smg.policy/v1
 view:
   boundaries: [16]

@@ -237,7 +237,8 @@ impl GatedChats {
             }
         });
         let app = axum::Router::new()
-            .route(ChatCompletionRequest::ROUTE, chat)
+            .route(ChatCompletionRequest::ROUTE, chat.clone())
+            .route("/v1/messages/count_tokens", chat)
             .fallback(axum::routing::any(|| async { axum::Json(json!({})) }));
         Self {
             url: tests::spawn_stub(app).await,
@@ -661,16 +662,15 @@ async fn standalone_http_pair_sent_uncached_tokens_holds_on_prefill_and_decode()
         let (p2, _) = tagged_prompt("second", 65, false);
         let fut2 = send_chat(&router, p2, None);
         tokio::pin!(fut2);
-        let held = tokio::select! {
+        tokio::select! {
             biased;
-            () = tokio::time::sleep(Duration::from_millis(200)) => true,
+            () = wait_held(&router, 1) => {}
             res = &mut fut1 => panic!("first finished early: {}", res.status()),
             res = &mut fut2 => panic!(
                 "second must be held under sent.uncached_tokens on {role}, got {}",
                 res.status()
             ),
-        };
-        assert!(held);
+        }
         assert_eq!(counted(&router, "held", ""), 1, "role={role}");
         assert_eq!(gated.seen(), vec!["first"], "role={role}");
 
@@ -794,5 +794,150 @@ async fn standalone_http_count_tokens_honors_routing_tokens_header() {
         (seen_by(&p1_seen), seen_by(&p2_seen)),
         (4, 0),
         "count_tokens must pass x-smg-routing-tokens so hash-indexed prefix-affinity hits p1"
+    );
+}
+
+async fn send_count_tokens(
+    router: &PDRouter,
+    content: String,
+    headers: Option<HeaderMap>,
+) -> Response {
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: CountMessageTokensRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": content}],
+    }))
+    .expect("a count request");
+    router
+        .route_messages_count_tokens(headers.as_ref(), &tenant, body, UNKNOWN_MODEL_ID)
+        .await
+}
+
+#[tokio::test]
+async fn standalone_http_count_tokens_smallest_first_orders_mixed_hinted_and_unhinted() {
+    let spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "admissions":{"gate":{"load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+            "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "queues":[{"size":10,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+        "bindings":[
+            {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
+            {"match":{"model":"*"},"profile":"p","admission":"gate"}
+        ]}"#;
+
+    let prefill = GatedChats::start(r#"{"input_tokens":16}"#).await;
+    let (ahead_reached, ahead_release) = prefill.hold("ahead");
+    let router = engine_pd_router(spec, &[&prefill.url], &[DECODE]);
+    assert!(!router.policies_need_request_text());
+
+    let (p_ahead, h_ahead) = tagged_prompt("ahead", 4, true);
+    let fut_ahead = send_count_tokens(&router, p_ahead, h_ahead);
+    tokio::pin!(fut_ahead);
+    tokio::select! {
+        biased;
+        waited = tokio::time::timeout(Duration::from_secs(5), ahead_reached.notified()) => {
+            waited.expect("ahead reached prefill");
+        }
+        res = &mut fut_ahead => panic!("ahead finished early: {}", res.status()),
+    }
+
+    let (p_unhinted, _) = tagged_prompt("large_unhinted", 32, false);
+    let fut_unhinted = send_count_tokens(&router, p_unhinted, None);
+    tokio::pin!(fut_unhinted);
+    tokio::select! {
+        biased;
+        () = wait_held(&router, 1) => {}
+        res = &mut fut_ahead => panic!("ahead finished early: {}", res.status()),
+        res = &mut fut_unhinted => panic!("large_unhinted finished early: {}", res.status()),
+    }
+
+    let (p_malformed, _) = tagged_prompt("large_malformed", 32, false);
+    let mut bad_headers = HeaderMap::new();
+    bad_headers.insert("x-smg-routing-tokens", HeaderValue::from_static("1,,3"));
+    let fut_malformed = send_count_tokens(&router, p_malformed, Some(bad_headers));
+    tokio::pin!(fut_malformed);
+    tokio::select! {
+        biased;
+        () = wait_held(&router, 2) => {}
+        res = &mut fut_ahead => panic!("ahead finished early: {}", res.status()),
+        res = &mut fut_unhinted => panic!("large_unhinted finished early: {}", res.status()),
+        res = &mut fut_malformed => panic!("large_malformed finished early: {}", res.status()),
+    }
+
+    let (p_small, h_small) = tagged_prompt("small_hinted", 4, true);
+    let fut_small = send_count_tokens(&router, p_small, h_small);
+    tokio::pin!(fut_small);
+    tokio::select! {
+        biased;
+        () = wait_held(&router, 3) => {}
+        res = &mut fut_ahead => panic!("ahead finished early: {}", res.status()),
+        res = &mut fut_unhinted => panic!("large_unhinted finished early: {}", res.status()),
+        res = &mut fut_malformed => panic!("large_malformed finished early: {}", res.status()),
+        res = &mut fut_small => panic!("small_hinted finished early: {}", res.status()),
+    }
+
+    ahead_release.notify_one();
+    let (r_ahead, r_unhinted, r_malformed, r_small) =
+        tokio::join!(fut_ahead, fut_unhinted, fut_malformed, fut_small);
+    for res in [r_ahead, r_unhinted, r_malformed, r_small] {
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        prefill.seen(),
+        vec!["ahead", "small_hinted", "large_unhinted", "large_malformed"],
+        "smallest-first must dispatch small hinted count before larger unhinted or malformed-hint ones"
+    );
+
+    let (ahead2_reached, ahead2_release) = prefill.hold("ahead2");
+    let (p_ahead2, h_ahead2) = tagged_prompt("ahead2", 4, true);
+    let fut_ahead2 = send_count_tokens(&router, p_ahead2, h_ahead2);
+    tokio::pin!(fut_ahead2);
+    tokio::select! {
+        biased;
+        waited = tokio::time::timeout(Duration::from_secs(5), ahead2_reached.notified()) => {
+            waited.expect("ahead2 reached prefill");
+        }
+        res = &mut fut_ahead2 => panic!("ahead2 finished early: {}", res.status()),
+    }
+
+    let (p_big_hinted, h_big_hinted) = tagged_prompt("large_hinted", 32, true);
+    let fut_big_hinted = send_count_tokens(&router, p_big_hinted, h_big_hinted);
+    tokio::pin!(fut_big_hinted);
+    tokio::select! {
+        biased;
+        () = wait_held(&router, 1) => {}
+        res = &mut fut_ahead2 => panic!("ahead2 finished early: {}", res.status()),
+        res = &mut fut_big_hinted => panic!("large_hinted finished early: {}", res.status()),
+    }
+
+    let (p_small_plain, _) = tagged_prompt("small_plain", 4, false);
+    let fut_small_plain = send_count_tokens(&router, p_small_plain, None);
+    tokio::pin!(fut_small_plain);
+    tokio::select! {
+        biased;
+        () = wait_held(&router, 2) => {}
+        res = &mut fut_ahead2 => panic!("ahead2 finished early: {}", res.status()),
+        res = &mut fut_big_hinted => panic!("large_hinted finished early: {}", res.status()),
+        res = &mut fut_small_plain => panic!("small_plain finished early: {}", res.status()),
+    }
+
+    ahead2_release.notify_one();
+    let (r_a2, r_big, r_sp) = tokio::join!(fut_ahead2, fut_big_hinted, fut_small_plain);
+    for res in [r_a2, r_big, r_sp] {
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        prefill.seen(),
+        vec![
+            "ahead",
+            "small_hinted",
+            "large_unhinted",
+            "large_malformed",
+            "ahead2",
+            "small_plain",
+            "large_hinted",
+        ],
+        "smallest-first must also dispatch small unhinted count before larger hinted one"
     );
 }
