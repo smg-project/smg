@@ -1488,9 +1488,8 @@ fn a_pinned_keys_idle_time_starts_over_where_every_filter_refuses_its_pool() {
 #[test]
 fn an_overloaded_list_ring_owner_probes_beside_and_skips_retired_neighbors() {
     let mut rows = pool(8, 71, 0, 0);
-    let mut ring = Ring::new();
-    ring.add_many(rows.iter().map(|row| (row.id, row.key)));
-    let list_ring = Arc::new(ring);
+    let mut list_ring = Ring::new();
+    list_ring.add_many(rows.iter().map(|row| (row.id, row.key)));
     let document = stock("consistent_hashing");
     let engine = document.engine();
     let facts = RequestFacts {

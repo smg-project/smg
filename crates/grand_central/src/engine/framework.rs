@@ -321,12 +321,12 @@ pub trait Scorer: Lifecycle + Debug {
         self.own_by_place(facts, rows, place_of, keep)
     }
 
-    /// Walk by place using an optional pre-indexed host `ring`; defaults to
-    /// [`Self::own_by_place_most`], which walks a lent ring only.
+    /// Walk by place on the list's own `ring` when the request lends none; the provided one walks
+    /// a lent ring only ([`Self::own_by_place_most`]).
     fn own_by_place_in(
         &self,
         facts: &RequestFacts<'_>,
-        ring: Option<&Arc<Ring>>,
+        ring: Option<&Ring>,
         rows: usize,
         most: usize,
         place_of: &dyn Fn(WorkerId) -> Option<u32>,
@@ -339,7 +339,10 @@ pub trait Scorer: Lifecycle + Debug {
         self.own_by_place_most(facts, rows, most, place_of, keep)
     }
 
-    /// Whether `id` is fenced against routing on an unlent host ring.
+    /// Record the member ids of a list's own ring so later snapshots can fence leavers.
+    fn note_ring_members(&self, _ids: &[WorkerId]) {}
+
+    /// Whether `id` is fenced against a walk of the list's own ring.
     fn fences_worker(&self, _id: WorkerId) -> bool {
         false
     }

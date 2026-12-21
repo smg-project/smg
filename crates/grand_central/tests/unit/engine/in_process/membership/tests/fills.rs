@@ -409,3 +409,92 @@ fn a_panic_of_the_programs_own_code_costs_its_models_fills_alone() {
     assert_eq!(in_id_order(told(&heard)), in_id_order(joined.to_vec()));
     assert!(!follow.as_ref().expect("a follow").unread);
 }
+
+#[test]
+fn upkeep_populates_the_list_ring_before_the_first_unlent_keyed_request() {
+    use std::cell::Cell;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{
+            records::RECORDS_WRITTEN,
+            view::{Identity, RequestFacts},
+        },
+    };
+
+    let program = Program::of(8);
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).expect("the preset validates");
+    let engine = InProcess::new(spec);
+    engine.set_registry(handed(&program.registry));
+    engine.set_lists(Arc::clone(&program) as Arc<dyn ModelLists>);
+    let mut follow = started(&engine);
+    assert!(follow.is_some());
+    assert_eq!(engine.values_made(), 1);
+
+    let keyed_req = || {
+        Request::of(
+            b"req",
+            RequestFacts {
+                model: MODEL,
+                session_key: Identity::hashed(7),
+                ..RequestFacts::default()
+            },
+        )
+    };
+
+    let standing = program.published();
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(program.lent(&standing))
+            .expect("upkeep filled the list cell");
+        let records = members.records(&doc.spec, engine.clock());
+        assert!(
+            records.ring().is_some(),
+            "upkeep must prepare the list ring before any keyed request arrives"
+        );
+    }
+
+    RECORDS_WRITTEN.with(|c| c.set(0));
+    let maker = Lends(keyed_req(), program.lent(&standing));
+    let (decision, _) = engine
+        .decide_without_lease(&maker, Instant::now())
+        .expect("a pick");
+    assert!(decision.pick().expect("a pick").trace.drew_first());
+    assert_eq!(
+        engine.values_made(),
+        1,
+        "request read the upkeep-filled cell"
+    );
+    assert_eq!(
+        RECORDS_WRITTEN.with(Cell::get),
+        4,
+        "decision path reads only the walked target rows"
+    );
+
+    program.register(8);
+    let newer = program.published();
+    engine.follow_so_far(&mut follow);
+    assert_eq!(engine.values_made(), 2);
+    {
+        let doc = engine.in_force();
+        let members = engine
+            .under(&doc)
+            .members_kept(program.lent(&newer))
+            .expect("upkeep filled the republished list cell");
+        let records = members.records(&doc.spec, engine.clock());
+        assert!(
+            records.ring().is_some(),
+            "upkeep must prepare the republished list ring off the request path"
+        );
+    }
+    let maker = Lends(keyed_req(), program.lent(&newer));
+    let (decision, _) = engine
+        .decide_without_lease(&maker, Instant::now())
+        .expect("a pick");
+    assert!(decision.pick().expect("a pick").trace.drew_first());
+    assert_eq!(engine.values_made(), 2);
+}

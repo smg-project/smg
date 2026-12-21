@@ -53,7 +53,7 @@ pub(super) fn decide(
         live,
     };
     let first_alone = move || live.is_unread() && late.is_some_and(Made::names_first_target_alone);
-    let own = || records.ring_or_init();
+    let own = || records.ring();
     engine.decide_keyed_among(facts, &rows, cx, own, records.regular(), first_alone)
 }
 

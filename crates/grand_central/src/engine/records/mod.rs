@@ -6,8 +6,6 @@ mod single;
 pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
 
-#[cfg(feature = "in-process")]
-use std::sync::{atomic::AtomicBool, OnceLock};
 use std::{
     any::Any,
     cell::{Cell, RefCell},
@@ -639,9 +637,7 @@ pub struct PoolRecords {
     #[cfg(feature = "in-process")]
     lost: AtomicU64,
     #[cfg(feature = "in-process")]
-    ring: OnceLock<Arc<Ring>>,
-    #[cfg(feature = "in-process")]
-    ring_claimed: AtomicBool,
+    ring: Option<Box<Ring>>,
     no_draw_before: AtomicU64,
     whole_key: u64,
     /// A worker's state is not swapped once it can take a request, so this handle stays its own.
@@ -751,6 +747,16 @@ impl PoolRecords {
         let kinds = Kinds::of(fixed.len(), stated_at, |places| {
             RoundRobin::set_key(&fixed, places)
         });
+        #[cfg(feature = "in-process")]
+        let ring = if spec.engine().owns_key_ring() && !fixed.is_empty() && places.by_id().is_some()
+        {
+            let mut ring = Ring::new();
+            ring.add_many(fixed.iter().map(|row| (row.id, row.key)));
+            spec.engine().note_ring_members(&ids);
+            Some(Box::new(ring))
+        } else {
+            None
+        };
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
@@ -781,9 +787,7 @@ impl PoolRecords {
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
-            ring: OnceLock::new(),
-            #[cfg(feature = "in-process")]
-            ring_claimed: AtomicBool::new(false),
+            ring,
             no_draw_before: AtomicU64::new(0),
         }
     }
@@ -914,27 +918,8 @@ impl PoolRecords {
 
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn ring_or_init(&self) -> Option<&Arc<Ring>> {
-        if let Some(ring) = self.ring.get() {
-            return Some(ring);
-        }
-        self.init_ring()
-    }
-
-    #[cfg(feature = "in-process")]
-    #[cold]
-    #[inline(never)]
-    fn init_ring(&self) -> Option<&Arc<Ring>> {
-        if self.fixed.is_empty()
-            || self.places.by_id().is_none()
-            || self.ring_claimed.swap(true, Ordering::Relaxed)
-        {
-            return None;
-        }
-        let mut ring = Ring::new();
-        ring.add_many(self.fixed.iter().map(|row| (row.id, row.key)));
-        let _ = self.ring.set(Arc::new(ring));
-        self.ring.get()
+    pub(crate) fn ring(&self) -> Option<&Ring> {
+        self.ring.as_deref()
     }
 
     #[inline]

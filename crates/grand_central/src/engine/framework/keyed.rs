@@ -1,11 +1,13 @@
 //! Keyed decisions read only rows named by the key, except a lone-first walk may probe up to
 //! [`BESIDE`] neighbours for the veto; a partial view never refuses or sheds.
 
-use std::{cell::Cell, sync::Arc};
+use std::cell::Cell;
 
 use super::{
     places, shadow_index, slot, trace_ordered, vetoed, Engine, Entry, Filter, Marks, Plan, Profile,
 };
+#[cfg(feature = "in-process")]
+use super::{profile_index, PHASES};
 #[cfg(feature = "in-process")]
 use crate::engine::view::Phase;
 use crate::{
@@ -65,7 +67,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
-        own_ring: impl FnOnce() -> Option<&'a Arc<Ring>>,
+        own_ring: impl FnOnce() -> Option<&'a Ring>,
         regular: bool,
         first_alone: impl FnOnce() -> bool,
     ) -> Option<Decision> {
@@ -161,6 +163,38 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
+    pub(crate) fn owns_key_ring(&self) -> bool {
+        let drawn = Marks::DRAWS_FIRST | Marks::JOINED | Marks::EVERY_HOLDER | Marks::ENGINES;
+        self.bindings
+            .iter()
+            .filter(|entry| entry.binding.plan == Plan::Single)
+            .any(|entry| {
+                PHASES.iter().any(|&phase| {
+                    entry.binding.covers(phase)
+                        && shadow_index(&entry.binding, phase).is_none()
+                        && profile_index(&entry.binding, phase)
+                            .and_then(|i| self.marks.get(usize::from(i)))
+                            .is_some_and(|m| {
+                                !m.scoped()
+                                    && !m.by_assignment()
+                                    && m.owns()
+                                    && m.key_place()
+                                    && m.first() & drawn == 0
+                            })
+                })
+            })
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn note_ring_members(&self, ids: &[WorkerId]) {
+        for profile in &self.profiles {
+            for w in &profile.scorers {
+                w.scorer.note_ring_members(ids);
+            }
+        }
+    }
+
+    #[cfg(feature = "in-process")]
     pub(crate) fn decide_pin_among<R: PoolRows>(
         &self,
         facts: &RequestFacts<'_>,
@@ -224,7 +258,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         rows: &R,
         cx: &Constraints<'_>,
-        ring: Option<&Arc<Ring>>,
+        ring: Option<&Ring>,
         kept: bool,
     ) -> Option<Decision> {
         debug_assert!(self.may_key(facts), "a ring is walked from a stated place");

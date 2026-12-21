@@ -1131,6 +1131,112 @@ fn a_snapshot_omitting_an_excluded_worker_skips_it_on_a_stale_list() {
 }
 
 #[test]
+fn a_snapshot_after_dropping_a_warmed_list_still_skips_the_departed_owner() {
+    use crate::tracking::Membership;
+
+    let engine = preset("consistent_hashing");
+    let list = pool(8);
+    let list_a = PublishedList::new(Arc::clone(&list));
+    let list_b = PublishedList::new(Arc::clone(&list));
+    let warm = decided(&engine, &keyed(1, &list_a)).decision;
+    assert!(warm.pick().expect("a pick").trace.drew_first());
+    let owner_id = targets(&warm)[0].1;
+    drop(list_a);
+
+    let stay: Vec<WorkerId> = list
+        .iter()
+        .map(|w| WorkerId::from_address(w.url()))
+        .filter(|&id| id != owner_id)
+        .collect();
+    engine.on_membership(&Membership::Snapshot(&stay));
+
+    let after = decided(&engine, &keyed(1, &list_b)).decision;
+    assert_ne!(
+        targets(&after)[0].1,
+        owner_id,
+        "dropped warmed list must still fence snapshot-omitted owner for unvisited stale list"
+    );
+}
+
+#[test]
+fn three_consistent_hash_profiles_walk_many_pools_and_fence_dropped_list_snapshots() {
+    use crate::{
+        document::spec::{BindingSpec, Match, ProfileNames},
+        tracking::Membership,
+    };
+
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
+    document.generation = 1;
+    let base = document.profiles["consistent_hashing"].clone();
+    document.bindings.clear();
+    let models = ["m-0", "m-1", "m-2"];
+    for (idx, model) in models.iter().enumerate() {
+        let name = format!("ch-{idx}");
+        document.profiles.insert(name.clone(), base.clone());
+        document.bindings.push(BindingSpec {
+            matcher: Match {
+                model: (*model).to_string(),
+                ..Match::default()
+            },
+            profile: Some(ProfileNames::One(name)),
+            ..BindingSpec::default()
+        });
+    }
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("validates"));
+    let worker_lists: Vec<Arc<[Arc<dyn Worker>]>> = (0..65)
+        .map(|p| {
+            (0..4)
+                .map(|at| ready_worker(&format!("http://multi-{p}-{at}:8000"), MODEL))
+                .collect()
+        })
+        .collect();
+    let mut pools: Vec<PublishedList> = worker_lists
+        .iter()
+        .map(|list| PublishedList::new(Arc::clone(list)))
+        .collect();
+    let stale_pool0 = PublishedList::new(Arc::clone(&worker_lists[0]));
+    let all = [0u32, 1, 2, 3];
+
+    fn ask_model<'a>(model: &'static str, key: u64, members: &'a PublishedList) -> Asks<'a> {
+        let mut ask = keyed(key, members);
+        ask.request.facts.model = model;
+        ask
+    }
+    for (p, list) in pools.iter().enumerate() {
+        for &model in &models {
+            let decision = decided(&engine, &ask_model(model, 7 + p as u64, list)).decision;
+            assert!(
+                decision.pick().expect("a pick").trace.drew_first(),
+                "{model} pool {p}: must walk on demand"
+            );
+            let mut forced = ask_model(model, 7 + p as u64, list);
+            forced.request.constraints.places = Some(&all);
+            let reference = decided(&engine, &forced).decision;
+            assert!(!reference.pick().expect("a pick").trace.drew_first());
+            assert_eq!(targets(&decision), targets(&reference), "{model} pool {p}");
+        }
+    }
+
+    let owner0 = targets(&decided(&engine, &ask_model("m-0", 7, &pools[0])).decision)[0].1;
+    drop(pools.remove(0));
+    let stay: Vec<WorkerId> = worker_lists
+        .iter()
+        .flat_map(|list| list.iter().map(|w| WorkerId::from_address(w.url())))
+        .filter(|&id| id != owner0)
+        .collect();
+    engine.on_membership(&Membership::Snapshot(&stay));
+
+    for &model in &models {
+        let after = decided(&engine, &ask_model(model, 7, &stale_pool0)).decision;
+        assert_ne!(
+            targets(&after)[0].1,
+            owner0,
+            "{model}: all three profiles must skip snapshot-omitted owner after list drop"
+        );
+    }
+}
+
+#[test]
 fn a_fresh_pool_after_empty_snapshot_keeps_key_affinity() {
     use crate::tracking::Membership;
 

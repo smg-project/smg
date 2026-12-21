@@ -5,10 +5,7 @@ use std::{
     cell::RefCell,
     cmp::Ordering,
     iter, mem,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
-        Arc, Weak,
-    },
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
     time::Instant,
 };
 
@@ -37,8 +34,6 @@ thread_local! {
     static TEST_VNODE_PROBES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static TEST_FENCE_PROBES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
-
-static NEXT_SCORER: AtomicU64 = AtomicU64::new(1);
 
 mod lent_ring;
 
@@ -112,8 +107,8 @@ pub struct Ring {
     buckets: Vec<u32>,
     bucket_shift: u8,
     fence: RetiredWorkers,
-    watched: Vec<Weak<Ring>>,
-    watchers: [AtomicU64; 2],
+    /// Ids seen in per-list rings, updated before list publication and pruned on snapshots under `ConsistentHash::ring`.
+    listed: FxHashSet<WorkerId>,
     shown: Vec<(u32, bool)>,
     shown_epoch: u64,
     shown_by: Vec<u32>,
@@ -362,10 +357,18 @@ impl Ring {
         self.forget_shown();
     }
 
+    pub(crate) fn note_members(&mut self, ids: &[WorkerId], now: Instant) {
+        self.fence.expire(now);
+        let fence = &self.fence;
+        self.listed
+            .extend(ids.iter().copied().filter(|&id| !fence.holds(id)));
+    }
+
     /// Fence `id` for [`RETIRED_WORKER_TTL`](crate::stages::RETIRED_WORKER_TTL) from `now` and
     /// remove it from the ring; `false` when it was not a member.
     pub fn remove(&mut self, id: WorkerId, now: Instant) -> bool {
         self.fence.retire(id, now);
+        self.listed.remove(&id);
         self.forget_shown();
         let Some(gone) = self.index.remove(&id) else {
             return false;
@@ -393,12 +396,12 @@ impl Ring {
         self.forget_shown();
         // A fence a named id holds stood before the pruning, which fences the unnamed ids.
         let fenced = !self.fence.is_empty();
-        if !self.members.is_empty() || !self.watched.is_empty() {
+        if !self.members.is_empty() || !self.listed.is_empty() {
             let keep: FxHashSet<WorkerId> = ids.iter().copied().collect();
             if !self.members.is_empty() {
                 self.prune(&keep, now);
             }
-            self.prune_watched(&keep, now);
+            self.prune_listed(&keep, now);
         }
         if fenced {
             for &id in ids {
@@ -407,17 +410,14 @@ impl Ring {
         }
     }
 
-    fn prune_watched(&mut self, keep: &FxHashSet<WorkerId>, now: Instant) {
-        self.watched.retain(|weak| {
-            let Some(ring) = weak.upgrade() else {
-                return false;
-            };
-            for &id in &ring.members {
-                if !keep.contains(&id) {
-                    self.fence.retire(id, now);
-                }
+    fn prune_listed(&mut self, keep: &FxHashSet<WorkerId>, now: Instant) {
+        self.listed.retain(|&id| {
+            if keep.contains(&id) {
+                true
+            } else {
+                self.fence.retire(id, now);
+                false
             }
-            true
         });
     }
 
@@ -608,17 +608,17 @@ impl Iterator for Keys<'_> {
 /// Never row-wise: the owner must be among the rows scored, so no rows are drawn first.
 #[derive(Debug)]
 pub struct ConsistentHash {
-    id: u64,
     bounded: Option<(f64, u32)>,
     prefix: Option<Prefix>,
     ring: RwLock<Ring>,
+    /// Written under `ring`'s write lock on membership changes and cleared lazily under its read
+    /// lock once expired, so it never reads false while a live fence stands.
     fenced: AtomicBool,
 }
 
 impl ConsistentHash {
     pub fn new(bounded: Option<&BoundedLoadParams>) -> Self {
         Self {
-            id: NEXT_SCORER.fetch_add(1, AtomicOrdering::Relaxed),
             bounded: bounded
                 .map(|rule| (rule.factor.unwrap_or(1.25), rule.abs_margin.unwrap_or(10))),
             prefix: None,
@@ -720,29 +720,6 @@ impl ConsistentHash {
 }
 
 impl ConsistentHash {
-    #[cold]
-    #[inline(never)]
-    fn watch(&self, list_ring: &Arc<Ring>) {
-        let ptr = Arc::as_ptr(list_ring);
-        if self.ring.read().watched.iter().any(|w| w.as_ptr() == ptr) {
-            return;
-        }
-        let mut guard = self.ring.write();
-        if !guard.watched.iter().any(|w| w.as_ptr() == ptr) {
-            if guard.watched.len() == guard.watched.capacity() {
-                guard.watched.retain(|w| w.strong_count() > 0);
-            }
-            guard.watched.push(Arc::downgrade(list_ring));
-        }
-        for slot in &list_ring.watchers {
-            let prev =
-                slot.compare_exchange(0, self.id, AtomicOrdering::Release, AtomicOrdering::Relaxed);
-            if prev.is_ok() || prev == Err(self.id) {
-                break;
-            }
-        }
-    }
-
     #[cold]
     #[inline(never)]
     fn check_fenced(&self, seen: &[WorkerId]) -> bool {
@@ -1061,7 +1038,7 @@ impl Scorer for ConsistentHash {
     fn own_by_place_in(
         &self,
         facts: &RequestFacts<'_>,
-        ring: Option<&Arc<Ring>>,
+        ring: Option<&Ring>,
         rows: usize,
         most: usize,
         place_of: &dyn Fn(WorkerId) -> Option<u32>,
@@ -1079,11 +1056,6 @@ impl Scorer for ConsistentHash {
         if key == 0 {
             return 0;
         }
-        if list_ring.watchers[0].load(AtomicOrdering::Acquire) != self.id
-            && list_ring.watchers[1].load(AtomicOrdering::Acquire) != self.id
-        {
-            self.watch(list_ring);
-        }
         let mut seen = ([WorkerId(0); MAX_TARGETS + DRAW_BOUND as usize], 0);
         let handed = list_ring.walk_places(key, (rows, most), place_of, keep, &mut seen);
         if handed != 0
@@ -1093,6 +1065,13 @@ impl Scorer for ConsistentHash {
             return 0;
         }
         handed
+    }
+
+    fn note_ring_members(&self, ids: &[WorkerId]) {
+        if ids.is_empty() || self.bounded.is_some() || self.prefix.is_some() {
+            return;
+        }
+        self.ring.write().note_members(ids, Instant::now());
     }
 
     fn fences_worker(&self, id: WorkerId) -> bool {

@@ -1625,10 +1625,8 @@ fn per_list_ring_matches_shared_ring_subset_order_with_bounded_probes() {
     ring_all.add_many(shared.iter().copied().chain(sole));
     let mut ring_sole = Ring::new();
     ring_sole.add_many(sole);
-    let ring_sole = Arc::new(ring_sole);
     let mut ring_overlap = Ring::new();
     ring_overlap.add_many(overlap);
-    let ring_overlap = Arc::new(ring_overlap);
 
     let scorer = ConsistentHash::new(None);
     for id in 50_000..50_256u64 {
@@ -1727,7 +1725,6 @@ fn per_list_ring_matches_shared_ring_subset_order_with_bounded_probes() {
 fn unrelated_retirements_bound_fence_probes_and_expired_fences_clear_the_flag() {
     let mut list_ring = Ring::new();
     list_ring.add_many((1..=1_024u64).map(|id| (WorkerId(id), id as u32)));
-    let list_ring = Arc::new(list_ring);
 
     let live = ConsistentHash::new(None);
     for id in 10_000..11_024u64 {
@@ -1756,9 +1753,11 @@ fn unrelated_retirements_bound_fence_probes_and_expired_fences_clear_the_flag() 
         for id in 10_000..11_024u64 {
             ring.remove(WorkerId(id), expired);
         }
-        ring.remove(WorkerId(20_000), Instant::now());
-        ring.admit(WorkerId(20_000));
     }
+    assert!(
+        !scorer.ring.read().fence.is_empty(),
+        "fence table must stay non-empty so has_live exercises the TTL check"
+    );
     scorer.fenced.store(true, AtomicOrdering::Release);
     TEST_FENCE_PROBES.with(|c| c.set(0));
     let handed = scorer.own_by_place_in(
@@ -1775,44 +1774,97 @@ fn unrelated_retirements_bound_fence_probes_and_expired_fences_clear_the_flag() 
         "expired fences must clear the fenced flag in O(1) on lookup"
     );
     assert_eq!(TEST_FENCE_PROBES.with(|c| c.get()), 0);
+    assert!(!scorer.ring.read().fence.is_empty());
+
+    let mut trimmed = RetiredWorkers::default();
+    let t0 = Instant::now();
+    let t1 = t0 + std::time::Duration::from_secs(1);
+    trimmed.retire(WorkerId(1), t0);
+    trimmed.retire(WorkerId(2), t1);
+    trimmed.admit(WorkerId(2));
+    assert!(!trimmed.is_empty());
+    assert!(trimmed.has_live(t0 + RETIRED_WORKER_TTL - std::time::Duration::from_millis(1)));
+    assert!(
+        !trimmed.has_live(t0 + RETIRED_WORKER_TTL),
+        "admit must trim stale back entries so has_live sees the remaining entry's TTL"
+    );
 
     let scorers = [
         ConsistentHash::new(None),
         ConsistentHash::new(None),
         ConsistentHash::new(None),
     ];
-    let mut small = Ring::new();
-    small.add_many((1..=4u64).map(|id| (WorkerId(id), id as u32)));
-    let small = Arc::new(small);
-    let target = owner(&small, 1);
-    let stay: Vec<WorkerId> = (1..=4u64)
-        .map(WorkerId)
-        .filter(|&id| id != target)
+    let mut pools: Vec<(Vec<WorkerId>, Ring)> = (0..65u64)
+        .map(|p| {
+            let base = 20_000 + p * 4;
+            let pool_ids: Vec<WorkerId> = (base..base + 4).map(WorkerId).collect();
+            let mut r = Ring::new();
+            r.add_many(pool_ids.iter().map(|&id| (id, id.0 as u32)));
+            (pool_ids, r)
+        })
         .collect();
     for scorer in &scorers {
-        assert_eq!(
-            scorer.own_by_place_in(
-                &keyed(1),
-                Some(&small),
-                4,
-                MAX_TARGETS,
-                &|id| Some((id.0 - 1) as u32),
-                &mut |_| true,
-            ),
-            MAX_TARGETS
-        );
+        for (pool_ids, _) in &pools {
+            scorer.note_ring_members(pool_ids);
+        }
+    }
+    for (pool_ids, r) in &pools {
+        let base = pool_ids[0].0;
+        for scorer in &scorers {
+            TEST_FENCE_PROBES.with(|c| c.set(0));
+            assert_eq!(
+                scorer.own_by_place_in(
+                    &keyed(1),
+                    Some(r),
+                    4,
+                    MAX_TARGETS,
+                    &|id| Some((id.0 - base) as u32),
+                    &mut |_| true,
+                ),
+                MAX_TARGETS
+            );
+            assert_eq!(TEST_FENCE_PROBES.with(|c| c.get()), 0);
+        }
+    }
+    let (pool0_ids, pool0_ring) = pools.remove(0);
+    let target = owner(&pool0_ring, 1);
+    drop(pool0_ring);
+    let stay: Vec<WorkerId> = pool0_ids
+        .iter()
+        .copied()
+        .filter(|&id| id != target)
+        .chain(pools.iter().flat_map(|(ids, _)| ids.iter().copied()))
+        .collect();
+    let mut stale_pool0 = Ring::new();
+    stale_pool0.add_many(pool0_ids.iter().map(|&id| (id, id.0 as u32)));
+    let base0 = pool0_ids[0].0;
+    for scorer in &scorers {
         scorer.on_membership(&Membership::Snapshot(&stay));
         assert_eq!(
             scorer.own_by_place_in(
                 &keyed(1),
-                Some(&small),
+                Some(&stale_pool0),
                 4,
                 MAX_TARGETS,
-                &|id| Some((id.0 - 1) as u32),
+                &|id| Some((id.0 - base0) as u32),
                 &mut |_| true,
             ),
             0,
-            "every scorer watching the list ring fences snapshot-omitted members"
+            "all three scorers fence a dropped list's snapshot-omitted owner"
         );
+        for (pool_ids, r) in &pools {
+            let base = pool_ids[0].0;
+            assert_eq!(
+                scorer.own_by_place_in(
+                    &keyed(1),
+                    Some(r),
+                    4,
+                    MAX_TARGETS,
+                    &|id| Some((id.0 - base) as u32),
+                    &mut |_| true,
+                ),
+                MAX_TARGETS
+            );
+        }
     }
 }
