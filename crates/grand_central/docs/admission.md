@@ -568,7 +568,7 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 ### A request's part, a turn and a pick
 
 - **A request's part.**
-  A request adds to a load limit what its send adds to the load limit's `sent.` metrics: one request, and its prompt's tokens.
+  A request adds to a load limit what its send adds to the load limit's `sent.` metrics or `candidate.in_flight`: one request, and its prompt's tokens.
   [A request's size](#a-requests-size) proposes a metric on which both are the prompt left to prefill.
 
 - **An arrival checks capacity without testing the request's size.**
@@ -643,6 +643,7 @@ The tally counts a send until a report sampled at or after it states the work.
 A report ends the count of the sends before it, and such a load limit reads nothing of what the report states.
 So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
+On `single` or `prefill`, `candidate.in_flight` counts that work, and no report clears it.
 
 **Missing measurements close the limits that need them.**
 A failed poll leaves the last sample and its original time intact.
@@ -1004,7 +1005,7 @@ Decision 57 gave the block these three parts.
 - The room goes on once, whatever the victim's host does with the wait.
   One ticket takes a turn by it.
 
-- **Under load limits of `sent.` metrics alone** the room waits for no report.
+- **Under load limits of `sent.` metrics or `candidate.in_flight` alone** the room waits for no report.
   It goes on in the call that ends the victim's placement, or sooner where a report let the victim's send go.
   That end restates the victim's own workers first, so their loads read the victim no more.
 

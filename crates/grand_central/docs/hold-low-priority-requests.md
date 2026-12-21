@@ -515,13 +515,14 @@ Some rules of a load limit:
 - A load limit that reads `sent.` names alone bounds what is sent between two load reports, not the work in flight.
   A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.
 - To bound the work in flight, read a `load.` name beside the `sent.` name: the report's own figure then counts that work.
+  On `single` or `prefill`, `candidate.in_flight` counts that work, and no report clears it.
 - An SMG gateway is a host that tells a request's end: it does so for each request of a binding whose admission has load limits.
 - A load report counts at any age.
   A load limit that reads a signal needs that signal's `max_age_ms`.
 - A load limit counts only the workers of its pool that a decision could pick.
   A worker that is unhealthy, draining, under a [liveness doubt](glossary.md#how-a-decision-works) or behind an open [circuit breaker](glossary.md#when-a-part-fails) is not counted, and a worker that `not-overloaded` would drop still counts.
 - A load limit that reads a `load.` name counts a worker only under a report, and one that reads a signal only under a fresh value of that signal.
-- A load limit that reads `sent.` metrics alone counts every such worker, with or without a report.
+- A load limit that reads `sent.` metrics or `candidate.in_flight` alone counts every such worker, with or without a report.
 - Where the admission's bindings list worker labels in `labels`, a load limit counts only the workers of its role that carry them.
 - A queue can reserve only measured capacity.
   A worker outside that count can still serve requests if it passes the profile's filters.
