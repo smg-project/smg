@@ -1014,6 +1014,7 @@ fn sized_epd_rate_limit_refusal_skips_worker_registration() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+#[allow(clippy::absolute_paths)]
 async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
     let load_limits = json!({
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
@@ -1109,21 +1110,34 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
         })
         .expect("caches model-b decode and encoder lists");
 
-    let go = Arc::new(AtomicBool::new(false));
-    let entered = Arc::new(AtomicBool::new(false));
-    let go_b = Arc::clone(&go);
-    let entered_b = Arc::clone(&entered);
+    let b_pb2 = PublishedList::new(Arc::from([Arc::clone(&pb)]));
+
+    let (tx_a_in_batch, rx_a_in_batch) = std::sync::mpsc::channel();
+    let (tx_b_probed, rx_b_probed) = std::sync::mpsc::channel();
+
     let b_thread = std::thread::spawn(move || {
-        while !go_b.load(SeqCst) {
-            std::thread::yield_now();
-        }
-        entered_b.store(true, SeqCst);
+        rx_a_in_batch
+            .recv_timeout(Duration::from_secs(1))
+            .expect("A should enter batch");
+        assert!(
+            engine
+                .document
+                .load()
+                .spec
+                .engine()
+                .admitted()
+                .unwrap()
+                .is_locked(),
+            "A must be holding kept"
+        );
+        tx_b_probed.send(()).unwrap();
+
         let classes_b = PartnerClasses::number(1, [&[0_u32, 1][..]]);
         let req_b = PlaceRequest {
             priority: 0,
             ..PlaceRequest::of(
                 "model-b",
-                WorkerLists::Encode(epd_lists(&pb2, &db1_b, &eb1_b, &classes_b)),
+                WorkerLists::Encode(epd_lists(&b_pb2, &db1_b, &eb1_b, &classes_b)),
             )
         };
         let placed = engine.place(&req_b);
@@ -1131,25 +1145,19 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
             placed.is_ok(),
             "concurrent model-b join must succeed: {placed:?}"
         );
-        assert!(pool_asked(engine, &pb2, 0));
+        assert!(pool_asked(engine, &b_pb2, 0));
     });
 
     drop(da_pop1);
-    let go_a = Arc::clone(&go);
-    let entered_a = Arc::clone(&entered);
-    admission::at_the_put_out_look(move || {
-        go_a.store(true, SeqCst);
-        while !entered_a.load(SeqCst) {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    });
-    let go_rebind = Arc::clone(&go);
     admission::on_rebind(move |worker| {
-        if worker.url() == "http://conc-da:8000" && go_rebind.load(SeqCst) {
-            std::thread::sleep(Duration::from_millis(10));
+        if worker.url() == "http://conc-da:8000" {
+            tx_a_in_batch.send(()).unwrap();
+            rx_b_probed
+                .recv_timeout(Duration::from_secs(1))
+                .expect("B should probe and resume");
         }
     });
+
     let placed_a = engine.place(&request(
         0,
         0,
@@ -1158,7 +1166,6 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
     ));
     admission::on_rebind(|_| {});
     b_thread.join().expect("model-b thread finished");
-    assert!(go.load(SeqCst), "restate hook must run during model-a join");
     assert!(
         placed_a.is_ok(),
         "model-a replacement join must succeed: {placed_a:?}"

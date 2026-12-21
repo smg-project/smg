@@ -1835,13 +1835,20 @@ impl Held {
     }
 
     /// Replaces the registration, returning the old one to drop after the pass publishes.
-    fn stand_as(&mut self, new: Self, key: Key, wake: Option<&InFlightWake>) -> Arc<dyn Worker> {
+    fn stand_as(
+        &mut self,
+        new: Self,
+        key: Key,
+        wake: Option<&InFlightWake>,
+    ) -> (Arc<dyn Worker>, bool) {
         let old = std::mem::replace(self, new);
+        let mut reopened = false;
         for member in old.of {
+            reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
             member.since.gone();
             self.join(&member.load_limits, member.pool, key, wake);
         }
-        old.worker
+        (old.worker, reopened)
     }
 
     fn join(
@@ -2070,20 +2077,25 @@ fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
 /// Retired workers and pending staffing wakes deferred past `kept` so wakes run before drops.
 #[derive(Default)]
 pub(crate) struct DeferredDrops {
-    workers: Vec<Arc<dyn Worker>>,
-    reopened: bool,
+    pub(crate) workers: Vec<Arc<dyn Worker>>,
+    pub(crate) reopened: bool,
+    pub(crate) panics: Vec<Box<dyn Any + Send>>,
 }
 
 impl DeferredDrops {
     #[cold]
     #[inline(never)]
-    pub(crate) fn finish(self, wake: impl FnOnce()) {
+    pub(crate) fn finish(mut self, wake: impl FnOnce()) {
         if self.reopened {
             if thread::panicking() {
                 contained(wake);
             } else {
                 wake();
             }
+        }
+        self.workers.clear();
+        for panic in self.panics.drain(..) {
+            super::release(panic);
         }
     }
 
@@ -2121,7 +2133,7 @@ fn rebind_held(
     wake: Option<&InFlightWake>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
-) -> Arc<dyn Worker> {
+) -> (Arc<dyn Worker>, bool) {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
     #[cfg(test)]
@@ -2770,8 +2782,15 @@ impl Admitted {
         } else {
             false
         };
+        if let Some(restate) = restate_panic.take() {
+            if join_panic.is_some() {
+                deferred.panics.push(restate);
+            } else {
+                join_panic = Some(restate);
+            }
+        }
         drop(kept);
-        if let Some(panic) = join_panic.or(restate_panic) {
+        if let Some(panic) = join_panic {
             resume_unwind(panic);
         }
         woke
@@ -2813,7 +2832,11 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         mark_dirty(dirty, key, held.ranks);
-                        let old = rebind_held(held, worker, key, wake, by_url, expiries);
+                        let (old, reopened) =
+                            rebind_held(held, worker, key, wake, by_url, expiries);
+                        if reopened {
+                            deferred.reopened = true;
+                        }
                         sync_unobservable(unobservable, key, held);
                         deferred.workers.push(old);
                     }
@@ -2842,6 +2865,11 @@ impl Admitted {
         {
             standing.push((listed, keys));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.kept.is_locked()
     }
 
     /// Call when [`LoadLimits::needs_unobservable_recheck`] is true; holds `kept` through count and
@@ -3073,14 +3101,18 @@ impl Admitted {
                     });
                     if let Some(stands) = stands {
                         mark_dirty(dirty, *key, held.ranks);
-                        deferred.workers.push(rebind_held(
+                        let (old, reopened) = rebind_held(
                             held,
                             stands,
                             *key,
                             self.in_flight_wake.get(),
                             by_url,
                             expiries,
-                        ));
+                        );
+                        if reopened {
+                            deferred.reopened = true;
+                        }
+                        deferred.workers.push(old);
                         sync_unobservable(unobservable, *key, held);
                         if published.is_none() {
                             *last_cursor = LoadCursor::default();
@@ -3173,7 +3205,12 @@ impl Admitted {
                     Some(slot) => match catch_unwind(AssertUnwindSafe(step)) {
                         Ok(res) => res,
                         Err(panic) => {
-                            slot.get_or_insert(panic);
+                            if slot.is_none() {
+                                *slot = Some(panic);
+                            } else if let Some(deferred) = deferred.as_deref_mut() {
+                                deferred.panics.push(panic);
+                            }
+                            through = through.min(old);
                             continue;
                         }
                     },
