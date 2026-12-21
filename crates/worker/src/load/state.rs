@@ -69,6 +69,25 @@ impl LoadOutcome {
         }
         self
     }
+
+    /// Pair a remap union's row window with this sample while keeping the prior retained window.
+    pub(super) fn transient_window(mut self) -> Self {
+        if let Self::Report(sample) = &mut self {
+            if sample.window_incomplete {
+                let mut acc = WindowAccumulator::default();
+                for rank in sample.load.current_ranks() {
+                    acc.push(rank.max_running_requests);
+                }
+                if let StatedWindow::Known(window) = acc.finish() {
+                    sample.running_window = Some(window);
+                    sample.window_incomplete = false;
+                }
+            }
+            sample.window_transient = true;
+            sample.retained_window = None;
+        }
+        self
+    }
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -88,7 +107,9 @@ pub(super) struct Reading {
     /// `None` when unknown or built from synthetic test fixtures without live workers.
     local_at_sample: Option<usize>,
     running_window: Option<u32>,
+    retained_window: Option<u32>,
     window_incomplete: bool,
+    window_transient: bool,
     state: SampleState,
     busy: bool,
     replayed: bool,
@@ -127,7 +148,9 @@ impl Reading {
             sampled_at,
             local_at_sample: None,
             running_window,
+            retained_window: running_window,
             window_incomplete,
+            window_transient: false,
             state,
             busy: state == SampleState::Live && busy,
             replayed: false,
@@ -151,6 +174,9 @@ impl Reading {
     fn inherit_window(&mut self, earlier: Option<u32>) {
         if self.window_incomplete {
             self.running_window = earlier;
+            self.retained_window = earlier;
+        } else if self.window_transient {
+            self.retained_window = earlier;
         }
     }
 
@@ -672,7 +698,7 @@ impl LoadSnapshot {
         self.entries
             .get(url)
             .and_then(|entry| entry.sample.as_ref())
-            .and_then(|sample| sample.running_window)
+            .and_then(|sample| sample.retained_window)
     }
 
     /// A test snapshot of `loads` with no worker behind any report, so `sample_for` matches by URL.
@@ -1013,11 +1039,13 @@ impl<G: Generation> LoadState<G> {
                         continue;
                     }
                     report.measure_decode(worker.as_ref(), &mut snapshot.counts);
-                    worker.record_running_window(&report.load);
+                    if !report.window_transient {
+                        worker.record_running_window(&report.load);
+                    }
                     if let Some(earlier) = earlier {
                         report.local_at_sample =
                             resolve_local_at_sample(earlier, &report.load, report.local_at_sample);
-                        report.inherit_window(earlier.running_window);
+                        report.inherit_window(earlier.retained_window);
                     }
                     Some(report)
                 }
@@ -1270,6 +1298,7 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
     let (ol, nl) = (&old.load, &new.load);
     old.state == SampleState::Live
         && new.state == SampleState::Live
+        && old.window_transient == new.window_transient
         && old.sampled_at == new.sampled_at
         && ol.source == nl.source
         && ol.dp_rank_count == nl.dp_rank_count
@@ -2791,7 +2820,7 @@ mod tests {
         )]);
         worker.set_status(WorkerStatus::NotReady);
         state.enqueue_eviction(Arc::clone(&worker));
-        let _ = state.apply_pending_evictions();
+        state.apply_pending_evictions();
         worker.set_status(WorkerStatus::Ready);
         let _ = state.publish(vec![(Arc::clone(&worker), Start)]);
         assert_eq!(
@@ -2833,6 +2862,84 @@ mod tests {
         assert_eq!(
             state.snapshot().sample_for(&next).unwrap().running_window,
             None
+        );
+    }
+
+    #[test]
+    fn transient_window_pairs_with_current_rows_without_replacing_retained_window() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w-transient:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        let t0 = Instant::now();
+        let t1 = t0 + time::Duration::from_secs(1);
+        let t2 = t0 + time::Duration::from_secs(2);
+        let t3 = t0 + time::Duration::from_secs(3);
+
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, false); 4], t0).transient_window(),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some(256)
+        );
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, false); 2], t1),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            None
+        );
+
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(2, &[(64, false); 2], t0),
+        )]);
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, false); 4], t1).transient_window(),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some(256)
+        );
+        let _ = state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some(256)
+        );
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, false); 3], t2).transient_window(),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some(192)
+        );
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, false), (64, false), (0, false)], t2).transient_window(),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some(128)
+        );
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(0, false); 4], t2).transient_window(),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            None
+        );
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            windowed_outcome(4, &[(64, false); 2], t3),
+        )]);
+        assert_eq!(
+            state.snapshot().sample_for(&worker).unwrap().running_window,
+            Some(128)
         );
     }
 

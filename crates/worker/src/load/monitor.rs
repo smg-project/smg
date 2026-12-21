@@ -626,6 +626,7 @@ struct MergedPoll {
 struct PollMerge {
     carries_capacity: bool,
     replayed_push: bool,
+    transient_window: bool,
 }
 
 struct PolledWidth {
@@ -696,6 +697,11 @@ impl PushedFile {
             .map(|sample| sample.pushed_width)
             .max()
             .unwrap_or(0)
+    }
+
+    fn is_conflicting_remap_union(&self, load: &WorkerLoadResponse) -> bool {
+        let advertised = self.advertised_pushed_dp_ranks();
+        advertised > 0 && load.current_ranks().count() > advertised
     }
 
     fn confirms_pushed_set(&self, poll: &PolledWidth) -> bool {
@@ -874,7 +880,13 @@ impl PushedFile {
             row.verdict_excluded = sample.is_excluded();
         }
         self.stamp(&mut load, timestamp);
-        Some(LoadOutcome::report(Arc::new(load)))
+        let transient = self.is_conflicting_remap_union(&load);
+        let outcome = LoadOutcome::report(Arc::new(load));
+        Some(if transient {
+            outcome.transient_window()
+        } else {
+            outcome
+        })
     }
 
     fn stamp(&mut self, load: &mut WorkerLoadResponse, timestamp: &mut Option<String>) {
@@ -1679,11 +1691,12 @@ impl<G: Generation> WorkerMonitor<G> {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
                     let at = *row.sampled_at.get_or_insert(received);
-                    let pushed_width = if clear_pushed_width {
-                        0
-                    } else {
-                        sample.pushed_width
-                    };
+                    let pushed_width =
+                        if clear_pushed_width || polled_verified_width > sample.pushed_width {
+                            0
+                        } else {
+                            sample.pushed_width
+                        };
                     let verification = sample.verification.on_poll(polled_verified_width);
                     let asked = sample.same_version_poll(version, asked);
                     *sample = RankSample::polled((at, asked), version, pushed_width, verification);
@@ -1931,6 +1944,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 let load = Arc::new(load);
                 let mut report = LoadOutcome::report(Arc::clone(&load));
+                if merge.transient_window {
+                    report = report.transient_window();
+                }
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
                 } else if merge.replayed_push {
@@ -2044,6 +2060,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 .filter(|file| file.pushed_by(worker));
             let mut merged = MergedPoll::default();
             let mut carries_capacity = false;
+            let mut transient_window = false;
             if let Some(load) = response {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
@@ -2075,12 +2092,18 @@ impl<G: Generation> WorkerMonitor<G> {
                         {
                             load.dp_rank_count_unverified = false;
                         }
+                        transient_window = merged.pushed > 0
+                            && load.dp_rank_count_unverified
+                            && file
+                                .as_deref()
+                                .is_some_and(|file| file.is_conflicting_remap_union(load));
                     }
                 }
             }
             capacity.push(PollMerge {
                 carries_capacity,
                 replayed_push: merged.replayed_push,
+                transient_window,
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
@@ -12177,6 +12200,153 @@ mod native_loads_tests {
         mon.apply_pushed_load(&w, 2, &hot, t0);
         mon.flush_pushed();
         assert!(w.is_overloaded());
+    }
+
+    #[tokio::test]
+    async fn remap_union_window_is_transient_for_subsequent_partial_polls() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        let t1 = at + Duration::from_secs(1);
+        let t2 = at + Duration::from_secs(2);
+        let t3 = at + Duration::from_secs(3);
+        let t4 = at + Duration::from_secs(4);
+        let vllm = |b: BasicWorkerBuilder| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        };
+        let make_poll = |count, ranks: &[i32], running, window, unverified| {
+            let mut poll = polled_with_load(count, ranks, running, window, 0);
+            poll.dp_rank_count_unverified = unverified;
+            poll
+        };
+        let pushed_record = |running, window| masked_record(running, window, Some(2), None);
+
+        let w1 = reg_worker(&reg, "grpc://remap-transient-push.invalid:50051", vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w1, rank, &pushed_record(40, 64), at);
+        }
+        mon.flush_pushed();
+        assert_eq!(w1.max_running_requests(), Some(128));
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w1, rank, &pushed_record(40, 64), t1);
+        }
+        mon.flush_pushed();
+        let union = mon.load_snapshot();
+        let union_sample = union.sample_for(&w1).unwrap();
+        assert_eq!(shape(union_sample.load), (4, 4, true));
+        assert_eq!(union_sample.running_window, Some(256));
+        assert_eq!(w1.max_running_requests(), Some(128));
+
+        let _ = publish_poll_under(&mon, &w1, make_poll(2, &[0, 1], 40, 64, true), t2, None);
+        let partial = mon.load_snapshot();
+        let partial_sample = partial.sample_for(&w1).unwrap();
+        let partial_running: i32 = partial_sample
+            .load
+            .current_ranks()
+            .map(|r| r.num_running_reqs)
+            .sum();
+        assert_eq!(shape(partial_sample.load), (2, 4, false));
+        assert_eq!(partial_running, 80);
+        assert_eq!(
+            partial_sample.running_window,
+            Some(128),
+            "unverified 2/4 poll after pushed union must inherit 128, not 256"
+        );
+
+        let _ = publish_poll_under(&mon, &w1, make_poll(2, &[0, 1], 40, 64, false), t3, None);
+        let settled = mon.load_snapshot();
+        let settled_sample = settled.sample_for(&w1).unwrap();
+        assert_eq!(shape(settled_sample.load), (2, 2, true));
+        assert_eq!(settled_sample.running_window, Some(128));
+
+        let w2 = reg_worker(&reg, "grpc://remap-transient-poll.invalid:50051", vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w2, rank, &pushed_record(40, 64), at);
+        }
+        mon.flush_pushed();
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w2, rank, &pushed_record(40, 64), t2);
+        }
+        let _ = publish_poll_under(&mon, &w2, make_poll(2, &[2, 3], 40, 64, false), t1, None);
+        let raced = mon.load_snapshot();
+        let raced_sample = raced.sample_for(&w2).unwrap();
+        assert_eq!(shape(raced_sample.load), (4, 4, true));
+        assert_eq!(raced_sample.running_window, Some(256));
+        assert_eq!(w2.max_running_requests(), Some(128));
+
+        let _ = publish_poll_under(&mon, &w2, make_poll(2, &[0, 1], 40, 64, true), t4, None);
+        let after_race = mon.load_snapshot();
+        let after_race_sample = after_race.sample_for(&w2).unwrap();
+        assert_eq!(shape(after_race_sample.load), (2, 4, false));
+        assert_eq!(
+            after_race_sample.running_window,
+            Some(128),
+            "unverified 2/4 poll after poll-merged union must inherit 128, not 256"
+        );
+
+        let w3 = reg_worker(&reg, "grpc://remap-late-partial.invalid:50051", vllm);
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w3, rank, &pushed_record(50, 64), at);
+        }
+        mon.flush_pushed();
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w3, rank, &pushed_record(50, 64), t2);
+        }
+        mon.flush_pushed();
+        let _ = publish_poll_under(&mon, &w3, make_poll(2, &[2], 50, 64, true), t1, None);
+        let late = mon.load_snapshot();
+        let late_sample = late.sample_for(&w3).unwrap();
+        let late_running: i32 = late_sample
+            .load
+            .current_ranks()
+            .map(|r| r.num_running_reqs)
+            .sum();
+        assert_eq!(shape(late_sample.load), (3, 4, false));
+        assert_eq!(late_running, 150);
+        assert_eq!(
+            late_sample.running_window,
+            Some(192),
+            "late 3/4 poll-merged union pairs 192 with its three rows rather than 128"
+        );
+        let _ = publish_poll_under(&mon, &w3, make_poll(2, &[0, 1], 40, 64, true), t4, None);
+        assert_eq!(
+            mon.load_snapshot().sample_for(&w3).unwrap().running_window,
+            Some(128)
+        );
+
+        let w4 = reg_worker(&reg, "grpc://remap-standalone-poll.invalid:50051", vllm);
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w4, rank, &pushed_record(10, 64), at);
+        }
+        mon.flush_pushed();
+        let _ = publish_poll_under(
+            &mon,
+            &w4,
+            make_poll(4, &[0, 1, 2, 3], 10, 64, false),
+            t1,
+            None,
+        );
+        assert_eq!(
+            mon.load_snapshot().sample_for(&w4).unwrap().running_window,
+            Some(256)
+        );
+        let _ = publish_poll_under(
+            &mon,
+            &w4,
+            make_poll(4, &[0, 1, 2, 3], 10, 32, true),
+            t2,
+            None,
+        );
+        assert_eq!(
+            mon.load_snapshot().sample_for(&w4).unwrap().running_window,
+            Some(128)
+        );
+        let _ = publish_poll_under(&mon, &w4, make_poll(4, &[0, 1], 10, 32, true), t3, None);
+        assert_eq!(
+            mon.load_snapshot().sample_for(&w4).unwrap().running_window,
+            Some(128),
+            "standalone unverified 4/4 shrink must update retained window to 128"
+        );
     }
 }
 

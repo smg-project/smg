@@ -467,6 +467,7 @@ The scheduler uses only those that count sends.
   A partial, excluded-rank, or mixed-window report still states those ranks' running requests.
   Its window stays the last complete window, else the registration label.
   A complete all-zero report or restart clears it.
+  A report that lists a worker's old and new rank IDs together, while its ranks are renumbered, states a window for itself alone: later partial reports keep the window from before.
 
 - **Which workers.**
   A load limit counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.

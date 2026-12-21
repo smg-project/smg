@@ -574,8 +574,6 @@ fn a_partial_report_keeps_the_last_complete_window_or_registration_label() {
         )
     };
 
-    // Worker 0 gets a complete 4-rank report (window 256); worker 1 starts with a partial 1-of-4
-    // report (rank window 64) while its registration label states 256.
     let w0_full = ranked_report(4, &[(20, 64); 4], start);
     let w1_partial = ranked_report(4, &[(100, 64)], start);
     room.staffed(&snap(w0_full, w1_partial), start);
@@ -587,8 +585,6 @@ fn a_partial_report_keeps_the_last_complete_window_or_registration_label() {
     );
     assert_eq!(judged(&room), Some(Judged::Passed));
 
-    // Worker 0 now gets a partial 1-of-4 report (100 running, rank window 64): its last complete
-    // window (256) stays in force.
     let t1 = start + Duration::from_secs(1);
     let w0_partial = ranked_report(4, &[(100, 64)], t1);
     let w1_full = ranked_report(4, &[(25, 64); 4], t1);
@@ -601,7 +597,6 @@ fn a_partial_report_keeps_the_last_complete_window_or_registration_label() {
     );
     assert_eq!(judged(&room), Some(Judged::Passed));
 
-    // Mixed known/unknown rank windows keep the previous complete window rather than shrinking it.
     let t2 = start + Duration::from_secs(2);
     let w0_mixed = ranked_report(4, &[(20, 64), (20, 64), (20, 64), (20, 0)], t2);
     let w1_neg = ranked_report(4, &[(25, 64), (25, 64), (25, 64), (25, -1)], t2);
@@ -613,7 +608,6 @@ fn a_partial_report_keeps_the_last_complete_window_or_registration_label() {
         "mixed known/unknown windows must preserve previous complete windows"
     );
 
-    // A new complete report updates the window to 320.
     let t3 = start + Duration::from_secs(3);
     let w0_wider = ranked_report(4, &[(20, 80); 4], t3);
     let w1_same = ranked_report(4, &[(25, 64); 4], t3);
@@ -621,7 +615,6 @@ fn a_partial_report_keeps_the_last_complete_window_or_registration_label() {
         .reported(&snap(w0_wider, w1_same), &room.clock, t3);
     assert_eq!(room.first(), (180.0, 576.0, 2));
 
-    // A complete report stating zero on every rank clears the window back to label (or unbound).
     let t4 = start + Duration::from_secs(4);
     let w0_none = ranked_report(4, &[(20, 0); 4], t4);
     let w1_none = ranked_report(4, &[(25, 0); 4], t4);
@@ -641,7 +634,6 @@ fn a_width_change_updates_the_window_only_when_complete() {
     room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
     assert_eq!(room.first(), (40.0, 256.0, 1));
 
-    // Width shrinks to 2 and all 2 ranks report: window updates to 128.
     let t1 = start + Duration::from_secs(1);
     room.admitted.reported(
         &report(ranked_report(2, &[(10, 64); 2], t1)),
@@ -650,7 +642,6 @@ fn a_width_change_updates_the_window_only_when_complete() {
     );
     assert_eq!(room.first(), (20.0, 128.0, 1));
 
-    // Width expands to 4 while only 3 ranks have reported: window stays 128.
     let t2 = start + Duration::from_secs(2);
     room.admitted.reported(
         &report(ranked_report(4, &[(10, 64); 3], t2)),
@@ -659,7 +650,6 @@ fn a_width_change_updates_the_window_only_when_complete() {
     );
     assert_eq!(room.first(), (30.0, 128.0, 1));
 
-    // All 4 ranks report at the new width: window updates to 256.
     let t3 = start + Duration::from_secs(3);
     room.admitted.reported(
         &report(ranked_report(4, &[(10, 64); 4], t3)),
