@@ -40,10 +40,10 @@ impl Drop for DirectGuard {
 }
 
 /// Enables direct reading for `ChatCompletionRequest`, `ResponsesRequest`,
-/// `CreateMessageRequest`, and `CountMessageTokensRequest` (off for other
-/// types), restoring the prior state on drop without moving `T` across a
-/// closure. On refusal, re-parse outside the guard for full error paths; other
-/// types disable it because nested requests may not retry.
+/// `CreateMessageRequest`, `CountMessageTokensRequest`, `DecisionsRequest`, and
+/// `SystemOneRequest` (off for other types), restoring the prior state on drop
+/// without moving `T` across a closure. On refusal, re-parse outside the guard for
+/// full error paths; other types disable it because nested requests may not retry.
 #[cfg(feature = "axum")]
 #[inline]
 pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
@@ -51,7 +51,9 @@ pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
     let on = id == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
         || id == std::any::TypeId::of::<crate::responses::ResponsesRequest>()
         || id == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
-        || id == std::any::TypeId::of::<crate::messages::CountMessageTokensRequest>();
+        || id == std::any::TypeId::of::<crate::messages::CountMessageTokensRequest>()
+        || id == std::any::TypeId::of::<crate::decisions::DecisionsRequest>()
+        || id == std::any::TypeId::of::<crate::systemone::SystemOneRequest>();
     DirectGuard(DIRECT.replace(on), PhantomData)
 }
 
@@ -109,24 +111,65 @@ where
     let Some((first, rest)) = items.split_first() else {
         return Ok(Vec::new());
     };
-    let mut before = Vec::new();
-    let first = Item::<T, Outer>(&mut before, PhantomData).deserialize(first)?;
+    let mut before: Option<Before<'de>> = None;
+    let mut first_slot = FirstSlot(None);
+    Item::<T, Outer, _> {
+        items: &mut first_slot,
+        before: &mut before,
+        of: PhantomData,
+    }
+    .deserialize(first)?;
     let mut read = Vec::with_capacity(cautious_capacity::<T>(Some(items.len())));
-    read.push(first);
+    if let Some(first_item) = first_slot.0 {
+        read.push(first_item);
+    }
     for item in rest {
-        read.push(Item::<T, Outer>(&mut before, PhantomData).deserialize(item)?);
+        Item::<T, Outer, _> {
+            items: &mut read,
+            before: &mut before,
+            of: PhantomData,
+        }
+        .deserialize(item)?;
     }
     Ok(read)
+}
+
+pub(crate) trait Sink<T> {
+    fn push(&mut self, value: T, fit: bool);
+}
+
+impl<T> Sink<T> for Vec<T> {
+    #[inline]
+    fn push(&mut self, value: T, fit: bool) {
+        if fit && self.is_empty() {
+            self.reserve_exact(1);
+        }
+        Vec::push(self, value);
+    }
+}
+
+struct FirstSlot<T>(Option<T>);
+
+impl<T> Sink<T> for FirstSlot<T> {
+    #[inline]
+    fn push(&mut self, value: T, _fit: bool) {
+        self.0 = Some(value);
+    }
 }
 
 pub(crate) trait ByKind: Sized {
     const KEY: &'static str;
     const EXPECTING: &'static str;
     type Kind: for<'de> Deserialize<'de>;
-    fn of_kind<'de, D: Deserializer<'de>>(kind: Self::Kind, rest: D) -> Result<Self, D::Error>;
+    fn push_of_kind<'de, D: Deserializer<'de>, S: Sink<Self>>(
+        kind: Self::Kind,
+        rest: D,
+        out: &mut S,
+        fit: bool,
+    ) -> Result<(), D::Error>;
 }
 
-type Before<'de> = Vec<(Cow<'de, str>, Held<'de>)>;
+pub(crate) type Before<'de> = Vec<(Cow<'de, str>, Held<'de>)>;
 
 /// Bounds capacity preallocation from an untrusted `size_hint` at 1 MiB,
 /// matching serde's cautious preallocation cap.
@@ -149,7 +192,11 @@ trait Pass<'de> {
         m: &mut A,
         s: V,
     ) -> Result<V::Value, A::Error>;
-    fn of_seq<T: ByKind, A: SeqAccess<'de>>(kind: T::Kind, seq: &mut A) -> Result<T, A::Error>;
+    fn push_seq<T: ByKind, A: SeqAccess<'de>, S: Sink<T>>(
+        kind: T::Kind,
+        seq: &mut A,
+        out: &mut S,
+    ) -> Result<(), A::Error>;
 }
 
 struct Outer;
@@ -162,8 +209,12 @@ impl<'de> Pass<'de> for Outer {
     ) -> Result<V::Value, A::Error> {
         m.next_value_seed(Strict(s))
     }
-    fn of_seq<T: ByKind, A: SeqAccess<'de>>(kind: T::Kind, seq: &mut A) -> Result<T, A::Error> {
-        T::of_kind(kind, Strict(SeqAccessDeserializer::new(seq)))
+    fn push_seq<T: ByKind, A: SeqAccess<'de>, S: Sink<T>>(
+        kind: T::Kind,
+        seq: &mut A,
+        out: &mut S,
+    ) -> Result<(), A::Error> {
+        T::push_of_kind(kind, Strict(SeqAccessDeserializer::new(seq)), out, false)
     }
 }
 
@@ -177,8 +228,12 @@ impl<'de> Pass<'de> for Nested {
     ) -> Result<V::Value, A::Error> {
         m.next_value_seed(s)
     }
-    fn of_seq<T: ByKind, A: SeqAccess<'de>>(kind: T::Kind, seq: &mut A) -> Result<T, A::Error> {
-        T::of_kind(kind, SeqAccessDeserializer::new(seq))
+    fn push_seq<T: ByKind, A: SeqAccess<'de>, S: Sink<T>>(
+        kind: T::Kind,
+        seq: &mut A,
+        out: &mut S,
+    ) -> Result<(), A::Error> {
+        T::push_of_kind(kind, SeqAccessDeserializer::new(seq), out, false)
     }
 }
 
@@ -193,13 +248,15 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut items = Vec::with_capacity(cautious_capacity::<T>(seq.size_hint()));
-        let mut before = Vec::new();
-        while let Some(item) = seq.next_element_seed(Item::<T, P>(&mut before, PhantomData))? {
-            if P::FIT && items.is_empty() {
-                items.reserve_exact(1);
-            }
-            items.push(item);
-        }
+        let mut before: Option<Before<'de>> = None;
+        while seq
+            .next_element_seed(Item::<T, P, _> {
+                items: &mut items,
+                before: &mut before,
+                of: PhantomData,
+            })?
+            .is_some()
+        {}
         if P::FIT {
             items.shrink_to_fit();
         }
@@ -207,15 +264,24 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for List<T, P
     }
 }
 
-struct Item<'a, 'de, T, P = Outer>(&'a mut Before<'de>, PhantomData<(T, P)>);
+struct Item<'a, 'de, T, P = Outer, S = Vec<T>> {
+    items: &'a mut S,
+    before: &'a mut Option<Before<'de>>,
+    of: PhantomData<(T, P)>,
+}
 
 const MAX_RETAINED_SCRATCH_ENTRIES: usize = 4096 / size_of::<(Cow<'static, str>, Held<'static>)>();
 
-impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> DeserializeSeed<'de> for Item<'_, 'de, T, P> {
-    type Value = T;
+impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> DeserializeSeed<'de>
+    for Item<'_, 'de, T, P, S>
+{
+    type Value = ();
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
-        self.0.clear();
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        if let Some(before) = self.before.as_mut() {
+            before.clear();
+        }
         if P::FIT {
             deserializer.deserialize_newtype_struct(T::KEY, self)
         } else {
@@ -224,22 +290,34 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> DeserializeSeed<'de> for I
     }
 }
 
+fn reserve_spill<'de>(buf: &mut Before<'de>, hint: Option<usize>) {
+    let want = cautious_capacity::<(Cow<'de, str>, Held<'de>)>(hint.map(|h| h.saturating_add(3)));
+    if buf.capacity() < want {
+        buf.reserve_exact(want.saturating_sub(buf.len()));
+    }
+}
+
 #[cold]
 #[inline(never)]
-fn visit_late_tag_map<'de, T: ByKind, P: Pass<'de>, A: MapAccess<'de>>(
-    buf: &mut Before<'de>,
+fn visit_late_tag_map<'de, T: ByKind, P: Pass<'de>, S: Sink<T>, A: MapAccess<'de>>(
     first: Cow<'de, str>,
+    before_slot: &mut Option<Before<'de>>,
+    items: &mut S,
     mut map: A,
-) -> Result<T, A::Error> {
+) -> Result<(), A::Error> {
     let out = (|| {
         let mut slots: [(Cow<'de, str>, Held<'de>); 3] =
             std::array::from_fn(|_| (Cow::Borrowed(""), Held::Null));
         let (mut key, mut n) = (Some(first), 0usize);
         while let Some(k) = key {
             if k == T::KEY {
-                let before = if n > 3 { &mut buf[..] } else { &mut slots[..n] };
+                let before = if n > 3 {
+                    before_slot.as_deref_mut().unwrap_or(&mut [])
+                } else {
+                    &mut slots[..n]
+                };
                 let kind = map.next_value_seed(TagSeed::<T::Kind>(PhantomData))?;
-                return T::of_kind(
+                return T::push_of_kind(
                     kind,
                     MapAccessDeserializer::new(Rest::<_, T, P> {
                         before,
@@ -248,15 +326,17 @@ fn visit_late_tag_map<'de, T: ByKind, P: Pass<'de>, A: MapAccess<'de>>(
                         of: PhantomData,
                         map,
                     }),
+                    items,
+                    P::FIT,
                 );
             }
             let entry = (k, map.next_value_seed(Hold)?);
             if n < 3 {
                 slots[n] = entry;
             } else {
+                let buf = before_slot.get_or_insert_with(Vec::new);
                 if n == 3 {
-                    let hint = map.size_hint().map(|h| h.saturating_add(3));
-                    buf.reserve_exact(cautious_capacity::<(Cow<'de, str>, Held<'de>)>(hint));
+                    reserve_spill(buf, map.size_hint());
                     buf.extend(slots.iter_mut().map(std::mem::take));
                 }
                 buf.push(entry);
@@ -266,20 +346,53 @@ fn visit_late_tag_map<'de, T: ByKind, P: Pass<'de>, A: MapAccess<'de>>(
         }
         Err(de::Error::missing_field(T::KEY))
     })();
-    if buf.capacity() > MAX_RETAINED_SCRATCH_ENTRIES {
-        *buf = Vec::new();
+    if before_slot
+        .as_ref()
+        .is_some_and(|b| b.capacity() > MAX_RETAINED_SCRATCH_ENTRIES)
+    {
+        *before_slot = None;
     }
     out
 }
 
-impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for Item<'_, 'de, T, P> {
-    type Value = T;
+#[inline(never)]
+pub(crate) fn push_fast_rest<'de, T: ByKind, S: Sink<T>, A: MapAccess<'de>>(
+    kind: T::Kind,
+    map: A,
+    out: &mut S,
+) -> Result<(), A::Error> {
+    T::push_of_kind(
+        kind,
+        MapAccessDeserializer::new(FastRest::<_, T, Outer>(map, PhantomData)),
+        out,
+        false,
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn push_late_tag<'de, T: ByKind, S: Sink<T>, A: MapAccess<'de>>(
+    first: Cow<'de, str>,
+    before: &mut Option<Before<'de>>,
+    out: &mut S,
+    map: A,
+) -> Result<(), A::Error> {
+    if let Some(buf) = before.as_mut() {
+        buf.clear();
+    }
+    visit_late_tag_map::<T, Outer, S, A>(first, before, out, map)
+}
+
+impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> Visitor<'de>
+    for Item<'_, 'de, T, P, S>
+{
+    type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(T::EXPECTING)
     }
 
-    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         deserializer.deserialize_any(self)
     }
 
@@ -287,30 +400,141 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>> Visitor<'de> for Item<'_, 
     // path inlined, and reading the tag through `TagSeed` avoids adding a
     // second caller to `T::Kind::deserialize` while preserving tag strictness.
     #[cold]
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let kind = seq
             .next_element_seed(TagSeed::<T::Kind>(PhantomData))?
             .ok_or_else(|| de::Error::missing_field(T::KEY))?;
-        let item = P::of_seq(kind, &mut seq)?;
+        let mut slot = FirstSlot(None);
+        P::push_seq(kind, &mut seq, &mut slot)?;
         if seq.next_element_seed(Checked)?.is_some() {
             return Err(other_kind());
         }
-        Ok(item)
+        if let Some(item) = slot.0 {
+            self.items.push(item, P::FIT);
+        }
+        Ok(())
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
-        let key = map.next_key_seed(Key::<T>(PhantomData))?;
-        if key.as_deref() != Some(T::KEY) {
-            return match key {
-                Some(first) => visit_late_tag_map::<T, P, _>(self.0, first, map),
+    #[inline]
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut first_key: Option<Cow<'de, str>> = None;
+        let first = if matches!(T::KEY.as_bytes(), b"role") {
+            map.next_key_seed(FirstKey::<true> {
+                key: T::KEY,
+                first: &mut first_key,
+            })?
+        } else {
+            map.next_key_seed(FirstKey::<false> {
+                key: T::KEY,
+                first: &mut first_key,
+            })?
+        };
+        if first != Some(true) {
+            return match first_key {
+                Some(first_key) => {
+                    visit_late_tag_map::<T, P, S, A>(first_key, self.before, self.items, map)
+                }
                 None => Err(de::Error::missing_field(T::KEY)),
             };
         }
         let kind = map.next_value_seed(PhantomData::<T::Kind>)?;
-        T::of_kind(
+        T::push_of_kind(
             kind,
             MapAccessDeserializer::new(FastRest::<_, T, P>(map, PhantomData)),
+            self.items,
+            P::FIT,
         )
+    }
+}
+
+/// Checks whether an item's first key is `key` without returning a `Cow` on
+/// the common kind-first path; any other key is stashed on the stack.
+struct FirstKey<'a, 'de, const ROLE: bool> {
+    key: &'static str,
+    first: &'a mut Option<Cow<'de, str>>,
+}
+
+impl<'de, const ROLE: bool> DeserializeSeed<'de> for FirstKey<'_, 'de, ROLE> {
+    type Value = bool;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de, const ROLE: bool> Visitor<'de> for FirstKey<'_, 'de, ROLE> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string key")
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<bool, E> {
+        if (ROLE && v == "role") || (!ROLE && v == self.key) {
+            Ok(true)
+        } else {
+            *self.first = Some(Cow::Borrowed(v));
+            Ok(false)
+        }
+    }
+
+    #[cold]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+        if (ROLE && v == "role") || (!ROLE && v == self.key) {
+            Ok(true)
+        } else {
+            *self.first = Some(Cow::Owned(v.to_owned()));
+            Ok(false)
+        }
+    }
+
+    #[cold]
+    fn visit_string<E: de::Error>(self, v: String) -> Result<bool, E> {
+        if (ROLE && v == "role") || (!ROLE && v == self.key) {
+            Ok(true)
+        } else {
+            *self.first = Some(Cow::Owned(v));
+            Ok(false)
+        }
+    }
+}
+
+/// Rejects a duplicate `T::KEY` and hands every other key straight to `K`
+/// without allocating or wrapping in `Cow`.
+struct RejectKey<K, T>(K, PhantomData<T>);
+
+impl<'de, K: DeserializeSeed<'de>, T: ByKind> DeserializeSeed<'de> for RejectKey<K, T> {
+    type Value = K::Value;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<K::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de, K: DeserializeSeed<'de>, T: ByKind> Visitor<'de> for RejectKey<K, T> {
+    type Value = K::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string key")
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<K::Value, E> {
+        if v == T::KEY {
+            return Err(de::Error::duplicate_field(T::KEY));
+        }
+        self.0.deserialize(BorrowedStrDeserializer::new(v))
+    }
+
+    #[cold]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<K::Value, E> {
+        if v == T::KEY {
+            return Err(de::Error::duplicate_field(T::KEY));
+        }
+        self.0.deserialize(StrDeserializer::new(v))
     }
 }
 
@@ -388,16 +612,6 @@ impl<'de, T> Visitor<'de> for Key<T> {
     }
 }
 
-fn hand_key<'de, K: DeserializeSeed<'de>, E: de::Error>(
-    seed: K,
-    key: Cow<'de, str>,
-) -> Result<K::Value, E> {
-    match key {
-        Cow::Borrowed(key) => seed.deserialize(BorrowedStrDeserializer::new(key)),
-        Cow::Owned(key) => seed.deserialize(key.into_deserializer()),
-    }
-}
-
 /// Fast tag-first map pass with no pre-tag buffer; a second kind key is refused.
 struct FastRest<A, T, P>(A, PhantomData<(T, P)>);
 
@@ -409,11 +623,7 @@ impl<'de, A: MapAccess<'de>, T: ByKind, P: Pass<'de>> MapAccess<'de> for FastRes
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, A::Error> {
-        match self.0.next_key_seed(Key::<T>(PhantomData))? {
-            None => Ok(None),
-            Some(key) if key == T::KEY => Err(de::Error::duplicate_field(T::KEY)),
-            Some(key) => hand_key(seed, key).map(Some),
-        }
+        self.0.next_key_seed(RejectKey::<K, T>(seed, PhantomData))
     }
 
     #[inline]
@@ -446,11 +656,7 @@ impl<'de, A: MapAccess<'de>, T: ByKind, P: Pass<'de>> MapAccess<'de> for Rest<'_
             }
             .map(Some);
         }
-        match self.map.next_key_seed(KEY)? {
-            None => Ok(None),
-            Some(key) if key == T::KEY => Err(de::Error::duplicate_field(T::KEY)),
-            Some(key) => hand_key(seed, key).map(Some),
-        }
+        self.map.next_key_seed(RejectKey::<K, T>(seed, PhantomData))
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
@@ -887,7 +1093,7 @@ impl<'de, E: de::Error> SeqAccess<'de> for TwoShot<'de, E> {
 
 /// Hands a value on as it is. A value the reader ignores is parsed before it
 /// is dropped, as the derived read parses it, where the JSON parser skips it.
-struct Strict<T>(T);
+pub(crate) struct Strict<T>(pub(crate) T);
 
 impl<'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for Strict<T> {
     type Value = T::Value;
@@ -1431,13 +1637,14 @@ macro_rules! by_kind {
     (@f $ctx:tt [$($done:tt)*] [$($names:ident)*] [$($keep:tt)*] $field:ident : $fty:ty, $($more:tt)*) => {
         $crate::kind_read::by_kind!(@f $ctx [$($done)* $($keep)* $field: $fty,] [$($names)* $field] [] $($more)*)
     };
-    (@f ($name:ident $variant:ident $rest:ident) [$($done:tt)*] [$($names:ident)*] []) => {{
+    (@f ($name:ident $variant:ident $rest:ident $out:ident $fit:ident) [$($done:tt)*] [$($names:ident)*] []) => {{
         #[derive(serde::Deserialize)]
         struct __ByKindFields {
             $($done)*
         }
         let fields = <__ByKindFields as serde::Deserialize>::deserialize($rest)?;
-        Ok($name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* })
+        $crate::kind_read::Sink::push($out, $name::$variant { $($names: $crate::kind_read::UnwrapField::unwrap_field(fields.$names)),* }, $fit);
+        Ok(())
     }};
     (@v $emeta:tt $vis:vis $name:ident
         [$($ev:tt)*] [$($kv:tt)*] [$($vcheck:tt)*] [$($arms:tt)*]
@@ -1497,11 +1704,13 @@ macro_rules! by_kind {
             $($more)*
         );
     };
-    (@arm $name:ident $rest:ident (via $variant:ident $reader:path)) => {
-        $reader($crate::kind_read::MapOnly($rest))
-    };
-    (@arm $name:ident $rest:ident (gen $variant:ident { $($body:tt)* })) => {
-        $crate::kind_read::by_kind!(@f ($name $variant $rest) [] [] [] $($body)*)
+    (@arm $name:ident $rest:ident $out:ident $fit:ident (via $variant:ident $reader:path)) => {{
+        let item = $reader($crate::kind_read::MapOnly($rest))?;
+        $crate::kind_read::Sink::push($out, item, $fit);
+        Ok(())
+    }};
+    (@arm $name:ident $rest:ident $out:ident $fit:ident (gen $variant:ident { $($body:tt)* })) => {
+        $crate::kind_read::by_kind!(@f ($name $variant $rest $out $fit) [] [] [] $($body)*)
     };
     (@emit [$(#[$($emeta:tt)*])*] $vis:vis $name:ident
         [$($ev:tt)*] [$($kv:tt)*] [$([$($vcheck:tt)*])*] [$(($kind:ident $av:ident $($adata:tt)*))*]
@@ -1516,7 +1725,7 @@ macro_rules! by_kind {
             $crate::kind_read::by_kind!(@known $(#[$($emeta)*])*);
             $( $crate::kind_read::by_kind!(@vknown $($vcheck)*); )*
 
-            // A field's type is named again inside `of_kind`, where these items
+            // A field's type is named again inside `push_of_kind`, where these items
             // are in scope too: they carry names no type of a caller has.
             $crate::kind_read::by_kind!(@kind [] [$($kv)*] $(#[$($emeta)*])*);
 
@@ -1525,12 +1734,14 @@ macro_rules! by_kind {
                 const EXPECTING: &'static str = concat!("internally tagged enum ", stringify!($name));
                 type Kind = __ByKindKind;
 
-                fn of_kind<'de, __D: serde::Deserializer<'de>>(
+                fn push_of_kind<'de, __D: serde::Deserializer<'de>, __S: $crate::kind_read::Sink<Self>>(
                     kind: __ByKindKind,
                     rest: __D,
-                ) -> ::std::result::Result<Self, __D::Error> {
+                    out: &mut __S,
+                    fit: bool,
+                ) -> ::std::result::Result<(), __D::Error> {
                     match kind {
-                        $( __ByKindKind::$av => $crate::kind_read::by_kind!(@arm $name rest ($kind $av $($adata)*)), )*
+                        $( __ByKindKind::$av => $crate::kind_read::by_kind!(@arm $name rest out fit ($kind $av $($adata)*)), )*
                     }
                 }
             }
@@ -1546,8 +1757,15 @@ macro_rules! by_kind {
                 const KEY: &'static str = $crate::kind_read::by_kind!(@key $(#[$($emeta)*])*);
                 const EXPECTING: &'static str = concat!("internally tagged enum ", stringify!($name));
                 type Kind = __ByKindKind;
-                fn of_kind<'de, __D: serde::Deserializer<'de>>(kind: __ByKindKind, rest: __D) -> ::std::result::Result<Self, __D::Error> {
-                    match kind { $( __ByKindKind::$variant => <$inner as serde::Deserialize>::deserialize(rest).map($name::$variant), )* }
+                fn push_of_kind<'de, __D: serde::Deserializer<'de>, __S: $crate::kind_read::Sink<Self>>(
+                    kind: __ByKindKind,
+                    rest: __D,
+                    out: &mut __S,
+                    fit: bool,
+                ) -> ::std::result::Result<(), __D::Error> {
+                    match kind {
+                        $( __ByKindKind::$variant => { $crate::kind_read::Sink::push(out, $name::$variant(<$inner as serde::Deserialize>::deserialize(rest)?), fit); Ok(()) } )*
+                    }
                 }
             }
         };
@@ -1856,9 +2074,15 @@ mod tests {
             r#"{"type":"web_search_tool_result","tool_use_id":"s1","content":["web_search_tool_result_error",{"unavailable":null}]}"#,
             r#"{"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_result_error","error_code":{"unavailable":null}}}"#,
             r#"{"type":"web_fetch_tool_result","tool_use_id":"s3","content":"ok","caller":{"type":"future_caller","a":1,"a":2,"a":3}}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","cache_control":{"type":0}},{"type":"document","source":{"type":1,"data":"plain"}}]}"#,
+            r#"{"text":"ok","type":"text","extra":[0,0,0]}"#,
         ];
         let bad = [
             r#"{"type":"unknown","text":"x"}"#,
+            r#"{"text":"ok","type":"text","extra":1e400}"#,
+            r#"{"text":"ok","type":"text","extra":"\udc00"}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","extra":1e400}]}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","extra":"\udc00"}]}"#,
             r#"{"text":"x","type":"unknown"}"#,
             r#"{"text":"x"}"#,
             r"{}",
@@ -2185,21 +2409,64 @@ mod tests {
         use serde::de::DeserializeSeed;
 
         let body = r#"{"ids":[1,2],"kind":"numbers"}"#;
-        let read: Result<Wrapped, _> =
-            super::Item::<_, super::Outer>(&mut Vec::new(), std::marker::PhantomData)
-                .deserialize(&mut serde_json::Deserializer::from_str(body));
-        assert_eq!(read.ok(), Some(Wrapped::Numbers { list: vec![1, 2] }));
+        let mut items: Vec<Wrapped> = Vec::new();
+        let mut before = None;
+        let read = super::Item::<_, super::Outer, _> {
+            items: &mut items,
+            before: &mut before,
+            of: std::marker::PhantomData,
+        }
+        .deserialize(&mut serde_json::Deserializer::from_str(body));
+        assert!(read.is_ok());
+        assert_eq!(items, vec![Wrapped::Numbers { list: vec![1, 2] }]);
 
         let snake = r#"{"value":"ok","kind":"snake_case"}"#;
-        let read: Result<Wrapped, _> =
-            super::Item::<_, super::Outer>(&mut Vec::new(), std::marker::PhantomData)
-                .deserialize(&mut serde_json::Deserializer::from_str(snake));
+        let mut snake_items: Vec<Wrapped> = Vec::new();
+        let read = super::Item::<_, super::Outer, _> {
+            items: &mut snake_items,
+            before: &mut before,
+            of: std::marker::PhantomData,
+        }
+        .deserialize(&mut serde_json::Deserializer::from_str(snake));
+        assert!(read.is_ok());
         assert_eq!(
-            read.ok(),
-            Some(Wrapped::SnakeCase {
+            snake_items,
+            vec![Wrapped::SnakeCase {
                 value: "ok".to_string()
-            })
+            }]
         );
+    }
+
+    /// Mixed kind-first, kind-late, escaped-key, and empty lists match the
+    /// derived read when the lazy `before` buffer is reused across items.
+    #[test]
+    fn mixed_order_and_escaped_keys_match_derived_read() {
+        let cases = [
+            (r#"{"model":"m","messages":[]}"#, true),
+            (
+                r#"{"model":"m","messages":[{"role":"user","content":"a"},{"content":"b","role":"assistant"},{"role":"user","\u0063ontent":"c"},{"\u0063ontent":"d","\u0072ole":"user"}]}"#,
+                true,
+            ),
+            (
+                r#"{"model":"m","messages":[{"\u0072ole":"user","content":"a"},{"role":"user","content":"b","\u0072ole":"user"}]}"#,
+                false,
+            ),
+            (
+                r#"{"model":"m","messages":[{"content":"a","role":"user","role":"user"}]}"#,
+                false,
+            ),
+        ];
+        for (body, accepted) in cases {
+            let direct_res = direct::<ChatCompletionRequest, _>(|| {
+                serde_json::from_str::<ChatCompletionRequest>(body)
+            });
+            let derived_res = serde_json::from_str::<ChatCompletionRequest>(body);
+            assert_eq!(derived_res.is_ok(), accepted, "{body}");
+            assert_eq!(direct_res.is_ok(), accepted, "{body}");
+            if let (Ok(d), Ok(s)) = (direct_res, derived_res) {
+                assert_eq!(format!("{:?}", d.messages), format!("{:?}", s.messages));
+            }
+        }
     }
 
     /// Responses content-part and reasoning-element shapes, read by both
@@ -2411,6 +2678,149 @@ mod tests {
         assert!(misplaced.is_empty(), "in the wrong list: {misplaced:#?}");
     }
 
+    #[tokio::test]
+    async fn slice_preallocates_exact_capacity_for_short_and_multi_part_inputs() {
+        use axum::{body::Body, extract::FromRequest, http::Request};
+
+        use crate::{
+            responses::{
+                ResponseContentPart, ResponseInput, ResponseInputOutputItem, ResponsesRequest,
+                StringOrContentParts,
+            },
+            validated::ValidatedJson,
+        };
+
+        for count in [1usize, 2, 3, 5, 16, 128] {
+            let values: Vec<serde_json::Value> = (0..count)
+                .map(|i| {
+                    if i == 0 {
+                        serde_json::json!(["input_text", "p0"])
+                    } else {
+                        serde_json::json!({"type": "input_text", "text": format!("p{i}")})
+                    }
+                })
+                .collect();
+            let direct_parts: Vec<ResponseContentPart> =
+                super::slice(&values).expect("slice parses");
+            assert_eq!(direct_parts.len(), count);
+            assert_eq!(
+                direct_parts.capacity(),
+                count,
+                "slice capacity should be exact for {count} parts"
+            );
+
+            let parts_json = serde_json::to_string(&values).expect("parts serialize");
+            let body = format!(
+                r#"{{"model":"m","input":[{{"type":"message","role":"user","content":{parts_json}}}]}}"#
+            );
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            let ValidatedJson(req) = ValidatedJson::<ResponsesRequest>::from_request(request, &())
+                .await
+                .expect("validated request parses");
+            let ResponseInput::Items(items) = req.input else {
+                panic!("expected items");
+            };
+            let [ResponseInputOutputItem::SimpleInputMessage {
+                content: StringOrContentParts::Array(parts),
+                ..
+            }] = items.as_slice()
+            else {
+                panic!("expected SimpleInputMessage::Array");
+            };
+            assert_eq!(parts.len(), count);
+            assert_eq!(
+                parts.capacity(),
+                count,
+                "ValidatedJson SimpleInputMessage capacity should be exact for {count} parts"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_before_caps_preallocation_at_cautious_capacity() {
+        use std::borrow::Cow;
+
+        use serde::de::{
+            value::{Error as ValError, StrDeserializer},
+            DeserializeSeed, MapAccess, Visitor,
+        };
+
+        let mut buf = Vec::new();
+        super::reserve_spill(&mut buf, Some(usize::MAX));
+        let max_cap = super::cautious_capacity::<(Cow<'_, str>, super::Held<'_>)>(Some(usize::MAX));
+        assert_eq!(
+            buf.capacity(),
+            max_cap,
+            "reserve_spill must cap preallocation at cautious_capacity, not want + 1"
+        );
+
+        struct OversizedHintMap {
+            step: u8,
+        }
+
+        impl<'de> MapAccess<'de> for OversizedHintMap {
+            type Error = ValError;
+
+            fn size_hint(&self) -> Option<usize> {
+                Some(usize::MAX)
+            }
+
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                let key = match self.step {
+                    0 => "k0",
+                    1 => "k1",
+                    2 => "k2",
+                    3 => "value",
+                    4 => "kind",
+                    _ => return Ok(None),
+                };
+                self.step += 1;
+                seed.deserialize(StrDeserializer::new(key)).map(Some)
+            }
+
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                let value = match self.step {
+                    1..=3 => "ignored",
+                    4 => "ok",
+                    5 => "snake_case",
+                    _ => return Err(serde::de::Error::custom("unexpected value step")),
+                };
+                seed.deserialize(StrDeserializer::new(value))
+            }
+        }
+
+        let mut items: Vec<Wrapped> = Vec::new();
+        let mut before = None;
+        super::Item::<_, super::Outer, _> {
+            items: &mut items,
+            before: &mut before,
+            of: std::marker::PhantomData,
+        }
+        .visit_map(OversizedHintMap { step: 0 })
+        .expect("map with oversized hint parses");
+        assert_eq!(
+            items,
+            vec![Wrapped::SnakeCase {
+                value: "ok".to_string()
+            }]
+        );
+        assert!(
+            before.is_none(),
+            "oversized spilled scratch buffer must be released after item"
+        );
+    }
+
     #[derive(Debug, PartialEq, serde::Deserialize)]
     struct WrappedPayload {
         value: u32,
@@ -2435,12 +2845,18 @@ mod tests {
             r#"{"kind":"number_value","value":7}"#,
             r#"{"value":7,"kind":"number_value"}"#,
         ] {
-            let read: Result<WrappedNewtype, _> =
-                super::Item::<_, super::Outer>(&mut Vec::new(), std::marker::PhantomData)
-                    .deserialize(&mut serde_json::Deserializer::from_str(body));
+            let mut items: Vec<WrappedNewtype> = Vec::new();
+            let mut before = None;
+            let read = super::Item::<_, super::Outer, _> {
+                items: &mut items,
+                before: &mut before,
+                of: std::marker::PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(body));
+            assert!(read.is_ok(), "{body}");
             assert_eq!(
-                read.ok(),
-                Some(WrappedNewtype::NumberValue(WrappedPayload { value: 7 })),
+                items,
+                vec![WrappedNewtype::NumberValue(WrappedPayload { value: 7 })],
                 "{body}"
             );
         }
@@ -2466,12 +2882,18 @@ mod tests {
             r#"{"kind":"number_value","value":7}"#,
             r#"{"value":7,"kind":"number_value"}"#,
         ] {
-            let direct_read: Result<WrappedNamed, _> =
-                super::Item::<_, super::Outer>(&mut Vec::new(), std::marker::PhantomData)
-                    .deserialize(&mut serde_json::Deserializer::from_str(body));
+            let mut items: Vec<WrappedNamed> = Vec::new();
+            let mut before = None;
+            let direct_read = super::Item::<_, super::Outer, _> {
+                items: &mut items,
+                before: &mut before,
+                of: std::marker::PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(body));
+            assert!(direct_read.is_ok(), "{body}");
             assert_eq!(
-                direct_read.ok(),
-                Some(WrappedNamed::NumberValue { value: 7 }),
+                items,
+                vec![WrappedNamed::NumberValue { value: 7 }],
                 "{body}"
             );
             assert_eq!(
@@ -2482,9 +2904,14 @@ mod tests {
         }
 
         let wrong_case = r#"{"kind":"NumberValue","value":7}"#;
-        let direct_wrong: Result<WrappedNamed, _> =
-            super::Item::<_, super::Outer>(&mut Vec::new(), std::marker::PhantomData)
-                .deserialize(&mut serde_json::Deserializer::from_str(wrong_case));
+        let mut items: Vec<WrappedNamed> = Vec::new();
+        let mut before = None;
+        let direct_wrong = super::Item::<_, super::Outer, _> {
+            items: &mut items,
+            before: &mut before,
+            of: std::marker::PhantomData,
+        }
+        .deserialize(&mut serde_json::Deserializer::from_str(wrong_case));
         assert!(direct_wrong.is_err());
         assert!(serde_json::from_str::<WrappedNamed>(wrong_case).is_err());
     }
@@ -2540,6 +2967,29 @@ mod tests {
         assert!(!super::DIRECT.get());
     }
 
+    #[test]
+    fn rejected_sequence_item_with_trailing_elements_does_not_grow_output_vec() {
+        use std::marker::PhantomData;
+
+        use serde::de::DeserializeSeed;
+
+        use crate::chat::ChatMessage;
+
+        let mut items: Vec<ChatMessage> = Vec::new();
+        let mut before = None;
+        let mut de = serde_json::Deserializer::from_str(r#"["tool","result","c1","more"]"#);
+        let err = super::Item::<_, super::Outer, _> {
+            items: &mut items,
+            before: &mut before,
+            of: PhantomData,
+        }
+        .deserialize(&mut de)
+        .expect_err("trailing sequence element must be refused");
+        assert!(!err.to_string().is_empty());
+        assert!(items.is_empty());
+        assert_eq!(items.capacity(), 0);
+    }
+
     #[cfg(feature = "axum")]
     #[test]
     fn nested_duplicate_late_discriminator_refuses_without_rebuilding_subtree() {
@@ -2566,18 +3016,23 @@ mod tests {
                 super::Held::Str(std::borrow::Cow::Borrowed("text")),
             ),
         ]);
-        let mut before = Vec::new();
-        let err = super::Item::<InputContentBlock, super::Nested>(&mut before, PhantomData)
-            .deserialize(super::Replayed::<serde_json::Error>(
-                held_dup_with_bad_source,
-                PhantomData,
-            ))
-            .expect_err("duplicate late discriminator must refuse before replaying source");
+        let mut items: Vec<InputContentBlock> = Vec::new();
+        let mut before = None;
+        let err = super::Item::<InputContentBlock, super::Nested, _> {
+            items: &mut items,
+            before: &mut before,
+            of: PhantomData,
+        }
+        .deserialize(super::Replayed::<serde_json::Error>(
+            held_dup_with_bad_source,
+            PhantomData,
+        ))
+        .expect_err("duplicate late discriminator must refuse before replaying source");
         assert!(
             err.to_string().contains("duplicate field `type`"),
             "unexpected error: {err}"
         );
-        assert_eq!(before.capacity(), 0);
+        assert!(before.is_none());
 
         let mut nested = r#"{"type":"text","text":"leaf"}"#.to_string();
         for _ in 0..16 {
@@ -2618,21 +3073,32 @@ mod tests {
 
         let small_json = make_block(6);
         let huge_json = make_block(100);
-        let mut before = Vec::new();
+        let mut items: Vec<InputContentBlock> = Vec::new();
+        let mut before = None;
         direct::<CreateMessageRequest, _>(|| {
-            let block = super::Item::<InputContentBlock, super::Outer>(&mut before, PhantomData)
-                .deserialize(&mut serde_json::Deserializer::from_str(&small_json))
-                .expect("small pre-tag block parses");
-            assert!(matches!(block, InputContentBlock::Text(_)));
-            assert!(
-                before.capacity() > 0 && before.capacity() <= super::MAX_RETAINED_SCRATCH_ENTRIES
-            );
+            super::Item::<InputContentBlock, super::Outer, _> {
+                items: &mut items,
+                before: &mut before,
+                of: PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(&small_json))
+            .expect("small pre-tag block parses");
+            assert!(matches!(items.as_slice(), [InputContentBlock::Text(_)]));
+            let small_cap = before.as_ref().map_or(0, Vec::capacity);
+            assert!(small_cap > 0 && small_cap <= super::MAX_RETAINED_SCRATCH_ENTRIES);
 
-            let block = super::Item::<InputContentBlock, super::Outer>(&mut before, PhantomData)
-                .deserialize(&mut serde_json::Deserializer::from_str(&huge_json))
-                .expect("oversized pre-tag block parses");
-            assert!(matches!(block, InputContentBlock::Text(_)));
-            assert_eq!(before.capacity(), 0);
+            super::Item::<InputContentBlock, super::Outer, _> {
+                items: &mut items,
+                before: &mut before,
+                of: PhantomData,
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(&huge_json))
+            .expect("oversized pre-tag block parses");
+            assert!(matches!(
+                items.as_slice(),
+                [InputContentBlock::Text(_), InputContentBlock::Text(_)]
+            ));
+            assert!(before.is_none());
         });
     }
 }

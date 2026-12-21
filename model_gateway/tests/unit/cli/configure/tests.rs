@@ -1515,3 +1515,70 @@ fn stock_cli_breaker_defaults_match_worker_crate_and_flags_override() {
     assert!(!registration.circuit_breaker_enabled);
     assert_eq!(registration.circuit_breaker.failure_threshold, u32::MAX);
 }
+
+#[test]
+fn stock_cli_health_defaults_match_worker_crate_and_flags_override() {
+    use smg_worker::worker::HealthCheckConfig as WorkerHealth;
+
+    let argv = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let stock = router_config(&argv(&[])).expect("stock gateway parses");
+    let stock_registration = stock.registration_settings();
+    assert_eq!(
+        stock_registration.health,
+        WorkerHealth::default(),
+        "stock CLI health settings must equal the worker crate default"
+    );
+    assert_eq!(
+        stock_registration.health_check_timeout_secs,
+        WorkerHealth::default().timeout_secs,
+        "stock CLI health_check_timeout_secs must equal the worker crate default"
+    );
+    assert_eq!(
+        stock_registration.health,
+        WorkerHealth {
+            timeout_secs: 5,
+            check_interval_secs: 60,
+            success_threshold: 2,
+            failure_threshold: 3,
+            disable_health_check: false,
+            drain_settle_secs: 5,
+        }
+    );
+
+    let overridden = router_config(&argv(&[
+        "--health-check-timeout-secs",
+        "12",
+        "--health-check-interval-secs",
+        "45",
+        "--health-success-threshold",
+        "4",
+        "--health-failure-threshold",
+        "7",
+        "--drain-settle-secs",
+        "9",
+    ]))
+    .expect("overridden health flags parse");
+    let overridden_registration = overridden.registration_settings();
+    assert_eq!(overridden_registration.health_check_timeout_secs, 12);
+    assert_eq!(
+        overridden_registration.health,
+        WorkerHealth {
+            timeout_secs: 12,
+            check_interval_secs: 45,
+            success_threshold: 4,
+            failure_threshold: 7,
+            disable_health_check: false,
+            drain_settle_secs: 9,
+        }
+    );
+
+    let disabled =
+        router_config(&argv(&["--disable-health-check"])).expect("disabled health flag parses");
+    assert!(disabled.registration_settings().health.disable_health_check);
+}

@@ -1,6 +1,13 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    thread,
+};
 
-use kv_index::{RadixTree, TenantId, TokenTree, Tree};
+use kv_index::{hash_token_path, MatchResult, RadixTree, TenantId, TokenTree, Tree};
 
 // Both trees draw LRU epochs from process-wide atomic counters; serializing each
 // tree family's tests keeps consecutive epoch steps predictable without sleeps.
@@ -692,4 +699,349 @@ fn string_tree_three_leaf_partial_eviction_evicts_untouched_leaves_in_lru_order(
     let kept = tree.match_prefix_with_counts("bravo_leaf");
     assert_eq!(kept.matched_char_count, "bravo_leaf".chars().count());
     assert_eq!(kept.tenant.as_ref(), "tenant1");
+}
+
+struct AbortOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for AbortOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct Rendezvous {
+    threads: usize,
+    ready: AtomicUsize,
+    aborted: AtomicBool,
+}
+
+impl Rendezvous {
+    fn new(threads: usize) -> Self {
+        Self {
+            threads,
+            ready: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
+        }
+    }
+
+    fn abort_guard(&self) -> AbortOnPanic<'_> {
+        AbortOnPanic(&self.aborted)
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    fn wait(&self, round: usize) -> bool {
+        let target = (round + 1) * self.threads;
+        self.ready.fetch_add(1, Ordering::AcqRel);
+        let mut spins = 0_u8;
+        while self.ready.load(Ordering::Acquire) < target {
+            if self.is_aborted() {
+                return false;
+            }
+            if cfg!(miri) || spins >= 64 {
+                thread::yield_now();
+            } else {
+                spins += 1;
+                std::hint::spin_loop();
+            }
+        }
+        !self.is_aborted()
+    }
+}
+
+fn join_all<'scope>(handles: Vec<thread::ScopedJoinHandle<'scope, ()>>) {
+    let mut first_panic = None;
+    for handle in handles {
+        if let Err(payload) = handle.join() {
+            first_panic.get_or_insert(payload);
+        }
+    }
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn seed_branching_tree() -> (TokenTree, usize, Vec<u32>, Vec<u32>, Vec<u32>) {
+    let tree = TokenTree::new();
+    let page = tree.page_size();
+    let shared = token_page(100, page);
+    let leaf_a = [shared.as_slice(), &token_page(200, page)].concat();
+    let leaf_b = [shared.as_slice(), &token_page(300, page)].concat();
+
+    tree.insert_tokens(&leaf_a, "worker-a");
+    tree.insert_tokens(&leaf_b, "worker-a");
+    // Refresh `leaf_b` top-down so timestamps satisfy `leaf_a < shared < leaf_b`.
+    assert_eq!(
+        tree.match_prefix_with_counts(&leaf_b).matched_token_count,
+        2 * page
+    );
+
+    (tree, page, shared, leaf_a, leaf_b)
+}
+
+#[test]
+fn token_tree_aligned_len_rounds_down_to_whole_pages() {
+    let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
+    let tree = TokenTree::new();
+    let page = tree.page_size();
+    assert_eq!(tree.aligned_len(0), 0);
+    assert_eq!(tree.aligned_len(1), 0);
+    assert_eq!(tree.aligned_len(page - 1), 0);
+    assert_eq!(tree.aligned_len(page), page);
+    assert_eq!(tree.aligned_len(page + 1), page);
+    assert_eq!(tree.aligned_len(2 * page + 3), 2 * page);
+
+    let small = TokenTree::with_config(4, tree.eviction_policy());
+    assert_eq!(small.aligned_len(0), 0);
+    assert_eq!(small.aligned_len(1), 0);
+    assert_eq!(small.aligned_len(3), 0);
+    assert_eq!(small.aligned_len(4), 4);
+    assert_eq!(small.aligned_len(5), 4);
+    assert_eq!(small.aligned_len(11), 8);
+}
+
+#[test]
+fn token_tree_radix_tree_trait_reports_misses_matched_tenant_and_exact_sizes() {
+    let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
+    let tree = TokenTree::new();
+    let page = tree.page_size();
+    let tenant: TenantId = Arc::from("worker-a");
+    let prompt = [token_page(100, page), token_page(200, page)].concat();
+    let disjoint = token_page(300, page);
+
+    assert_eq!(RadixTree::tenant_size(&tree, &tenant), 0);
+    assert_eq!(RadixTree::prefix_match(&tree, &prompt), None);
+    assert_eq!(RadixTree::prefix_match(&tree, &[]), None);
+
+    RadixTree::insert(&tree, &prompt, "worker-a");
+    assert_eq!(RadixTree::tenant_size(&tree, &tenant), 2 * page);
+    assert_eq!(RadixTree::prefix_match(&tree, &disjoint), None);
+    assert_eq!(RadixTree::prefix_match(&tree, &prompt[..page - 1]), None);
+    assert_eq!(
+        RadixTree::prefix_match(&tree, &prompt).as_deref(),
+        Some("worker-a")
+    );
+
+    let matched = RadixTree::prefix_match_with_counts(&tree, &prompt);
+    assert_eq!(MatchResult::tenant(&matched).as_ref(), "worker-a");
+    assert_eq!(MatchResult::matched_count(&matched), 2 * page);
+    assert_eq!(MatchResult::input_count(&matched), 2 * page);
+
+    RadixTree::evict(&tree, &tenant, 0);
+    assert_eq!(RadixTree::tenant_size(&tree, &tenant), 0);
+    assert_eq!(RadixTree::prefix_match(&tree, &prompt), None);
+
+    RadixTree::insert(&tree, &prompt, "worker-a");
+    assert_eq!(RadixTree::tenant_size(&tree, &tenant), 2 * page);
+    RadixTree::reset(&tree);
+    assert_eq!(RadixTree::tenant_size(&tree, &tenant), 0);
+}
+
+#[test]
+fn token_tree_evict_tenant_keeps_older_parent_until_newer_child_leaf_evicts() {
+    let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
+    let tree = TokenTree::new();
+    let page = tree.page_size();
+    let tenant: TenantId = Arc::from("worker-a");
+    let prefix = token_page(100, page);
+    let full = [prefix.as_slice(), &token_page(200, page)].concat();
+
+    tree.insert_tokens(&prefix, "worker-a");
+    tree.insert_tokens(&full, "worker-a");
+    // Top-down matching stamps `prefix` before `full`, so the parent is strictly older.
+    assert_eq!(
+        tree.match_prefix_with_counts(&full).matched_token_count,
+        2 * page
+    );
+
+    tree.evict_tenant(&tenant, page);
+    assert_eq!(tree.tenant_token_size(&tenant), page);
+    assert_eq!(
+        tree.match_prefix_with_counts(&prefix).matched_token_count,
+        page
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&full).matched_token_count,
+        page
+    );
+}
+
+#[test]
+fn token_tree_branching_eviction_keeps_shared_parent_while_sibling_leaf_lives() {
+    let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
+    let tenant: TenantId = Arc::from("worker-a");
+
+    let (tree, page, shared, leaf_a, leaf_b) = seed_branching_tree();
+    tree.evict_tenant(&tenant, page);
+    assert_eq!(tree.tenant_token_size(&tenant), page);
+    assert_eq!(
+        tree.match_prefix_with_counts(&shared).matched_token_count,
+        page
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&leaf_a).matched_token_count,
+        page
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&leaf_b).matched_token_count,
+        page
+    );
+
+    let (tree, page, shared, leaf_a, leaf_b) = seed_branching_tree();
+    tree.evict_tenant_by_size(page);
+    assert_eq!(tree.tenant_token_size(&tenant), page);
+    assert_eq!(
+        tree.match_prefix_with_counts(&shared).matched_token_count,
+        page
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&leaf_a).matched_token_count,
+        page
+    );
+    assert_eq!(
+        tree.match_prefix_with_counts(&leaf_b).matched_token_count,
+        page
+    );
+}
+
+#[test]
+fn token_tree_concurrent_same_hash_inserts_retain_every_hashed_entry() {
+    let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
+    const ROUNDS: usize = if cfg!(miri) { 8 } else { 512 };
+
+    let tree = TokenTree::new();
+    let page = tree.page_size();
+    let prompts: Vec<(Vec<u32>, u64)> = (0..ROUNDS)
+        .map(|round| {
+            let tokens = token_page((100 + round as u32) * page as u32, page);
+            let hash = hash_token_path(&tokens);
+            (tokens, hash)
+        })
+        .collect();
+    for (tokens, _) in &prompts {
+        tree.insert_tokens(tokens, "worker-a");
+    }
+
+    let gate = Rendezvous::new(2);
+    thread::scope(|scope| {
+        let _scope_abort = gate.abort_guard();
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let tree = &tree;
+                let prompts = &prompts;
+                let gate = &gate;
+                scope.spawn(move || {
+                    let _abort = gate.abort_guard();
+                    for (round, (tokens, hash)) in prompts.iter().enumerate() {
+                        if !gate.wait(round) {
+                            break;
+                        }
+                        tree.insert_tokens_with_hash(tokens, "worker-a", *hash);
+                    }
+                })
+            })
+            .collect();
+        join_all(handles);
+    });
+
+    assert_eq!(tree.hashed_paths(), prompts.len());
+    let expected: BTreeSet<Vec<u32>> = prompts.iter().map(|(tokens, _)| tokens.clone()).collect();
+    for (tokens, hash) in &prompts {
+        let entry = tree.entry_by_hash(*hash);
+        assert!(
+            entry.as_ref().is_some_and(|(path, tenants)| path == tokens
+                && tenants.iter().any(|(t, _)| t.as_ref() == "worker-a")),
+            "missing live hashed entry for hash {hash}"
+        );
+    }
+    let listed: BTreeSet<Vec<u32>> = tree
+        .iter_entries()
+        .filter_map(|(path, _)| (!path.is_empty()).then_some(path))
+        .collect();
+    assert_eq!(listed, expected);
+}
+
+#[test]
+fn token_tree_concurrent_repeating_page_splits_keep_entry_by_hash_reachable() {
+    let _guard = lock_unpoisoned(&TOKEN_EPOCH_LOCK);
+    const ROUNDS: usize = if cfg!(miri) { 8 } else { 512 };
+
+    let tree = TokenTree::new();
+    let page = tree.page_size();
+    let items: Vec<(Vec<u32>, Vec<u32>, u64)> = (0..ROUNDS)
+        .map(|round| {
+            let prefix = token_page((10_000 + round as u32) * page as u32, page);
+            let prompt = [prefix.as_slice(), prefix.as_slice()].concat();
+            let hash = hash_token_path(&prompt);
+            (prefix, prompt, hash)
+        })
+        .collect();
+    for (_, prompt, hash) in &items {
+        tree.insert_tokens_with_hash(prompt, "worker-a", *hash);
+    }
+
+    let gate = Rendezvous::new(2);
+    let split_completed = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let _scope_abort = gate.abort_guard();
+        let splitter = {
+            let tree = &tree;
+            let items = &items;
+            let gate = &gate;
+            let split_completed = &split_completed;
+            scope.spawn(move || {
+                let _abort = gate.abort_guard();
+                for (round, (prefix, _, _)) in items.iter().enumerate() {
+                    if !gate.wait(round) {
+                        break;
+                    }
+                    tree.insert_tokens(prefix, "worker-b");
+                    split_completed.store(round + 1, Ordering::Release);
+                }
+            })
+        };
+        let reader = {
+            let tree = &tree;
+            let items = &items;
+            let gate = &gate;
+            let split_completed = &split_completed;
+            scope.spawn(move || {
+                let _abort = gate.abort_guard();
+                for (round, (_, prompt, hash)) in items.iter().enumerate() {
+                    if !gate.wait(round) {
+                        break;
+                    }
+                    loop {
+                        let entry = tree.entry_by_hash(*hash);
+                        assert!(
+                            entry.as_ref().is_some_and(|(path, _)| path == prompt),
+                            "round {round}: repeating-page split hid live entry for hash {hash}"
+                        );
+                        if split_completed.load(Ordering::Acquire) > round || gate.is_aborted() {
+                            break;
+                        }
+                    }
+                }
+            })
+        };
+        join_all(vec![splitter, reader]);
+    });
+
+    let expected_prefixes: BTreeSet<Vec<u32>> =
+        items.iter().map(|(prefix, _, _)| prefix.clone()).collect();
+    let split_prefixes: BTreeSet<Vec<u32>> =
+        live_token_paths(&tree, "worker-b").into_iter().collect();
+    assert_eq!(split_prefixes, expected_prefixes);
+
+    for (_, prompt, hash) in &items {
+        let entry = tree.entry_by_hash(*hash);
+        assert!(
+            entry.as_ref().is_some_and(|(path, _)| path == prompt),
+            "post-split lookup missed live entry for hash {hash}"
+        );
+    }
 }
