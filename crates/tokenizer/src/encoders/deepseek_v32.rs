@@ -10,7 +10,7 @@ use std::{borrow::Cow, collections::HashMap, fmt::Write as _, sync::OnceLock};
 use serde_json::Value;
 
 // The error type, the message read, the index predicates, the JSON spelling,
-// the OpenAI-shape readers and the response-format block are the V4 family's
+// the message-shape readers and the response-format block are the V4 family's
 // too and come from `deepseek_common`. V3.2's tool-message handling,
 // drop-thinking role set, DSML argument rendering and tools template are
 // different algorithms and texts and stay here.
