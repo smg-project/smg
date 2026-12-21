@@ -11,6 +11,7 @@ use crate::{
     http,
     metrics::{Metric, Rise, Sample, EACH_GATEWAY},
     receipts::{Receipts, Sent},
+    script::StoppedGateway,
 };
 
 pub const PLACED_WITHOUT_CONTROLLER: &str = "smg_policy_placed_without_controller_total";
@@ -158,12 +159,15 @@ fn metric_span(script: &[Step], m: &Metric, positive: bool) -> Option<(usize, us
     (lo < hi).then_some((lo, hi))
 }
 
-fn unstated_sample(
+type LifeBound = (usize, usize, bool);
+
+fn unstated_sample_for_life(
     cell: &Cell,
     marks: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
     gw: &str,
     is_first: bool,
     sample: &Sample,
+    (life_lo, life_hi, is_survivor): LifeBound,
 ) -> Option<Sample> {
     let end = cell.script.len() + 1;
     let mut spans = Vec::new();
@@ -172,11 +176,23 @@ fn unstated_sample(
         if m.name != sample.name || !labels.all(|(k, v)| sample.labels.get(k) == Some(v)) {
             continue;
         }
-        if let Some(span) = metric_span(&cell.script, m, false) {
-            if span == (0, end) {
-                return None;
-            }
-            spans.push(span);
+        let Some((lo, hi)) = metric_span(&cell.script, m, false) else {
+            continue;
+        };
+        let in_life = if hi == end {
+            is_survivor
+        } else {
+            life_lo < hi && hi < life_hi
+        };
+        if !in_life {
+            continue;
+        }
+        let clamped_lo = lo.max(life_lo);
+        if clamped_lo == life_lo && hi == life_hi {
+            return None;
+        }
+        if clamped_lo < hi {
+            spans.push((clamped_lo, hi));
         }
     }
     if spans.is_empty() || !sample.value.is_finite() {
@@ -191,8 +207,11 @@ fn unstated_sample(
         }
     }
     let val_at = |p: usize| -> Option<f64> {
-        if p == 0 || p == end {
-            return Some(if p == 0 { 0.0 } else { sample.value });
+        if p == life_lo {
+            return Some(0.0);
+        }
+        if p == life_hi {
+            return Some(sample.value);
         }
         let Step::Mark(mk) = cell.script.get(p - 1)? else {
             return None;
@@ -211,6 +230,49 @@ fn unstated_sample(
     let mut out = sample.clone();
     out.value = rem;
     (rem > 1e-9).then_some(out)
+}
+
+fn positive_spans_for_life(
+    cell: &Cell,
+    gw: &str,
+    is_first: bool,
+    (life_lo, life_hi, is_survivor): LifeBound,
+) -> Vec<(usize, usize)> {
+    let end = cell.script.len() + 1;
+    read_on(&cell.expect, gw, is_first)
+        .filter(|m| m.name == PLACED_WITHOUT_CONTROLLER)
+        .filter_map(|m| metric_span(&cell.script, m, true))
+        .filter(|&(_, hi)| {
+            if hi == end {
+                is_survivor
+            } else {
+                life_lo < hi && hi < life_hi
+            }
+        })
+        .map(|(lo, hi)| (lo.max(life_lo), hi))
+        .filter(|&(lo, hi)| lo < hi)
+        .collect()
+}
+
+fn gateway_life_bounds(
+    script: &[Step],
+    gw: &str,
+    prior: &[&StoppedGateway],
+) -> (Vec<LifeBound>, LifeBound) {
+    let mut out = Vec::with_capacity(prior.len());
+    let mut life_lo = 0;
+    for sg in prior {
+        out.push((life_lo, sg.step + 1, false));
+        life_lo = script
+            .iter()
+            .enumerate()
+            .skip(sg.step)
+            .find_map(|(i, st)| {
+                matches!(st, Step::Restart(n) | Step::Replace(n) if n == gw).then_some(i + 1)
+            })
+            .unwrap_or(sg.step + 1);
+    }
+    (out, (life_lo, script.len() + 1, true))
 }
 
 pub fn check_controller(trace: &Trace) -> Vec<String> {
@@ -255,6 +317,17 @@ pub async fn explain_requests(
 ) -> Result<Explained> {
     let sent = receipts.gateway_sent();
     Ok(explain_sent(gateway, client, sent).await?.0)
+}
+
+pub(crate) async fn explain_requests_via(
+    gateway: &str,
+    name: &str,
+    is_first: bool,
+    client: &Client,
+    receipts: &Receipts,
+) -> Result<(Explained, Vec<(String, String)>)> {
+    let sent = receipts.gateway_sent_via(name, is_first);
+    explain_sent(gateway, client, sent).await
 }
 
 async fn explain_sent<'a>(
@@ -341,6 +414,18 @@ pub async fn check(
     at_rest: &[(&str, &[Sample])],
     mark_metrics: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
 ) -> (Option<Trace>, Vec<String>) {
+    check_with_stopped(cell, receipts, &[], bed, client, at_rest, mark_metrics).await
+}
+
+pub(crate) async fn check_with_stopped(
+    cell: &Loaded,
+    receipts: &Receipts,
+    stopped: &[StoppedGateway],
+    bed: &Bed,
+    client: &Client,
+    at_rest: &[(&str, &[Sample])],
+    mark_metrics: &BTreeMap<String, BTreeMap<String, Vec<Sample>>>,
+) -> (Option<Trace>, Vec<String>) {
     let under_controller = cell.cell.states_controller();
     let sample = cell.final_spec().and_then(spec_explain_sample);
     if !under_controller && sample.is_none() {
@@ -359,7 +444,17 @@ pub async fn check(
     let bed_names = bed.gateway_names();
     for (index, &(name, page)) in at_rest.iter().enumerate() {
         let is_first = index == 0;
-        let mut gw_trace = Trace::from_metrics(page);
+        let prior: Vec<_> = stopped.iter().filter(|sg| sg.name == name).collect();
+        let all = prior.iter().flat_map(|sg| &sg.page).chain(page);
+        let mut gw_trace = Trace::from_metrics(all);
+        for sg in &prior {
+            gw_trace
+                .explained_locally
+                .extend(sg.explained.locally.iter().cloned());
+            gw_trace
+                .explained_ambiguous
+                .extend(sg.explained.ambiguous.iter().cloned());
+        }
         let mut local_hits = Vec::new();
         if sample.is_some() {
             let target = if bed_names.is_empty() {
@@ -372,8 +467,8 @@ pub async fn check(
                     let sent = receipts.gateway_sent_via(name, is_first);
                     match explain_sent(url, client, sent).await {
                         Ok((explained, hits)) => {
-                            gw_trace.explained_locally = explained.locally;
-                            gw_trace.explained_ambiguous = explained.ambiguous;
+                            gw_trace.explained_locally.extend(explained.locally);
+                            gw_trace.explained_ambiguous.extend(explained.ambiguous);
                             local_hits = hits;
                         }
                         Err(error) => {
@@ -397,25 +492,48 @@ pub async fn check(
             }
         }
         if under_controller {
-            let expected = &cell.cell.expect;
-            let unstated: Vec<Sample> = page
-                .iter()
-                .filter_map(|s| unstated_sample(&cell.cell, mark_metrics, name, is_first, s))
-                .collect();
+            let script = &cell.cell.script;
+            let (bounds, surv_life) = gateway_life_bounds(script, name, &prior);
+            let mut unstated = Vec::new();
+            for (sg, &life) in prior.iter().zip(&bounds) {
+                for s in &sg.page {
+                    if let Some(u) =
+                        unstated_sample_for_life(&cell.cell, mark_metrics, name, is_first, s, life)
+                    {
+                        unstated.push(u);
+                    }
+                }
+            }
+            for s in page {
+                if let Some(u) =
+                    unstated_sample_for_life(&cell.cell, mark_metrics, name, is_first, s, surv_life)
+                {
+                    unstated.push(u);
+                }
+            }
             let mut rest = Trace::from_metrics(&unstated);
             rest.explained_ambiguous
                 .clone_from(&gw_trace.explained_ambiguous);
-            let script = &cell.cell.script;
-            let spans: Vec<_> = read_on(expected, name, is_first)
-                .filter(|m| m.name == PLACED_WITHOUT_CONTROLLER)
-                .filter_map(|m| metric_span(script, m, true))
-                .collect();
-            for (id, send) in &local_hits {
-                let pos = step_pos(script, |st| matches!(st, Step::Send(x) if x.name == *send));
-                if !pos.is_some_and(|p| spans.iter().any(|&(lo, hi)| lo < p && p < hi)) {
-                    rest.explained_locally.insert(id.clone());
+            let check_hits = |hits: &[(String, String)],
+                              life: (usize, usize, bool),
+                              out: &mut BTreeSet<String>| {
+                let spans = positive_spans_for_life(&cell.cell, name, is_first, life);
+                for (id, send) in hits {
+                    let pos = step_pos(script, |st| matches!(st, Step::Send(x) if x.name == *send));
+                    if !pos.is_some_and(|p| spans.iter().any(|&(lo, hi)| lo < p && p < hi)) {
+                        out.insert(id.clone());
+                    }
+                }
+            };
+            for (sg, &life) in prior.iter().zip(&bounds) {
+                check_hits(&sg.local_hits, life, &mut rest.explained_locally);
+                for id in &sg.explained.locally {
+                    if !sg.local_hits.iter().any(|(hit_id, _)| hit_id == id) {
+                        rest.explained_locally.insert(id.clone());
+                    }
                 }
             }
+            check_hits(&local_hits, surv_life, &mut rest.explained_locally);
             for finding in check_controller(&rest) {
                 findings.push(label(name, finding));
             }
