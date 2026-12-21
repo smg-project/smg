@@ -57,7 +57,7 @@ fn gradient_rgb(w: u32, h: u32, seed: usize) -> DynamicImage {
 #[test]
 fn qwen_sub_floor_band_reuses_kept_pool_class_without_per_request_allocation() {
     let _guard = POOL_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
-    let _ = configure_parallelism(Parallelism::Inline);
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
     let processor = Qwen2VLProcessor::new();
     let image = gradient_rgb(256, 256, 3);
 
@@ -78,7 +78,15 @@ fn qwen_sub_floor_band_reuses_kept_pool_class_without_per_request_allocation() {
     let _ = drain_pool();
     let expected_len = run_once();
     let held_after_1 = drain_pool();
-    assert!(held_after_1 > 0, "first warm request must populate pool");
+    let expected_held = if cfg!(target_arch = "x86_64") {
+        buffer_pool::allocation_capacity(expected_len) + 2 * buffer_pool::SMALLEST
+    } else {
+        buffer_pool::allocation_capacity(expected_len)
+    };
+    assert_eq!(
+        held_after_1, expected_held,
+        "qwen 256x256 pool retention after 1 request must match wire + resized + band classes"
+    );
 
     // Re-warm once so both the 256 KiB band and output buffers are idle in the pool.
     assert_eq!(run_once(), expected_len);
@@ -120,7 +128,7 @@ fn qwen_sub_floor_band_reuses_kept_pool_class_without_per_request_allocation() {
 #[test]
 fn llama4_pooled_band_stays_level_across_200_requests_with_zero_large_allocs() {
     let _guard = POOL_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
-    let _ = configure_parallelism(Parallelism::Inline);
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
     let processor = Llama4VisionProcessor::default();
     let image = gradient_rgb(640, 480, 9);
 
@@ -141,7 +149,21 @@ fn llama4_pooled_band_stays_level_across_200_requests_with_zero_large_allocs() {
     let _ = drain_pool();
     let expected_len = run_once();
     let held_after_1 = drain_pool();
-    assert!(held_after_1 > 0);
+    let wire_cap = buffer_pool::allocation_capacity(expected_len);
+    let tile_cap = buffer_pool::allocation_capacity(336 * 336 * 3);
+    if cfg!(target_arch = "x86_64") {
+        let expected_held = wire_cap + 2 * tile_cap;
+        assert_eq!(
+            held_after_1, expected_held,
+            "llama4 640x480 pool retention after 1 request must match wire + global/tile + band classes"
+        );
+    } else {
+        assert_eq!(
+            held_after_1,
+            wire_cap + tile_cap,
+            "non-x86 llama4 640x480 pool retention after 1 request must match wire + tile class"
+        );
+    }
 
     assert_eq!(run_once(), expected_len);
     let (warm_len, count) = counted(run_once);
@@ -149,12 +171,17 @@ fn llama4_pooled_band_stays_level_across_200_requests_with_zero_large_allocs() {
     if cfg!(target_arch = "x86_64") {
         assert_eq!(
             count.large, 0,
-            "warm llama4 1k banded resize must allocate no large buffer: {count:?}"
+            "warm llama4 640x480 banded resize must allocate no large buffer: {count:?}"
+        );
+        assert!(
+            count.bytes < 64 * 1024,
+            "warm llama4 640x480 banded resize allocated {} B: {count:?}",
+            count.bytes
         );
     } else {
         assert!(
             count.large <= 2 && count.bytes < 1024 * 1024,
-            "non-x86 llama4 torch_resample stays within two exact-length resize buffers: {count:?}"
+            "non-x86 llama4 640x480 torch_resample stays within two exact-length resize buffers: {count:?}"
         );
     }
 
