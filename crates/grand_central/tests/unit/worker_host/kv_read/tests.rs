@@ -1018,8 +1018,8 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
     assert!(kept.is_empty());
     assert_eq!(
         tick,
-        2 + 2 * 16,
-        "both shards read once, then after each of 16 passes"
+        2 + 2 * 15,
+        "both shards read once, then after passes 1..15 (pass 16 returns)"
     );
 
     let mut handoff_calls = 0usize;
@@ -1104,7 +1104,10 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
         &mut kept,
     );
     assert_eq!(kept, [(0, 2)]);
-    assert_eq!(partial_calls, 6);
+    assert_eq!(
+        partial_calls, 4,
+        "pass 2 is a full-cap full-depth hit and skips the post-pass gen check"
+    );
 
     // Retry from the `active == 0` empty-index path.
     let empty_index = ShardedChainIndex::new(2, 128);
@@ -1189,4 +1192,211 @@ fn deepest_sharded_retries_negative_probe_when_generation_changes() {
     );
     assert_eq!(kept, [(128, 2)]);
     assert_eq!(capped_calls, 6);
+}
+
+#[test]
+fn first_stores_after_clear_never_select_shallower_prefix() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    use smg_worker::kv_events::port::BatchFacts;
+
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let bed = Bed::new();
+    let rows: Vec<_> = (0..9usize)
+        .map(|at| bed.row(&format!("http://f{at}:8000"), MODEL))
+        .collect();
+    let index = bed.index();
+    let n0 = index.worker_number("http://f0:8000").expect("shard 0");
+    let n8 = index.worker_number("http://f8:8000").expect("shard 1");
+    assert!(n0 < 128 && (128..256).contains(&n8));
+
+    let clear_lane = |row: WorkerId, seq: u64| {
+        let facts = BatchFacts {
+            sequence: seq,
+            ..BatchFacts::default()
+        };
+        let outcome = bed.tables.admit_through(row, 0, facts, &mut |lane| {
+            let mut map = std::mem::take(lane.map());
+            lane.cleared(&mut map);
+            *lane.map() = map;
+        });
+        assert_eq!(outcome, BatchOutcome::Applied);
+    };
+
+    // Prime and clear both lanes so both remain in the cached eligibility mask while empty.
+    assert_eq!(
+        stored_chain(&bed.tables, rows[0], 1, &[11, 22]),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        stored_chain(&bed.tables, rows[8], 1, &[11]),
+        BatchOutcome::Applied
+    );
+    clear_lane(rows[8], 2);
+    clear_lane(rows[0], 2);
+    assert!(!index.holds_a_block());
+
+    let mut both = vec![0u64; (n8 as usize + 1).div_ceil(64)];
+    both[n0 as usize / 64] |= 1u64 << (n0 % 64);
+    both[n8 as usize / 64] |= 1u64 << (n8 % 64);
+
+    let started = Barrier::new(2);
+    let done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let (mut seq0, mut seq8) = (2u64, 2u64);
+    std::thread::scope(|scope| {
+        let _stop = Stop(&done);
+        scope.spawn(|| {
+            started.wait();
+            let mut kept = Vec::new();
+            loop {
+                index.deepest_into(&[11, 22], 4, &both, 1, &mut |_| 0, &mut kept);
+                assert!(
+                    kept.is_empty() || kept == [(n0, 2)],
+                    "first stores after clear exposed shallower prefix: {kept:?}"
+                );
+                reads.fetch_add(1, Ordering::Relaxed);
+                if done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        started.wait();
+        for _ in 0..500 {
+            // Invariant at every instant: either empty or n0 holds depth 2 (never n8 alone at 1).
+            seq0 += 1;
+            assert_eq!(
+                stored_chain(&bed.tables, rows[0], seq0, &[11, 22]),
+                BatchOutcome::Applied
+            );
+            seq8 += 1;
+            assert_eq!(
+                stored_chain(&bed.tables, rows[8], seq8, &[11]),
+                BatchOutcome::Applied
+            );
+            seq8 += 1;
+            clear_lane(rows[8], seq8);
+            seq0 += 1;
+            clear_lane(rows[0], seq0);
+        }
+    });
+    assert!(reads.load(Ordering::Relaxed) > 0);
+}
+
+#[test]
+fn discarded_passes_do_not_consume_rng_and_hits_bound_retries() {
+    use kv_index::{
+        ChainBlockMap, ContentHash, GroupViews, SequenceHash, ShardedChainIndex, StoredBlock,
+    };
+
+    let index = ShardedChainIndex::new(2, 128);
+    let w0 = index.intern_worker_in(0, "w0").expect("w0");
+    let w1 = index.intern_worker_in(1, "w1").expect("w1");
+    let (mut m0, mut m1) = (ChainBlockMap::new(), ChainBlockMap::new());
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    };
+    index
+        .apply_stored(w0, &[blk(11), blk(22)], None, &mut m0)
+        .expect("w0");
+    index
+        .apply_stored(w1, &[blk(11), blk(22)], None, &mut m1)
+        .expect("w1");
+
+    let both = [1u64, 0, 1u64, 0];
+    let mut kept = Vec::new();
+    let empty_groups = GroupViews::new();
+    let non_empty_groups = GroupViews::new();
+    let _ = non_empty_groups.get_or_create(9);
+
+    // Partial hit (&[11, 22, 33], depth 2 < 3) with two tied holders and cap 1:
+    // a retry on pass 1 must not consume the RNG stream before pass 2 is accepted.
+    for groups in [&empty_groups, &non_empty_groups] {
+        let mut stable_draws = 0u32;
+        let mut seq = [0u32, 1].into_iter();
+        overlap::deepest_sharded_within_groups(
+            &index,
+            2,
+            groups,
+            |_| 0,
+            &[11, 22, 33],
+            4,
+            &both,
+            1,
+            &mut |n| {
+                assert_eq!(n, 2);
+                stable_draws += 1;
+                seq.next().expect("draw")
+            },
+            &mut kept,
+        );
+        let expected = kept.clone();
+        assert_eq!(stable_draws, 1);
+
+        let mut retried_draws = 0u32;
+        let mut tick = 0u64;
+        let mut seq = [0u32, 1].into_iter();
+        overlap::deepest_sharded_within_groups(
+            &index,
+            2,
+            groups,
+            |_| {
+                tick += 1;
+                tick
+            },
+            &[11, 22, 33],
+            4,
+            &both,
+            1,
+            &mut |n| {
+                assert_eq!(n, 2);
+                retried_draws += 1;
+                seq.next().expect("draw")
+            },
+            &mut kept,
+        );
+        assert_eq!(retried_draws, 1, "discarded pass must not consume RNG");
+        assert_eq!(kept, expected, "seeded pick matches no-retry replay");
+        assert_eq!(
+            tick, 4,
+            "partial hit reads gens before pass 1 and after pass 1, then caps at 2 passes"
+        );
+
+        // Full-cap full-depth hit (&[11, 22], depth 2 == hashes.len(), cap 1) skips post-pass gens.
+        let mut full_calls = 0u64;
+        let mut full_draws = 0u32;
+        let mut seq = [0u32, 1].into_iter();
+        overlap::deepest_sharded_within_groups(
+            &index,
+            2,
+            groups,
+            |_| {
+                full_calls += 1;
+                full_calls
+            },
+            &[11, 22],
+            4,
+            &both,
+            1,
+            &mut |n| {
+                assert_eq!(n, 2);
+                full_draws += 1;
+                seq.next().expect("draw")
+            },
+            &mut kept,
+        );
+        assert_eq!(full_calls, 2, "full hit skips post-pass gen check");
+        assert_eq!(full_draws, 1);
+        assert_eq!(kept, expected);
+    }
 }

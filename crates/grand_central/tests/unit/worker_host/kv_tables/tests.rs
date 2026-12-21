@@ -1861,8 +1861,6 @@ fn pick_shard_follows_band_and_least_loaded_order() {
 
 #[test]
 fn dense_sharded_tracks_nonempty_and_shard_gens() {
-    use std::sync::atomic::Ordering;
-
     let sharded = super::Index::new().chain;
     let w0 = sharded.intern_worker("w0").expect("w0");
     let mut map = ChainBlockMap::new();
@@ -1888,43 +1886,46 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
         .apply_stored(w0, &[blk(1)], None, &mut map)
         .expect("first store");
     assert!(!sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 0);
+    assert_eq!(sharded.shard_gen(0), 2, "first store advances shard_gen");
 
     sharded
         .apply_stored(w0, &[blk(2)], None, &mut map)
         .expect("second store");
-    assert_eq!(sharded.shard_gen(0), 2);
+    assert_eq!(sharded.shard_gen(0), 4);
+
+    // Ignored removal on a populated lane leaves shard_gen unchanged.
+    sharded.apply_removed(w0, &[SequenceHash(999)], &mut map);
+    assert_eq!(sharded.shard_gen(0), 4);
 
     sharded.apply_removed(w0, &[SequenceHash(2)], &mut map);
     assert!(!sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 4);
+    assert_eq!(sharded.shard_gen(0), 6);
 
     sharded.apply_cleared(w0, &mut map);
     assert!(sharded.is_empty());
-    assert_eq!(sharded.shard_gen(0), 6);
+    assert_eq!(sharded.shard_gen(0), 8);
     assert_eq!(sharded.shard_gen(1), 0);
 
     let refused = sharded.apply_stored(w0, &[blk(3)], Some(SequenceHash(7)), &mut map);
     assert!(matches!(refused, Err(ApplyError::WorkerNotTracked)));
     assert!(sharded.is_empty());
-    assert_eq!(sharded.counts.load(Ordering::Acquire), 0);
+    assert_eq!(sharded.shard_gen(0), 8);
 
-    sharded.track_blocks(w0, true, |_| assert!(sharded.is_empty()));
-    assert!(sharded.is_empty());
-    assert_eq!(sharded.counts.load(Ordering::Acquire), 0);
-
-    sharded.track_blocks(w0, true, |id| {
-        assert!(sharded.is_empty(), "empty until a block is credited");
+    let id0 = super::to_sharded(w0).expect("sharded id");
+    sharded.bump_gen(id0, || {
+        assert!(sharded.is_empty(), "empty until a block is linked");
+        assert_eq!(sharded.shard_gen(0), 9);
         sharded
             .index
-            .apply_stored(id, &[blk(6)], None, &mut map)
+            .apply_stored(id0, &[blk(6)], None, &mut map)
             .expect("credit inside op");
-        assert!(!sharded.is_empty(), "nonempty once credited");
+        assert!(!sharded.is_empty(), "nonempty once linked");
     });
     assert!(!sharded.is_empty());
-    assert_eq!(sharded.counts.load(Ordering::Acquire), super::NONEMPTY);
+    assert_eq!(sharded.shard_gen(0), 10);
     sharded.apply_cleared(w0, &mut map);
     assert!(sharded.is_empty());
+    assert_eq!(sharded.shard_gen(0), 12);
 
     let mut w8 = 0;
     for at in 1..=8 {
@@ -1938,8 +1939,9 @@ fn dense_sharded_tracks_nonempty_and_shard_gens() {
             .expect("shard 1 store");
     }
     let (g0, g1) = (sharded.shard_gen(0), sharded.shard_gen(1));
-    assert_eq!(g1, 2, "a holder's store bumps its own shard twice");
-    sharded.track_blocks(w8, false, |_| assert_eq!(sharded.shard_gen(1), g1 + 1));
+    assert_eq!(g1, 4, "first and second stores each bump shard 1 twice");
+    let id8 = super::to_sharded(w8).expect("sharded id");
+    sharded.bump_gen(id8, || assert_eq!(sharded.shard_gen(1), g1 + 1));
     assert_eq!(sharded.shard_gen(1), g1 + 2);
     assert_eq!(sharded.shard_gen(0), g0);
 }

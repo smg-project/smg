@@ -186,9 +186,12 @@ impl Cut {
     #[inline]
     fn add(&mut self, worker: u32) {
         let (i, bit) = (worker as usize / 64, 1u64 << (worker % 64));
+        if self.mask & (1u16 << i) == 0 {
+            self.words[i] = 0;
+            self.mask |= 1u16 << i;
+        }
         self.count += u32::from(self.words[i] & bit == 0);
         self.words[i] |= bit;
-        self.mask |= 1u16 << i;
     }
 
     #[inline]
@@ -199,7 +202,7 @@ impl Cut {
             kept.push((w, d));
             if kept.len() == cap {
                 let min = kept.iter().map(|&(_, d)| d).min().unwrap_or(0);
-                (self.words, self.mask, self.count, self.depth) = ([0; 16], 0, 0, min);
+                (self.mask, self.count, self.depth) = (0, 0, min);
                 kept.retain(|&(id, d)| {
                     if d == min {
                         self.add(id);
@@ -273,7 +276,7 @@ pub(crate) fn deepest_sharded_within_groups(
     kept: &mut Vec<(u32, u32)>,
 ) {
     debug_assert!(words_per_shard > 0 && index.shards() <= 64);
-    let (mut within_mask, mut gens, limit) = (0u64, [0u64; 64], index.shards().min(64));
+    let (mut within_mask, limit) = (0u64, index.shards().min(64));
     for (s, c) in within.chunks(words_per_shard).take(limit).enumerate() {
         within_mask |= u64::from(c.iter().any(|&w| w != 0)) << s;
     }
@@ -282,49 +285,33 @@ pub(crate) fn deepest_sharded_within_groups(
         return;
     }
     let multi = !within_mask.is_power_of_two();
+    if !multi && groups.is_empty() {
+        let s = within_mask.trailing_zeros() as usize;
+        let base = s * words_per_shard;
+        let slice = &within[base..(base + words_per_shard).min(within.len())];
+        let shard = index.shard(s);
+        shard.deepest_into(hashes, |h| *h, slice, cap, below, kept);
+        kept.iter_mut().for_each(|(w, _)| *w += (base * 64) as u32);
+        return;
+    }
+    let full = u32::try_from(hashes.len()).unwrap_or(u32::MAX);
+    let use_top = groups.is_empty() && within.len() <= 16;
+    let mut gens = [0u64; 64];
     if multi {
         load_gens(&mut gens, within_mask, &mut shard_gen);
     }
-    let mut pass = |active: u64, kept: &mut Vec<(u32, u32)>| {
-        if groups.is_empty() {
-            let holding = active.is_power_of_two().then_some(1);
-            let holding = holding.unwrap_or_else(|| index.shards_holding_head(hashes[0]));
-            if holding == 0 {
-                return;
-            }
-            if holding == 1 {
-                let (mut mask, mut found, mut probe) = (active, false, Vec::new());
-                while mask != 0 {
-                    let s = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let base = s * words_per_shard;
-                    let slice = &within[base..(base + words_per_shard).min(within.len())];
-                    let (dst, want) = if found {
-                        (&mut probe, 1)
-                    } else {
-                        (&mut *kept, cap)
-                    };
-                    let shard = index.shard(s);
-                    shard.deepest_into(hashes, |h| *h, slice, want, &mut *below, dst);
-                    if !probe.is_empty() {
-                        break;
-                    }
-                    if !found && !kept.is_empty() {
-                        kept.iter_mut().for_each(|(w, _)| *w += (base * 64) as u32);
-                        found = true;
-                    }
-                }
-                if probe.is_empty() {
-                    return;
-                }
-            }
-        }
-        let use_top = groups.is_empty() && within.len() <= 16;
-        let (mut cut, mut mask) = (Cut::default(), active);
+    let (mut cut, mut hit_passes) = (Cut::default(), 0usize);
+    for attempt in 0..16usize {
         kept.clear();
+        (cut.depth, cut.count, cut.mask) = (0, 0, 0);
+        let mut mask = within_mask;
         while mask != 0 {
             let s = mask.trailing_zeros() as usize;
             mask &= mask - 1;
+            let shard = index.shard(s);
+            if shard.is_empty() {
+                continue;
+            }
             let base = s * words_per_shard;
             let slice = &within[base..(base + words_per_shard).min(within.len())];
             let off = (base * 64) as u32;
@@ -333,29 +320,32 @@ pub(crate) fn deepest_sharded_within_groups(
                     cut.record(use_top, kept, cap, off + local, d);
                 }
             };
-            index.shard(s).score_into(hashes, |h| *h, false, &mut hit);
+            shard.score_into(hashes, |h| *h, false, &mut hit);
         }
-        if use_top {
-            cut.finish(kept, cap, below);
+        if !use_top && !groups.is_empty() {
+            let g = Some(groups);
+            keep_within_groups(g, hashes, block_size, usize::MAX, &mut |_| 0, kept);
+        }
+        let has_hit = !kept.is_empty() || cut.count != 0;
+        hit_passes += usize::from(has_hit);
+        let full_hit = if use_top {
+            cut.depth >= full && kept.len() + cut.count as usize >= cap
         } else {
-            let g = (!groups.is_empty()).then_some(groups);
-            keep_within_groups(g, hashes, block_size, cap, below, kept);
+            kept.iter().filter(|&&(_, d)| d >= full).count() >= cap
+        };
+        if !multi
+            || full_hit
+            || (has_hit && hit_passes >= 2)
+            || attempt == 15
+            || !load_gens(&mut gens, within_mask, &mut shard_gen)
+        {
+            break;
         }
-    };
-    for _ in 0..16 {
-        let (mut active, mut mask) = (0u64, within_mask);
-        while mask != 0 {
-            let s = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            active |= u64::from(!index.shard(s).is_empty()) << s;
-        }
-        kept.clear();
-        if active != 0 {
-            pass(active, kept);
-        }
-        if !multi || !load_gens(&mut gens, within_mask, &mut shard_gen) {
-            return;
-        }
+    }
+    if use_top {
+        cut.finish(kept, cap, below);
+    } else {
+        keep_deepest(kept, cap, below);
     }
 }
 

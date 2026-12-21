@@ -212,6 +212,7 @@ pub struct ChainIndex {
     child_key_xor: u64,
     /// Bit `i` is updated only on root shard `i`'s empty/non-empty transitions, under its lock.
     root_nonempty: AtomicU64,
+    shared_nonempty: Option<Arc<AtomicUsize>>,
 }
 
 impl Default for ChainIndex {
@@ -360,6 +361,14 @@ impl ChainIndex {
 
     /// An index for up to `max_workers` interned workers (at most 1024).
     pub fn with_max_workers(max_workers: usize) -> Self {
+        Self::build(max_workers, None)
+    }
+
+    pub(crate) fn with_shared_nonempty(max_workers: usize, shared: Arc<AtomicUsize>) -> Self {
+        Self::build(max_workers, Some(shared))
+    }
+
+    fn build(max_workers: usize, shared_nonempty: Option<Arc<AtomicUsize>>) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
@@ -408,6 +417,7 @@ impl ChainIndex {
             runs_died: AtomicUsize::new(0),
             child_key_xor: child_keys.hash_one(0u64),
             root_nonempty: AtomicU64::new(0),
+            shared_nonempty,
         }
     }
 
@@ -711,6 +721,9 @@ impl ChainIndex {
                 if is_root(run_id) {
                     self.root_nonempty
                         .fetch_or(1u64 << run_id, Ordering::Release);
+                    if let Some(shared) = &self.shared_nonempty {
+                        shared.fetch_add(1, Ordering::Release);
+                    }
                 }
                 run.end_update();
                 return Ok(None);
@@ -753,6 +766,9 @@ impl ChainIndex {
                 if is_root(run_id) {
                     self.root_nonempty
                         .fetch_and(!(1u64 << run_id), Ordering::Release);
+                    if let Some(shared) = &self.shared_nonempty {
+                        shared.fetch_sub(1, Ordering::Release);
+                    }
                 }
                 run.end_update();
                 self.arena.free_table(table);

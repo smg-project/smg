@@ -22,7 +22,10 @@
 
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use crate::{
@@ -39,6 +42,7 @@ const LOCAL_MASK: u32 = (1 << SHARD_SHIFT) - 1;
 /// A chain index per shard; see the module documentation.
 pub struct ShardedChainIndex {
     shards: Box<[ChainIndex]>,
+    nonempty_roots: Arc<AtomicUsize>,
     next_shard: AtomicUsize,
 }
 
@@ -51,21 +55,19 @@ impl ShardedChainIndex {
             "at most {} shards",
             1 << (32 - SHARD_SHIFT)
         );
+        let nonempty_roots = Arc::new(AtomicUsize::new(0));
         Self {
             shards: (0..shards)
-                .map(|_| ChainIndex::with_max_workers(max_workers))
+                .map(|_| ChainIndex::with_shared_nonempty(max_workers, Arc::clone(&nonempty_roots)))
                 .collect(),
+            nonempty_roots,
             next_shard: AtomicUsize::new(0),
         }
     }
 
     /// `shards` chain indexes with the chain index's default worker slots.
     pub fn with_shards(shards: usize) -> Self {
-        let shards = shards.max(1);
-        Self {
-            shards: (0..shards).map(|_| ChainIndex::new()).collect(),
-            next_shard: AtomicUsize::new(0),
-        }
+        Self::new(shards, 256)
     }
 
     pub fn shards(&self) -> usize {
@@ -183,9 +185,9 @@ impl ShardedChainIndex {
             .worker_block_count(Self::local_id(worker))
     }
 
-    /// Whether no worker of any shard holds a block (O(shards), each under its root's version).
+    /// Whether no worker of any shard holds a block (O(1) shared nonempty-root count).
     pub fn is_empty(&self) -> bool {
-        self.shards.iter().all(ChainIndex::is_empty)
+        self.nonempty_roots.load(Ordering::Acquire) == 0
     }
 
     /// Blocks held across all workers (a block two workers hold counts twice).
