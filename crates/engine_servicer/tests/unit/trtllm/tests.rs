@@ -1340,3 +1340,83 @@ async fn a_leftover_handshake_endpoint_does_not_fail_the_link() {
         "the handshake endpoint file outlived stop"
     );
 }
+
+#[tokio::test]
+async fn pushed_load_age_tracks_staleness_and_idle_stays_fresh() {
+    let mut h = harness(model_info()).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let cold = kv_events::LoadSource::load(&source, Some(0)).expect("cold placeholder");
+    assert_eq!(
+        (cold.running_requests, cold.age_ms, cold.dp_rank_count),
+        (0, 0, Some(0))
+    );
+
+    let mut stream = h
+        .client
+        .generate(generate_request("trt-age", true))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let cold_pending = kv_events::LoadSource::load(&source, Some(0)).expect("cold pending");
+    assert_eq!(
+        (cold_pending.age_ms, cold_pending.dp_rank_count),
+        (0, Some(0))
+    );
+    assert!(cold_pending.waiting_uncached_tokens.unwrap_or(0) > 0);
+
+    let before_busy = Instant::now();
+    send(
+        &mut h.engine_out,
+        &batch("trt-age", vec![10], 1, None, None),
+    )
+    .await;
+    stream.message().bounded().await.unwrap().unwrap();
+    let fresh_busy = kv_events::LoadSource::load(&source, Some(0)).expect("fresh busy");
+    assert_eq!(fresh_busy.running_requests, 1);
+    let ceiling = u32::try_from(before_busy.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        fresh_busy.age_ms <= ceiling,
+        "fresh batch must reset age: got {} > {ceiling}",
+        fresh_busy.age_ms
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stale_busy = kv_events::LoadSource::load(&source, Some(0)).expect("stale busy");
+    assert!(
+        stale_busy.age_ms >= 100,
+        "cached busy TRT-LLM snapshot must age between batches: {stale_busy:?}"
+    );
+
+    send(
+        &mut h.engine_out,
+        &batch("trt-age", vec![11], 2, Some("stop"), None),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let idle = kv_events::LoadSource::load(&source, Some(0)).expect("confirmed idle");
+    assert_eq!(
+        (idle.running_requests, idle.age_ms),
+        (0, 0),
+        "confirmed idle TRT-LLM rank must stay fresh: {idle:?}"
+    );
+
+    let _wave2 = h
+        .client
+        .generate(generate_request("trt-age-2", true))
+        .await
+        .expect("wave 2")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let post_idle = kv_events::LoadSource::load(&source, Some(0)).expect("wave 2 cached idle");
+    assert_eq!(post_idle.running_requests, 0);
+    assert!(
+        post_idle.age_ms >= 100,
+        "cached running=0 snapshot during wave 2 must report real age: {post_idle:?}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}

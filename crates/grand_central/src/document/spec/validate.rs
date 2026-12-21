@@ -1738,11 +1738,6 @@ impl PolicySpec {
             let share = load_limits::HostShare::of(catalog.reads_share(), catalog.states_hosts());
             load_limits::admitted_of(self, &signal_columns, sent, share, &mut deferred)?
         };
-        #[cfg(feature = "in-process")]
-        if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {
-            needs.loads |= loads;
-            needs.prompt_size |= sizes;
-        }
         let mut bindings = Vec::with_capacity(self.bindings.len());
         let mut live_profiles = BTreeSet::new();
         if has_shadows {
@@ -1868,15 +1863,11 @@ impl PolicySpec {
         needs.headers |= !self.view.headers.is_empty();
         let mut engine = Engine::built(build, bindings, self.generation, needs);
         #[cfg(feature = "in-process")]
-        if let Some(admitted) = admitted {
-            engine.admit(admitted);
-        }
-        #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());
             let states = states || !self.view.priority.is_default();
             let matched = |binding: &BindingSpec| binding.matcher.priority.is_some();
-            let holds = engine.admitted().is_some_and(|on| {
+            let holds = admitted.as_ref().is_some_and(|on| {
                 on.queues_requests()
                     || (on.has_load_limits()
                         && (uses_added_stage(&self.profiles) || catalog.asks_controller()))
@@ -1915,6 +1906,10 @@ impl PolicySpec {
         engine.rows_apart(&apart);
         if matches_requests {
             engine.match_requests(asked);
+        }
+        #[cfg(feature = "in-process")]
+        if let Some(admitted) = admitted {
+            engine.admit(admitted);
         }
         #[cfg(feature = "in-process")]
         {

@@ -24,7 +24,6 @@ use crate::engine::{
     },
     records::with_shadow::Lends,
     view::{Constraints, RequestFacts, SessionCountedUnder},
-    TokenKey,
 };
 
 #[inline]
@@ -40,7 +39,7 @@ pub(super) fn decide<'p>(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -493,7 +492,7 @@ pub(super) fn decided_unfiled<'p>(
         Option<Room<'_, '_>>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -541,7 +540,7 @@ pub(super) fn decided_keeping<'p>(
         Option<Room<'_, '_>>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -611,7 +610,7 @@ fn decided_booked<'p>(
         Lends<'_>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -669,7 +668,7 @@ fn decided_settling<'p>(
         Lends<'_>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -746,7 +745,7 @@ fn decided_sizing<'p>(
         Lends<'_>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -859,7 +858,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
