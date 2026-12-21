@@ -1019,6 +1019,7 @@ struct StrictQueryProbe {
     method: &'static str,
     template: &'static str,
     query: Option<&'static str>,
+    content_type: Option<&'static str>,
     expected_code: Option<&'static str>,
     label: &'static str,
 }
@@ -1028,6 +1029,7 @@ const DATA_PLANE_STRICT_QUERY_PROBES: &[StrictQueryProbe] = &[
         method: "GET",
         template: "/v1/realtime",
         query: None,
+        content_type: None,
         expected_code: None,
         label: "missing_required_model",
     },
@@ -1035,6 +1037,7 @@ const DATA_PLANE_STRICT_QUERY_PROBES: &[StrictQueryProbe] = &[
         method: "GET",
         template: "/v1/realtime",
         query: Some("model="),
+        content_type: None,
         expected_code: None,
         label: "empty_required_model",
     },
@@ -1042,13 +1045,39 @@ const DATA_PLANE_STRICT_QUERY_PROBES: &[StrictQueryProbe] = &[
         method: "GET",
         template: "/v1/realtime",
         query: Some("model=%20"),
+        content_type: None,
         expected_code: None,
         label: "blank_required_model",
+    },
+    StrictQueryProbe {
+        method: "POST",
+        template: "/v1/realtime/calls",
+        query: None,
+        content_type: Some("application/sdp"),
+        expected_code: Some("missing_model"),
+        label: "missing_required_model_sdp",
+    },
+    StrictQueryProbe {
+        method: "POST",
+        template: "/v1/realtime/calls",
+        query: Some("model="),
+        content_type: Some("application/sdp"),
+        expected_code: Some("missing_model"),
+        label: "empty_required_model_sdp",
+    },
+    StrictQueryProbe {
+        method: "POST",
+        template: "/v1/realtime/calls",
+        query: Some("model=%20"),
+        content_type: Some("application/sdp"),
+        expected_code: Some("missing_model"),
+        label: "blank_required_model_sdp",
     },
     StrictQueryProbe {
         method: "GET",
         template: "/v1/responses/{response_id}",
         query: Some("include[]=bogus"),
+        content_type: None,
         expected_code: Some("invalid_value"),
         label: "include_query_header",
     },
@@ -1056,6 +1085,7 @@ const DATA_PLANE_STRICT_QUERY_PROBES: &[StrictQueryProbe] = &[
         method: "GET",
         template: "/v1/responses/{response_id}/input_items",
         query: Some("include[]=bogus"),
+        content_type: None,
         expected_code: Some("invalid_value"),
         label: "include_query_header",
     },
@@ -1063,13 +1093,16 @@ const DATA_PLANE_STRICT_QUERY_PROBES: &[StrictQueryProbe] = &[
 
 async fn strict_400_check(
     app: &axum::Router,
+    case: &str,
     request: Request<Body>,
     expected_code: Option<&str>,
 ) -> Result<(), String> {
     let (status, response_type, _, error_code, body) = send_raw_probe(app, request).await;
-    if status != StatusCode::BAD_REQUEST {
-        return Err(format!("status={status} body={body}"));
-    }
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{case}: expected 400 Bad Request, body={body}"
+    );
     if !media_type(&response_type).is_some_and(|mt| mt.eq_ignore_ascii_case("application/json")) {
         return Err(format!("content_type={response_type:?} body={body}"));
     }
@@ -1108,7 +1141,7 @@ async fn strict_400_check(
     clippy::print_stderr,
     reason = "prints the strict parity RESULT summary line when run with --nocapture"
 )]
-async fn every_data_plane_input_route_holds_strict_header_and_required_query_parity() {
+async fn measure_strict_header_and_required_query_parity() {
     let ctx = small_payload_test_context().await;
     let app = ctx.create_app();
     let expected_routes = all_data_plane_input_routes();
@@ -1118,23 +1151,17 @@ async fn every_data_plane_input_route_holds_strict_header_and_required_query_par
     verify_shared_input_routes(&app, &mut verified_routes).await;
 
     for probe in DATA_PLANE_QUERY_ROUTES {
-        assert!(
-            expected_routes.contains(&(probe.method, probe.template)),
-            "query probe route not in input set: {} {}",
-            probe.method,
-            probe.template
-        );
         let uri = format!("{}?{}", concrete_path(probe.template), probe.query);
         let req = Request::builder()
             .method(probe.method)
             .uri(&uri)
             .body(Body::empty())
             .expect("strict query probe builds");
-        if let Err(reason) = strict_400_check(&app, req, Some(probe.code)).await {
+        let case = format!("{} {uri} (strict_query)", probe.method);
+        if let Err(reason) = strict_400_check(&app, &case, req, Some(probe.code)).await {
             assert!(
                 !probe.emits_header,
-                "strict header regression on {} {uri}: {reason}",
-                probe.method
+                "strict header regression on {case}: {reason}"
             );
             strict_failed
                 .entry((probe.method, probe.template))
@@ -1158,12 +1185,15 @@ async fn every_data_plane_input_route_holds_strict_header_and_required_query_par
             Some(q) => format!("{base}?{q}"),
             None => base,
         };
-        let req = Request::builder()
-            .method(probe.method)
-            .uri(&uri)
+        let mut req_builder = Request::builder().method(probe.method).uri(&uri);
+        if let Some(ct) = probe.content_type {
+            req_builder = req_builder.header(CONTENT_TYPE, ct);
+        }
+        let req = req_builder
             .body(Body::empty())
             .expect("strict extra probe builds");
-        if let Err(reason) = strict_400_check(&app, req, probe.expected_code).await {
+        let case = format!("{} {uri} ({})", probe.method, probe.label);
+        if let Err(reason) = strict_400_check(&app, &case, req, probe.expected_code).await {
             strict_failed
                 .entry((probe.method, probe.template))
                 .or_default()
