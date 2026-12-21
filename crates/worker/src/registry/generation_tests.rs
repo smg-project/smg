@@ -2257,6 +2257,7 @@ fn multi_card_join_prevents_single_model_fleet_sharing() {
 
 thread_local! {
     static FAULTY_ROUTING_PANIC_ONCE: Cell<bool> = const { Cell::new(false) };
+    static FAULTY_ROUTING_PANICS: Cell<usize> = const { Cell::new(0) };
     static FAULTY_ROUTING_BUILT_WHILE_PANICKING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -2267,6 +2268,11 @@ impl Generation for FaultyRouting {
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         if std::thread::panicking() {
             FAULTY_ROUTING_BUILT_WHILE_PANICKING.set(true);
+        }
+        let remaining = FAULTY_ROUTING_PANICS.get();
+        if remaining > 0 {
+            FAULTY_ROUTING_PANICS.set(remaining - 1);
+            panic!("injected persistent generation build failure");
         }
         assert!(
             !FAULTY_ROUTING_PANIC_ONCE.replace(false),
@@ -2504,20 +2510,21 @@ fn batch_membership_defers_publish_while_unwinding_and_recovers() {
     let registry = WorkerRegistry::<FaultyRouting>::new();
     let w1 = ready_worker("http://batch-unwind-1:8000", "m");
     FAULTY_ROUTING_BUILT_WHILE_PANICKING.set(false);
-    FAULTY_ROUTING_PANIC_ONCE.set(true);
+    FAULTY_ROUTING_PANICS.set(2);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         registry.batch_membership(2, || {
             let _ = registry.register(Arc::clone(&w1));
         });
     }));
     assert!(res.is_err(), "injected panic must unwind batch_membership");
+    assert_eq!(FAULTY_ROUTING_PANICS.get(), 0);
     assert!(
         !FAULTY_ROUTING_BUILT_WHILE_PANICKING.get(),
         "MembershipBatch::drop must not publish generations while unwinding"
     );
     assert!(
         registry.global_generation().members().is_empty(),
-        "fleet publication must be deferred during unwind"
+        "failed recovery publish must stay deferred without aborting"
     );
 
     registry.publish_again();
@@ -2532,4 +2539,123 @@ fn batch_membership_defers_publish_while_unwinding_and_recovers() {
         2,
         "clearing the batch marker on unwind must allow later unbatched publishes"
     );
+}
+
+#[test]
+fn batch_membership_panic_recovers_completed_writes_and_preserves_aliases() {
+    // Part 1: callback panic after a completed registration must publish A, drain its event,
+    // and activate A's alias immediately outside unwinding so a later unbatched B cannot steal it.
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let mut events = registry.subscribe_events();
+    let w_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://batch-alias-a:8000")
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let mut id_a = None;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        registry.batch_membership(2, || {
+            id_a = Some(registry.register(Arc::clone(&w_a)).expect("register A"));
+            panic!("callback failed after A");
+        });
+    }));
+    assert!(res.is_err(), "callback panic must propagate");
+    let id_a = id_a.expect("A registered before panic");
+    assert!(
+        registry
+            .global_generation()
+            .members()
+            .iter()
+            .any(|w| Arc::ptr_eq(w, &w_a)),
+        "completed write A must be published immediately outside unwinding"
+    );
+    assert!(
+        matches!(
+            events.try_recv(),
+            Ok(WorkerEvent::Registered { worker_id, .. }) if worker_id == id_a
+        ),
+        "queued Registered(A) event must drain on recovery publish"
+    );
+    assert_eq!(
+        registry.resolve_model_alias("x").as_deref(),
+        Some("A"),
+        "alias x must resolve to A immediately after recovery publish"
+    );
+
+    let w_b: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://batch-alias-b:8000")
+            .model(ModelCard::new("B").with_alias("x"))
+            .build(),
+    );
+    registry.register(w_b).expect("register B");
+    assert_eq!(
+        registry.resolve_model_alias("x").as_deref(),
+        Some("A"),
+        "unbatched B must not steal alias x from A"
+    );
+
+    // Part 2: persistent G::of panic during both a later write and batch recovery publish must not
+    // abort, must leave A's held alias deferred, and must let A win when unbatched B publishes.
+    let faulty = WorkerRegistry::<FaultyRouting>::new();
+    let mut faulty_events = faulty.subscribe_events();
+    let w_fa: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://batch-fault-a:8000")
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let w_fail = ready_worker("http://batch-fault-fail:8000", "F");
+    let mut id_fa = None;
+    FAULTY_ROUTING_BUILT_WHILE_PANICKING.set(false);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        faulty.batch_membership(3, || {
+            id_fa = Some(
+                faulty
+                    .register(Arc::clone(&w_fa))
+                    .expect("register fault A"),
+            );
+            FAULTY_ROUTING_PANICS.set(2);
+            let _ = faulty.register(Arc::clone(&w_fail));
+        });
+    }));
+    assert!(res.is_err(), "injected G::of panic must propagate");
+    assert_eq!(
+        FAULTY_ROUTING_PANICS.get(),
+        0,
+        "both write G::of and recovery publish G::of must have run and been caught without aborting"
+    );
+    assert!(
+        !FAULTY_ROUTING_BUILT_WHILE_PANICKING.get(),
+        "recovery publish must run outside unwinding"
+    );
+    let id_fa = id_fa.expect("A registered before failing write");
+
+    let w_fb: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://batch-fault-b:8000")
+            .model(ModelCard::new("B").with_alias("x"))
+            .build(),
+    );
+    let id_fb = faulty
+        .register(Arc::clone(&w_fb))
+        .expect("register fault B");
+    assert_eq!(
+        faulty.resolve_model_alias("x").as_deref(),
+        Some("A"),
+        "pending held alias x must stay deferred until publish selects first surviving claimant A"
+    );
+    assert!(
+        matches!(
+            faulty_events.try_recv(),
+            Ok(WorkerEvent::Registered { worker_id, .. }) if worker_id == id_fa
+        ),
+        "queued Registered(A) must drain before Registered(B)"
+    );
+    assert!(
+        matches!(
+            faulty_events.try_recv(),
+            Ok(WorkerEvent::Registered { worker_id, .. }) if worker_id == id_fb
+        ),
+        "Registered(B) must follow Registered(A)"
+    );
+    let fleet = faulty.global_generation();
+    assert_eq!(fleet.members().len(), 3);
 }

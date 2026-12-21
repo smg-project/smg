@@ -79,7 +79,6 @@ pub(crate) struct PdPairIndex {
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
     generation: Arc<RoutingSnapshot>,
-    own_lists: bool,
     published: OnceLock<Published>,
 }
 
@@ -158,14 +157,8 @@ impl PdPairIndex {
             partners,
             refusal,
             generation,
-            own_lists: false,
             published: OnceLock::new(),
         }
-    }
-
-    pub(crate) fn with_own_lists(mut self) -> Self {
-        self.own_lists = true;
-        self
     }
 
     pub(crate) fn generation(&self) -> &RoutingSnapshot {
@@ -179,12 +172,7 @@ impl PdPairIndex {
             let summary = Arc::ptr_eq(self.generation.pool(kind), pool)
                 .then(|| self.generation.pool_summary(kind).cloned())
                 .flatten();
-            let workers = if self.own_lists {
-                Arc::from(&**pool)
-            } else {
-                Arc::clone(pool)
-            };
-            PublishedList::stating_with_summary(workers, stated_facts(pool), summary)
+            PublishedList::stating_with_summary(Arc::clone(pool), stated_facts(pool), summary)
         };
         self.published.get_or_init(|| Published {
             lists: [
@@ -217,7 +205,6 @@ impl PdPairIndex {
             partners: Vec::new(),
             refusal: None,
             generation: Arc::new(RoutingSnapshot::of(Arc::from([]))),
-            own_lists: false,
             published: OnceLock::new(),
         }
     }

@@ -328,6 +328,10 @@ impl FleetUpdate {
     fn batching_here(&self) -> bool {
         self.batch.is_some_and(|id| id == current().id())
     }
+
+    fn defer_alias(&self, alias: &str) -> bool {
+        self.batch.is_some() || self.held_aliases.iter().any(|held| held == alias)
+    }
 }
 
 struct MembershipBatch<'a, G: Generation>(&'a WorkerRegistry<G>);
@@ -2741,7 +2745,13 @@ impl<G: Generation> WorkerRegistry<G> {
         } else {
             None
         };
-        write()
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)) {
+            Ok(out) => out,
+            Err(payload) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(_batch)));
+                std::panic::resume_unwind(payload);
+            }
+        }
     }
 
     fn note_entering(&self, update: &mut FleetUpdate, worker: &dyn Worker, will_publish: bool) {
@@ -2794,10 +2804,7 @@ impl<G: Generation> WorkerRegistry<G> {
             return None;
         }
         let model_id = update.shown.iter().next()?;
-        let sole = self
-            .model_index
-            .get(model_id)
-            .map(|entry| Arc::clone(&entry))?;
+        let sole = Arc::clone(&*self.model_index.get(model_id)?);
         (sole.members().len() == member_count).then_some(sole)
     }
 
@@ -2815,16 +2822,9 @@ impl<G: Generation> WorkerRegistry<G> {
         self.clear_skew_if_empty(&mut update);
         // `shown` is not recomputed here: it may keep a model no worker shows any more but never
         // misses one, since every join adds to it and a card write sets `cards_changed`.
-        let sole = (!update.cards_changed)
+        let sole = (update.changed && !update.cards_changed)
             .then(|| self.sole_model_generation(&update, self.workers.len()))
-            .flatten()
-            .filter(|sole| {
-                update.changed
-                    || Arc::ptr_eq(
-                        sole.members(),
-                        self.global_routing_snapshot.load().members(),
-                    )
-            });
+            .flatten();
         let members = if let Some(sole) = &sole {
             Arc::clone(sole.members())
         } else if update.changed {
@@ -2844,14 +2844,12 @@ impl<G: Generation> WorkerRegistry<G> {
         // Raised before the swap and lowered after, so a reader that loads the fleet and then
         // `model_count` is never told fewer models than the fleet shows.
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
+        let aliases = || self.active_aliases(&update);
         let next = sole
             .as_ref()
-            .and_then(|sole| G::of_single_model_fleet(sole, || self.active_aliases(&update)))
+            .and_then(|sole| G::of_single_model_fleet(sole, aliases))
             .unwrap_or_else(|| {
-                Arc::new(
-                    G::of_fleet(&members, || self.active_aliases(&update))
-                        .unwrap_or_else(|| G::of(members)),
-                )
+                Arc::new(G::of_fleet(&members, aliases).unwrap_or_else(|| G::of(members)))
             });
         let previous = self.global_routing_snapshot.swap(next);
         self.fleet_models.store(models, Ordering::Relaxed);
@@ -3043,7 +3041,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             Entry::Occupied(mut entry) => {
                 if entry.get().self_hosted != self_hosted {
-                    if defer_if_batching && self_hosted && update.batch.is_some() {
+                    if defer_if_batching && self_hosted && update.defer_alias(alias) {
                         update.held_aliases.push(alias.to_owned());
                     } else {
                         self.unpublished_body_edit.store(true, Ordering::SeqCst);
@@ -3052,7 +3050,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
             Entry::Vacant(entry) => {
-                if defer_if_batching && update.batch.is_some() {
+                if defer_if_batching && update.defer_alias(alias) {
                     update.held_aliases.push(alias.to_owned());
                     return;
                 }
@@ -3114,7 +3112,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     next_canonical_id,
                     "Handing model alias to another model that declares it"
                 );
-                let hold_promotion = self_hosted && update.batch.is_some();
+                let hold_promotion = self_hosted && update.defer_alias(alias);
                 self.unpublished_body_edit.store(true, Ordering::SeqCst);
                 entry.insert(ResolvedAlias {
                     canonical_id: Arc::from(next_canonical_id),
