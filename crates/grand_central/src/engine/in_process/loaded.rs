@@ -200,8 +200,14 @@ impl InProcess {
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
         let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
-        if let (Some(records), Some(summary)) = (members.records.get_mut(), lent.cell.summary()) {
-            records.set_summary(summary);
+        if let Some(records) = members.records.get_mut() {
+            if let Some(summary) = lent.cell.summary() {
+                records.set_summary(summary);
+            }
+            let decode_members = lent.cell.decode_members();
+            if decode_members.count() > 0 {
+                records.set_decode_members(decode_members);
+            }
         }
         members
     }

@@ -220,7 +220,10 @@ impl Members {
     fn with_cells(&self, cut: Arc<Cut>) -> ByRole {
         let cells = std::array::from_fn(|at| {
             let whole = |summary: &&Arc<PoolRoutingSummary>| summary.len() == cut.workers[at].len();
-            ListCell::with_summary(self.summaries[at].as_ref().filter(whole).cloned())
+            ListCell::for_published(
+                &cut.workers[at],
+                self.summaries[at].as_ref().filter(whole).cloned(),
+            )
         });
         ByRole { cut, cells }
     }

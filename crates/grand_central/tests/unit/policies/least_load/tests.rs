@@ -416,7 +416,7 @@ fn decode_kv_uses_fleet_aggregate_for_wildcard_placement() {
 
     use smg_worker::{
         load::state::{one_rank_load, LoadSnapshot},
-        runtime::PoolRoutingSummary,
+        runtime::DecodeMembers,
         test_support::worker_with_model_aliases,
         worker::WorkerType,
         UNKNOWN_MODEL_ID,
@@ -424,7 +424,11 @@ fn decode_kv_uses_fleet_aggregate_for_wildcard_placement() {
 
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},
-        engine::records::{DecisionClock, Live, PoolRecords},
+        engine::{
+            in_process::InProcess,
+            records::{DecisionClock, Live, PoolRecords},
+            PublishedList,
+        },
     };
 
     let clock = DecisionClock::new();
@@ -454,8 +458,7 @@ fn decode_kv_uses_fleet_aggregate_for_wildcard_placement() {
     );
     let spec = AppliedSpec::validate(&PolicySpec::preset("least_load").unwrap()).unwrap();
     let mut records = PoolRecords::new(&mixed, &spec, &clock);
-    let summary = PoolRoutingSummary::from_workers(&mixed).expect("basic worker summary");
-    records.set_summary(&summary);
+    records.set_decode_members(DecodeMembers::from_workers(&mixed));
     let live_mixed = Live::at(spec.engine(), &clock, now, Some(&mixed_loads), None);
     let wildcard_view = live_mixed
         .decode_kv(spec.engine(), &records, UNKNOWN_MODEL_ID)
@@ -467,6 +470,45 @@ fn decode_kv_uses_fleet_aggregate_for_wildcard_placement() {
     assert_eq!(
         wildcard_view.pool_rows, 2,
         "wildcard fleet bucket matches the two-worker decode pool exactly"
+    );
+
+    // Summary-less PublishedList::new still carries the membership signature: exact pool matches
+    // in O(1), while a narrowed subset mismatches and falls back to slot folding.
+    let in_process =
+        InProcess::new(AppliedSpec::validate(&PolicySpec::preset("least_load").unwrap()).unwrap());
+    let published_all = PublishedList::new(Arc::from(mixed.clone()));
+    let all_members = in_process.members_of(published_all.lent());
+    let all_records = all_members.records(&spec, in_process.clock());
+    let all_view = Live::at(
+        spec.engine(),
+        in_process.clock(),
+        now,
+        Some(&mixed_loads),
+        None,
+    )
+    .decode_kv(spec.engine(), all_records, UNKNOWN_MODEL_ID)
+    .unwrap();
+    assert_eq!(all_view.mean_active_tokens, 150_000);
+    assert_eq!(
+        all_view.pool_rows, 2,
+        "PublishedList::new without PoolRoutingSummary still gets O(1) exact-pool matching"
+    );
+
+    let published_narrow = PublishedList::new(Arc::from([Arc::clone(&idle_a)]));
+    let narrow_members = in_process.members_of(published_narrow.lent());
+    let narrow_records = narrow_members.records(&spec, in_process.clock());
+    let narrow_view = Live::at(
+        spec.engine(),
+        in_process.clock(),
+        now,
+        Some(&mixed_loads),
+        None,
+    )
+    .decode_kv(spec.engine(), narrow_records, UNKNOWN_MODEL_ID)
+    .unwrap();
+    assert_eq!(
+        narrow_view.pool_rows, 0,
+        "narrowed PublishedList::new must mismatch the fleet bucket and fall back to slot folding"
     );
 }
 

@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::LoadSnapshot,
-    runtime::{published_word, PoolRoutingSummary, WorkerRuntime},
+    runtime::{published_word, DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
@@ -193,13 +193,12 @@ impl<'a> Live<'a> {
         if pages.is_empty() {
             return None;
         }
-        let (mean_active_tokens, pool_rows) = match decode_records.summary.as_deref() {
-            Some(summary) => {
-                let (count, xor, sum) = summary.decode_members();
-                let (mean, matches) = loads.decode_active_kv_mean_for_pool(model, count, xor, sum);
-                (mean, if matches { count } else { 0 })
-            }
-            None => (0, 0),
+        let members = decode_records.decode_members;
+        let (mean_active_tokens, pool_rows) = if members.count() > 0 {
+            let (mean, matches) = loads.decode_active_kv_mean_for_pool(model, members);
+            (mean, if matches { members.count() } else { 0 })
+        } else {
+            (0, 0)
         };
         Some(DecodeKv {
             pages,
@@ -648,6 +647,7 @@ pub struct PoolRecords {
     standing: AtomicU64,
     asking: Mutex<()>,
     summary: Option<Arc<PoolRoutingSummary>>,
+    decode_members: DecodeMembers,
     /// The word shifted left by eight, with the remaining skips in the low eight bits. Zero from
     /// the build, because the word starts at one.
     #[cfg(feature = "in-process")]
@@ -788,6 +788,7 @@ impl PoolRecords {
             standing: AtomicU64::new(0),
             asking: Mutex::new(()),
             summary: None,
+            decode_members: DecodeMembers::default(),
             #[cfg(feature = "in-process")]
             lost: AtomicU64::new(0),
             no_draw_before: AtomicU64::new(0),
@@ -795,9 +796,14 @@ impl PoolRecords {
     }
 
     pub(crate) fn set_summary(&mut self, summary: &Arc<PoolRoutingSummary>) {
+        self.decode_members = summary.decode_members();
         if !self.states.is_empty() {
             self.summary = Some(Arc::clone(summary));
         }
+    }
+
+    pub(crate) fn set_decode_members(&mut self, members: DecodeMembers) {
+        self.decode_members = members;
     }
 
     /// The process's word is read here, before the question and every row, so a state published

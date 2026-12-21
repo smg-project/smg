@@ -26,6 +26,7 @@ use crate::identity::basic::BasicWorker;
 use crate::{
     identity::basic::Worker,
     registry::{Generation, WorkerRegistry},
+    runtime::DecodeMembers,
     value_bounds::MAX_RANKS,
     worker::{
         LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus, WorkerType,
@@ -84,18 +85,12 @@ struct DecodeContribution {
     clean: bool,
 }
 
-/// High bit of a slot's packed denominator marks a clean sample (`reported > 0` with a known
-/// `local_at_sample <= reported`); the low 31 bits hold the request denominator (`0` when idle,
-/// unscored, or retired).
-const DECODE_DENOM_CLEAN_BIT: u32 = 1 << 31;
-const DECODE_DENOM_MASK: u32 = !DECODE_DENOM_CLEAN_BIT;
-
-/// One decode worker's active KV tokens and packed request denominator in
-/// [`LoadSnapshot::decode_pages`].
+/// One decode worker's active KV tokens and request denominator in [`LoadSnapshot::decode_pages`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecodeSlot {
     active_tokens: u32,
-    packed_denom: u32,
+    clean: bool,
+    denom: u64,
 }
 
 impl DecodeSlot {
@@ -110,41 +105,42 @@ impl DecodeSlot {
     pub const fn with_active_tokens(active_tokens: u32) -> Self {
         Self {
             active_tokens,
-            packed_denom: 0,
+            clean: false,
+            denom: 0,
         }
     }
 
-    fn pack(active_tokens: u32, contrib: Option<DecodeContribution>) -> Self {
-        let packed_denom = match contrib {
-            Some(c) => {
-                let denom = if c.clean {
+    const fn pack(active_tokens: u32, contrib: Option<DecodeContribution>) -> Self {
+        match contrib {
+            Some(c) => Self {
+                active_tokens,
+                clean: c.clean,
+                denom: if c.clean {
                     c.reported_requests
                 } else {
                     c.effective_requests
-                };
-                debug_assert!(denom <= u64::from(DECODE_DENOM_MASK));
-                denom.min(u64::from(DECODE_DENOM_MASK)) as u32
-                    | if c.clean { DECODE_DENOM_CLEAN_BIT } else { 0 }
-            }
-            None => 0,
-        };
-        Self {
-            active_tokens,
-            packed_denom,
+                },
+            },
+            None => Self {
+                active_tokens,
+                clean: false,
+                denom: 0,
+            },
         }
     }
 
     const fn free_next(next: u32) -> Self {
         Self {
             active_tokens: next,
-            packed_denom: 0,
+            clean: false,
+            denom: 0,
         }
     }
 }
 
-/// Deterministic 64-bit incarnation tag for a decode worker handle, matching the pointer-identity
-/// check in [`LoadSnapshot::scored_for`] so same-URL replacements cannot reuse a predecessor's
-/// bucket membership.
+/// 64-bit tag of a worker handle's address, the identity [`LoadSnapshot::scored_for`] checks, so a
+/// same-URL replacement never matches its predecessor. A new handle cannot reuse the address of a
+/// counted tag: the entry that counts it holds a `Weak`, which keeps that allocation alive.
 #[inline]
 pub(crate) fn decode_member_tag(worker: &dyn Worker) -> u64 {
     let mut h = (worker as *const dyn Worker as *const () as usize) as u64;
@@ -164,16 +160,14 @@ impl DecodeActiveKvMean {
     /// Fold one [`DecodeSlot`] read from [`LoadSnapshot::decode_pages`].
     #[inline]
     pub fn record_slot(&mut self, slot: DecodeSlot) {
-        let denom = u64::from(slot.packed_denom & DECODE_DENOM_MASK);
-        if denom == 0 {
+        if slot.denom == 0 {
             return;
         }
-        let clean = (slot.packed_denom & DECODE_DENOM_CLEAN_BIT) != 0;
         self.0.add_contrib(DecodeContribution {
             active_tokens: slot.active_tokens,
-            reported_requests: if clean { denom } else { 0 },
-            effective_requests: denom,
-            clean,
+            reported_requests: if slot.clean { slot.denom } else { 0 },
+            effective_requests: slot.denom,
+            clean: slot.clean,
         });
     }
 
@@ -252,11 +246,10 @@ impl Reading {
                     };
                     let effective = reported.max(local);
                     let clean = known_baseline && reported > 0 && local <= reported;
-                    let cap = u64::from(DECODE_DENOM_MASK);
                     (effective > 0).then_some(DecodeContribution {
                         active_tokens: tokens,
-                        reported_requests: reported.min(cap),
-                        effective_requests: effective.min(cap),
+                        reported_requests: reported,
+                        effective_requests: effective,
                         clean,
                     })
                 } else {
@@ -588,7 +581,9 @@ impl DecodeCounts {
             self.subtract_mean(&mean);
         }
         if let Some(slot) = sample.decode_slot {
-            self.cell(slot).packed_denom = 0;
+            let cell = self.cell(slot);
+            cell.denom = 0;
+            cell.clean = false;
         }
     }
 
@@ -789,7 +784,7 @@ impl LoadSnapshot {
 
     /// Borrow the column once. Positions returned by [`Self::decode_report`]
     /// are one-based offsets into this snapshot's pages; each [`DecodeSlot`] carries both active
-    /// KV tokens and the packed request denominator for [`DecodeActiveKvMean::record_slot`].
+    /// KV tokens and the request denominator for [`DecodeActiveKvMean::record_slot`].
     pub fn decode_pages(&self) -> &[Arc<[DecodeSlot; 256]>] {
         &self.counts.pages
     }
@@ -816,20 +811,19 @@ impl LoadSnapshot {
     }
 
     /// O(1) lookup returning `(mean_active_tokens, exact_membership)` for `model`: `exact_membership`
-    /// is true when the bucket's scored decode members match `(member_count, member_xor, member_sum)`.
+    /// is true when the bucket's scored decode members match `members`.
     pub fn decode_active_kv_mean_for_pool(
         &self,
         model: &str,
-        member_count: u32,
-        member_xor: u64,
-        member_sum: u64,
+        members: DecodeMembers,
     ) -> (u32, bool) {
+        let (count, xor, sum) = members.parts();
         match self.decode_bucket(model) {
             Some(totals) => (
                 totals.mean_active_tokens(),
-                totals.matches_members(member_count, member_xor, member_sum),
+                totals.matches_members(count, xor, sum),
             ),
-            None => (0, member_count == 0),
+            None => (0, count == 0),
         }
     }
 
@@ -3550,18 +3544,23 @@ mod tests {
 
         // Exact pool [d0, d1] matches.
         let exact = PoolRoutingSummary::from_workers(&[Arc::clone(&d0), Arc::clone(&d1)]).unwrap();
-        let (c, x, s) = exact.decode_members();
         assert_eq!(
-            snap.decode_active_kv_mean_for_pool("m", c, x, s),
+            snap.decode_active_kv_mean_for_pool("m", exact.decode_members()),
+            (133_333, true)
+        );
+        assert_eq!(
+            snap.decode_active_kv_mean_for_pool(
+                "m",
+                DecodeMembers::from_workers(&[Arc::clone(&d0), Arc::clone(&d1)]),
+            ),
             (133_333, true)
         );
 
         // Same count (2) but different member [d0, d2] must NOT match.
         let different =
             PoolRoutingSummary::from_workers(&[Arc::clone(&d0), Arc::clone(&d2)]).unwrap();
-        let (c, x, s) = different.decode_members();
         assert_eq!(
-            snap.decode_active_kv_mean_for_pool("m", c, x, s),
+            snap.decode_active_kv_mean_for_pool("m", different.decode_members()),
             (133_333, false)
         );
 
@@ -3570,13 +3569,12 @@ mod tests {
         let replaced =
             PoolRoutingSummary::from_workers(&[Arc::clone(&d0), Arc::clone(&d1_replacement)])
                 .unwrap();
-        let (c, x, s) = replaced.decode_members();
         assert_eq!(
-            snap.decode_active_kv_mean_for_pool("m", c, x, s),
+            snap.decode_active_kv_mean_for_pool("m", replaced.decode_members()),
             (133_333, false)
         );
 
-        // Denominator above DECODE_DENOM_MASK (2^31 - 1): exact and slot-folded means agree.
+        // Denominator above 2^31 - 1: both exact bucket and slot fold preserve full 64-bit counts.
         let big = make_decode("http://tag-big:8000");
         let small = make_decode("http://tag-small:8000");
         registry.register(Arc::clone(&big)).unwrap();
@@ -3619,8 +3617,13 @@ mod tests {
         ];
         assert_eq!(
             big_snap.decode_active_kv_mean("m"),
+            1,
+            "4B tokens across 4,000,000,001 requests rounds to 1"
+        );
+        assert_eq!(
             big_snap.decode_active_kv_mean_for_slots(slots),
-            "exact bucket total and packed slot fold must cap denominators identically"
+            1,
+            "slot fold must preserve full 64-bit denominators and match exact bucket total"
         );
     }
 }

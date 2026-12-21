@@ -7,12 +7,18 @@ use std::{
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
-    runtime::PoolRoutingSummary,
+    runtime::{DecodeMembers, PoolRoutingSummary},
 };
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
 use crate::engine::view::FixedFacts;
+
+#[derive(Debug)]
+struct ListMeta {
+    summary: Option<Arc<PoolRoutingSummary>>,
+    decode_members: DecodeMembers,
+}
 
 /// After [`InProcess::apply`], a host must publish each worker list again with a fresh cell;
 /// otherwise each apply appends a value that stays allocated and walked past.
@@ -21,7 +27,7 @@ pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
-    Option<Arc<PoolRoutingSummary>>,
+    Option<Box<ListMeta>>,
     #[cfg(feature = "follower")] OnceLock<Box<Places>>,
 );
 
@@ -54,9 +60,38 @@ impl ListCell {
     /// summary of that list's workers.
     #[must_use]
     pub fn with_summary(summary: Option<Arc<PoolRoutingSummary>>) -> Self {
+        let meta = summary.map(|summary| {
+            let decode_members = summary.decode_members();
+            Box::new(ListMeta {
+                summary: Some(summary),
+                decode_members,
+            })
+        });
         Self(
             OnceLock::new(),
-            summary,
+            meta,
+            #[cfg(feature = "follower")]
+            OnceLock::new(),
+        )
+    }
+
+    pub(crate) fn for_published(
+        workers: &[Arc<dyn Worker>],
+        summary: Option<Arc<PoolRoutingSummary>>,
+    ) -> Self {
+        let decode_members = summary.as_ref().map_or_else(
+            || DecodeMembers::from_workers(workers),
+            |s| s.decode_members(),
+        );
+        let meta = (summary.is_some() || decode_members.count() > 0).then(|| {
+            Box::new(ListMeta {
+                summary,
+                decode_members,
+            })
+        });
+        Self(
+            OnceLock::new(),
+            meta,
             #[cfg(feature = "follower")]
             OnceLock::new(),
         )
@@ -66,7 +101,12 @@ impl ListCell {
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
-        self.1.as_ref()
+        self.1.as_deref().and_then(|meta| meta.summary.as_ref())
+    }
+
+    #[inline]
+    pub(super) fn decode_members(&self) -> DecodeMembers {
+        self.1.as_deref().map_or_default(|meta| meta.decode_members)
     }
 
     #[inline]
@@ -293,10 +333,11 @@ impl PublishedList {
                 .is_none_or(|summary| summary.len() == workers.len()),
             "a list's summary must match its worker count"
         );
+        let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
             facts: None,
-            cell: ListCell::with_summary(summary),
+            cell,
         }
     }
 
@@ -336,10 +377,11 @@ impl PublishedList {
                 .is_none_or(|summary| summary.len() == workers.len()),
             "a list's summary must match its worker count"
         );
+        let cell = ListCell::for_published(&workers, summary);
         Self {
             workers,
             facts: Some(facts),
-            cell: ListCell::with_summary(summary),
+            cell,
         }
     }
 

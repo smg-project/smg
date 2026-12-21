@@ -236,6 +236,47 @@ const IN_FLIGHT_BITS: u32 = 20;
 const IN_FLIGHT_MASK: u64 = (1u64 << IN_FLIGHT_BITS) - 1;
 const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
 
+/// Order-independent membership signature over a published pool's worker handle incarnations,
+/// passed to [`crate::load::state::LoadSnapshot::decode_active_kv_mean_for_pool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeMembers {
+    count: u32,
+    xor: u64,
+    sum: u64,
+}
+
+impl DecodeMembers {
+    /// Compute the membership signature from worker handle addresses without reading worker fields
+    /// or taking any lock.
+    #[must_use]
+    pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Self {
+        let mut xor = 0u64;
+        let mut sum = 0u64;
+        for worker in workers {
+            let tag = decode_member_tag(worker.as_ref());
+            xor ^= tag;
+            sum = sum.wrapping_add(tag);
+        }
+        Self {
+            count: u32::try_from(workers.len()).unwrap_or(0),
+            xor,
+            sum,
+        }
+    }
+
+    /// Member count, XOR, and wrapping sum of handle incarnation tags.
+    #[inline]
+    pub const fn parts(self) -> (u32, u64, u64) {
+        (self.count, self.xor, self.sum)
+    }
+
+    /// Number of pool members captured in this signature.
+    #[inline]
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+}
+
 /// Writers run three passes, each over every live summary attached to the runtime: add
 /// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
@@ -245,11 +286,11 @@ pub struct PoolRoutingSummary {
     counts: [AtomicUsize; 4],
     seq: AtomicU64,
     pending_init: AtomicUsize,
-    decode_members: (u32, u64, u64),
+    decode_members: DecodeMembers,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize, decode_members: (u32, u64, u64)) -> Arc<Self> {
+    fn new_empty(len: usize, decode_members: DecodeMembers) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
@@ -259,10 +300,10 @@ impl PoolRoutingSummary {
         })
     }
 
-    /// Precomputed `(count, xor, sum)` over the worker incarnation tags in this published pool,
+    /// Precomputed membership signature over the worker handle incarnations in this published pool,
     /// passed to [`crate::load::state::LoadSnapshot::decode_active_kv_mean_for_pool`].
     #[inline]
-    pub const fn decode_members(&self) -> (u32, u64, u64) {
+    pub const fn decode_members(&self) -> DecodeMembers {
         self.decode_members
     }
 
@@ -285,7 +326,7 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len(), (0, 0, 0));
+        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default());
         let mut initial = [0usize; 4];
         for rt in runtimes {
             if let Some(state) = rt.attach_routing_summary(&summary) {
@@ -306,19 +347,7 @@ impl PoolRoutingSummary {
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let mut member_xor = 0u64;
-        let mut member_sum = 0u64;
-        for worker in workers {
-            let tag = decode_member_tag(worker.as_ref());
-            member_xor ^= tag;
-            member_sum = member_sum.wrapping_add(tag);
-        }
-        let decode_members = (
-            u32::try_from(workers.len()).unwrap_or(0),
-            member_xor,
-            member_sum,
-        );
-        let summary = Self::new_empty(workers.len(), decode_members);
+        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers));
         let mut initial = [0usize; 4];
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
