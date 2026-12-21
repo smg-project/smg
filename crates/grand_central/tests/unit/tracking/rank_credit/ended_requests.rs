@@ -246,6 +246,8 @@ fn older_generation_advances_newer_publication_under_recorded_delay() {
     // Send at 14 ms qualifies under gen 2's 5 ms delay and survives gen 2's later tell for pub 8.
     row.completed(14_000, 20_500);
     assert_eq!(row.release_counting(15_000, 8, 5_000), 1);
+    row.count_behind(8, || 20_000, (1, 0), 20_100);
+    assert_eq!(row.release_counting(15_000, 8, 5_000), 1);
     row.count_behind(8, || 20_000, (2, 5_000), 20_100);
     assert_eq!(row.release_counting(15_000, 8, 5_000), 1);
 

@@ -433,11 +433,11 @@ fn ended_request_on_single_never_raises_cost_when_in_flight_exceeds_report() {
 #[test]
 fn in_flight_cap_includes_unreported_sent_requests() {
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
-    // Stale running=1 with 1 ended, plus a new unreported send (in_flight=1, sent.requests=1).
-    // With sent.requests in `seen`, near costs 1024; without it, cap=0 leaves running=1 (1280).
+    // Stale running=1 with 1 ended, plus a new unreported 1156-token send (in_flight=1, sent=1).
+    // With sent.requests in cap, near ties far at 1156; a lost send costs 256 and missing cap 1412.
     let near = row_with(0, Role::Single, 1, 0, 1);
     end_on(&ll, &near, 1);
-    send_to(&ll, &near, 10_200, 1_024);
+    send_to(&ll, &near, 10_200, 1_156);
     let mut far = row_with(1, Role::Single, 1, 0, 1);
     far.load.as_mut().expect("load").waiting_uncached_tokens = 900;
 
@@ -453,7 +453,7 @@ fn in_flight_cap_includes_unreported_sent_requests() {
     );
     assert_eq!(
         scores,
-        [1.0, 0.0],
+        [1.0, 1.0],
         "cap must include unreported sent.requests so steady-load completion keeps its credit: {scores:?}"
     );
 }
