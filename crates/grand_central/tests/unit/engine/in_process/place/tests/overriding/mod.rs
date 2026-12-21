@@ -716,3 +716,199 @@ fn a_named_profile_survives_hot_reload_raising_sent_report_delay_ms_under_a_load
     engine.admitted_swept(Instant::now());
     assert_eq!(admission_used(engine), [0.0]);
 }
+
+fn load_limit_only_sent_timing_spec(
+    generation: u64,
+    ttl_ms: Option<u32>,
+    delay_ms: Option<u32>,
+    scheduled: bool,
+) -> PolicySpec {
+    use std::fmt::Write as _;
+
+    let mut extra = String::new();
+    if let Some(ms) = ttl_ms {
+        let _ = write!(extra, r#", "sent_ttl_ms": {ms}"#);
+    }
+    if let Some(ms) = delay_ms {
+        let _ = write!(extra, r#", "sent_report_delay_ms": {ms}"#);
+    }
+    let scheduler = if scheduled {
+        r#", "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 5 },
+            "queues": [{ "size": 4, "timeout_ms": 100 }]
+        }"#
+    } else {
+        ""
+    };
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": {generation},
+            "profiles": {{
+                "p1": {{ "filter": ["healthy"], "pick": "random"{extra} }},
+                "p2": {{ "filter": ["healthy"], "pick": "random" }}
+            }},
+            "admissions": {{
+                "adm": {{
+                    "share": 1.0,
+                    "load_limits": {{
+                        "single": [{{
+                            "metrics": [{{ "name": "sent.requests", "multiplier": 1.0 }}],
+                            "limit": 2.0
+                        }}]
+                    }}{scheduler}
+                }}
+            }},
+            "bindings": [{{
+                "match": {{ "model": "*" }},
+                "plan": "single",
+                "profile": "p1",
+                "admission": "adm",
+                "override": "allowed"
+            }}]
+        }}"#
+    );
+    serde_json::from_str(&text).expect("the spec parses")
+}
+
+#[test]
+fn a_named_profile_is_kept_when_only_a_load_limit_justifies_sent_timing() {
+    use crate::{
+        document::spec::{ProfileSpec, SpecError},
+        tracking::lease::TransportClass,
+    };
+
+    let catalog = delay_load_limit_catalog();
+    for (ttl_ms, delay_ms, scheduled) in [
+        (None, Some(100), true),
+        (Some(5_000), None, true),
+        (Some(5_000), Some(100), true),
+        (None, Some(100), false),
+        (Some(5_000), None, false),
+    ] {
+        let document = load_limit_only_sent_timing_spec(1, ttl_ms, delay_ms, scheduled);
+
+        let mut inspected =
+            AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+        let named = inspected.take_named();
+        let names: Vec<&str> = named.iter().map(|entry| entry.name.as_ref()).collect();
+        assert_eq!(names, ["p1", "p2"]);
+        let p2_spec = named
+            .iter()
+            .find(|entry| entry.name.as_ref() == "p2")
+            .and_then(|entry| entry.spec.as_ref())
+            .expect("override p2 has its own variant spec");
+        assert!(Arc::ptr_eq(
+            p2_spec.engine().admitted().expect("variant admission"),
+            inspected.engine().admitted().expect("base admission"),
+        ));
+        let base_credits = &inspected.engine().sent_credits;
+        let variant_credits = &p2_spec.engine().sent_credits;
+        assert_eq!(variant_credits.len(), base_credits.len());
+        assert!(variant_credits
+            .iter()
+            .zip(base_credits)
+            .all(|(variant, base)| Arc::ptr_eq(variant, base)));
+
+        let applied =
+            AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+        let engine = hosted(InProcess::new(applied));
+        let list = pool(1);
+        let members = PublishedList::new(Arc::clone(&list));
+        let req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+
+        let mut p1 = engine
+            .place_overriding(&req, b"p1")
+            .expect("base profile p1 places");
+        assert_eq!(p1.profile, "p1");
+        p1.sent(Side::Single);
+        assert_eq!(admission_used(engine), [1.0]);
+
+        let mut p2 = engine
+            .place_overriding(&req, b"p2")
+            .expect("valid override p2 places");
+        assert_eq!(p2.profile, "p2");
+        p2.sent(Side::Single);
+        assert_eq!(admission_used(engine), [2.0]);
+
+        assert_eq!(
+            engine.place_overriding(&req, b"nobody").err(),
+            Some(DECLINED)
+        );
+
+        p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        drop(p1);
+        p2.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        drop(p2);
+        engine.admitted_swept(Instant::now());
+        let expected_used = if ttl_ms.is_some() { [2.0] } else { [0.0] };
+        assert_eq!(admission_used(engine), expected_used);
+    }
+
+    for (field, set_timing) in [
+        (
+            "profiles.p2.sent_report_delay_ms",
+            (|p: &mut ProfileSpec| p.sent_report_delay_ms = Some(100)) as fn(&mut ProfileSpec),
+        ),
+        (
+            "profiles.p2.sent_ttl_ms",
+            (|p: &mut ProfileSpec| p.sent_ttl_ms = Some(5_000)) as fn(&mut ProfileSpec),
+        ),
+    ] {
+        let mut invalid = load_limit_only_sent_timing_spec(1, None, Some(100), true);
+        set_timing(invalid.profiles.get_mut("p2").expect("p2 profile"));
+        let err = AppliedSpec::validate_in(&invalid, &catalog, &[])
+            .expect_err("unbound p2 sent timing must still be refused");
+        assert!(
+            matches!(err, SpecError::BadField { ref path, .. } if path == field),
+            "expected BadField on {field}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_named_profile_survives_hot_reload_adding_sent_timing_for_a_load_limit_alone() {
+    use crate::tracking::lease::TransportClass;
+
+    let catalog = delay_load_limit_catalog();
+    let gen1 = AppliedSpec::validate_in(
+        &load_limit_only_sent_timing_spec(1, None, None, true),
+        &catalog,
+        &[],
+    )
+    .expect("gen 1 validates");
+    let engine = hosted(InProcess::new(gen1));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+
+    let mut first = engine
+        .place_overriding(&req, b"p2")
+        .expect("gen 1 override p2 places");
+    first.sent(Side::Single);
+    assert_eq!(admission_used(engine), [1.0]);
+
+    let gen2 = AppliedSpec::validate_in(
+        &load_limit_only_sent_timing_spec(2, None, Some(100), true),
+        &catalog,
+        &[],
+    )
+    .expect("gen 2 validates");
+    engine.apply(gen2).expect("gen 2 applies");
+
+    let mut second = engine
+        .place_overriding(&req, b"p2")
+        .expect("gen 2 override p2 places after adding sent_report_delay_ms");
+    assert_eq!(second.profile, "p2");
+    second.sent(Side::Single);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [2.0]);
+
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(second);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(admission_used(engine), [0.0]);
+}

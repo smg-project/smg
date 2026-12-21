@@ -7,10 +7,7 @@ use std::{
 use bytes::Bytes;
 use engine_zmq_client::{
     codec::{decode_msgpack, encode_msgpack},
-    mock_engine::{
-        connect_to_frontend, default_ready_response, MockEngineInput, MockEngineOutput,
-        MOCK_DEADLINE,
-    },
+    mock_engine::{connect_to_frontend, default_ready_response, MockEngineInput, MockEngineOutput},
     protocol::{
         handshake::EngineCoreReadyResponse,
         sglang::output::{BatchTokenIDSlimOutput, MatchedStop},
@@ -31,7 +28,7 @@ use tonic::{transport::Channel, Code};
 use super::*;
 use crate::{
     kv_events,
-    testing::{handshake_address, servicer_config, Bounded},
+    testing::{grpc_channel, handshake_address, servicer_config, Bounded},
 };
 
 fn model_info() -> TrtllmModelInfo {
@@ -88,15 +85,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("condition not met within 10s");
-}
-
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
 }
 
 struct Harness {

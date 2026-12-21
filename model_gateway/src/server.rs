@@ -2552,6 +2552,9 @@ async fn startup_with_inner(
             Some(prepared) => (Some(prepared.listener), prepared.reloader),
             None => (None, None),
         };
+    if config.router_config.grand_central_address.is_some() {
+        crate::app_context::controller_tls(&config.router_config)?;
+    }
 
     static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -2621,6 +2624,12 @@ async fn startup_with_inner(
     }
     if let Some(path) = config.router_config.client_key_path() {
         tls::warn_if_private_key_is_shared(std::path::Path::new(path), "--client-key-path");
+    }
+    if let Some(path) = &config.router_config.grand_central_client_key_path {
+        tls::warn_if_private_key_is_shared(
+            std::path::Path::new(path),
+            "--grand-central-client-key-path",
+        );
     }
     if let Some(mtls) = config
         .mesh_server_config
