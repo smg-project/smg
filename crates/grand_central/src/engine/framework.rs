@@ -1006,8 +1006,8 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
-    /// The last pair's prefill set key; `0` derives it from `classes` when read, so `classes`
-    /// stands as that decision left it until [`Self::prefill_turn`] reads it.
+    /// The last pair's prefill set key, `0` when none. [`Self::prefill_turn`] reads no other
+    /// source, so a decision that sets `single.turned` sets this key too.
     #[cfg(feature = "in-process")]
     prefill_key: u32,
 }
@@ -1946,14 +1946,8 @@ impl Scratch {
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn prefill_turn(&self) -> Option<PrefillOrigin> {
-        self.single.turned.and_then(|profile| {
-            let set_key = if self.prefill_key != 0 {
-                self.prefill_key
-            } else {
-                pair::prefill_classes_key(&self.classes)
-            };
-            (set_key != 0).then_some(PrefillOrigin { profile, set_key })
-        })
+        let (profile, set_key) = (self.single.turned?, self.prefill_key);
+        (set_key != 0).then_some(PrefillOrigin { profile, set_key })
     }
 
     #[cfg(feature = "in-process")]

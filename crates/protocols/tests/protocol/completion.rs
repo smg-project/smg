@@ -1336,3 +1336,114 @@ fn completion_response_and_stream_slotted_usage_match_exact_json_and_hr_bin_even
             Ev::Field("prompt_tokens"),
         ]));
 }
+
+#[test]
+fn completion_request_in_place_seed_preserves_hot_keys_nulls_escaped_keys_and_errors() {
+    // Escaped hot and unknown keys decode through `FastCompletionKeySeed::visit_str`,
+    // and trailing optional keys through `CompletionRequestKeySeed::visit_str`.
+    let escaped = r#"{"\u006dodel":"m","\u0070rompt":"hi","\u006dax_tokens":7,"\u0074emperature":0.5,"\u0078_custom":9,"\u0074op_p":0.9}"#;
+    let parsed: CompletionRequest =
+        serde_json::from_str(escaped).expect("escaped keys deserialize");
+    assert_eq!(parsed.model, "m");
+    assert!(matches!(&parsed.prompt, CompletionPrompt::Text(t) if t == "hi"));
+    assert_eq!(parsed.max_tokens, Some(7));
+    assert_eq!(parsed.temperature, Some(0.5));
+    assert_eq!(parsed.top_p, Some(0.9));
+    assert_eq!(parsed.other.get("x_custom"), Some(&json!(9)));
+    assert!(parsed.skip_special_tokens);
+    assert!(!parsed.echo && !parsed.stream && !parsed.no_stop_trim && !parsed.ignore_eos);
+    assert!(!parsed.return_hidden_states);
+
+    // Escaped optional key first decodes through `FastCompletionKeySeed::visit_str`.
+    let escaped_opt = r#"{"\u006dodel":"m","\u0070rompt":"hi","\u0074op_p":0.9,"\u0078_custom":9}"#;
+    let parsed_opt: CompletionRequest =
+        serde_json::from_str(escaped_opt).expect("escaped optional-first keys deserialize");
+    assert_eq!(parsed_opt.top_p, Some(0.9));
+    assert_eq!(parsed_opt.other.get("x_custom"), Some(&json!(9)));
+
+    // Owned `Value` keys exercise `FastCompletionKeySeed::visit_string` and `lookup_optional_or_store_owned_completion_key`.
+    let from_val: CompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "prompt": "hi",
+        "max_tokens": 7,
+        "temperature": 0.5,
+        "x_custom": 9,
+        "top_p": 0.9
+    }))
+    .expect("from_value keys deserialize through visit_string");
+    assert_eq!(
+        serde_json::to_value(&from_val).expect("serialize from_val"),
+        serde_json::to_value(&parsed).expect("serialize parsed")
+    );
+
+    // Explicit `null` on hot scalar `OptSeed` fields and null-defaulted bools across `from_str` and `from_value`.
+    let nulled_str = r#"{"model":"m","prompt":"hi","max_tokens":null,"temperature":null,"echo":null,"stream":null,"no_stop_trim":null,"ignore_eos":null,"return_hidden_states":null,"skip_special_tokens":null}"#;
+    let nulled: CompletionRequest = serde_json::from_str(nulled_str).expect("nulled str parses");
+    let nulled_val: CompletionRequest =
+        serde_json::from_value(serde_json::from_str::<Value>(nulled_str).expect("json value"))
+            .expect("nulled value parses");
+    for req in [&nulled, &nulled_val] {
+        assert_eq!(req.max_tokens, None);
+        assert_eq!(req.temperature, None);
+        assert!(!req.echo && !req.stream && !req.no_stop_trim && !req.ignore_eos);
+        assert!(!req.return_hidden_states);
+        assert!(req.skip_special_tokens);
+    }
+
+    // Unknown and optional keys before required keys preserve exact ordering and values.
+    let reordered = r#"{"ext_first":"v","top_p":0.8,"max_tokens":12,"prompt":"hi","model":"m"}"#;
+    let req: CompletionRequest = serde_json::from_str(reordered).expect("reordered keys parse");
+    assert_eq!(req.other.get("ext_first"), Some(&json!("v")));
+    assert_eq!(req.top_p, Some(0.8));
+    assert_eq!(req.max_tokens, Some(12));
+    assert_eq!(req.model, "m");
+
+    // Partial-parse, duplicate, missing, and invalid-type errors match serde messages.
+    for (body, expected_substr) in [
+        ("123", "struct CompletionRequest"),
+        ("[]", "struct CompletionRequest"),
+        ("null", "struct CompletionRequest"),
+        ("{}", "missing field `model`"),
+        (r#"{"prompt":"hi"}"#, "missing field `model`"),
+        (r#"{"model":"m"}"#, "missing field `prompt`"),
+        (
+            r#"{"model":"m","model":"m2","prompt":"hi"}"#,
+            "duplicate field `model`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","prompt":"hi2"}"#,
+            "duplicate field `prompt`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","max_tokens":1,"max_tokens":2}"#,
+            "duplicate field `max_tokens`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","temperature":0.5,"temperature":0.7}"#,
+            "duplicate field `temperature`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","top_p":0.5,"top_p":0.9}"#,
+            "duplicate field `top_p`",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","max_tokens":"bad"}"#,
+            "invalid type",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","max_tokens":-1}"#,
+            "invalid value",
+        ),
+        (
+            r#"{"model":"m","prompt":"hi","temperature":"hot"}"#,
+            "invalid type",
+        ),
+    ] {
+        let err =
+            serde_json::from_str::<CompletionRequest>(body).expect_err("invalid input must error");
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected `{expected_substr}` in `{err}` for `{body}`"
+        );
+    }
+}

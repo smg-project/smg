@@ -1798,3 +1798,125 @@ fn dropping_a_booked_placement_during_thread_teardown_wakes_waiters_without_pani
         "teardown drop must wake waiter"
     );
 }
+
+#[test]
+fn a_reentrant_explain_id_header_read_during_sampling_keeps_outer_pair_decode_turn() {
+    let mut non_rr = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    for profile in non_rr.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    let non_rr_decode = non_rr.profiles["decode"].clone();
+    let engine = filtered(DecodePick::WithPrefill, &[], |document| {
+        document.explain.sample = 1;
+        document
+            .profiles
+            .insert("non_rr_decode".into(), non_rr_decode);
+        let nested_binding = BindingSpec {
+            matcher: Match {
+                model: "nested-non-rr".to_owned(),
+                ..Match::default()
+            },
+            plan: Some(PlanName::PdPair),
+            profile: Some(ProfileNames::Sides(BTreeMap::from([
+                ("prefill".to_owned(), "prefill".to_owned()),
+                ("decode".to_owned(), "non_rr_decode".to_owned()),
+            ]))),
+            ..document.bindings[0].clone()
+        };
+        document.bindings.insert(0, nested_binding);
+    });
+    let (lists, inner) = (Lists::of(2, 3), Lists::of(1, 2));
+    let (classes, inner_classes) = (lists.every(), inner.every());
+    lists.prefills[1].set_status(WorkerStatus::NotReady);
+    let fired = Cell::new(0_u32);
+    let nested = || {
+        let req = PlaceRequest::of(
+            "nested-non-rr",
+            WorkerLists::Pair(inner.under(&inner_classes, &Open)),
+        );
+        assert!(engine.place(&req).is_ok());
+        fired.set(fired.get() + 1);
+    };
+    let reads = Reads(&nested);
+    let request = PlaceRequest {
+        headers: &reads,
+        explain_id_header: Some("x-explain-id"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let taken = twelve(engine, &lists, &request);
+    assert!(fired.get() >= 12, "explain-id header callback ran");
+    assert_eq!(
+        (engine.faults(), engine.unheard()),
+        (0, 0),
+        "nested placement panicked under sampling"
+    );
+    assert!(in_turn(&taken, 3), "outer decode turns broken: {taken:?}");
+}
+
+#[test]
+fn a_reentrant_explain_id_header_read_during_sampling_keeps_outer_pair_prefill_turn() {
+    let mut non_rr = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
+    for profile in non_rr.profiles.values_mut() {
+        profile.filter.clear();
+    }
+    let non_rr_prefill = non_rr.profiles["prefill"].clone();
+    let non_rr_decode = non_rr.profiles["decode"].clone();
+    let engine = filtered(DecodePick::WithPrefill, &[], |document| {
+        document.explain.sample = 1;
+        document
+            .profiles
+            .insert("non_rr_prefill".into(), non_rr_prefill);
+        document
+            .profiles
+            .insert("non_rr_decode".into(), non_rr_decode);
+        let nested_binding = BindingSpec {
+            matcher: Match {
+                model: "nested-non-rr".to_owned(),
+                ..Match::default()
+            },
+            plan: Some(PlanName::PdPair),
+            profile: Some(ProfileNames::Sides(BTreeMap::from([
+                ("prefill".to_owned(), "non_rr_prefill".to_owned()),
+                ("decode".to_owned(), "non_rr_decode".to_owned()),
+            ]))),
+            ..document.bindings[0].clone()
+        };
+        document.bindings.insert(0, nested_binding);
+    });
+    let (lists, inner) = (Lists::of(3, 6), Lists::of(1, 2));
+    let classes = PartnerClasses::number(
+        6,
+        [
+            &[0_u32, 1, 2, 3, 4][..],
+            &[0, 1, 2, 3, 4, 5][..],
+            &[0, 1, 2, 3, 5][..],
+        ],
+    );
+    let inner_classes = inner.every();
+    for decode in lists.decodes.iter().take(4) {
+        decode.set_status(WorkerStatus::NotReady);
+    }
+    let fired = Cell::new(0_u32);
+    let nested = || {
+        let req = PlaceRequest::of(
+            "nested-non-rr",
+            WorkerLists::Pair(inner.under(&inner_classes, &Open)),
+        );
+        assert!(engine.place(&req).is_ok());
+        fired.set(fired.get() + 1);
+    };
+    let reads = Reads(&nested);
+    let request = PlaceRequest {
+        headers: &reads,
+        explain_id_header: Some("x-explain-id"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let taken = taken_prefills(engine, &lists, &request, 12);
+    assert!(fired.get() >= 12, "explain-id header callback ran");
+    assert_eq!(
+        (engine.faults(), engine.unheard()),
+        (0, 0),
+        "nested placement panicked under sampling"
+    );
+    assert!(in_turn(&taken, 3), "outer prefill turns broken: {taken:?}");
+}

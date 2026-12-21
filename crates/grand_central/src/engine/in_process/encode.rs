@@ -825,6 +825,9 @@ impl Loaded<'_, '_> {
                 late,
                 answer,
             );
+            if let Some(made) = late {
+                made.note_shed_over(&answer.decision, super::pair::shed_over);
+            }
             // A host's own maker's shed is counted here; the engine's own call counts its answer at
             // its door.
             if let (None, Decision::Shed(shed)) = (late, &answer.decision) {
