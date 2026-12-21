@@ -526,7 +526,7 @@ fn a_pins_answer_handed_through_the_lookup_asks_no_test() {
             |_| true,
             || None,
             Instant::now,
-            bed.affinity.leaves(),
+            bed.affinity.epochs(),
             picked(1, bed.ids[1]),
         );
         let pick = decision.pick().expect("the pin's pick");

@@ -12,6 +12,8 @@ use std::{
 
 use smg_worker::load::state::LoadSnapshot;
 
+#[cfg(feature = "follower")]
+use super::overlap::ToldBlockSizes;
 use super::{
     document::InForce,
     hold,
@@ -167,7 +169,7 @@ impl PoolMembers {
         let Some(admitted) = engine.admitted() else {
             return (None, false);
         };
-        let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
+        let Some((admission, every, catches, labels)) = engine.admission_for(model, phase) else {
             return (None, false);
         };
         // An empty pool has no verdicts. Only a scheduler needs its membership.
@@ -181,7 +183,7 @@ impl PoolMembers {
         let cut = records.carrying(labels);
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
         let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
-        (Some((load_limits, every)), woke)
+        (Some((load_limits, every && catches)), woke)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -781,7 +783,7 @@ pub(super) fn pair_unleased_keeping(
 }
 
 #[inline(always)]
-fn pair_sides<'m>(
+pub(super) fn pair_sides<'m>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'m>,
     wires: WireModes,
@@ -956,6 +958,35 @@ impl InProcess {
     /// amounts anew at its next upkeep; until the one behind the first count, `auto` reads as 0.
     pub fn set_hosts(&self, hosts: NonZeroU32) {
         self.hosts.store(hosts.get(), Release);
+    }
+
+    // Serializes hashing-cell binding, generation checks, and `hosts` stores with claim and retire.
+    #[cfg(feature = "follower")]
+    pub(crate) fn claim_hosts_writer(&self, told: Arc<ToldBlockSizes>) -> u64 {
+        let mut generation = self.hosts_generation.lock();
+        self.affinity.set_told_block_sizes(told);
+        *generation += 1;
+        *generation
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn retire_hosts_writer(&self, generation: u64) {
+        let mut current = self.hosts_generation.lock();
+        if *current == generation {
+            *current += 1;
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn set_hosts_for(&self, generation: u64, hosts: Option<NonZeroU32>) -> bool {
+        let current = self.hosts_generation.lock();
+        if *current != generation {
+            return false;
+        }
+        if let Some(hosts) = hosts {
+            self.set_hosts(hosts);
+        }
+        true
     }
 
     /// The answer turns `false` at the engine's next upkeep after the first count, not at the call.

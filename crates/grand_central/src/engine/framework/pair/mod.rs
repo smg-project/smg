@@ -488,9 +488,8 @@ impl Engine {
         let mut open = places::rows(decodes, decode_cx)
             .filter(|d| keep_decode(d, &decode_facts, decode_cx, buf, seen))
             .map(|d| d.pair_class);
-        pools
-            .table
-            .partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
+        let table = pools.table;
+        let mut key = table.partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
         // A filter the engine does not hold itself is asked about every decode all the same, in the
         // pass's order: what it keeps of its asks stands.
         let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
@@ -522,9 +521,7 @@ impl Engine {
                 let mut kept = places::rows(decodes, decode_cx)
                     .filter(|d| keep_decode(d, &all, &pass, buf, seen))
                     .map(|d| d.pair_class);
-                pools
-                    .table
-                    .partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
+                key = table.partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
                 if asked_whole || steer {
                     kept.for_each(drop);
                 }
@@ -541,9 +538,10 @@ impl Engine {
             "the first partners do not stand within the pair table: {:?}",
             pools.first.within(&pools.table)
         );
-        let mut firsts = pools
+        let firsts_key = pools
             .first
             .open(&pools.table, &scratch.marks, &mut scratch.firsts);
+        let mut firsts = firsts_key != 0;
         let steered =
             steer && saw_tried && !scratch.classes.is_empty() && !scratch.decode.kept.is_empty();
         if steered {
@@ -626,6 +624,7 @@ impl Engine {
                 // The classes the prefill profile was shown stand in
                 // `classes`, as a side's shadow reads them.
                 std::mem::swap(&mut scratch.classes, &mut scratch.firsts);
+                key = firsts_key;
                 if scratch.retry.active {
                     std::mem::swap(&mut scratch.retry.classes, &mut scratch.retry.firsts);
                 }
@@ -798,6 +797,12 @@ impl Engine {
                 scratch.prefill_key = prefill_set_key(&scratch.classes, cx.places, prefills.len());
             }
         }
+        #[cfg(feature = "in-process")]
+        if scratch.single.turned.is_some() && scratch.prefill_key == 0 {
+            scratch.prefill_key = key;
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = key;
         let lift_placed = !defaulted && lifted_run.is_some() && {
             let shown = Set::side(prefills, None, Some(&scratch.classes));
             let buf = &mut scratch.single;
