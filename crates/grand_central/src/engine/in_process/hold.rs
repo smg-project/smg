@@ -31,9 +31,8 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::{BookingKey, Key, RestoredBooking},
-                put_out::Carried,
-                Admitted, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
+                booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
+                ENCODERS, FIRST,
             },
             limits::Charged,
         },
@@ -1544,26 +1543,6 @@ pub(super) fn decode_kept(own: Loaded<'_, '_>, first: &Decision, lease: &Lease) 
         return;
     };
     own.booked_under(lease.generation, |on| on.asked_by_call(key, true));
-}
-
-/// Behind a decode call that took no decode: none of the decodes its
-/// decision named could be sent to, or the walk over them panicked. The
-/// call gave the side it issued up by name, and the pair stands as it
-/// stood before the call, its decode chosen again. So its part stands on
-/// the decodes' load limits again, under the booking's `key`: a decode that
-/// stands chosen books on to its send, and the load limit reads the pair
-/// until then ([`Bookings::books_again`]). The pair's own document is
-/// asked: behind a later document the part stands again there, while
-/// that document lives or its table still holds the booking.
-///
-/// [`Bookings::books_again`]: crate::engine::framework::admission::booked::Bookings::books_again
-pub(super) fn decode_stands_again(
-    own: Loaded<'_, '_>,
-    (generation, key): BookingKey,
-) -> Option<RestoredBooking> {
-    let mut restored = None;
-    own.booked_under(generation, |on| restored = on.books_again(key));
-    restored
 }
 
 #[cold]

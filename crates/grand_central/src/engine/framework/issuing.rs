@@ -731,11 +731,11 @@ impl Issuing for &Engine {
 
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Apart<'a, const BOOKS: bool>(pub(crate) &'a Engine);
+pub(crate) struct Apart<'a>(pub(crate) &'a Engine);
 
 #[cfg(feature = "in-process")]
-impl<const BOOKS: bool> Issuing for Apart<'_, BOOKS> {
-    const BOOKS: bool = BOOKS;
+impl Issuing for Apart<'_> {
+    const BOOKS: bool = true;
 
     fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
         <&Engine as Issuing>::unbooked(self.0, held, pools);

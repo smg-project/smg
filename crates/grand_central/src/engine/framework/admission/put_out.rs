@@ -202,8 +202,7 @@ pub(crate) struct Listed {
     sent: AtomicU8,
     live_guards: AtomicU32,
     handoff: Mutex<Handoff>,
-    /// A listing must not keep a departed membership alive. `on[1]` keeps the first pick's decode
-    /// membership only for `restore_decode`; `gives` reads `decode`.
+    /// A listing must not keep a departed membership alive; `gives` reads `decode` for pool 1.
     on: [Option<Weak<WorkerLoad>>; 2],
     /// Active decode membership and token credit (`None` when not holding) under one lock.
     decode: Mutex<DecodeState>,
@@ -384,13 +383,6 @@ impl Listed {
                 on
             });
             let tokens = Some(SendSize::stated(tokens).tokens());
-            *self.decode.lock() = DecodeState { on, tokens };
-        }
-    }
-
-    pub(crate) fn restore_decode(&self) {
-        if self.pools & DECODES != 0 {
-            let (on, tokens) = (self.on[1].clone(), Some(self.part.tokens));
             *self.decode.lock() = DecodeState { on, tokens };
         }
     }

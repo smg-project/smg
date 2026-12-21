@@ -493,9 +493,7 @@ struct Booking {
     pools: u8,
     to_send: bool,
     /// A decode call issued the pair's decode, and no other word of the
-    /// pair came since but a release of that side alone. The record then
-    /// stands with no pool left too: a call that takes no decode puts
-    /// the part on its worker again from it ([`Bookings::books_again`]).
+    /// pair came since but a release of that side alone.
     asked: bool,
     /// State of this single booking's `sent.in_flight` unsent unit once a
     /// primary `Placed::guard` or `Placed::ahead` transfers it to `worker.load()`.
@@ -687,14 +685,6 @@ pub(crate) enum Key {
 /// A booking as a word names it apart from its lease: the lease's generation, whose document
 /// keeps the booking, and the booking's key in that document's table.
 pub(crate) type BookingKey = (u64, Key);
-
-pub(in crate::engine) struct RestoredBooking(Arc<Since>, Part);
-
-impl RestoredBooking {
-    pub(in crate::engine) fn judge(self) {
-        self.0.judge_booking(self.1, 0);
-    }
-}
 
 /// The pool of a plan's one list, and of a pair's prefills, as a booking
 /// on an admission's load limits names its pools: the pool a single's word or a
@@ -1072,12 +1062,8 @@ impl Bookings {
     }
 
     /// [`Self::unbook`], by a word that is the release of the decode alone
-    /// where `released`. Behind a decode call such a release may be the
-    /// call's own, of a side it issued and could send to nobody: the
-    /// record of a pair that a call asked stays then, off the load limits, for
-    /// the part to stand again ([`Self::books_again`]). Every other word
-    /// ends that wait, and a record with no pool left goes with it. The
-    /// prefill's last word always comes, so no record outlives its pair.
+    /// where `released`: an `asked` record stays until a non-decode-release
+    /// word (such as the prefill's end), so no record outlives its pair.
     ///
     /// The record is found once ([`Standing::record_of`]): the entry that
     /// reads it takes it out. Read by one find and removed by a second,
@@ -1129,9 +1115,7 @@ impl Bookings {
     /// A decode call issued the decode of the pair booked under `key`. A
     /// count of sends took the side at that issue where its stages hear
     /// of it: its part leaves the decodes' load limits. A side `kept` from the
-    /// profile books on to its send ([`Admitted::books_to_send`]). Either way
-    /// the record stays until the pair's next word: the call may take no
-    /// decode, and the part then stands again ([`Self::books_again`]).
+    /// profile books on to its send ([`Admitted::books_to_send`]).
     /// One lock, the one this word took before it kept the record.
     pub(in crate::engine) fn asked_by_call(&self, key: Key, kept: bool) {
         let mut records = self.of(key).lock();
@@ -1146,33 +1130,6 @@ impl Bookings {
             drop(records);
             ending.unpick();
         }
-    }
-
-    /// Behind a decode call that took no decode: the pair stands as it
-    /// stood before the call, its decode chosen again, and its part
-    /// stands on the decodes' load limits again. It is booked with no test of
-    /// room: the request passed once, and no load limit holds it a second time.
-    /// A decode that stands chosen leaves with its prefill, so the mark of
-    /// a side that goes at its own instant is cleared. A pair that no call
-    /// asked, or that keeps no record under this engine, books nothing.
-    pub(in crate::engine) fn books_again(&self, key: Key) -> Option<RestoredBooking> {
-        let mut kept = self.of(key).lock();
-        let booking = kept.booked.get_mut(&key)?;
-        if !booking.asked {
-            return None;
-        }
-        booking.asked = false;
-        booking.to_send = false;
-        if booking.pools & DECODES == 0 {
-            booking.pools |= DECODES;
-            let (member, part) = (booking.on[1].clone(), booking.part);
-            drop(kept);
-            if let Some(member) = member {
-                member.add_booking(part, 0);
-                return Some(RestoredBooking(member, part));
-            }
-        }
-        None
     }
 
     #[cold]
