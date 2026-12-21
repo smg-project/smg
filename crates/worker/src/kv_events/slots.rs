@@ -18,7 +18,6 @@ pub(super) struct Member {
 /// Whether a stream may reach a worker object: the registry holds it.
 pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
 type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
-type EventsMember = (Arc<dyn Worker>, String);
 
 struct EngineSlot<T> {
     members: HashMap<String, Member>,
@@ -122,15 +121,7 @@ impl<T> Slots<T> {
         }
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
-        if let Some(old) = slot.members.insert(worker.url().to_string(), member) {
-            let new_rt = worker.runtime_state();
-            let diff = |r: &Arc<WorkerRuntime>| !new_rt.as_ref().is_some_and(|n| Arc::ptr_eq(r, n));
-            if old.kind == SubscriptionKind::Events {
-                if let Some(rt) = old.runtime.as_ref().and_then(Weak::upgrade).filter(diff) {
-                    rt.clear_kv_event_subscription();
-                }
-            }
-        }
+        slot.members.insert(worker.url().to_string(), member);
     }
 
     pub(super) fn member(&self, key: &str, url: &str) -> Option<&Member> {
@@ -155,25 +146,26 @@ impl<T> Slots<T> {
         live.collect()
     }
 
-    pub(super) fn events_members(&self, key: &str, held: Held<'_>) -> Vec<EventsMember> {
+    pub(super) fn events_members(&self, key: &str, held: Held<'_>) -> Vec<Arc<dyn Worker>> {
         self.engines
             .get(key)
             .into_iter()
             .flat_map(|s| s.members.values())
             .filter(|m| m.kind == SubscriptionKind::Events)
-            .filter_map(|m| Some((m.worker.upgrade().filter(held)?, m.model_id.clone())))
+            .filter_map(|m| m.worker.upgrade().filter(held))
             .collect()
     }
 
     pub(super) fn has_events_member(&self, model: &str, held: Held<'_>) -> bool {
+        let ok = |m: &Member| {
+            m.kind == SubscriptionKind::Events
+                && m.model_id == model
+                && m.worker.upgrade().as_ref().is_some_and(held)
+        };
         self.engines
             .values()
             .flat_map(|s| s.members.values())
-            .any(|m| {
-                m.kind == SubscriptionKind::Events
-                    && m.model_id == model
-                    && m.worker.upgrade().as_ref().is_some_and(held)
-            })
+            .any(ok)
     }
 
     /// Whether the slot's member under `worker`'s URL is this object (the
@@ -390,11 +382,10 @@ mod tests {
     }
 
     #[test]
-    fn events_members_and_member_replacement_track_kind_and_runtime() {
+    fn events_members_and_leave_track_kind_and_runtime() {
         let mut slots = Slots::<u8>::default();
         let (events, loads) = (rank_worker(0), rank_worker(1));
         let events_rt = events.runtime_state().expect("runtime");
-        events_rt.init_kv_event_stats(true);
 
         slots.join(ENGINE, &events, "m".to_string(), Events);
         slots.join(ENGINE, &loads, "m".to_string(), Loads);
@@ -406,22 +397,12 @@ mod tests {
             Some(Events)
         );
 
-        let shared = rank_worker(0);
-        assert!(shared.inherit_shared_state_from(events.as_ref()));
-        slots.join(ENGINE, &shared, "m".to_string(), Events);
-        assert!(events_rt
-            .kv_event_totals()
-            .is_some_and(|t| t.events_subscribed));
-
-        let fresh = rank_worker(0);
-        slots.join(ENGINE, &fresh, "m".to_string(), Events);
-        assert!(!events_rt
-            .kv_event_totals()
-            .is_some_and(|t| t.events_subscribed));
-
-        let left = slots.leave(ENGINE, fresh.url()).expect("member left");
+        let left = slots.leave(ENGINE, events.url()).expect("member left");
         assert_eq!(left.kind, Events);
-        assert!(left.runtime.is_some());
+        assert!(left
+            .runtime
+            .and_then(|r| r.upgrade())
+            .is_some_and(|rt| Arc::ptr_eq(&rt, &events_rt)));
         assert!(!slots.has_events_member("m", &|_| true));
         assert!(slots.events_members(ENGINE, &|_| true).is_empty());
         assert_eq!(slots.workers(ENGINE, &|_| true).len(), 1);

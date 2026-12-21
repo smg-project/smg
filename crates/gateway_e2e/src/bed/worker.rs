@@ -49,20 +49,24 @@ impl Worker {
         self.place.spec.role()
     }
 
-    pub(crate) fn expected_urls(&self) -> Vec<String> {
-        let mut it = self.place.spec.args.iter();
-        let mut dp = None;
-        while let Some(a) = it.next().filter(|_| self.place.spec.speaks_grpc()) {
-            dp = if a == "--grpc-dp-size" {
-                it.next().map(String::as_str)
-            } else {
-                a.strip_prefix("--grpc-dp-size=").or(dp)
-            };
+    pub(crate) fn expected_urls(&self, gateway_args: &[String]) -> Vec<String> {
+        let flag = match self.role() {
+            cell::Role::Single => None,
+            cell::Role::Prefill => Some("--prefill-dp-aware"),
+            cell::Role::Decode => Some("--decode-dp-aware"),
+            cell::Role::Encode => Some("--encode-dp-aware"),
+        };
+        if self.place.spec.speaks_grpc()
+            && flag.is_none_or(|f| flag_value(gateway_args, f) != Some("false"))
+        {
+            if let Some(n) = flag_value(&self.place.spec.args, "--grpc-dp-size")
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 1)
+            {
+                return (0..n).map(|r| format!("{}@{r}", self.url)).collect();
+            }
         }
-        match dp.and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 1) {
-            Some(n) => (0..n).map(|r| format!("{}@{r}", self.url)).collect(),
-            None => vec![self.url.clone()],
-        }
+        vec![self.url.clone()]
     }
 
     pub(crate) fn prior_before_registration(&self) -> u64 {
@@ -231,6 +235,18 @@ impl Bed {
         }
         (all, first_error)
     }
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let (mut it, mut last) = (args.iter(), None);
+    while let Some(arg) = it.next().filter(|a| *a != "--") {
+        if arg == flag {
+            last = it.next().map(String::as_str);
+        } else if let Some(v) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+            last = Some(v);
+        }
+    }
+    last
 }
 
 pub(crate) fn strip_dp_rank(url: &str) -> &str {

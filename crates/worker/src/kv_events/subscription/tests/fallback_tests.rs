@@ -67,6 +67,7 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
             Some(weak_loads),
             &mut backoff,
             |_| {},
+            None,
         )
         .await;
     });
@@ -178,6 +179,7 @@ async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster()
             Some(weak_loads),
             &mut backoff,
             |_| {},
+            None,
         )
         .await;
     });
@@ -242,6 +244,7 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
                 Some(weak_loads),
                 &mut backoff,
                 |_| {},
+                None,
             )
             .await;
         });
@@ -308,6 +311,7 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
             None,
             &mut backoff,
             |_| {},
+            None,
         );
         tokio::pin!(loop_fut);
 
@@ -360,6 +364,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
             None,
             &mut backoff,
             |_| {},
+            None,
         );
         tokio::pin!(loop_fut);
 
@@ -389,6 +394,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
         model_id: "m",
         load_sink: None,
         wake: wake.as_ref(),
+        avail: None,
     };
     let started = tokio::time::Instant::now();
     let round = Rounds::subscription_round(&sub, &mut backoff, &mut leaving).await;
@@ -425,6 +431,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             None,
             &mut backoff,
             |_| {},
+            None,
         )
         .await
     );
@@ -439,6 +446,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             None,
             &mut backoff,
             |_| {},
+            None,
         )
         .await
     );
@@ -518,6 +526,7 @@ async fn loads_only_unimplemented_logs_servicer_reason_and_stops() {
                 None,
                 &mut backoff,
                 |_| {},
+                None,
             ),
         )
         .await
@@ -612,6 +621,7 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
             Some(weak_loads),
             &mut backoff,
             |_| {},
+            None,
         ),
     )
     .await

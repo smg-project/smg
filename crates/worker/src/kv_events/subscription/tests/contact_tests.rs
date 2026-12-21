@@ -48,6 +48,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         model_id: "m",
         load_sink: None,
         wake: None,
+        avail: None,
     };
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
@@ -88,6 +89,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         model_id: "m",
         load_sink: None,
         wake: None,
+        avail: None,
     };
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let _ = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;

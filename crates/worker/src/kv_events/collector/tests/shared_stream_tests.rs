@@ -1000,13 +1000,14 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
     let (exit_tx, exit_rx) = oneshot::channel::<()>();
     let (done_tx, done) = watch::channel(());
     let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
-    let (slots, host, sinks, registry, freed_places, stopped) = (
+    let (slots, host, sinks, registry, freed_places, stopped, avail_lock) = (
         Arc::clone(&collector.worker_handles),
         Arc::clone(&collector.host),
         Arc::clone(&collector.load_sink),
         Arc::clone(&collector.worker_registry),
         collector.freed_places.clone(),
         Arc::clone(&collector.stopped),
+        Arc::clone(&collector.avail_lock),
     );
     let task_key = key.clone();
     #[expect(
@@ -1022,6 +1023,7 @@ async fn a_join_whose_task_drops_its_roster_mid_turn_restarts_and_delivers_recor
             registry: &registry,
             freed_places: &freed_places,
             stopped: &stopped,
+            avail_lock: &avail_lock,
         };
         KvEventCollector::<RecordingHost>::lift_turn(&start, &task_key, id).await;
         drop(done_tx);
@@ -1379,7 +1381,10 @@ async fn a_non_carrier_events_removal_runs_under_permits_while_sibling_records_l
 async fn a_non_carrier_member_removal_wakes_waiting_worker_and_blocks_stop() {
     let base = "grpc://shared-wake:9000";
     let engine = ScriptedEngine::new(Script::Open);
-    let host = Arc::new(RecordingHost::default());
+    let host = Arc::new(RecordingHost {
+        loads_only_open: true,
+        ..RecordingHost::default()
+    });
     host.remove_count.store(1, Ordering::Relaxed);
     let collector = KvEventCollector::new(Arc::clone(&host));
     let ranks: Vec<_> = (0..3)
@@ -1407,24 +1412,39 @@ async fn a_non_carrier_member_removal_wakes_waiting_worker_and_blocks_stop() {
         .expect("channel open");
     assert_eq!(&*model, UNKNOWN_MODEL_ID);
 
-    let permits = SINK_REMOVAL_PERMITS
-        .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
-        .await
-        .expect("semaphore open");
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    *host.remove_gate.lock() = Some((entered_tx, release_rx));
     {
         let rem = collector.on_worker_removed(ranks[2].url());
-        assert!(tokio::time::timeout(Duration::from_millis(50), rem)
-            .await
-            .is_err());
+        tokio::select! {
+            () = rem => panic!("remove_member_count gate did not hold"),
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("non-carrier cleanup entered remove_member_count")
+                    .expect("gate sender alive");
+            }
+        }
     }
     let mut stop = std::pin::pin!(collector.stop());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = &mut stop => panic!("stop returned before non-carrier cleanup finished"),
+            () = async {
+                while Arc::strong_count(&ranks[0]) > 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .expect("carrier exited while non-carrier cleanup stayed blocked");
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut stop)
             .await
             .is_err(),
-        "stop waits for in-flight non-carrier leaving cleanup"
+        "stop waits for in-flight non-carrier leaving cleanup after carrier exits"
     );
-    drop(permits);
+    release_tx.send(()).expect("release cleanup");
     tokio::time::timeout(Duration::from_secs(5), stop)
         .await
         .expect("stop finishes once leaving cleanup completes");
@@ -1466,8 +1486,7 @@ async fn a_shared_events_stream_propagates_unavailable_to_events_members_only() 
     assert!(!is_unavail(&ranks[2]));
 
     let late = engine.rank_worker(base, 3, 4);
-    let carrier_rt = ranks[0].runtime_state().map(|r| Arc::downgrade(&r));
-    KvEventCollector::<RecordingHost>::init_events_member(late.url(), &late, carrier_rt.as_ref());
+    KvEventCollector::<RecordingHost>::init_events_member(late.url(), &late, is_unavail(&ranks[0]));
     assert!(is_unavail(&late));
     assert!(late
         .runtime_state()
@@ -1562,7 +1581,7 @@ async fn a_departing_events_member_clears_shared_runtime_without_live_arc_or_cal
         KvEventCollector::<RecordingHost>::init_events_member(
             rank1_again.url(),
             &rank1_again,
-            None,
+            false,
         );
     }
     assert!(rank1_rt
@@ -1633,5 +1652,250 @@ async fn carrier_removal_defers_model_left_while_sibling_events_member_remains()
     assert!(host
         .calls()
         .contains(&format!("model_left {UNKNOWN_MODEL_ID}")));
+    collector.stop().await;
+}
+
+#[test]
+fn a_departing_non_carrier_lift_recreates_no_series_after_upkeep() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    const URL_BASE: &str = "grpc://departing-late-write:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let engine = ScriptedEngine::new(Script::Open);
+            let host = Arc::new(RecordingHost {
+                loads_only_open: true,
+                ..RecordingHost::default()
+            });
+            let collector = KvEventCollector::new(host);
+            let rank0 = engine.rank_worker(URL_BASE, 0, 4);
+            let rank1 = engine.rank_worker(URL_BASE, 1, 4);
+            let rank1_url = rank1.url().to_string();
+            let rank1_rt = rank1.runtime_state().expect("runtime");
+            let listed = || {
+                let mut rendered = String::new();
+                series.render_into(&mut rendered);
+                rendered
+                    .lines()
+                    .any(|line| line.contains(&format!("worker=\"{rank1_url}\"")))
+            };
+            seed_shared_slot(
+                &collector,
+                URL_BASE,
+                &[
+                    (&rank0, SubscriptionKind::Events),
+                    (&rank1, SubscriptionKind::Events),
+                ],
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+                .await
+                .expect("carrier subscribes");
+            assert!(listed(), "departing rank publishes its series");
+
+            let mut handles = collector.worker_handles.lock().await;
+            let start = collector.start();
+            let r0_left = handles
+                .leave(URL_BASE, rank0.url())
+                .map(|m| (rank0.url(), m));
+            let Settled::Stop(sub) =
+                KvEventCollector::settle(&mut handles, &start, URL_BASE, r0_left)
+            else {
+                panic!("carrier leave reserves slot");
+            };
+            let _ = sub.shutdown_tx.send(());
+            let r1_left = handles
+                .leave(URL_BASE, &rank1_url)
+                .map(|m| (rank1_url.as_str(), m));
+            assert!(matches!(
+                KvEventCollector::settle(&mut handles, &start, URL_BASE, r1_left),
+                Settled::Leaving(_)
+            ));
+            Metrics::remove_worker_metrics(&rank1_url, Arc::downgrade(&rank1));
+            let witness = Arc::downgrade(&rank1);
+            drop(rank1);
+
+            wait_until("carrier task dropped roster holding rank1", || {
+                witness.strong_count() == 0
+            })
+            .await;
+            series.run_upkeep();
+            assert!(!series.is_retired(&rank1_url));
+            assert!(!listed());
+
+            drop(handles);
+            tokio::time::timeout(Duration::from_secs(5), sub.handle)
+                .await
+                .expect("carrier task finishes")
+                .expect("carrier task exits cleanly");
+            assert!(!listed(), "departing member lift recreated no series");
+            assert!(!rank1_rt
+                .kv_event_totals()
+                .is_some_and(|t| t.events_subscribed || t.unavailable));
+            collector.stop().await;
+        });
+    });
+}
+
+#[tokio::test]
+async fn a_panicking_non_carrier_member_cleanup_still_publishes_a_freed_place() {
+    let base = "grpc://shared-panic-wake:9000";
+    let engine = ScriptedEngine::new(Script::Open);
+    let host = Arc::new(RecordingHost::default());
+    host.panic_on_remove.store(true, Ordering::Relaxed);
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    let ranks: Vec<_> = (0..2)
+        .map(|rank| engine.rank_worker(base, rank, 4))
+        .collect();
+    seed_shared_slot(
+        &collector,
+        base,
+        &[
+            (&ranks[0], SubscriptionKind::Events),
+            (&ranks[1], SubscriptionKind::Events),
+        ],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("carrier subscribes");
+
+    let mut freed_rx = collector.freed_places.subscribe();
+    collector.on_worker_removed(ranks[1].url()).await;
+    let (model, _) = tokio::time::timeout(Duration::from_millis(500), freed_rx.recv())
+        .await
+        .expect("panicking non-carrier removal still publishes a freed place")
+        .expect("channel open");
+    assert_eq!(&*model, UNKNOWN_MODEL_ID);
+    assert!(!ranks[1]
+        .runtime_state()
+        .and_then(|s| s.kv_event_totals())
+        .is_some_and(|t| t.events_subscribed));
+    collector.stop().await;
+}
+
+#[tokio::test]
+async fn carrier_handoff_preserves_unavailable_until_successor_connects() {
+    let base = "grpc://shared-handoff-unavail:9000";
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::Refuse(Status::failed_precondition("relay down")),
+        Script::Open,
+        Script::Hang,
+        Script::Open,
+    ]));
+    let collector = new_collector();
+    let reached = Arc::new(Reached::default());
+    collector.set_load_sink(&reached);
+    let ranks: Vec<_> = (0..2)
+        .map(|rank| engine.rank_worker(base, rank, 4))
+        .collect();
+    seed_shared_slot(
+        &collector,
+        base,
+        &[
+            (&ranks[0], SubscriptionKind::Events),
+            (&ranks[1], SubscriptionKind::Events),
+        ],
+    )
+    .await;
+    let is_unavail = |w: &Arc<dyn Worker>| {
+        w.runtime_state()
+            .and_then(|s| s.kv_event_totals())
+            .is_some_and(|t| t.unavailable)
+    };
+    wait_until("unavailable propagates to both events members", || {
+        is_unavail(&ranks[0]) && is_unavail(&ranks[1])
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("carrier entered loads fallback");
+
+    collector.on_worker_removed(ranks[0].url()).await;
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(3))
+        .await
+        .expect("successor started subscribing");
+    assert!(
+        is_unavail(&ranks[1]),
+        "unavailable survives carrier handoff until successor connects"
+    );
+    wait_until("unavailable clears once successor connects", || {
+        !is_unavail(&ranks[1])
+    })
+    .await;
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_roster_snapshot_cannot_raise_unavailable_for_a_departed_member() {
+    let base = "grpc://shared-stale-roster:9000";
+    let engine = ScriptedEngine::new(Script::Refuse(Status::unimplemented("no kv events")));
+    let collector = new_collector();
+    let ranks: Vec<_> = (0..2)
+        .map(|rank| engine.rank_worker(base, rank, 4))
+        .collect();
+    let (locked_tx, locked_rx) = sync_mpsc::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let lock = Arc::clone(&collector.avail_lock);
+    let holder = std::thread::spawn(move || {
+        let _guard = lock.lock();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().expect("holder acquired avail_lock");
+    let roster = {
+        let mut handles = collector.worker_handles.lock().await;
+        handles.join(
+            base,
+            &ranks[0],
+            UNKNOWN_MODEL_ID.to_string(),
+            SubscriptionKind::Events,
+        );
+        handles.join(
+            base,
+            &ranks[1],
+            UNKNOWN_MODEL_ID.to_string(),
+            SubscriptionKind::Events,
+        );
+        KvEventCollector::spawn_slot_task(&mut handles, &collector.start(), base);
+        let Some(Slot::Active(sub)) = handles.get(base) else {
+            panic!("active slot");
+        };
+        sub.roster.upgrade().expect("live roster")
+    };
+    let is_unavail = |w: &Arc<dyn Worker>| {
+        w.runtime_state()
+            .and_then(|s| s.kv_event_totals())
+            .is_some_and(|t| t.unavailable)
+    };
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+        .await
+        .expect("carrier subscribed");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !is_unavail(&ranks[0]) && !is_unavail(&ranks[1]),
+        "set_unavailable must serialize with avail_lock"
+    );
+    roster.store(Arc::new(EngineRoster::from_workers(std::iter::once(
+        &ranks[0],
+    ))));
+    release_tx.send(()).expect("release avail_lock");
+    holder.join().expect("holder thread exits");
+    wait_until("carrier marked unavailable", || is_unavail(&ranks[0])).await;
+    assert!(
+        !is_unavail(&ranks[1]),
+        "stale roster snapshot must not raise unavailable on departed member"
+    );
     collector.stop().await;
 }

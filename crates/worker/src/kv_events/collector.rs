@@ -3,7 +3,7 @@
 //! an events subscription feeds is the host's ([`KvEventHost`]).
 //! Ranked gRPC `Loads` workers share an engine slot; all others use their URL.
 //! - Carrier and roster hold only registry-held members (`still_held`).
-//! - Every leave stops and awaits the slot task before returning.
+//! - Carrier or `Loads` leaves stop and await the slot task; non-carrier `Events` leaves await member cleanup.
 //! - Freeing a slot starts its members' stream; ended tasks restart on join.
 
 use std::sync::{
@@ -165,6 +165,7 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// `try_lock`, and a task fences and reads it behind its enroll turn, so a
     /// task holding the lock at that try reads it set and opens no stream.
     stopped: Arc<AtomicBool>,
+    avail_lock: Arc<parking_lot::Mutex<()>>,
     /// Says each place the sink has let go: its model, and a mark. A task
     /// whose open the host answered `LoadsOnly` listens, and the one that
     /// sets the mark of a place of its model asks the host again.
@@ -209,7 +210,7 @@ struct Reservation {
     /// The URL of the worker that carried the stream.
     worker_url: String,
     /// Non-carrier `Events` members that left while this removal ran.
-    departing: Vec<(String, Option<Weak<WorkerRuntime>>)>,
+    departing: Vec<(String, Member)>,
 }
 
 /// Tracks the state of a slot's live subscription.
@@ -246,6 +247,7 @@ struct Start<'a, H: KvEventHost> {
     registry: &'a Arc<OnceLock<Weak<dyn WorkerLookup>>>,
     freed_places: &'a broadcast::Sender<(Arc<str>, Arc<AtomicBool>)>,
     stopped: &'a Arc<AtomicBool>,
+    avail_lock: &'a Arc<parking_lot::Mutex<()>>,
 }
 
 enum Settled {
@@ -265,6 +267,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             load_sink: Arc::new(OnceLock::new()),
             worker_registry: Arc::new(OnceLock::new()),
             stopped: Arc::default(),
+            avail_lock: Arc::default(),
             freed_places: broadcast::channel(FREED_PLACES_KEPT).0,
             #[cfg(test)]
             after_done_open: parking_lot::Mutex::new(None),
@@ -279,6 +282,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             registry: &self.worker_registry,
             freed_places: &self.freed_places,
             stopped: &self.stopped,
+            avail_lock: &self.avail_lock,
         }
     }
 
@@ -446,10 +450,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
             }
             if let Some((roster, active_kind, carrier_rt)) = roster {
+                let _g = self.avail_lock.lock();
                 roster.store(Arc::new(Self::roster(&handles, &self.start(), &key)));
                 if kind == SubscriptionKind::Events && active_kind == SubscriptionKind::Events {
-                    Self::init_events_member(&url, worker, carrier_rt.as_ref());
+                    let rt = carrier_rt.as_ref().and_then(Weak::upgrade);
+                    Self::init_events_member(&url, worker, Self::unavail(rt.as_deref()));
                 }
+                drop(_g);
                 if Arc::strong_count(&roster) > 1 {
                     return;
                 }
@@ -471,8 +478,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
-    /// Under the slot lock, behind a change of the slot's members, the
-    /// module's rule: a running `Events` stream survives non-carrier leaves.
+    /// Under the slot lock, behind a change of the slot's members, the module's
+    /// rule: a running stream ends when its carrier leaves (any member for
+    /// `Loads`), and a free or ended slot gets the stream its members want.
     fn settle(
         handles: &mut Slots<Slot>,
         start: &Start<'_, H>,
@@ -485,10 +493,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }) {
             if let Some(Slot::Removing(res)) = handles.get_mut(key) {
                 if res.worker_url != url {
-                    res.departing.push((url.to_owned(), m.runtime));
+                    res.departing.push((url.to_owned(), m));
                 }
             } else {
-                Self::clear_flags(handles, url, m.runtime.and_then(|r| r.upgrade()));
+                let (w, l) = (m.worker.upgrade(), start.avail_lock);
+                Self::clear_flags(handles, l, url, w.is_some(), m.runtime.as_ref());
             }
         }
         settled
@@ -520,12 +529,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
                                 && c.worker.upgrade().as_ref().is_some_and(&held)
                         });
                     if keep {
+                        let _g = start.avail_lock.lock();
                         roster.store(Arc::new(Self::roster(handles, start, key)));
-                        return if m.kind == SubscriptionKind::Events {
-                            Self::spawn_member_cleanup(handles, start, key, url, m)
-                        } else {
-                            Settled::Done
-                        };
+                        drop(_g);
+                        if m.kind == SubscriptionKind::Events {
+                            return Self::leave_one(handles, start, key, url, m);
+                        }
+                        return Settled::Done;
                     }
                 }
                 let taken = Self::begin_removal(handles, start, key);
@@ -544,92 +554,75 @@ impl<H: KvEventHost> KvEventCollector<H> {
         Settled::Done
     }
 
-    fn init_events_member(url: &str, w: &Arc<dyn Worker>, rt: Option<&Weak<WorkerRuntime>>) {
+    fn unavail(rt: Option<&WorkerRuntime>) -> bool {
+        rt.and_then(WorkerRuntime::kv_event_totals)
+            .is_some_and(|t| t.events_subscribed && t.unavailable)
+    }
+
+    /// Caller holds `avail_lock` (or runs before spawn), serializing with `set_unavailable`.
+    fn init_events_member(url: &str, w: &Arc<dyn Worker>, unavailable: bool) {
         Metrics::init_kv_event_series(url);
-        let Some(state) = w.runtime_state() else {
-            return;
-        };
-        state.init_kv_event_stats(true);
-        let unavail = || {
-            rt.and_then(Weak::upgrade)
-                .and_then(|s| s.kv_event_totals())
-                .is_some_and(|t| t.unavailable)
-        };
-        if unavail() {
-            Metrics::set_kv_events_unavailable(url, true);
-            state.set_kv_events_unavailable(true);
-            if !unavail() {
-                Metrics::set_kv_events_unavailable(url, false);
-                state.set_kv_events_unavailable(false);
+        let keep = |s: &Arc<WorkerRuntime>| !(unavailable && Self::unavail(Some(s)));
+        if let Some(s) = w.runtime_state().filter(keep) {
+            s.init_kv_event_stats(true);
+            if unavailable {
+                Metrics::set_kv_events_unavailable(url, true);
+                s.set_kv_events_unavailable(true);
             }
         }
     }
 
-    fn spawn_member_cleanup(
-        handles: &mut Slots<Slot>,
-        start: &Start<'_, H>,
-        key: &str,
-        url: &str,
-        left: &Member,
-    ) -> Settled {
+    fn leave_one(h: &mut Slots<Slot>, s: &Start<'_, H>, k: &str, u: &str, m: &Member) -> Settled {
         let (done_tx, done_rx) = watch::channel(());
         let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
-        let (u, engine, model) = (url.to_owned(), key.to_owned(), left.model_id.clone());
-        handles.leaving.insert(u.clone(), (id, done_rx.clone()));
-        let (writer, runtime) = (left.worker.upgrade(), left.runtime.clone());
-        let (slots, host) = (Arc::downgrade(start.slots), Arc::clone(start.host));
-        let freed = start.freed_places.clone();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "runs remove_member_count off-path"
-        )]
+        let (u, eng, model) = (u.to_owned(), k.to_owned(), m.model_id.clone());
+        h.leaving.insert(u.clone(), (id, done_rx.clone()));
+        let (writer, runtime) = (m.worker.upgrade(), m.runtime.clone());
+        let (slots, host) = (Arc::downgrade(s.slots), Arc::clone(s.host));
+        let (freed, avail) = (s.freed_places.clone(), Arc::clone(s.avail_lock));
+        #[expect(clippy::disallowed_methods, reason = "off-path member cleanup")]
         tokio::spawn(async move {
             let _done = done_tx;
-            if let Ok(permit) = super::subscription::SINK_REMOVAL_PERMITS.acquire().await {
-                let url_bg = u.clone();
-                match tokio::task::spawn_blocking(move || {
-                    let _p = permit;
-                    host.remove_member_count(&engine, &url_bg)
-                })
-                .await
-                {
-                    Ok(n) => {
-                        let m: Arc<str> = Arc::from(model.as_str());
-                        for _ in 0..n {
-                            let _ = freed.send((Arc::clone(&m), Arc::default()));
-                        }
-                    }
-                    Err(error) => error!(
-                        worker_url = %Endpoint::redacted_str(&u),
-                        %error,
-                        "Index member cleanup task failed"
-                    ),
-                }
+            let bg = u.clone();
+            let n = Rounds::run_sink_removal(&u, move || host.remove_member_count(&eng, &bg)).await;
+            let m: Arc<str> = model.into();
+            for _ in 0..n {
+                let _ = freed.send((Arc::clone(&m), Arc::default()));
             }
             if let Some(slots) = slots.upgrade() {
-                let mut handles = slots.lock().await;
-                if handles.leaving.get(&u).is_some_and(|(cur, _)| *cur == id) {
-                    handles.leaving.remove(&u);
+                let mut h = slots.lock().await;
+                if h.leaving.get(&u).is_some_and(|(cur, _)| *cur == id) {
+                    h.leaving.remove(&u);
                 }
-                Self::clear_flags(&handles, &u, runtime.as_ref().and_then(Weak::upgrade));
+                Self::clear_flags(&h, &avail, &u, writer.is_some(), runtime.as_ref());
             }
             drop(writer);
         });
         Settled::Leaving(done_rx)
     }
 
-    fn clear_flags(handles: &Slots<Slot>, url: &str, rt: Option<Arc<WorkerRuntime>>) {
-        let events = handles
+    fn clear_flags(
+        h: &Slots<Slot>,
+        lock: &parking_lot::Mutex<()>,
+        url: &str,
+        gauge: bool,
+        rt: Option<&Weak<WorkerRuntime>>,
+    ) {
+        let _g = lock.lock();
+        let events = h
             .key_of(url)
-            .and_then(|k| handles.member(k, url))
+            .and_then(|k| h.member(k, url))
             .filter(|m| m.kind == SubscriptionKind::Events);
-        if events.is_none() {
+        if events.is_none() && gauge {
             Metrics::set_kv_events_unavailable(url, false);
         }
         let cur = events
             .and_then(|m| m.runtime.as_ref())
             .and_then(Weak::upgrade);
-        if let Some(s) = rt.filter(|r| !cur.as_ref().is_some_and(|c| Arc::ptr_eq(r, c))) {
+        if let Some(s) = rt
+            .and_then(Weak::upgrade)
+            .filter(|r| !cur.as_ref().is_some_and(|c| Arc::ptr_eq(r, c)))
+        {
             s.clear_kv_event_subscription();
         }
     }
@@ -664,8 +657,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let join_error = Metrics::kv_event_join_error_counter(&url);
         let runtime = worker.runtime_state();
         if kind == SubscriptionKind::Events {
-            for (member, _) in handles.events_members(key, &|w| Self::still_held(start, w)) {
-                Self::init_events_member(member.url(), &member, None);
+            let ms = handles.events_members(key, &|w| Self::still_held(start, w));
+            let u = ms
+                .iter()
+                .any(|m| Self::unavail(m.runtime_state().as_deref()));
+            for m in &ms {
+                Self::init_events_member(m.url(), m, u);
             }
         } else if let Some(state) = &runtime {
             state.init_kv_event_stats(false);
@@ -690,6 +687,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let (sinks, load_sink) = (Arc::clone(start.load_sink), start.load_sink.get().cloned());
         let (slot_key, registry) = (key.to_string(), Arc::clone(start.registry));
         let (freed_places, stopped) = (start.freed_places.clone(), Arc::clone(start.stopped));
+        let avail_lock = Arc::clone(start.avail_lock);
         let roster = Arc::new(ArcSwap::from_pointee(Self::roster(handles, start, key)));
         let reached = Arc::downgrade(&roster);
 
@@ -706,7 +704,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             // JoinError would only be observed at worker removal, leaving the
             // sink silently without this worker's events until then.
             let opener = &host;
-            let (task_slots, key) = (&slots, &slot_key);
+            let (task_slots, key, task_avail) = (&slots, &slot_key, &avail_lock);
             let (task_freed, task_stopped) = (&freed_places, &stopped);
             let mut shutdown_rx = shutdown_rx;
             let result = std::panic::AssertUnwindSafe(async move {
@@ -746,6 +744,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         load_sink.clone(),
                         &mut backoff,
                         say_freed,
+                        Some(task_avail.as_ref()),
                     );
                     if let Some(mut freed) = refused {
                         let place = Self::open_at_a_freed_place(
@@ -832,6 +831,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     registry: &registry,
                     freed_places: &freed_places,
                     stopped: &stopped,
+                    avail_lock: &avail_lock,
                 };
                 Self::lift_turn(&start, key, id).await;
             }
@@ -933,6 +933,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             Arc::clone(&self.worker_registry),
         );
         let (freed_places, stopped) = (self.freed_places.clone(), Arc::clone(&self.stopped));
+        let avail_lock = Arc::clone(&self.avail_lock);
         #[expect(
             clippy::disallowed_methods,
             reason = "reaps a mid-join retired task so JoinError and fallback lift run without suspending the add"
@@ -952,6 +953,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     registry: &registry,
                     freed_places: &freed_places,
                     stopped: &stopped,
+                    avail_lock: &avail_lock,
                 };
                 let mut handles = slots.lock().await;
                 Self::lift_reservation(&mut handles, &start, &key, id);
@@ -985,8 +987,15 @@ impl<H: KvEventHost> KvEventCollector<H> {
             held.kind,
             held.runtime.as_ref(),
         );
-        for (url, rt) in held.departing {
-            Self::clear_flags(handles, &url, rt.and_then(|r| r.upgrade()));
+        for (url, m) in held.departing {
+            let w = m.worker.upgrade();
+            Self::clear_flags(
+                handles,
+                start.avail_lock,
+                &url,
+                w.is_some(),
+                m.runtime.as_ref(),
+            );
         }
         Self::spawn_slot_task(handles, start, key);
     }
@@ -1011,7 +1020,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         // stale caller, and a caller that dropped `on_worker_removed` early
         // does not leave it raised.
         if kind == SubscriptionKind::Events || key == worker_url {
-            Self::clear_flags(handles, worker_url, runtime.and_then(Weak::upgrade));
+            Self::clear_flags(handles, start.avail_lock, worker_url, true, runtime);
         }
         // Runs under the slot lock, which `on_worker_added` holds from its `enroll` to its insert:
         // a racing add is either counted below or enrolls after the host hears the model left.
@@ -1096,6 +1105,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
     ) -> Option<WorkerSubscription> {
         match handles.remove(key) {
             Some(Slot::Active(sub)) => {
+                if let Some(roster) = sub.roster.upgrade() {
+                    let _g = start.avail_lock.lock();
+                    roster.store(Arc::new(EngineRoster::default()));
+                }
                 if sub.ended || sub.done.has_changed().is_err() {
                     Self::subscription_gone(
                         handles,
@@ -1292,7 +1305,10 @@ mod tests {
     mod refusal_tests;
     mod shared_stream_tests;
 
-    use std::{sync::atomic::AtomicUsize, time::Duration};
+    use std::{
+        sync::{atomic::AtomicUsize, mpsc as sync_mpsc},
+        time::Duration,
+    };
 
     use tracing_test::traced_test;
 
@@ -1306,12 +1322,16 @@ mod tests {
         worker::{HealthCheckConfig, RuntimeType, WorkerType},
     };
 
+    type RemoveGate = (oneshot::Sender<()>, sync_mpsc::Receiver<()>);
+
     #[derive(Default)]
     struct RecordingHost {
         calls: parking_lot::Mutex<Vec<String>>,
         refuses_open: bool,
         loads_only_open: bool,
         remove_count: AtomicUsize,
+        panic_on_remove: AtomicBool,
+        remove_gate: parking_lot::Mutex<Option<RemoveGate>>,
         opened: tokio::sync::Notify,
     }
 
@@ -1368,6 +1388,14 @@ mod tests {
             self.calls
                 .lock()
                 .push(format!("remove_member {engine} {worker_url}"));
+            if let Some((entered, release)) = self.remove_gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            assert!(
+                !self.panic_on_remove.load(Ordering::Relaxed),
+                "simulated remove_member_count panic"
+            );
             self.remove_count.load(Ordering::Relaxed)
         }
 

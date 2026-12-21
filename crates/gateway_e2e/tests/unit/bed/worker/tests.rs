@@ -223,11 +223,69 @@ fn dp_grpc_worker_expands_expected_urls_and_maps_rank_headers() {
     worker.place.spec.wire = Some(Some(cell::Wire::Grpc));
     worker.place.spec.args = vec!["--grpc-dp-size".into(), "2".into()];
     assert_eq!(
-        worker.expected_urls(),
+        worker.expected_urls(&[]),
         ["grpc://127.0.0.1:7001@0", "grpc://127.0.0.1:7001@1"]
     );
     worker.place.spec.args = vec!["--grpc-dp-size=3".into()];
-    assert_eq!(worker.expected_urls().len(), 3);
+    assert_eq!(worker.expected_urls(&[]).len(), 3);
     worker.place.spec.args = vec!["--grpc-dp-size=1".into()];
-    assert_eq!(worker.expected_urls(), ["grpc://127.0.0.1:7001"]);
+    assert_eq!(worker.expected_urls(&[]), ["grpc://127.0.0.1:7001"]);
+}
+
+#[test]
+fn dp_grpc_expected_urls_honors_per_role_dp_awareness() {
+    let bed = bed_of(&[
+        ("p", "grpc://127.0.0.1:7001"),
+        ("d", "grpc://127.0.0.1:7002"),
+        ("s", "grpc://127.0.0.1:7003"),
+    ]);
+    let make = |name: &str, role: Option<cell::Role>| {
+        let mut w = bed.worker(name).unwrap().clone();
+        w.place.spec.wire = Some(Some(cell::Wire::Grpc));
+        w.place.spec.role = role.map(Some);
+        w.place.spec.args = vec!["--grpc-dp-size".into(), "2".into()];
+        w
+    };
+    let prefill = make("p", Some(cell::Role::Prefill));
+    let decode = make("d", Some(cell::Role::Decode));
+    let single = make("s", None);
+
+    let decode_grouped: Vec<String> = ["--decode-dp-aware", "false"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        prefill.expected_urls(&decode_grouped),
+        ["grpc://127.0.0.1:7001@0", "grpc://127.0.0.1:7001@1"]
+    );
+    assert_eq!(
+        decode.expected_urls(&decode_grouped),
+        ["grpc://127.0.0.1:7002"]
+    );
+    assert_eq!(
+        single.expected_urls(&decode_grouped),
+        ["grpc://127.0.0.1:7003@0", "grpc://127.0.0.1:7003@1"]
+    );
+
+    let prefill_grouped: Vec<String> = ["--prefill-dp-aware=false"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        prefill.expected_urls(&prefill_grouped),
+        ["grpc://127.0.0.1:7001"]
+    );
+    assert_eq!(
+        decode.expected_urls(&prefill_grouped),
+        ["grpc://127.0.0.1:7002@0", "grpc://127.0.0.1:7002@1"]
+    );
+
+    let overridden: Vec<String> = ["--decode-dp-aware", "false", "--decode-dp-aware=true"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        decode.expected_urls(&overridden),
+        ["grpc://127.0.0.1:7002@0", "grpc://127.0.0.1:7002@1"]
+    );
 }
