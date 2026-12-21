@@ -1,4 +1,5 @@
 use std::{
+    net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -8,11 +9,17 @@ use smg_grpc_client::{
     tokenspeed_proto, trtllm_proto, vllm_proto,
 };
 use smg_worker::{
-    connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+    connection::engine::{EngineConnection, EngineConnector, NoConnector, ZmqLink},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        liveness,
+    },
+    identity::{basic::Worker, builder::BasicWorkerBuilder},
     labels::SUPPORTS_VISION_LABEL,
-    worker::{ProfileOptions, RuntimeType, WorkerType},
+    runtime::StallReason,
+    worker::{ConnectionMode, HealthCheckConfig, ProfileOptions, RuntimeType, WorkerType},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::{
     wrappers::{ReceiverStream, TcpListenerStream},
     StreamExt,
@@ -967,4 +974,241 @@ impl mlx_proto::mlx_engine_server::MlxEngine for Engine {
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
         Err(Status::unimplemented("not scripted"))
     }
+}
+
+struct RunningEngine {
+    addr: SocketAddr,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RunningEngine {
+    #[expect(
+        clippy::expect_used,
+        reason = "a test server that cannot bind stops the case"
+    )]
+    async fn start(addr: Option<SocketAddr>) -> Self {
+        let listener = match addr {
+            Some(addr) => {
+                let socket = tokio::net::TcpSocket::new_v4().expect("an IPv4 socket");
+                socket.set_reuseaddr(true).expect("reuseaddr");
+                socket.bind(addr).expect("rebind address");
+                socket.listen(16).expect("listen")
+            }
+            None => tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback port"),
+        };
+        let bound = listener.local_addr().expect("bound address");
+        let engine = Engine {
+            health: READY,
+            seen: Arc::default(),
+        };
+        let router = Server::builder()
+            .add_service(sglang_proto::sglang_scheduler_server::SglangSchedulerServer::new(engine));
+        let (stop, rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test server stopped explicitly at the end of each phase"
+        )]
+        let task = tokio::spawn(async move {
+            let _ = router
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Self {
+            addr: bound,
+            stop,
+            task,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("grpc://{}", self.addr)
+    }
+
+    async fn stop(self) -> SocketAddr {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+        self.addr
+    }
+}
+
+fn grpc_worker(url: &str, api_key: Option<&str>) -> Arc<dyn Worker> {
+    let mut builder = BasicWorkerBuilder::<NoConnector>::new(url)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .engine_connector(Arc::new(engine_port::GrpcConnector))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        });
+    if let Some(key) = api_key {
+        builder = builder.api_key(key);
+    }
+    Arc::new(builder.build())
+}
+
+async fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn primary_driver_drop_arms_unreachable_without_kv_errors_and_primary_reconnect_clears_it() {
+    let server = RunningEngine::start(None).await;
+    let worker = grpc_worker(&server.url(), None);
+    let runtime = worker.runtime_state().expect("basic worker runtime");
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc connection");
+    assert!(conn.health_answer().await.expect("health").healthy);
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+    assert!(!runtime.transport_failure_pending());
+    assert_eq!(worker.stall_reason(), None);
+
+    let addr = server.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        runtime.transport_failure_pending()
+            && worker.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(
+        armed,
+        "primary driver exit must arm transport_failure_pending and Unreachable without KV errors \
+         (transport_failed={}, stall={:?}, contact_age={:?})",
+        runtime.transport_failure_pending(),
+        worker.stall_reason(),
+        runtime.contact_age()
+    );
+
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let restarted = RunningEngine::start(Some(addr)).await;
+    assert!(
+        conn.health_answer()
+            .await
+            .expect("reconnect health")
+            .healthy
+    );
+    assert!(
+        !runtime.transport_failure_pending(),
+        "primary reconnect must clear transport_failure_pending"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        None,
+        "primary reconnect must lift Unreachable"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Closed,
+        "primary reconnect lifting Unreachable must reset the circuit breaker"
+    );
+    let _ = restarted.stop().await;
+}
+
+#[tokio::test]
+async fn primary_transport_liveness_tracks_adopted_replacement_and_ignores_retired_or_unadopted() {
+    let server1 = RunningEngine::start(None).await;
+    let old_worker = grpc_worker(&server1.url(), None);
+    let conn1 = old_worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc connection");
+    assert!(conn1.health_answer().await.expect("health").healthy);
+    drop(conn1);
+
+    let new_worker = grpc_worker(&server1.url(), None);
+    assert!(new_worker.inherit_shared_state_from(old_worker.as_ref()));
+    old_worker.abort_background_tasks();
+    drop(old_worker);
+    let new_rt = new_worker.runtime_state().expect("replacement runtime");
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(new_rt.contact_age());
+    tokio::time::sleep(wait).await;
+
+    let addr1 = server1.stop().await;
+    let armed = wait_for(Duration::from_secs(2), || {
+        new_rt.transport_failure_pending()
+            && new_worker.stall_reason() == Some(StallReason::Unreachable)
+    })
+    .await;
+    assert!(
+        armed,
+        "adopted channel must still drive liveness after compatible worker replacement"
+    );
+    new_worker.record_circuit_breaker_outcome(false);
+    assert_eq!(new_worker.circuit_breaker_state(), CircuitState::Open);
+    let restarted1 = RunningEngine::start(Some(addr1)).await;
+    let new_conn = new_worker
+        .engine_connection()
+        .await
+        .expect("adopted conn")
+        .expect("grpc conn");
+    assert!(new_conn.health_answer().await.expect("health").healthy);
+    assert_eq!(new_worker.stall_reason(), None);
+    assert_eq!(new_worker.circuit_breaker_state(), CircuitState::Closed);
+    let _ = restarted1.stop().await;
+
+    let server2 = RunningEngine::start(None).await;
+    let retired = grpc_worker(&server2.url(), None);
+    let retired_conn = retired
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    assert!(retired_conn.health_answer().await.expect("health").healthy);
+    retired.abort_background_tasks();
+    let _ = server2.stop().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let retired_rt = retired.runtime_state().expect("retired runtime");
+    assert!(
+        !retired_rt.transport_failure_pending(),
+        "retired worker must ignore primary transport callbacks"
+    );
+    assert_eq!(retired.stall_reason(), None);
+    drop(retired_conn);
+
+    let server3 = RunningEngine::start(None).await;
+    let keyed_old = grpc_worker(&server3.url(), Some("old-key"));
+    let old_conn = keyed_old
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    assert!(old_conn.health_answer().await.expect("health").healthy);
+    let keyed_new = grpc_worker(&server3.url(), Some("new-key"));
+    assert!(keyed_new.inherit_shared_state_from(keyed_old.as_ref()));
+    keyed_old.abort_background_tasks();
+    drop(keyed_old);
+    let _ = server3.stop().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let keyed_rt = keyed_new.runtime_state().expect("replacement runtime");
+    assert!(
+        !keyed_rt.transport_failure_pending(),
+        "unadopted channel from replaced worker must not poison replacement runtime"
+    );
+    drop(old_conn);
 }

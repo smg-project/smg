@@ -15,7 +15,7 @@ use std::{
 };
 
 use http_body::Frame;
-use smg_worker::worker::EngineDial;
+use smg_worker::worker::{EngineDial, TransportState};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
@@ -140,6 +140,7 @@ fn grpc_tls_config_validates_pem_and_sni_without_leaking_key_material() {
         DEFAULT_CONNECT_TIMEOUT,
         None,
         Some(mtls.clone()),
+        None,
     )
     .expect("grpcs origin with tls");
     assert_eq!(shared.origin.scheme_str(), Some("https"));
@@ -152,6 +153,7 @@ fn grpc_tls_config_validates_pem_and_sni_without_leaking_key_material() {
         DEFAULT_CONNECT_TIMEOUT,
         None,
         Some(mtls),
+        None,
     )
     .expect("grpcs IPv6 origin with tls");
     assert_eq!(
@@ -2470,4 +2472,130 @@ fn a_refused_endpoint_holds_a_port_a_listener_may_bind_beside() {
     socket.bind(addr).expect(
         "only a port a bind owns takes this: a dial never picks such a port as its own source",
     );
+}
+
+#[tokio::test]
+async fn transport_hook_reports_dial_failure_handshake_reset_driver_exit_redial_and_ignores_drop() {
+    let record = || {
+        let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+        let seen = Arc::clone(&events);
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+            seen.lock().expect("events").push(state);
+        })));
+        (events, dial)
+    };
+
+    let refused = testing::refused_endpoint();
+    let (events, dial) = record();
+    assert!(
+        super::connect_channel_with(&refused.url, Duration::from_millis(200), &dial)
+            .await
+            .is_err()
+    );
+    assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
+
+    let reset_url = a_peer_that_resets_the_handshake().await;
+    let (events, dial) = record();
+    let mut reset_ch =
+        Channel::unconnected_with(&reset_url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("channel");
+    assert!(
+        call(&mut reset_ch, request("/s/m", tonic::body::Body::empty()))
+            .await
+            .is_err()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while events.lock().expect("events").is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "peer that resets during handshake must report Failed and never Connected"
+    );
+
+    let unavail_listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let unavail_url = format!(
+        "http://{}",
+        unavail_listener.local_addr().expect("local addr")
+    );
+    #[expect(clippy::disallowed_methods, reason = "test-only trailers-only peer")]
+    let unavail_server = tokio::spawn(async move {
+        let (io, _) = unavail_listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        if let Some(Ok((_req, mut respond))) = h2.accept().await {
+            let reply = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "14")
+                .body(())
+                .expect("response");
+            let _ = respond.send_response(reply, true);
+        }
+        let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+    });
+    let (events, dial) = record();
+    let mut unavail_ch =
+        Channel::unconnected_with(&unavail_url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("channel");
+    let _ = call(&mut unavail_ch, request("/s/m", tonic::body::Body::empty())).await;
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "trailers-only UNAVAILABLE must not report Connected"
+    );
+    drop(unavail_ch);
+    let _ = unavail_server.await;
+
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let (events, dial) = record();
+    let mut ch = super::connect_channel_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial)
+        .await
+        .expect("connected");
+    call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("first ok");
+    call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("second ok");
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Connected],
+        "Connected fires once per connection, not on every subsequent RPC"
+    );
+
+    let addr = peer.stop().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while events.lock().expect("events").len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Connected, TransportState::Failed],
+        "server closing idle primary connection must fire Failed"
+    );
+
+    let restarted = OkPeer::start(addr.trim_start_matches("http://")).await;
+    call(&mut ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("redial ok");
+    assert_eq!(
+        *events.lock().expect("events"),
+        [
+            TransportState::Connected,
+            TransportState::Failed,
+            TransportState::Connected,
+        ],
+        "redial recovery must fire Connected again"
+    );
+
+    drop(ch);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        *events.lock().expect("events"),
+        [
+            TransportState::Connected,
+            TransportState::Failed,
+            TransportState::Connected,
+        ],
+        "dropping Channel cleanly must not fire Failed"
+    );
+    let _ = restarted.stop().await;
 }

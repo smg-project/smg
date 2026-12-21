@@ -35,7 +35,7 @@ use std::{
     future::{poll_fn, Future},
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{fence, AtomicU64, Ordering},
         Arc, Mutex, PoisonError,
     },
     task::{ready, Context, Poll, Waker},
@@ -51,7 +51,9 @@ use rustls::{
     version::{TLS12, TLS13},
     ClientConfig, RootCertStore,
 };
-use smg_worker::worker::{EngineDial, GrpcPolicyRefusal, GrpcSendPolicy};
+use smg_worker::worker::{
+    EngineDial, GrpcPolicyRefusal, GrpcSendPolicy, TransportState, TransportStateHook,
+};
 use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
@@ -140,7 +142,7 @@ impl Service<Request<tonic::body::Body>> for Channel {
                 .requests
                 .send_request(request, ended)
                 .map_err(|e| connection.end.failure(e))?;
-            exchange(response, stream, body, connection.end, ended).await
+            exchange(response, stream, body, connection.end, &shared, ended).await
         })
     }
 }
@@ -409,6 +411,8 @@ pub(crate) struct Shared {
     /// lock and knows, once it holds the lock, whether a dial ended while
     /// it waited.
     dials: AtomicU64,
+    transport_hook: Option<TransportStateHook>,
+    notify_lock: Mutex<()>,
 }
 
 impl Channel {
@@ -436,7 +440,8 @@ impl Channel {
         tls: Option<GrpcTlsConfig>,
     ) -> Result<Self, BoxError> {
         let key = checked_key(dial)?.map(Arc::as_ref);
-        let shared = Shared::unconnected_tls(endpoint, connect_timeout, key, tls)?;
+        let hook = dial.transport_hook().cloned();
+        let shared = Shared::unconnected_tls(endpoint, connect_timeout, key, tls, hook)?;
         Ok(Self::from_shared(shared, dial))
     }
 
@@ -520,7 +525,7 @@ impl Shared {
         connect_timeout: Duration,
         key: Option<&str>,
     ) -> Result<Arc<Self>, BoxError> {
-        Self::unconnected_tls(endpoint, connect_timeout, key, None)
+        Self::unconnected_tls(endpoint, connect_timeout, key, None, None)
     }
 
     fn unconnected_tls(
@@ -528,6 +533,7 @@ impl Shared {
         connect_timeout: Duration,
         key: Option<&str>,
         tls: Option<GrpcTlsConfig>,
+        transport_hook: Option<TransportStateHook>,
     ) -> Result<Arc<Self>, BoxError> {
         let origin = origin_of(endpoint, tls.is_some())?;
         let tls = if let (Some("https"), Some(cfg)) = (origin.scheme_str(), tls) {
@@ -548,7 +554,22 @@ impl Shared {
             live: Mutex::new(None),
             dial: tokio::sync::Mutex::new(None),
             dials: AtomicU64::new(0),
+            transport_hook,
+            notify_lock: Mutex::new(()),
         }))
+    }
+
+    fn notify(&self, end: Option<&Arc<End>>, state: TransportState) {
+        if let Some(hook) = &self.transport_hook {
+            let _g = self.notify_lock.lock();
+            if end.is_none_or(|e| {
+                self.live().is_some_and(|l| Arc::ptr_eq(&l.end, e))
+                    && (state != TransportState::Failed
+                        || !e.failed_reported.swap(true, Ordering::AcqRel))
+            }) {
+                hook(state);
+            }
+        }
     }
 
     fn live(&self) -> Option<Connection> {
@@ -562,7 +583,7 @@ impl Shared {
     /// has room for a stream (h2 queues the call behind the peer's
     /// concurrency limit here, no error), else the one a dial under the
     /// call gives.
-    async fn ready(&self) -> Result<Connection, BoxError> {
+    async fn ready(self: &Arc<Self>) -> Result<Connection, BoxError> {
         if let Some(mut live) = self.live() {
             if poll_fn(|cx| live.requests.poll_ready(cx)).await.is_ok() {
                 return Ok(live);
@@ -575,7 +596,7 @@ impl Shared {
         Ok(connection)
     }
 
-    async fn connected(&self) -> Result<Connection, BoxError> {
+    async fn connected(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let dials_before = self.dials.load(Ordering::Acquire);
         let mut last_dial = self.dial.lock().await;
         if let Some(mut live) = self.live() {
@@ -602,14 +623,21 @@ impl Shared {
     }
 
     /// Dials the origin and publishes the connection to the clones.
-    async fn dial(&self) -> Result<Connection, BoxError> {
+    async fn dial(self: &Arc<Self>) -> Result<Connection, BoxError> {
+        let owner = self.transport_hook.is_some().then(|| Arc::downgrade(self));
         let connection =
-            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref()).await?;
+            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref(), owner)
+                .await
+                .inspect_err(|_| self.notify(None, TransportState::Failed))?;
         let previous = self
             .live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .replace(connection.clone());
+        fence(Ordering::SeqCst);
+        if connection.end.closed.load(Ordering::Relaxed) {
+            self.notify(Some(&connection.end), TransportState::Failed);
+        }
         if previous.is_some() {
             info!(
                 "re-dialled {} after its connection ended",
@@ -627,6 +655,7 @@ async fn exchange(
     stream: SendStream<Bytes>,
     body: tonic::body::Body,
     end: Arc<End>,
+    shared: &Shared,
     ended: bool,
 ) -> Result<Response<RecvBody>, BoxError> {
     let mut response = pin!(response);
@@ -645,6 +674,17 @@ async fn exchange(
     .await?
     .map_err(|e| end.failure(e))?;
     let (mut parts, stream) = head.into_parts();
+    if !end.confirmed.load(Ordering::Relaxed) {
+        let err = parts.headers.get(&GRPC_STATUS).is_some_and(|s| {
+            matches!(
+                Code::from_bytes(s.as_bytes()),
+                Code::Unavailable | Code::Unknown | Code::Cancelled | Code::Aborted
+            )
+        });
+        if !err && !end.confirmed.swap(true, Ordering::AcqRel) {
+            shared.notify(Some(&end), TransportState::Connected);
+        }
+    }
     if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }

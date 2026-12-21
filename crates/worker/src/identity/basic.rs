@@ -30,8 +30,8 @@ use crate::{
     connection::{
         backend_tls::PoolTlsPolicyGuard,
         engine::{
-            EngineConnection, EngineConnectionCache, EngineConnector, LoadSource, ZmqLink,
-            NO_ENGINE_CONNECTOR,
+            ConnectionSlot, EngineConnection, EngineConnectionCache, EngineConnector, LoadSource,
+            ZmqLink, NO_ENGINE_CONNECTOR,
         },
         engine_admin::{
             admin_backend_client, admin_grpc_result, admin_http_post, failed, FLUSH_HTTP_TIMEOUT,
@@ -41,6 +41,7 @@ use crate::{
     },
     health::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState},
+        liveness,
         resilience::{ResolvedResilience, StatusTables},
     },
     identity::{
@@ -56,7 +57,8 @@ use crate::{
         STALE_BIT,
     },
     worker::{
-        EngineDial, ProviderType, WorkerInfo, WorkerLoadResponse, WorkerModels, WorkerStatus,
+        EngineDial, ProviderType, TransportState, TransportStateHook, WorkerInfo,
+        WorkerLoadResponse, WorkerModels, WorkerStatus,
     },
 };
 pub use crate::{
@@ -989,6 +991,9 @@ fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
         .then_some(first)
 }
 
+#[derive(Debug)]
+pub(crate) struct LivenessGuard(Arc<AtomicBool>, ConnectionSlot, Arc<CircuitBreaker>);
+
 pub struct BasicWorker {
     pub(crate) grpc_dial: OnceLock<Result<EngineDial, &'static str>>,
     pub(crate) key_check: WorkerKeyCheck,
@@ -1010,6 +1015,7 @@ pub struct BasicWorker {
     /// (a trip of a shared breaker behind a request in flight, a stall) marks
     /// the code stale, and the replacement's next read publishes it again.
     pub superseded: AtomicBool,
+    pub(crate) liveness_retired: Arc<AtomicBool>,
     /// The running window this worker's newest complete load record states.
     pub(crate) reported_window: ReportedWindow,
     /// The registry's signal sender ([`WorkerSignal`]). It wakes the
@@ -1057,6 +1063,7 @@ impl Clone for BasicWorker {
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
             )),
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
+            liveness_retired: Arc::new(AtomicBool::new(self.superseded.load(Ordering::Relaxed))),
             reported_window: self.reported_window.clone(),
             http_client: Arc::clone(&self.http_client),
             http_request_base_url: self.http_request_base_url.clone(),
@@ -1266,6 +1273,43 @@ impl BasicWorker {
         }
     }
 
+    fn attach_liveness_guard(&self) {
+        let g = LivenessGuard(
+            Arc::clone(&self.liveness_retired),
+            self.engine_connection.slot_weak(),
+            self.circuit_breaker.load_full(),
+        );
+        self.runtime.load().liveness_guard.store(Some(Arc::new(g)));
+    }
+
+    fn primary_transport_hook(&self) -> TransportStateHook {
+        self.attach_liveness_guard();
+        let mut view = self.clone();
+        view.engine_connection = Arc::new(EngineConnectionCache::new(OnceCell::new()));
+        view.engine_connector = None;
+        view.completion_sink = Arc::new(std::sync::RwLock::new(None));
+        view.superseded = AtomicBool::new(false);
+        let worker = Arc::new(view);
+        let slot = self.engine_connection.slot_weak();
+        Arc::new(move |state| {
+            let Some(g) = slot
+                .upgrade()
+                .and_then(|_| worker.runtime.load().liveness_guard.load_full())
+                .filter(|g| !g.0.load(Ordering::Acquire) && slot.ptr_eq(&g.1))
+            else {
+                return;
+            };
+            if !Arc::ptr_eq(&worker.circuit_breaker.load(), &g.2) {
+                worker.circuit_breaker.store(Arc::clone(&g.2));
+            }
+            let target = Arc::clone(&worker) as Arc<dyn Worker>;
+            match state {
+                TransportState::Connected => liveness::on_contact(&target),
+                TransportState::Failed => liveness::on_contact_failed(&target, "primary transport"),
+            }
+        })
+    }
+
     fn install_shared_state_from_basic(&self, other: &BasicWorker) {
         let shared_runtime = other.shared_runtime();
         shared_runtime.bump_revision();
@@ -1279,6 +1323,7 @@ impl BasicWorker {
         self.publish_state();
 
         self.adopt_backend_client_from(other);
+        self.attach_liveness_guard();
     }
 
     /// Adopt the replaced worker's backend-client cell so a same-URL
@@ -2098,7 +2143,9 @@ impl Worker for BasicWorker {
                             // DP-expanded workers carry a `{base}@{rank}` URL; connect to the base
                             let connected = match &self.engine_connector {
                                 Some(connector) => {
-                                    let dial = EngineDial::for_worker(self).map_err(refused)?;
+                                    let dial = EngineDial::for_worker(self)
+                                        .map_err(refused)?
+                                        .with_transport_hook(Some(self.primary_transport_hook()));
                                     connector
                                         .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
                                         .await
@@ -2158,6 +2205,7 @@ impl Worker for BasicWorker {
 
     fn abort_background_tasks(&self) {
         self.superseded.store(true, Ordering::Release);
+        self.liveness_retired.store(true, Ordering::Release);
         if let Some(handle) = self.zmq_connect_abort.swap(None) {
             handle.abort();
             // The bound sockets are released with the cancelled future; reset

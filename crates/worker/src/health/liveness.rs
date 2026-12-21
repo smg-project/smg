@@ -577,6 +577,13 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
+/// Record freshness from a sibling transport without clearing primary transport failures or vetoes.
+pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
+    if let Some(state) = worker.runtime_state() {
+        state.note_sibling_contact();
+    }
+}
+
 /// A health probe passed: contact, and the end of an unreachable veto, but
 /// no promotion. The health state machine promotes a pending worker on its
 /// first passing probe and a demoted worker on its success threshold (reads a
@@ -633,11 +640,12 @@ pub(crate) fn sweep_with(
     let load = state.map_or(0, WorkerRuntime::tracked_load);
     let previous_load = state.map_or(0, |state| state.swap_load_sample(load));
     let contact_age = state.map_or(Duration::ZERO, WorkerRuntime::contact_age);
+    let latest_contact_age = state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age);
     let silent_after_failure =
         state.is_some_and(WorkerRuntime::transport_failure_pending) && stalled(contact_age, stall);
     let records_stopped = records_stopped(
         state.is_some_and(WorkerRuntime::pushes_load_records),
-        contact_age,
+        latest_contact_age,
         stale,
     );
     match worker.stall_reason() {
@@ -1805,6 +1813,83 @@ mod tests {
         assert!(
             w.published_available(),
             "resetting the breaker republishes smg_worker_state without waiting for a routing read"
+        );
+    }
+
+    #[test]
+    fn sibling_contact_prevents_records_stopped_without_masking_primary_failure_or_veto() {
+        let stall = Duration::from_millis(20);
+        let stale = Duration::from_millis(25);
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+        rt.note_load_record();
+
+        thread::sleep(Duration::from_millis(35));
+        on_sibling_contact(&w);
+        assert!(
+            rt.contact_age() >= stale,
+            "sibling contact must not refresh primary contact_age"
+        );
+        assert!(
+            rt.latest_contact_age() < stale,
+            "sibling contact refreshes latest_contact_age"
+        );
+        sweep_with(&w, stall, DEFAULT_WEDGE, stale);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "fresh sibling contact prevents false records_stopped veto on idle worker"
+        );
+
+        thread::sleep(Duration::from_millis(35));
+        sweep_with(&w, stall, DEFAULT_WEDGE, stale);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "once sibling records also stop, records_stopped still vetoes"
+        );
+
+        on_contact(&w);
+        assert_eq!(w.stall_reason(), None);
+
+        on_contact_failed_with(&w, "primary transport", Duration::from_secs(600));
+        assert!(rt.transport_failure_pending());
+        thread::sleep(Duration::from_millis(30));
+        on_sibling_contact(&w);
+        assert!(
+            rt.transport_failure_pending(),
+            "sibling contact must not clear primary transport_failure_pending"
+        );
+        sweep_with(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "silent_after_failure reads primary contact_age even while sibling heartbeats arrive"
+        );
+
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
+            w.record_circuit_breaker_outcome(false);
+        }
+        assert!(!w.circuit_breaker_can_execute());
+        on_sibling_contact(&w);
+        assert!(rt.transport_failure_pending());
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(
+            !w.circuit_breaker_can_execute(),
+            "sibling contact must not lift Unreachable or reset the circuit breaker"
+        );
+
+        on_contact(&w);
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(w.stall_reason(), None);
+        assert!(
+            w.circuit_breaker_can_execute(),
+            "primary contact clears failure, lifts Unreachable, and resets the breaker"
         );
     }
 

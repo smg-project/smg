@@ -43,7 +43,7 @@ impl Drop for LoadObserverGuard {
 type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 
 use crate::{
-    identity::basic::{BasicWorker, Worker, WorkerRoutingKeyLoad},
+    identity::basic::{BasicWorker, LivenessGuard, Worker, WorkerRoutingKeyLoad},
     kv_events::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
@@ -671,6 +671,7 @@ pub struct WorkerRuntime {
     pending_summaries: ArcSwapOption<PendingSummary>,
     /// In [`super::health::liveness::now_ms`] milliseconds.
     last_contact_ms: AtomicU64,
+    last_sibling_contact_ms: AtomicU64,
     last_token_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     transport_failed: AtomicBool,
@@ -694,6 +695,7 @@ pub struct WorkerRuntime {
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
     load_observers_write: Mutex<u64>,
     kv_events: OnceLock<Box<KvEventStats>>,
+    pub(crate) liveness_guard: ArcSwapOption<LivenessGuard>,
 }
 
 /// Low on purpose: a higher prior can call a cold engine wedged on a burst of long prompts before
@@ -1022,6 +1024,7 @@ impl WorkerRuntime {
             routing_summaries: Mutex::new(RoutingSummaries::default()),
             pending_summaries: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
+            last_sibling_contact_ms: AtomicU64::new(0),
             last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_waiting_reqs: AtomicI64::new(0),
             transport_failed: AtomicBool::new(false),
@@ -1041,6 +1044,7 @@ impl WorkerRuntime {
             load_observers: ArcSwapOption::empty(),
             load_observers_write: Mutex::new(0),
             kv_events: OnceLock::new(),
+            liveness_guard: ArcSwapOption::empty(),
         }
     }
 
@@ -1319,6 +1323,17 @@ impl WorkerRuntime {
 
     pub fn contact_age(&self) -> Duration {
         Self::age_of(self.last_contact_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn note_sibling_contact(&self) {
+        self.last_sibling_contact_ms
+            .store(super::health::liveness::now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn latest_contact_age(&self) -> Duration {
+        let primary = self.last_contact_ms.load(Ordering::Relaxed);
+        let sibling = self.last_sibling_contact_ms.load(Ordering::Relaxed);
+        Self::age_of(primary.max(sibling))
     }
 
     pub fn note_load_record(&self) {
