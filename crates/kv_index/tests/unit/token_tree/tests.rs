@@ -3238,7 +3238,7 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
                 thread::yield_now();
             }
             intermediate.children.insert(p2_key, Arc::clone(&child));
-            child.base.store(PAGE_SIZE as u32, Ordering::Release);
+            child.base.store(PAGE_SIZE, Ordering::Release);
             child.set_parent(&intermediate, p2_key);
             child.version.fetch_add(1, Ordering::Release);
             tree.root.children.insert(p1_key, Arc::clone(&intermediate));
@@ -3283,7 +3283,7 @@ fn seqlock_odd_version_retries_until_split_completes() {
 
     child.version.fetch_add(1, Ordering::Relaxed);
     fence(Ordering::Release);
-    child.base.store(PAGE_SIZE as u32, Ordering::Release);
+    child.base.store(PAGE_SIZE, Ordering::Release);
     child.parent_ptr.store(0, Ordering::Release);
 
     let Span(sb, sp) = thread::scope(|scope| {
@@ -3335,7 +3335,7 @@ fn repeated_splits_advance_base_and_preserve_slices_and_counts() {
         tree.insert_tokens(&full[..pages * PAGE_SIZE], name);
     }
 
-    assert_eq!(leaf.base.load(Ordering::Acquire) as usize, 3 * PAGE_SIZE);
+    assert_eq!(leaf.base.load(Ordering::Acquire), 3 * PAGE_SIZE);
     assert_eq!(leaf.token_len(), PAGE_SIZE);
     assert_eq!(leaf.version.load(Ordering::Acquire), 6);
     assert_eq!(leaf.tokens_slice(), &full[3 * PAGE_SIZE..]);
@@ -3427,29 +3427,56 @@ fn concurrent_seqlock_reads_beside_splits_and_removals() {
         }
     });
 
-    // Phase 2: read-only fused walks, hash lookups, and iteration beside splits and removals.
+    // Phase 2: fresh multi-page paths undergoing real splits and last-owner suffix removals while
+    // both matchers run concurrently.
+    let tree2 = Arc::new(TokenTree::new());
+    let p2_prompts: Vec<Vec<TokenId>> = (0..32u32)
+        .map(|g| make_tokens(50_000 + g * 1000, 4))
+        .collect();
+    let p2_hashes: Vec<u64> = p2_prompts
+        .iter()
+        .map(|p| crate::hash_token_path(p))
+        .collect();
+    let s_owners: Vec<String> = (0..4).map(|k| format!("p2-suffix-{k}")).collect();
+    for (g, p) in p2_prompts.iter().enumerate() {
+        tree2.insert_tokens_with_hash(p, &s_owners[g % s_owners.len()], p2_hashes[g]);
+        let root_child = tree2.root.children.get(&page_key_of(p, PAGE_SIZE)).unwrap();
+        assert_eq!(root_child.value().token_len(), 4 * PAGE_SIZE);
+    }
+
     let done2 = AtomicBool::new(false);
     let barrier2 = std::sync::Barrier::new(9);
     thread::scope(|scope| {
         let _stop = SetOnDrop(&done2);
         for r in 0..8usize {
-            let (tree, prompts, hashes, done2, barrier2) =
-                (&tree, &prompts, &hashes, &done2, &barrier2);
+            let (tree2, p2_prompts, p2_hashes, done2, barrier2) =
+                (&tree2, &p2_prompts, &p2_hashes, &done2, &barrier2);
             scope.spawn(move || {
                 barrier2.wait();
                 let mut i = r;
                 while !done2.load(Ordering::Acquire) {
-                    let p = &prompts[i % prompts.len()];
-                    let f = tree.match_and_insert_with(p, |_| None);
-                    assert_eq!(f.matched_token_count % PAGE_SIZE, 0);
-                    assert!(f.matched_token_count <= p.len());
+                    let g = i % p2_prompts.len();
+                    let p = &p2_prompts[g];
+                    let prefix = &p[..2 * PAGE_SIZE];
+                    let mp = tree2.match_prefix_with_counts(prefix);
+                    assert_eq!(mp.matched_token_count, 2 * PAGE_SIZE);
+                    let mf = tree2.match_and_insert_with(prefix, |_| None);
+                    assert_eq!(mf.matched_token_count, 2 * PAGE_SIZE);
+                    let fm = tree2.match_prefix_with_counts(p);
+                    assert!(fm.matched_token_count >= 2 * PAGE_SIZE);
+                    assert!(fm.matched_token_count <= p.len());
+                    assert_eq!(fm.matched_token_count % PAGE_SIZE, 0);
+                    let ff = tree2.match_and_insert_with(p, |_| None);
+                    assert!(ff.matched_token_count >= 2 * PAGE_SIZE);
+                    assert!(ff.matched_token_count <= p.len());
+                    assert_eq!(ff.matched_token_count % PAGE_SIZE, 0);
                     if i % 8 == 0 {
-                        if let Some((path, _)) = tree.entry_by_hash(hashes[i % hashes.len()]) {
+                        if let Some((path, _)) = tree2.entry_by_hash(p2_hashes[g]) {
                             assert_eq!(path, *p);
                         }
                     }
                     if i % 32 == 0 {
-                        for (path, _) in tree.iter_entries() {
+                        for (path, _) in tree2.iter_entries() {
                             assert_eq!(path.len() % PAGE_SIZE, 0);
                         }
                     }
@@ -3458,23 +3485,48 @@ fn concurrent_seqlock_reads_beside_splits_and_removals() {
             });
         }
         barrier2.wait();
-        for round in 0..24usize {
-            for (g, p) in prompts.iter().enumerate() {
-                let t0 = &tenants[round % tenants.len()];
-                let t1 = &tenants[(round + 1) % tenants.len()];
-                tree.insert_tokens_with_hash(p, t0, hashes[g]);
-                for pages in [3, 2, 1] {
-                    tree.insert_tokens(&p[..pages * PAGE_SIZE], t1);
+        for (k, owner) in s_owners.iter().enumerate() {
+            for (g, p) in p2_prompts.iter().enumerate() {
+                if g % s_owners.len() != k {
+                    continue;
                 }
+                tree2.insert_tokens(&p[..2 * PAGE_SIZE], "p2-keep");
+                tree2.insert_tokens(&p[..PAGE_SIZE], "p2-keep");
             }
-            let purge = tenant(&tenants[(round + 2) % tenants.len()]);
-            if round % 2 == 0 {
-                tree.remove_tenant_all(&purge);
+            let purge = tenant(owner);
+            if k % 2 == 0 {
+                tree2.remove_tenant_all(&purge);
             } else {
-                tree.evict_tenant(&purge, PAGE_SIZE * 4);
+                tree2.evict_tenant(&purge, 8 * 2 * PAGE_SIZE);
+                tree2.remove_tenant_all(&purge);
             }
         }
     });
+
+    for p in &p2_prompts {
+        assert_eq!(
+            tree2.match_prefix_with_counts(p).matched_token_count,
+            2 * PAGE_SIZE
+        );
+        assert_eq!(
+            tree2.match_and_insert_with(p, |_| None).matched_token_count,
+            2 * PAGE_SIZE
+        );
+        let nodes = path_nodes(&tree2, &p[..2 * PAGE_SIZE]);
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[1].children.is_empty());
+    }
+    for owner in &s_owners {
+        assert_eq!(tree2.tenant_token_size(&tenant(owner)), 0);
+        assert_eq!(reachable_tokens(&tree2, owner), 0);
+    }
+    let expected_keep = p2_prompts.len() * 2 * PAGE_SIZE;
+    assert_eq!(tree2.tenant_token_size(&tenant("p2-keep")), expected_keep);
+    assert_eq!(reachable_tokens(&tree2, "p2-keep"), expected_keep);
+    assert_eq!(tree2.total_token_size(), expected_keep);
+    tree2.remove_tenant_all(&tenant("p2-keep"));
+    assert_eq!(tree2.total_token_size(), 0);
+    assert!(tree2.root.children.is_empty());
 
     let mut sum = 0;
     for name in &tenants {
@@ -3489,6 +3541,141 @@ fn concurrent_seqlock_reads_beside_splits_and_removals() {
     }
     assert_eq!(tree.total_token_size(), 0);
     assert!(tree.root.children.is_empty());
+}
+
+#[test]
+fn prefix_lookup_after_split_and_suffix_eviction_retries_without_resurrecting() {
+    struct MarkDone<'a>(&'a AtomicBool);
+    impl Drop for MarkDone<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let full = make_tokens(88_000, 2);
+    let prefix = &full[..PAGE_SIZE];
+    let p1_key = page_key_of(&full, PAGE_SIZE);
+    let p2_key = page_key_of(&full[PAGE_SIZE..], PAGE_SIZE);
+
+    {
+        let tree = TokenTree::new();
+        let tail = make_tokens(99_000, 1);
+        let mut extended = full.clone();
+        extended.extend_from_slice(&tail);
+        tree.insert_tokens(&full, "t1");
+        tree.insert_tokens(&extended, "t1");
+        let mut diverged = prefix.to_vec();
+        diverged.extend_from_slice(&tail);
+        assert_eq!(
+            tree.match_prefix_with_counts(&diverged).matched_token_count,
+            PAGE_SIZE
+        );
+        assert_eq!(
+            tree.match_and_insert_with(&diverged, |_| None)
+                .matched_token_count,
+            PAGE_SIZE
+        );
+    }
+
+    let mut observed_post_snapshot_race = false;
+    for attempt in 0..32usize {
+        let tree = TokenTree::new();
+        let a = intern_tenant(&format!("split-resurrect-a-{attempt}"));
+        let b = intern_tenant(&format!("split-resurrect-b-{attempt}"));
+        tree.insert_tokens(&full, a.as_ref());
+        tree.insert_tokens(&full, b.as_ref());
+        let child = Arc::clone(tree.root.children.get(&p1_key).unwrap().value());
+        *child.last_tenant.write() = Some(TenantKey::clone(&a));
+
+        let intermediate = Arc::new(Node::new(prefix, PAGE_SIZE, Some((&tree.root, p1_key))));
+        intermediate.touch_tenant(&a, 10, false);
+        intermediate.children.insert(p2_key, Arc::clone(&child));
+
+        let reader_done = AtomicBool::new(false);
+        let result = thread::scope(|scope| {
+            let entry = match child.tenant_last_access_time.entry(TenantKey::clone(&a)) {
+                Entry::Occupied(e) => e,
+                Entry::Vacant(_) => panic!("expected tenant a on child"),
+            };
+            let tree_ref = &tree;
+            let done_ref = &reader_done;
+            let reader = scope.spawn(move || {
+                let _done = MarkDone(done_ref);
+                tree_ref.match_prefix_with_counts(prefix)
+            });
+            while Arc::strong_count(&child) < 3 && !reader_done.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            for _ in 0..512 {
+                thread::yield_now();
+            }
+            child.version.fetch_add(1, Ordering::Relaxed);
+            fence(Ordering::Release);
+            child.base.store(PAGE_SIZE, Ordering::Release);
+            child.set_parent(&intermediate, p2_key);
+            child.version.fetch_add(1, Ordering::Release);
+            tree.root.children.insert(p1_key, Arc::clone(&intermediate));
+            entry.remove();
+            reader.join().unwrap()
+        });
+        assert_eq!(result.matched_token_count, PAGE_SIZE);
+        assert!(!child.tenant_last_access_time.contains_key(&a));
+        if result.tenant.as_ref() == b.as_ref() {
+            observed_post_snapshot_race = true;
+            break;
+        }
+    }
+    assert!(observed_post_snapshot_race);
+
+    for (idx, (fused, query)) in [(false, prefix), (true, prefix), (true, full.as_slice())]
+        .into_iter()
+        .enumerate()
+    {
+        for attempt in 0..4usize {
+            let tree = TokenTree::new();
+            let a = intern_tenant(&format!("split-evict-retry-{idx}-{attempt}"));
+            tree.insert_tokens(&full, a.as_ref());
+            let child = Arc::clone(tree.root.children.get(&p1_key).unwrap().value());
+            *child.last_tenant.write() = Some(TenantKey::clone(&a));
+
+            let intermediate = Arc::new(Node::new(prefix, PAGE_SIZE, Some((&tree.root, p1_key))));
+            intermediate.touch_tenant(&a, 20, false);
+
+            let reader_done = AtomicBool::new(false);
+            let result = thread::scope(|scope| {
+                let entry = match child.tenant_last_access_time.entry(TenantKey::clone(&a)) {
+                    Entry::Occupied(e) => e,
+                    Entry::Vacant(_) => panic!("expected tenant a on child"),
+                };
+                let tree_ref = &tree;
+                let done_ref = &reader_done;
+                let reader = scope.spawn(move || {
+                    let _done = MarkDone(done_ref);
+                    if fused {
+                        tree_ref.match_and_insert_with(query, |_| None)
+                    } else {
+                        tree_ref.match_prefix_with_counts(query)
+                    }
+                });
+                while Arc::strong_count(&child) < 3 && !reader_done.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                for _ in 0..512 {
+                    thread::yield_now();
+                }
+                child.version.fetch_add(1, Ordering::Relaxed);
+                fence(Ordering::Release);
+                child.base.store(PAGE_SIZE, Ordering::Release);
+                child.set_parent(&intermediate, p2_key);
+                child.version.fetch_add(1, Ordering::Release);
+                tree.root.children.insert(p1_key, Arc::clone(&intermediate));
+                entry.remove();
+                reader.join().unwrap()
+            });
+            assert_eq!(result.matched_token_count, PAGE_SIZE);
+            assert_eq!(result.tenant.as_ref(), a.as_ref());
+            assert!(child.tenant_last_access_time.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -3671,14 +3858,11 @@ fn split_descending_prefixes_bounds_retained_token_buffers() {
     );
     assert!(Arc::ptr_eq(shared_arc(&prefix_share.buf), &orig_share_buf));
     assert_eq!(prefix_share.base.load(Ordering::Acquire), 0);
-    assert_eq!(prefix_share.end as usize, 4 * PAGE_SIZE);
+    assert_eq!(prefix_share.end, 4 * PAGE_SIZE);
     assert_eq!(prefix_share.token_len(), 4 * PAGE_SIZE);
     assert_eq!(prefix_share.tokens_slice(), &six[..4 * PAGE_SIZE]);
-    assert_eq!(
-        leaf_share.base.load(Ordering::Acquire) as usize,
-        4 * PAGE_SIZE
-    );
-    assert_eq!(leaf_share.end as usize, 6 * PAGE_SIZE);
+    assert_eq!(leaf_share.base.load(Ordering::Acquire), 4 * PAGE_SIZE);
+    assert_eq!(leaf_share.end, 6 * PAGE_SIZE);
 
     let tree_half = TokenTree::new();
     tree_half.insert_tokens(&six, "t1");
@@ -3699,13 +3883,10 @@ fn split_descending_prefixes_bounds_retained_token_buffers() {
             shared_arc(&leaf.value().buf)
         ));
         assert_eq!(prefix.value().base.load(Ordering::Acquire), 0);
-        assert_eq!(prefix.value().end as usize, 3 * PAGE_SIZE);
+        assert_eq!(prefix.value().end, 3 * PAGE_SIZE);
         assert_eq!(prefix.value().tokens_slice(), &six[..3 * PAGE_SIZE]);
-        assert_eq!(
-            leaf.value().base.load(Ordering::Acquire) as usize,
-            3 * PAGE_SIZE
-        );
-        assert_eq!(leaf.value().end as usize, 6 * PAGE_SIZE);
+        assert_eq!(leaf.value().base.load(Ordering::Acquire), 3 * PAGE_SIZE);
+        assert_eq!(leaf.value().end, 6 * PAGE_SIZE);
     }
 
     let five = make_tokens(20_000, 5);
@@ -3736,7 +3917,7 @@ fn split_descending_prefixes_bounds_retained_token_buffers() {
             shared_arc(&leaf.value().buf)
         ));
         assert_eq!(prefix.value().buf.as_slice().len(), 2 * PAGE_SIZE);
-        assert_eq!(prefix.value().end as usize, 2 * PAGE_SIZE);
+        assert_eq!(prefix.value().end, 2 * PAGE_SIZE);
         assert_eq!(prefix.value().tokens_slice(), &five[..2 * PAGE_SIZE]);
     }
     tree_below_half.remove_tenant_all(&tenant("t1"));
@@ -3801,8 +3982,8 @@ fn split_descending_prefixes_bounds_retained_token_buffers() {
     );
     assert!(!Arc::ptr_eq(shared_arc(&p2.buf), shared_arc(&tail.buf)));
     assert!(Arc::ptr_eq(shared_arc(&mid.buf), shared_arc(&tail.buf)));
-    assert_eq!(mid.base.load(Ordering::Acquire) as usize, 2 * PAGE_SIZE);
-    assert_eq!(mid.end as usize, 3 * PAGE_SIZE);
+    assert_eq!(mid.base.load(Ordering::Acquire), 2 * PAGE_SIZE);
+    assert_eq!(mid.end, 3 * PAGE_SIZE);
     assert_eq!(mid.token_len(), PAGE_SIZE);
     assert_eq!(mid.tokens_slice(), &five[2 * PAGE_SIZE..3 * PAGE_SIZE]);
     assert_eq!(
@@ -3812,6 +3993,23 @@ fn split_descending_prefixes_bounds_retained_token_buffers() {
     assert_eq!(
         tree_mid
             .match_and_insert_with(&five[..3 * PAGE_SIZE], |_| None)
+            .matched_token_count,
+        3 * PAGE_SIZE
+    );
+
+    let tree_purge = TokenTree::new();
+    tree_purge.insert_tokens(&six, "t1");
+    tree_purge.insert_tokens(&six[..2 * PAGE_SIZE], "t2");
+    tree_purge.insert_tokens(&six[..3 * PAGE_SIZE], "t2");
+    assert_eq!(unique_buf_capacity(&tree_purge.root), (2, 8 * PAGE_SIZE));
+    tree_purge.remove_tenant_all(&tenant("t1"));
+    let (purge_bufs, purge_cap) = unique_buf_capacity(&tree_purge.root);
+    assert_eq!((purge_bufs, purge_cap), (2, 8 * PAGE_SIZE));
+    assert!(purge_cap < 4 * (3 * PAGE_SIZE));
+    assert_eq!(tree_purge.total_token_size(), 3 * PAGE_SIZE);
+    assert_eq!(
+        tree_purge
+            .match_prefix_with_counts(&six)
             .matched_token_count,
         3 * PAGE_SIZE
     );

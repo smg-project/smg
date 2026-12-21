@@ -8184,7 +8184,7 @@ impl Engine {
                     needs = own
                         .or(self.shadow_needs(binding, phase))
                         .or(session_needs(binding, phase))
-                        .or(self.asked_needs_at(at));
+                        .or(self.asked_needs_at(at, phase));
                     if entry.override_allowed {
                         needs = needs.or(every);
                     }

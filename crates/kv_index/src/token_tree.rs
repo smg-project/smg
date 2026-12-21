@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     hash::{BuildHasherDefault, Hasher},
     sync::{
-        atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{fence, AtomicI32, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -166,8 +166,8 @@ enum TokenBuf {
 impl TokenBuf {
     #[inline]
     fn from_tokens(tokens: &[TokenId], page_size: usize) -> Self {
-        // Up to 4 pages stays boxed (exact `4*len` alloc, no refcount); splits of `Owned` copy
-        // `> 1` page into `Shared`, keeping retained backing `<= 2x` across all split orders.
+        // Up to 4 pages stays boxed (exact `4*len` alloc, no refcount); splits keep retained
+        // backing `<= 2x` across all split orders and `< 4x` after suffix eviction.
         if tokens.len() <= page_size.saturating_mul(4) {
             Self::Owned(Box::from(tokens))
         } else {
@@ -188,9 +188,9 @@ struct Node {
     buf: TokenBuf,
     /// Seqlock guarding `(base, parent_ptr)`: odd while a split writes.
     version: AtomicU64,
-    base: AtomicU32,
-    end: u32,
-    /// Serializes splits, replay attaches, and removals against `base` and tenants.
+    base: AtomicUsize,
+    end: usize,
+    /// Serializes splits and removals against `base` and tenants.
     write_lock: ParkingLotMutex<()>,
     children: DashMap<TokenPageKey, NodeRef, TokenPageHasherBuilder>,
     tenant_last_access_time: TenantMap<u64>,
@@ -235,7 +235,6 @@ impl Drop for Node {
 
 impl Node {
     fn new(tokens: &[TokenId], page_size: usize, link: Option<(&NodeRef, TokenPageKey)>) -> Self {
-        assert!(u32::try_from(tokens.len()).is_ok(), "slice exceeds u32");
         let (parent, parent_ptr, page_key) = match link {
             Some((p, k)) => (Arc::downgrade(p), Arc::as_ptr(p) as usize, Some(k)),
             None => (Weak::new(), 0, None),
@@ -243,8 +242,8 @@ impl Node {
         Self {
             buf: TokenBuf::from_tokens(tokens, page_size),
             version: AtomicU64::new(0),
-            base: AtomicU32::new(0),
-            end: tokens.len() as u32,
+            base: AtomicUsize::new(0),
+            end: tokens.len(),
             write_lock: ParkingLotMutex::new(()),
             children: new_children_map(),
             tenant_last_access_time: new_tenant_map(),
@@ -263,7 +262,7 @@ impl Node {
         Self {
             buf: TokenBuf::Owned(Box::from([])),
             version: AtomicU64::new(0),
-            base: AtomicU32::new(0),
+            base: AtomicUsize::new(0),
             end: 0,
             write_lock: ParkingLotMutex::new(()),
             children: DashMap::with_hasher_and_shard_amount(
@@ -288,7 +287,7 @@ impl Node {
     #[inline(always)]
     fn try_snapshot_span(&self) -> Option<Span> {
         let before = self.version.load(Ordering::Acquire);
-        let base = self.base.load(Ordering::Relaxed) as usize;
+        let base = self.base.load(Ordering::Relaxed);
         let parent_ptr = self.parent_ptr.load(Ordering::Relaxed);
         fence(Ordering::Acquire);
         (self.version.load(Ordering::Relaxed) == (before & !1)).then_some(Span(base, parent_ptr))
@@ -312,13 +311,13 @@ impl Node {
 
     #[inline]
     fn token_len(&self) -> usize {
-        (self.end - self.base.load(Ordering::Acquire)) as usize
+        self.end - self.base.load(Ordering::Acquire)
     }
 
     /// Caller must exclude splits via `write_lock` or the parent's child-map shard lock.
     #[inline]
     fn tokens_slice(&self) -> &[TokenId] {
-        &self.buf.as_slice()[self.base.load(Ordering::Acquire) as usize..self.end as usize]
+        &self.buf.as_slice()[self.base.load(Ordering::Acquire)..self.end]
     }
 
     fn set_parent(&self, parent: &NodeRef, key: TokenPageKey) {
@@ -434,7 +433,7 @@ pub struct TokenTree {
     root_tenants: TenantBitset,
 }
 
-/// Checks `parent_ptr` against `parent` under `write_lock`.
+/// Checks whether `node`'s `parent_ptr` still points to `parent`.
 #[inline]
 fn node_parent_is(node: &NodeRef, parent: &NodeRef) -> bool {
     node.parent_ptr.load(Ordering::Acquire) == Arc::as_ptr(parent) as usize
@@ -790,19 +789,17 @@ impl TokenTree {
         page_size: usize,
     ) -> NodeRef {
         let _wguard = child.write_lock.lock();
-        let old_base = child.base.load(Ordering::Relaxed) as usize;
+        let old_base = child.base.load(Ordering::Relaxed);
         let suffix_base = old_base + common_len;
         let child_buf = child.buf.as_slice();
-        let suffix_page_key = page_key_of(&child_buf[suffix_base..child.end as usize], page_size);
+        let suffix_page_key = page_key_of(&child_buf[suffix_base..child.end], page_size);
         let tenant_map = child.tenant_last_access_time.clone();
         let last_tenant = child.last_tenant.read().clone();
         // Share a `Shared` `buf` at or past half capacity; copy tight otherwise.
         let (buf, base, end) = match &child.buf {
-            TokenBuf::Shared(arc) if suffix_base >= arc.len() / 2 => (
-                TokenBuf::Shared(Arc::clone(arc)),
-                old_base as u32,
-                suffix_base as u32,
-            ),
+            TokenBuf::Shared(arc) if suffix_base >= arc.len() / 2 => {
+                (TokenBuf::Shared(Arc::clone(arc)), old_base, suffix_base)
+            }
             _ => {
                 let prefix = &child_buf[old_base..suffix_base];
                 let tight = if common_len <= page_size {
@@ -810,13 +807,13 @@ impl TokenTree {
                 } else {
                     TokenBuf::Shared(Arc::from(prefix))
                 };
-                (tight, 0, common_len as u32)
+                (tight, 0, common_len)
             }
         };
         let intermediate_node = Arc::new(Node {
             buf,
             version: AtomicU64::new(0),
-            base: AtomicU32::new(base),
+            base: AtomicUsize::new(base),
             end,
             write_lock: ParkingLotMutex::new(()),
             children: new_children_map(),
@@ -838,7 +835,7 @@ impl TokenTree {
             .insert(suffix_page_key, Arc::clone(child));
         child.version.fetch_add(1, Ordering::Relaxed);
         fence(Ordering::Release);
-        child.base.store(suffix_base as u32, Ordering::Release);
+        child.base.store(suffix_base, Ordering::Release);
         child.set_parent(&intermediate_node, suffix_page_key);
         child.version.fetch_add(1, Ordering::Release);
         drop(_wguard);
@@ -895,20 +892,22 @@ impl TokenTree {
                         std::hint::spin_loop();
                         break 'probe MatchStep::Retry;
                     }
-                    let child_tokens = &child.buf.as_slice()[base..child.end as usize];
+                    let child_tokens = &child.buf.as_slice()[base..child.end];
                     let match_len = common_page_prefix(remaining, child_tokens, page_size);
                     if match_len == 0 {
                         MatchStep::Done
-                    } else {
-                        let Some(tenant) = child.get_any_tenant() else {
-                            break 'probe MatchStep::Done;
-                        };
-                        child.touch_tenant(&tenant, next_timestamp(), track_lfu);
+                    } else if let Some(tenant) = child.touch_any_tenant(next_timestamp(), track_lfu)
+                    {
                         if match_len < child_tokens.len() {
                             MatchStep::PartialMatch(match_len, tenant, child)
                         } else {
                             MatchStep::Continue(child, match_len, tenant)
                         }
+                    } else if !node_parent_is(&child, &current) {
+                        std::hint::spin_loop();
+                        MatchStep::Retry
+                    } else {
+                        MatchStep::Done
                     }
                 }
             };
@@ -1068,32 +1067,33 @@ impl TokenTree {
                         std::hint::spin_loop();
                         break 'probe MatchStep::Retry;
                     }
-                    let child_tokens = &child.buf.as_slice()[base..child.end as usize];
+                    let child_tokens = &child.buf.as_slice()[base..child.end];
                     let match_len = common_page_prefix(remaining, child_tokens, page_size);
 
                     if match_len == 0 {
                         MatchStep::Stop
-                    } else if match_len < child_tokens.len() {
-                        if !match_frozen {
-                            if let Some(t) = child.touch_any_tenant(ts, track_lfu) {
-                                matched_tokens += match_len;
-                                partial = Some((child, t));
-                            }
-                            match_frozen = true;
-                        }
-                        MatchStep::Stop
                     } else {
-                        let mut tenant = None;
-                        if !match_frozen {
-                            match child.touch_any_tenant(ts, track_lfu) {
-                                None => match_frozen = true,
-                                Some(t) => {
-                                    matched_tokens += match_len;
-                                    tenant = Some(t);
-                                }
+                        let tenant = if match_frozen {
+                            None
+                        } else if let Some(t) = child.touch_any_tenant(ts, track_lfu) {
+                            matched_tokens += match_len;
+                            Some(t)
+                        } else if !node_parent_is(&child, current_node) {
+                            std::hint::spin_loop();
+                            break 'probe MatchStep::Retry;
+                        } else {
+                            match_frozen = true;
+                            None
+                        };
+                        if match_len < child_tokens.len() {
+                            if let Some(t) = tenant {
+                                partial = Some((child, t));
+                                match_frozen = true;
                             }
+                            MatchStep::Stop
+                        } else {
+                            MatchStep::Continue(child, match_len, tenant)
                         }
-                        MatchStep::Continue(child, match_len, tenant)
                     }
                 }
             };
@@ -1173,12 +1173,10 @@ impl TokenTree {
                 lost_edge = true;
                 break;
             }
-            // Credit the live length under `write_lock`, serializing against concurrent splits.
-            let _wguard = node.write_lock.lock();
+            // `edge` excludes splits of `node` (they write-lock its shard), so the length is live.
             if node.touch_tenant(&tenant_id, ts, track_lfu) {
                 tokens_added += node.token_len();
             }
-            drop(_wguard);
             drop(edge);
         }
 
@@ -1418,6 +1416,8 @@ impl TokenTree {
         }
 
         let node_tokens = node.token_len();
+        // Dropped before the clean-up, which write-locks the parent's shard that a split holds
+        // while it waits on this lock.
         drop(_wguard);
         let parent_leaf_info = self.cleanup_empty_ancestors_with_parent(node, tenant_id);
 
