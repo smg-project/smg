@@ -36,6 +36,10 @@ impl BandTerms {
         self.bands.0 <= band && band <= self.bands.1
     }
 
+    pub(crate) const fn passed_until_ms(&self) -> u32 {
+        self.queue_timeout_ms.div_ceil(2)
+    }
+
     pub(crate) const fn every_turn(order: QueueOrder) -> bool {
         !matches!(order, QueueOrder::Fifo | QueueOrder::FirstFit)
     }
@@ -46,6 +50,7 @@ pub(crate) struct BandEntries {
     entries: [BandTerms; Self::MOST],
     listed: u8,
     ages: bool,
+    passes: bool,
     aged: [u8; Self::MOST],
     level_tops: [i32; Self::MOST],
     lowered: u8,
@@ -85,6 +90,7 @@ impl BandEntries {
         entries: [BandTerms::NOTHING; Self::MOST],
         listed: 0,
         ages: false,
+        passes: false,
         aged: [u8::MAX; Self::MOST],
         level_tops: [0; Self::MOST],
         lowered: 0,
@@ -130,6 +136,7 @@ impl BandEntries {
             aged.sort_unstable_by_key(|&at| table.get(usize::from(at)).map(|entry| entry.bands.0));
         }
         entries.apart = entries.chosen != 0;
+        entries.passes = entries.ages || entries.chosen != 0;
         let own = table.map(|entry| (entry.bands, entry.limit_percent));
         entries.lowering(own.into_iter().take(usize::from(entries.listed)))
     }
@@ -245,6 +252,10 @@ impl BandEntries {
         self.ages
     }
 
+    pub(crate) const fn passes(&self) -> bool {
+        self.passes
+    }
+
     pub(crate) fn sizes(&self, band: i32) -> bool {
         self.chooses()
             && matches!(
@@ -292,7 +303,7 @@ impl BandEntries {
     #[inline(always)]
     pub(crate) fn order_of(&self, band: i32) -> (QueueOrder, u32) {
         self.of_band(band).map_or((QueueOrder::Fifo, 0), |entry| {
-            (entry.queue_order, entry.starvation_threshold_ms)
+            (entry.queue_order, entry.passed_until_ms())
         })
     }
 

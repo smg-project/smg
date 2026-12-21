@@ -93,8 +93,8 @@ impl Tickets {
 fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: Instant) {
     let mut file = tickets.file.lock();
     let lent = file.under;
-    let ages = room.entries().ages();
-    file.wake(admission, model, room, ages, lent, now);
+    let passes = room.entries().passes();
+    file.wake(admission, model, room, passes, lent, now);
 }
 
 thread_local! {

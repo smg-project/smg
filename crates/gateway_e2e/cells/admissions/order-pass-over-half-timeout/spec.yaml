@@ -1,0 +1,31 @@
+# One worker carries one request at a time. The smallest-first queue omits
+# starvation_threshold_ms and sets timeout_ms to 14000 (half = 7000 ms), so a
+# smaller request passes a larger one before 7000 ms and stops passing at 7000 ms.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-cell-request]
+profiles:
+  shared:
+    pick: round-robin
+  small-1:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 14000
+          order: smallest-first
+bindings:
+  - match: { model: "*", header: { name: x-cell-request, values: [small-1] } }
+    profile: small-1
+    admission: gate
+  - match: { model: "*" }
+    profile: shared
+    admission: gate

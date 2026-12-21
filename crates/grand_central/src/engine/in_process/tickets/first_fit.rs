@@ -61,7 +61,7 @@ impl Chooses for FirstFit {
         }
     }
 
-    /// The pass ends at the first ticket that waited its entry's `starvation_threshold_ms`; the
+    /// The pass ends at the first ticket that waited half of its queue's `timeout_ms`; the
     /// first full measure behind a turn that filled the room still gets one look.
     #[inline(always)]
     fn next<'t>(

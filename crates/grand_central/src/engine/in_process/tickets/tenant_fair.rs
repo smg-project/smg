@@ -112,6 +112,16 @@ impl Rings {
         self.tenants.is_empty()
     }
 
+    pub(super) fn holds(&self, band: i32) -> bool {
+        let ring = (band, u64::MIN)..=(band, u64::MAX);
+        self.lines.range(ring).next().is_some()
+    }
+
+    #[inline(always)]
+    pub(super) fn lined(&self, id: u64) -> bool {
+        self.tenants.contains_key(&id)
+    }
+
     pub(super) fn prepare_reuse(&mut self) -> bool {
         let ok = !self.oversized
             && self.tenants.is_empty()
@@ -285,20 +295,21 @@ pub(super) struct TenantFair {
 impl Chooses for TenantFair {
     const EVERY_TURN: bool = true;
 
-    /// While the band's earliest ticket stands in no line, the ring gives no turn and the band goes
-    /// by arrival: that ticket may have waited less than the one behind it.
     #[inline(always)]
-    fn start(order: &Order, _: i32) -> Self {
-        let rings = order.tenants.as_deref();
-        let lined = |at: &Key| rings.is_some_and(|rings| rings.tenants.contains_key(&at.1));
+    fn start(_: &Order, _: i32) -> Self {
         Self {
             ahead: [(0, 0); REACH],
             held: 0,
             at: 0,
             after: 0,
             passed: 0,
-            more: order.first().is_some_and(lined),
+            more: true,
         }
+    }
+
+    #[inline(always)]
+    fn held_back(o: &Order, _: &FxHashMap<u64, Ticket>, b: i32, k: Option<&Key>) -> bool {
+        o.first_behind(b, k).is_some_and(|at| !o.in_line(at))
     }
 
     #[inline(always)]

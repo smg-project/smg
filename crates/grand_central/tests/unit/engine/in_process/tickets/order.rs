@@ -11,8 +11,8 @@ const LARGE: Part = Part {
 fn entry(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         bands,
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order: QueueOrder::Fifo,
         limit_percent: 100,
@@ -528,15 +528,16 @@ fn the_entries_say_first_fit_where_one_of_them_does() {
     let (low, high) = ((-100, -100), (-50, -50));
     assert!(!BandEntries::NONE.chooses());
     let plain = BandEntries::of([entry(low), entry(high)]);
-    assert!(!plain.chooses() && !plain.walks());
+    assert!(!plain.chooses() && !plain.walks() && !plain.passes());
 
     let second = BandEntries::of([entry(low), first_fit(high)]);
     assert!(second.chooses());
+    assert!(second.passes() && !second.ages());
     assert!(second.walks(), "its first tickets go by arrival");
     assert!(!second.every_turn());
-    let threshold = 500;
-    assert_eq!(second.order_of(-50), (QueueOrder::FirstFit, threshold));
-    assert_eq!(second.order_of(-100), (QueueOrder::Fifo, threshold));
+    let until = 500;
+    assert_eq!(second.order_of(-50), (QueueOrder::FirstFit, until));
+    assert_eq!(second.order_of(-100), (QueueOrder::Fifo, until));
     assert_eq!(second.order_of(0), (QueueOrder::Fifo, 0), "no entry");
 }
 
@@ -801,4 +802,85 @@ fn wake_all_resolves_observable_orders_in_one_pass() {
     );
     assert_eq!(stands(&tickets, t0), Some(Wait::Now));
     assert_eq!(stands(&tickets, t1), Some(Wait::Now));
+}
+
+#[test]
+fn a_threshold_ends_no_pass_and_half_wait_bounds_passing() {
+    let aged = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 100,
+        queue_size: 64,
+        queue_order: QueueOrder::FirstFit,
+        limit_percent: 100,
+    };
+    let pool = Pool {
+        entries: BandEntries::of([aged]),
+        largest: Cell::new(PART.tokens),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let at_threshold = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let under_half = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    let at_half = held(tickets.admit(&asked(-100, 4), spec.pool(), &spec, now));
+
+    // At starvation_threshold_ms (100 ms < 500 ms), `first` is starved but still cannot fit;
+    // passing continues until half of timeout_ms (500 ms).
+    spec.pool().free.set(1);
+    tickets.reported(&spec, now + Duration::from_millis(100));
+    assert_eq!(
+        stands(&tickets, at_threshold),
+        Some(Wait::Now),
+        "a threshold alone does not stop passing under half of timeout_ms"
+    );
+    assert_eq!(stands(&tickets, first), None);
+
+    spec.pool().free.set(2);
+    tickets.reported(&spec, now + Duration::from_millis(499));
+    assert_eq!(
+        stands(&tickets, under_half),
+        Some(Wait::Now),
+        "a millisecond under half of timeout_ms still passes"
+    );
+
+    spec.pool().free.set(3);
+    tickets.reported(&spec, now + Duration::from_millis(500));
+    assert_eq!(
+        stands(&tickets, at_half),
+        None,
+        "at half of timeout_ms no ticket passes"
+    );
+}
+
+#[test]
+fn half_a_wait_is_rounded_up_to_a_whole_millisecond() {
+    for (wait_ms, expected) in [
+        (1, 1),
+        (2, 1),
+        (3, 2),
+        (1_000, 500),
+        (1_001, 501),
+        (3_599_999, 1_800_000),
+    ] {
+        let own = BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: wait_ms,
+            starvation_threshold_ms: 0,
+            queue_size: 4,
+            queue_order: QueueOrder::FirstFit,
+            limit_percent: 100,
+        };
+        let entries = BandEntries::of([own]);
+        assert_eq!(
+            entries.order_of(-100),
+            (QueueOrder::FirstFit, expected),
+            "timeout_ms={wait_ms}"
+        );
+    }
 }

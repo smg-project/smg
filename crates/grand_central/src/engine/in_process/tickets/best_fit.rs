@@ -1,5 +1,5 @@
 //! `best-fit`: of the band's first tickets the one leaving the least room on its tightest load
-//! limit goes, a tie to the earlier; the reach ends at a starved ticket.
+//! limit goes, a tie to the earlier; the reach ends at a ticket that waited half its `timeout_ms`.
 
 use std::cmp::Reverse;
 

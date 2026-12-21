@@ -1,0 +1,31 @@
+# Same smallest-first queue without starvation_threshold_ms, but timeout_ms is
+# 60000 (half = 30000 ms): after small-1 finishes (~9 s), large has not reached
+# half its timeout, so small-2 still passes large.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-cell-request]
+profiles:
+  shared:
+    pick: round-robin
+  small-1:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          order: smallest-first
+bindings:
+  - match: { model: "*", header: { name: x-cell-request, values: [small-1] } }
+    profile: small-1
+    admission: gate
+  - match: { model: "*" }
+    profile: shared
+    admission: gate

@@ -121,6 +121,11 @@ impl Chooses for SmallestFirst {
         }
     }
 
+    #[inline(always)]
+    fn held_back(o: &Order, t: &FxHashMap<u64, Ticket>, b: i32, k: Option<&Key>) -> bool {
+        o.first_behind(b, k).is_some() && !o.first_by_size(t)
+    }
+
     /// A ticket with the part of the one last found too large, on the same pools, gets no look: the
     /// pass's turns only take room, so the same part gets the same answer.
     #[inline(always)]
