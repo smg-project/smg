@@ -85,7 +85,8 @@ fn built_in_stages_read_reports_at_any_age() {
     });
     let from = StageInputs {
         catalog: &catalog,
-        reports: LoadReportReader::new(None),
+        // The reader's limit reaches registered stages only: a built-in stage reads `row.load`.
+        reports: LoadReportReader::new(Some(1_000)),
         signals: &[],
         plugins: &BTreeMap::new(),
     };
