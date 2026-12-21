@@ -342,7 +342,8 @@ impl ResponsesToolChoice {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written in `response_ser` (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseTool {
@@ -3248,7 +3249,7 @@ pub enum Annotation {
 }
 
 crate::kind_read::by_kind! {
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseContentPart {
@@ -3335,7 +3336,7 @@ crate::kind_read::by_kind! {
 /// OpenAI spec: `summary: array of SummaryTextContent { text, type: "summary_text" }`.
 /// Replaces the prior `Vec<String>` wire-type that broke bidirectional
 /// interoperability with spec-compliant clients.
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryTextContent {
@@ -3402,7 +3403,7 @@ where
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseOutputItem {
@@ -3957,7 +3958,7 @@ pub struct IncompleteDetails {
 /// set none), so neither is skipped here. `mode`, `context` and
 /// `generate_summary` echo the request's when it set them, and are left out
 /// otherwise.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct ReasoningInfo {
     pub effort: Option<String>,
     pub summary: Option<String>,
@@ -3984,7 +3985,7 @@ impl From<&ResponseReasoningParam> for ReasoningInfo {
 }
 
 /// Text configuration for structured output requests
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct TextConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<TextFormat>,
@@ -4021,7 +4022,7 @@ pub enum Verbosity {
 
 /// Text format: text (default), json_object (legacy), or json_schema (recommended)
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum TextFormat {
     #[serde(rename = "text")]
@@ -4065,7 +4066,7 @@ pub enum IncludeField {
 /// The public schema marks `input_tokens_details` and `output_tokens_details`
 /// required, so both blocks are always on the wire (zeros when nothing was
 /// cached or no reasoning tokens were counted).
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ResponseUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
@@ -4083,7 +4084,7 @@ pub enum ResponsesUsage {
     Modern(ResponseUsage),
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct InputTokensDetails {
     pub cached_tokens: u32,
 }
@@ -4096,7 +4097,7 @@ impl From<&PromptTokenUsageInfo> for InputTokensDetails {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct OutputTokensDetails {
     pub reasoning_tokens: u32,
 }
@@ -5788,29 +5789,15 @@ pub fn generate_id(prefix: &str) -> String {
 /// or a bare id, the shape the crate wrote before, which stored responses
 /// keep.
 mod response_conversation {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serialize};
 
     use crate::common::ConversationRef;
 
     /// The object the public API writes.
     #[derive(Serialize)]
-    struct ResponseConversation<'a> {
+    pub(super) struct ResponseConversation<'a> {
         /// The id of the conversation the response is linked to.
-        id: &'a str,
-    }
-
-    #[expect(
-        clippy::ref_option,
-        reason = "serde's `with` hands the field to its serializer by reference"
-    )]
-    pub(super) fn serialize<S: Serializer>(
-        conversation: &Option<String>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match conversation {
-            Some(id) => ResponseConversation { id }.serialize(serializer),
-            None => serializer.serialize_none(),
-        }
+        pub(super) id: &'a str,
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
@@ -5836,7 +5823,7 @@ mod response_conversation {
 /// `conversation` is omitted when the response is not linked to one, as the
 /// public API does.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[non_exhaustive]
 pub struct ResponsesResponse {
     /// Response ID
@@ -5866,7 +5853,7 @@ pub struct ResponsesResponse {
     /// reader does: a response stored before the object was written is
     /// served back with the bare id, and a client generated from the schema
     /// reads it too.
-    #[serde(default, with = "response_conversation")]
+    #[serde(default, deserialize_with = "response_conversation::deserialize")]
     #[schemars(with = "Option<ConversationRef>")]
     pub conversation: Option<String>,
 
@@ -6020,6 +6007,385 @@ impl ResponsesResponse {
     /// Check if the response terminated as incomplete (max_output_tokens / content_filter)
     pub fn is_incomplete(&self) -> bool {
         matches!(self.status, ResponseStatus::Incomplete)
+    }
+}
+
+// Direct `Serialize` impls for Responses wire types: per-slot wrappers inline hot
+// fields without changing wire JSON, empty containers skip iterator setup, and
+// cold variants stay out-of-line.
+mod response_ser {
+    use serde::{
+        ser::{SerializeMap, SerializeSeq, SerializeStruct},
+        Serialize, Serializer,
+    };
+
+    use super::*;
+
+    #[cold]
+    #[inline(never)]
+    fn ser_cold<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        v.serialize(s)
+    }
+
+    #[inline(never)]
+    fn ser_oob<T: Serialize + ?Sized, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        v.serialize(s)
+    }
+
+    struct Slot<const S: u8, const COLD: bool, T>(T);
+    impl<const S: u8, const COLD: bool, T: Serialize> Serialize for Slot<S, COLD, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            if COLD {
+                ser_cold(&self.0, s)
+            } else {
+                self.0.serialize(s)
+            }
+        }
+    }
+
+    struct Opt<const S: u8, const COLD: bool, T>(Option<T>);
+    impl<const S: u8, const COLD: bool, T: Serialize> Serialize for Opt<S, COLD, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match &self.0 {
+                Some(v) if COLD => ser_cold(&Some(v), s),
+                Some(v) => s.serialize_some(v),
+                None => s.serialize_none(),
+            }
+        }
+    }
+
+    struct Slice<'a, const S: u8, const OOB: bool, T>(&'a [T]);
+    impl<const S: u8, const OOB: bool, T: Serialize> Serialize for Slice<'_, S, OOB, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            if self.0.is_empty() {
+                s.serialize_seq(Some(0))?.end()
+            } else if OOB {
+                ser_oob(self.0, s)
+            } else {
+                let mut seq = s.serialize_seq(Some(self.0.len()))?;
+                for item in self.0 {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+        }
+    }
+
+    struct Meta<'a>(&'a HashMap<String, Value>);
+    impl Serialize for Meta<'_> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            if self.0.is_empty() {
+                s.serialize_map(Some(0))?.end()
+            } else {
+                ser_oob(self.0, s)
+            }
+        }
+    }
+
+    struct SerToolChoice<'a>(&'a ResponsesToolChoice);
+    impl Serialize for SerToolChoice<'_> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self.0 {
+                ResponsesToolChoice::Options(o) => o.serialize(s),
+                other => ser_cold(other, s),
+            }
+        }
+    }
+
+    macro_rules! ser_struct {
+        (@cnt req $e:expr) => { 1usize };
+        (@cnt nonempty $e:expr) => { usize::from(!$e.is_empty()) };
+        (@cnt $opt:ident $e:expr) => { usize::from($e.is_some()) };
+        (@emit $s:ident, req $k:expr, $e:expr) => { $s.serialize_field($k, &$e)?; };
+        (@emit $s:ident, opt $k:expr, $e:expr) => {
+            if let Some(v) = $e { $s.serialize_field($k, &Some(v))?; } else { $s.skip_field($k)?; }
+        };
+        (@emit $s:ident, optbare $k:expr, $e:expr) => {
+            if let Some(v) = $e { $s.serialize_field($k, &v)?; } else { $s.skip_field($k)?; }
+        };
+        (@emit $s:ident, optref $k:expr, $e:expr) => {
+            if $e.is_some() { $s.serialize_field($k, $e)?; } else { $s.skip_field($k)?; }
+        };
+        (@emit $s:ident, nonempty $k:expr, $e:expr) => {
+            if $e.is_empty() { $s.skip_field($k)?; } else { $s.serialize_field($k, &$e)?; }
+        };
+        (@me $m:ident, req $k:expr, $e:expr) => { $m.serialize_entry($k, &$e)?; };
+        (@me $m:ident, optbare $k:expr, $e:expr) => { if let Some(v) = $e { $m.serialize_entry($k, &v)?; } };
+        (map $ser:expr, { $( $kind:ident $k:expr => $e:expr );* $(;)? }) => {{
+            let mut m = $ser.serialize_map(Some(0usize $( + ser_struct!(@cnt $kind $e) )*))?;
+            $( ser_struct!(@me m, $kind $k, $e); )*
+            m.end()
+        }};
+        ($ser:expr, $name:expr, { $( $kind:ident $k:expr => $e:expr );* $(;)? }) => {{
+            let mut s = $ser.serialize_struct($name, 0usize $( + ser_struct!(@cnt $kind $e) )*)?;
+            $( ser_struct!(@emit s, $kind $k, $e); )*
+            s.end()
+        }};
+    }
+
+    macro_rules! impl_ser_structs {
+        ($( #[$attr:meta] $ty:ident { $( $kind:ident $f:ident => $e:expr );* $(;)? } )*) => {
+            $(
+                impl Serialize for $ty {
+                    #[$attr]
+                    fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                        let Self { $( $f, )* } = self;
+                        ser_struct! { s, stringify!($ty), { $( $kind stringify!($f) => $e );* } }
+                    }
+                }
+            )*
+        };
+    }
+
+    macro_rules! impl_tagged_enum {
+        (@cold $ty:ident { $( $cvar:ident => $ctag:literal [ $( $ckind:ident $cf:ident ),* ]; )+ }) => {
+            #[cold]
+            #[inline(never)]
+            fn cold<Ser: Serializer>(val: &$ty, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                match val {
+                    $(
+                        $ty::$cvar { $( $cf, )* } => ser_struct! { s, stringify!($ty), {
+                            req "type" => $ctag;
+                            $( $ckind stringify!($cf) => $cf );*
+                        }},
+                    )+
+                    other => other.serialize(s),
+                }
+            }
+        };
+        (@cold $ty:ident {}) => {};
+        (
+            #[$attr:meta] $ty:ident {
+                hot { $( $hvar:ident $( { $( $hf:ident ),* } )? => $htag:literal slot $hslot:literal [ $( $hkind:ident $hk:ident => $he:expr );* $(;)? ]; )* }
+                cold { $( $cvar:ident => $ctag:literal [ $( $ckind:ident $cf:ident ),* ]; )* }
+            }
+        ) => {
+            impl Serialize for $ty {
+                #[$attr]
+                fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                    impl_tagged_enum!(@cold $ty { $( $cvar => $ctag [ $( $ckind $cf ),* ]; )* });
+                    match self {
+                        $(
+                            Self::$hvar $( { $( $hf, )* } )? => ser_struct! { s, stringify!($ty), {
+                                req "type" => Slot::<$hslot, false, _>($htag);
+                                $( $hkind stringify!($hk) => $he );*
+                            }},
+                        )*
+                        $( other @ Self::$cvar { .. } => cold(other, s), )*
+                    }
+                }
+            }
+        };
+    }
+
+    macro_rules! cold_tools {
+        (newtypes { $($nv:ident($nt:ty) => $tag:literal),* $(,)? } units { $($uv:ident => $utag:literal),* $(,)? }) => {
+            #[inline(never)]
+            fn ser_cold_tool<Ser: Serializer>(tool: &ResponseTool, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                match tool {
+                    $(ResponseTool::$nv(t) => {
+                        #[derive(Serialize)]
+                        #[serde(tag = "type")]
+                        enum Tagged<'a> { #[serde(rename = $tag)] V(&'a $nt) }
+                        Tagged::V(t).serialize(s)
+                    })*
+                    $(ResponseTool::$uv => ser_struct! { s, "ResponseTool", { req "type" => $utag; } },)*
+                }
+            }
+        };
+    }
+
+    cold_tools! {
+        newtypes {
+            Function(FunctionTool) => "function", WebSearchPreview(WebSearchPreviewTool) => "web_search_preview", WebSearch(WebSearchTool) => "web_search",
+            CodeInterpreter(CodeInterpreterTool) => "code_interpreter", Mcp(McpTool) => "mcp", FileSearch(FileSearchTool) => "file_search",
+            ImageGeneration(ImageGenerationTool) => "image_generation", ComputerUsePreview(ComputerUsePreviewTool) => "computer_use_preview",
+            Custom(CustomTool) => "custom", Namespace(NamespaceToolDef) => "namespace", Shell(ShellTool) => "shell",
+            ApplyPatch(ApplyPatchTool) => "apply_patch", ToolSearch(ToolSearchTool) => "tool_search",
+        }
+        units { Computer => "computer", LocalShell => "local_shell", ProgrammaticToolCalling => "programmatic_tool_calling" }
+    }
+
+    #[inline(never)]
+    fn ser_fn_tool<Ser: Serializer>(f: &Function, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+        let Function {
+            name,
+            description,
+            parameters,
+            strict,
+            extra: _,
+        } = f;
+        ser_struct! { map s, {
+            req "type" => Slot::<64, false, _>("function");
+            req "name" => Slot::<65, false, _>(name.as_str());
+            optbare "description" => description.as_deref().map(Slot::<66, false, _>);
+            req "parameters" => Opt::<67, false, _>(parameters.as_ref());
+            optbare "strict" => strict.map(Slot::<68, false, _>);
+        }}
+    }
+
+    impl Serialize for ResponseTool {
+        #[inline]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self {
+                Self::Function(t) if t.function.extra.is_empty() => ser_fn_tool(&t.function, s),
+                other => ser_cold_tool(other, s),
+            }
+        }
+    }
+
+    impl_tagged_enum! {
+        #[inline] SummaryTextContent {
+            hot { SummaryText { text } => "summary_text" slot 46 [req text => Slot::<47, false, _>(text.as_str())]; }
+            cold {}
+        }
+    }
+
+    impl_tagged_enum! {
+        #[inline] TextFormat {
+            hot {
+                Text => "text" slot 34 [];
+                JsonObject => "json_object" slot 35 [];
+            }
+            cold { JsonSchema => "json_schema" [req name, req schema, opt description, opt strict]; }
+        }
+    }
+
+    impl_tagged_enum! {
+        #[inline] ResponseContentPart {
+            hot {
+                OutputText { text, annotations, logprobs } => "output_text" slot 43 [
+                    req text => Slot::<44, false, _>(text.as_str());
+                    req annotations => Slice::<45, true, _>(annotations.as_slice());
+                    opt logprobs => logprobs.as_ref().map(Slot::<75, true, _>);
+                ];
+            }
+            cold {
+                InputText => "input_text" [req text];
+                InputImage => "input_image" [optref detail, opt file_id, opt image_url];
+                InputFile => "input_file" [optref detail, opt file_data, opt file_id, opt file_url, opt filename];
+                Refusal => "refusal" [req refusal];
+            }
+        }
+    }
+
+    impl_tagged_enum! {
+        #[inline(never)] ResponseOutputItem {
+            hot {
+                Message { id, role, content, status, phase } => "message" slot 48 [
+                    req id => Slot::<49, false, _>(id.as_str());
+                    req role => Slot::<50, false, _>(role.as_str());
+                    req content => Slice::<51, false, _>(content.as_slice());
+                    req status => Slot::<52, false, _>(status.as_str());
+                    opt phase => phase.as_ref().map(Slot::<74, false, _>);
+                ];
+                Reasoning { id, summary, content, encrypted_content, status } => "reasoning" slot 53 [
+                    req id => Slot::<54, false, _>(id.as_str());
+                    req summary => Slice::<55, false, _>(summary.as_slice());
+                    req content => Slice::<56, true, _>(content.as_slice());
+                    opt encrypted_content => encrypted_content.as_deref().map(Slot::<73, false, _>);
+                    opt status => status.as_deref().map(Slot::<57, false, _>);
+                ];
+                FunctionToolCall { id, call_id, name, namespace, arguments, output, status } => "function_call" slot 58 [
+                    opt id => id.as_deref().map(Slot::<59, false, _>);
+                    req call_id => Slot::<60, false, _>(call_id.as_str());
+                    req name => Slot::<61, false, _>(name.as_str());
+                    opt namespace => namespace.as_deref().map(Slot::<71, false, _>);
+                    req arguments => Slot::<62, false, _>(arguments.as_str());
+                    opt output => output.as_deref().map(Slot::<72, false, _>);
+                    req status => Slot::<63, false, _>(status.as_str());
+                ];
+            }
+            cold {
+                CustomToolCall => "custom_tool_call" [req call_id, req input, req name, opt id, opt namespace];
+                McpListTools => "mcp_list_tools" [req id, req server_label, req tools, opt error];
+                McpCall => "mcp_call" [req id, req status, opt approval_request_id, req arguments, opt error, req name, req output, req server_label];
+                McpApprovalRequest => "mcp_approval_request" [req id, req server_label, req name, req arguments];
+                WebSearchCall => "web_search_call" [req id, req status, req action, opt results];
+                CodeInterpreterCall => "code_interpreter_call" [req id, req status, req container_id, opt code, opt outputs];
+                FileSearchCall => "file_search_call" [req id, req status, req queries, opt results];
+                ImageGenerationCall => "image_generation_call" [req id, opt action, opt background, opt output_format, opt quality, req result, opt revised_prompt, opt size, req status];
+                Compaction => "compaction" [req id, req encrypted_content];
+                ComputerCall => "computer_call" [req id, req call_id, opt action, opt actions, req status, req pending_safety_checks];
+                ComputerCallOutput => "computer_call_output" [opt id, req call_id, req output, nonempty acknowledged_safety_checks, opt status];
+                ShellCall => "shell_call" [req id, req call_id, req action, opt environment, req status, opt created_by];
+                ShellCallOutput => "shell_call_output" [req id, req call_id, req output, opt max_output_length, req status, opt created_by];
+                ApplyPatchCall => "apply_patch_call" [req id, req call_id, req operation, req status];
+                ApplyPatchCallOutput => "apply_patch_call_output" [req id, req call_id, req status, opt output];
+                LocalShellCall => "local_shell_call" [req id, req call_id, req action, req status];
+                LocalShellCallOutput => "local_shell_call_output" [req id, req output, opt status];
+            }
+        }
+    }
+
+    impl_ser_structs! {
+        #[inline]
+        ReasoningInfo {
+            req effort => Opt::<32, false, _>(effort.as_deref());
+            req summary => Opt::<33, false, _>(summary.as_deref());
+            opt mode => mode.as_deref().map(Slot::<76, false, _>);
+            opt context => context.as_deref().map(Slot::<77, false, _>);
+            opt generate_summary => generate_summary.as_deref().map(Slot::<78, false, _>);
+        }
+        #[inline]
+        TextConfig {
+            opt format => format.as_ref().map(Slot::<69, false, _>);
+            opt verbosity => verbosity.as_ref().map(Slot::<70, false, _>);
+        }
+        #[inline]
+        InputTokensDetails { req cached_tokens => Slot::<41, false, _>(*cached_tokens); }
+        #[inline]
+        OutputTokensDetails { req reasoning_tokens => Slot::<42, false, _>(*reasoning_tokens); }
+        #[inline]
+        ResponseUsage {
+            req input_tokens => Slot::<36, false, _>(*input_tokens);
+            req output_tokens => Slot::<37, false, _>(*output_tokens);
+            req total_tokens => Slot::<38, false, _>(*total_tokens);
+            req input_tokens_details => Slot::<39, false, _>(input_tokens_details);
+            req output_tokens_details => Slot::<40, false, _>(output_tokens_details);
+        }
+        #[inline(never)]
+        ResponsesResponse {
+            req id => Slot::<0, false, _>(id.as_str());
+            req object => Slot::<1, false, _>(object.as_str());
+            req created_at => Slot::<2, false, _>(*created_at);
+            req completed_at => Opt::<3, false, _>(*completed_at);
+            req background => Opt::<4, false, _>(*background);
+            optbare conversation => conversation.as_deref().map(|id| Slot::<79, true, _>(response_conversation::ResponseConversation { id }));
+            req status => Slot::<5, false, _>(status);
+            req error => Opt::<6, true, _>(error.as_ref());
+            req incomplete_details => Opt::<7, true, _>(incomplete_details.as_ref());
+            req instructions => Opt::<8, false, _>(instructions.as_deref());
+            req max_output_tokens => Opt::<9, false, _>(*max_output_tokens);
+            req max_tool_calls => Opt::<10, false, _>(*max_tool_calls);
+            req model => Slot::<11, false, _>(model.as_str());
+            req output => Slice::<12, false, _>(output.as_slice());
+            req parallel_tool_calls => Slot::<13, false, _>(*parallel_tool_calls);
+            req previous_response_id => Opt::<14, false, _>(previous_response_id.as_deref());
+            req prompt_cache_key => Opt::<15, false, _>(prompt_cache_key.as_deref());
+            req prompt_cache_retention => Opt::<16, true, _>(prompt_cache_retention.as_ref());
+            req reasoning => Opt::<17, false, _>(reasoning.as_ref());
+            req service_tier => Opt::<18, false, _>(service_tier.as_ref());
+            req store => Slot::<19, false, _>(*store);
+            req temperature => Opt::<20, false, _>(*temperature);
+            req text => Opt::<21, false, _>(text.as_ref());
+            req tool_choice => SerToolChoice(tool_choice);
+            req tools => Slice::<23, false, _>(tools.as_slice());
+            req top_logprobs => Opt::<24, false, _>(*top_logprobs);
+            req top_p => Opt::<25, false, _>(*top_p);
+            req truncation => Opt::<26, false, _>(truncation.as_deref());
+            req usage => Opt::<27, false, _>(usage.as_ref());
+            req user => Opt::<28, false, _>(user.as_deref());
+            req safety_identifier => Opt::<29, false, _>(safety_identifier.as_deref());
+            req frequency_penalty => Opt::<30, false, _>(*frequency_penalty);
+            req presence_penalty => Opt::<31, false, _>(*presence_penalty);
+            req metadata => Meta(metadata);
+        }
     }
 }
 
