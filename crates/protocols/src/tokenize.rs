@@ -7,7 +7,7 @@ use serde::{
     de::{self, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
-use validator::Validate;
+use validator::{Validate, ValidateArgs, ValidationErrors};
 
 use super::{
     common::{
@@ -22,13 +22,29 @@ use super::{
 /// Supports both single string and batch tokenization. It declares no
 /// validation rule: the validated extractor reads it for the gateway's error
 /// envelope on a body that does not parse or does not match the type.
-#[derive(Debug, Clone, Deserialize, Serialize, Validate, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct TokenizeRequest {
     /// Model name for tokenizer selection
     pub model: String,
 
     /// Text(s) to tokenize - can be a single string or array of strings
     pub prompt: StringOrArray,
+}
+
+impl Validate for TokenizeRequest {
+    #[inline]
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        Ok(())
+    }
+}
+
+impl<'v_a> ValidateArgs<'v_a> for TokenizeRequest {
+    type Args = ();
+
+    #[inline]
+    fn validate_with_args(&self, (): Self::Args) -> Result<(), ValidationErrors> {
+        Ok(())
+    }
 }
 
 impl Normalizable for TokenizeRequest {}
@@ -66,7 +82,7 @@ pub enum CountResult {
 ///
 /// Supports both single sequence and batch detokenization. It declares no
 /// validation rule, as [`TokenizeRequest`] does not.
-#[derive(Debug, Clone, Deserialize, Serialize, Validate, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct DetokenizeRequest {
     /// Model name for tokenizer selection
     pub model: String,
@@ -77,6 +93,22 @@ pub struct DetokenizeRequest {
     /// Whether to skip special tokens (e.g., padding or EOS) during decoding
     #[serde(default = "default_true")]
     pub skip_special_tokens: bool,
+}
+
+impl Validate for DetokenizeRequest {
+    #[inline]
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        Ok(())
+    }
+}
+
+impl<'v_a> ValidateArgs<'v_a> for DetokenizeRequest {
+    type Args = ();
+
+    #[inline]
+    fn validate_with_args(&self, (): Self::Args) -> Result<(), ValidationErrors> {
+        Ok(())
+    }
 }
 
 impl Normalizable for DetokenizeRequest {}
@@ -600,5 +632,43 @@ mod tests {
             rejection_code::<TokenizeRequest>(r#"{"model":"m","prompt":["ok","\udc00"]}"#).await,
             "invalid_json"
         );
+    }
+
+    #[test]
+    fn tokenize_and_detokenize_validate_and_validate_args_succeed_and_borrowed_str_matches_value() {
+        for body in [
+            r#"{"model":"m","prompt":"hello"}"#,
+            r#"{"model":"m","prompt":"line1\nline2\"end"}"#,
+            r#"{"model":"m","prompt":[]}"#,
+            r#"{"model":"m","prompt":["a","b\nc"]}"#,
+        ] {
+            let from_str: TokenizeRequest = serde_json::from_str(body).unwrap();
+            let val: serde_json::Value = serde_json::from_str(body).unwrap();
+            let from_val: TokenizeRequest = serde_json::from_value(val).unwrap();
+            assert_eq!(
+                serde_json::to_value(&from_str).unwrap(),
+                serde_json::to_value(&from_val).unwrap(),
+                "{body}"
+            );
+            assert!(from_str.validate().is_ok());
+            assert!(from_str.validate_with_args(()).is_ok());
+        }
+
+        for body in [
+            r#"{"model":"m","tokens":[]}"#,
+            r#"{"model":"m","tokens":[1,2,3]}"#,
+            r#"{"model":"m","tokens":[[1,2],[3]],"skip_special_tokens":false}"#,
+        ] {
+            let req: DetokenizeRequest = serde_json::from_str(body).unwrap();
+            assert!(req.validate().is_ok());
+            assert!(req.validate_with_args(()).is_ok());
+        }
+
+        for body in [r#""stop""#, r#""a\nb""#, "[]", r#"["s1","s\n2"]"#] {
+            let from_str: crate::common::StringOrArray = serde_json::from_str(body).unwrap();
+            let val: serde_json::Value = serde_json::from_str(body).unwrap();
+            let from_val: crate::common::StringOrArray = serde_json::from_value(val).unwrap();
+            assert_eq!(from_str, from_val, "{body}");
+        }
     }
 }
