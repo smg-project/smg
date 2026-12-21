@@ -1359,7 +1359,8 @@ async fn write_pending_with_real_claims_restores_vacant_handoff_and_leaves_other
         "Removal",
         Some(older_id),
         None,
-    );
+    )
+    .unwrap();
     assert_eq!(skipped, older_id);
     let status = queue.get_status(key).expect("other claim stays");
     assert_eq!(
@@ -1383,7 +1384,8 @@ async fn write_pending_with_real_claims_restores_vacant_handoff_and_leaves_other
         "Removal",
         Some(older_id),
         None,
-    );
+    )
+    .unwrap();
     assert_ne!(restored, 0);
     let status = queue
         .get_status(key)
@@ -2659,4 +2661,180 @@ async fn deferred_removal_waits_for_displaced_live_removal_after_promoted_regist
     assert_eq!(next(&mut started).await, "late");
     wait_status_cleared(&queue, key).await;
     assert!(queue.status_claims.live_removals.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_split_removal_claim_defers_while_another_removal_is_live() {
+    let key = Work::Other("first").key();
+    let (r3_tx, r3_rx) = oneshot::channel();
+    let (r1_tx, r1_rx) = oneshot::channel();
+    let (host, mut started, _) = RaceHost::new(vec![("r3", r3_rx), ("r1", r1_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    let claim_1 = queue
+        .claim_status_if_idle(&Work::Removal("r1"))
+        .expect("removal 1 claims");
+    let id_1 = claim_1.claim_id;
+    let claim_2 = queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("registration 2 claims");
+    let claim_3 = queue
+        .claim_status_if_idle(&Work::Removal("r3"))
+        .expect("removal 3 claims");
+    let id_3 = claim_3.claim_id;
+
+    queue
+        .submit_with_claim(Work::Removal("r3"), claim_3)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "r3");
+
+    queue
+        .submit_with_claim(Work::Removal("r1"), claim_1)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started.recv())
+            .await
+            .is_err(),
+        "delayed split removal r1 must defer while live removal r3 is still running"
+    );
+    let status = queue
+        .get_status(key)
+        .expect("running removal r3 keeps visible processing status");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Removal", "processing")
+    );
+    assert!(
+        queue
+            .status_claims
+            .slots
+            .get(key)
+            .is_some_and(|s| s.0 == id_3 && !s.1.iter().any(|(id, _)| *id == id_1)),
+        "deferred split claim must not remain in the displaced stack"
+    );
+    assert_eq!(
+        queue
+            .submit_and_wait(Work::Removal("waited"), Duration::from_secs(1))
+            .await,
+        Err(JobOutcomeError::InFlight(key.to_string())),
+        "submit_and_wait must refuse a conflicting removal instead of running concurrently or hanging"
+    );
+
+    drop(claim_2);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started.recv())
+            .await
+            .is_err(),
+        "dropping displaced claim 2 must not start deferred r1 while r3 runs"
+    );
+
+    r3_tx.send(()).unwrap();
+    assert_eq!(next(&mut started).await, "r1");
+    let status = queue
+        .get_status(key)
+        .expect("deferred removal r1 tracks processing once r3 finishes");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Removal", "processing")
+    );
+
+    r1_tx.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
+    assert!(queue.status_claims.live_removals.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_jobs_in_flight_stays_true_during_live_removal_after_patch_clears_status() {
+    let url = "http://draining:8000";
+    let remove = || WorkerJob::Remove {
+        url: url.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+    let patch = || WorkerJob::Update {
+        url: url.to_string(),
+        update: Box::new(serde_json::from_str("{}").unwrap()),
+        asker: WorkerJobAsker::Api,
+    };
+
+    // Case 1: PATCH succeeds during the first drain while a second DELETE is deferred.
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<WorkerJob>::new(false);
+    let jobs: &dyn WorkerJobs = &*queue;
+
+    assert_eq!(queue.submit_or_defer(remove()).await, Ok(true));
+    assert!(matches!(next(&mut started).await, WorkerJob::Remove { .. }));
+    assert!(jobs.job_in_flight(url));
+
+    assert_eq!(queue.submit_or_defer(remove()).await, Ok(false));
+    queue.submit(patch()).await.unwrap();
+    assert!(matches!(next(&mut started).await, WorkerJob::Update { .. }));
+    wait_status_cleared(&queue, url).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started.recv())
+            .await
+            .is_err(),
+        "second DELETE must stay deferred while the first drain is still live"
+    );
+    assert!(
+        jobs.job_in_flight(url),
+        "discovery must see the draining worker as in flight after PATCH clears visible status"
+    );
+
+    release.send(()).unwrap();
+    assert!(matches!(next(&mut started).await, WorkerJob::Remove { .. }));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while jobs.job_in_flight(url) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("deferred second DELETE finishes and clears in-flight state");
+    assert!(queue.status_claims.live_removals.is_empty());
+
+    // Case 2: PATCH fails during the first drain, leaving a terminal failed entry.
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<WorkerJob>::new(true);
+    let jobs: &dyn WorkerJobs = &*queue;
+
+    assert_eq!(queue.submit_or_defer(remove()).await, Ok(true));
+    assert!(matches!(next(&mut started).await, WorkerJob::Remove { .. }));
+    assert_eq!(queue.submit_or_defer(remove()).await, Ok(false));
+    queue.submit(patch()).await.unwrap();
+    assert!(matches!(next(&mut started).await, WorkerJob::Update { .. }));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .get_status(url)
+            .is_none_or(|status| status.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("failed PATCH records terminal status");
+    assert!(
+        jobs.job_in_flight(url),
+        "discovery must see the draining worker as in flight even when a failed PATCH owns status"
+    );
+
+    release.send(()).unwrap();
+    assert!(matches!(next(&mut started).await, WorkerJob::Remove { .. }));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !queue.status_claims.live_removals.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("deferred second DELETE finishes and releases live_removals");
+    assert!(!jobs.job_in_flight(url));
 }
