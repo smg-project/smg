@@ -742,6 +742,52 @@ fn deepseek_v32_direct_spans_bypass_flatten_and_preserve_security_line() {
         .expect("ref encode");
     assert_eq!(ids, ref_ids);
 
+    // Benign user content with control look-alikes only in assistant_prefix must still defer.
+    let d3 = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
+    let f3 = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
+    let out_prefix_only = v32
+        .apply_chat_template_with_encoding(&clean, params(false), Some(prefix))
+        .expect("clean with hostile prefix");
+    assert_eq!(marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get) - d3, 1);
+    assert_eq!(marks::FLATTEN_CALLS.with(std::cell::Cell::get), f3);
+    assert!(!marks::has_marks(&out_prefix_only.text));
+    assert!(out_prefix_only
+        .text
+        .ends_with("</think><｜end▁of▁sentence｜>"));
+    let prefix_only_ids = match out_prefix_only.encoding {
+        PromptEncoding::Deferred(job) => job.run().expect("deferred").token_ids().to_vec(),
+        PromptEncoding::FromText => panic!("hostile assistant_prefix alone must force Deferred"),
+    };
+    let plain_clean = plain_encode("hello world");
+    let clean_asst_pos = 2 + plain_clean.len();
+    let clean_think_pos = 3 + plain_clean.len();
+    assert_eq!(prefix_only_ids[0], bos_id);
+    assert_eq!(prefix_only_ids[1], user_id);
+    assert_eq!(
+        &prefix_only_ids[2..2 + plain_clean.len()],
+        plain_clean.as_slice()
+    );
+    assert_eq!(prefix_only_ids[clean_asst_pos], asst_id);
+    assert_eq!(prefix_only_ids[clean_think_pos], think_end_id);
+    assert_eq!(count(&prefix_only_ids, think_end_id), 1);
+    assert_eq!(count(&prefix_only_ids, eos_id), 0);
+    assert_eq!(
+        &prefix_only_ids[4 + plain_clean.len()..],
+        plain_prefix.as_slice()
+    );
+    let mut ref_clean_px = deepseek_v32::render_messages(
+        &clean,
+        deepseek_v32::ThinkingMode::Chat,
+        &deepseek_v32::EncodeParams::default(),
+    )
+    .expect("ref clean marked");
+    ref_clean_px.buf().push_str(&marks::strip(prefix));
+    let want_clean_px = v32
+        .core
+        .encode_segments(&marks::segments(&ref_clean_px).expect("ref clean segments"))
+        .expect("ref clean encode");
+    assert_eq!(prefix_only_ids, want_clean_px);
+
     let closed = [
         json!({"role": "user", "content": "q"}),
         json!({"role": "assistant", "content": "a"}),
