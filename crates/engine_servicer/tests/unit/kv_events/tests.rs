@@ -5143,3 +5143,98 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
         "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
     );
 }
+
+#[tokio::test]
+async fn terminal_engine_disconnect_terminates_open_kv_event_stream_without_heartbeats() {
+    use tonic::Code;
+
+    struct ClosableLoads {
+        alive: AtomicBool,
+        closed_tx: watch::Sender<bool>,
+    }
+
+    impl LoadSource for ClosableLoads {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            self.alive
+                .load(Ordering::Acquire)
+                .then(|| common::EngineLoad {
+                    running_requests: 4,
+                    waiting_requests: 1,
+                    token_usage: 0.5,
+                    ..common::EngineLoad::default()
+                })
+        }
+
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            Some(self.closed_tx.subscribe())
+        }
+    }
+
+    let (closed_tx, _) = watch::channel(false);
+    let source = Arc::new(ClosableLoads {
+        alive: AtomicBool::new(true),
+        closed_tx,
+    });
+    let lab = rank_lab(
+        1,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+            Duration::from_millis(200),
+        ],
+    )
+    .await;
+    lab.relay
+        .set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+    lab.relay.start();
+
+    let mut with_pre_batch = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("stream with pre-batch loads");
+    let mut without_pre_batch = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: false,
+            loads_only: false,
+        })
+        .expect("stream without pre-batch loads");
+
+    let initial = read(&mut with_pre_batch).await;
+    assert_eq!(record_of(&initial).running_requests, 4);
+    let beat = read(&mut with_pre_batch).await;
+    assert!(record_of(&beat).load_only);
+
+    source.alive.store(false, Ordering::Release);
+    source.closed_tx.send_replace(true);
+
+    for (label, stream) in [
+        ("with_pre_batch", &mut with_pre_batch),
+        ("without_pre_batch", &mut without_pre_batch),
+    ] {
+        let err = timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("{label} stream hung after disconnect"))
+            .expect("error item")
+            .expect_err("stream must end with Unavailable");
+        assert_eq!(err.code(), Code::Unavailable, "{label}");
+        assert_eq!(err.message(), "engine is not alive", "{label}");
+        assert!(stream.next().await.is_none(), "{label} ends after error");
+    }
+
+    let fresh = match lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest::default())
+    {
+        Ok(_) => panic!("subscribe on dead engine must fail"),
+        Err(status) => status,
+    };
+    assert_eq!(fresh.code(), Code::Unavailable);
+    assert_eq!(fresh.message(), "engine is not alive");
+}

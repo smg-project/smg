@@ -232,7 +232,7 @@ pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
 ) -> Option<(ts::SchedulerLoad, Sample)> {
-    let client = state.shared.engine().ok()?;
+    let client = state.shared.live_engine().ok()?;
     if state.encode_role.is_some() {
         return None;
     }

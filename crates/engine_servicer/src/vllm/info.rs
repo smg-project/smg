@@ -248,7 +248,7 @@ pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
 ) -> Option<(vllm::SchedulerLoad, Sample)> {
-    let client = state.shared.engine().ok()?;
+    let client = state.shared.live_engine().ok()?;
     let max_running_requests = state.shared.running_window(state.model.max_num_seqs);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(

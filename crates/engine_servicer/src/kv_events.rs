@@ -578,6 +578,10 @@ pub(crate) trait LoadSource: Send + Sync {
         self.load(dp_rank).map(LoadSample::measured_now)
     }
 
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
     /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
     /// snapshot chunk or a `load_only` batch.
     fn note_engine_progress(&self) {}
@@ -640,9 +644,9 @@ fn ceil_millis(duration: Duration) -> u32 {
 
 /// The relay's load source over a servicer state, held weakly (the relay
 /// outlives the state's last strong holder by nothing it should keep): the
-/// state's [`RankLoads::rank_load`] with the engine link's output silence,
-/// step reporting and prefill backlog on the record, the same way on every
-/// wire.
+/// state's [`RankLoads::rank_load_with_status`] with the engine link's output
+/// silence, step reporting and prefill backlog on the record, the same way on
+/// every wire.
 pub(crate) struct LoadFromState<S>(pub(crate) Weak<S>);
 
 impl<S: RankLoads> LoadSource for LoadFromState<S> {
@@ -670,6 +674,10 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             sampled_at: reported.map(|sample| sample.received_at),
             measured_at: reported.map(|sample| sample.measured_at),
         })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        self.0.upgrade()?.engine_link().closed()
     }
 
     fn note_engine_progress(&self) {
@@ -1164,6 +1172,24 @@ fn relay_down(endpoint: &str, error: &str) -> Status {
     ))
 }
 
+pub(crate) fn engine_not_alive() -> Status {
+    Status::unavailable("engine is not alive")
+}
+
+pub(crate) fn is_engine_dead(closed: Option<&watch::Receiver<bool>>) -> bool {
+    closed.is_some_and(|rx| *rx.borrow())
+}
+
+pub(crate) async fn engine_dead(closed: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = closed.as_mut() {
+        if rx.wait_for(|&dead| dead).await.is_ok() {
+            return;
+        }
+        *closed = None;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// The receiver count is exact because the send reads it under the lock in which subscribe adds a
 /// receiver; a receiver that lags or drops leaves its claim unmade.
 struct LiveBatch {
@@ -1403,6 +1429,11 @@ impl KvEventRelay {
         &self,
         request: common::SubscribeKvEventsRequest,
     ) -> Result<BoxStream<common::KvEventBatch>, Status> {
+        let source = self.load_source.get().cloned();
+        let engine_closed = source.as_deref().and_then(LoadSource::engine_closed);
+        if is_engine_dead(engine_closed.as_ref()) {
+            return Err(engine_not_alive());
+        }
         self.start();
         let cursor = request.start_sequence_number;
         let records_before_first_batch = request.load_records_before_first_batch;
@@ -1606,7 +1637,8 @@ impl KvEventRelay {
             shared: Arc::clone(&self.shared),
             endpoint: label.to_string(),
             done: false,
-            source: self.load_source.get().cloned(),
+            source,
+            engine_closed,
             records_before_first_batch,
             load_tick: self.config.load_tick,
             heartbeat_interval: self.config.heartbeat_interval,
@@ -1850,6 +1882,7 @@ struct Subscriber {
     endpoint: String,
     done: bool,
     source: Option<Arc<dyn LoadSource>>,
+    engine_closed: Option<watch::Receiver<bool>>,
     records_before_first_batch: bool,
     load_tick: Duration,
     heartbeat_interval: Duration,
@@ -1867,6 +1900,7 @@ struct Subscriber {
 enum Waited {
     Live(Result<Live, broadcast::error::RecvError>),
     Tick,
+    EngineDead,
 }
 
 enum RefillRefused {
@@ -1975,11 +2009,28 @@ impl Subscriber {
         }
     }
 
+    fn fail_engine_dead(&mut self) -> Item {
+        self.due.clear();
+        self.done = true;
+        Err(engine_not_alive())
+    }
+
+    fn emit(&mut self, batch: common::KvEventBatch) -> Item {
+        let batch = self.stamped(batch);
+        if is_engine_dead(self.engine_closed.as_ref()) {
+            return self.fail_engine_dead();
+        }
+        Ok(batch)
+    }
+
     async fn next(&mut self) -> Option<Item> {
         if self.done {
             return None;
         }
         loop {
+            if is_engine_dead(self.engine_closed.as_ref()) {
+                return Some(self.fail_engine_dead());
+            }
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
                 return Some(Ok(batch));
@@ -1988,9 +2039,15 @@ impl Subscriber {
                 SnapshotPhase::Building(build) => {
                     let build = Arc::clone(build);
                     let mut built = build.built.clone();
-                    let outcome = match built.wait_for(Option::is_some).await {
-                        Ok(outcome) => outcome.clone(),
-                        Err(_) => None,
+                    let outcome = tokio::select! {
+                        biased;
+                        () = engine_dead(&mut self.engine_closed) => {
+                            return Some(self.fail_engine_dead());
+                        }
+                        waited = built.wait_for(Option::is_some) => match waited {
+                            Ok(outcome) => outcome.clone(),
+                            Err(_) => None,
+                        }
                     };
                     let chunks = match outcome {
                         Some(Ok(chunks)) => chunks,
@@ -2024,7 +2081,7 @@ impl Subscriber {
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
                         *next += 1;
-                        return Some(Ok(self.stamped(chunk)));
+                        return Some(self.emit(chunk));
                     }
                     self.snapshot = SnapshotPhase::None;
                 }
@@ -2035,11 +2092,13 @@ impl Subscriber {
                     continue;
                 };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
-                return Some(Ok(self.stamped(batch)));
+                return Some(self.emit(batch));
             }
             let waited = if self.source.is_some() {
                 let next_tick = self.next_tick;
                 tokio::select! {
+                    biased;
+                    () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
                     received = self.rx.recv() => Waited::Live(received),
                     () = tokio::time::sleep_until(next_tick) => Waited::Tick,
                 }
@@ -2047,6 +2106,7 @@ impl Subscriber {
                 Waited::Live(self.rx.recv().await)
             };
             let received = match waited {
+                Waited::EngineDead => return Some(self.fail_engine_dead()),
                 Waited::Tick => {
                     // The next tick a whole period from this one, whatever
                     // batches arrive meanwhile.
@@ -2075,7 +2135,7 @@ impl Subscriber {
                         continue;
                     };
                     self.sent.insert(live.rank, live.sequence);
-                    return Some(Ok(self.stamped(batch)));
+                    return Some(self.emit(batch));
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),

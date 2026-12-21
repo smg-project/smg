@@ -140,7 +140,7 @@ impl Shared {
         })
     }
 
-    fn live_engine(&self) -> Result<&ZmqEngineClient, Status> {
+    pub(crate) fn live_engine(&self) -> Result<&ZmqEngineClient, Status> {
         let client = self.engine()?;
         if !client.is_alive() {
             return Err(Status::unavailable("engine is not alive"));

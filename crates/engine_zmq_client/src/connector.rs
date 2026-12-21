@@ -808,6 +808,7 @@ struct RoutingState {
     /// Per-rank in-flight floor, abort tracking, and idle-KV state, keyed by
     /// engine index.
     ranks: HashMap<u32, RankAccounting>,
+    closed: bool,
 }
 
 #[cfg(test)]
@@ -971,6 +972,7 @@ struct ClientInner<P: EngineProtocol> {
     registry: Mutex<RequestRegistry<P::Output>>,
     routing: Mutex<RoutingState>,
     load_changed: watch::Sender<()>,
+    closed_tx: watch::Sender<bool>,
     scan_start: AtomicUsize,
     wave: Option<Mutex<u64>>,
     abort_tx: mpsc::UnboundedSender<(EngineId, String, u64)>,
@@ -1079,9 +1081,19 @@ impl<P: EngineProtocol> ClientInner<P> {
         }
     }
 
+    fn close_routing(&self) {
+        let mut routing = self.routing.lock();
+        routing.closed = true;
+        routing.ranks.clear();
+        routing.load.clear();
+    }
+
     fn fail_in_flight(&self, error: Arc<Error>) {
-        self.registry.lock().fail_all(error);
-        self.routing.lock().ranks.clear();
+        let mut registry = self.registry.lock();
+        registry.fail_all(error);
+        self.close_routing();
+        self.closed_tx.send_replace(true);
+        drop(registry);
         self.loads_moved();
         self.load_changed.send_replace(());
     }
@@ -1854,6 +1866,7 @@ impl<P: EngineProtocol> Client<P> {
             registry: Mutex::new(RequestRegistry::default()),
             routing: Mutex::new(RoutingState::default()),
             load_changed: watch::channel(()).0,
+            closed_tx: watch::channel(false).0,
             scan_start: AtomicUsize::new(0),
             wave: lockstep.then(|| Mutex::new(0)),
             abort_tx,
@@ -1979,6 +1992,11 @@ impl<P: EngineProtocol> Client<P> {
         self.inner.registry.lock().closed.is_none()
     }
 
+    /// A receiver that turns `true` once the connection closes terminally.
+    pub fn closed(&self) -> watch::Receiver<bool> {
+        self.inner.closed_tx.subscribe()
+    }
+
     /// Bound how long a submit, abort or utility call waits for zeromq to accept its frame in the
     /// local peer queue (`ENGINE_SEND_TIMEOUT` by default).
     pub fn set_send_timeout(&self, timeout: Duration) {
@@ -2034,6 +2052,9 @@ impl<P: EngineProtocol> Client<P> {
         engine_index: u32,
     ) -> Option<(EngineLoad, std::time::Instant)> {
         let routing = self.inner.routing.lock();
+        if routing.closed {
+            return None;
+        }
         let ReceivedLoad {
             mut load,
             received_at,
@@ -2051,6 +2072,9 @@ impl<P: EngineProtocol> Client<P> {
     /// Latest reported load, receipt time, sample age, and measurement instant (`None` if cold).
     pub fn engine_load_sample(&self, index: u32, aging: IdleAging) -> Option<EngineLoadSample> {
         let routing = self.inner.routing.lock();
+        if routing.closed {
+            return None;
+        }
         let mut received = *routing.load.get(&index)?;
         let measured_at = Instant::now();
         let now = measured_at.into_std();
@@ -2641,6 +2665,10 @@ impl<P: EngineProtocol> Dispatcher<P> {
         if batch.load.is_some() || kv_transfer.is_some() {
             if held {
                 let mut routing = inner.routing.lock();
+                if routing.closed {
+                    drop(routing);
+                    return inner.registry.lock().next_tick(Instant::now());
+                }
                 if let Some(load) = batch.load {
                     if let Some(rank) = routing.ranks.get_mut(&batch.engine_index) {
                         rank.idle_until = None;
@@ -2773,7 +2801,6 @@ impl<P: EngineProtocol> Dispatcher<P> {
         if unexplained < window {
             return Verdict::Keep(registry.next_tick(now));
         }
-        self.inner.routing.lock().ranks.clear();
         warn!(
             prefill_pending_tokens = registry.prefill_pending_tokens(),
             "no engine output through {unexplained:?} of in-flight requests past \
@@ -2781,6 +2808,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
              {window:?}); treating engine as dead"
         );
         registry.fail_all(Arc::new(Error::EngineCoreDead));
+        self.inner.close_routing();
+        self.inner.closed_tx.send_replace(true);
         drop(registry);
         self.inner.loads_moved();
         self.inner.load_changed.send_replace(());
