@@ -3342,6 +3342,23 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
             "{label}: uint8 decline allocated: {u8_count:?}"
         );
     }
+    let bilinear_config = PreProcessorConfig {
+        resampling: Some(2),
+        ..Default::default()
+    };
+    let mut bilinear = LlavaNextProcessor::default().with_preprocessor_config(&bilinear_config);
+    bilinear.image_grid_pinpoints = vec![(11_760, 11_760)];
+    let rgba = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        64,
+        64,
+        image::Rgba([9, 18, 27, 128]),
+    ));
+    let (rgba_pre, rgba_count) = counted(|| bilinear.preprocess(&[&rgba]));
+    assert!(matches!(rgba_pre, Err(TransformError::ShapeError(_))));
+    assert_eq!(
+        rgba_count.large, 0,
+        "bilinear rgba8 11760 table refusal allocated: {rgba_count:?}"
+    );
 }
 
 #[test]

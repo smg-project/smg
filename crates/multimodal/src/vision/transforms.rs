@@ -5926,18 +5926,14 @@ pub(crate) fn resize_bicubic_torch_aa_into(
         out,
     );
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        let resized = resize_torch_uint8_rgb(
-            &data,
-            in_w as u32,
-            in_h as u32,
-            out_w,
-            out_h,
-            PilResizeFilter::Bicubic,
-            Buffers::Pooled,
-        );
-        out.copy_from_slice(&resized);
-    }
+    out.copy_from_slice(&super::torch_resample::resize_rgb(
+        &data,
+        in_w,
+        in_h,
+        out_w as usize,
+        out_h as usize,
+        PilResizeFilter::Bicubic,
+    ));
 }
 
 pub(crate) fn squared_resize_serves(w: u32, h: u32, out: u32) -> bool {
