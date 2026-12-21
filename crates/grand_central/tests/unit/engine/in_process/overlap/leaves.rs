@@ -7,7 +7,9 @@ impl Affinity {
     /// check overflow.
     pub(in crate::engine::in_process) fn lone_records_past_the_bound(&self) {
         for (model, left_out) in [(MODEL, u64::MAX), ("model-b", 1)] {
-            let record = self.record_of(model, 8, 1, false, None);
+            let record = self
+                .record_of(model, 8, 1, false, 1, None)
+                .expect("test record");
             record.left_out.store(left_out, Ordering::Relaxed);
         }
     }
@@ -59,16 +61,17 @@ fn a_worker_that_left_is_given_no_place_in_a_record_made_anew() {
 fn a_record_made_anew_begins_past_the_greatest_count_that_left() {
     for (many, one) in [(MODEL, "model-b"), ("model-b", MODEL)] {
         let (affinity, _, _) = hosted(false);
-        drop(affinity.record_of(many, 8, 1, false, None));
+        drop(affinity.record_of(many, 8, 1, false, 1, None));
         for worker in 1..=3 {
             affinity.forget(WorkerId(worker));
         }
-        drop(affinity.record_of(one, 8, 1, false, None));
+        drop(affinity.record_of(one, 8, 1, false, 1, None));
         affinity.forget(WorkerId(4));
         affinity.sweep();
         assert!(affinity.records.lock().is_empty(), "the two left");
         let anew = affinity
-            .record_of(one, 8, 1, false, None)
+            .record_of(one, 8, 1, false, 1, None)
+            .expect("recreated record")
             .left
             .load(Ordering::Relaxed);
         assert_eq!(anew, 5, "{many} left with four");
