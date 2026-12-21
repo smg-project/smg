@@ -7649,8 +7649,11 @@ async fn ready_http_worker_http2_downgrade_without_not_ready_triggers_label_refr
             self.registry.connected(worker_id, revision)
         }
 
-        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<LazyHttpClient> {
-            self.clients.slot(&HttpPoolConfig::default(), true).ok()
+        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+            self.clients
+                .slot(&HttpPoolConfig::default(), true)
+                .ok()
+                .map(Arc::new)
         }
     }
 
@@ -7828,6 +7831,305 @@ async fn ready_http_worker_http2_downgrade_without_not_ready_triggers_label_refr
             asker: Some(WorkerJobAsker::Health),
         })
     ));
+
+    servers.abort_all();
+}
+
+#[tokio::test]
+async fn ready_http_worker_http2_grpc_refusal_triggers_label_refresh() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{header::CONTENT_TYPE, HeaderValue, StatusCode, Version},
+        response::IntoResponse,
+        Router,
+    };
+    use tokio::{net::TcpListener, task::JoinSet};
+
+    use crate::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        worker::HttpPoolConfig,
+    };
+
+    struct Http2ProbeSink {
+        registry: Arc<WorkerRegistry>,
+        clients: Arc<WorkerHttpClientCache>,
+    }
+
+    impl HealthSink for Http2ProbeSink {
+        fn probe_outcome(
+            &self,
+            worker_id: &WorkerId,
+            passed: bool,
+            revision: u64,
+            launched: WorkerStatus,
+        ) -> ProbeAnswer {
+            self.registry
+                .probe_outcome(worker_id, passed, revision, launched)
+        }
+
+        fn connected(
+            &self,
+            worker_id: &WorkerId,
+            revision: u64,
+        ) -> Option<(WorkerStatus, WorkerStatus)> {
+            self.registry.connected(worker_id, revision)
+        }
+
+        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+            self.clients
+                .slot(&HttpPoolConfig::default(), true)
+                .ok()
+                .map(Arc::new)
+        }
+    }
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let mode = Arc::clone(&mode);
+        async move {
+            let routes = Router::new().fallback(move |request: Request| {
+                let mode = Arc::clone(&mode);
+                async move {
+                    let mut resp = StatusCode::OK.into_response();
+                    if request.version() == Version::HTTP_2 {
+                        match mode.load(Ordering::Acquire) {
+                            0 => {
+                                resp.headers_mut()
+                                    .insert("grpc-status", HeaderValue::from_static("12"));
+                            }
+                            _ => {
+                                resp.headers_mut().insert(
+                                    CONTENT_TYPE,
+                                    HeaderValue::from_static("application/grpc"),
+                                );
+                            }
+                        }
+                    }
+                    resp
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 30,
+    }));
+    let h1_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .http_client_slot(h1_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 2,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(Arc::clone(&worker)).expect("register");
+    let sink: Arc<dyn HealthSink> = Arc::new(Http2ProbeSink {
+        registry: Arc::clone(&registry),
+        clients: Arc::clone(&clients),
+    });
+
+    for (variant, label) in [(0_u8, "grpc-status: 12"), (1_u8, "application/grpc")] {
+        mode.store(variant, Ordering::Release);
+        let queue = RecordedQueue::default();
+        let now = tokio::time::Instant::now();
+        let mut next_check = DeadlineSchedule::from([(worker_id.clone(), now)]);
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+        let removals = queue_due_probes(
+            &registry,
+            Some(&sink),
+            &test_config(),
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        assert!(removals.is_empty());
+        let completion = probes.next().await.expect("probe completion");
+        assert!(completion.probe_result.is_ok(), "{label}");
+        assert!(
+            completion.http2_downgraded,
+            "HTTP/2 200 with {label} must fail HTTP/2 revalidation"
+        );
+        let answer =
+            apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+        assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+        assert_eq!(worker.status(), WorkerStatus::Ready);
+        assert!(
+            matches!(
+                queue.get_status(&url),
+                Some(HeldJob {
+                    job_type: "RefreshWorkerLabels",
+                    asker: Some(WorkerJobAsker::Health),
+                })
+            ),
+            "{label} must queue RefreshWorkerLabels"
+        );
+    }
+
+    servers.abort_all();
+}
+
+#[tokio::test]
+async fn ready_http_worker_http2_503_and_timeout_do_not_trigger_label_refresh() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Router,
+    };
+    use tokio::{net::TcpListener, task::JoinSet};
+
+    use crate::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        worker::HttpPoolConfig,
+    };
+
+    struct Http2ProbeSink {
+        registry: Arc<WorkerRegistry>,
+        clients: Arc<WorkerHttpClientCache>,
+    }
+
+    impl HealthSink for Http2ProbeSink {
+        fn probe_outcome(
+            &self,
+            worker_id: &WorkerId,
+            passed: bool,
+            revision: u64,
+            launched: WorkerStatus,
+        ) -> ProbeAnswer {
+            self.registry
+                .probe_outcome(worker_id, passed, revision, launched)
+        }
+
+        fn connected(
+            &self,
+            worker_id: &WorkerId,
+            revision: u64,
+        ) -> Option<(WorkerStatus, WorkerStatus)> {
+            self.registry.connected(worker_id, revision)
+        }
+
+        fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
+            self.clients
+                .slot(&HttpPoolConfig::default(), true)
+                .ok()
+                .map(Arc::new)
+        }
+    }
+
+    let mode = Arc::new(AtomicU8::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let mut servers = JoinSet::new();
+    servers.spawn({
+        let mode = Arc::clone(&mode);
+        async move {
+            let routes = Router::new().fallback(move |request: Request| {
+                let mode = Arc::clone(&mode);
+                async move {
+                    if request.version() == Version::HTTP_2 {
+                        match mode.load(Ordering::Acquire) {
+                            0 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                            _ => {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                return StatusCode::OK.into_response();
+                            }
+                        }
+                    }
+                    StatusCode::OK.into_response()
+                }
+            });
+            let _ = axum::serve(listener, routes).await;
+        }
+    });
+
+    let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 30,
+    }));
+    let h1_slot = Arc::new(clients.slot(&HttpPoolConfig::default(), false).expect("h1"));
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .http_client_slot(h1_slot)
+            .http2(false)
+            .health_config(HealthCheckConfig {
+                timeout_secs: 1,
+                check_interval_secs: 1,
+                success_threshold: 1,
+                failure_threshold: 3,
+                disable_health_check: false,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(Arc::clone(&worker)).expect("register");
+    let sink: Arc<dyn HealthSink> = Arc::new(Http2ProbeSink {
+        registry: Arc::clone(&registry),
+        clients: Arc::clone(&clients),
+    });
+
+    for (variant, label) in [(0_u8, "HTTP/2 503"), (1_u8, "HTTP/2 timeout")] {
+        mode.store(variant, Ordering::Release);
+        let queue = RecordedQueue::default();
+        let now = tokio::time::Instant::now();
+        let mut next_check = DeadlineSchedule::from([(worker_id.clone(), now)]);
+        let mut in_flight = HashSet::new();
+        let mut probes: ProbeFutures = FuturesUnordered::new();
+        let removals = queue_due_probes(
+            &registry,
+            Some(&sink),
+            &test_config(),
+            &mut next_check,
+            &mut in_flight,
+            &mut probes,
+            now,
+        );
+        assert!(removals.is_empty());
+        let completion = probes.next().await.expect("probe completion");
+        assert!(completion.probe_result.is_ok(), "{label}");
+        assert!(
+            !completion.http2_downgraded,
+            "{label} must be inconclusive and not trigger a downgrade"
+        );
+        let answer =
+            apply_probe_completion(&registry, sink.as_ref(), completion, None, Some(&queue)).await;
+        assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+        assert!(
+            queue.get_status(&url).is_none(),
+            "{label} must queue no label refresh"
+        );
+    }
 
     servers.abort_all();
 }

@@ -54,25 +54,56 @@ fn the_host_lists_the_objects_of_the_rows_the_provider_made() {
 }
 
 #[test]
-fn a_worker_owed_a_registration_is_left_out_of_one_list_once_no_job_holds_its_address() {
+fn a_worker_owed_a_registration_stays_listed_and_refreshes_once_desired_and_free() {
     let (workers, id) = a_laid_row();
     let host = Host::new(workers.holder(), None);
     let listed = |host: &Host| -> Vec<_> { host.workers().into_iter().map(|(id, _)| id).collect() };
     let id = id.expect("the laid row");
     let standing = std::slice::from_ref(&id);
+    let key = Endpoint::parse_with_rank(URL).expect("valid url").0.key();
     assert!(host.owed().owe(URL));
-    assert_eq!(listed(&host), standing, "no queue stands");
+    assert_eq!(listed(&host), standing, "worker stays visible");
+    assert!(host.refresh_owed(&|_| true).is_empty(), "no queue stands");
     let jobs = Arc::new(RecordedJobs::default());
     assert!(host.set_jobs(jobs.clone()));
     jobs.hold_for_another_job(URL);
     assert_eq!(listed(&host), standing, "a job holds the address");
-    assert_eq!(listed(&host), standing, "and holds it still");
-    assert!(!host.owed().answer(URL), "no pass left the worker out");
+    assert!(
+        host.refresh_owed(&|_| true).is_empty(),
+        "a job still holds the address"
+    );
+    assert!(!host.owed().answer(URL), "no pass consumed the mark");
     jobs.release(URL);
-    assert!(listed(&host).is_empty(), "the owed worker is left out");
-    assert_eq!(listed(&host), standing, "it stands again");
+    assert_eq!(
+        listed(&host),
+        standing,
+        "owed worker stays visible for removal"
+    );
+    assert_eq!(
+        host.refresh_owed(&|_| true),
+        HashSet::from([key]),
+        "the owed worker refreshes once when desired and free"
+    );
+    assert!(
+        host.refresh_owed(&|_| true).is_empty(),
+        "a second pass sees no pending refresh"
+    );
     assert!(host.owed().answer(URL), "that pass asks its registration");
     assert!(!host.owed().answer(URL), "and one registration answers it");
+    assert!(host.owed().owe(URL));
+    assert!(
+        host.refresh_owed(&|_| false).is_empty(),
+        "unpublished worker is not refreshed"
+    );
+    assert!(
+        !host.owed().answer(URL),
+        "dropping an unpublished mark leaves no pending answer"
+    );
+    assert_eq!(
+        listed(&host),
+        standing,
+        "unpublished worker stays listed for removal"
+    );
     assert!(!host.owed().owe(""), "an address the parser refuses");
 }
 

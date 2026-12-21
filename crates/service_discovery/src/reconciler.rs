@@ -134,9 +134,18 @@ pub(super) struct ReconcileActions {
 /// A same-instance worker with stale configuration is removed only as a leftover beside a
 /// registration with the published configuration; else the Upsert replaces it in place, as a
 /// removal would later delete the updated worker at that URL.
+#[cfg(test)]
 pub(super) fn compute_actions(
     desired: &DesiredState,
     registered: &[OwnedWorker],
+) -> ReconcileActions {
+    compute_actions_with_refresh(desired, registered, &HashSet::new())
+}
+
+pub(super) fn compute_actions_with_refresh(
+    desired: &DesiredState,
+    registered: &[OwnedWorker],
+    refresh_owed: &HashSet<EndpointKey>,
 ) -> ReconcileActions {
     let mut actions = ReconcileActions::default();
 
@@ -158,6 +167,7 @@ pub(super) fn compute_actions(
             {
                 if worker.spec_hash.as_deref() == fingerprints.get(&key).map(String::as_str) {
                     match worker.drain {
+                        Drain::None if refresh_owed.contains(&key) => false,
                         Drain::None => has_current.insert(key),
                         Drain::Reclaimable => draining.insert(key),
                         Drain::Final => leaving.insert(key),
@@ -308,7 +318,8 @@ pub(super) async fn reconcile(
     started_at: time::Instant,
 ) {
     let registered = owned_workers(host, kind);
-    let actions = compute_actions(desired, &registered);
+    let owed = host.refresh_owed(&|key| desired.workers.contains_key(key));
+    let actions = compute_actions_with_refresh(desired, &registered, &owed);
 
     let desired_count = desired.workers.len();
     if actions.add.is_empty() && actions.remove.is_empty() {

@@ -88,7 +88,7 @@ impl HealthSink for Counted {
         self.sink.liveness_moved(worker_id, revision);
     }
 
-    fn http2_probe_client(&self, worker_id: &ObjectId) -> Option<LazyHttpClient> {
+    fn http2_probe_client(&self, worker_id: &ObjectId) -> Option<Arc<LazyHttpClient>> {
         self.sink.http2_probe_client(worker_id)
     }
 }

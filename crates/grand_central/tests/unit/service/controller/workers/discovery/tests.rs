@@ -1496,7 +1496,6 @@ async fn a_discovered_http2_worker_downgrading_to_http1_only_without_not_ready_r
     use smg_worker::{
         connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
         registry::{event::WorkerEvent, WorkerRegistry},
-        worker::WorkerStatus as ObjectStatus,
     };
     use tokio::net::TcpListener;
 
@@ -1619,20 +1618,34 @@ async fn a_discovered_http2_worker_downgrading_to_http1_only_without_not_ready_r
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(version_rx.try_recv(), Ok(Version::HTTP_2));
 
+        let stood = workers
+            .read_row_under(&url)
+            .expect("row stands after fast health policy");
+        let object_id = workers
+            .registry()
+            .get_id_by_url(&url)
+            .expect("controller object id");
         let mut events = workers.registry().subscribe_events();
+        let mut missed = 0_usize;
         accept_http2.store(false, Ordering::Release);
 
         let downgraded = until(Duration::from_secs(10), || {
-            let row = workers.read_row_under(&url)?;
+            let row = workers.read_row_under(&url);
+            let ready = row
+                .as_ref()
+                .is_some_and(|row| row.status == WorkerStatus::Ready);
+            let same_object = workers.registry().get_id_by_url(&url).as_ref() == Some(&object_id);
+            missed += usize::from(!(ready && same_object));
+            let row = row?;
             let followed = follower_registry.get_by_url(&url)?;
             (row.status == WorkerStatus::Ready
                 && row.facts.http_version == HttpVersion::Http11
                 && followed.is_healthy()
                 && !followed.http2())
-            .then_some(followed)
+            .then_some((row, followed))
         })
         .await;
-        let downgraded = downgraded.expect(
+        let (last_row, downgraded) = downgraded.expect(
             "direct HTTP/2 -> HTTP/1.1 downgrade without NotReady must revalidate row and follower",
         );
         let resp = downgraded
@@ -1644,18 +1657,31 @@ async fn a_discovered_http2_worker_downgrading_to_http1_only_without_not_ready_r
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(version_rx.try_recv(), Ok(Version::HTTP_11));
 
+        let mut told = Vec::new();
         while let Ok(event) = events.try_recv() {
-            assert!(
-                !matches!(
-                    event,
-                    WorkerEvent::StatusChanged {
-                        new_status: ObjectStatus::NotReady | ObjectStatus::Failed,
-                        ..
-                    }
-                ),
-                "worker must stay Ready without passing through NotReady: {event:?}"
-            );
+            let (name, id) = match event {
+                WorkerEvent::Registered { worker_id, .. } => ("registered", worker_id),
+                WorkerEvent::Replaced { worker_id, .. } => ("replaced", worker_id),
+                WorkerEvent::Removed { worker_id, .. } => ("removed", worker_id),
+                WorkerEvent::StatusChanged { worker_id, .. } => ("status", worker_id),
+            };
+            assert_eq!(id, object_id, "unexpected event for another worker: {name}");
+            told.push(name);
         }
+        assert_eq!(
+            told,
+            ["replaced"],
+            "one in-place replacement without removal or status change"
+        );
+        assert_eq!(
+            missed, 0,
+            "worker must stay Ready under the same id throughout revalidation"
+        );
+        assert_eq!(
+            (last_row.id, last_row.facts.incarnation, last_row.revision),
+            (stood.id, stood.facts.incarnation, stood.revision + 1),
+            "in-place revalidation keeps row id and incarnation with one revision step"
+        );
 
         keeper.stop().await;
         let _ = stop.send(());
@@ -1664,6 +1690,41 @@ async fn a_discovered_http2_worker_downgrading_to_http1_only_without_not_ready_r
     served?;
     servers.abort_all();
     Ok(())
+}
+
+#[tokio::test]
+async fn an_unpublished_worker_repeatedly_marked_owed_is_still_removed(
+) -> Result<(), Box<dyn Error>> {
+    let mut bed = Bed::new()?;
+    bed.file.publish(&[WORKER])?;
+    assert!(bed.install_queue());
+    bed.take()?;
+    bed.run();
+    let Some(Queued::Add { spec, .. }) = bed.wait_for_job(0).await else {
+        panic!("the first pass asked no registration");
+    };
+    let labels = spec.labels.into_iter().collect();
+    bed.found(WORKER, labels).expect("the found worker's row");
+    assert!(bed.stays_at(1).await, "a registered worker was asked again");
+
+    let owed = bed.host.owed();
+    assert!(owed.owe(WORKER));
+    let mut probes = JoinSet::new();
+    probes.spawn(async move {
+        let mut tick = time::interval(Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            owed.owe(WORKER);
+        }
+    });
+    bed.file.publish(&[])?;
+    let removed = bed.wait_for_job(1).await;
+    probes.abort_all();
+    assert!(
+        matches!(removed, Some(Queued::Remove { .. })),
+        "unpublished worker must be removed even while probes mark it owed: {removed:?}"
+    );
+    bed.stop().await
 }
 
 mod written_rows;

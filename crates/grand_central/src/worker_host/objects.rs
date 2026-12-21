@@ -12,7 +12,7 @@ use std::{
             AtomicBool, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
         },
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -264,6 +264,7 @@ pub struct Objects<G> {
     found: Option<String>,
     found_clients: Option<Arc<WorkerHttpClientCache>>,
     http_clients: Option<Arc<WorkerHttpClientCache>>,
+    http2_probe_slot: OnceLock<Arc<LazyHttpClient>>,
     breaker: Option<CircuitBreakerConfig>,
     host_local_unchecked: bool,
     /// Zero, which names no controller's gateway, until a watcher tells one.
@@ -339,6 +340,7 @@ impl<G: Generation> Objects<G> {
             found: None,
             found_clients: None,
             http_clients: None,
+            http2_probe_slot: OnceLock::new(),
             breaker: None,
             host_local_unchecked: false,
             own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
@@ -561,24 +563,39 @@ impl<G: Generation> Objects<G> {
             .map(|laid| laid.remainder.row(laid.object.as_ref()))
     }
 
-    pub(crate) fn http2_probe_client(&self, object: &ObjectId) -> Option<LazyHttpClient> {
-        let eligible = {
+    pub(crate) fn http2_probe_client(&self, object: &ObjectId) -> Option<Arc<LazyHttpClient>> {
+        let row_id = {
             let held = self.held.read();
-            held.rows.get(object).is_some_and(|laid| {
-                laid.remainder.http_version == HttpVersion::Http2
+            held.rows.get(object).and_then(|laid| {
+                (laid.remainder.http_version == HttpVersion::Http2
                     && !laid.object.http2()
                     && matches!(
                         &laid.remainder.maker,
                         Registrant::Provider(by) if by.provider() == DISCOVERY
                     )
-                    && answers_http2(&laid.remainder.row(laid.object.as_ref()))
+                    && answers_http2(&laid.remainder.row(laid.object.as_ref())))
+                .then_some(laid.remainder.standing.row)
             })
         };
-        if !eligible {
-            return None;
+        let row_id = row_id?;
+        if let Some(slot) = self.http2_probe_slot.get() {
+            return Some(Arc::clone(slot));
         }
         let clients = self.found_clients.as_ref().or(self.http_clients.as_ref())?;
-        clients.slot(&HttpPoolConfig::default(), true).ok()
+        match clients.slot(&HttpPoolConfig::default(), true) {
+            Ok(slot) => Some(Arc::clone(
+                self.http2_probe_slot.get_or_init(|| Arc::new(slot)),
+            )),
+            Err(reason) => {
+                warn!(
+                    worker = ?row_id,
+                    object_id = %object.as_str(),
+                    reason,
+                    "the HTTP/2 probe client was not built; skipping HTTP/2 revalidation for this probe"
+                );
+                None
+            }
+        }
     }
 
     fn row_before_of(&self, object: &ObjectId) -> Option<WorkerRow> {

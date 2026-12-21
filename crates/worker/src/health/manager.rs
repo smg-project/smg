@@ -31,7 +31,7 @@ use crate::{
             self, admin_backend_client, admin_grpc_result, admin_http_post_classified,
             no_backend_client, AdminHttpPostError, FLUSH_HTTP_TIMEOUT,
         },
-        http_client::{LazyHttpClient, STALE_POOL_TLS_POLICY},
+        http_client::{answers_grpc, LazyHttpClient, STALE_POOL_TLS_POLICY},
     },
     health::{
         liveness,
@@ -1280,8 +1280,15 @@ async fn http2_health_reachable(worker: &dyn Worker, slot: &LazyHttpClient) -> b
         request = request.bearer_auth(api_key);
     }
     match request.send().await {
-        Ok(resp) if resp.status().is_success() => true,
-        Ok(resp) => {
+        Ok(resp) if answers_grpc(resp.headers()) => {
+            debug!(
+                worker_url = %worker.redacted_url(),
+                status = %resp.status(),
+                "HTTP/2 health revalidation received a gRPC response"
+            );
+            false
+        }
+        Ok(resp) if resp.status() == StatusCode::HTTP_VERSION_NOT_SUPPORTED => {
             debug!(
                 worker_url = %worker.redacted_url(),
                 status = %resp.status(),
@@ -1289,13 +1296,25 @@ async fn http2_health_reachable(worker: &dyn Worker, slot: &LazyHttpClient) -> b
             );
             false
         }
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                debug!(
+                    worker_url = %worker.redacted_url(),
+                    status = %resp.status(),
+                    "HTTP/2 health revalidation returned non-success status; treating as inconclusive"
+                );
+            }
+            true
+        }
         Err(err) => {
+            let timeout = err.is_timeout();
             debug!(
                 worker_url = %worker.redacted_url(),
                 error = %err.without_url(),
+                timeout,
                 "HTTP/2 health revalidation failed"
             );
-            false
+            timeout
         }
     }
 }

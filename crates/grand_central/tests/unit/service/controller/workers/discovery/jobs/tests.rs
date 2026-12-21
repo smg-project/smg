@@ -593,13 +593,13 @@ async fn an_update_is_refused_and_a_labels_refresh_owes_a_found_workers_address(
         assert!(taken.is_ok(), "a refresh is taken: {taken:?}");
     }
     assert!(
-        jobs.owed.take_free(|_| false).is_empty(),
+        jobs.owed.take_free(|_| false, |_| true).is_empty(),
         "no row of the discovery stands there"
     );
     let taken = queue.submit_and_wait(refresh(&url), WAIT).await;
     assert!(taken.is_ok(), "a refresh is taken: {taken:?}");
     assert_eq!(
-        jobs.owed.take_free(|_| false).len(),
+        jobs.owed.take_free(|_| false, |_| true).len(),
         1,
         "the found worker's address is owed"
     );
@@ -885,7 +885,11 @@ async fn a_registration_again_whose_engine_fails_an_info_call_leaves_the_standin
     let mut events = jobs.registry.subscribe_events();
     let written = store.epoch();
     assert!(jobs.owed.owe(&url));
-    assert_eq!(jobs.owed.take_free(|_| false).len(), 1, "one pass");
+    assert_eq!(
+        jobs.owed.take_free(|_| false, |_| true).len(),
+        1,
+        "one pass"
+    );
 
     let port = url.rsplit(':').next().and_then(|port| port.parse().ok());
     let engine = mock_worker::overrides::for_port(port.expect("the engine's port"));
@@ -970,7 +974,11 @@ async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behi
     let written = store.epoch();
 
     assert!(jobs.owed.owe(&url));
-    assert_eq!(jobs.owed.take_free(|_| false).len(), 1, "one pass");
+    assert_eq!(
+        jobs.owed.take_free(|_| false, |_| true).len(),
+        1,
+        "one pass"
+    );
     let again = queue.submit_and_wait(found(&url), WAIT).await;
     let ended = matches!(
         &again,

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{connection::http_client::LazyHttpClient, registry::WorkerId, worker::WorkerStatus};
 
 /// What a probe's outcome did to the worker's status.
@@ -38,7 +40,7 @@ pub trait HealthSink: Send + Sync {
 
     /// An HTTP/2 prior-knowledge client for revalidating clear-text HTTP/2 reachability on a
     /// `Ready` worker whose primary health probe runs over HTTP/1.1.
-    fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<LazyHttpClient> {
+    fn http2_probe_client(&self, _worker_id: &WorkerId) -> Option<Arc<LazyHttpClient>> {
         None
     }
 }

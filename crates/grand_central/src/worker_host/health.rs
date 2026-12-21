@@ -102,7 +102,7 @@ impl<G: Generation> HealthSink for HealthAdapter<G> {
             .connect(&self.store, worker_id, revision, &leads)
     }
 
-    fn http2_probe_client(&self, worker_id: &ObjectId) -> Option<LazyHttpClient> {
+    fn http2_probe_client(&self, worker_id: &ObjectId) -> Option<Arc<LazyHttpClient>> {
         self.leads()
             .then(|| self.objects.http2_probe_client(worker_id))
             .flatten()

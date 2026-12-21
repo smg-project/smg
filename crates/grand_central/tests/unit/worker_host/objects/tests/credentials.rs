@@ -288,3 +288,86 @@ fn http2_probe_client_selects_only_discovered_clear_text_http2_rows_not_already_
         "object already probing over HTTP/2 needs no separate HTTP/2 revalidation"
     );
 }
+
+#[test]
+fn http2_probe_client_logs_construction_error_and_retries_after_tls_reload() {
+    use tracing::{
+        subscriber::{self, NoSubscriber},
+        Dispatch, Level,
+    };
+
+    let unbuilt = clients_with(Some(b"no PEM"));
+    let expected_err = unbuilt
+        .get(&HttpPoolConfig::default(), true)
+        .expect_err("invalid identity PEM must fail client construction");
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry)).with_http_clients(Arc::clone(&unbuilt));
+    let store = MemoryStore::new();
+    objects.upsert(
+        &store,
+        WorkerFacts {
+            http_version: HttpVersion::Http2,
+            ..facts(A, 1)
+        },
+        found_by_discovery(A),
+    );
+    let id = registry.get_id_by_url(A).expect("registered id");
+
+    let log = tempfile::NamedTempFile::new().expect("temp log file");
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(Level::WARN)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(log.reopen().expect("reopen log"))
+        .finish();
+    let _beside = Dispatch::new(NoSubscriber::default());
+    let _kept = subscriber::set_default(subscriber);
+
+    assert!(objects.http2_probe_client(&id).is_none());
+    let logged = std::fs::read_to_string(log.path()).expect("read log");
+    assert!(
+        logged.contains(id.as_str()) && logged.contains(&expected_err),
+        "construction failure must log worker id and error, got: {logged:?}"
+    );
+
+    unbuilt
+        .reload_tls(None, Vec::new())
+        .expect("reloading valid TLS succeeds");
+    assert!(
+        objects.http2_probe_client(&id).is_some(),
+        "next probe retries HTTP/2 probe-client construction after TLS reload"
+    );
+}
+
+#[test]
+fn http2_probe_client_reuses_one_cached_client_across_probes() {
+    let clients = clients_built(None, false);
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry)).with_http_clients(Arc::clone(&clients));
+    let store = MemoryStore::new();
+    objects.upsert(
+        &store,
+        WorkerFacts {
+            http_version: HttpVersion::Http2,
+            ..facts(A, 1)
+        },
+        found_by_discovery(A),
+    );
+    let id = registry.get_id_by_url(A).expect("registered id");
+
+    let first = objects.http2_probe_client(&id).expect("first probe client");
+    let weak_slot = Arc::downgrade(&first);
+    let weak_client = Arc::downgrade(&first.client());
+    drop(first);
+    let kept_slot = weak_slot
+        .upgrade()
+        .expect("cached HTTP/2 probe slot must stay alive between probes");
+    let kept_client = weak_client
+        .upgrade()
+        .expect("cached HTTP/2 probe client must stay alive between probes");
+    let second = objects
+        .http2_probe_client(&id)
+        .expect("second probe client");
+    assert!(Arc::ptr_eq(&second, &kept_slot));
+    assert!(Arc::ptr_eq(&second.client(), &kept_client));
+}
