@@ -2746,3 +2746,53 @@ fn test_basic_worker_single_card_fast_path_with_and_without_aliases() {
     assert!(!single_in_multi.supports_model("other"));
     assert_eq!(single_in_multi.context_length("solo"), Some(2048));
 }
+
+#[test]
+fn unrelated_worker_publish_does_not_retry_routing_state_slow() {
+    let w = BasicWorkerBuilder::new("http://worker-a:8000")
+        .health_config(no_health_check())
+        .build();
+    let other = BasicWorkerBuilder::new("http://worker-b:8000")
+        .health_config(no_health_check())
+        .build();
+    w.set_status(WorkerStatus::Ready);
+    other.set_status(WorkerStatus::Ready);
+    let rt = w.runtime.load();
+    rt.swap_published_state(2);
+
+    let mut attempts = 0usize;
+    let facts = w.routing_state_slow_with(&rt, || {
+        attempts += 1;
+        if attempts <= 3 {
+            other.set_overloaded(!attempts.is_multiple_of(2));
+        }
+    });
+    assert_eq!(
+        attempts, 1,
+        "unrelated worker publishes must not force routing_state_slow retries"
+    );
+    assert!(facts.eligible());
+}
+
+#[test]
+fn routing_state_slow_bounds_retries_and_falls_back_conservatively_under_worker_churn() {
+    let w = BasicWorkerBuilder::new("http://worker-churn:8000")
+        .health_config(no_health_check())
+        .build();
+    w.set_status(WorkerStatus::Ready);
+    let rt = w.runtime.load();
+    rt.swap_published_state(2);
+
+    let mut attempts = 0usize;
+    let facts = w.routing_state_slow_with(&rt, || {
+        attempts += 1;
+        assert!(
+            attempts <= 8,
+            "routing_state_slow spun past O(1) retry bound under worker churn"
+        );
+        rt.swap_published_state(if attempts.is_multiple_of(2) { 2 } else { 3 });
+    });
+    assert_eq!(attempts, 4);
+    assert!(!facts.eligible());
+    assert!(!facts.eligible_ignoring_overload());
+}

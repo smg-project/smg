@@ -11,11 +11,11 @@
 //! Two vetoes, both read by routing through [`Worker::stall_reason`]
 //! (the second reached by two rules):
 //!
-//! - **unreachable**: a connection failure (load poll, KV event stream) while
-//!   nothing has been heard from the worker for the stall threshold. Any
-//!   successful contact clears it. Health probes count as contact when they
-//!   pass; a failed probe is left to the health state machine, because probe
-//!   timeouts on a slow but streaming worker are not unreachability.
+//! - **unreachable**: a connection failure (load poll, KV event stream) after the stall threshold,
+//!   or an immediate request-path transport failure. Any contact clears it; a request-only veto on
+//!   a health-disabled, non-ZMQ worker also expires after the stall bound without contact, and
+//!   neither request-only clears nor HTTP response heads reset the breaker. Passing health probes
+//!   count as contact; failed probes stay with the health state machine (slow probes are not dead).
 //! - **wedged**: the worker still answers polls but has produced no token or
 //!   completion for the wedge bound while it holds in-flight requests and
 //!   its waiting queue grows. Progress clears it; so does an empty pile (the
@@ -568,7 +568,7 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
     if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
         return;
     }
-    clear_veto(worker, state, true, "contact", true);
+    clear_unreachable(worker, state, "contact", true);
     if matches!(
         worker.status(),
         WorkerStatus::NotReady | WorkerStatus::Failed
@@ -590,7 +590,7 @@ pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
         state.note_contact();
     }
     if worker.stall_reason() == Some(StallReason::Unreachable) {
-        clear_veto(worker, state, true, "probe", true);
+        clear_unreachable(worker, state, "probe", true);
     }
 }
 
@@ -613,7 +613,7 @@ fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: D
         state.map_or(Duration::ZERO, WorkerRuntime::contact_age),
         stall,
     ) {
-        set(worker, state, Some(StallReason::Unreachable), what);
+        promote_unreachable(worker, state, what);
     }
 }
 
@@ -624,7 +624,7 @@ pub fn on_transport_failure(worker: &Arc<dyn Worker>, what: &'static str) {
     let Some(s) = state.as_deref() else {
         return set(worker, None, u, what);
     };
-    let prev = s.note_request_transport_failure();
+    let prev = s.note_request_transport_failure(now_ms());
     publish_liveness(worker, s);
     if let Some(prev) = prev {
         apply_stall(worker, Some(s), (prev, u), what, false);
@@ -637,7 +637,7 @@ pub fn on_response_head(worker: &Arc<dyn Worker>) {
     if let Some(s) = state.as_deref() {
         s.note_contact();
     }
-    clear_veto(worker, state.as_deref(), true, "response head", false);
+    clear_unreachable(worker, state.as_deref(), "response head", false);
 }
 
 pub(crate) fn expire_unreachable(w: &BasicWorker, rt: &WorkerRuntime, s: Option<Duration>) -> bool {
@@ -645,8 +645,7 @@ pub(crate) fn expire_unreachable(w: &BasicWorker, rt: &WorkerRuntime, s: Option<
     let b = s.unwrap_or_else(|| thresholds().0);
     let expired = w.metadata.spec.connection_mode != ConnectionMode::Zmq
         && w.metadata.health_config.disable_health_check
-        && !rt.pushes_load_records()
-        && rt.try_expire_request_veto(if b.is_zero() { DEFAULT_STALL } else { b });
+        && rt.try_expire_request_veto(if b.is_zero() { DEFAULT_STALL } else { b }, now_ms());
     if expired {
         info!(worker_url = %w.redacted_url(), cause = "re-entry", "Worker re-admitted by liveness");
         rt.note_admitted();
@@ -654,6 +653,17 @@ pub(crate) fn expire_unreachable(w: &BasicWorker, rt: &WorkerRuntime, s: Option<
         w.publish_liveness_state(rt);
     }
     expired
+}
+
+fn promote_unreachable(w: &Arc<dyn Worker>, state: Option<&WorkerRuntime>, cause: &'static str) {
+    let u = Some(StallReason::Unreachable);
+    let Some(s) = state else {
+        return set(w, None, u, cause);
+    };
+    if let Some(prev) = s.promote_monitor_failure() {
+        publish_liveness(w, s);
+        apply_stall(w, Some(s), (prev, u), cause, false);
+    }
 }
 
 fn clear_stall_gauge(url: &str, state: Option<&WorkerRuntime>, prev: StallReason) {
@@ -671,17 +681,30 @@ fn publish_liveness(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
     state.mark_published_stale();
 }
 
-fn clear_veto(w: &Arc<dyn Worker>, s: Option<&WorkerRuntime>, u: bool, cause: &str, reset: bool) {
+fn clear_unreachable(w: &Arc<dyn Worker>, s: Option<&WorkerRuntime>, cause: &str, reset: bool) {
+    clear_veto(w, s, true, cause, reset);
+}
+
+/// Callers must call `note_contact` or `note_token_progress_at` first so an `Unreachable` clear
+/// never erases a fresher failure timestamp.
+fn clear_veto(
+    w: &Arc<dyn Worker>,
+    s: Option<&WorkerRuntime>,
+    unreachable_only: bool,
+    cause: &str,
+    reset_breaker: bool,
+) {
     if let Some(s) = s {
-        if let Some((p, req)) = s.clear_stall_for_contact(u) {
-            apply_stall(w, Some(s), (Some(p), None), cause, reset && !req);
+        if let Some((prev, req)) = s.clear_stall_for_contact(unreachable_only) {
+            apply_stall(w, Some(s), (Some(prev), None), cause, reset_breaker && !req);
             publish_liveness(w, s);
         }
         return;
     }
     let prev = w.stall_reason();
-    if prev.is_some_and(|x| !u || x == StallReason::Unreachable) && w.set_stall(None) {
-        apply_stall(w, None, (prev, None), cause, reset);
+    if prev.is_some_and(|x| !unreachable_only || x == StallReason::Unreachable) && w.set_stall(None)
+    {
+        apply_stall(w, None, (prev, None), cause, reset_breaker);
     }
 }
 
@@ -702,7 +725,7 @@ pub(crate) fn sweep_with(
     let previous_load = state.map_or(0, |state| state.swap_load_sample(load));
     let contact_age = state.map_or(Duration::ZERO, WorkerRuntime::contact_age);
     let silent_after_failure =
-        state.is_some_and(WorkerRuntime::transport_failure_pending) && stalled(contact_age, stall);
+        state.is_some_and(WorkerRuntime::monitor_failure_pending) && stalled(contact_age, stall);
     let records_stopped = records_stopped(
         state.is_some_and(WorkerRuntime::pushes_load_records),
         contact_age,
@@ -717,12 +740,7 @@ pub(crate) fn sweep_with(
         }
         Some(StallReason::Wedged) => {
             if silent_after_failure {
-                set(
-                    worker,
-                    state,
-                    Some(StallReason::Unreachable),
-                    "silent since a transport failure",
-                );
+                promote_unreachable(worker, state, "silent since a transport failure");
             } else if records_stopped {
                 set(
                     worker,
@@ -738,12 +756,7 @@ pub(crate) fn sweep_with(
         None => {}
     }
     if silent_after_failure {
-        set(
-            worker,
-            state,
-            Some(StallReason::Unreachable),
-            "silent since a transport failure",
-        );
+        promote_unreachable(worker, state, "silent since a transport failure");
         return;
     }
     if records_stopped {
@@ -3384,7 +3397,7 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         on_transport_failure(&w, "http request");
         assert!(
-            !rt.try_expire_request_veto(Duration::from_millis(200)),
+            !rt.try_expire_request_veto(Duration::from_millis(200), now_ms()),
             "fresh failure stamp must reject expiry against a bound that would expire the first"
         );
         assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
@@ -3400,7 +3413,7 @@ mod tests {
         w.set_status(WorkerStatus::Ready);
         assert!(w.published_available());
         let rt = w.runtime_state().expect("runtime");
-        assert_eq!(rt.note_request_transport_failure(), Some(None));
+        assert_eq!(rt.note_request_transport_failure(now_ms()), Some(None));
         assert!(
             w.published_available(),
             "first failure has not published yet"
@@ -3519,32 +3532,6 @@ mod tests {
             "ZMQ worker must not time-expire a request veto"
         );
         assert!(w.routing_state().stalled);
-    }
-
-    #[test]
-    fn pushing_health_disabled_worker_holds_request_veto_until_contact() {
-        use crate::identity::basic::{ConnectionMode, RuntimeType};
-
-        let w: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://w1:8000")
-                .connection_mode(ConnectionMode::Grpc)
-                .runtime_type(RuntimeType::Mlx)
-                .health_config(no_health_check())
-                .build(),
-        );
-        w.runtime_state().unwrap().note_load_record();
-        on_transport_failure(&w, "grpc request");
-        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
-        thread::sleep(Duration::from_millis(5));
-        sweep_with(&w, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
-        assert_eq!(
-            w.stall_reason(),
-            Some(StallReason::Unreachable),
-            "pushing worker holds request veto until its stream reports"
-        );
-        assert!(w.routing_state().stalled);
-        on_contact(&w);
-        assert_eq!(w.stall_reason(), None);
     }
 
     #[test]
@@ -3723,7 +3710,7 @@ mod tests {
                     .build(),
             );
             let rt = w.runtime_state().unwrap();
-            assert_eq!(rt.note_request_transport_failure(), Some(None));
+            assert_eq!(rt.note_request_transport_failure(now_ms()), Some(None));
             publish_liveness(&w, &rt);
             on_probe_passed(&w);
             assert_eq!(w.stall_reason(), None);
@@ -3764,7 +3751,7 @@ mod tests {
         assert!(rt.engine_stalled());
 
         assert_eq!(
-            rt.note_request_transport_failure(),
+            rt.note_request_transport_failure(now_ms()),
             Some(Some(StallReason::Wedged))
         );
         publish_liveness(&w, &rt);
@@ -3827,7 +3814,7 @@ mod tests {
 
         for _ in 0..rounds {
             rt.note_engine_stall(false);
-            let _ = rt.note_request_transport_failure();
+            let _ = rt.note_request_transport_failure(now_ms());
             go.wait();
             rt.note_contact();
             let _ = rt.clear_stall_for_contact(true);
@@ -3914,7 +3901,7 @@ mod tests {
         assert!(w.routing_state().overloaded);
 
         thread::sleep(Duration::from_millis(5));
-        assert!(rt.try_expire_request_veto(Duration::from_millis(1)));
+        assert!(rt.try_expire_request_veto(Duration::from_millis(1), now_ms()));
         assert!(
             rt.is_overloaded(),
             "request veto expiry must keep OVERLOADED_BIT"
@@ -4081,5 +4068,240 @@ mod tests {
         for reader in readers {
             reader.join().expect("reader never observed eligible");
         }
+    }
+
+    #[test]
+    fn concurrent_sweep_cannot_turn_expired_request_veto_into_permanent_unreachable() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        };
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://race-sweep-expire:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let rt = w.runtime_state().expect("runtime");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(3));
+        let sweepers: Vec<_> = (0..2)
+            .map(|_| {
+                let w_s = Arc::clone(&w);
+                let done_s = Arc::clone(&done);
+                let start_s = Arc::clone(&start);
+                thread::spawn(move || {
+                    start_s.wait();
+                    while !done_s.load(Ordering::Relaxed) {
+                        sweep_with(&w_s, Duration::ZERO, DEFAULT_WEDGE, DEFAULT_STALE);
+                    }
+                })
+            })
+            .collect();
+
+        start.wait();
+        for _ in 0..40_000 {
+            on_transport_failure(&w, "http request");
+            let _ = rt.try_expire_request_veto(Duration::ZERO, now_ms());
+            if w.stall_reason() == Some(StallReason::Unreachable)
+                && !rt.try_expire_request_veto(Duration::ZERO, now_ms())
+            {
+                done.store(true, Ordering::Relaxed);
+                for s in sweepers {
+                    let _ = s.join();
+                }
+                panic!(
+                    "concurrent sweep reinstated a non-expiring Unreachable veto from an expired request cooldown"
+                );
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        for s in sweepers {
+            s.join().expect("sweeper finished");
+        }
+    }
+
+    #[test]
+    fn token_progress_clears_wedged_and_preserves_pending_monitor_failure() {
+        let w = worker();
+        let rt = w.runtime_state().expect("runtime");
+        set(&w, Some(&rt), Some(StallReason::Wedged), "pile");
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+
+        rt.note_token_progress_at(now_ms());
+        on_contact_failed(&w, "kv stream");
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "fresh contact keeps Wedged until stall threshold"
+        );
+        assert!(rt.transport_failure_pending());
+
+        assert_eq!(
+            rt.clear_stall_for_contact(false),
+            Some((StallReason::Wedged, false)),
+            "pending monitor failure must not block token progress from clearing Wedged"
+        );
+        assert_eq!(w.stall_reason(), None);
+        assert!(
+            rt.transport_failure_pending(),
+            "clearing Wedged must preserve the pending monitor failure timestamp"
+        );
+    }
+
+    #[test]
+    fn health_disabled_request_veto_expiry_does_not_depend_on_load_report_arrival() {
+        use crate::identity::basic::{ConnectionMode, RuntimeType};
+
+        let make = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let before_report = make("grpc://w-before:8000");
+        let after_report = make("grpc://w-after:8000");
+        after_report
+            .runtime_state()
+            .expect("runtime")
+            .note_load_record();
+
+        on_transport_failure(&before_report, "grpc request");
+        on_transport_failure(&after_report, "grpc request");
+        thread::sleep(Duration::from_millis(5));
+        sweep_with(
+            &before_report,
+            Duration::from_millis(1),
+            DEFAULT_WEDGE,
+            DEFAULT_STALE,
+        );
+        sweep_with(
+            &after_report,
+            Duration::from_millis(1),
+            DEFAULT_WEDGE,
+            DEFAULT_STALE,
+        );
+        assert_eq!(before_report.stall_reason(), None);
+        assert_eq!(
+            after_report.stall_reason(),
+            None,
+            "request-only cooldown expiry must not depend on whether a load report arrived"
+        );
+
+        for w in [&before_report, &after_report] {
+            on_contact_failed_with(w, "kv stream", Duration::ZERO);
+            thread::sleep(Duration::from_millis(5));
+            sweep_with(w, Duration::from_millis(1), DEFAULT_WEDGE, DEFAULT_STALE);
+            assert_eq!(
+                w.stall_reason(),
+                Some(StallReason::Unreachable),
+                "monitor failure must still hold until contact"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_state_never_reports_eligible_ignoring_overload_across_overloaded_breaker_unreachable_handoff(
+    ) {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Barrier,
+        };
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://race-overloaded-breaker-unreachable:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..CircuitBreakerConfig::DEFAULT
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w.set_overloaded(true);
+        w.record_outcome(502);
+        assert!(!w.circuit_breaker_can_execute());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let w_reader = Arc::clone(&w);
+        let done_reader = Arc::clone(&done);
+        let start_reader = Arc::clone(&start);
+        let reader = thread::spawn(move || {
+            start_reader.wait();
+            while !done_reader.load(Ordering::Relaxed) {
+                let s = w_reader.routing_state();
+                assert!(
+                    !s.eligible_ignoring_overload(),
+                    "overloaded worker must never pass eligible_ignoring_overload across breaker/unreachable handoff: {s:?}"
+                );
+            }
+        });
+
+        start.wait();
+        for _ in 0..40_000 {
+            on_transport_failure(&w, "request stream");
+            w.reset_circuit_breaker();
+            w.record_outcome(502);
+            on_contact(&w);
+        }
+        done.store(true, Ordering::Relaxed);
+        reader
+            .join()
+            .expect("reader never observed eligible_ignoring_overload");
+    }
+
+    #[test]
+    fn delayed_older_failure_does_not_shorten_newer_cooldown() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://reversed-failure-order:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().expect("runtime");
+        assert_eq!(rt.note_request_transport_failure(500), Some(None));
+        assert_eq!(rt.note_request_transport_failure(100), None);
+        assert!(
+            !rt.try_expire_request_veto(Duration::from_millis(200), 600),
+            "older delayed failure timestamp must not overwrite newer cooldown"
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(
+            rt.try_expire_request_veto(Duration::from_millis(200), 700),
+            "cooldown expires once the newer failure timestamp ages past the bound"
+        );
+        assert_eq!(w.stall_reason(), None);
+    }
+
+    #[test]
+    fn monitor_failure_promotion_rejects_request_only_and_cleared_stamps() {
+        let w = worker();
+        let rt = w.runtime_state().expect("runtime");
+
+        on_transport_failure(&w, "http request");
+        assert!(!rt.monitor_failure_pending());
+        assert_eq!(rt.promote_monitor_failure(), None);
+
+        on_contact(&w);
+        assert_eq!(w.stall_reason(), None);
+        assert!(!rt.monitor_failure_pending());
+        assert_eq!(rt.promote_monitor_failure(), None);
+
+        rt.note_engine_stall(true);
+        set(&w, Some(&rt), Some(StallReason::Wedged), "pile");
+        rt.note_transport_failure();
+        assert!(rt.monitor_failure_pending());
+        assert_eq!(
+            rt.promote_monitor_failure(),
+            Some(Some(StallReason::Wedged))
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(!rt.engine_stalled());
+        assert_eq!(rt.promote_monitor_failure(), None);
     }
 }

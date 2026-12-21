@@ -1368,20 +1368,47 @@ impl BasicWorker {
         (v.0, v.1.is_some())
     }
 
+    /// Writers store status, breaker, or veto before publishing (bumping `publish_seq`).
+    /// Re-reading all three plus that counter rules out handoffs; bounded retries keep reads O(1).
     #[cold]
-    fn routing_state_slow(&self, rt: &WorkerRuntime) -> (bool, bool, bool, bool) {
-        loop {
-            let word = crate::runtime::published_word();
-            let (h, c) = (rt.status() == WorkerStatus::Ready, self.breaker_allows(rt));
-            let (o, s) = self.veto_state(rt);
-            if !(h && c && !o && !s)
-                || (rt.status() == WorkerStatus::Ready
-                    && self.circuit_breaker.load().peek_state() != CircuitState::Open
-                    && crate::runtime::published_word() == word)
-            {
-                return (h, c, o, s);
+    fn routing_state_slow(&self, rt: &WorkerRuntime) -> RoutingState {
+        self.routing_state_slow_with(rt, || {})
+    }
+
+    #[inline(always)]
+    fn routing_state_slow_with(
+        &self,
+        rt: &WorkerRuntime,
+        mut on_check: impl FnMut(),
+    ) -> RoutingState {
+        let (mut healthy, mut can_execute, mut overloaded, mut stalled) =
+            (false, false, false, false);
+        for _ in 0..4 {
+            let seq = rt.publish_seq();
+            healthy = rt.status() == WorkerStatus::Ready;
+            can_execute = self.breaker_allows(rt);
+            (overloaded, stalled) = self.veto_state(rt);
+            if !(healthy && can_execute && !stalled) {
+                break;
             }
+            on_check();
+            if rt.status() == WorkerStatus::Ready
+                && self.circuit_breaker.load().peek_state() != CircuitState::Open
+                && rt.veto_snapshot() == (overloaded, None)
+                && rt.publish_seq() == seq
+            {
+                break;
+            }
+            stalled = true;
             std::hint::spin_loop();
+        }
+        RoutingState {
+            healthy,
+            can_execute,
+            load: rt.load(),
+            processed: rt.processed_requests(),
+            overloaded,
+            stalled,
         }
     }
 
@@ -1879,7 +1906,7 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false);
         }
-        !rt.is_overloaded() && self.routing_state_slow(&rt) == (true, true, false, false)
+        !rt.is_overloaded() && self.routing_state_slow(&rt).eligible()
     }
 
     fn is_healthy_and_eligible(&self) -> bool {
@@ -1919,20 +1946,7 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false);
         }
-        let (healthy, can_execute, overloaded, stalled) = if rt.veto_snapshot() == (true, None) {
-            let h = rt.status() == WorkerStatus::Ready;
-            (h, self.breaker_allows(&rt), true, false)
-        } else {
-            self.routing_state_slow(&rt)
-        };
-        RoutingState {
-            healthy,
-            can_execute,
-            load: rt.load(),
-            processed: rt.processed_requests(),
-            overloaded,
-            stalled,
-        }
+        self.routing_state_slow(&rt)
     }
 
     fn published_available(&self) -> bool {

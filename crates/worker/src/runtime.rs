@@ -675,6 +675,7 @@ pub struct WorkerRuntime {
     /// Series table index plus one (0 = none yet), with `BREAKER_OPEN_BIT` when the breaker is open
     /// and `STALE_BIT` when a retired instance marked it.
     published_state: AtomicU8,
+    publish_seq: AtomicU64,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
     /// leave two series at 1, or a stale code over a fresh one.
     publish_lock: Mutex<()>,
@@ -1027,6 +1028,7 @@ impl WorkerRuntime {
             liveness_word: AtomicU64::new(0),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
+            publish_seq: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries::default()),
@@ -1094,31 +1096,63 @@ impl WorkerRuntime {
 
     pub fn note_transport_failure(&self) {
         let now = super::health::liveness::now_ms().max(1) << FAILED_MS_SHIFT;
-        let _ = self.update_liveness(|old| Some((old & (FLAGS_MASK & !REQUEST_ONLY_BIT)) | now));
+        let _ = self.update_liveness(|old| {
+            Some((old & (FLAGS_MASK & !REQUEST_ONLY_BIT)) | (old & !FLAGS_MASK).max(now))
+        });
     }
 
     pub fn transport_failure_pending(&self) -> bool {
         self.liveness_word.load(Ordering::Relaxed) > FLAGS_MASK
     }
 
-    pub(crate) fn note_request_transport_failure(&self) -> Option<Option<StallReason>> {
-        let now = super::health::liveness::now_ms().max(1) << FAILED_MS_SHIFT;
+    pub(crate) fn monitor_failure_pending(&self) -> bool {
+        let w = self.liveness_word.load(Ordering::Acquire);
+        w > FLAGS_MASK && w & REQUEST_ONLY_BIT == 0
+    }
+
+    pub(crate) fn promote_monitor_failure(&self) -> Option<Option<StallReason>> {
+        let clr = STALL_MASK | REQUEST_ONLY_BIT | ENGINE_STALLED_BIT;
+        let ok = |w: u64| w > FLAGS_MASK && w & REQUEST_ONLY_BIT == 0 && w & STALL_MASK != UNREACH;
+        Some(stall_of(self.update_liveness(|w| {
+            ok(w).then_some((w & !clr) | UNREACH)
+        })?))
+    }
+
+    pub(crate) fn note_request_transport_failure(
+        &self,
+        now_ms: u64,
+    ) -> Option<Option<StallReason>> {
+        let now = now_ms.max(1) << FAILED_MS_SHIFT;
         let prev = self.update_liveness(|w| {
             let mon = ((w & STALL_MASK) == UNREACH || w > FLAGS_MASK) && w & REQUEST_ONLY_BIT == 0;
-            Some((w & OVERLOADED_BIT) | UNREACH | (u64::from(!mon) * REQUEST_ONLY_BIT) | now)
+            let ts = (w & !FLAGS_MASK).max(now);
+            Some((w & OVERLOADED_BIT) | UNREACH | (u64::from(!mon) * REQUEST_ONLY_BIT) | ts)
         })?;
         (prev & STALL_MASK != UNREACH).then(|| stall_of(prev))
     }
 
-    pub(crate) fn clear_stall_for_contact(&self, u: bool) -> Option<(StallReason, bool)> {
-        let ok = |w: u64| w <= FLAGS_MASK && stall_of(w).is_some_and(|s| !u || s as u64 == UNREACH);
-        let p = self.update_liveness(|w| ok(w).then_some(w & KEEP_FLAGS))?;
+    /// Callers must call [`Self::note_contact`] or [`Self::note_token_progress_at`] first:
+    /// `Unreachable` stays set if a newer failure arrived; `Wedged` preserves pending stamps.
+    pub(crate) fn clear_stall_for_contact(
+        &self,
+        unreachable_only: bool,
+    ) -> Option<(StallReason, bool)> {
+        let ok = |w: u64| match stall_of(w) {
+            Some(StallReason::Unreachable) => w <= FLAGS_MASK,
+            Some(StallReason::Wedged) => !unreachable_only,
+            None => false,
+        };
+        let p = self.update_liveness(|w| ok(w).then_some(w & !(STALL_MASK | REQUEST_ONLY_BIT)))?;
         Some((stall_of(p)?, p & REQUEST_ONLY_BIT != 0))
     }
 
-    pub(crate) fn try_expire_request_veto(&self, max: Duration) -> bool {
+    pub(crate) fn try_expire_request_veto(&self, max: Duration, now_ms: u64) -> bool {
         let (m, q) = (STALL_MASK | REQUEST_ONLY_BIT, UNREACH | REQUEST_ONLY_BIT);
-        let ok = |w: u64| w & m == q && w > FLAGS_MASK && Self::age_of(w >> FAILED_MS_SHIFT) >= max;
+        let ok = |w: u64| {
+            w & m == q
+                && w > FLAGS_MASK
+                && Duration::from_millis(now_ms.saturating_sub(w >> FAILED_MS_SHIFT)) >= max
+        };
         self.update_liveness(|w| ok(w).then_some(w & KEEP_FLAGS))
             .is_some()
     }
@@ -1155,6 +1189,10 @@ impl WorkerRuntime {
     /// and `BREAKER_OPEN_BIT` set as they apply.
     pub fn published_state(&self) -> u8 {
         self.published_state.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn publish_seq(&self) -> u64 {
+        self.publish_seq.load(Ordering::Acquire)
     }
 
     /// Classify the last published routing state for O(1) pool-level checks.
@@ -1307,6 +1345,7 @@ impl WorkerRuntime {
         } else {
             summaries.notify(before, after, store);
         }
+        self.publish_seq.fetch_add(1, Ordering::AcqRel);
         PUBLISHED_WORD.0.fetch_add(1, Ordering::AcqRel);
         self.unlock_and_drain(summaries);
         previous
