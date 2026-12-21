@@ -3346,8 +3346,20 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
         resampling: Some(2),
         ..Default::default()
     };
-    let mut bilinear = LlavaNextProcessor::default().with_preprocessor_config(&bilinear_config);
-    bilinear.image_grid_pinpoints = vec![(11_760, 11_760)];
+    let model = serde_json::json!({
+        "model_type": "llava_next",
+        "image_grid_pinpoints": [[11_760, 11_760]]
+    });
+    let metadata = ModelMetadata {
+        model_id: "llava-next",
+        tokenizer: &NoTokenizer,
+        config: &model,
+    };
+    let bilinear = ModelRegistry::new()
+        .lookup(&metadata)
+        .expect("llava_next spec")
+        .vision_processor(&model, &bilinear_config, Modality::Image)
+        .expect("bilinear llava_next processor");
     let rgba = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
         64,
         64,
