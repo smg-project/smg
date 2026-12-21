@@ -302,7 +302,9 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) {
+    /// Returns whether any enforced queue level gained free room.
+    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+        let mut gained = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let free = self.pools[pool].free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
@@ -310,10 +312,12 @@ impl LoadLimits {
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
                     free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    gained |= has;
                 }
             }
         }
         self.moved_counted(pool, was, is);
+        gained
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
@@ -642,7 +646,7 @@ impl Since {
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
-                load_limits.moved(self.pool, was, was | marks);
+                let _ = load_limits.moved(self.pool, was, was | marks);
                 true
             }
         };
@@ -827,8 +831,8 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
+    /// we cleared. Answers whether this restate cleared an overload mark or
+    /// restored queue room.
     pub(super) fn restated(&self, read: u64, is: u64) -> bool {
         let mut was = read;
         loop {
@@ -837,9 +841,10 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut opened = cleared;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
+                        opened |= self.load_limits.moved(self.pool, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
@@ -847,34 +852,50 @@ impl Since {
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
-                        cleared |= self.rejudged();
+                        opened |= self.rejudged();
                     }
-                    return cleared;
+                    return opened;
                 }
                 Err(now) => was = now,
             }
         }
     }
 
-    /// A booking can outlive the worker. A retired member counts again only if revived under
-    /// `Admitted::kept` for the identical worker registration.
+    /// A booking can outlive the worker. A retired member counts again only if `take_parked`
+    /// revives it under `Admitted::kept` for the identical registration; `sync_senders` restores
+    /// `memberships`.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
         let (id, first, _) = self.worker;
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
-        self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        let _ = self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 
-    /// Resets retired marks before reattaching under `Admitted::kept`; the caller's restate
-    /// publishes fresh parts and evaluates preserved unsent bookings.
+    pub(super) fn is_retired(&self) -> bool {
+        self.load.over.load(SeqCst) & RETIRED != 0
+    }
+
+    /// Clears `RETIRED` while preserving overload marks for the first restate under
+    /// `Admitted::kept`, balancing retired-member accounting.
     pub(super) fn revive(&self) {
         for stated in &*self.load.stated {
             stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
         }
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
-        self.load.over.swap(UNCOUNTED | UNREPORTED, SeqCst);
+        let mut was = self.load.over.load(SeqCst);
+        loop {
+            let next = (was & OVER_MASK) | UNCOUNTED | UNREPORTED;
+            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.load_limits.moved_over(was, next);
+                    let _ = self.load_limits.moved(self.pool, was, next);
+                    break;
+                }
+                Err(now) => was = now,
+            }
+        }
         self.last_unobservable_in_flight.store(0, SeqCst);
     }
 }

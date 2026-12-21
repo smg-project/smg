@@ -3882,3 +3882,218 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
     admitted.swept(&clock, now + Duration::from_secs(4));
     assert!(admitted.senders.load().is_empty());
 }
+
+#[test]
+fn join_panic_before_list_registration_keeps_parked_booking_across_sweep() {
+    use super::DeferredDrops;
+
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "live",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("live");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let a = ready_worker("http://park-join-a:8000", MODEL);
+    let id_a = worker_id(&*a);
+    let slice_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a)]);
+    let token_a = Arc::new(());
+    let mut deferred = DeferredDrops::default();
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a)), &[id_a], None),
+        None,
+        (&clock, now),
+        &mut deferred,
+    );
+    let key = Key::Seed(1);
+    let target_a = Target {
+        id: id_a,
+        ..Target::default()
+    };
+    assert!(admitted.record(key, &lim, Part::default(), FIRST, &target_a));
+
+    drop(token_a);
+    admitted.swept(&clock, now + Duration::from_secs(1));
+
+    let b = ready_worker("http://park-join-b:8000", MODEL);
+    let id_b = worker_id(&*b);
+    let slice_ab: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a), Arc::clone(&b)]);
+    let token_ab = Arc::new(());
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _hook = on_join_runtime_state(|worker| {
+            assert_ne!(
+                worker.url(),
+                "http://park-join-b:8000",
+                "simulated runtime_state panic on B"
+            );
+        });
+        let mut drops = DeferredDrops::default();
+        admitted.staffed_into(
+            &lim,
+            0,
+            (
+                &slice_ab,
+                Some(Arc::downgrade(&token_ab)),
+                &[id_a, id_b],
+                None,
+            ),
+            None,
+            (&clock, now + Duration::from_secs(2)),
+            &mut drops,
+        );
+    }));
+    assert!(unwound.is_err(), "panic on later worker must unwind join");
+
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    let token_a2 = Arc::new(());
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a2)), &[id_a], None),
+        None,
+        (&clock, now + Duration::from_secs(4)),
+        &mut deferred,
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(true),
+        "join panic before list registration followed by sweep must not lose parked revival"
+    );
+    admitted.unbook(key, FIRST);
+    drop((token_a2, slice_a, token_ab, slice_ab));
+}
+
+#[test]
+fn revival_preserves_band_overload_marks_and_balances_owes() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use super::{BandTerms, DeferredDrops};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally));
+    let entries = [
+        BandTerms {
+            bands: (-100, -51),
+            limit_percent: 50,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (-50, -1),
+            limit_percent: 100,
+            ..BandTerms::default()
+        },
+    ];
+    let hold = Hold {
+        entries: BandEntries::of(entries),
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("banded", (i32::MIN, -1), vec![rule], hold, [0]);
+    let lim = admitted.load_limits(0, MODEL).expect("banded");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let w = ready_worker("http://band-revive:8000", MODEL);
+    let id = worker_id(&*w);
+    let slice: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w)]);
+    let target = Target {
+        id,
+        ..Target::default()
+    };
+    let mut deferred = DeferredDrops::default();
+
+    let token1 = Arc::new(());
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice, Some(Arc::downgrade(&token1)), &[id], None),
+        None,
+        (&clock, now),
+        &mut deferred,
+    );
+    for seed in 1..=4 {
+        assert!(admitted.record(Key::Seed(seed), &lim, Part::default(), FIRST, &target));
+    }
+    assert_eq!(admitted.owes.1.load(SeqCst), 1);
+    admitted.unbook(Key::Seed(4), FIRST);
+    assert_eq!(admitted.owes.1.load(SeqCst), 1);
+
+    drop(token1);
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(
+        admitted.owes.1.load(SeqCst),
+        0,
+        "retired member must clear owes count while parked"
+    );
+
+    let token2 = Arc::new(());
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice, Some(Arc::downgrade(&token2)), &[id], None),
+        None,
+        (&clock, now + Duration::from_secs(2)),
+        &mut deferred,
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-10))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "100% band stays closed at 3/4 with 50% reopen threshold"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "50% band stays closed at 3/4"
+    );
+    assert_eq!(
+        admitted.owes.1.load(SeqCst),
+        1,
+        "revived overloaded member must keep owes balanced at 1"
+    );
+
+    admitted.unbook(Key::Seed(3), FIRST);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-10))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "100% band reopens at 2/4"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "50% band (reopen at 1) must remain closed at 2/4"
+    );
+    assert_eq!(admitted.owes.1.load(SeqCst), 1);
+
+    admitted.unbook(Key::Seed(2), FIRST);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "50% band reopens at 1/4"
+    );
+    assert_eq!(
+        admitted.owes.1.load(SeqCst),
+        0,
+        "clearing all revived overload marks must return owes to 0 without underflow"
+    );
+    admitted.unbook(Key::Seed(1), FIRST);
+    drop((token2, slice));
+}

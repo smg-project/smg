@@ -1034,6 +1034,84 @@ fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
 }
 
 #[test]
+fn rebind_panic_during_sweep_keeps_parked_unsent_booking() {
+    use crate::engine::{
+        framework::admission::{booked::Key, DeferredDrops, FIRST},
+        Target,
+    };
+
+    let mut admitted = Admitted::new(2);
+    for (at, name) in ["plain", "other"].into_iter().enumerate() {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [at]);
+    }
+    let plain = admitted.load_limits(0, MODEL).expect("plain admission");
+    let other = admitted.load_limits(1, "model-b").expect("other admission");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let w_a = ready_worker("http://park-panic-a:8000", MODEL);
+    let id_a = worker_id(&*w_a);
+    let slice_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_a)]);
+    let token_a = Arc::new(());
+    let mut deferred = DeferredDrops::default();
+    admitted.staffed_into(
+        &plain,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a)), &[id_a], None),
+        None,
+        (&clock, now),
+        &mut deferred,
+    );
+    let target_a = Target {
+        id: id_a,
+        ..Target::default()
+    };
+    let book_key = Key::Seed(1);
+    assert!(admitted.record(book_key, &plain, Part::default(), FIRST, &target_a));
+
+    let url_x = "http://park-panic-x:8000";
+    let x_new = ready_worker(url_x, "model-b");
+    let x_old = ready_worker(url_x, "model-b");
+    let id_x = worker_id(&*x_new);
+    let list_x_new: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_new)]);
+    let list_x_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_old)]);
+    admitted.staffed(&other, 0, (&list_x_new, &[id_x], None), None, &clock, now);
+    admitted.staffed(&other, 0, (&list_x_old, &[id_x], None), None, &clock, now);
+
+    drop(token_a);
+    drop(list_x_old);
+    REBIND_STEP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_| panic_any("simulated rebind metadata panic")));
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        admitted.swept(&clock, now + Duration::from_secs(1));
+    }));
+    assert!(unwound.is_err(), "sweep must unwind on panicking rebind");
+
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    let token_a2 = Arc::new(());
+    admitted.staffed_into(
+        &plain,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a2)), &[id_a], None),
+        None,
+        (&clock, now + Duration::from_secs(3)),
+        &mut deferred,
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&plain, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(true),
+        "rebind panic during sweep must not discard parked unsent booking"
+    );
+    admitted.unbook(book_key, FIRST);
+    drop((list_x_new, token_a2, slice_a, x_old));
+}
+
+#[test]
 fn deferred_worker_drops_run_after_kept_unlocks() {
     #[derive(Debug)]
     struct CheckUnlocked {

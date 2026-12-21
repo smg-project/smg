@@ -6,7 +6,10 @@ use std::{sync::Arc, time::Instant};
 
 use serde_json::{json, Value};
 use smg_worker::{
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::{
+        basic::{Worker, WorkerLoadGuard},
+        builder::BasicWorkerBuilder,
+    },
     test_support::{no_health_check, ready_worker},
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
@@ -1969,6 +1972,7 @@ async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
     use std::{
         future::Future,
         pin::pin,
+        sync::atomic::Ordering::SeqCst,
         task::{Context, Poll, Waker},
     };
 
@@ -1993,12 +1997,19 @@ async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
         panic!("second pick must wait while first unsent booking is still held across rejoin");
     };
 
-    let mut cx = Context::from_waker(Waker::noop());
-    assert_eq!(pin!(engine.turn(ticket)).poll(&mut cx), Poll::Pending);
+    let (woke, waker) = in_flight::recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut turn = pin!(engine.turn(ticket));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!woke.0.load(SeqCst));
 
     drop(kept_first);
     engine.upkeep(Instant::now());
-    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    assert!(
+        woke.0.load(SeqCst),
+        "releasing the revived booking must wake the waiting ticket"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
     let mut second_placed = engine
         .place(&request(
             -100,
@@ -2018,8 +2029,9 @@ async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
     };
     second_placed.sent(Side::Single);
     engine.upkeep(Instant::now());
+    let mut noop_cx = Context::from_waker(Waker::noop());
     assert_eq!(
-        pin!(engine.turn(ticket3)).poll(&mut cx),
+        pin!(engine.turn(ticket3)).poll(&mut noop_cx),
         Poll::Pending,
         "converting the revived booking to a send keeps the worker at limit"
     );
@@ -2077,14 +2089,210 @@ async fn unsent_booking_survives_publication_expiry_sweep_and_rejoin() {
     let Err(Unplaced::Held(t_if)) = engine_if.place(&req_if2) else {
         panic!("second in_flight pick must wait while unsent booking is held across rejoin");
     };
+    let raw_guard = WorkerLoadGuard::with_key(Arc::clone(&w_if[0]), None);
     let guard = kept_if.guard(None);
     kept_if.sent(Side::Single);
-    assert_eq!(pin!(engine_if.turn(t_if)).poll(&mut cx), Poll::Pending);
+    let (woke_if, waker_if) = in_flight::recording_waker();
+    let mut cx_if = Context::from_waker(&waker_if);
+    let mut turn_if = pin!(engine_if.turn(t_if));
+    assert_eq!(turn_if.as_mut().poll(&mut cx_if), Poll::Pending);
+    assert!(!woke_if.0.load(SeqCst));
     drop(guard);
+    assert_eq!(turn_if.as_mut().poll(&mut cx_if), Poll::Pending);
+    assert!(!woke_if.0.load(SeqCst));
+    drop(raw_guard);
+    assert!(
+        woke_if.0.load(SeqCst),
+        "observer reattached on rejoin must wake waiting ticket when raw load guard drops"
+    );
     assert_eq!(
-        pin!(engine_if.turn(t_if)).poll(&mut cx),
+        turn_if.as_mut().poll(&mut cx_if),
         Poll::Ready(Turn::Now),
         "observer reattached on rejoin must wake waiting ticket when guard drops"
     );
     drop((kept_if, p_if2));
+}
+
+#[tokio::test]
+async fn rebind_to_surviving_registration_preserves_outgoing_unsent_booking() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::Ordering::SeqCst,
+        task::{Context, Poll},
+    };
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let url = "http://rebind-surviving:8000";
+    let w_b: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url, MODEL)]);
+    let w_a: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url, MODEL)]);
+
+    let list_b = PublishedList::new(Arc::clone(&w_b));
+    let req_b = request(-100, 0, None, WorkerLists::Single(list_b.lent()));
+    drop(engine.place(&req_b).expect("seed B"));
+
+    let kept_a = {
+        let pub_a = PublishedList::new(Arc::clone(&w_a));
+        let req_a = request(-100, 0, None, WorkerLists::Single(pub_a.lent()));
+        engine.place(&req_a).expect("book A").kept()
+    };
+    engine.upkeep(Instant::now());
+
+    let pub_a2 = PublishedList::new(Arc::clone(&w_a));
+    let req_a2 = request(-100, 0, None, WorkerLists::Single(pub_a2.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req_a2) else {
+        panic!("second pick on republished A must wait while A's unsent booking is held");
+    };
+
+    let (woke, waker) = in_flight::recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut turn = pin!(engine.turn(ticket));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!woke.0.load(SeqCst));
+
+    drop(kept_a);
+    engine.upkeep(Instant::now());
+    assert!(woke.0.load(SeqCst));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let _placed = engine
+        .place(&request(
+            -100,
+            0,
+            Some(ticket),
+            WorkerLists::Single(pub_a2.lent()),
+        ))
+        .expect("second pick succeeds once A's booking drops");
+    drop((list_b, pub_a2));
+}
+
+#[tokio::test]
+async fn revival_preserves_reopen_threshold_across_publication_expiry() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::Ordering::SeqCst,
+        task::{Context, Poll},
+    };
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 4,
+            "reopen_at_percent": 50,
+            "metrics": [{ "name": "sent.requests" }],
+        }]
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let workers: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://reopen-revive:8000", MODEL)]);
+
+    let (b1, b2, b3) = {
+        let pub1 = PublishedList::new(Arc::clone(&workers));
+        let req = request(-100, 0, None, WorkerLists::Single(pub1.lent()));
+        let b1 = engine.place(&req).expect("slot 1").kept();
+        let b2 = engine.place(&req).expect("slot 2").kept();
+        let b3 = engine.place(&req).expect("slot 3").kept();
+        let b4 = engine.place(&req).expect("slot 4").kept();
+        drop(b4);
+        (b1, b2, b3)
+    };
+    engine.upkeep(Instant::now());
+
+    let pub2 = PublishedList::new(Arc::clone(&workers));
+    let req2 = request(-100, 0, None, WorkerLists::Single(pub2.lent()));
+    let Err(Unplaced::Held(ticket)) = engine.place(&req2) else {
+        panic!("revived worker at 3/4 with reopen_at_percent 50 must stay closed until <= 2");
+    };
+
+    let (woke, waker) = in_flight::recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut turn = pin!(engine.turn(ticket));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!woke.0.load(SeqCst));
+
+    drop(b3);
+    engine.upkeep(Instant::now());
+    assert!(woke.0.load(SeqCst));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let _placed = engine
+        .place(&request(
+            -100,
+            0,
+            Some(ticket),
+            WorkerLists::Single(pub2.lent()),
+        ))
+        .expect("worker reopens once bookings drop to 2");
+    drop((b1, b2, pub2));
+}
+
+#[tokio::test]
+async fn relisting_after_other_model_join_expires_publication_wakes_unsized_fifo_waiter() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::Ordering::SeqCst,
+        task::{Context, Poll},
+    };
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let engine = in_flight::counting_hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let workers_a: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://relist-wake-a:8000", MODEL)]);
+    let workers_b: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker("http://relist-wake-b:8000", "model-b")]);
+    let weak_before = Arc::weak_count(&workers_a);
+
+    let raw_guard = WorkerLoadGuard::with_key(Arc::clone(&workers_a[0]), None);
+    let ticket = {
+        let pub_a = PublishedList::new(Arc::clone(&workers_a));
+        let req_a = request(-100, 0, None, WorkerLists::Single(pub_a.lent()));
+        let Err(Unplaced::Held(ticket)) = engine.place(&req_a) else {
+            panic!("first request must queue while raw load guard fills sent.in_flight = 1");
+        };
+        ticket
+    };
+
+    let (woke, waker) = in_flight::recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut turn = pin!(engine.turn(ticket));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!woke.0.load(SeqCst));
+
+    let pub_b = PublishedList::new(Arc::clone(&workers_b));
+    let req_b = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(pub_b.lent()))
+    };
+    drop(engine.place(&req_b).expect("model-b placement"));
+    assert_eq!(
+        Arc::weak_count(&workers_a),
+        weak_before,
+        "other model join must prune expired publication and drop its observer"
+    );
+
+    drop(raw_guard);
+    assert!(!woke.0.load(SeqCst));
+
+    let pub_a2 = PublishedList::new(Arc::clone(&workers_a));
+    let req_a2 = request(-100, 0, None, WorkerLists::Single(pub_a2.lent()));
+    let Err(Unplaced::Held(ticket2)) = engine.place(&req_a2) else {
+        panic!("second request must queue behind the earlier FIFO waiter");
+    };
+    assert!(
+        woke.0.load(SeqCst),
+        "relisting with available capacity must wake the waiting unsized FIFO ticket"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    let _placed = engine
+        .place(&request(
+            -100,
+            0,
+            Some(ticket),
+            WorkerLists::Single(pub_a2.lent()),
+        ))
+        .expect("woken FIFO waiter places");
+    engine.give_up(ticket2, ReleaseReason::ClientGone);
+    drop((pub_b, pub_a2));
 }

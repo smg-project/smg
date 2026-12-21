@@ -997,7 +997,8 @@ pub(super) struct Since {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     worker: (WorkerId, u16, u16),
-    /// Updated before publishing the senders table. Zero retires this member permanently.
+    /// Updated before publishing the senders table. Zero retires this member unless `take_parked`
+    /// revives it for the identical registration, leaving `0` until `sync_senders` restores it.
     memberships: AtomicUsize,
     load: Arc<WorkerLoad>,
     unobservable: bool,
@@ -1842,8 +1843,11 @@ impl Held {
         parked: &mut Parked,
     ) -> Arc<dyn Worker> {
         let old = std::mem::replace(self, new);
-        for member in old.of {
+        for member in &old.of {
             member.since.gone();
+            park_member(parked, &old.worker, key, member);
+        }
+        for member in old.of {
             self.join(&member.load_limits, member.pool, key, wake, parked);
         }
         old.worker
@@ -1855,7 +1859,7 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-        parked: &mut Parked,
+        parked: &Parked,
     ) -> bool {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
@@ -2000,17 +2004,33 @@ struct Known {
 type ParkedKey = (u64, usize, Key, usize);
 type Parked = FxHashMap<ParkedKey, (Weak<dyn Worker>, Weak<Since>)>;
 
+fn park_member(parked: &mut Parked, worker: &Arc<dyn Worker>, key: Key, member: &Member) {
+    if member.pool < 2 && member.load_limits.prices_sends() {
+        let park = (
+            member.load_limits.number(),
+            member.pool,
+            key,
+            object(worker).addr(),
+        );
+        parked.insert(
+            park,
+            (Arc::downgrade(worker), Arc::downgrade(&member.since)),
+        );
+    }
+}
+
 fn take_parked(
-    parked: &mut Parked,
+    parked: &Parked,
     (limits, pool, key): (&Arc<LoadLimits>, usize, Key),
     held: &Held,
 ) -> Option<Arc<Since>> {
     let park = (limits.number(), pool, key, object(&held.worker).addr());
-    let (worker, since) = (!parked.is_empty()).then(|| parked.remove(&park))??;
+    let (worker, since) = (!parked.is_empty()).then(|| parked.get(&park))??;
     let (live, since) = worker.upgrade().zip(since.upgrade())?;
     let same = Arc::ptr_eq(&live, &held.worker)
         && since.stands_in(limits, pool)
-        && since.worker == (key.0, key.1, held.ranks);
+        && since.worker == (key.0, key.1, held.ranks)
+        && since.is_retired();
     same.then(|| {
         since.revive();
         limits.size_on(pool, key, Some(&since.load));
@@ -3030,7 +3050,6 @@ impl Admitted {
                 places.filter_map(move |place| list.get(place)).map(object)
             });
             let named: FxHashSet<_> = objects.collect();
-            let mut departed = Vec::new();
             for (key, held) in workers.iter_mut() {
                 let stands = |member: &Member| {
                     let at = at_of(&member.load_limits);
@@ -3040,21 +3059,27 @@ impl Admitted {
                 if !leave.is_empty() {
                     mark_dirty(dirty, *key, held.ranks);
                 }
+                let expired = |member: &Member| {
+                    !token_expired.is_empty()
+                        && at_of(&member.load_limits)
+                            .is_some_and(|at| token_expired.contains(&(at, member.pool, *key)))
+                };
                 for member in leave {
                     if member.unobservable {
                         unindex_unobservable(unobservable, member.load_limits.number(), *key);
                     }
                     member.since.gone();
-                    if !token_expired.is_empty()
-                        && at_of(&member.load_limits)
-                            .is_some_and(|at| token_expired.contains(&(at, member.pool, *key)))
-                    {
-                        let num = member.load_limits.number();
-                        let park = (num, member.pool, *key, object(&held.worker).addr());
-                        let refs = (Arc::downgrade(&held.worker), Arc::downgrade(&member.since));
-                        departed.push((park, refs));
+                    if expired(&member) {
+                        park_member(parked, &held.worker, *key, &member);
                     }
                 }
+                if !named.contains(&held.object()) {
+                    for member in held.of.iter().filter(|m| expired(m)) {
+                        park_member(parked, &held.worker, *key, member);
+                    }
+                }
+            }
+            for (key, held) in workers.iter_mut() {
                 if !named.contains(&held.object()) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
@@ -3095,11 +3120,9 @@ impl Admitted {
                 sync_senders(workers, &self.senders, dirty);
                 dirty.clear();
             }
-            let live = |(w, s): &(Weak<dyn Worker>, Weak<Since>)| {
-                w.strong_count() != 0 && s.strong_count() != 0
-            };
-            parked.retain(|_, refs| live(refs));
-            parked.extend(departed.into_iter().filter(|(_, refs)| live(refs)));
+            parked.retain(|_, (w, s)| {
+                w.strong_count() != 0 && s.upgrade().is_some_and(|s| s.is_retired())
+            });
         }
         let (given, published) = if self.hears_no_report.load(Relaxed) {
             (None, None)
