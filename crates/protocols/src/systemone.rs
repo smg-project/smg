@@ -18,7 +18,7 @@ use crate::{
         insert_other, invalid, read_direct, read_once, req_field, DirectMap, FastUnion,
         GenerationRequest, TaggedFields,
     },
-    kind_read::Key,
+    kind_read::KEY as Key,
     validated::Normalizable,
 };
 
