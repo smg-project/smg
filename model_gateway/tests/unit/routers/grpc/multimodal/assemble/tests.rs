@@ -1994,6 +1994,7 @@ fn deepseek_v41_images_reach_a_worker_that_normalizes_on_device_as_bytes() {
         shm_enabled: false,
         shm_min_bytes: 0,
     };
+    assert_eq!(normalizes_on_device.image_wire_dtype(), None);
     let assembled = assemble_vllm(intermediate, &normalizes_on_device)
         .expect("a worker that normalizes on device takes DeepSeek V4.1's bytes");
     assert_eq!(assembled.pixel_values_dtype, "uint8");

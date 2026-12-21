@@ -507,8 +507,10 @@ impl VisionPreProcessor for DeepseekV41Processor {
         [0.5, 0.5, 0.5]
     }
 
-    /// The patches are the image's own bytes, which an engine that normalizes
-    /// on device takes as they are; every other engine gets the wire.
+    /// The patches are the image's own bytes, as an engine that normalizes on
+    /// device takes them. Others get the wire when the caller names a dtype,
+    /// else `wire_norm`'s values: the reference's bits in `bfloat16` and
+    /// `float16`, and within 2^-24 of them in `float32`.
     fn emits_pixel_bytes(&self) -> bool {
         true
     }
@@ -820,8 +822,6 @@ mod tests {
         assert_eq!(types.first(), Some(&IMAGE_START));
         assert_eq!(types.last(), Some(&IMAGE_END));
 
-        // The patches are the pixel bytes an engine that normalizes on device
-        // takes, with the normalization every other engine applies.
         assert!(processor.emits_pixel_bytes());
         let EncoderInput::U8 { patches, norm } = &out.encoder_input else {
             panic!("the patches are the image's bytes");
@@ -906,6 +906,24 @@ mod tests {
                     "{dtype}, {} images: the one-pass wire differs from the two-pass bytes",
                     refs.len()
                 );
+                if dtype == EncoderDtype::Float32 {
+                    // `wire_norm` rounds once where the wire's reference rounds twice.
+                    let floats = |bytes: &[u8]| -> Vec<f32> {
+                        let (words, _) = bytes.as_chunks::<4>();
+                        words.iter().map(|word| f32::from_le_bytes(*word)).collect()
+                    };
+                    let written = two_pass.encoder_input.write_as(dtype);
+                    let gap = floats(&written)
+                        .iter()
+                        .zip(floats(&expected))
+                        .map(|(two_pass, wire)| (two_pass - wire).abs())
+                        .fold(0.0, f32::max);
+                    assert!(
+                        gap <= f32::EPSILON / 2.0,
+                        "{} images: the two-pass float32 values differ by {gap}",
+                        refs.len()
+                    );
+                }
                 assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
                 assert_eq!(wire.item_sizes, two_pass.item_sizes);
                 assert_eq!(wire.model_specific.len(), two_pass.model_specific.len());
