@@ -276,7 +276,7 @@ impl DecodeCounts {
 }
 
 /// Slots per copy-on-write page in [`LoadSnapshot::local_baseline_pages`].
-pub const LOCAL_BASELINE_PAGE: usize = 256;
+pub const LOCAL_BASELINE_PAGE: usize = 64;
 
 /// Reconciled local in-flight count at a worker report's sample instant
 /// (the latest busy DP rank's instant when any DP rank reports work).
@@ -293,6 +293,9 @@ pub struct LocalBaseline {
 pub struct ScoredLoad<'a> {
     pub sample: LoadSample<'a>,
     pub decode_slot: Option<NonZeroU32>,
+    /// One-based slot in [`LoadSnapshot::local_baseline_pages`] and
+    /// [`LoadSnapshot::local_baseline`]; valid in later snapshots only while
+    /// [`LoadSnapshot::changed_since`] does not report this worker.
     pub baseline_slot: Option<NonZeroU32>,
 }
 
@@ -557,15 +560,19 @@ impl LoadSnapshot {
         &self.counts.pages
     }
 
-    /// Borrow the reconciled local-load baseline column once. Positions from
-    /// [`Self::scored_with_baseline_for`] are one-based offsets into this snapshot's pages.
+    /// Borrow the reconciled local-load baseline column once. Only one-based
+    /// positions from [`Self::scored_with_baseline_for`] on this snapshot (or an
+    /// earlier one not reported by [`Self::changed_since`]) hold counts; vacant
+    /// cells hold free-list links and never-used cells hold `0`.
     #[inline]
     pub fn local_baseline_pages(&self) -> &[Arc<[u32; LOCAL_BASELINE_PAGE]>] {
         &self.baselines.local_pages
     }
 
     /// Reconciled local count and baseline instant for a one-based slot from
-    /// [`Self::scored_with_baseline_for`].
+    /// [`Self::scored_with_baseline_for`]. Stays valid in later snapshots only
+    /// for workers not reported by [`Self::changed_since`]; freed slots are
+    /// reused LIFO for other workers.
     #[inline]
     pub fn local_baseline(&self, slot: NonZeroU32) -> Option<LocalBaseline> {
         self.baselines.get(slot)
@@ -1060,7 +1067,7 @@ impl<G: Generation> LoadState<G> {
                     worker.record_running_window(&report.load);
                     let prev_slot = earlier.and_then(|old| old.baseline_slot);
                     let resolved = earlier.map_or(fresh, |old| {
-                        resolve_local_at_sample(old, &snapshot.baselines, &report.load, fresh)
+                        resolve_local_at_sample(old, &snapshot.baselines, &report, fresh)
                     });
                     report.baseline_slot = resolved
                         .and_then(|baseline| snapshot.baselines.update(prev_slot, baseline));
@@ -1231,7 +1238,10 @@ impl<G: Generation> LoadState<G> {
         self.pending_evictions.lock().clear();
         let mut gauges = self.gauges.lock();
         self.rebuild(|snapshot, changed| {
-            if !snapshot.entries.is_empty() {
+            if !snapshot.entries.is_empty()
+                || snapshot.counts.used != 0
+                || snapshot.baselines.used != 0
+            {
                 snapshot.entries = PersistentMap::default();
                 snapshot.counts = DecodeCounts::default();
                 snapshot.baselines = LocalBaselines::default();
@@ -1354,22 +1364,21 @@ fn reconcile_local_at_sample(
     load: &WorkerLoadResponse,
     sampled_at: Instant,
 ) -> Option<LocalBaseline> {
-    let mut latest: Option<(Instant, usize)> = None;
+    let mut busy: Option<(Instant, Instant)> = None;
     if load.ranks_are_dp_ranks() {
         for row in load.loads.iter().filter(|r| row_is_busy(r)) {
             let at = row.sampled_at.unwrap_or(sampled_at);
-            if latest.is_some_and(|(prev, _)| at == prev) {
-                continue;
-            }
-            let local = worker.load_at_window(at, at)?;
-            if latest.is_none_or(|(prev, _)| at > prev) {
-                latest = Some((at, local));
-            }
+            busy = Some(busy.map_or((at, at), |(lo, hi)| (lo.min(at), hi.max(at))));
         }
     }
-    let (at, local) = match latest {
-        Some(pair) => pair,
-        None => (sampled_at, worker.load_at_window(sampled_at, sampled_at)?),
+    let (earliest, at) = busy.unwrap_or((sampled_at, sampled_at));
+    let local = if let Some(runtime) = worker.runtime_state() {
+        runtime.load_at_if_retained(earliest, at)?
+    } else {
+        if earliest < at {
+            worker.load_at_window(earliest, earliest)?;
+        }
+        worker.load_at_window(at, at)?
     };
     Some(LocalBaseline {
         local_at_sample: u32::try_from(local).unwrap_or(u32::MAX),
@@ -1380,35 +1389,35 @@ fn reconcile_local_at_sample(
 fn resolve_local_at_sample(
     old: &Reading,
     baselines: &LocalBaselines,
-    new: &WorkerLoadResponse,
+    new: &Reading,
     fresh: Option<LocalBaseline>,
 ) -> Option<LocalBaseline> {
-    if old.load.loads.is_empty()
-        || new.loads.is_empty()
-        || !new.ranks_are_dp_ranks()
+    let (old_loads, new_loads) = (&old.load.loads, &new.load.loads);
+    if old_loads.is_empty()
+        || new_loads.is_empty()
+        || !new.load.ranks_are_dp_ranks()
         || !old.load.ranks_are_dp_ranks()
     {
         return fresh;
     }
-    if old
-        .load
-        .loads
+    if old_loads
         .iter()
-        .any(|or| row_is_busy(or) && !new.loads.iter().any(|nr| nr.dp_rank == or.dp_rank))
+        .any(|or| row_is_busy(or) && !new_loads.iter().any(|nr| nr.dp_rank == or.dp_rank))
     {
         return fresh;
     }
     let mut kept_older = false;
-    for nr in &new.loads {
-        match old.load.loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
+    let same_report_at = new.sampled_at == old.sampled_at;
+    for nr in new_loads {
+        match old_loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
             Some(or)
                 if nr.sampled_at.is_some()
                     && nr.sampled_at == or.sampled_at
-                    && nr.verdict_excluded == or.verdict_excluded
-                    && nr.is_placeholder == or.is_placeholder
                     && row_is_busy(nr) == row_is_busy(or) =>
             {
-                kept_older = true;
+                if row_is_busy(nr) || same_report_at {
+                    kept_older = true;
+                }
             }
             Some(or) if row_is_busy(nr) || row_is_busy(or) => return fresh,
             None if row_is_busy(nr) => return fresh,
@@ -1416,7 +1425,9 @@ fn resolve_local_at_sample(
         }
     }
     if kept_older {
-        old.baseline_slot.and_then(|slot| baselines.get(slot))
+        old.baseline_slot
+            .and_then(|slot| baselines.get(slot))
+            .or(fresh)
     } else {
         fresh
     }
@@ -2787,6 +2798,7 @@ mod tests {
             Some(rising),
             "0->1 movement between busy ranks keeps latest busy baseline 1"
         );
+        s1.clear();
         assert_eq!(
             publish_scored_baseline(
                 &s1,
@@ -2818,6 +2830,7 @@ mod tests {
             Some(falling),
             "10->1 falling window keeps latest busy baseline 1 so 8 arrivals stay visible"
         );
+        s2.clear();
         assert_eq!(
             publish_scored_baseline(
                 &s2,
@@ -3240,6 +3253,7 @@ mod tests {
             None,
             "any busy rank predating retained history must yield None"
         );
+        state.clear();
         assert_eq!(
             publish_scored_baseline(
                 &state,
@@ -3248,17 +3262,316 @@ mod tests {
             ),
             None
         );
+        state.clear();
+        let expected_retained = Some(LocalBaseline {
+            local_at_sample: 2,
+            sampled_at: t_new,
+        });
         assert_eq!(
             publish_scored_baseline(
                 &state,
                 &worker,
                 dp_report(Some(t_old), &[(0, 0, Some(t_old)), (1, 5, Some(t_new))])
             ),
+            expected_retained,
+            "an evicted idle rank must not hide a retained busy rank's baseline"
+        );
+        state.clear();
+        assert_eq!(
+            publish_scored_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t_old), &[(1, 5, Some(t_new)), (0, 0, Some(t_old))])
+            ),
+            expected_retained
+        );
+    }
+
+    #[test]
+    fn alternating_idle_dp_updates_advance_local_baseline() {
+        let (_registry, state, worker) = setup_timeline_worker("http://w-idle-alt:8080");
+        adjust_load(&worker, 2);
+        let t0 = tick();
+        let _ = tick();
+        assert_eq!(
+            publish_scored_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t0), &[(0, 0, Some(t0)), (1, 0, Some(t0))])
+            ),
             Some(LocalBaseline {
                 local_at_sample: 2,
-                sampled_at: t_new,
+                sampled_at: t0,
+            })
+        );
+
+        adjust_load(&worker, 3);
+        let t1 = tick();
+        let _ = tick();
+        assert_eq!(
+            publish_scored_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t1), &[(0, 0, Some(t0)), (1, 0, Some(t1))])
+            ),
+            Some(LocalBaseline {
+                local_at_sample: 5,
+                sampled_at: t1,
             }),
-            "an evicted idle rank must not hide a retained busy rank's baseline"
+            "unchanged idle sibling must not pin baseline when report instant advances"
+        );
+
+        adjust_load(&worker, 4);
+        let t2 = tick();
+        let _ = tick();
+        assert_eq!(
+            publish_scored_baseline(
+                &state,
+                &worker,
+                dp_report(Some(t2), &[(0, 0, Some(t2)), (1, 0, Some(t1))])
+            ),
+            Some(LocalBaseline {
+                local_at_sample: 9,
+                sampled_at: t2,
+            }),
+            "alternating idle updates must track each advancing report instant"
+        );
+
+        let (reg2, state2) = setup();
+        let w2 = ready_worker("http://w-idle-none:8080", "m");
+        reg2.register(Arc::clone(&w2)).unwrap();
+        let before_enable = Instant::now();
+        let _ = tick();
+        assert_eq!(
+            publish_scored_baseline(
+                &state2,
+                &w2,
+                dp_report(
+                    Some(before_enable),
+                    &[(0, 0, Some(before_enable)), (1, 0, Some(before_enable))],
+                ),
+            ),
+            None
+        );
+        adjust_load(&w2, 4);
+        let t_after = tick();
+        assert_eq!(
+            publish_scored_baseline(
+                &state2,
+                &w2,
+                dp_report(
+                    Some(t_after),
+                    &[(0, 0, Some(before_enable)), (1, 0, Some(t_after))],
+                ),
+            ),
+            Some(LocalBaseline {
+                local_at_sample: 4,
+                sampled_at: t_after,
+            }),
+            "idle sibling push after timeline enable must replace initial None baseline"
+        );
+
+        let (_reg3, state3, w3) = setup_timeline_worker("http://w-ph-flip:8080");
+        adjust_load(&w3, 2);
+        let tp0 = tick();
+        let _ = tick();
+        assert_eq!(
+            publish_scored_baseline(&state3, &w3, dp_report(Some(tp0), &[(0, 5, Some(tp0))])),
+            Some(LocalBaseline {
+                local_at_sample: 2,
+                sampled_at: tp0,
+            })
+        );
+        adjust_load(&w3, 5);
+        let tp1 = tick();
+        let became_placeholder = Arc::new(WorkerLoadResponse {
+            sampled_at: Some(tp1),
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 5,
+                is_placeholder: true,
+                sampled_at: Some(tp0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            publish_scored_baseline(&state3, &w3, became_placeholder),
+            Some(LocalBaseline {
+                local_at_sample: 7,
+                sampled_at: tp1,
+            }),
+            "busy rank turning into a placeholder at the same instant must refresh baseline"
+        );
+    }
+
+    #[test]
+    fn clear_frees_baseline_pages_after_eviction_of_last_worker() {
+        let (registry, state) = setup();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://d-evict-clear:8080")
+                .worker_type(WorkerType::Decode)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker.enable_load_timeline();
+        adjust_load(&worker, 3);
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        let t0 = tick();
+        let mut rep = one_rank_load_reqs_only(0, 0.5, 10.0);
+        rep.sampled_at = Some(t0);
+        rep.loads[0].active_token_usage = Some(0.5);
+        rep.loads[0].max_total_num_tokens = 128_000;
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(rep)),
+        )]);
+        let slot = state
+            .snapshot()
+            .scored_with_baseline_for(worker.as_ref())
+            .and_then(|s| s.baseline_slot)
+            .expect("baseline slot");
+        assert!(!state.snapshot().local_baseline_pages().is_empty());
+        assert!(!state.snapshot().decode_pages().is_empty());
+
+        worker.set_status(WorkerStatus::NotReady);
+        state.enqueue_eviction(Arc::clone(&worker));
+        state.apply_pending_evictions();
+        let evicted = state.snapshot();
+        assert!(evicted.is_empty());
+        assert_eq!(evicted.local_baseline(slot), None);
+        assert!(!evicted.local_baseline_pages().is_empty());
+
+        state.clear();
+        let cleared = state.snapshot();
+        assert!(cleared.local_baseline_pages().is_empty());
+        assert!(cleared.decode_pages().is_empty());
+    }
+
+    #[test]
+    fn baseline_slots_are_freed_and_reused_across_eviction_recover_and_non_owning_failure() {
+        let mk_worker = |registry: &Arc<WorkerRegistry>, url: &str, load_n: isize| {
+            let worker = ready_worker(url, "m");
+            worker.enable_load_timeline();
+            adjust_load(&worker, load_n);
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            (id, worker)
+        };
+        let pub_slot = |state: &LoadState, worker: &Arc<dyn Worker>| {
+            let at = tick();
+            state.publish(vec![(
+                Arc::clone(worker),
+                LoadOutcome::report(dp_report(Some(at), &[(0, 1, Some(at))])),
+            )]);
+            state
+                .snapshot()
+                .scored_with_baseline_for(worker.as_ref())
+                .and_then(|s| s.baseline_slot)
+                .expect("baseline slot")
+        };
+
+        let (reg_ev, state_ev) = setup();
+        let (_, w0) = mk_worker(&reg_ev, "http://ev-0:8080", 2);
+        let (_, w1) = mk_worker(&reg_ev, "http://ev-1:8080", 5);
+        let s0 = pub_slot(&state_ev, &w0);
+        let s1 = pub_slot(&state_ev, &w1);
+        let before_ev = state_ev.snapshot();
+        w0.set_status(WorkerStatus::NotReady);
+        w1.set_status(WorkerStatus::NotReady);
+        state_ev.enqueue_eviction(Arc::clone(&w0));
+        state_ev.enqueue_eviction(Arc::clone(&w1));
+        state_ev.apply_pending_evictions();
+        let after_ev = state_ev.snapshot();
+        assert_eq!(after_ev.local_baseline(s0), None);
+        assert_eq!(after_ev.local_baseline(s1), None);
+
+        let (_, w2) = mk_worker(&reg_ev, "http://ev-2:8080", 7);
+        let (_, w3) = mk_worker(&reg_ev, "http://ev-3:8080", 11);
+        let (_, w4) = mk_worker(&reg_ev, "http://ev-4:8080", 13);
+        let s2 = pub_slot(&state_ev, &w2);
+        let s3 = pub_slot(&state_ev, &w3);
+        let s4 = pub_slot(&state_ev, &w4);
+        let mut ev_slots = [s2.get(), s3.get(), s4.get()];
+        ev_slots.sort_unstable();
+        assert_eq!(ev_slots, [1, 2, 3]);
+        let live_ev = state_ev.snapshot();
+        assert_eq!(
+            live_ev.local_baseline(s2).map(|b| b.local_at_sample),
+            Some(7)
+        );
+        assert_eq!(
+            live_ev.local_baseline(s3).map(|b| b.local_at_sample),
+            Some(11)
+        );
+        assert_eq!(
+            live_ev.local_baseline(s4).map(|b| b.local_at_sample),
+            Some(13)
+        );
+        assert_eq!(
+            before_ev.local_baseline(s0).map(|b| b.local_at_sample),
+            Some(2)
+        );
+        assert_eq!(
+            before_ev.local_baseline(s1).map(|b| b.local_at_sample),
+            Some(5)
+        );
+
+        let (reg_rc, state_rc) = setup();
+        let (_, r0) = mk_worker(&reg_rc, "http://rc-0:8080", 3);
+        let (_, r1) = mk_worker(&reg_rc, "http://rc-1:8080", 6);
+        let rs0 = pub_slot(&state_rc, &r0);
+        let rs1 = pub_slot(&state_rc, &r1);
+        r0.set_status(WorkerStatus::NotReady);
+        r1.set_status(WorkerStatus::NotReady);
+        state_rc.recover(Vec::new());
+        let after_rc = state_rc.snapshot();
+        assert_eq!(after_rc.local_baseline(rs0), None);
+        assert_eq!(after_rc.local_baseline(rs1), None);
+
+        let (_, r2) = mk_worker(&reg_rc, "http://rc-2:8080", 9);
+        let (_, r3) = mk_worker(&reg_rc, "http://rc-3:8080", 12);
+        let (_, r4) = mk_worker(&reg_rc, "http://rc-4:8080", 15);
+        let rs2 = pub_slot(&state_rc, &r2);
+        let rs3 = pub_slot(&state_rc, &r3);
+        let rs4 = pub_slot(&state_rc, &r4);
+        let mut rc_slots = [rs2.get(), rs3.get(), rs4.get()];
+        rc_slots.sort_unstable();
+        assert_eq!(rc_slots, [1, 2, 3]);
+        let live_rc = state_rc.snapshot();
+        assert_eq!(
+            live_rc.local_baseline(rs2).map(|b| b.local_at_sample),
+            Some(9)
+        );
+        assert_eq!(
+            live_rc.local_baseline(rs3).map(|b| b.local_at_sample),
+            Some(12)
+        );
+        assert_eq!(
+            live_rc.local_baseline(rs4).map(|b| b.local_at_sample),
+            Some(15)
+        );
+
+        let (reg_fl, state_fl) = setup();
+        let (old_id, old_w) = mk_worker(&reg_fl, "http://fl-0:8080", 4);
+        let old_slot = pub_slot(&state_fl, &old_w);
+        let new_w = ready_worker(old_w.url(), "m");
+        assert!(reg_fl.replace(&old_id, Arc::clone(&new_w)));
+        new_w.enable_load_timeline();
+        adjust_load(&new_w, 5);
+        state_fl.publish(vec![(Arc::clone(&new_w), Failed)]);
+        assert_eq!(state_fl.snapshot().local_baseline(old_slot), None);
+        let new_slot = pub_slot(&state_fl, &new_w);
+        assert_eq!(new_slot, old_slot);
+        assert_eq!(
+            state_fl
+                .snapshot()
+                .local_baseline(new_slot)
+                .map(|b| b.local_at_sample),
+            Some(9)
         );
     }
 }

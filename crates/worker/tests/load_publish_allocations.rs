@@ -143,7 +143,7 @@ fn build_fleet(size: usize) -> (Arc<WorkerMonitor>, Vec<Arc<dyn Worker>>) {
 
 fn measure_single_publish(size: usize, rounds: usize) -> (f64, f64) {
     let (monitor, workers) = build_fleet(size);
-    let now = Instant::now();
+    let mut now = Instant::now() + Duration::from_millis(50);
     let mut held = monitor.load_snapshot();
 
     let warm = SampleRecord { waiting_tokens: 2 };
@@ -156,6 +156,7 @@ fn measure_single_publish(size: usize, rounds: usize) -> (f64, f64) {
     let mut total_calls = 0usize;
     let mut total_bytes = 0usize;
     for round in 0..rounds {
+        now += Duration::from_millis(1);
         let worker = &workers[round % size];
         let record = SampleRecord {
             waiting_tokens: (round as i32) + 3,
@@ -168,6 +169,12 @@ fn measure_single_publish(size: usize, rounds: usize) -> (f64, f64) {
         let next = monitor.load_snapshot();
         total_calls += CALLS.with(Cell::get) - before_calls;
         total_bytes += BYTES.with(Cell::get) - before_bytes;
+        assert!(
+            next.scored_with_baseline_for(worker.as_ref())
+                .and_then(|s| s.baseline_slot)
+                .is_some(),
+            "steady-state push must populate a baseline slot"
+        );
 
         assert_eq!(
             next.get(worker.url())
