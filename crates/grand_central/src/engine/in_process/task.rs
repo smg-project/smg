@@ -1,5 +1,5 @@
-//! Engine upkeep, registry events and load publications share one task, so a stage that blocks on a
-//! report delays all three.
+//! Engine upkeep, deferred order wakes, registry events and load publications share one task, so a
+//! slow wake or a stage that blocks on a report delays all four.
 
 use std::{
     fmt,
@@ -168,7 +168,7 @@ impl InProcess {
     }
 
     pub(crate) fn wake_tickets(&self, now: Instant) {
-        let _woken = self.held(|| self.tickets.reported(&*self.in_force(), now));
+        let _woken = self.held(|| self.tickets.wake_owed(&*self.in_force(), now));
     }
 
     async fn run_with(&self, upkeep: impl Fn(Instant)) {

@@ -1465,6 +1465,7 @@ fn a_tenant_fair_filing_continuation_does_not_measure_a_lower_best_fit_band() {
         },
     );
 
+    let wake_orders = tickets.orders_wake();
     spec.pool().free.set(10);
     spec.pool().measures.set(0);
     let arrival = file_one(
@@ -1497,11 +1498,70 @@ fn a_tenant_fair_filing_continuation_does_not_measure_a_lower_best_fit_band() {
         "unsized tenant-fair filing must not call measure on a lower best-fit band"
     );
     assert!(spec.pool().waits.get(), "lower band still awaits next wake");
+    assert!(
+        take_wake(&wake_orders),
+        "a filing that empties its queue wakes the lower queue off the request path"
+    );
 
-    tickets.reported(&spec, now);
+    tickets.wake_owed(&spec, now);
     assert_eq!(stands(&tickets, b1), Some(Wait::Now));
     assert_eq!(stands(&tickets, b2), Some(Wait::Now));
     assert!(spec.pool().measures.get() > 0, "wake runs best-fit pass");
+
+    // A filing whose pass leaves its own queue non-empty must owe no wake.
+    let partial = ordered(&[
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::BestFit),
+    ]);
+    let tickets = Tickets::default();
+    let wake_orders = tickets.orders_wake();
+    let p_first = file_one(
+        &tickets,
+        &partial,
+        now,
+        Asked {
+            band: UPPER,
+            ..of_tenant(1, A)
+        },
+    );
+    let p_second = file_one(
+        &tickets,
+        &partial,
+        now,
+        Asked {
+            band: UPPER,
+            ..of_tenant(2, A)
+        },
+    );
+    let p_low = file_one(&tickets, &partial, now, asked(BAND, 3));
+    partial.pool().free.set(2);
+    partial.pool().measures.set(0);
+    let p_arrival = file_one(
+        &tickets,
+        &partial,
+        now,
+        Asked {
+            band: UPPER,
+            ..of_tenant(4, B)
+        },
+    );
+    assert_eq!(stands(&tickets, p_first), Some(Wait::Now));
+    assert_eq!(stands(&tickets, p_arrival), Some(Wait::Now));
+    assert_eq!(
+        stands(&tickets, p_second),
+        None,
+        "own queue stays non-empty"
+    );
+    assert_eq!(stands(&tickets, p_low), None, "lower band stays waiting");
+    assert!(
+        !take_wake(&wake_orders),
+        "a filing whose pass leaves its own queue non-empty owes no wake"
+    );
+    assert_eq!(
+        partial.pool().measures.get(),
+        0,
+        "partial own-queue filing pass must not measure lower best-fit band"
+    );
 
     // Also verify a lower unsized tenant-fair arrival does not measure a higher best-fit band.
     let rev = ordered(&[

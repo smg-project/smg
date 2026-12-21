@@ -953,6 +953,7 @@ Decision 57 gave the block these three parts.
 
 - **A starved ticket that finds a worker with capacity** goes ahead of every higher band, and ahead of an arriving request.
   Where none does, the order goes on without them.
+  Where a starved turn at an arrival leaves waiters in the order, `InProcess::run` or `Gateways::run` wakes that order off the request path.
   Its turn counts as `aged` where an ask takes it up, in the place of `turn`.
 
 - **No timer ages a ticket.**
@@ -1221,7 +1222,8 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   The pass then reads only the queue of the first ticket that does not fit.
 
 - **Where a pass runs**: where an order of two tickets or more is woken and its first ticket does not fit, and behind a filing whose part would fit and whose queue holds the order's first ticket.
-  The filing takes one look at its own part first.
+  The filing takes one look at its own part first and stays inside its own queue.
+  Where that pass empties its queue while a lower queue waits, or where a starved promotion at an arrival leaves waiters, `InProcess::run` or `Gateways::run` wakes that order off the request path.
 
 - **A ticket that passes ends as `turn`.**
   No series and no field of the wire tells a pass.
@@ -1276,12 +1278,9 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   An arrival is filed by size where no ticket in its queue stands behind it.
   A later spec that turns the word on files the queue's waiting tickets by that rule.
 
-- Under the word a new arrival's age counts from no earlier than the issue of the ticket just ahead of it in its queue.
-  So at its filing no arrival has waited longer than the ticket ahead of it.
-  A ticket's longest wait still counts from its own filing.
-
-- The wait that a ticket's end reports counts from that issue too.
-  Where the issue was raised, the wait's series reads shorter by the raise: the gap between two arrivals' clock reads.
+- For the pass's half-`timeout_ms` bound, a new arrival's ordering instant is no earlier than the ordering instant of the ticket just ahead of it in its queue.
+  So at its filing no arrival looks older to the pass than the ticket ahead of it.
+  Starvation, a ticket's longest wait and the wait a ticket's end reports all still count from the ticket's own filing.
 
 - An older leader's ticket or one whose number wrapped can join ahead of a waiting ticket in its queue.
   Neither is then filed by size.
@@ -1300,7 +1299,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 
 - At a filing the order of arrival is searched twice: for a ticket behind the new one, and for the one just ahead, whose record is looked up.
   One insert into the second order follows where none stands behind.
-  A raised issue costs one lookup and one write more.
+  A raised ordering instant costs one lookup and one write more.
 
 - A leave is one removal from the second order, and a pass takes 32 looks at the most.
 
@@ -1336,11 +1335,12 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - A starved ticket is found in the queue's order of arrival, as under every order.
   While the queue's earliest ticket waited half of `timeout_ms` or stands in no line, the ring gives no turn and that ticket goes by arrival.
 
-- The queue keeps the ring and each waiting tenant's line, beside its order of arrival.
-  A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
+- The queue keeps the ring, each waiting tenant's line and an index of lined ticket ids by band, beside its order of arrival.
+  A ticket's record keeps no tenant, though every ticket keeps an `ordered` instant alongside its issue instant for the pass's half-`timeout_ms` bound.
 
-- Its cost is one lookup of the tenant's line at a filing, and at every leave (by key or by arrival) in an order that keeps rings.
-  A filing also reads its queue's arrivals once, to see whether a ticket stands behind the new one.
+- A filing looks up the tenant's line, searches the lined-id index for the nearest lined ticket ahead and inserts its id there.
+  It also reads its queue's arrivals once to see whether a ticket stands behind the new one, and a raised ordering instant costs one lookup and one write more.
+  Every leave (by key or by arrival) in an order that keeps rings looks up the tenant's line and removes the ticket's id from the lined-id index.
 
 - A pass first looks up whether the queue's earliest ticket stands in a line.
   A pass's looks are its turns and 32 more at the most: a ticket that does not fit is looked at once.
@@ -1353,6 +1353,9 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Nor does an older leader's ticket filed ahead of a ticket in its queue.
   Such a ticket goes by its arrival, as under `fifo`.
   Behind a first ticket in a line, no ticket has waited longer.
+
+- For the pass's half-`timeout_ms` bound, a newly lined ticket's ordering instant is raised to at least that of the nearest lined ticket ahead of it in its queue.
+  Starvation, a ticket's longest wait and the wait a ticket's end reports all still count from the ticket's own filing.
 
 - Behind the turn by arrival of a ticket that held the ring back, the ring chooses again in the same turn.
 

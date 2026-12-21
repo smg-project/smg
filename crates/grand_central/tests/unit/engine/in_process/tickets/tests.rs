@@ -97,6 +97,17 @@ fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: I
     file.wake(admission, model, room, passes, lent, now);
 }
 
+fn take_wake(notify: &Notify) -> bool {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    let mut cx = Context::from_waker(Waker::noop());
+    pin!(notify.notified()).poll(&mut cx).is_ready()
+}
+
 thread_local! {
     /// A case's step, run once where this thread's request reaches the file's lock.
     static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };

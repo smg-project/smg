@@ -885,93 +885,87 @@ fn half_a_wait_is_rounded_up_to_a_whole_millisecond() {
     }
 }
 
-#[test]
-fn a_starved_promotion_schedules_an_off_request_wake_without_measuring_another_band() {
-    use std::{
-        future::Future,
-        pin::pin,
-        task::{Context, Waker},
-    };
+struct AgedRoom(Pool);
 
-    struct AgedRoom(Pool);
-
-    impl Room for AgedRoom {
-        fn holds(&self, band: i32) -> bool {
-            self.0.holds(band)
-        }
-
-        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-            if band.is_none() {
-                if self.0.booked.get() < self.0.free.get() {
-                    self.0.booked.set(self.0.booked.get() + 1);
-                    return true;
-                }
-                return false;
-            }
-            self.0.book(part, pools, band)
-        }
-
-        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
-            self.0.candidate(part, pools, band)
-        }
-
-        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
-            self.0.arrives(part, pools, band)
-        }
-
-        fn measure(&self, band: i32) -> Measure {
-            self.0.measure(band)
-        }
-
-        fn unbook(&self, part: Part, pools: u8) {
-            self.0.unbook(part, pools);
-        }
-
-        fn unstaffed(&self) -> bool {
-            self.0.unstaffed()
-        }
-
-        fn unlisted(&self) -> bool {
-            self.0.unlisted()
-        }
-
-        fn number(&self) -> u64 {
-            self.0.number()
-        }
-
-        fn waits(&self, any: bool) {
-            self.0.waits(any);
-        }
-
-        fn terms(&self) -> Terms {
-            self.0.terms()
-        }
-
-        fn entries(&self) -> &BandEntries {
-            self.0.entries()
-        }
-
-        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
-            self.0.ended(band, end, waited);
-        }
-
-        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-            self.0.put_out(part, pools, band)
-        }
-
-        fn sought(&self, band: i32) -> (bool, bool) {
-            self.0.sought(band)
-        }
-
-        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
-            self.0.took_turn(part, pools, band, carried);
-        }
-
-        fn owing(&self) -> Option<&LoadLimits> {
-            self.0.owing()
-        }
+impl Room for AgedRoom {
+    fn holds(&self, band: i32) -> bool {
+        self.0.holds(band)
     }
 
+    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        if band.is_none() {
+            if self.0.booked.get() < self.0.free.get() {
+                self.0.booked.set(self.0.booked.get() + 1);
+                return true;
+            }
+            return false;
+        }
+        self.0.book(part, pools, band)
+    }
+
+    fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.0.candidate(part, pools, band)
+    }
+
+    fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.0.arrives(part, pools, band)
+    }
+
+    fn measure(&self, band: i32) -> Measure {
+        self.0.measure(band)
+    }
+
+    fn unbook(&self, part: Part, pools: u8) {
+        self.0.unbook(part, pools);
+    }
+
+    fn unstaffed(&self) -> bool {
+        self.0.unstaffed()
+    }
+
+    fn unlisted(&self) -> bool {
+        self.0.unlisted()
+    }
+
+    fn number(&self) -> u64 {
+        self.0.number()
+    }
+
+    fn waits(&self, any: bool) {
+        self.0.waits(any);
+    }
+
+    fn terms(&self) -> Terms {
+        self.0.terms()
+    }
+
+    fn entries(&self) -> &BandEntries {
+        self.0.entries()
+    }
+
+    fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+        self.0.ended(band, end, waited);
+    }
+
+    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.0.put_out(part, pools, band)
+    }
+
+    fn sought(&self, band: i32) -> (bool, bool) {
+        self.0.sought(band)
+    }
+
+    fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+        self.0.took_turn(part, pools, band, carried);
+    }
+
+    fn owing(&self) -> Option<&LoadLimits> {
+        self.0.owing()
+    }
+}
+
+#[test]
+fn a_starved_promotion_schedules_an_off_request_wake_without_measuring_another_band() {
     struct AgedSpec(AgedRoom);
 
     impl Rooms for AgedSpec {
@@ -990,11 +984,6 @@ fn a_starved_promotion_schedules_an_off_request_wake_without_measuring_another_b
 
         fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
     }
-
-    let take_wake = |notify: &Notify| {
-        let mut cx = Context::from_waker(Waker::noop());
-        pin!(notify.notified()).poll(&mut cx).is_ready()
-    };
 
     for queue_order in [QueueOrder::FirstFit, QueueOrder::BestFit] {
         let high = BandTerms {
@@ -1098,11 +1087,191 @@ fn a_starved_promotion_schedules_an_off_request_wake_without_measuring_another_b
             "{queue_order:?}: promotion exposing work must schedule an off-request wake"
         );
 
-        tickets.reported(&spec, now + Duration::from_millis(60));
+        tickets.wake_owed(&spec, now + Duration::from_millis(60));
         assert_eq!(
             stands(&tickets, follower_2),
             Some(Wait::Now),
             "{queue_order:?}: off-request wake grants runnable follower"
         );
+    }
+}
+
+#[test]
+fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
+    struct MultiModelSpec {
+        rooms: HashMap<String, AgedRoom>,
+    }
+
+    impl Rooms for MultiModelSpec {
+        type Room<'a>
+            = &'a AgedRoom
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<&'a AgedRoom> {
+            (admission == ADMISSION)
+                .then(|| self.rooms.get(model))
+                .flatten()
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    const OTHER: &str = "model-b";
+    let make_room = |queue_timeout_ms, starvation_threshold_ms| {
+        let high = BandTerms {
+            bands: (-10, -10),
+            queue_timeout_ms,
+            starvation_threshold_ms,
+            queue_size: 512,
+            queue_order: QueueOrder::BestFit,
+            limit_percent: 100,
+        };
+        let low = BandTerms {
+            queue_size: 512,
+            ..entry((-100, -100))
+        };
+        AgedRoom(Pool {
+            entries: BandEntries::of([high, low]),
+            largest: Cell::new(0),
+            terms: Terms {
+                queue_size: 512,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        })
+    };
+
+    let mut rooms = HashMap::new();
+    rooms.insert(MODEL.to_owned(), make_room(100, 60));
+    rooms.insert(OTHER.to_owned(), make_room(1000, 0));
+    for idx in 0..=OWED_ORDERS_CAP {
+        rooms.insert(format!("model-cap-{idx}"), make_room(100, 60));
+    }
+    let spec = MultiModelSpec { rooms };
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let wake_orders = tickets.orders_wake();
+    let ask_for = |model: &'static str, band: i32, tokens: u32, seed: u64| Asked {
+        model,
+        part: Part {
+            tokens,
+            uncached: 0,
+        },
+        ..asked(band, seed)
+    };
+
+    // Queue an unrelated best-fit model with room available for its follower.
+    let other_room = spec.rooms.get(OTHER).unwrap();
+    let _other_head = held(tickets.admit(&ask_for(OTHER, -10, 8, 1), other_room, &spec, now));
+    let other_follower = held(tickets.admit(
+        &ask_for(OTHER, -10, 2, 2),
+        other_room,
+        &spec,
+        now + Duration::from_millis(10),
+    ));
+    other_room.0.free.set(2);
+    other_room.0.largest.set(5);
+    other_room.0.measures.set(0);
+
+    // Promote a starved head on MODEL; only MODEL should be scanned on wake_owed.
+    let model_room = spec.rooms.get(MODEL).unwrap();
+    let head = held(tickets.admit(&ask_for(MODEL, -10, 8, 3), model_room, &spec, now));
+    let follower = held(tickets.admit(
+        &ask_for(MODEL, -10, 2, 4),
+        model_room,
+        &spec,
+        now + Duration::from_millis(40),
+    ));
+    model_room.0.free.set(2);
+    model_room.0.largest.set(5);
+    model_room.0.measures.set(0);
+
+    let _promoted_by = held(tickets.admit(
+        &ask_for(MODEL, -100, 2, 5),
+        model_room,
+        &spec,
+        now + Duration::from_millis(60),
+    ));
+    assert_eq!(stands(&tickets, head), Some(Wait::Now));
+    assert_eq!(stands(&tickets, follower), None);
+    assert!(take_wake(&wake_orders));
+
+    tickets.wake_owed(&spec, now + Duration::from_millis(60));
+    assert_eq!(
+        stands(&tickets, follower),
+        Some(Wait::Now),
+        "owed model's follower wakes on deferred wake"
+    );
+    assert_eq!(
+        other_room.0.measures.get(),
+        0,
+        "unrelated model's best-fit queue must not be measured by another model's deferred wake"
+    );
+    assert_eq!(
+        stands(&tickets, other_follower),
+        None,
+        "unrelated model's queue must remain untouched by another model's deferred wake"
+    );
+
+    // A second wake_owed with nothing owed must also leave the unrelated model untouched.
+    tickets.wake_owed(&spec, now + Duration::from_millis(60));
+    assert_eq!(other_room.0.measures.get(), 0);
+    assert_eq!(stands(&tickets, other_follower), None);
+
+    // Exceeding OWED_ORDERS_CAP distinct models falls back to scanning all held orders.
+    let mut cap_followers = Vec::new();
+    let mut seed = 100_u64;
+    for idx in 0..=OWED_ORDERS_CAP {
+        let name = format!("model-cap-{idx}");
+        let room = spec.rooms.get(&name).unwrap();
+        let make_ask = |band: i32, tokens: u32, s: u64| Asked {
+            model: &name,
+            part: Part {
+                tokens,
+                uncached: 0,
+            },
+            ..asked(band, s)
+        };
+        let _h = held(tickets.admit(&make_ask(-10, 8, seed), room, &spec, now));
+        let f = held(tickets.admit(
+            &make_ask(-10, 2, seed + 1),
+            room,
+            &spec,
+            now + Duration::from_millis(40),
+        ));
+        room.0.free.set(2);
+        room.0.largest.set(5);
+        let _p = held(tickets.admit(
+            &make_ask(-100, 2, seed + 2),
+            room,
+            &spec,
+            now + Duration::from_millis(60),
+        ));
+        cap_followers.push(f);
+        seed += 3;
+    }
+    assert!(take_wake(&wake_orders));
+    assert_eq!(
+        other_room.0.measures.get(),
+        0,
+        "cap overflow has not scanned unrelated model yet"
+    );
+
+    tickets.wake_owed(&spec, now + Duration::from_millis(60));
+    assert!(
+        other_room.0.measures.get() > 0,
+        "overflowing OWED_ORDERS_CAP falls back to full scan"
+    );
+    assert_eq!(
+        stands(&tickets, other_follower),
+        Some(Wait::Now),
+        "fallback full scan wakes unrelated model too"
+    );
+    for f in [cap_followers[0], *cap_followers.last().unwrap()] {
+        assert_eq!(stands(&tickets, f), Some(Wait::Now));
     }
 }
