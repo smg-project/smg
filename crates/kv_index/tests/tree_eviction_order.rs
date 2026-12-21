@@ -1169,11 +1169,12 @@ fn string_tree_evict_by_tenant_retains_entries_within_partial_budget() {
     let tree = Tree::new();
     tree.insert_text("aaaa", "t1");
     tree.insert_text("bbbb", "t1");
+    tree.insert_text("cccc", "t1");
 
     let t1: TenantId = Arc::from("t1");
     let full = tree.tenant_char_size(&t1);
-    assert!(full > 0 && full.is_multiple_of(2));
-    let one = full / 2;
+    assert!(full > 0 && full.is_multiple_of(3));
+    let one = full / 3;
 
     tree.evict_by_tenant(&t1, one);
     assert_eq!(tree.tenant_char_size(&t1), one);
@@ -1182,47 +1183,48 @@ fn string_tree_evict_by_tenant_retains_entries_within_partial_budget() {
         tree.get_used_size_per_tenant().get("t1").copied(),
         Some(one)
     );
-    assert_eq!(tree.prefix_match_tenant("bbbb", "t1"), "bbbb");
     assert_eq!(tree.prefix_match_tenant("aaaa", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("bbbb", "t1"), "");
+    assert_eq!(tree.prefix_match_tenant("cccc", "t1"), "cccc");
 
     <Tree as RadixTree>::evict(&tree, &t1, one);
     assert_eq!(tree.tenant_char_size(&t1), one);
-    assert_eq!(tree.prefix_match_tenant("bbbb", "t1"), "bbbb");
+    assert_eq!(tree.prefix_match_tenant("cccc", "t1"), "cccc");
 
-    let three_leaf_tree = Tree::new();
-    three_leaf_tree.insert_text("zzzz", "t1");
-    three_leaf_tree.insert_text("cccc", "t2");
-    three_leaf_tree.insert_text("dddd", "t2");
-    three_leaf_tree.insert_text("eeee", "t2");
+    let two_tenant_tree = Tree::new();
+    two_tenant_tree.insert_text("zzzz", "t1");
+    two_tenant_tree.insert_text("cccc", "t2");
+    two_tenant_tree.insert_text("dddd", "t2");
+    two_tenant_tree.insert_text("eeee", "t2");
 
     let t2: TenantId = Arc::from("t2");
-    let total = three_leaf_tree.tenant_char_size(&t2);
+    let total = two_tenant_tree.tenant_char_size(&t2);
     assert!(total > 0 && total.is_multiple_of(3));
     let unit = total / 3;
-    assert_eq!(three_leaf_tree.tenant_size(&t1), unit);
+    assert_eq!(two_tenant_tree.tenant_size(&t1), unit);
 
-    <Tree as RadixTree>::evict(&three_leaf_tree, &t2, 2 * unit);
-    assert_eq!(three_leaf_tree.tenant_size(&t1), unit);
-    assert_eq!(three_leaf_tree.tenant_char_size(&t2), 2 * unit);
-    assert_eq!(three_leaf_tree.total_char_size(), 3 * unit);
+    <Tree as RadixTree>::evict(&two_tenant_tree, &t2, 2 * unit);
+    assert_eq!(two_tenant_tree.tenant_size(&t1), unit);
+    assert_eq!(two_tenant_tree.tenant_char_size(&t2), 2 * unit);
+    assert_eq!(two_tenant_tree.total_char_size(), 3 * unit);
     assert_eq!(
-        three_leaf_tree
+        two_tenant_tree
             .get_used_size_per_tenant()
             .get("t1")
             .copied(),
         Some(unit),
     );
     assert_eq!(
-        three_leaf_tree
+        two_tenant_tree
             .get_used_size_per_tenant()
             .get("t2")
             .copied(),
         Some(2 * unit),
     );
-    assert_eq!(three_leaf_tree.prefix_match_tenant("zzzz", "t1"), "zzzz");
-    assert_eq!(three_leaf_tree.prefix_match_tenant("cccc", "t2"), "");
-    assert_eq!(three_leaf_tree.prefix_match_tenant("dddd", "t2"), "dddd");
-    assert_eq!(three_leaf_tree.prefix_match_tenant("eeee", "t2"), "eeee");
+    assert_eq!(two_tenant_tree.prefix_match_tenant("zzzz", "t1"), "zzzz");
+    assert_eq!(two_tenant_tree.prefix_match_tenant("cccc", "t2"), "");
+    assert_eq!(two_tenant_tree.prefix_match_tenant("dddd", "t2"), "dddd");
+    assert_eq!(two_tenant_tree.prefix_match_tenant("eeee", "t2"), "eeee");
 }
 
 #[test]
@@ -1327,6 +1329,8 @@ fn string_tree_from_snapshot_skips_empty_edge_leaf_and_keeps_following_siblings(
     let w1: TenantId = Arc::from("w1");
     let w2: TenantId = Arc::from("w2");
     assert_eq!(restored.tenant_char_size(&ghost), 0);
+    assert!(!restored.get_tenant_char_count().contains_key("ghost"));
+    assert!(!restored.get_used_size_per_tenant().contains_key("ghost"));
     assert_eq!(restored.tenant_char_size(&w1), clean.tenant_char_size(&w1));
     assert_eq!(restored.tenant_char_size(&w2), clean.tenant_char_size(&w2));
     assert_eq!(restored.total_char_size(), clean.total_char_size());
