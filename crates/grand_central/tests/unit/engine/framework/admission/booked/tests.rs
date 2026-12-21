@@ -206,3 +206,16 @@ pub(crate) fn before_put(step: impl FnOnce() + 'static) {
 pub(crate) fn before_sent(step: impl FnOnce() + 'static) {
     BEFORE_SENT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }
+
+#[cfg(feature = "controller")]
+impl Admitted {
+    pub(crate) fn out_was_put_out(&self, lease: u64) -> bool {
+        use super::{Key, OfLease};
+
+        let standing = self.bookings.of(Key::Lease(lease)).lock();
+        matches!(
+            standing.outs.get(&lease),
+            Some(OfLease::Listed { listed, .. }) if listed.was_put_out()
+        )
+    }
+}
