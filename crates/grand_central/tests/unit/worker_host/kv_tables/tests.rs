@@ -19,6 +19,7 @@ use crate::{
 };
 
 mod concurrent_recovery;
+mod hybrid_and_namespaces;
 mod memory_reclaim;
 mod new_life;
 mod reference;
