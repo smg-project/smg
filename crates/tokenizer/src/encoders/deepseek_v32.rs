@@ -18,8 +18,8 @@ use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
         drop_thinking_would_change, find_last_user_index, push_response_format, text, to_json,
-        tool_schemas, PromptScratchHold, Turn, ASSISTANT, ASSISTANT_SP_TOKEN, BOS, DSML, EOS,
-        THINKING_END, THINKING_START, USER, USER_SP_TOKEN,
+        tool_schemas, tools_from_openai_format, PromptScratchHold, Turn, ASSISTANT,
+        ASSISTANT_SP_TOKEN, BOS, DSML, EOS, THINKING_END, THINKING_START, USER, USER_SP_TOKEN,
     },
     marks::{self, PromptSink, SpanPrompt},
     RendererProfile,
@@ -580,9 +580,11 @@ pub fn encode_messages(
 }
 
 /// Shared V3.2 rendering core: strips request marks, applies `drop_thinking`,
+/// attaches borrowed `request_tools` to the leading system turn without cloning,
 /// and emits text and control tokens into `S`.
 fn render_into<S: PromptSink>(
     messages: &[Value],
+    request_tools: Option<&[Value]>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     make_sink: impl FnOnce(&[Value]) -> S,
@@ -592,6 +594,7 @@ fn render_into<S: PromptSink>(
     // to its template path, which this encoder never takes), so the vendor
     // encoding's developer branch renders it: a user turn under a heading.
     const KEPT: &[&str] = &["user", "system", "tool"];
+    let request_tools = request_tools.filter(|tools| !tools.is_empty());
     let clean = marks::without_marks(messages);
     let owned_dropped;
     let mut orig_indices = None;
@@ -629,6 +632,47 @@ fn render_into<S: PromptSink>(
     // Read behind the drop, which can move the last user turn.
     let last_user_idx = find_last_user_index(full_messages);
     let mut idx = 0;
+    let mut synthetic_leading_system = false;
+    // Checked only when tools exist and on raw messages so tool-less renders pay
+    // zero cost and a marked `"system"` role still gets a synthetic leading turn.
+    if let Some(request_tools) = request_tools {
+        let first_is_system = messages
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("system");
+        let clean_tools = marks::without_marks(request_tools);
+        let converted = tools_from_openai_format(&clean_tools);
+        let carried = (!converted.is_empty()).then_some(converted.as_slice());
+        if !first_is_system {
+            synthetic_leading_system = true;
+            if let Some(tools) = carried {
+                push_tools_and_response_format(prompt, Some(tools), None);
+            }
+        } else if orig_indices.as_ref().is_none_or(|m| m.first() == Some(&0)) {
+            if let Some(first) = full_messages.first() {
+                match text(first, "role") {
+                    "system" => {
+                        let turn = Turn::read(0, full_messages)?;
+                        prompt.push_str(turn.content);
+                        push_tools_and_response_format(prompt, carried, turn.response_format);
+                        idx = 1;
+                    }
+                    // A raw `"system"` role shadowed by a colliding marked `"developer"` key.
+                    "developer" => {
+                        let mut turn = Turn::read(0, full_messages)?;
+                        turn.tools = (!converted.is_empty()).then_some(converted);
+                        let opens_thinking =
+                            equals_last_user(0, last_user_idx) && thinking_mode.is_thinking();
+                        render_developer(prompt, &turn, opens_thinking).map_err(remap_err)?;
+                        idx = 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     while idx < full_messages.len() {
         if text(&full_messages[idx], "role") == "tool" {
             let run_end = idx
@@ -637,7 +681,14 @@ fn render_into<S: PromptSink>(
                     .take_while(|m| text(m, "role") == "tool")
                     .count();
             let run_len = run_end - idx;
-            let call_count = tool_run_call_count(idx, full_messages).map_err(remap_err)?;
+            let call_count = if idx == 0 && synthetic_leading_system {
+                return Err(remap_err(DsEncodingError::InvalidToolMessages {
+                    index: 0,
+                    context: "tool result follows a system message, not an assistant turn with tool_calls".to_string(),
+                }));
+            } else {
+                tool_run_call_count(idx, full_messages).map_err(remap_err)?
+            };
             if run_len > call_count {
                 return Err(DsEncodingError::NoToolCalls);
             }
@@ -715,12 +766,29 @@ pub(crate) fn render_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<PromptScratchHold, DsEncodingError> {
+    render_messages_with_tools(messages, None, thinking_mode, params)
+}
+
+/// [`render_messages`] with request-level `tools` applied to a leading system turn
+/// without cloning `messages` or `tools`.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the same signature as `encode_messages`"
+)]
+pub(crate) fn render_messages_with_tools(
+    messages: &[Value],
+    request_tools: Option<&[Value]>,
+    thinking_mode: ThinkingMode,
+    params: &EncodeParams,
+) -> Result<PromptScratchHold, DsEncodingError> {
     let mut scratch = PromptScratchHold::take();
-    render_into(messages, thinking_mode, *params, |_| scratch.buf())?;
+    render_into(messages, request_tools, thinking_mode, *params, |_| {
+        scratch.buf()
+    })?;
     Ok(scratch)
 }
 
-/// Direct-span counterpart of [`render_messages`]: emits plain prompt text,
+/// Direct-span counterpart of [`render_messages_with_tools`]: emits plain prompt text,
 /// control-token byte ranges, and whether the rendered final turn was an
 /// assistant message, in one pass without `marks::flatten`.
 #[expect(
@@ -729,6 +797,7 @@ pub(crate) fn render_messages(
 )]
 pub(crate) fn render_spans(
     messages: &[Value],
+    request_tools: Option<&[Value]>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
     prefix_reserve: usize,
@@ -736,7 +805,7 @@ pub(crate) fn render_spans(
     #[cfg(test)]
     tests::V32_SPAN_CALLS.with(|c| c.set(c.get() + 1));
     let mut last_is_assistant = false;
-    let spans = render_into(messages, thinking_mode, *params, |full| {
+    let spans = render_into(messages, request_tools, thinking_mode, *params, |full| {
         last_is_assistant = full.last().is_some_and(|m| text(m, "role") == "assistant");
         let (bytes, ctrls) = base_span_capacity(full, params.add_default_bos_token, prefix_reserve);
         SpanPrompt::with_capacity(bytes, ctrls)
@@ -810,7 +879,7 @@ pub(crate) mod tests {
         let direct_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
         let flatten_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
         let (spans, last_is_assistant) =
-            render_spans(msgs, mode, &params, prefix_reserve).expect(label);
+            render_spans(msgs, None, mode, &params, prefix_reserve).expect(label);
         assert_eq!(
             last_is_assistant,
             marks::without_marks(msgs)
@@ -979,8 +1048,14 @@ pub(crate) mod tests {
     #[test]
     fn render_spans_reserves_prefix_capacity_without_realloc() {
         let msgs = [user("Hello")];
-        let (mut spans, _) =
-            render_spans(&msgs, ThinkingMode::Chat, &EncodeParams::default(), 32).unwrap();
+        let (mut spans, _) = render_spans(
+            &msgs,
+            None,
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+            32,
+        )
+        .unwrap();
         let rendered_len = spans.text().len();
         let ptr_before = spans.text().as_ptr();
         let cap_before = spans.text_capacity();
@@ -1007,7 +1082,7 @@ pub(crate) mod tests {
             + ASSISTANT_SP_TOKEN.len()
             + THINKING_END_TOKEN.len();
         assert_eq!(base_span_capacity(&msgs, true, 0), (expected_len, 4));
-        let (spans, _) = render_spans(&msgs, ThinkingMode::Chat, &default_p, 0).unwrap();
+        let (spans, _) = render_spans(&msgs, None, ThinkingMode::Chat, &default_p, 0).unwrap();
         let text = spans.into_text();
         assert_eq!(text.len(), expected_len);
 

@@ -4821,27 +4821,26 @@ fn apply_deepseek_v32_spans(
     params: &ChatTemplateParams,
     prefix_reserve: usize,
 ) -> Result<(marks::SpanPrompt, bool)> {
-    // A developer message reaches the encoder as written, as the engine's
-    // renderer hands it to its tokenizer wrapper (no developer-to-system
-    // rewrite on this path): the encoder renders it as a user turn under a
-    // heading. The request's tools ride on the system message the wrapper
-    // step attaches them to.
-    // No response format: DeepSeek's API, whose prompt the format follows,
-    // does not serve V3.2.
-    let owned = inject_tools_and_response_format(messages, params.tools, None);
-    let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
-    let prepended = msgs.len().saturating_sub(messages.len());
+    // Request tools ride on the leading system turn inside `render_spans`
+    // without cloning `messages` or `tools`; V3.2 renders no request `response_format`.
+    let request_tools = params.tools.filter(|tools| !tools.is_empty());
     let thinking_mode = derive_thinking_mode(params);
     let encode_params = deepseek_v32::EncodeParams {
         add_default_bos_token: true,
-        drop_thinking: resolve_drop_thinking(msgs),
+        drop_thinking: request_tools.is_none() && resolve_drop_thinking(messages),
     };
-    let rendered = deepseek_v32::render_spans(msgs, thinking_mode, &encode_params, prefix_reserve);
-    rendered.map_err(|e| match e {
+    deepseek_v32::render_spans(
+        messages,
+        request_tools,
+        thinking_mode,
+        &encode_params,
+        prefix_reserve,
+    )
+    .map_err(|e| match e {
         deepseek_v32::DsEncodingError::InvalidToolMessages { index, context } => {
             Error::new(crate::chat_template::IndexedMessageError {
                 prefix: "DeepSeek V3.2 encode failed",
-                index: index.saturating_sub(prepended),
+                index,
                 context,
             })
         }
