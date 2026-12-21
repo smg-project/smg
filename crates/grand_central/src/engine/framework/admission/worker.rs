@@ -5,7 +5,7 @@ use std::{
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
-            Ordering::{Acquire, Relaxed, SeqCst},
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc,
     },
@@ -41,12 +41,7 @@ pub(crate) struct Verdicts<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct RequestVerdicts<'a> {
-    inner: Verdicts<'a>,
-    request_pools: u8,
-    prompt_tokens: u32,
-    max_output_tokens: u32,
-}
+pub(crate) struct RequestVerdicts<'a>(Verdicts<'a>, u32, u32);
 
 #[derive(Debug)]
 pub(crate) enum WorkerVerdicts<'a> {
@@ -58,8 +53,8 @@ impl WorkerVerdicts<'_> {
     #[inline(always)]
     pub(crate) fn as_dyn(&self) -> &dyn WorkerVerdict {
         match self {
-            Self::Plain(verdicts) => verdicts,
-            Self::Sized(verdicts) => verdicts,
+            Self::Plain(v) => v,
+            Self::Sized(v) => v,
         }
     }
 }
@@ -72,39 +67,8 @@ impl<'a> Verdicts<'a> {
 
     #[cold]
     #[inline(never)]
-    pub(crate) const fn for_request(
-        self,
-        request_pools: u8,
-        prompt_tokens: u32,
-        max_output_tokens: u32,
-    ) -> RequestVerdicts<'a> {
-        RequestVerdicts {
-            inner: self,
-            request_pools,
-            prompt_tokens,
-            max_output_tokens,
-        }
-    }
-}
-
-impl RequestVerdicts<'_> {
-    fn over_for_request(&self, member: &Since, pool: usize, word: u64) -> bool {
-        let entries = &self.inner.limits.hold.entries;
-        let unreported = word & UNREPORTED != 0;
-        let asked = (self.prompt_tokens, self.max_output_tokens);
-        for (rule, stated) in self.inner.limits.readings(&member.load) {
-            if rule.pool != pool
-                || !rule.reads_request()
-                || self.inner.limits.counts_nothing(rule)
-                || (unreported && rule.reads_report())
-            {
-                continue;
-            }
-            if !rule.room_for(entries, self.inner.level, &member.load, stated, asked) {
-                return true;
-            }
-        }
-        false
+    pub(crate) const fn for_request(self, prompt: u32, output: u32) -> RequestVerdicts<'a> {
+        RequestVerdicts(self, prompt, output)
     }
 }
 
@@ -170,17 +134,14 @@ impl Held {
     }
 }
 
-const fn pool_of_role(role: Role) -> usize {
-    match role {
-        Role::Single | Role::Prefill => 0,
-        Role::Decode => 1,
-        Role::Encode => LoadLimits::ENCODERS,
-    }
-}
-
-impl WorkerVerdict for Verdicts<'_> {
-    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        let pool = pool_of_role(role);
+impl Verdicts<'_> {
+    #[inline(always)]
+    fn standing(&self, role: Role, key: (WorkerId, u16)) -> Option<Result<(&Since, usize), ()>> {
+        let pool = match role {
+            Role::Single | Role::Prefill => 0,
+            Role::Decode => 1,
+            Role::Encode => LoadLimits::ENCODERS,
+        };
         if self.pools & (1 << pool) == 0 {
             return None;
         }
@@ -189,40 +150,40 @@ impl WorkerVerdict for Verdicts<'_> {
             return None;
         }
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
-            return Some(true);
+            return Some(Err(()));
         }
         let mut word = member.load.over.load(SeqCst) & !NOT_READY;
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
-        Some(!has_room(word, self.level))
+        Some(
+            has_room(word, self.level)
+                .then_some((&**member, pool))
+                .ok_or(()),
+        )
+    }
+}
+
+impl WorkerVerdict for Verdicts<'_> {
+    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
+        self.standing(role, key).map(|s| s.is_err())
     }
 }
 
 impl WorkerVerdict for RequestVerdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        let pool = pool_of_role(role);
-        if self.inner.pools & (1 << pool) == 0 {
-            return None;
-        }
-        let member = member_among(&self.inner.senders, self.inner.limits, pool, key)?;
-        if member.memberships(key) == 0 {
-            return None;
-        }
-        if self.inner.shut && self.inner.limits.queue_pools & (1 << pool) != 0 {
+        let Ok((member, pool)) = self.0.standing(role, key)? else {
             return Some(true);
-        }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
-        if word & UNREPORTED != 0 {
-            word &= !self.inner.limits.report_rules;
-        }
-        if !has_room(word, self.inner.level) {
-            return Some(true);
-        }
-        if self.request_pools & (1 << pool) != 0 {
-            return Some(self.over_for_request(member, pool, word));
-        }
-        Some(false)
+        };
+        let lim = self.0.limits;
+        Some(
+            lim.request_pools & (1 << pool) != 0
+                && lim.readings(&member.load).any(|(rule, st)| {
+                    rule.pool == pool
+                        && !lim.counts_nothing(rule)
+                        && !rule.room_for(self.0.level, st, (self.1, self.2))
+                }),
+        )
     }
 }
 
@@ -301,6 +262,12 @@ impl Stated {
     pub(super) fn reported(&self) -> f64 {
         f64::from_bits(self.reported.load(SeqCst))
     }
+
+    #[inline(always)]
+    pub(super) fn room(&self, level: usize) -> f64 {
+        let slot = self.room.as_deref().and_then(|r| r.get(level));
+        slot.map_or(f64::INFINITY, |r| f64::from_bits(r.load(Acquire)))
+    }
 }
 
 impl LoadLimits {
@@ -353,11 +320,24 @@ impl LoadLimits {
     }
 
     #[inline(always)]
-    fn own_sides(&self, mark: f64, held: (f64, f64), added: f64) -> (f64, f64, f64) {
+    pub(super) fn own_sides(&self, mark: f64, held: (f64, f64), added: f64) -> (f64, f64, f64) {
         if mark.is_infinite() || (added == 0.0 && held.1 == 0.0) {
             (held.0, mark, 0.0)
         } else {
             self.sides(mark, held, added)
+        }
+    }
+
+    pub(super) fn room_of(&self, mark: f64, held: (f64, f64), added: f64) -> f64 {
+        if mark.is_infinite() {
+            return f64::INFINITY;
+        }
+        let (load, bound, _) = self.own_sides(mark, held, added);
+        let w = self.report_weight(held, added);
+        if w > 0.0 {
+            (bound * UNDER_SLACK - load) / w
+        } else {
+            (if reaches(load, bound, 0.0) { -1.0 } else { 1.0 }) * f64::INFINITY
         }
     }
 
@@ -685,7 +665,58 @@ impl Since {
                 return self.stabilize(false);
             }
         }
+        if self.load.room_lock.is_some() {
+            self.publish_request_room();
+        }
         false
+    }
+
+    pub(super) fn store_rooms(&self, rooms: &[[f64; BandEntries::LEVELS]; super::put_out::RULES]) {
+        for ((rule, stated), src) in self.load_limits.readings(&self.load).zip(rooms) {
+            if let (true, Some(dst)) = (rule.pool == self.pool, stated.room.as_deref()) {
+                dst.iter()
+                    .zip(src)
+                    .for_each(|(s, v)| s.store(v.to_bits(), Release));
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn publish_request_room(&self) {
+        let Some(lock) = self.load.room_lock.as_deref() else {
+            return;
+        };
+        let _guard = lock.lock();
+        let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
+        let levels = entries.levels();
+        loop {
+            let turn = self.load.restating.load(SeqCst);
+            if turn & 1 != 0 {
+                if self.load.leave_to_restate(turn) {
+                    return;
+                }
+                continue;
+            }
+            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            for ((rule, stated), row) in limits.readings(&self.load).zip(&mut rooms) {
+                let (held, cap) = stated.read();
+                let skip = rule.pool != self.pool || stated.room.is_none() || cap.is_infinite();
+                if skip || limits.counts_nothing(rule) {
+                    continue;
+                }
+                let mut live = (held, 0.0);
+                if rule.reads_sends() {
+                    live = rule.live(&self.load, turn, held, stated);
+                }
+                for (lvl, slot) in row[..levels].iter_mut().enumerate() {
+                    *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
+                }
+            }
+            if self.load.restating.load(SeqCst) == turn {
+                return self.store_rooms(&rooms);
+            }
+        }
     }
 
     pub(super) fn has_sends(&self) -> bool {
@@ -807,6 +838,9 @@ impl Since {
                 break;
             }
         }
+        if self.load.room_lock.is_some() {
+            self.publish_request_room();
+        }
         let flushed = pending.flush();
         if flushed || net_cleared != 0 {
             self.load_limits.latched();
@@ -873,6 +907,7 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 if notify_resized {
+                    self.publish_request_room();
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {

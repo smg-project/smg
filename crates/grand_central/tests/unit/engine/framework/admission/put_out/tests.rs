@@ -27,6 +27,7 @@ fn list() -> Box<List> {
 const PART: Part = Part {
     tokens: 10,
     uncached: 0,
+    output: 0,
 };
 
 impl List {
@@ -205,6 +206,7 @@ fn a_queue_with_a_ceiling_of_its_own_keeps_its_class() {
     let large = Part {
         tokens: 40,
         uncached: 0,
+        output: 0,
     };
     let only = list
         .list(large, 1, -50, Carried::default())
@@ -265,6 +267,7 @@ fn a_request_whose_part_does_not_serve_stays() {
     let large = Part {
         tokens: 30,
         uncached: 0,
+        output: 0,
     };
     let large = list.list(large, 1, 50, Carried::default()).expect("listed");
     let out = list
@@ -544,6 +547,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
         Part {
             tokens: 105,
             uncached: 0,
+            output: 0,
         },
     );
     workers[0].set_status(WorkerStatus::NotReady);
@@ -556,6 +560,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
                 Part {
                     tokens: 90,
                     uncached: 0,
+                    output: 0,
                 },
                 DECODES,
                 -50,
@@ -615,6 +620,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
                 Part {
                     tokens: 20,
                     uncached: 0,
+                    output: 0,
                 },
                 DECODES,
                 -50,

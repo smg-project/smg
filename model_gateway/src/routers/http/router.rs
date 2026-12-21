@@ -10211,6 +10211,118 @@ mod tests {
         assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
     }
 
+    #[tokio::test]
+    async fn output_only_load_limit_enforces_max_tokens_on_streamable_http_request_without_retries()
+    {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        let (url, count) = fixed_status_upstream(&["/v1/chat/completions"], StatusCode::OK).await;
+        let worker = BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build();
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let mut router =
+            streaming_router_with_registry(Arc::new(policies), 1024 * 1024, vec![worker]);
+        router.retry_config.max_retries = 1;
+
+        let doc: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "default": {
+                    "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": {
+                "cap": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "sent.requests" },
+                                { "name": "request.max_output_tokens" }
+                            ]
+                        }]
+                    }
+                }
+            },
+            "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "cap" }]
+        }))
+        .expect("valid output-only spec");
+        engine_on(
+            &router.policy_registry,
+            AppliedSpec::validate(&doc).expect("valid"),
+        );
+
+        let plain_headers = headers_with_content_length(Some("64"));
+        let mut hinted_headers = plain_headers.clone();
+        hinted_headers.insert("x-smg-routing-tokens", HeaderValue::from_static("1,2,3"));
+        assert_eq!(
+            router.request_body_path(&plain_headers, false),
+            BodyPath::Buffer(REASON_POLICY_NEEDS_TEXT)
+        );
+        assert_eq!(
+            router.request_body_path(&hinted_headers, false),
+            BodyPath::Buffer(REASON_POLICY_NEEDS_TEXT)
+        );
+
+        let body =
+            r#"{"model":"mock","messages":[{"role":"user","content":"hi"}],"max_tokens":1000}"#;
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for with_hint in [false, true] {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .header(CONTENT_LENGTH, body.len());
+            if with_hint {
+                req = req.header("x-smg-routing-tokens", HeaderValue::from_static("1,2,3"));
+            }
+            let req = req.body(Body::from(body)).unwrap();
+            let Err(handed_back) = router
+                .route_streaming_request(req, "/v1/chat/completions", false)
+                .await
+            else {
+                panic!("with_hint={with_hint}: output-only load limit must not stream body unread");
+            };
+            let (parts, raw) = handed_back.into_parts();
+            let bytes = to_bytes(raw, usize::MAX).await.unwrap();
+            let typed: ChatCompletionRequest =
+                serde_json::from_slice(&bytes).expect("valid chat request");
+            let resp = router
+                .route_chat(
+                    Some(&parts.headers),
+                    &tenant,
+                    Arc::new(typed),
+                    UNKNOWN_MODEL_ID,
+                )
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "with_hint={with_hint}: oversized max_tokens must shed 503"
+            );
+        }
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 0);
+
+        let small: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "mock",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 100
+        }))
+        .unwrap();
+        let resp = router
+            .route_chat(None, &tenant, Arc::new(small), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 1);
+    }
+
     pub(super) async fn two_counting_workers(
         model: Option<&str>,
     ) -> (Vec<BasicWorker>, Vec<Arc<AtomicUsize>>) {

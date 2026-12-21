@@ -16,6 +16,20 @@ script:
       report_read: { worker: a, running: 5, waiting: 0 }
   - until:
       report_read: { worker: b, running: 0, waiting: 3 }
+  # Prime the admission so both workers are counted before asserting per-request verdicts (#11676).
+  - send:
+      as: prime
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: token_room }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: token_room }
+        is: 0.25
   - send:
       as: short
       body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
@@ -29,6 +43,10 @@ script:
       body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
 
 expect:
+  - answers:
+      of: prime
+      status: 200
+      worker: { a: 1 }
   - answers:
       of: short
       status: 200
@@ -51,8 +69,8 @@ expect:
       of: short-after
       status: 200
       worker: { a: 1 }
-  - received: { a: 2, b: 2 }
+  - received: { a: 3, b: 2 }
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
-      is: 5
+      is: 6

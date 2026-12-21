@@ -128,11 +128,11 @@ pub(super) fn admitted_of(
                     continue;
                 }
                 if written == AdmissionLoadLimit::REQUEST_PROMPT_TOKENS {
-                    request_terms.prompt_tokens = multiplier;
+                    request_terms.prompt = multiplier;
                     continue;
                 }
                 if written == AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS {
-                    request_terms.max_output_tokens = multiplier;
+                    request_terms.output = multiplier;
                     continue;
                 }
                 let at = At::new(format!("{}.metrics[{place}]", at.0));

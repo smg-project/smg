@@ -89,6 +89,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         let victim = Part {
             tokens: 4096,
             uncached: filed,
+            output: 0,
         };
         assert!(room.pick(1, 0, victim), "the victim");
         let listed = admitted.list_placed(
@@ -101,6 +102,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         let sent = Part {
             tokens: 4096,
             uncached: 0,
+            output: 0,
         };
         let moved = admitted.sent_booked(
             (0, Key::Seed(1)),
@@ -113,6 +115,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         let other = Part {
             tokens: rest,
             uncached: rest,
+            output: 0,
         };
         assert!(room.pick(2, 0, other), "the rest");
         assert_eq!(room.first().0, 8192.0, "full");
@@ -153,6 +156,7 @@ fn a_look_inside_a_restate_reads_the_send_it_moves() {
     let victim = Part {
         tokens: 2,
         uncached: 0,
+        output: 0,
     };
     let target = Target {
         id: room.ids[0],
@@ -190,6 +194,7 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
     let large = Part {
         tokens: 1 << 30,
         uncached: 0,
+        output: 0,
     };
     let target = Target {
         id: room.ids[0],
@@ -236,6 +241,7 @@ fn the_second_look_reads_the_decodes_credit_after_its_send() {
     let estimate = Part {
         tokens: 6,
         uncached: 0,
+        output: 0,
     };
     let listed = room
         .admitted
@@ -290,6 +296,7 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
         let pair = Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         };
         let listed = admitted.list_placed(
             load_limits,
@@ -371,6 +378,7 @@ impl Paired {
         let pair = Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         };
         let pools = FIRST | DECODES;
         let limits = &room.load_limits;
@@ -397,6 +405,7 @@ impl Paired {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         self.room.load_limits.put_out(0, Some((part, pools)))
     }

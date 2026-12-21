@@ -174,6 +174,7 @@ fn a_panicking_dispatch_completes_its_transfer_and_keeps_the_crossing() {
     let of = |tokens| Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     assert!(room.pick(1, 0, of(4)));
     assert!(!room.overloaded(0), "four tokens of ten");

@@ -297,11 +297,9 @@ impl<'d> Loaded<'_, 'd> {
             && !limits.open();
         let verdicts = admitted.verdicts(limits, band).shut(shut);
         Some(if limits.reads_request() {
-            WorkerVerdicts::Sized(verdicts.for_request(
-                limits.request_pools(),
-                facts.prompt_size(),
-                facts.max_output_tokens,
-            ))
+            WorkerVerdicts::Sized(
+                verdicts.for_request(facts.prompt_size(), facts.max_output_tokens),
+            )
         } else {
             WorkerVerdicts::Plain(verdicts)
         })

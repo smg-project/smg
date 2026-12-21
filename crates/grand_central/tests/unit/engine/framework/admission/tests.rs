@@ -247,6 +247,7 @@ impl Room {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         self.admitted.sent(self.ids[worker], 0, part);
     }
@@ -266,6 +267,7 @@ impl Room {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         self.admitted.sent(self.ids[worker], 0, part);
     }
@@ -635,6 +637,7 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
             let part = Part {
                 tokens,
                 uncached: 0,
+                output: 0,
             };
             let answer = match way {
                 0 => {
@@ -675,6 +678,7 @@ fn a_look_judges_beside_every_turn_out_and_writes_no_count() {
     let part = Part {
         tokens: 600,
         uncached: 0,
+        output: 0,
     };
     let out = || room.load_limits.pools[0].turns_out.load(Relaxed);
     assert!(room.load_limits.book(part, FIRST), "the first turn");
@@ -694,6 +698,7 @@ fn a_part_over_the_whole_cap_fits_a_worker_at_its_reopen_mark() {
     let of = |tokens| Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     let waited = |rule: LoadLimitRule, queued: i32| {
         let room = room_holding(measure::sizing(COUNT_ONLY), |_| vec![rule], 1);
@@ -761,6 +766,7 @@ fn a_host_at_its_share_of_a_worker_is_overloaded_there() {
     let part = Part {
         tokens: 1,
         uncached: 0,
+        output: 0,
     };
     assert!(room.pick(1, 0, part) && room.pick(2, 0, part));
     assert!(room.load_limits.open(), "two tenths, under its share");
@@ -879,6 +885,7 @@ fn a_worker_object_is_known_by_its_address_and_its_first_rank() {
         let part = Part {
             tokens: 0,
             uncached: 0,
+            output: 0,
         };
         room.admitted.sent(room.ids[worker], dp_rank, part);
     };
@@ -1191,6 +1198,7 @@ fn a_send_that_lands_behind_its_members_leaving_counts_on_no_worker() {
     let part = Part {
         tokens: 100,
         uncached: 0,
+        output: 0,
     };
     room.admitted.sent(second, 0, part);
     drop(BETWEEN.with(RefCell::take));
@@ -1633,6 +1641,7 @@ fn kept_send(room: &Room, at: Instant) -> Lease {
     let part = Part {
         tokens: 0,
         uncached: 0,
+        output: 0,
     };
     room.admitted.sent(room.ids[0], 0, part);
     lease
@@ -1904,6 +1913,7 @@ fn a_booked_send_reaches_every_admission_that_counts_its_worker() {
     let part = Part {
         tokens: 100,
         uncached: 0,
+        output: 0,
     };
     let picked = Target {
         id: ids[0],
@@ -3232,6 +3242,7 @@ fn sweep_preserves_pinned_rank_sender_over_wide_binding() {
             Part {
                 tokens: 1,
                 uncached: 0,
+                output: 0,
             },
         );
         assert_eq!(member_b.load.sent.requests.load(Relaxed), 1);
@@ -3380,6 +3391,7 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         let part = Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         };
         let target = Target {
             id,
@@ -3835,6 +3847,7 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
     let part = Part {
         tokens: 1,
         uncached: 0,
+        output: 0,
     };
     let target63 = Target {
         id,
@@ -3882,4 +3895,127 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
     drop(pin5);
     admitted.swept(&clock, now + Duration::from_secs(4));
     assert!(admitted.senders.load().is_empty());
+}
+
+#[test]
+fn request_room_rejects_oversized_request_during_restate_window() {
+    use std::sync::{atomic::Ordering::SeqCst, Barrier};
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let sent = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: None,
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    }));
+    let mut rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&sent));
+    rule.request_terms = super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("cap", (1, 0), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let worker = ready_worker("http://w0:8000", MODEL);
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    admitted.staffed(&lim, 0, (&list, &[id], None), None, &clock, t0);
+
+    let part = Part {
+        tokens: 600,
+        uncached: 0,
+        output: 0,
+    };
+    let since = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+    since.sent(part, 0);
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_bg = Arc::clone(&entered);
+    let release_bg = Arc::clone(&release);
+    let admitted_bg = Arc::clone(&admitted);
+    let worker_bg = Arc::clone(&worker);
+    let handle = thread::spawn(move || {
+        let snap = LoadSnapshot::from_loads_for_test(vec![(
+            worker_bg.url().to_owned(),
+            one_rank_load_reqs_only(0, 0.0, 0.0),
+        )]);
+        look::at_the_look(move || {
+            entered_bg.wait();
+            release_bg.wait();
+        });
+        admitted_bg.reported(&snap, &clock, t0 + Duration::from_millis(1));
+    });
+
+    entered.wait();
+    assert_eq!(since.load.restating.load(SeqCst) & 1, 1);
+    let verdicts = admitted.verdicts(&lim, None).for_request(500, 0);
+    let overloaded = verdicts.overloaded(Role::Single, (id, 0));
+    release.wait();
+    handle.join().expect("restate thread");
+
+    assert_eq!(
+        overloaded,
+        Some(true),
+        "worker with 600 live tokens must refuse 500-token request during restate window"
+    );
+}
+
+#[test]
+fn request_verdict_reads_published_room_without_live_worker_load_per_candidate() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let mut rule = load_limit(&[(CostTerm::InFlight, 100.0)], 1000.0, None);
+    rule.request_terms = super::RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("cap", (1, 0), vec![rule], COUNT_ONLY, [0]);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+    let workers: Vec<Arc<dyn Worker>> = (0..4)
+        .map(|i| ready_worker(&format!("http://w{i}:8000"), MODEL))
+        .collect();
+    let ids: Vec<WorkerId> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from(workers.clone());
+    admitted.staffed(&lim, 0, (&list, &ids, None), None, &clock, t0);
+
+    let load_reads = Arc::new(AtomicUsize::new(0));
+    let reads_hook = Arc::clone(&load_reads);
+    let _hook = load_panics::on_worker_load(move |_| {
+        reads_hook.fetch_add(1, SeqCst);
+    });
+    let verdicts = admitted.verdicts(&lim, None).for_request(500, 0);
+    for &id in &ids {
+        assert_eq!(verdicts.overloaded(Role::Single, (id, 0)), Some(false));
+    }
+    assert_eq!(
+        load_reads.load(SeqCst),
+        0,
+        "request verdict must not call worker.load() per candidate"
+    );
+    drop(_hook);
+
+    for _ in 0..6 {
+        workers[0].increment_load();
+    }
+    let verdicts = admitted.verdicts(&lim, None).for_request(500, 0);
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (ids[0], 0)),
+        Some(true),
+        "6 in-flight * 100 + 500 >= 1000 must mark worker 0 overloaded via published room"
+    );
+    assert_eq!(verdicts.overloaded(Role::Single, (ids[1], 0)), Some(false));
+    for _ in 0..6 {
+        workers[0].decrement_load();
+    }
+    let verdicts = admitted.verdicts(&lim, None).for_request(500, 0);
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (ids[0], 0)),
+        Some(false),
+        "decrementing in-flight load must reopen published room"
+    );
 }

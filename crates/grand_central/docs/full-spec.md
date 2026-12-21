@@ -1,7 +1,7 @@
 # The full policy spec in one file
 
 **Main reads this target spec but for the keys and names below; [What changed against the spec on main](#what-changed-against-the-spec-on-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits` and the load-limit names `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens`.**
+**Unread on main: `has-capacity.limits` and the load-limit name `candidate.in_flight`.**
 
 The page shows every key of the target spec at once, as one annotated file.
 Each key is shown with its default, and a comment says what the key is for.
@@ -479,7 +479,7 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `rate_limits[].tenants`, overriding only amounts the limit states | `rate_limits[].tenants` | Named tenants may override any of the six amounts. |
 | `scheduler.mode` | Removed | A scheduler that is written holds requests. |
 | No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. |
-| No `candidate.` name and no `request.` name in a load limit | `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
+| No `candidate.` name in a load limit (`request.prompt_tokens` and `request.max_output_tokens` are read) | `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
 | Under a scheduler, each listed non-`encode` role's load limits name at least one `sent.` name | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
 | `load_limits.<role>[].reopen_at_percent`, `90` by default | `reopen_at_percent`, `100` by default | The default turns. A written 90 keeps main's rest. |
 | `scheduler`, optional with load limits (written where requests wait) | `scheduler`, written only where requests wait | Load limits already stand with no scheduler on main. |

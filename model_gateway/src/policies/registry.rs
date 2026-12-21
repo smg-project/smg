@@ -142,6 +142,7 @@ impl TextNeeds {
     /// No text question reads this bit: a route holding the body reads the id off the request and
     /// renders no text for it.
     const REQUEST_ID: u8 = 1 << 4;
+    const OUTPUT_LIMIT: u8 = 1 << 5;
 
     fn of(policy: &dyn LoadBalancingPolicy) -> Self {
         Self::from_answers(
@@ -182,7 +183,10 @@ impl TextNeeds {
     }
 
     fn of_spec(spec: &AppliedSpec) -> Self {
-        let text = Self::of_document(spec.needs());
+        let mut text = Self::of_document(spec.needs());
+        if spec.reads_output_limit() {
+            text.0 |= Self::OUTPUT_LIMIT;
+        }
         if spec.reads_request_id() {
             Self(text.0 | Self::REQUEST_ID)
         } else {
@@ -1318,6 +1322,9 @@ impl PolicyRegistry {
 
     /// Whether a route reads this request's body before it sends the request on.
     pub fn any_policy_needs_request_body(&self, headers: Option<&HeaderMap>) -> bool {
+        if self.text_needs.load(Ordering::Acquire) & TextNeeds::OUTPUT_LIMIT != 0 {
+            return true;
+        }
         self.read_text_needs(headers, TextNeeds::reads_body)
     }
 
@@ -4202,6 +4209,8 @@ mod tests {
             AppliedSpec::validate(&output_only_doc).expect("valid output-only"),
         );
         assert!(!reg.any_policy_needs_request_text(None));
+        assert!(reg.any_policy_needs_request_body(None));
+        assert!(reg.any_policy_needs_request_body(Some(&headers_with_tokens("1,2,3"))));
         assert!(!reg.pair_needs_request_text());
 
         let pair_doc: PolicySpec = serde_json::from_value(serde_json::json!({

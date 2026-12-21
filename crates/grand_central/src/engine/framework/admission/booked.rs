@@ -264,6 +264,7 @@ pub(crate) struct Measure {
     pub(crate) request: f64,
     pub(crate) token: f64,
     pub(crate) uncached: f64,
+    pub(crate) request_terms: super::RequestTerms,
     pub(crate) pool: u8,
 }
 
@@ -274,6 +275,10 @@ impl Measure {
         request: 0.0,
         token: 0.0,
         uncached: 0.0,
+        request_terms: super::RequestTerms {
+            prompt: 0.0,
+            output: 0.0,
+        },
         pool: 0,
     };
 
@@ -298,9 +303,13 @@ impl Measure {
         let asked = if pools & self.pool == 0 {
             0.0
         } else {
-            let Part { tokens, uncached } = Left(part).whole();
-            let whole = self.request + f64::from(tokens) * self.token;
-            whole + f64::from(uncached) * self.uncached
+            let p = Left(part).whole();
+            let req = self.request_terms.load_of(part.tokens, p.output);
+            if req > 0.0 && req >= self.room {
+                return None;
+            }
+            let whole = self.request + f64::from(p.tokens) * self.token;
+            (whole + f64::from(p.uncached) * self.uncached).max(req)
         };
         let left = self.room - asked;
         if left >= 0.0 && asked <= self.whole {
@@ -356,12 +365,20 @@ impl LoadLimits {
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
         rules.all(|(rule, stated)| {
-            if rule.pool != pool || !rule.reads_sends() {
+            if rule.pool != pool {
                 return true;
+            }
+            if !rule.reads_sends() {
+                return rule.room_for(level, stated, (part.tokens, part.output));
             }
             let (held, cap) = stated.read();
             let (held, added) = rule.live(load, turn, held, stated);
             let marks = rule.marks(&self.hold.entries, level, cap);
+            let req = rule.request_terms.load_of(part.tokens, part.output);
+            if req > 0.0 && !self.counts_nothing(rule) && req >= self.room_of(marks.0, held, added)
+            {
+                return false;
+            }
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
                 fits(held.0 + added + asked, marks.0, 0.0)
@@ -424,6 +441,17 @@ impl LoadLimits {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
+            if rule.reads_request() {
+                let room = stated.room(level);
+                if room == f64::INFINITY {
+                    return None;
+                }
+                whole = whole.min(cap);
+                best = best
+                    .filter(|&(most, _)| most >= room)
+                    .or(Some((room, mark)));
+                continue;
+            }
             let ((used, _), added) = rule.live(&member, turn, held, stated);
             let load = used + added;
             let room = if reaches(load, mark, 0.0) {
@@ -443,6 +471,7 @@ impl LoadLimits {
             request: rule.terms.sent_requests + rule.terms.in_flight,
             token: rule.terms.sent_tokens,
             uncached: rule.uncached,
+            request_terms: rule.request_terms,
             pool: 1 << rule.pool,
         };
         Some((room / mark, measure))
@@ -457,7 +486,7 @@ impl LoadLimits {
             .rules
             .iter()
             .enumerate()
-            .filter(|(_, rule)| rule.reads_sends());
+            .filter(|(_, rule)| rule.reads_sends() || rule.reads_request());
         let measures = rules.filter_map(|(at, rule)| self.room_on(level, at, rule));
         let tightest = measures.min_by(|a, b| a.0.total_cmp(&b.0));
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
@@ -497,9 +526,11 @@ pub(crate) struct Left(pub(crate) Part);
 impl Booked for Left {
     #[inline(always)]
     fn whole(self) -> Part {
-        let Part { tokens, uncached } = self.0;
-        let uncached = if uncached == 0 { tokens } else { uncached };
-        Part { tokens, uncached }
+        let mut p = self.0;
+        if p.uncached == 0 {
+            p.uncached = p.tokens;
+        }
+        p
     }
 }
 

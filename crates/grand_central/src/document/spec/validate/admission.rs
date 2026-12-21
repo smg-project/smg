@@ -749,15 +749,11 @@ fn check_load_limit(
         } else {
             Some(named_term(signals, &at, "name", name)?)
         };
-        let sends = if is_request {
-            false
-        } else {
-            reads_worker = true;
-            match &term {
-                None => true,
-                Some(Named::Field(field)) => field.reads_sent(),
-                Some(Named::Signal(_)) => false,
-            }
+        reads_worker |= !is_request;
+        let sends = match &term {
+            None => !is_request,
+            Some(Named::Field(field)) => field.reads_sent(),
+            Some(Named::Signal(_)) => false,
         };
         if !(multiplier > 0.0 && multiplier <= COST_PARAMETER_LIMIT) {
             return Err(at.bad("multiplier", multiplier, ABOVE_ZERO));
@@ -773,11 +769,8 @@ fn check_load_limit(
     limit_of(limit, signals, at)?;
     let by_signal = matches!(limit, Capacity::Field(name) if signal_named(name).is_some());
     if !reads_worker && !by_signal {
-        return Err(at.bad(
-            "metrics",
-            &load_limit.metrics[0].name,
-            "at least one field or signal of the worker beside the request's own values",
-        ));
+        let reason = "at least one field or signal of the worker beside the request's own values";
+        return Err(at.bad("metrics", &load_limit.metrics[0].name, reason));
     }
     if let Capacity::Fixed(limit) = limit {
         if !(LOAD_LIMIT_MIN..=LOAD_LIMIT_MAX).contains(limit) {

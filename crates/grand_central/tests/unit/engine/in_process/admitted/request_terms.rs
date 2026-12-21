@@ -1,4 +1,4 @@
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
+use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Instant};
 
 use serde_json::{json, Value};
 use smg_worker::{
@@ -11,6 +11,7 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::ShedReason,
+        decision_engine::DecisionEngine,
         in_process::{
             lists::PublishedList,
             task::tests::{publish_reports, MODEL},
@@ -371,8 +372,8 @@ fn request_prompt_tokens_honors_band_reserved_share_and_unreported_and_share_und
                     "mode": "count-only",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
-                        { "priority": 0, "size": 4, "timeout_ms": 1000, "reserved_share": 0.3 },
-                        { "priority": -100, "size": 4, "timeout_ms": 1000 }
+                        { "priority": 0, "size": 4, "timeout_ms": 1000 },
+                        { "priority": -100, "size": 4, "timeout_ms": 1000, "limit_percent": 70 }
                     ]
                 }
             }
@@ -425,10 +426,299 @@ fn request_prompt_tokens_honors_band_reserved_share_and_unreported_and_share_und
     let stating = StageRegistry::builtin().stating_hosts();
     let auto_engine = hosted_with(&auto_doc, &stating);
     auto_engine.set_hosts(NonZeroU32::new(4).expect("4 hosts"));
+    auto_engine.sweep(Instant::now());
+    assert!(!auto_engine.awaits_hosts());
     let auto_list = pool(1);
     let auto_members = PublishedList::new(Arc::clone(&auto_list));
     let p_idle = auto_engine
         .place(&sized_req(&auto_members, &tokens_600, 0, 0))
         .expect("idle worker under 4 gateways still fits 600 < 1000");
     assert!(Arc::ptr_eq(&p_idle.worker, &auto_list[0]));
+}
+
+#[test]
+fn request_room_respects_gateway_share_for_existing_sends_and_leaves_request_unscaled() {
+    let fixed_doc = cap_spec(
+        json!({
+            "share": 0.5,
+            "load_limits": {
+                "single": [{
+                    "limit": 1000,
+                    "metrics": [
+                        { "name": "sent.tokens" },
+                        { "name": "request.prompt_tokens" }
+                    ]
+                }]
+            }
+        }),
+        json!({}),
+    );
+    let engine = hosted_with(&fixed_doc, &StageRegistry::builtin());
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let reports = HashMap::from([
+        (list[0].url().to_owned(), report_with(0, 0)),
+        (list[1].url().to_owned(), report_with(0, 3)),
+    ]);
+    publish_reports(engine, &reports);
+
+    let tokens_400 = vec![1_u32; 400];
+    let tokens_250 = vec![1_u32; 250];
+    let tokens_150 = vec![1_u32; 150];
+
+    let mut held = engine
+        .place(&sized_req(&members, &tokens_400, 0, 0))
+        .expect("400 local tokens fit empty worker 0");
+    assert!(Arc::ptr_eq(&held.worker, &list[0]));
+    held.sent(Side::Single);
+
+    let diverted = engine
+        .place(&sized_req(&members, &tokens_250, 0, 0))
+        .expect("share 0.5 makes 400 local tokens effective 800; 800 + 250 >= 1000 diverts");
+    assert!(
+        Arc::ptr_eq(&diverted.worker, &list[1]),
+        "share 0.5 with 400 sent tokens must divert 250-token request to worker 1"
+    );
+
+    let fits = engine
+        .place(&sized_req(&members, &tokens_150, 0, 0))
+        .expect("800 + 150 = 950 < 1000 still fits worker 0");
+    assert!(Arc::ptr_eq(&fits.worker, &list[0]));
+    drop((held, diverted, fits));
+
+    let auto_doc = cap_spec(
+        json!({
+            "load_limits": {
+                "single": [{
+                    "limit": 1000,
+                    "metrics": [
+                        { "name": "sent.tokens" },
+                        { "name": "request.prompt_tokens" }
+                    ]
+                }]
+            }
+        }),
+        json!({}),
+    );
+    let stating = StageRegistry::builtin().stating_hosts();
+    let auto_engine = hosted_with(&auto_doc, &stating);
+    auto_engine.set_hosts(NonZeroU32::new(2).expect("2 hosts"));
+    auto_engine.sweep(Instant::now());
+    assert!(!auto_engine.awaits_hosts());
+    let auto_list = pool(2);
+    let auto_members = PublishedList::new(Arc::clone(&auto_list));
+    let auto_reports = HashMap::from([
+        (auto_list[0].url().to_owned(), report_with(0, 0)),
+        (auto_list[1].url().to_owned(), report_with(0, 3)),
+    ]);
+    publish_reports(auto_engine, &auto_reports);
+
+    let mut held = auto_engine
+        .place(&sized_req(&auto_members, &tokens_400, 0, 0))
+        .expect("400 local tokens fit empty worker 0");
+    assert!(Arc::ptr_eq(&held.worker, &auto_list[0]));
+    held.sent(Side::Single);
+
+    let diverted = auto_engine
+        .place(&sized_req(&auto_members, &tokens_250, 0, 0))
+        .expect(
+            "auto share 2 hosts makes 400 local tokens effective 800; 800 + 250 >= 1000 diverts",
+        );
+    assert!(
+        Arc::ptr_eq(&diverted.worker, &auto_list[1]),
+        "auto share 2 hosts with 400 sent tokens must divert 250-token request to worker 1"
+    );
+    drop((held, diverted));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn enforced_first_fit_and_best_fit_queues_honor_request_metrics() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{
+        engine::{Ticket, Turn},
+        tracking::{
+            lease::{Outcome, TransportClass},
+            Placement,
+        },
+    };
+
+    let make_engine = |order: &str| {
+        let doc = cap_spec(
+            json!({
+                "load_limits": {
+                    "single": [{
+                        "limit": 100,
+                        "metrics": [
+                            { "name": "sent.requests", "multiplier": 10 },
+                            { "name": "request.max_output_tokens" }
+                        ]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "starvation_threshold_ms": 4000,
+                        "order": order
+                    }]
+                }
+            }),
+            json!({}),
+        );
+        let catalog = StageRegistry::builtin().holding_requests();
+        hosted_with(&doc, &catalog)
+    };
+    let ok = Outcome::reported(200, TransportClass::Ok);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let first_fit = make_engine("first-fit");
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |engine: &'static InProcess,
+                 members: &PublishedList,
+                 max_out: u32,
+                 ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                ticket,
+                max_output_tokens: max_out,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let mut active = Vec::new();
+    for _ in 0..10 {
+        let mut p = place(first_fit, &members, 0, None).expect("fills worker to 100/100");
+        p.sent(Side::Single);
+        active.push(p);
+    }
+    let Err(Unplaced::Held(t60)) = place(first_fit, &members, 60, None) else {
+        panic!("60-token answer must wait while full");
+    };
+    let Err(Unplaced::Held(t30)) = place(first_fit, &members, 30, None) else {
+        panic!("30-token answer must wait while full");
+    };
+    let mut placed30 = {
+        let mut wait60 = pin!(first_fit.turn(t60));
+        let mut wait30 = pin!(first_fit.turn(t30));
+        assert!(wait60.as_mut().poll(&mut cx).is_pending());
+        assert!(wait30.as_mut().poll(&mut cx).is_pending());
+
+        for mut p in active.drain(..5) {
+            p.ended(Side::Single, ok);
+        }
+        assert!(
+            wait60.as_mut().poll(&mut cx).is_pending(),
+            "first-fit must not wake 60-token answer when only 50 room is free"
+        );
+        assert_eq!(
+            wait30.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Now),
+            "first-fit must wake fitting 30-token answer"
+        );
+        place(first_fit, &members, 30, Some(t30)).expect("30-token answer places")
+    };
+    placed30.sent(Side::Single);
+    let mut persistent_check = place(first_fit, &members, 30, None)
+        .expect("output cap does not add to persistent load: 60 + 30 < 100 fits");
+    persistent_check.sent(Side::Single);
+    assert!(matches!(
+        place(first_fit, &members, 30, None),
+        Err(Unplaced::Shed {
+            reason: ShedReason::Saturated,
+            ..
+        })
+    ));
+    drop((active, placed30, persistent_check));
+
+    let best_fit_doc = cap_spec(
+        json!({
+            "load_limits": {
+                "single": [{
+                    "limit": 100,
+                    "metrics": [
+                        { "name": "sent.tokens" },
+                        { "name": "request.max_output_tokens" }
+                    ]
+                }]
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{
+                    "priority": -1,
+                    "size": 8,
+                    "timeout_ms": 5000,
+                    "starvation_threshold_ms": 4000,
+                    "order": "best-fit"
+                }]
+            }
+        }),
+        json!({}),
+    );
+    let best_fit = hosted_with(&best_fit_doc, &StageRegistry::builtin().holding_requests());
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens50 = vec![1_u32; 50];
+    let tokens5 = vec![1_u32; 5];
+    let place_tok = |tokens: &[u32], max_out: u32, ticket: Option<Ticket>| {
+        best_fit
+            .place(&PlaceRequest {
+                priority: -100,
+                ticket,
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                max_output_tokens: max_out,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+    let mut a = place_tok(&tokens50, 0, None).expect("first 50 tokens");
+    a.sent(Side::Single);
+    let mut b = place_tok(&tokens50, 0, None).expect("second 50 tokens fill 100/100");
+    b.sent(Side::Single);
+    let Err(Unplaced::Held(t60)) = place_tok(&tokens5, 60, None) else {
+        panic!("60-token answer must wait while full");
+    };
+    let Err(Unplaced::Held(t20)) = place_tok(&tokens5, 20, None) else {
+        panic!("20-token answer must wait while full");
+    };
+    let Err(Unplaced::Held(t40)) = place_tok(&tokens5, 40, None) else {
+        panic!("40-token answer must wait while full");
+    };
+    let mut wait60 = pin!(best_fit.turn(t60));
+    let mut wait20 = pin!(best_fit.turn(t20));
+    let mut wait40 = pin!(best_fit.turn(t40));
+    assert!(wait60.as_mut().poll(&mut cx).is_pending());
+    assert!(wait20.as_mut().poll(&mut cx).is_pending());
+    assert!(wait40.as_mut().poll(&mut cx).is_pending());
+
+    a.ended(Side::Single, ok);
+    assert!(
+        wait60.as_mut().poll(&mut cx).is_pending(),
+        "best-fit must not wake 60-token answer when only 50 room is free"
+    );
+    assert!(
+        wait20.as_mut().poll(&mut cx).is_pending(),
+        "best-fit must prefer tighter 40-token answer over 20-token answer"
+    );
+    assert_eq!(
+        wait40.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "best-fit must wake 40-token answer first"
+    );
+    let mut placed40 = place_tok(&tokens5, 40, Some(t40)).expect("40-token answer places");
+    placed40.sent(Side::Single);
+    drop((a, b, placed40));
 }

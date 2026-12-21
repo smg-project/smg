@@ -120,6 +120,7 @@ pub(crate) const POOLS: usize = 3;
 pub(crate) struct Part {
     pub(crate) tokens: u32,
     pub(crate) uncached: u32,
+    pub(crate) output: u32,
 }
 
 impl Part {
@@ -127,6 +128,7 @@ impl Part {
         Self {
             tokens: facts.prompt_size(),
             uncached: 0,
+            output: facts.max_output_tokens,
         }
     }
 }
@@ -189,25 +191,14 @@ fn running_window(worker: &dyn Worker, report: Option<&(LoadRow, u64)>) -> Optio
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct RequestTerms {
-    pub(crate) prompt_tokens: f64,
-    pub(crate) max_output_tokens: f64,
+    pub(crate) prompt: f64,
+    pub(crate) output: f64,
 }
 
 impl RequestTerms {
     #[inline(always)]
-    pub(crate) fn any(self) -> bool {
-        self.prompt_tokens != 0.0 || self.max_output_tokens != 0.0
-    }
-
-    #[inline(always)]
-    pub(crate) fn sizes_prompt(self) -> bool {
-        self.prompt_tokens != 0.0
-    }
-
-    #[inline(always)]
-    pub(crate) fn load_of(self, prompt_tokens: u32, max_output_tokens: u32) -> f64 {
-        f64::from(prompt_tokens) * self.prompt_tokens
-            + f64::from(max_output_tokens) * self.max_output_tokens
+    pub(crate) fn load_of(self, prompt: u32, output: u32) -> f64 {
+        f64::from(prompt) * self.prompt + f64::from(output) * self.output
     }
 }
 
@@ -383,43 +374,13 @@ impl LoadLimitRule {
 
     #[inline(always)]
     pub(crate) fn reads_request(&self) -> bool {
-        self.request_terms.any()
+        self.request_terms.prompt != 0.0 || self.request_terms.output != 0.0
     }
 
-    fn room_for(
-        &self,
-        entries: &BandEntries,
-        level: usize,
-        load: &WorkerLoad,
-        stated: &Stated,
-        (prompt_tokens, max_output_tokens): (u32, u32),
-    ) -> bool {
-        let asked = self.request_terms.load_of(prompt_tokens, max_output_tokens);
-        if asked == 0.0 {
-            return true;
-        }
-        let (mut used, mut added, mut cap) = (0.0, 0.0, f64::INFINITY);
-        for attempt in 0..3 {
-            let turn = load.restating.load(SeqCst);
-            let (held, read_cap) = stated.read();
-            cap = read_cap;
-            if !cap.is_infinite() {
-                let ((u, _), a) = if self.reads_sends() {
-                    self.live(load, turn, held, stated)
-                } else {
-                    (held, 0.0)
-                };
-                (used, added) = (u, a);
-            }
-            if turn & 1 != 0 || load.restating.load(SeqCst) == turn || attempt == 2 {
-                break;
-            }
-        }
-        if cap.is_infinite() {
-            return true;
-        }
-        let mark = entries.ceiling_of(level, cap);
-        !reaches(used + added + asked, mark, 0.0)
+    #[inline(always)]
+    fn room_for(&self, level: usize, stated: &Stated, asked: (u32, u32)) -> bool {
+        let asked = self.request_terms.load_of(asked.0, asked.1);
+        asked == 0.0 || asked < stated.room(level)
     }
 
     #[inline(always)]
@@ -539,6 +500,7 @@ struct Stated {
     reported: AtomicU64,
     /// Highest mark. Infinity prevents sends crossing a mark while the worker is uncounted.
     cap: AtomicU64,
+    room: Option<Box<[AtomicU64]>>,
     before_end: Option<Box<put_out::Restated>>,
 }
 
@@ -695,6 +657,9 @@ impl LoadLimits {
             filtered_pools |= pool;
             if rule.reads_request() {
                 request_pools |= pool;
+                if hold.entries.sizes_tickets() {
+                    pools[rule.pool].sizing.get_or_insert_with(Box::default);
+                }
             }
             if rule.reads_report() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
@@ -838,11 +803,6 @@ impl LoadLimits {
     #[inline(always)]
     pub(crate) const fn reads_request(&self) -> bool {
         self.request_pools != 0
-    }
-
-    #[inline(always)]
-    pub(crate) const fn request_pools(&self) -> u8 {
-        self.request_pools
     }
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
@@ -1035,11 +995,16 @@ impl LoadLimits {
     }
 
     fn unstated(&self) -> Box<[Stated]> {
+        let levels = self.hold.entries.levels();
+        let inf = || AtomicU64::new(f64::INFINITY.to_bits());
         let unstated = |rule: &LoadLimitRule| Stated {
             load: AtomicU64::new(0.0_f64.to_bits()),
             sends: AtomicU64::new(0.0_f64.to_bits()),
             reported: AtomicU64::new(0.0_f64.to_bits()),
-            cap: AtomicU64::new(f64::INFINITY.to_bits()),
+            cap: inf(),
+            room: rule
+                .reads_request()
+                .then(|| (0..levels).map(|_| inf()).collect()),
             before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
         };
         self.rules.iter().map(unstated).collect()
@@ -1118,6 +1083,7 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
+    room_lock: Option<Box<Mutex<()>>>,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -1804,6 +1770,7 @@ impl Held {
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
             let mut freed_sized_room = false;
+            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
             {
                 let Some((used, cap, sends)) = *part else {
@@ -1837,7 +1804,8 @@ impl Held {
                     on.2 as f64,
                     live_count(in_flight),
                 ]);
-                if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
+                let sized_rule = rule.reads_sends() || rule.reads_request();
+                if ready && sized_pool && sized_rule && at < prev_parts.len() {
                     let new_total = used + added;
                     let more_room = match prev_parts[at] {
                         None => new_total.is_finite(),
@@ -1865,6 +1833,10 @@ impl Held {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
                     let held = (used, sends);
+                    let track = rule.reads_request() && !load_limits.counts_nothing(rule);
+                    if track && at < rooms.len() {
+                        rooms[at][level] = load_limits.room_of(over, held, added);
+                    }
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
@@ -1874,6 +1846,10 @@ impl Held {
                         is |= bit;
                     }
                 }
+            }
+            if let Some(lock) = load.room_lock.as_deref() {
+                let _guard = lock.lock();
+                since.store_rooms(&rooms);
             }
             if !ready {
                 member.parts.fill(None);
@@ -1955,6 +1931,7 @@ impl Held {
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
+                room_lock: load_limits.reads_request().then(Box::default),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
@@ -2314,9 +2291,10 @@ struct Admission {
 impl Admission {
     fn sizes_prompts(&self) -> bool {
         (self.hold.enforce && self.hold.entries.by_size())
-            || self.rules.iter().any(|rule| {
-                rule.terms.sizes_sends() || rule.left.is_some() || rule.request_terms.sizes_prompt()
-            })
+            || self
+                .rules
+                .iter()
+                .any(|r| r.terms.sizes_sends() || r.left.is_some() || r.request_terms.prompt != 0.0)
     }
 }
 
@@ -2638,6 +2616,10 @@ impl Admitted {
         self.reads_window |= rules
             .iter()
             .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
+        let ends = |r: &LoadLimitRule| r.reads_dispatch_credits() && r.counts_take_ends();
+        if rules.iter().any(|r| r.reads_request() && ends(r)) {
+            self.owes.1.fetch_add(1, SeqCst);
+        }
         self.keeps |= bands.0 <= bands.1 && hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
@@ -2971,6 +2953,11 @@ impl Admitted {
                 let made = kept.known.iter().filter(|known| known.admission == at);
                 for known in made {
                     known.load_limits.share_among(among);
+                }
+            }
+            for m in kept.workers.values().flat_map(|w| &w.of) {
+                if m.load_limits.reads_request() && m.load_limits.hold.follows() {
+                    m.since.publish_request_room();
                 }
             }
         }
@@ -3394,7 +3381,12 @@ impl Admitted {
                     || since.load.load_panicked.load(SeqCst)
                 {
                     since.rejudged();
-                } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
+                    continue;
+                }
+                if since.load_limits.reads_request() {
+                    since.publish_request_room();
+                }
+                if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
                     since.load_limits.resized(since.pool);
                 }
             }
