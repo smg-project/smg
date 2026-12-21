@@ -249,8 +249,8 @@ fn a_load_read_that_panics_during_a_restate_publishes_clear_and_signal_expiry() 
     use crate::load::signals::SignalColumn;
 
     let entry = BandTerms {
-        bands: (-10, -1),
-        reserved_share: 0.2,
+        bands: (-100, -11),
+        limit_percent: 80,
         ..BandTerms::default()
     };
     let hold = Hold {

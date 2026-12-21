@@ -7548,3 +7548,43 @@ async fn lagged_registry_event_clears_stale_schedule_and_rebuilds() {
         DeadlineSchedule::from([(pending, now), (ready, now + Duration::from_secs(7))])
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_default_health_config_not_ready_worker_recovers_after_five_seconds() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://recovering:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })))
+            .health_config(HealthCheckConfig::default())
+            .build(),
+    );
+    worker.set_status(WorkerStatus::NotReady);
+    registry.register(worker.clone()).unwrap();
+    let mut manager = WorkerManager::start(registry, test_config(), None);
+
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "first passing probe is short of success_threshold"
+    );
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::NotReady,
+        "second probe has not fired before the 5 s default timeout"
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        worker.status(),
+        WorkerStatus::Ready,
+        "second recovery probe promotes the worker after the 5 s default timeout"
+    );
+    manager.shutdown().await;
+}
