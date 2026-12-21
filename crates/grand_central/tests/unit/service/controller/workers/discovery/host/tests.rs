@@ -54,26 +54,47 @@ fn the_host_lists_the_objects_of_the_rows_the_provider_made() {
 }
 
 #[test]
-fn a_worker_owed_a_registration_is_left_out_of_one_list_once_no_job_holds_its_address() {
+fn a_worker_owed_a_registration_is_refreshed_once_matching_id_is_free_while_row_stays_listed() {
     let (workers, id) = a_laid_row();
     let host = Host::new(workers.holder(), None);
     let listed = |host: &Host| -> Vec<_> { host.workers().into_iter().map(|(id, _)| id).collect() };
     let id = id.expect("the laid row");
     let standing = std::slice::from_ref(&id);
-    assert!(host.owed().owe(URL));
+    let key = Endpoint::parse_with_rank(URL).expect("valid url").0.key();
+    assert!(host.owed().owe(URL, None));
     assert_eq!(listed(&host), standing, "no queue stands");
+    assert!(!host.take_refresh(&key, "pod-1"), "no queue stands");
     let jobs = Arc::new(RecordedJobs::default());
     assert!(host.set_jobs(jobs.clone()));
     jobs.hold_for_another_job(URL);
     assert_eq!(listed(&host), standing, "a job holds the address");
-    assert_eq!(listed(&host), standing, "and holds it still");
-    assert!(!host.owed().answer(URL), "no pass left the worker out");
+    assert!(!host.take_refresh(&key, "pod-1"), "a job holds the address");
+    assert!(!host.owed().answer(URL), "no pass took the refresh");
     jobs.release(URL);
-    assert!(listed(&host).is_empty(), "the owed worker is left out");
-    assert_eq!(listed(&host), standing, "it stands again");
+    assert_eq!(listed(&host), standing, "owed worker stays visible");
+    assert!(host.take_refresh(&key, "pod-1"), "free pass takes refresh");
+    assert!(
+        !host.take_refresh(&key, "pod-1"),
+        "one pass takes the refresh"
+    );
     assert!(host.owed().answer(URL), "that pass asks its registration");
     assert!(!host.owed().answer(URL), "and one registration answers it");
-    assert!(!host.owed().owe(""), "an address the parser refuses");
+    assert!(host.owed().owe(URL, Some("pod-1")));
+    assert!(
+        !host.take_refresh(&key, "pod-2"),
+        "mismatched standing id drops stale owed mark"
+    );
+    assert!(
+        !host.take_refresh(&key, "pod-1"),
+        "stale owed mark was dropped"
+    );
+    assert!(host.owed().owe(URL, Some("pod-1")));
+    assert!(
+        host.take_refresh(&key, "pod-1"),
+        "matching standing id takes owed mark"
+    );
+    assert!(host.owed().answer(URL));
+    assert!(!host.owed().owe("", None), "an address the parser refuses");
 }
 
 #[test]

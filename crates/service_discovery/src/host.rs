@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use openai_protocol::worker::WorkerSpec;
 use smg_worker::{
-    identity::basic::Worker,
+    identity::{basic::Worker, endpoint::EndpointKey},
     jobs::WorkerJobs,
     registry::{WorkerId, WorkerOrigin},
 };
@@ -22,4 +22,9 @@ pub trait DiscoveryHost: Send + Sync + 'static {
 
     /// `None` until the job queue stands: a pass then defers what it found.
     fn jobs(&self) -> Option<Arc<dyn WorkerJobs>>;
+
+    /// Whether a standing worker matching `discovery_id` at `endpoint` is owed a refresh.
+    fn take_refresh(&self, _endpoint: &EndpointKey, _discovery_id: &str) -> bool {
+        false
+    }
 }

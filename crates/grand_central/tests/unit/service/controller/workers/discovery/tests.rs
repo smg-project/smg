@@ -1422,7 +1422,7 @@ async fn a_pass_while_a_job_holds_an_owed_address_keeps_it_owed() -> Result<(), 
     assert!(bed.stays_at(1).await, "a registered worker was asked again");
 
     bed.jobs.hold_for_another_job(WORKER);
-    assert!(bed.host.owed().owe(WORKER));
+    assert!(bed.host.owed().owe(WORKER, None));
     assert!(bed.stays_at(1).await, "a pass in the window asked a job");
     bed.jobs.release(WORKER);
     let Some(Queued::Add { spec, mode, .. }) = bed.wait_for_job(1).await else {

@@ -228,6 +228,9 @@ The controller probes its workers while it leads.
 
 - Where a timeout cancels that registration before it writes, the source's next pass asks again while that same instance still stands.
 
+- Where the source publishes another instance at the address, the pass leaves the return refresh unspent and submits the standing row's removal alongside the new registration.
+  A return registration that meets another discovered instance at the address is refused before its dial.
+
 - A row registered over the membership door is not read again: its maker states its facts.
   A leader that changes before that pass reads nothing, and the worker's next return into service asks again.
 

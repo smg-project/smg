@@ -333,26 +333,22 @@ impl Jobs {
         !find_workers_by_url(&self.registry, url).is_empty()
     }
 
-    fn found_here(&self, url: &str) -> bool {
+    fn found_here_ids(&self, url: &str) -> impl Iterator<Item = Option<String>> + '_ {
         find_workers_by_url(&self.registry, url)
-            .iter()
-            .any(|standing| {
-                let object = self.registry.get_id_by_url(standing.url());
-                let row = object.and_then(|object| self.objects.row_of(&object));
-                row.is_some_and(|row| {
-                    matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
-                })
-            })
-    }
-
-    fn found_here_matches(&self, url: &str, id: Option<&str>) -> Option<bool> {
-        let mut rows = find_workers_by_url(&self.registry, url)
             .into_iter()
             .filter_map(|w| self.objects.row_of(&self.registry.get_id_by_url(w.url())?))
             .filter(|r| matches!(&r.maker, Registrant::Provider(b) if b.provider() == DISCOVERY))
-            .peekable();
-        rows.peek()?;
-        Some(rows.all(|r| r.facts.labels.get(DISCOVERY_ID_LABEL).map(String::as_str) == id))
+            .map(|r| r.facts.labels.get(DISCOVERY_ID_LABEL).cloned())
+    }
+
+    fn found_here(&self, url: &str) -> bool {
+        self.found_here_matches(url, None).is_some()
+    }
+
+    fn found_here_matches(&self, url: &str, id: Option<&str>) -> Option<bool> {
+        let mut ids = self.found_here_ids(url).peekable();
+        ids.peek()?;
+        Some(ids.all(|found| found.as_deref() == id))
     }
 
     fn registration_wait(&self) -> Duration {
@@ -408,10 +404,8 @@ impl JobHost for Jobs {
                 if behind_a_return
                     && self.found_here_matches(&spec.url, discovery_id) == Some(false)
                 {
-                    return Err(
-                        "the registration ended ahead of its dial: another discovered instance stands at the address"
-                            .to_owned(),
-                    );
+                    let why = "another discovered instance stands at the address";
+                    return Err(format!("the registration ended ahead of its dial: {why}"));
                 }
                 let mut data = Registration::new(
                     (**spec).clone(),
@@ -438,7 +432,7 @@ impl JobHost for Jobs {
                                 && !wrote
                                 && self.found_here_matches(&spec.url, discovery_id) == Some(true)
                             {
-                                self.owed.owe(&spec.url);
+                                self.owed.owe(&spec.url, discovery_id);
                             }
                             return Err(match ended {
                                 Ok(_) => format!("{timeout}; its run was cancelled"),
@@ -481,7 +475,12 @@ impl JobHost for Jobs {
                     .await
             }
             WorkerJob::RefreshLabels { url, .. } => {
-                if self.found_here(url) && self.owed.owe(url) {
+                let mut ids = self.found_here_ids(url);
+                let owed = ids.next().is_some_and(|first| {
+                    let id = ids.all(|id| id == first).then_some(first).flatten();
+                    self.owed.owe(url, id.as_deref())
+                });
+                if owed {
                     Ok("the worker's source registers it again at its next pass".to_owned())
                 } else {
                     Ok("no row of this replica's discovery stands at the address".to_owned())
