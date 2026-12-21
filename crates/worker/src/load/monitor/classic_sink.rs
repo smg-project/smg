@@ -181,6 +181,15 @@ impl<G: Generation> ClassicLoadSink<G> {
         }
     }
 
+    pub(super) fn missing_receipt(&self, url: &str, report: &WorkerLoadResponse) -> bool {
+        let pushed = self.pushed_at.lock();
+        let times = pushed.get(url);
+        report
+            .loads
+            .iter()
+            .any(|r| times.is_none_or(|m| !m.contains_key(&r.dp_rank)))
+    }
+
     #[cfg(test)]
     pub(super) fn has_receipt(&self, url: &str, rank: i32) -> bool {
         self.pushed_at
