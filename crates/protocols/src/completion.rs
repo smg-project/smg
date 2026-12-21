@@ -585,7 +585,7 @@ fn finish_completion_in_slot<'de, A: de::MapAccess<'de>>(
     Ok(())
 }
 
-/// In-place `DeserializeSeed` for [`CompletionRequest`]: keeps hot 4-field
+/// In-place `Visitor` for [`CompletionRequest`]: keeps hot 4-field
 /// requests on four stack locals so `Deserialize::deserialize` writes wire
 /// defaults directly into the return slot with zero struct copies, while
 /// optional/unknown requests populate `full` in place with `Value = ()`.
