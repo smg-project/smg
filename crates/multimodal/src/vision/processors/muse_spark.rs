@@ -591,52 +591,65 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         let mut grids = Vec::with_capacity(images.len() * 3);
         let mut rows = Vec::with_capacity(images.len());
         let mut written = 0;
-        let mut shared: Option<ClipBicubic> = None;
-        let mut reuse_buf: Vec<u8> = Vec::new();
-        let mut resize_scratch = ClipResizeScratch::default();
+        #[derive(Default)]
+        struct RunScratch {
+            shared: Option<ClipBicubic>,
+            resize_scratch: ClipResizeScratch,
+            reuse_buf: Vec<u8>,
+        }
+        impl RunScratch {
+            fn clear(&mut self) {
+                self.shared = None;
+                self.resize_scratch.drop_slots_from(0);
+                self.reuse_buf = Vec::new();
+            }
+        }
+        let mut run = RunScratch::default();
         for (idx, (image, plan)) in images.iter().zip(&plans).enumerate() {
             let (width, height, data) = pil_rgb_bytes(image);
             let source = (width as u32, height as u32);
             let target = (plan.width as u32, plan.height as u32);
-            let next_same = images
-                .get(idx + 1)
-                .is_some_and(|next| (next.width(), next.height()) == source);
-            if shared.as_ref().is_some_and(|k| !k.takes_to(source, target)) {
-                shared = None;
-                resize_scratch.drop_slots_from(0);
-                reuse_buf = Vec::new();
-            }
-            if do_resize && shared.is_none() && next_same {
-                shared = ClipBicubic::torch_aa_lanczos(2, source, target);
+            let next_same =
+                images
+                    .get(idx + 1)
+                    .zip(plans.get(idx + 1))
+                    .is_some_and(|(next, next_plan)| {
+                        (next.width(), next.height()) == source
+                            && (next_plan.width as u32, next_plan.height as u32) == target
+                    });
+            if do_resize && run.shared.is_none() && next_same {
+                run.shared = ClipBicubic::torch_aa_lanczos(2, source, target);
             }
             let item_rows = plan.grid_h * plan.grid_w;
             let dst = &mut out[written * features..][..item_rows * features];
-            let reused = match shared.as_ref() {
+            let reused = match run.shared.as_ref() {
                 Some(kernels) => {
                     let frame_bytes = frame_byte_len(*plan)?;
-                    if reuse_buf.len() != frame_bytes {
-                        reuse_buf.clear();
-                        reuse_buf
+                    if run.reuse_buf.len() != frame_bytes {
+                        run.reuse_buf.clear();
+                        run.reuse_buf
                             .try_reserve_exact(frame_bytes)
                             .map_err(refused_frame)?;
-                        reuse_buf.resize(frame_bytes, 0);
+                        run.reuse_buf.resize(frame_bytes, 0);
                     }
-                    resize_scratch.resize_into(kernels, source.0, source.1, &data, &mut reuse_buf)
+                    run.resize_scratch.resize_into(
+                        kernels,
+                        source.0,
+                        source.1,
+                        &data,
+                        &mut run.reuse_buf,
+                    )
                 }
                 None => false,
             };
             if reused {
-                patchify_group(&[&reuse_buf], *plan, settings, dst);
+                patchify_group(&[&run.reuse_buf], *plan, settings, dst);
                 if !next_same {
-                    shared = None;
-                    resize_scratch.drop_slots_from(0);
-                    reuse_buf = Vec::new();
+                    run.clear();
                 }
             } else {
-                if shared.is_some() {
-                    shared = None;
-                    resize_scratch.drop_slots_from(0);
-                    reuse_buf = Vec::new();
+                if run.shared.is_some() {
+                    run.clear();
                 }
                 let frame = resized_frame(data, width, height, *plan, do_resize)?;
                 patchify_group(&[&frame.data], *plan, settings, dst);
