@@ -1480,3 +1480,70 @@ fn chat_message_direct_by_kind_matches_derived_across_all_roles_and_edges() {
         assert!(extract(body).is_err(), "direct unexpectedly accepted {msg}");
     }
 }
+
+#[test]
+fn chat_request_in_place_visitor_preserves_defaults_owned_keys_and_cross_loop_handoff() {
+    // Minimal re-serialization pins every field's wire default in `wire_default_chat_request`.
+    let minimal: ChatCompletionRequest =
+        serde_json::from_str(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#)
+            .expect("minimal request deserializes");
+    let min_val = serde_json::to_value(&minimal).unwrap();
+    let mut keys: Vec<&str> = min_val
+        .as_object()
+        .expect("serialized object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["logprobs", "messages", "model", "stream"]);
+    assert_eq!(min_val["logprobs"], json!(false));
+    assert_eq!(min_val["stream"], json!(false));
+
+    // Rust `Default::default()` stays distinct from wire defaults.
+    let rust_default = ChatCompletionRequest::default();
+    assert!(!rust_default.skip_special_tokens);
+    assert!(!rust_default.separate_reasoning);
+    assert!(!rust_default.stream_reasoning);
+
+    // Owned `Value` keys with an unknown key before any optional field exercise
+    // `ChatRequestKeySeed::<true>::visit_string` and `lookup_optional_or_store_owned_chat_key`.
+    let from_val: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "x_custom": 7,
+        "temperature": 0.5
+    }))
+    .expect("from_value keys deserialize through visit_string");
+    assert_eq!(from_val.model, "m");
+    assert_eq!(from_val.messages.len(), 1);
+    assert_eq!(from_val.temperature, Some(0.5));
+    assert_eq!(from_val.other.get("x_custom"), Some(&json!(7)));
+
+    // Duplicate required keys crossing from the fast loop into `finish_chat_request_with_optional_fields`
+    // must be refused against the handed-off `seen` mask, and type errors after allocated fields still fail.
+    for (body, expected_substr) in [
+        (
+            r#"{"model":"m","stream":true,"model":"m2","messages":[{"role":"user","content":"hi"}]}"#,
+            "duplicate field `model`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1.0,"model":"m2"}"#,
+            "duplicate field `model`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1.0,"messages":[]}"#,
+            "duplicate field `messages`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":"hot"}"#,
+            "invalid type",
+        ),
+    ] {
+        let err = serde_json::from_str::<ChatCompletionRequest>(body)
+            .expect_err("invalid input must error");
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected `{expected_substr}` in `{err}` for `{body}`"
+        );
+    }
+}
