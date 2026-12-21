@@ -300,9 +300,7 @@ fn no_other_place_of_a_ring_asks_the_maker() {
         profile.expect("the preset's profile").clone()
     };
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = manual.rule(0).cloned().expect("its rule");
-    rule.sticky_header = String::new();
-    rule.headers = Vec::new();
+    let rule = manual.rule(0).cloned().expect("its rule");
     let mut ruled = ring();
     ruled.set_rule(0, Some(rule));
     let mut shadowed = ring();

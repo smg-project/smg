@@ -5,7 +5,7 @@
 use std::{
     collections::{hash_map, BTreeMap},
     ops::Deref,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use prost::Message;
@@ -129,11 +129,11 @@ pub(crate) struct TokenSlice(Option<Arc<Vec<u32>>>, u32, u32);
 impl Deref for TokenSlice {
     type Target = [u32];
 
-    fn deref(&self) -> &Self::Target {
-        let s = self.1 as usize;
-        self.0
-            .as_deref()
-            .map_or(&[], |c| &c[s..s + self.2 as usize])
+    fn deref(&self) -> &[u32] {
+        match &self.0 {
+            Some(c) => &c[self.1 as usize..(self.1 + self.2) as usize],
+            None => &[],
+        }
     }
 }
 
@@ -141,36 +141,36 @@ impl Deref for TokenSlice {
 pub(crate) struct LiveBlock {
     slot: SlotBlock,
     pub tokens: TokenSlice,
+    entry_len: OnceLock<usize>,
 }
 
 impl Deref for LiveBlock {
     type Target = SlotBlock;
 
-    fn deref(&self) -> &Self::Target {
+    fn deref(&self) -> &SlotBlock {
         &self.slot
     }
 }
 
 impl LiveBlock {
     fn entry_len(&self) -> usize {
-        let tag = |n: u64| 1 + varint_len(n);
-        let mut len = usize::from(self.hash != 0) * tag(self.hash.cast_unsigned());
-        if !self.tokens.is_empty() {
-            let body: usize = self.tokens.iter().map(|&t| varint_len(u64::from(t))).sum();
-            len += tag(body as u64) + body;
-        }
-        len += usize::from(self.block_size != 0) * tag(i64::from(self.block_size).cast_unsigned());
-        if let Some(extras) = &self.extras {
-            len += extras.lora_id.map_or(0, |id| tag(id.cast_unsigned()));
-            for key in &extras.extra_keys {
-                let k = key.encoded_len();
-                len += tag(k as u64) + k;
+        *self.entry_len.get_or_init(|| {
+            let itag = |n: i64| 1 + varint_len(n.cast_unsigned());
+            let ltag = |n: usize| 1 + varint_len(n as u64) + n;
+            let mut len = usize::from(self.hash != 0) * itag(self.hash)
+                + usize::from(self.block_size != 0) * itag(i64::from(self.block_size))
+                + self.cache_level().map_or(0, |l| itag(i64::from(l)));
+            if !self.tokens.is_empty() {
+                len += ltag(self.tokens.iter().map(|&t| varint_len(u64::from(t))).sum());
             }
-        }
-        len += self
-            .cache_level()
-            .map_or(0, |lvl| tag(i64::from(lvl).cast_unsigned()));
-        tag(len as u64) + len
+            if let Some(ex) = &self.extras {
+                len += ex.lora_id.map_or(0, itag);
+                for k in &ex.extra_keys {
+                    len += ltag(k.encoded_len());
+                }
+            }
+            ltag(len)
+        })
     }
 }
 
@@ -211,22 +211,19 @@ impl TokenSlab {
         }
         if len <= MAX_SLAB_STRIDE {
             let idx = self.pools.iter().position(|p| p.stride == len).or_else(|| {
-                let shift = (TOKEN_CHUNK_MAX_U32S / len)
+                let i = if self.pools.len() < MAX_STRIDE_POOLS {
+                    self.pools.push(StridePool::default());
+                    self.pools.len() - 1
+                } else {
+                    self.pools.iter().position(|p| p.live == 0)?
+                };
+                let p = &mut self.pools[i];
+                *p = StridePool::default();
+                p.stride = len;
+                p.shift = (TOKEN_CHUNK_MAX_U32S / len)
                     .min(TOKEN_CHUNK_MAX_BLOCKS)
                     .ilog2();
-                let pool = StridePool {
-                    stride: len,
-                    shift,
-                    ..Default::default()
-                };
-                if self.pools.len() < MAX_STRIDE_POOLS {
-                    self.pools.push(pool);
-                    Some(self.pools.len() - 1)
-                } else {
-                    let i = self.pools.iter().position(|p| p.live == 0)?;
-                    self.pools[i] = pool;
-                    Some(i)
-                }
+                Some(i)
             });
             if let Some(i) = idx {
                 let p = &mut self.pools[i];
@@ -259,21 +256,38 @@ impl TokenSlab {
         (TOKEN_POOL_OVERFLOW, slot)
     }
 
-    fn get_slice(&self, pool: u8, slot: u32) -> TokenSlice {
-        if pool == TOKEN_POOL_OVERFLOW {
-            let Some(c) = self.overflow.get(slot as usize).and_then(Clone::clone) else {
-                return TokenSlice::default();
+    fn snap(&self, block: &SlotBlock, cache: Option<&mut ChunkCache>) -> SnapshotEntry {
+        let (pool, slot) = (block.token_pool, block.token_slot);
+        let tokens = if pool == TOKEN_POOL_OVERFLOW {
+            match self.overflow.get(slot as usize).and_then(Option::as_ref) {
+                Some(c) => TokenSlice(
+                    Some(Arc::clone(c)),
+                    0,
+                    u32::try_from(c.len()).unwrap_or(u32::MAX),
+                ),
+                None => TokenSlice::default(),
+            }
+        } else if let Some(p) = self.pools.get(pool as usize) {
+            let ci = slot >> p.shift;
+            let start = ((slot as usize) & ((1usize << p.shift) - 1)) * p.stride;
+            let c = match cache {
+                Some(m) => m
+                    .entry((pool, ci))
+                    .or_insert_with(|| Arc::clone(&p.chunks[ci as usize])),
+                None => &p.chunks[ci as usize],
             };
-            let len = u32::try_from(c.len()).unwrap_or(u32::MAX);
-            return TokenSlice(Some(c), 0, len);
-        }
-        let Some(p) = self.pools.get(pool as usize) else {
-            return TokenSlice::default();
+            TokenSlice(Some(Arc::clone(c)), start as u32, p.stride as u32)
+        } else {
+            TokenSlice::default()
         };
-        let s = slot as usize;
-        let start = (s & ((1usize << p.shift) - 1)) * p.stride;
-        let chunk = Arc::clone(&p.chunks[s >> p.shift]);
-        TokenSlice(Some(chunk), start as u32, p.stride as u32)
+        SnapshotEntry {
+            block: Arc::new(LiveBlock {
+                slot: block.clone(),
+                tokens,
+                entry_len: OnceLock::new(),
+            }),
+            copies: u32::from(block.copies),
+        }
     }
 
     fn remove(&mut self, pool: u8, slot: u32) {
@@ -301,21 +315,14 @@ struct RankBlocks {
     copying: Vec<CopyLog>,
 }
 
+type ChunkCache = FxHashMap<(u8, u32), Arc<Vec<u32>>>;
+
 struct CopyLog {
     id: u64,
     next: usize,
     len: usize,
     saved: FxHashMap<u32, Option<SnapshotEntry>>,
-}
-
-fn snapshot_of(block: &SlotBlock, tokens: &TokenSlab) -> SnapshotEntry {
-    SnapshotEntry {
-        block: Arc::new(LiveBlock {
-            slot: block.clone(),
-            tokens: tokens.get_slice(block.token_pool, block.token_slot),
-        }),
-        copies: u32::from(block.copies),
-    }
+    chunks: ChunkCache,
 }
 
 /// Call before any change to `slot`, and before the token slot its block names is freed, so a
@@ -323,10 +330,11 @@ fn snapshot_of(block: &SlotBlock, tokens: &TokenSlab) -> SnapshotEntry {
 fn keep_slot(copying: &mut [CopyLog], slots: &[Option<SlotBlock>], tokens: &TokenSlab, slot: u32) {
     let at = slot as usize;
     for log in copying {
-        if (log.next..log.len).contains(&at) {
-            log.saved
-                .entry(slot)
-                .or_insert_with(|| slots[at].as_ref().map(|block| snapshot_of(block, tokens)));
+        if (log.next..log.len).contains(&at) && !log.saved.contains_key(&slot) {
+            let saved = slots[at]
+                .as_ref()
+                .map(|b| tokens.snap(b, Some(&mut log.chunks)));
+            log.saved.insert(slot, saved);
         }
     }
 }
@@ -349,37 +357,28 @@ impl RankBlocks {
         self.copying.iter().any(|log| log.id == id)
     }
 
-    fn store_or_inc(
-        &mut self,
-        key: BlockKey,
-        tokens: &[u32],
-        build: impl FnOnce() -> SlotBlock,
-    ) -> Option<bool> {
-        match self.index.entry(key) {
+    fn store(&mut self, k: BlockKey, toks: &[u32], f: impl FnOnce() -> SlotBlock) -> Option<bool> {
+        match self.index.entry(k) {
             hash_map::Entry::Occupied(occupied) => {
                 let slot = *occupied.get();
-                let at = slot as usize;
-                if !matches!(&self.slots[at], Some(b) if u32::from(b.copies) < COPIES_CAP) {
+                if u32::from(self.slots[slot as usize].as_ref()?.copies) >= COPIES_CAP {
                     return None;
                 }
                 keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
-                if let Some(block) = self.slots[at].as_mut() {
-                    block.copies += 1;
-                }
+                self.slots[slot as usize].as_mut()?.copies += 1;
                 Some(false)
             }
             hash_map::Entry::Vacant(vacant) => {
-                let reused = self.free.pop();
-                if let Some(slot) = reused {
-                    keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
-                }
-                let mut block = build();
-                (block.token_pool, block.token_slot) = self.tokens.insert(tokens);
-                let overflow = block.token_pool == TOKEN_POOL_OVERFLOW;
-                let slot = reused.unwrap_or_else(|| {
+                let slot = if let Some(s) = self.free.pop() {
+                    keep_slot(&mut self.copying, &self.slots, &self.tokens, s);
+                    s
+                } else {
                     self.slots.push(None);
                     u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
-                });
+                };
+                let mut block = f();
+                (block.token_pool, block.token_slot) = self.tokens.insert(toks);
+                let overflow = block.token_pool == TOKEN_POOL_OVERFLOW;
                 self.slots[slot as usize] = Some(block);
                 vacant.insert(slot);
                 self.live += 1;
@@ -400,12 +399,12 @@ impl RankBlocks {
         if block.copies > 1 {
             block.copies -= 1;
         } else {
+            let (pool, tok) = (block.token_pool, block.token_slot);
             occupied.remove();
-            if let Some(removed) = self.slots[slot as usize].take() {
-                self.tokens.remove(removed.token_pool, removed.token_slot);
-                self.free.push(slot);
-                self.live -= 1;
-            }
+            self.slots[slot as usize] = None;
+            self.tokens.remove(pool, tok);
+            self.free.push(slot);
+            self.live -= 1;
         }
         true
     }
@@ -415,7 +414,7 @@ impl RankBlocks {
     }
 
     fn snapshot_entry(&self, block: &SlotBlock) -> SnapshotEntry {
-        snapshot_of(block, &self.tokens)
+        self.tokens.snap(block, None)
     }
 
     fn iter(&self) -> impl Iterator<Item = &SlotBlock> {
@@ -527,7 +526,7 @@ impl LiveState {
         let mut parent = stored.parent_block_hash;
         for block in &stored.blocks {
             let key = (tier, lane, block.block_hash);
-            if let Some(overflow) = blocks.store_or_inc(key, &block.token_ids, || {
+            if let Some(overflow) = blocks.store(key, &block.token_ids, || {
                 self.order += 1;
                 let mut flags = 0u8;
                 if parent.is_some() {
@@ -681,6 +680,7 @@ impl LiveState {
                 next: 0,
                 len: blocks.slots.len(),
                 saved: FxHashMap::default(),
+                chunks: ChunkCache::default(),
             });
             ranks.push((*rank, Vec::with_capacity(blocks.len())));
         }
@@ -738,7 +738,7 @@ impl LiveState {
                 };
                 let entry = match saved {
                     Some(at_cut) => at_cut,
-                    None => slot.as_ref().map(|block| snapshot_of(block, tokens)),
+                    None => slot.as_ref().map(|b| tokens.snap(b, Some(&mut log.chunks))),
                 };
                 if let Some(entry) = entry {
                     out.push(entry);
@@ -1054,8 +1054,7 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
     grouped.sort_unstable_by_key(|entry| entry.block.order);
     // Prepending in reverse preserves ascending `entries` order.
     assert!(entries.len() < NO_NEXT as usize);
-    let mut head: FxHashMap<i64, u32> =
-        FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+    let mut head = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
     let mut next: Vec<u32> = vec![NO_NEXT; entries.len()];
     for index in (0..entries.len()).rev() {
         let idx = index as u32;

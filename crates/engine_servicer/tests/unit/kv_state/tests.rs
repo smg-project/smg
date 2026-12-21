@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use smg_grpc_client::common_proto::{KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheEvent};
 
@@ -1034,13 +1037,21 @@ fn token_slab_handles_empty_multi_stride_chunk_rollover_and_cow_snapshots() {
 fn token_slab_caps_chunk_bytes_routes_oversized_to_overflow_and_reclaims_empty_pools() {
     let device = KvCacheTier::Device;
     let mut state = LiveState::new();
+    let expected =
+        |len: usize, seed: u32| -> Vec<u32> { (0..len as u32).map(|i| seed + i).collect() };
+    let tokens_of = |view: &SnapshotView, rank: Option<i32>| -> HashMap<i64, Vec<u32>> {
+        view[&rank]
+            .iter()
+            .map(|(_, _, hash, _, tokens)| (*hash, tokens.clone()))
+            .collect()
+    };
     let custom = |hash: i64, len: usize, seed: u32| KvCacheEvent {
         event_id: 1,
         data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
             blocks: vec![KvBlock {
                 block_hash: hash,
                 block_size: len as i32,
-                token_ids: (0..len as u32).map(|i| seed + i).collect(),
+                token_ids: expected(len, seed),
                 ..Default::default()
             }],
             parent_block_hash: None,
@@ -1061,6 +1072,9 @@ fn token_slab_caps_chunk_bytes_routes_oversized_to_overflow_and_reclaims_empty_p
     assert_eq!(state.ranks[&Some(0)].tokens.overflow.len(), 2);
 
     let cut0 = snapshot_view(state.snapshot());
+    let cut0_tokens = tokens_of(&cut0.0, Some(0));
+    assert_eq!(cut0_tokens[&1], expected(MAX_SLAB_STRIDE + 1, 100));
+    assert_eq!(cut0_tokens[&2], expected(8_192, 5_000));
     let mut copy0 = state.begin_snapshot();
     state.apply(&batch(3, Some(0), vec![removed(&[1, 2], device)]));
     assert!(state.ranks[&Some(0)]
@@ -1077,6 +1091,11 @@ fn token_slab_caps_chunk_bytes_routes_oversized_to_overflow_and_reclaims_empty_p
     assert_eq!(state.ranks[&Some(0)].tokens.overflow.len(), 2);
     assert!(state.copy_snapshot(&mut copy0, 10).0);
     assert_eq!(snapshot_view(copy0.finish()), cut0);
+    let after_reuse = snapshot_view(state.snapshot());
+    assert_eq!(
+        tokens_of(&after_reuse.0, Some(0))[&3],
+        expected(MAX_SLAB_STRIDE + 2, 9_000)
+    );
 
     state.apply(&batch(5, Some(0), vec![custom(10, 1_152, 1)]));
     state.apply(&batch(6, Some(0), vec![custom(11, MAX_SLAB_STRIDE, 2)]));
@@ -1105,6 +1124,9 @@ fn token_slab_caps_chunk_bytes_routes_oversized_to_overflow_and_reclaims_empty_p
     assert_eq!(state.counts().token_overflow, 4);
 
     let cut1 = snapshot_view(state.snapshot());
+    let cut1_tokens = tokens_of(&cut1.0, Some(1));
+    assert_eq!(cut1_tokens[&103], expected(3, 30));
+    assert_eq!(cut1_tokens[&200], expected(MAX_STRIDE_POOLS + 1, 900));
     let mut copy1 = state.begin_snapshot();
     state.apply(&batch(31, Some(1), vec![removed(&[103], device)]));
     state.apply(&batch(
@@ -1119,6 +1141,152 @@ fn token_slab_caps_chunk_bytes_routes_oversized_to_overflow_and_reclaims_empty_p
     );
     assert!(state.copy_snapshot(&mut copy1, 100).0);
     assert_eq!(snapshot_view(copy1.finish()), cut1);
+    let after_reclaim = snapshot_view(state.snapshot());
+    assert_eq!(
+        tokens_of(&after_reclaim.0, Some(1))[&201],
+        expected(MAX_STRIDE_POOLS + 2, 1_000)
+    );
+}
+
+#[test]
+fn stepped_snapshot_caches_one_chunk_version_under_churn() {
+    const STRIDE: usize = 64;
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    let tokens_for =
+        |seed: u32| -> Vec<u32> { (0..STRIDE as u32).map(|i| seed * 128 + i).collect() };
+    let store_one = |hash: i64, seed: u32| KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+            blocks: vec![KvBlock {
+                block_hash: hash,
+                block_size: STRIDE as i32,
+                token_ids: tokens_for(seed),
+                ..Default::default()
+            }],
+            parent_block_hash: None,
+            tier: Some(device as i32),
+            medium: Some("GPU".to_string()),
+            ..Default::default()
+        })),
+    };
+    let mut seq = 1u64;
+    for i in 0..64i64 {
+        state.apply(&batch(seq, Some(0), vec![store_one(i, i as u32)]));
+        seq += 1;
+    }
+    for i in 0..TOKEN_CHUNK_MAX_BLOCKS as i64 {
+        state.apply(&batch(seq, Some(1), vec![store_one(i, 1_000 + i as u32)]));
+        seq += 1;
+    }
+    assert_eq!(state.ranks[&Some(1)].tokens.pools[0].chunks.len(), 1);
+
+    let at_cut = snapshot_view(state.snapshot());
+    let chunk_ptr = |state: &LiveState, rank: i32| {
+        Arc::as_ptr(&state.ranks[&Some(rank)].tokens.pools[0].chunks[0])
+    };
+    let mut r0_ptr = chunk_ptr(&state, 0);
+    let r1_ptr0 = chunk_ptr(&state, 1);
+    let mut copy = state.begin_snapshot();
+
+    let mut r1_ptr1 = r1_ptr0;
+    for i in 0..512i64 {
+        state.apply(&batch(
+            seq,
+            Some(1),
+            vec![
+                removed(&[i], device),
+                store_one(10_000 + i, 10_000 + i as u32),
+            ],
+        ));
+        seq += 1;
+        let ptr = chunk_ptr(&state, 1);
+        if i == 0 {
+            assert_ne!(ptr, r1_ptr0);
+            r1_ptr1 = ptr;
+        } else {
+            assert_eq!(ptr, r1_ptr1);
+        }
+    }
+
+    assert!(!state.copy_snapshot(&mut copy, 16).0);
+    let (mut r0_copies, mut r0_i, mut r1_i) = (0usize, 0i64, 0i64);
+    loop {
+        if r0_i < 32 {
+            state.apply(&batch(
+                seq,
+                Some(0),
+                vec![
+                    removed(&[32 + r0_i], device),
+                    store_one(20_000 + r0_i, 20_000 + r0_i as u32),
+                ],
+            ));
+            seq += 1;
+            let ptr = chunk_ptr(&state, 0);
+            if ptr != r0_ptr {
+                r0_copies += 1;
+                r0_ptr = ptr;
+            }
+            r0_i += 1;
+        }
+        if r1_i < 256 {
+            state.apply(&batch(
+                seq,
+                Some(1),
+                vec![
+                    removed(&[768 + r1_i], device),
+                    store_one(30_000 + r1_i, 30_000 + r1_i as u32),
+                ],
+            ));
+            seq += 1;
+            assert_eq!(chunk_ptr(&state, 1), r1_ptr1);
+            r1_i += 1;
+        }
+        if state.copy_snapshot(&mut copy, 32).0 {
+            break;
+        }
+    }
+    assert_eq!(r0_copies, 1);
+
+    let snap = copy.finish();
+    for (rank, entries) in &snap.ranks {
+        let distinct: HashSet<*const Vec<u32>> = entries
+            .iter()
+            .filter_map(|e| e.block.tokens.0.as_ref().map(Arc::as_ptr))
+            .collect();
+        assert_eq!(distinct.len(), 1, "rank {rank:?} retained multiple chunks");
+    }
+    assert_eq!(snapshot_view(snap), at_cut);
+    let live = snapshot_view(state.snapshot()).0;
+    let r1_live: HashMap<i64, Vec<u32>> = live[&Some(1)]
+        .iter()
+        .map(|(_, _, h, _, t)| (*h, t.clone()))
+        .collect();
+    assert_eq!(r1_live[&10_000], tokens_for(10_000));
+    assert_eq!(r1_live[&30_000], tokens_for(30_000));
+}
+
+#[test]
+fn snapshot_sizing_caches_entry_len_once_per_distinct_block() {
+    let device = KvCacheTier::Device;
+    let mut state = LiveState::new();
+    for seq in 0..COPIES_CAP {
+        state.apply(&batch(
+            1 + u64::from(seq),
+            Some(0),
+            vec![stored(None, &[10], device)],
+        ));
+    }
+    let snap = state.snapshot();
+    let shared = Arc::clone(&snap.ranks[0].1[0].block);
+    assert!(shared.entry_len.get().is_none());
+
+    let chunks = SnapshotChunks::at(snap, 100, 1.0, 0);
+    let raw = block(10).encoded_len();
+    let expected = 1 + varint_len(raw as u64) + raw;
+    assert_eq!(shared.entry_len.get(), Some(&expected));
+    assert_eq!(chunks.ranks[0].1.len(), COPIES_CAP as usize);
+    assert!(chunks.ranks[0].1.iter().all(|u| Arc::ptr_eq(u, &shared)));
 }
 
 #[test]
@@ -1189,9 +1357,12 @@ fn entry_len_matches_protobuf_encoded_len_for_every_field() {
                 copies: 1,
             },
             tokens,
+            entry_len: OnceLock::new(),
         };
         let raw = proto.encoded_len();
         let expected = 1 + varint_len(raw as u64) + raw;
+        assert!(block.entry_len.get().is_none());
         assert_eq!(block.entry_len(), expected);
+        assert_eq!(block.entry_len.get(), Some(&expected));
     }
 }
