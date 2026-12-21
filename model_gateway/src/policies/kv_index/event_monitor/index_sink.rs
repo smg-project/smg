@@ -19,11 +19,12 @@ use smg_worker::{
     },
     metrics::writers::Metrics,
 };
+use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 use super::{
     admission::{self, RankTarget, WorkerStreamState},
-    port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+    port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason, ResyncWatch},
     KvBlockSize, KvEventMonitor,
 };
 use crate::policies::kv_index::index_backend::{KvIndex, WorkerBlocks};
@@ -44,6 +45,7 @@ struct Row {
     model_id: String,
     state: Mutex<WorkerStreamState>,
     refused_members: Mutex<Vec<String>>,
+    resync_tx: watch::Sender<u64>,
 }
 
 pub(crate) struct IndexSink {
@@ -103,6 +105,10 @@ impl KvEventSink for OpenRow {
 
     fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
         self.sink.resync(id, rank, reason);
+    }
+
+    fn take_resync(&self, id: RowId) -> Option<ResyncWatch> {
+        self.sink.take_resync(id)
     }
 
     fn cursor(&self, id: RowId, rank: u16) -> Option<KvCursor> {
@@ -295,6 +301,7 @@ impl IndexSink {
             model_id: model_id.to_string(),
             state: Mutex::new(state),
             refused_members: Mutex::new(Vec::new()),
+            resync_tx: watch::channel(0).0,
         });
         let mut replaced = Vec::new();
         if let (Some(engine_key), Some(pending_id)) = (row.engine_key.as_deref(), pending_id) {
@@ -361,12 +368,11 @@ impl IndexSink {
                 index: WorkerIndexState::default(),
             },
         );
-        let outcome = if seen {
-            MemberEnroll::Resync
-        } else {
-            MemberEnroll::Attached
-        };
-        (outcome, old)
+        if seen {
+            state.resync_requested = state.resync_requested.wrapping_add(1);
+            let _ = row.resync_tx.send(state.resync_requested);
+        }
+        (MemberEnroll::Attached, old)
     }
 
     pub(super) fn enroll_member_checked(
@@ -404,7 +410,7 @@ impl IndexSink {
         outcome
     }
 
-    /// Returns `true` if batches for this rank already arrived on the open stream before it joined.
+    /// Returns `true` if `enroll_member_checked` requested a task-level restart.
     #[cfg(test)]
     pub(super) fn enroll_member(
         &self,
@@ -413,6 +419,12 @@ impl IndexSink {
         rank: Option<usize>,
     ) -> bool {
         self.enroll_member_checked(engine_key, worker_url, rank) == MemberEnroll::Resync
+    }
+
+    #[cfg(test)]
+    pub(super) fn resync_requested(&self, id: RowId) -> u64 {
+        self.row(id)
+            .map_or(0, |row| row.state.lock().resync_requested)
     }
 
     /// Drains queued members refused for capacity when `engine_key`'s carrier opened; a failed
@@ -560,6 +572,27 @@ impl KvEventSink for IndexSink {
             &row.worker_url,
             reason,
         );
+    }
+
+    fn take_resync(&self, id: RowId) -> Option<ResyncWatch> {
+        let row = self.row(id)?;
+        let mut state = row.state.lock();
+        state.targets.as_ref()?;
+        let resynced = state.resync_applied != state.resync_requested;
+        if resynced {
+            state.resync_applied = state.resync_requested;
+            KvEventMonitor::reset_worker_in_place(
+                &row.index,
+                row.worker_id,
+                &mut state,
+                &row.worker_url,
+            );
+        }
+        Some(ResyncWatch {
+            changes: row.resync_tx.subscribe(),
+            applied: state.resync_applied,
+            resynced,
+        })
     }
 
     fn cursor(&self, id: RowId, rank: u16) -> Option<KvCursor> {

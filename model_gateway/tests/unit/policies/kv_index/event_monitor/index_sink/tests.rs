@@ -10,6 +10,7 @@ use smg_worker::{
 use super::{super::IndexHost, *};
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
+mod capacity_resync;
 mod connection_reset;
 mod memory_reclaim;
 mod stream_recovery;
@@ -407,9 +408,15 @@ fn an_engine_row_indexes_all_attached_ranks_and_purges_members_independently() {
             admit(&sink, id, &stored(12, 7_000, Some(2))),
             BatchOutcome::Applied
         );
+        assert_eq!(sink.resync_requested(id), 0);
         assert!(
-            sink.enroll_member(engine, &urls[2], Some(2)),
-            "late re-join after rank 2 batches arrived requests resync"
+            !sink.enroll_member(engine, &urls[2], Some(2)),
+            "late re-join must not request a task-level Resync restart"
+        );
+        assert_eq!(
+            sink.resync_requested(id),
+            1,
+            "late re-join after rank 2 batches arrived schedules an in-place resync"
         );
 
         sink.removed(id);
@@ -441,9 +448,11 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
         0,
         "shared nonzero carrier must not index unranked batches"
     );
-    assert!(
-        sink_a.enroll_member(engine_a, &a0, Some(0)),
-        "rank 0 joining after unranked batches moved cursor 0 must request resync"
+    assert!(!sink_a.enroll_member(engine_a, &a0, Some(0)));
+    assert_eq!(
+        sink_a.resync_requested(_row_a.id),
+        1,
+        "rank 0 joining after unranked batches moved cursor 0 must schedule in-place resync"
     );
 
     let engine_b = "grpc://dp-unranked-b:9000";
@@ -462,6 +471,11 @@ fn a_late_joining_rank_zero_after_unranked_batches_requests_resync_and_upper_ran
     assert!(
         !sink_b.enroll_member(engine_b, &b1, Some(1)),
         "upper rank joining after rank-0 unranked batch needs no resync"
+    );
+    assert_eq!(
+        sink_b.resync_requested(_row_b.id),
+        0,
+        "upper rank joining after rank-0 unranked batch schedules no in-place resync"
     );
 }
 
@@ -642,13 +656,17 @@ fn a_rank_rejoining_immediately_after_removal_requests_resync() {
         assert!(index.worker_id(&rank1).is_none());
         assert!(index.worker_id(&rank2).is_none());
 
-        assert!(
-            sink.enroll_member(engine, &rank2, Some(2)),
-            "immediate rejoin without an intervening batch must request resync"
+        assert!(!sink.enroll_member(engine, &rank2, Some(2)));
+        assert_eq!(
+            sink.resync_requested(id),
+            1,
+            "immediate rejoin without an intervening batch must schedule in-place resync"
         );
-        assert!(
-            sink.enroll_member(engine, &rank1, Some(1)),
-            "immediate rejoin after a seq-0 batch must request resync"
+        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.resync_requested(id),
+            2,
+            "immediate rejoin after a seq-0 batch must schedule in-place resync"
         );
 
         assert_eq!(
@@ -947,9 +965,11 @@ fn a_late_joining_rank_requests_resync_after_cursor_reset_and_preserves_pending_
             Some(KvCursor::default()),
             "resync reset rank 1's cursor in place while keeping its seen entry"
         );
-        assert!(
-            sink.enroll_member(engine, &rank1, Some(1)),
-            "late-joining rank 1 must still request resync after cursor reset"
+        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.resync_requested(id),
+            1,
+            "late-joining rank 1 must still schedule in-place resync after cursor reset"
         );
     });
 }
@@ -1010,9 +1030,11 @@ fn a_detached_rank_with_pending_gap_does_not_request_another_replay() {
             Some(0.0),
             "detached rank gaps must not be recorded against the carrier"
         );
-        assert!(
-            sink.enroll_member(engine, &rank1, Some(1)),
-            "rejoining after detach still requests resync"
+        assert!(!sink.enroll_member(engine, &rank1, Some(1)));
+        assert_eq!(
+            sink.resync_requested(id),
+            1,
+            "rejoining after detach still schedules in-place resync"
         );
     });
 }
@@ -1061,9 +1083,11 @@ fn detaching_rank_zero_preserves_resume_sequence_while_canceling_pending_replay(
     );
     let rank1_id = index.worker_id(&rank1).unwrap();
     assert_eq!(index.worker_block_count(rank1_id), 1);
-    assert!(
-        sink.enroll_member(engine, &rank0, Some(0)),
-        "rejoining rank 0 still requests resync"
+    assert!(!sink.enroll_member(engine, &rank0, Some(0)));
+    assert_eq!(
+        sink.resync_requested(id),
+        1,
+        "rejoining rank 0 still schedules in-place resync"
     );
 }
 
@@ -1370,7 +1394,8 @@ fn dropping_a_stale_unopened_ticket_leaves_newer_pending_enrollment_and_members_
     assert_eq!(index.worker_block_count(id1), 1);
     host.remove_member(engine, rank1.url());
     assert!(index.worker_id(rank1.url()).is_none());
-    assert!(host.enroll_member(engine, &rank1, "m"));
+    assert!(!host.enroll_member(engine, &rank1, "m"));
+    assert_eq!(host.sink.resync_requested(row_id), 1);
     assert!(index.worker_id(rank1.url()).is_some());
     feed.removed(row_id);
     assert_eq!(host.sink.engine_rows.lock().len(), 0);
@@ -1773,14 +1798,29 @@ fn enroll_member_checked_reports_full_and_open_records_refused_queued_members() 
     index.remove_worker(fillers[0].1, Default::default());
     assert_eq!(
         sink.enroll_member_checked(engine, &urls[2], Some(2)),
-        MemberEnroll::Resync,
-        "retry succeeds with Resync after batches passed"
+        MemberEnroll::Attached,
+        "retry attaches without Resync teardown after other_rank batches passed"
     );
+    assert_eq!(
+        sink.resync_requested(row.id),
+        1,
+        "retry schedules an in-place resync for missed rank-2 batches"
+    );
+    let watch = row
+        .take_resync(row.id)
+        .expect("shared row exposes in-place resync watch");
+    assert!(watch.resynced);
+    assert_eq!(watch.applied, 1);
     index.remove_worker(fillers[1].1, Default::default());
     assert_eq!(
         sink.enroll_member_checked(engine, &urls[4], Some(4)),
         MemberEnroll::Attached,
         "retry succeeds with Attached when no batches passed"
+    );
+    assert_eq!(
+        sink.resync_requested(row.id),
+        1,
+        "unseen rank schedules no additional resync"
     );
     assert_eq!(row.removed_count(row.id), 4);
 }

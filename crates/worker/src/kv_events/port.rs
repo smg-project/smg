@@ -1,3 +1,6 @@
+#[cfg(feature = "runtime")]
+use tokio::sync::watch;
+
 /// The header facts of one batch, read by the cursor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BatchFacts {
@@ -64,6 +67,15 @@ pub struct KvCursor {
     pub degraded: bool,
 }
 
+/// Watch returned by [`KvEventSink::take_resync`] for an in-place stream resync.
+#[cfg(feature = "runtime")]
+#[derive(Debug)]
+pub struct ResyncWatch {
+    pub changes: watch::Receiver<u64>,
+    pub applied: u64,
+    pub resynced: bool,
+}
+
 /// Where KV event batches are admitted and applied.
 pub trait KvEventSink: Send + Sync {
     /// The batch as the collector's wire crate defines it; a sink reads of it what its own index
@@ -90,6 +102,13 @@ pub trait KvEventSink: Send + Sync {
     /// Reset the id's cursors for `reason`: its blocks go with them, and the next stream is taken
     /// from wherever it starts.
     fn resync(&self, id: Self::Id, rank: Option<u16>, reason: ResyncReason);
+
+    /// Prepares any pending in-place resync for `id` without freeing worker IDs and returns a
+    /// watch for future resync requests.
+    #[cfg(feature = "runtime")]
+    fn take_resync(&self, _id: Self::Id) -> Option<ResyncWatch> {
+        None
+    }
 
     /// The cursor of one rank, when the rank has been heard from.
     fn cursor(&self, id: Self::Id, rank: u16) -> Option<KvCursor>;

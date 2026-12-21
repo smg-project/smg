@@ -15,7 +15,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use super::{
-    port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk},
+    port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, ResyncWatch, SnapshotChunk},
     roster::EngineRoster,
     stats::{kv_stream_error_slot, KvBatchDisposition, KvGapOutcome, KV_STREAM_ERRORS},
 };
@@ -120,6 +120,7 @@ enum StreamResult {
     Error(tonic::Status),
     GapDetected { expected: u64, received: u64 },
     MalformedSnapshot(SnapshotMismatch),
+    ResyncRequested,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +152,7 @@ enum Subscribed {
     Stream(LoadRecordStream),
     Refused(tonic::Status),
     Contacted,
+    ResyncRequested,
     Shutdown,
 }
 
@@ -250,15 +252,33 @@ async fn sleep_or_shutdown(
     }
 }
 
+async fn wait_resync(resync: Option<&mut ResyncWatch>) {
+    match resync {
+        Some(watch) => {
+            let applied = watch.applied;
+            let _ = watch.changes.wait_for(|&rev| rev != applied).await;
+            if *watch.changes.borrow() == applied {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// The shutdown arm is required: without it a call that never answers, retried at every contact,
 /// would keep the task alive past the worker's removal.
-async fn subscribe_with_deadline(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "subscribe call passes connection, cursor, kind, rank, wake, shutdown, resync, and deadline"
+)]
+async fn subscribe_with_resync(
     backend_client: &dyn EngineConnection,
     start_seq: u64,
     kind: SubscriptionKind,
     dp_rank: Option<usize>,
     wake: Option<&Arc<tokio::sync::Notify>>,
     shutdown_rx: &mut oneshot::Receiver<()>,
+    resync: Option<&mut ResyncWatch>,
     deadline: Duration,
 ) -> Subscribed {
     let call = async {
@@ -271,6 +291,9 @@ async fn subscribe_with_deadline(
         }
     };
     tokio::select! {
+        biased;
+        _ = &mut *shutdown_rx => Subscribed::Shutdown,
+        () = wait_resync(resync) => Subscribed::ResyncRequested,
         attempt = tokio::time::timeout(deadline, call) => match attempt {
             Ok(Ok(stream)) => Subscribed::Stream(stream),
             Ok(Err(status)) => Subscribed::Refused(status),
@@ -282,7 +305,6 @@ async fn subscribe_with_deadline(
             woken(wake).await;
             tokio::time::sleep(SUBSCRIBE_RETRY_GRACE).await;
         } => Subscribed::Contacted,
-        _ = &mut *shutdown_rx => Subscribed::Shutdown,
     }
 }
 
@@ -578,6 +600,13 @@ impl Rounds {
             }
         };
 
+        let mut resync = match sub.role {
+            Role::Index { sink, id } => sink.take_resync(id),
+            Role::Loads => None,
+        };
+        if resync.as_ref().is_some_and(|watch| watch.resynced) {
+            backoff.reset();
+        }
         let start_seq = sub.role.resume_sequence();
         // Enable the load timeline on every member before opening the stream, so even the first
         // pushed record reconciles against retained history.
@@ -592,13 +621,14 @@ impl Rounds {
         let zmq = *sub.worker.connection_mode() == ConnectionMode::Zmq;
         // ZMQ stays rank-pinned; shared gRPC streams name no rank.
         let dp_rank = zmq.then(|| sub.worker.dp_rank()).flatten();
-        let subscribed = subscribe_with_deadline(
+        let subscribed = subscribe_with_resync(
             backend_client.as_ref(),
             start_seq,
             sub.role.kind(),
             dp_rank,
             sub.wake,
             shutdown_rx,
+            resync.as_mut(),
             SUBSCRIBE_DEADLINE,
         )
         .await;
@@ -625,6 +655,10 @@ impl Rounds {
                 stream
             }
             Subscribed::Contacted => return Round::Again,
+            Subscribed::ResyncRequested => {
+                backoff.reset();
+                return Round::Again;
+            }
             Subscribed::Shutdown => return Round::Shutdown,
             Subscribed::Refused(e) => {
                 if let Some(round) = Self::classify_terminal_error(sub, &e) {
@@ -661,15 +695,22 @@ impl Rounds {
         };
 
         let mut snapshot = None;
-        let (result, applied) =
-            match Self::drain_stream(sub, stream, &mut snapshot, shutdown_rx).await {
-                Drained::Ended { result, applied } => (result, applied),
-                Drained::Shutdown => return Round::Shutdown,
-            };
+        let (result, applied) = match Self::drain_stream_resync(
+            sub,
+            stream,
+            &mut snapshot,
+            shutdown_rx,
+            resync.as_mut(),
+        )
+        .await
+        {
+            Drained::Ended { result, applied } => (result, applied),
+            Drained::Shutdown => return Round::Shutdown,
+        };
         if applied && !matches!(&result, StreamResult::MalformedSnapshot(_)) {
             backoff.reset();
         }
-        if snapshot.is_some() {
+        if snapshot.is_some() && !matches!(&result, StreamResult::ResyncRequested) {
             if let Role::Index { sink, id } = sub.role {
                 sink.resync(id, None, ResyncReason::SnapshotAbandoned);
                 if let Some(state) = sub.worker.runtime_state() {
@@ -764,6 +805,14 @@ impl Rounds {
                 }
                 Round::Backoff
             }
+            StreamResult::ResyncRequested => {
+                info!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    "KV event row requested in-place resync, reconnecting from zero"
+                );
+                backoff.reset();
+                Round::Again
+            }
         }
     }
 
@@ -788,11 +837,12 @@ impl Rounds {
         });
     }
 
-    async fn drain_stream<S: KvEventSink<Batch = KvEventBatch>>(
+    async fn drain_stream_resync<S: KvEventSink<Batch = KvEventBatch>>(
         sub: &WorkerSubscription<'_, S>,
         stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
         snapshot: &mut Option<SnapshotProgress>,
         shutdown_rx: &mut oneshot::Receiver<()>,
+        resync: Option<&mut ResyncWatch>,
     ) -> Drained {
         let mut applied = false;
         let runtime = sub.worker.runtime_state();
@@ -808,10 +858,12 @@ impl Rounds {
                     }
                 };
                 tokio::select! {
+                    biased;
+                    _ = &mut *shutdown_rx => return Drained::Shutdown,
+                    () = wait_resync(resync) => StreamResult::ResyncRequested,
                     result = Self::process_stream(
                         stream, runtime.as_deref(), sub.worker_url, sink, id, snapshot, on_batch, on_load,
                     ) => result,
-                    _ = &mut *shutdown_rx => return Drained::Shutdown,
                 }
             }
             Role::Loads => {
@@ -1073,6 +1125,39 @@ mod tests {
     };
 
     const URL: &str = "grpc://w1:9000";
+
+    async fn subscribe_with_deadline(
+        backend_client: &dyn EngineConnection,
+        start_seq: u64,
+        kind: SubscriptionKind,
+        dp_rank: Option<usize>,
+        wake: Option<&Arc<tokio::sync::Notify>>,
+        shutdown_rx: &mut oneshot::Receiver<()>,
+        deadline: Duration,
+    ) -> Subscribed {
+        subscribe_with_resync(
+            backend_client,
+            start_seq,
+            kind,
+            dp_rank,
+            wake,
+            shutdown_rx,
+            None,
+            deadline,
+        )
+        .await
+    }
+
+    impl Rounds {
+        async fn drain_stream<S: KvEventSink<Batch = KvEventBatch>>(
+            sub: &WorkerSubscription<'_, S>,
+            stream: impl futures::Stream<Item = Result<KvEventBatch, Status>> + Unpin,
+            snapshot: &mut Option<SnapshotProgress>,
+            shutdown_rx: &mut oneshot::Receiver<()>,
+        ) -> Drained {
+            Self::drain_stream_resync(sub, stream, snapshot, shutdown_rx, None).await
+        }
+    }
 
     fn connected(script: Script) -> (Arc<dyn Worker>, Arc<ScriptedEngine>) {
         let engine = Arc::new(ScriptedEngine::new(script));
@@ -3007,5 +3092,136 @@ mod tests {
         );
         assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
         assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn take_resync_reconnects_open_stream_and_ignores_closed_watch() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use tokio::sync::watch;
+
+        struct ResyncSink {
+            cursor: AtomicU64,
+            requested: AtomicU64,
+            applied: AtomicU64,
+            tx: Mutex<Option<watch::Sender<u64>>>,
+        }
+
+        impl ResyncSink {
+            fn trigger(&self) {
+                let next = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+                    let _ = tx.send(next);
+                }
+            }
+        }
+
+        impl KvEventSink for ResyncSink {
+            type Batch = KvEventBatch;
+            type Id = u8;
+
+            fn admit(&self, _: u8, _: u16, facts: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+                self.cursor.store(facts.sequence, Ordering::SeqCst);
+                BatchOutcome::Applied
+            }
+
+            fn reconnected(&self, _: u8) {}
+
+            fn resync(&self, _: u8, _: Option<u16>, _: ResyncReason) {}
+
+            fn take_resync(&self, _: u8) -> Option<ResyncWatch> {
+                let req = self.requested.load(Ordering::SeqCst);
+                let prev = self.applied.swap(req, Ordering::SeqCst);
+                let resynced = prev != req;
+                if resynced {
+                    self.cursor.store(0, Ordering::SeqCst);
+                }
+                let changes = self.tx.lock().unwrap().as_ref()?.subscribe();
+                Some(ResyncWatch {
+                    changes,
+                    applied: req,
+                    resynced,
+                })
+            }
+
+            fn cursor(&self, _: u8, _: u16) -> Option<KvCursor> {
+                Some(KvCursor {
+                    applied: self.cursor.load(Ordering::SeqCst),
+                    ..KvCursor::default()
+                })
+            }
+
+            fn removed(&self, _: u8) {}
+
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        let (tx, _keep_rx) = watch::channel(0_u64);
+        let sink = Arc::new(ResyncSink {
+            cursor: AtomicU64::new(0),
+            requested: AtomicU64::new(0),
+            applied: AtomicU64::new(0),
+            tx: Mutex::new(Some(tx)),
+        });
+        let (worker, engine) = connected(Script::Sequence(vec![
+            Script::StreamOpen(vec![Ok(stored_batch(&[(1, 16)]))]),
+            Script::Open,
+        ]));
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let task = {
+            let worker = Arc::clone(&worker);
+            let sink = Arc::clone(&sink);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the case stops the loop and awaits its task"
+            )]
+            tokio::spawn(async move {
+                let mut backoff = Backoff::new();
+                let url = worker.url().to_string();
+                let roster = EngineRoster::single_cell(&worker);
+                Rounds::subscription_loop(
+                    worker,
+                    url,
+                    roster,
+                    Some((sink, 1)),
+                    "m".to_string(),
+                    &mut shutdown_rx,
+                    None,
+                    &mut backoff,
+                    |_| {},
+                    &parking_lot::Mutex::new(()),
+                )
+                .await;
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
+            .await
+            .expect("first stream subscribes");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sink.cursor.load(Ordering::SeqCst) != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first batch applied");
+
+        sink.trigger();
+        let calls = tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+            .await
+            .expect("in-place resync reconnects immediately");
+        assert_eq!(calls[1].start_sequence_number, 0);
+
+        // Dropping the sender without advancing the revision must not trigger a spurious reconnect.
+        sink.tx.lock().unwrap().take();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(engine.calls().len(), 2);
+
+        let _ = shutdown_tx.send(());
+        task.await.expect("task joins cleanly");
     }
 }
