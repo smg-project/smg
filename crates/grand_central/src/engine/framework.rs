@@ -978,9 +978,24 @@ const RELEASE_DEPTH: usize = 4;
 #[cold]
 #[inline(never)]
 pub(crate) fn release(payload: Box<dyn Any + Send>) {
+    thread_local! {
+        static ACTIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = ACTIVE.try_with(|d| d.set(self.0));
+        }
+    }
+    let Ok(start) = ACTIVE.try_with(std::cell::Cell::get) else {
+        std::mem::forget(payload);
+        return;
+    };
+    let _reset = Reset(start);
     let mut next = Some(payload);
-    for _ in 0..RELEASE_DEPTH {
+    for at in start..RELEASE_DEPTH {
         let Some(payload) = next.take() else { return };
+        let _ = ACTIVE.try_with(|d| d.set(at + 1));
         next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))).err();
     }
     std::mem::forget(next);

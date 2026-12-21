@@ -90,9 +90,7 @@ impl Admitted {
         let reopened = (through == 0 || at > through)
             && self.restated(&mut kept, Update::Refresh, None, &mut payloads, clock, now);
         drop(kept);
-        let faults = payloads.0.len() as u64;
-        drop(payloads);
-        (reopened, faults)
+        (reopened, payloads.0.len() as u64)
     }
 }
 
@@ -102,13 +100,13 @@ impl Held {
         key: Key,
         now: u64,
         columns: &[SignalColumn],
-        changed: bool,
+        (changed, url_faulted): (bool, bool),
         payloads: &mut super::DeferredPayloads,
     ) -> Option<(u64, bool)> {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return Some((self.valid_through, false));
         }
-        let reopened = self.restate(key, now, true, payloads)?;
+        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;

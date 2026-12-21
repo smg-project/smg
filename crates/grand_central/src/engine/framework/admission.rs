@@ -1537,13 +1537,11 @@ type Sizing = Mutex<FxHashMap<Key, Weak<WorkerLoad>>>;
 #[derive(Default)]
 pub(super) struct DeferredPayloads(pub(super) Vec<Box<dyn Any + Send>>);
 
-impl DeferredPayloads {
-    #[cold]
-    #[inline(never)]
-    fn drain(&mut self) {
-        for payload in self.0.drain(..) {
-            release(payload);
-        }
+#[cold]
+#[inline(never)]
+fn drain_payloads(payloads: &mut Vec<Box<dyn Any + Send>>) {
+    for payload in payloads.drain(..) {
+        release(payload);
     }
 }
 
@@ -1551,7 +1549,7 @@ impl Drop for DeferredPayloads {
     #[inline]
     fn drop(&mut self) {
         if !self.0.is_empty() {
-            self.drain();
+            drain_payloads(&mut self.0);
         }
     }
 }
@@ -1569,13 +1567,19 @@ fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<
     )
 }
 
+fn park_due(held: &mut Held, now_micros: u64) -> u64 {
+    if held.valid_through == 0 || now_micros > held.valid_through {
+        held.valid_through = u64::MAX;
+    }
+    held.valid_through
+}
+
 fn keep_stale(stale_gens: &mut [u64], known: &[Known], held: &Held) {
-    for (k, g) in known.iter().zip(stale_gens) {
-        if *g != 0
-            && held
-                .of
-                .iter()
-                .any(|m| Arc::ptr_eq(&m.load_limits, &k.load_limits))
+    for (k, g) in known.iter().zip(stale_gens).filter(|(_, g)| **g != 0) {
+        if held
+            .of
+            .iter()
+            .any(|m| Arc::ptr_eq(&m.load_limits, &k.load_limits))
         {
             *g = 0;
         }
@@ -1683,14 +1687,29 @@ impl Held {
     fn step_update(
         &mut self,
         key: Key,
-        (given, published): (Option<&LoadSnapshot>, Option<&LoadSnapshot>),
+        snaps: (Option<&LoadSnapshot>, Option<&LoadSnapshot>),
         (clock, now, columns): (&DecisionClock, u64, &[SignalColumn]),
-        (force, check_ready): (bool, bool),
-        payloads: &mut DeferredPayloads,
-    ) -> Option<(u64, bool)> {
-        let new = self.read(given, published, clock, columns, payloads)?;
-        let changed = new || force || (check_ready && self.readiness_changed(payloads)?);
-        self.refresh_until(key, now, columns, changed, payloads)
+        (force, check_ready, was_pending): (bool, bool, bool),
+        (retry, cleared, payloads): (&mut FxHashSet<Key>, &mut Vec<Key>, &mut DeferredPayloads),
+    ) -> (u64, bool, bool) {
+        let read = self.read(snaps.0, snaps.1, clock, columns, payloads);
+        let read_ok = read.is_some();
+        let step = (|| {
+            let changed = read.unwrap_or(false)
+                || force
+                || (check_ready && self.readiness_changed(payloads)?);
+            self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
+        })();
+        let Some((until, woke)) = step else {
+            retry.insert(key);
+            return (park_due(self, now), false, false);
+        };
+        if was_pending && read_ok {
+            cleared.push(key);
+        } else if !read_ok {
+            retry.insert(key);
+        }
+        (until, woke, true)
     }
 
     /// Read the old marks before removing sends from the tally. Then read and publish the
@@ -1702,7 +1721,7 @@ impl Held {
         &mut self,
         (id, first): Key,
         now_micros: u64,
-        wake_sized: bool,
+        (wake_sized, mut url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
         let worker = &self.worker;
@@ -1722,7 +1741,6 @@ impl Held {
         };
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
-        let mut url_faulted = false;
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
@@ -2165,7 +2183,7 @@ impl DeferredDrops {
     #[cold]
     #[inline(never)]
     fn drain_drop(&mut self) {
-        self.1.drain();
+        drain_payloads(&mut self.1 .0);
         let mut first = None;
         for w in self.0.drain(..) {
             if thread::panicking() || first.is_some() {
@@ -2899,19 +2917,12 @@ impl Admitted {
         clock: &DecisionClock,
         now: Instant,
     ) -> u64 {
-        let mut payloads = DeferredPayloads::default();
+        let mut p = DeferredPayloads::default();
         let mut kept = self.kept.lock();
         kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
-        let _ = self.restated(
-            &mut kept,
-            Update::Publication,
-            None,
-            &mut payloads,
-            clock,
-            now,
-        );
+        let _ = self.restated(&mut kept, Update::Publication, None, &mut p, clock, now);
         drop(kept);
-        payloads.0.len() as u64
+        p.0.len() as u64
     }
 
     /// Once a second, refresh health and list membership. Sweep ended eviction
@@ -3150,9 +3161,7 @@ impl Admitted {
         } else {
             (given, published)
         };
-        let latest_heard = (!self.hears_no_report.load(Relaxed))
-            .then_some(latest)
-            .flatten();
+        let latest_heard = latest.filter(|_| !self.hears_no_report.load(Relaxed));
         let mut reopened = false;
         let mut stale_gens: Vec<u64> = if whole
             && known
@@ -3172,24 +3181,21 @@ impl Admitted {
             published.and_then(|loads| loads.changed_since(*last_cursor))
         };
         let ctx = (clock, now_micros, &*self.columns);
+        let mut cleared = Vec::new();
         let through = if let Some(changed_urls) = incremental {
-            let mut pending = std::mem::take(retry);
-            let mut visit = |key: Key, force: bool| {
-                if retry.contains(&key) {
+            let mut pending = (!retry.is_empty())
+                .then(|| retry.clone())
+                .unwrap_or_default();
+            let mut visit = |key: Key, pend: bool| {
+                let Some(held) = workers.get_mut(&key) else {
                     return;
-                }
-                if let Some(held) = workers.get_mut(&key) {
-                    let old = held.valid_through;
-                    let step =
-                        held.step_update(key, (None, published), ctx, (force, false), payloads);
-                    let (until, woke) = step.unwrap_or_else(|| {
-                        held.valid_through = u64::MAX;
-                        retry.insert(key);
-                        (u64::MAX, false)
-                    });
-                    update_expiry(expiries, key, old, until);
-                    reopened |= woke;
-                }
+                };
+                let old = held.valid_through;
+                let out = (&mut *retry, &mut cleared, &mut *payloads);
+                let (until, woke, _) =
+                    held.step_update(key, (None, published), ctx, (pend, false, pend), out);
+                update_expiry(expiries, key, old, until);
+                reopened |= woke;
             };
             for url in changed_urls {
                 if let Some(keys) = by_url.get(url) {
@@ -3210,11 +3216,6 @@ impl Admitted {
             reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
             next_live_expiry(workers, expiries)
         } else {
-            let mut pending = if refresh {
-                FxHashSet::default()
-            } else {
-                std::mem::take(retry)
-            };
             let force_all = whole
                 && (!is_sweep
                     || *share_changed
@@ -3227,18 +3228,15 @@ impl Admitted {
             let mut through = u64::MAX;
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
-                let was_pending = pending.remove(&key);
-                let pub_snap = published.or_else(|| was_pending.then_some(latest_heard).flatten());
-                let flags = (force_all || was_pending, is_sweep);
-                let step = held.step_update(key, (given, pub_snap), ctx, flags, payloads);
-                let (until, woke) = step.unwrap_or_else(|| {
-                    held.valid_through = u64::MAX;
-                    update_expiry(expiries, key, old, u64::MAX);
-                    retry.insert(key);
+                let pend = !refresh && retry.contains(&key);
+                let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
+                let flags = (force_all || pend, is_sweep, pend);
+                let out = (&mut *retry, &mut cleared, &mut *payloads);
+                let (until, woke, ok) = held.step_update(key, (given, pub_snap), ctx, flags, out);
+                if !ok {
                     keep_stale(&mut stale_gens, known, held);
-                    (u64::MAX, false)
-                });
-                if whole || published.is_some() {
+                }
+                if whole || published.is_some() || !ok {
                     update_expiry(expiries, key, old, until);
                     if is_sweep && old == until && until != u64::MAX {
                         expiries.insert((until, key));
@@ -3261,6 +3259,9 @@ impl Admitted {
         }
         self.latched(known);
         self.valid_through.store(through, Release);
+        for key in cleared {
+            retry.remove(&key);
+        }
         reopened | self.takes_owed()
     }
 
@@ -3281,9 +3282,9 @@ impl Admitted {
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
                 let Some((until, woke)) =
-                    held.refresh_until(key, now_micros, &self.columns, false, payloads)
+                    held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
                 else {
-                    held.valid_through = u64::MAX;
+                    park_due(held, now_micros);
                     retry.insert(key);
                     continue;
                 };
@@ -3362,20 +3363,21 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    if let Some(reopened) = held.restate(key, now_micros, wake_sized, &mut payloads)
-                    {
-                        reopened_for_waiters |= reopened;
-                    } else {
-                        retry.insert(key);
+                    match held.restate(key, now_micros, (wake_sized, false), &mut payloads) {
+                        Some(reopened) => reopened_for_waiters |= reopened,
+                        None => {
+                            retry.insert(key);
+                        }
                     }
                 }
             }
         }
         self.latched(known);
         drop(kept);
-        let faults = payloads.0.len() as u64;
-        drop(payloads);
-        (reopened_for_waiters | self.takes_owed(), faults)
+        (
+            reopened_for_waiters | self.takes_owed(),
+            payloads.0.len() as u64,
+        )
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
