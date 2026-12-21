@@ -876,8 +876,8 @@ fn reuse_blocks(
     (cached, reused - cached)
 }
 
-fn l3_match_prefix(keys: &[u64], local: usize, p: &EngineParams) -> usize {
-    if !(p.prefix_cache && p.global_l3_blocks > 0) {
+fn l3_match_prefix(keys: &[u64], local: usize, on: bool) -> usize {
+    if !on {
         return 0;
     }
     global_l3()
@@ -1313,14 +1313,7 @@ impl Engine {
         let bs = self.shared.block_size.max(1);
         let keys = prompt_blocks(token_ids, bs as usize).0;
         let local = self.match_prefix(&keys);
-        let restorable = if self.shared.global_l3 {
-            global_l3()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .match_prefix(&keys[local..])
-        } else {
-            0
-        };
+        let restorable = l3_match_prefix(&keys, local, self.shared.global_l3);
         let (matched, restored) = reuse_blocks(
             local,
             restorable,
@@ -1765,7 +1758,7 @@ fn handle_msg(
                     )
                 };
                 let best_hit = fleet_best.max(own_best);
-                let best = best_hit + l3_match_prefix(&keys, best_hit, params);
+                let best = best_hit + l3_match_prefix(&keys, best_hit, params.global_l3_blocks > 0);
                 let best = align_hit_blocks(best, params.block_size, params.prefix_hit_step);
                 (best as u32 * params.block_size).min(req.prompt_token_ids.len() as u32)
             } else {
@@ -2231,7 +2224,7 @@ impl SchedulerState {
             return (0, 0);
         }
         let local = self.pool.match_prefix(keys, p);
-        let restorable = l3_match_prefix(keys, local, p);
+        let restorable = l3_match_prefix(keys, local, p.global_l3_blocks > 0);
         reuse_blocks(
             local,
             restorable,
