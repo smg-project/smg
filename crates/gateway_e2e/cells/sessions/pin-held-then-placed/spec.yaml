@@ -5,6 +5,9 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   default:
     # The load limit holds a request only where no worker has room; it
@@ -17,8 +20,7 @@ profiles:
           capacity_per_worker: 1
     pick: round-robin
 sessions:
-  sticky:
-    sticky_header: x-session-id
+  sticky: {}
 admissions:
   gate:
     load_limits:
