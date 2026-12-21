@@ -91,6 +91,7 @@ pub(super) enum Step<'m> {
 const TURN: u8 = 1;
 const AGED: u8 = 2;
 const PAID: u8 = 4;
+const SEEK: u8 = 8;
 
 pub(super) struct Booking<'m> {
     load_limits: &'m Arc<LoadLimits>,
@@ -98,6 +99,7 @@ pub(super) struct Booking<'m> {
     pools: u8,
     /// The order's model while this booking holds a turn on `pools`.
     turn: Option<Arc<str>>,
+    seek: Option<Box<(u64, Instant)>>,
     /// Bit flags: `TURN` (booked turn), `AGED` (starved headroom), `PAID` (owns top `TAKEN` entry).
     flags: u8,
     _not_send: PhantomData<*const ()>,
@@ -117,6 +119,7 @@ impl Booking<'_> {
     #[inline(never)]
     fn drop_turn(&mut self) {
         self.finish_paid(true);
+        self.seek.take().inspect(|_| self.load_limits.owe());
         if self.turn.take().is_none() {
             return;
         }
@@ -217,7 +220,12 @@ impl Booking<'_> {
             if self.pools != 0 && self.load_limits.reads_in_flight() {
                 own.wake_owed(own.document);
             }
-            return self.finish_paid(false);
+            self.finish_paid(false);
+            if let Some(s) = self.seek.take() {
+                let (u, t) = (own.document.thread_keeps_under, &own.tickets);
+                t.seek_deferred(Some(tickets::DeferredSeek(s.0, u, self.load_limits)), s.1);
+            }
+            return;
         }
         let load_limits = self.load_limits;
         let unobservable = load_limits.needs_unobservable_recheck();
@@ -697,6 +705,7 @@ fn passed<'m>(
         pools,
         flags: if turn.is_some() { TURN } else { 0 },
         turn,
+        seek: None,
         _not_send: PhantomData,
     };
     if load_limits.prices_sends() {
@@ -794,7 +803,8 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let (admitted, extra) = own.tickets.admit_with_aged(&asked, room, own.document, now);
+    let (mut defer, d, t) = (None, own.document, &own.tickets);
+    let (admitted, extra) = t.admit_with_aged(&asked, room, d, now, Some(&mut defer));
     let (turned, taken_paid) = extra.map_or((None, None), |(t, id, p)| (t, Some((id, p))));
     let with_paid = |step, taken_paid| match (taken_paid, step) {
         (Some((id, paid)), Step::Booked(mut b)) => {
@@ -809,6 +819,7 @@ fn filed<'m>(
                 part: Part::default(),
                 pools: 0,
                 turn: None,
+                seek: None,
                 flags: PAID,
                 _not_send: PhantomData,
             })
@@ -836,7 +847,11 @@ fn filed<'m>(
                 booked,
                 None,
             );
-            with_paid(step, taken_paid)
+            let mut step = with_paid(step, taken_paid);
+            if let (Some(id), Step::Booked(b)) = (defer, &mut step) {
+                (b.seek, b.flags) = (Some(Box::new((id, now))), b.flags | SEEK);
+            }
+            step
         }
         tickets::Admitted::Passed { booked } => {
             let (model, aged) = turned.map_or((None, false), |(model, aged)| (Some(model), aged));

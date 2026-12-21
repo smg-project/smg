@@ -3244,65 +3244,131 @@ async fn aged_promoted_head_evicts_by_whole_ceiling_without_sizing() {
 
 #[tokio::test]
 async fn starved_exit_with_reserved_capacity_arrived_caller_evicts_for_promoted_lower_band() {
-    let load_limits = json!({
-        "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
-    });
-    let document = holding(stock("round_robin"), 1, load_limits, 8);
-    let queues = json!([
-        { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
-        { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
-        { "priority": -5, "size": 4, "timeout_ms": 5000, "can_preempt": true },
-        { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
-    ]);
-    let engine = hosted(&queued(document, queues));
-    let members = PublishedList::new(pool(2));
-    let place = |priority: i32, ticket: Option<Ticket>, waits: bool| {
-        let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
-        if waits {
-            engine.preemptible(|| engine.place(&request))
-        } else {
-            (engine.place(&request), None)
+    #[derive(Debug)]
+    struct RejectAll(Arc<AtomicBool>);
+    impl Filter for RejectAll {
+        fn name(&self) -> &'static str {
+            "reject_all"
         }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            !self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let setup = || {
+        let load_limits = json!({
+            "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+        });
+        let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+        for profile in document.profiles.values_mut() {
+            profile
+                .filter
+                .push(FilterSpec::Name("reject_all".to_owned()));
+        }
+        let queues = json!([
+            { "priority": -1, "size": 4, "timeout_ms": 5000, "reserved_share": 0.5 },
+            { "priority": -3, "size": 4, "timeout_ms": 5000, "starvation_threshold_ms": 20 },
+            { "priority": -5, "size": 4, "timeout_ms": 5000, "can_preempt": true },
+            { "priority": -11, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+        ]);
+        let reject = Arc::new(AtomicBool::new(false));
+        let mut catalog = StageRegistry::builtin().holding_requests();
+        let flag = Arc::clone(&reject);
+        catalog
+            .filter("reject_all", move || Box::new(RejectAll(Arc::clone(&flag))))
+            .expect("free filter name");
+        let applied =
+            AppliedSpec::validate_in(&queued(document, queues), &catalog, &[]).expect("spec");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let members = PublishedList::new(pool(2));
+        let listed = |at: usize| {
+            let (placed, wait) = engine.preemptible(|| single_on(engine, &members, at, -100, None));
+            (placed.expect("victim"), wait.expect("listed"))
+        };
+        let v0 = listed(0);
+        let v1 = listed(0);
+        let v2 = listed(1);
+        let v3 = listed(1);
+        (engine, members, reject, [v0, v1, v2, v3])
     };
-    let held_back = |answer: Result<_, Unplaced>| match answer.map(|_| ()) {
-        Err(Unplaced::Held(ticket)) => ticket,
-        other => panic!("expected Held: {other:?}"),
+    let decide = |engine: &'static InProcess,
+                  members: &PublishedList,
+                  priority: i32,
+                  seed: u64,
+                  stalled: &[u32],
+                  at: Instant| {
+        let mut req = stated();
+        req.facts.priority = priority;
+        req.facts.seed = seed;
+        req.constraints.stalled = stalled;
+        let ask = Asks::of(req, Some(members));
+        let (outcome, _) = engine
+            .decide_at(&ask, || at)
+            .expect("decision")
+            .whole()
+            .expect("whole decision");
+        outcome.decision
+    };
+    let queued_ticket = |decision: Decision| match decision {
+        Decision::Queue(queue) => Ticket {
+            id: queue.ticket,
+            max_wait_micros: queue.max_wait_micros,
+        },
+        other => panic!("expected Queue: {other:?}"),
     };
 
-    let (v0, w0) = place(-100, None, true);
-    let (v0, w0) = (v0.expect("v0"), w0.expect("w0"));
-    let (v1, w1) = place(-100, None, true);
-    let (v1, w1) = (v1.expect("v1"), w1.expect("w1"));
-    let (v2, w2) = place(-100, None, true);
-    let (v2, w2) = (v2.expect("v2"), w2.expect("w2"));
-    let (v3, w3) = place(-100, None, true);
-    let (v3, w3) = (v3.expect("v3"), w3.expect("w3"));
-
-    let s = held_back(place(-3, None, false).0);
-    let h = held_back(place(-5, None, false).0);
+    // Case 1: top-band arrival pinned to the newest victim's worker (w1) records its pick first,
+    // so the promoted head skips w1 (3/4, evicting leaves 2/4 closed for band -5) and evicts on w0.
+    let (engine, members, _reject, [(v0, w0), (v1, w1), (v2, w2), (v3, w3)]) = setup();
+    let t0 = Instant::now();
+    let s = queued_ticket(decide(engine, &members, -3, 1, &[], t0));
+    let h = queued_ticket(decide(engine, &members, -5, 2, &[], t0));
     assert_eq!(counted_out(engine), None, "head -3 has no preemption right");
 
-    tokio::time::sleep(Duration::from_millis(35)).await;
-    let (arrived, _) = place(-1, None, false);
-    let arrived = arrived.expect("top-band arrival passes into reserved capacity");
+    let later = t0 + Duration::from_millis(35);
+    let arrived = decide(engine, &members, -1, 3, &[0], later);
+    let pick = arrived.pick().expect("top-band arrival picks w1");
+    assert_eq!(pick.targets.first().expect("target").position, 1);
     assert_eq!(
         counted_out(engine),
         Some(1),
-        "promoted lower-band head must evict immediately when top-band Arrived promotes it via starved_ahead while lower band is full"
+        "promoted lower-band head must evict after top-band arrival records its pick"
     );
-    drop((
-        arrived,
-        engine.turn(s),
-        engine.turn(h),
-        v0,
-        w0,
-        v1,
-        w1,
-        v2,
-        w2,
-        v3,
-        w3,
-    ));
+    assert!(
+        put_out(&w3).is_none() && put_out(&w2).is_none(),
+        "must not waste eviction on w1 after top-band arrival raised w1 to 3/4"
+    );
+    assert!(
+        put_out(&w1).is_some(),
+        "must evict newest victim on w0 (2/4 -> 1/4) so band -5 reopens"
+    );
+    let s_placed = single_on(engine, &members, 1, -3, Some(s)).expect("s takes its turn on w1");
+    drop((v1, w1));
+    assert_eq!(engine.turn(h).await, Turn::Now);
+    drop((s_placed, v0, w0, v2, w2, v3, w3));
+
+    // Case 2: if the top-band arrival fails placement (Shed), the deferred seek still runs.
+    let (engine2, members2, reject2, [(v0, w0), (v1, w1), (v2, w2), (v3, w3)]) = setup();
+    let s2 = queued_ticket(decide(engine2, &members2, -3, 11, &[], t0));
+    let h2 = queued_ticket(decide(engine2, &members2, -5, 12, &[], t0));
+    assert_eq!(counted_out(engine2), None);
+    reject2.store(true, Ordering::SeqCst);
+    let shed = decide(engine2, &members2, -1, 13, &[], later);
+    reject2.store(false, Ordering::SeqCst);
+    assert!(
+        matches!(shed, Decision::Shed(_)),
+        "rejecting all workers sheds the top-band arrival: {shed:?}"
+    );
+    assert_eq!(
+        counted_out(engine2),
+        Some(1),
+        "deferred seek must still run when top-band arrival fails placement"
+    );
+    assert!(put_out(&w3).is_some());
+    let s2_placed = single_on(engine2, &members2, 0, -3, Some(s2)).expect("s2 takes turn on w0");
+    drop((v3, w3));
+    assert_eq!(engine2.turn(h2).await, Turn::Now);
+    drop((s2_placed, v0, w0, v1, w1, v2, w2));
 }
 
 fn list_standing(engine: &InProcess) -> usize {

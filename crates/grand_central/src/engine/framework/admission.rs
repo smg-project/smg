@@ -910,7 +910,7 @@ impl LoadLimits {
         }
     }
 
-    fn owe(&self) {
+    pub(crate) fn owe(&self) {
         if self.latch.load(SeqCst) & WAITS != 0 {
             self.owes.0.store(true, SeqCst);
         }
