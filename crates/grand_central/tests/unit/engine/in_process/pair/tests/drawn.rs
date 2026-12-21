@@ -2544,33 +2544,40 @@ fn a_resting_pair_recovering_during_admission_after_a_failed_draw_probe_stays_at
         );
     }
 
-    let mut unsummarized = Host::under((presets("random", "random"), Arc::default()), 8, 8);
-    with_optional_summary(&mut unsummarized, false);
-    unsummarized.decodes[7].set_status(WorkerStatus::NotReady);
-    let restore = Arc::clone(&unsummarized.decodes[7]);
-    let gates = RevalidationGates::new(8, 8, true, || {
-        restore.set_status(WorkerStatus::Ready);
-    });
-    AVAILABILITY_PROBED.with(|probed| probed.set(0));
-    RECORDS_WRITTEN.with(|written| written.set(0));
-    assert!(unsummarized
-        .decide_among(
-            &gates,
-            0,
-            None,
-            Constraints::default(),
-            [Some(&places), None]
-        )
-        .pick()
-        .is_some());
-    assert_eq!(
-        AVAILABILITY_PROBED.with(Cell::get),
-        16,
-        "unsummarized failed draw probe must not repeat availability scans after admission"
-    );
-    assert_eq!(
-        RECORDS_WRITTEN.with(Cell::get),
-        16,
-        "unsummarized failed draw probe must write each worker once"
-    );
+    for (prefill_summed, expected_probes) in [(false, 16), (true, 8)] {
+        let mut fallback = Host::under((presets("random", "random"), Arc::default()), 8, 8);
+        with_optional_summary(&mut fallback, false);
+        if prefill_summed {
+            let summary = smg_worker::runtime::PoolRoutingSummary::from_workers(&fallback.prefills);
+            fallback.lists[0] =
+                PublishedList::with_summary(Arc::clone(&fallback.prefills), summary);
+        }
+        fallback.decodes[7].set_status(WorkerStatus::NotReady);
+        let restore = Arc::clone(&fallback.decodes[7]);
+        let gates = RevalidationGates::new(8, 8, true, || {
+            restore.set_status(WorkerStatus::Ready);
+        });
+        AVAILABILITY_PROBED.with(|probed| probed.set(0));
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        assert!(fallback
+            .decide_among(
+                &gates,
+                0,
+                None,
+                Constraints::default(),
+                [Some(&places), None]
+            )
+            .pick()
+            .is_some());
+        assert_eq!(
+            AVAILABILITY_PROBED.with(Cell::get),
+            expected_probes,
+            "prefill_summed={prefill_summed}: failed draw probe must not repeat availability scans after admission"
+        );
+        assert_eq!(
+            RECORDS_WRITTEN.with(Cell::get),
+            16,
+            "prefill_summed={prefill_summed}: failed draw probe must write each worker once"
+        );
+    }
 }

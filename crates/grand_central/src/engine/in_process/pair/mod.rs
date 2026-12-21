@@ -765,11 +765,13 @@ impl<'a> PairLists<'a> {
                 Some(read) => read.stamp(p, d, self.classes, self.admission),
                 None => stamp(p, d, self.classes, self.admission),
             }
-            let stood = probed && !live.rests();
+            // A probe that failed before admission is not repeated: only an answer under the
+            // current word or the summary (`PoolRecords::stood`) can rest the lists now.
+            let failed = probed && !live.rests();
             live = live.rested_where(stands, |w| {
                 let ok = |r: &PoolRecords, ws, p| if p { r.stood(w) } else { r.stands(ws, w) };
-                ok(prefill_records, workers, stood || held.is_some())
-                    && ok(decode_records, decode_workers, stood)
+                ok(prefill_records, workers, failed || held.is_some())
+                    && ok(decode_records, decode_workers, failed)
             });
             let named;
             let d_live = if verdicts.is_some() || pk || dk {
