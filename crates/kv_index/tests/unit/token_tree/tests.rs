@@ -4895,6 +4895,98 @@ fn concurrent_leaf_extensions_and_evictions_preserve_tree_invariants() {
 }
 
 #[test]
+fn remove_tenant_all_queues_parent_snapshot_across_concurrent_splits() {
+    let full = make_tokens(345_000, 7);
+
+    let tree = Arc::new(TokenTree::new());
+    tree.insert_tokens(&full, "t1");
+    tree.insert_tokens(&full, "t2");
+
+    let pass_state = Arc::new(AtomicUsize::new(1));
+    let tree_clone = Arc::clone(&tree);
+    let full_clone = full.clone();
+    let pass_state_clone = Arc::clone(&pass_state);
+
+    REMOVE_TENANT_LEAF_INTERCEPT.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move || {
+            let pass = pass_state_clone.load(Ordering::Relaxed);
+            let split_page = match pass {
+                1 => Some(6),
+                2 => Some(4),
+                3 => Some(2),
+                _ => None,
+            };
+            if let Some(pages) = split_page {
+                tree_clone.insert_tokens(&full_clone[..pages * PAGE_SIZE], "t2");
+            }
+        }));
+    });
+
+    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
+        pass_state.store(pass, Ordering::Relaxed);
+        let split_page = match pass {
+            1 => Some(5),
+            2 => Some(3),
+            3 => Some(1),
+            _ => None,
+        };
+        if let Some(pages) = split_page {
+            tree.insert_tokens(&full[..pages * PAGE_SIZE], "t2");
+        }
+    });
+
+    REMOVE_TENANT_LEAF_INTERCEPT.with(|c| *c.borrow_mut() = None);
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "t1 retained ancestor tokens after splits between removal and parent lookup"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_stops_draining_when_balance_exhausted_by_delayed_credit() {
+    let full = make_tokens(345_000, 2);
+    let tree = Arc::new(TokenTree::new());
+
+    tree.insert_tokens(&full, "t1");
+    tree.insert_tokens(&full, "t2");
+
+    let tree_clone = Arc::clone(&tree);
+    let full_clone = full.clone();
+
+    let delayed_credit = Arc::new(AtomicUsize::new(0));
+    let delayed_credit_clone = Arc::clone(&delayed_credit);
+
+    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
+        if pass == 1 {
+            tree_clone.evict_tenant(&tenant("t1"), 0);
+
+            let (added, _) = TokenTree::insert_from(
+                ExtendGuard::unlocked(Arc::clone(&tree_clone.root)),
+                &full_clone[..PAGE_SIZE],
+                intern_tenant("t1"),
+                next_timestamp(),
+                false,
+                PAGE_SIZE,
+            );
+            delayed_credit_clone.store(added, Ordering::Relaxed);
+        }
+    });
+
+    let added = delayed_credit.load(Ordering::Relaxed);
+    tree.add_tenant_tokens(intern_tenant("t1"), added);
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        reachable_tokens(&tree, "t1"),
+        "t1 balance must match reachable tokens after delayed credit"
+    );
+}
+
+#[test]
 fn remove_tenant_all_purges_ancestors_across_concurrent_splits() {
     let full = make_tokens(345_000, 7);
 
