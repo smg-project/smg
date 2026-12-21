@@ -3,7 +3,7 @@
 [The target design](design-target-spec.md#rate-limits) proposes tenant overrides and a separate budget for requests without a tenant.
 Today a request with no tenant passes a per-tenant limit uncounted.
 
-**Status: pieces 1 to 11, 13 and 17 of the [build order](#build-order) are built, pieces 12, 14, 16 and 18 in part, and piece 15 is not.
+**Status: pieces 1 to 11, 13, 17 and 18 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
 A host's own process and a controller each keep a budget for each kind of token.
 A host's own process charges a single request's cached part by estimate, and the wire carries a refusal's amount.
@@ -213,7 +213,6 @@ The validator refuses these, each by its path:
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. |
 | `admissions.NAME.rate_limits[N].burst_s` | 0, or a number over 60. A fraction is refused at the same path, where the document is read. |
 | `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
-| `admissions.NAME.rate_limits[N].tenants` | Any entry in an admission that a binding names, on a controller. |
 | `admissions.NAME.rate_limits[N].tenants.ID` | An entry that states no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler with no load limit: it holds requests for one. |
@@ -1090,7 +1089,7 @@ The others:
 21. A tenant's own amount.
     Recommended: by a binding that names another admission, and no list of tenants in a limit.
     The cost: a tenant with its own amount takes no part in the others' hold or their limit by admission.
-    [The target design](design-target-spec.md) took the other road, a limit's `tenants`: piece 18 of the [build order](#build-order) built it in a host's own process.
+    [The target design](design-target-spec.md) took the other road, a limit's `tenants`: piece 18 of the [build order](#build-order) built it in a host's own process and under a controller.
 
 22. Two admissions that only limit over one model.
     Recommended: allowed.
@@ -1233,8 +1232,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
     Built: the word `burst_s`, the counter's rule for it and its hint, in a host's own process and under a controller.
 
 18. **A named tenant's own amounts.**
-    Built: the word `tenants`, the tenant's own budget for its counter and the amounts across a pushed spec, in a host's own process.
-    Not built: under a controller, which copies a limit's spending to its standby by the limit's own amounts and refuses the word.
+    Built: the word `tenants`, the tenant's own budget for its counter, the amounts across a pushed spec, and standby spending copies, in a host's own process and under a controller.
 
 ## Out of scope
 

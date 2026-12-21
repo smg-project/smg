@@ -352,12 +352,25 @@ fn reading_a_chat_request_through_the_entry_check() {
     .expect("the body is accepted");
 }
 
+/// A chat request carrying system-message `tools`, assistant `reasoning_content`,
+/// and unknown message keys across all four `via`-read roles so a return to
+/// `#[serde(flatten)]` buffering fails CI.
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_chat_request_with_message_extensions_through_the_entry_check() {
+    entry_check_allocations::<ChatCompletionRequest>(
+        "chat-message-extensions",
+        19,
+        r#"{"model":"m","messages":[{"role":"system","content":"You are a helpful assistant.","tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]},{"role":"developer","content":"Be brief.","ww":1},{"role":"user","content":"Hello!","zz":1},{"role":"assistant","content":"Done.","reasoning_content":"step","yy":1}]}"#,
+    )
+    .expect("the body is accepted");
+}
 #[cfg(feature = "axum")]
 #[test]
 fn reading_a_chat_request_with_a_tool_through_the_entry_check() {
     entry_check_allocations::<ChatCompletionRequest>(
         "chat-tools",
-        36,
+        34,
         r#"{"model":"m","messages":[{"role":"user","content":"What is the weather like in Boston today?"}],"tools":[{"type":"function","function":{"name":"get_current_weather","description":"Get the current weather in a given location","parameters":{"type":"object","properties":{"location":{"type":"string","description":"The city and state, e.g. San Francisco, CA"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["location"]}}}],"tool_choice":"auto"}"#,
     )
     .expect("the body is accepted");
@@ -622,8 +635,8 @@ fn reading_structured_requests_through_the_entry_check() {
     ));
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
-    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 30);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 116);
+    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 98);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
@@ -641,8 +654,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 130),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 153),
+        ("responses-parts-all-variants", LEADING_TYPE, 112),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 122),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");
@@ -1194,5 +1207,80 @@ fn deserializing_media_arc_strings_skips_the_temporary_box() {
     assert_eq!(
         src_url_calls, 3,
         "tagged Content buffer + url + ArcInner, no temporary Box"
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn nested_tag_last_documents_and_tool_results_allocate_linearly() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use bytes::Bytes;
+    use openai_protocol::{messages::CountMessageTokensRequest, validated::ValidatedJson};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime of one thread");
+    let count_calls = |body: Bytes| -> usize {
+        let posted = || {
+            Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .expect("the request builds")
+        };
+        let read = |request: Request<Body>| {
+            runtime
+                .block_on(ValidatedJson::<CountMessageTokensRequest>::from_request(
+                    request,
+                    &(),
+                ))
+                .expect("nested count_tokens request parses")
+        };
+        let _ = read(posted());
+        let request = posted();
+        let (_, calls, _) = calls_and_bytes_during(|| read(request));
+        calls
+    };
+
+    let wrap_seq_doc = |depth: usize| -> Bytes {
+        let mut block = r#"{"type":"text","text":"leaf"}"#.to_string();
+        for _ in 0..depth {
+            block = format!(r#"{{"source":["content",[{block}]],"type":"document"}}"#);
+        }
+        Bytes::from(format!(
+            r#"{{"model":"claude-3-5-sonnet","messages":[{{"role":"user","content":[{block}]}}]}}"#
+        ))
+    };
+    let (seq_4, seq_8, seq_16) = (
+        count_calls(wrap_seq_doc(4)),
+        count_calls(wrap_seq_doc(8)),
+        count_calls(wrap_seq_doc(16)),
+    );
+    eprintln!("nested sequence DocumentSource calls: d4={seq_4}, d8={seq_8}, d16={seq_16}");
+    assert!(
+        seq_16.saturating_sub(seq_8) <= 2 * seq_8.saturating_sub(seq_4) + 8,
+        "sequence DocumentSource buffering must grow linearly (d4={seq_4}, d8={seq_8}, d16={seq_16})"
+    );
+
+    let wrap_alt_tr_doc = |depth: usize| -> Bytes {
+        let mut block = r#"{"type":"text","text":"leaf"}"#.to_string();
+        for _ in 0..depth {
+            block = format!(
+                r#"{{"type":"tool_result","tool_use_id":"t","content":[{{"type":"document","source":{{"content":[{block}],"type":"content"}}}}]}}"#
+            );
+        }
+        Bytes::from(format!(
+            r#"{{"model":"claude-3-5-sonnet","messages":[{{"role":"user","content":[{block}]}}]}}"#
+        ))
+    };
+    let (alt_4, alt_8, alt_16) = (
+        count_calls(wrap_alt_tr_doc(4)),
+        count_calls(wrap_alt_tr_doc(8)),
+        count_calls(wrap_alt_tr_doc(16)),
+    );
+    eprintln!("alternating tool_result/document calls: d4={alt_4}, d8={alt_8}, d16={alt_16}");
+    assert!(
+        alt_16.saturating_sub(alt_8) <= 2 * alt_8.saturating_sub(alt_4) + 8,
+        "alternating tool_result/document buffering must grow linearly (d4={alt_4}, d8={alt_8}, d16={alt_16})"
     );
 }
