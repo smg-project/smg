@@ -1163,6 +1163,13 @@ where
         if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
             return poll_offload(this, bytes, typed::<T>, cx);
         }
+        if std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
+            || std::any::TypeId::of::<T>()
+                == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        {
+            return typed_poll_direct(bytes);
+        }
         typed_poll(bytes)
     }
 }
@@ -1603,6 +1610,90 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
     })
 }
 
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn try_fill_poll_in_place<T, W, D>(
+    bytes: Bytes,
+    slot: &mut std::task::Poll<Result<ValidatedJson<T>, Response>>,
+    wire_default: W,
+    deserialize_into: D,
+) -> Result<(), Bytes>
+where
+    T: DeserializeOwned + Validate + Normalizable + 'static,
+    W: FnOnce() -> T,
+    D: FnOnce(
+        &mut T,
+        &mut serde_json::Deserializer<serde_json::de::StrRead<'_>>,
+    ) -> Result<(), serde_json::Error>,
+{
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        *slot = std::task::Poll::Ready(Ok(ValidatedJson(wire_default())));
+        if let std::task::Poll::Ready(Ok(ValidatedJson(data))) = slot {
+            let mut de = serde_json::Deserializer::from_str(text);
+            let guard = crate::kind_read::enter_direct::<T>();
+            let parsed = deserialize_into(data, &mut de);
+            drop(guard);
+            if parsed.is_ok() && de.end().is_ok() {
+                drop(de);
+                drop(bytes);
+                if let Err(err) = check(data) {
+                    *slot = std::task::Poll::Ready(Err(err));
+                }
+                return Ok(());
+            }
+        }
+        *slot = std::task::Poll::Pending;
+    }
+    Err(bytes)
+}
+
+#[cfg(feature = "axum")]
+#[cold]
+#[inline(never)]
+fn poll_stock_ready<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    std::task::Poll::Ready(stock(bytes))
+}
+
+/// In-place `Poll::Ready` fill path for request types exposing `wire_default` and
+/// `deserialize_into`, eliminating intermediate `Result<T, serde_json::Error>` struct copies.
+#[cfg(feature = "axum")]
+#[inline(always)]
+fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
+    bytes: Bytes,
+) -> std::task::Poll<Result<ValidatedJson<T>, Response>> {
+    let mut out: std::task::Poll<Result<ValidatedJson<T>, Response>> = std::task::Poll::Pending;
+    if let Some(chat_out) = (&mut out as &mut dyn std::any::Any).downcast_mut::<std::task::Poll<
+        Result<ValidatedJson<crate::chat::ChatCompletionRequest>, Response>,
+    >>() {
+        return match try_fill_poll_in_place(
+            bytes,
+            chat_out,
+            crate::chat::ChatCompletionRequest::wire_default,
+            |req, de| req.deserialize_into(de),
+        ) {
+            Ok(()) => out,
+            Err(bytes) => poll_stock_ready(bytes),
+        };
+    }
+    if let Some(gen_out) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<std::task::Poll<Result<ValidatedJson<crate::generate::GenerateRequest>, Response>>>(
+        )
+    {
+        return match try_fill_poll_in_place(
+            bytes,
+            gen_out,
+            crate::generate::GenerateRequest::wire_default,
+            |req, de| req.deserialize_into(de),
+        ) {
+            Ok(()) => out,
+            Err(bytes) => poll_stock_ready(bytes),
+        };
+    }
+    poll_stock_ready(bytes)
+}
+
 /// Plain-JSON body parsed, normalized, and validated in place (`#[inline(always)]`,
 /// `&mut parsed`, and `check(&mut T)` copy `T` straight from `parsed` into `Poll::Ready`).
 #[cfg(feature = "axum")]
@@ -1714,6 +1805,7 @@ fn validation_rejection(validation_errors: &ValidationErrors) -> Response {
 }
 
 #[cfg(feature = "axum")]
+#[inline]
 fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
     let validated = if let Some(chat) =
         (data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
@@ -5504,5 +5596,100 @@ mod pool_tests {
             (read.tag.as_str(), read.pad.len()),
             ("ok", PARSE_OFFLOAD_MIN_BYTES - valid.len() - 11)
         );
+    }
+
+    #[tokio::test]
+    async fn in_place_typed_poll_matches_stock_parity_for_chat_and_generate() {
+        use crate::{chat::ChatCompletionRequest, generate::GenerateRequest};
+
+        let run_chat = |body: Vec<u8>| async move {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await
+        };
+        let run_gen = |body: Vec<u8>| async move {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            ValidatedJson::<GenerateRequest>::from_request(req, &()).await
+        };
+
+        let ok_chat = run_chat(
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"extra_k":1}"#.to_vec(),
+        )
+        .await;
+        let Ok(ValidatedJson(chat)) = ok_chat else {
+            panic!("valid chat request must succeed");
+        };
+        assert_eq!(chat.model, "m");
+        assert_eq!(chat.messages.len(), 1);
+        assert!(chat.skip_special_tokens);
+        assert!(chat.separate_reasoning);
+        assert!(chat.stream_reasoning);
+        assert_eq!(chat.other.get("extra_k"), Some(&serde_json::json!(1)));
+
+        let ok_gen = run_gen(
+            br#"{"text":"hi","sampling_params":{"max_new_tokens":8,"temperature":0}}"#.to_vec(),
+        )
+        .await;
+        let Ok(ValidatedJson(gen)) = ok_gen else {
+            panic!("valid generate request must succeed");
+        };
+        assert_eq!(gen.text.as_deref(), Some("hi"));
+        assert_eq!(gen.model, "unknown");
+
+        for bad in [
+            vec![0xff, 0xfe],
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]} trailing"#.to_vec(),
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"model":"m2"}"#.to_vec(),
+            br#"{"model":"m","messages":[]}"#.to_vec(),
+            br#"{"model":"m"}"#.to_vec(),
+        ] {
+            let direct_err = match run_chat(bad.clone()).await {
+                Err(resp) => resp,
+                Ok(_) => panic!("malformed/invalid chat body must fail"),
+            };
+            let stock_err = match stock::<ChatCompletionRequest>(Bytes::from(bad)) {
+                Err(resp) => resp,
+                Ok(_) => panic!("stock chat read must fail"),
+            };
+            assert_eq!(direct_err.status(), stock_err.status());
+            let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            assert_eq!(db, sb);
+        }
+
+        for bad in [
+            vec![0xff, 0xfe],
+            br#"{"text":"hi"} trailing"#.to_vec(),
+            br#"{"text":"hi","text":"dup"}"#.to_vec(),
+            b"{}".to_vec(),
+        ] {
+            let direct_err = match run_gen(bad.clone()).await {
+                Err(resp) => resp,
+                Ok(_) => panic!("malformed/invalid generate body must fail"),
+            };
+            let stock_err = match stock::<GenerateRequest>(Bytes::from(bad)) {
+                Err(resp) => resp,
+                Ok(_) => panic!("stock generate read must fail"),
+            };
+            assert_eq!(direct_err.status(), stock_err.status());
+            let db = axum::body::to_bytes(direct_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(stock_err.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            assert_eq!(db, sb);
+        }
     }
 }
