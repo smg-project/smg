@@ -41,7 +41,7 @@ pub(crate) use self::{
 };
 use self::{kinds::Kinds, places::Places};
 #[cfg(feature = "in-process")]
-use super::decision::{PairSide, Targets};
+use super::decision::PairSide;
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -485,9 +485,9 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 
 /// Writes `worker`'s report into `row` and returns whether it found one.
 /// One lookup takes the current report or the last one kept after a failed
-/// fetch ([`LoadSnapshot::report_or_kept_for_worker`]). A decode worker's row
-/// takes it from [`LoadSnapshot::decode_report`], with the row's decode
-/// position. The decision sets its age ([`Live::age`]).
+/// fetch, with its publication number ([`LoadSnapshot::scored_for`]). A
+/// decode worker's row takes its decode position too. The decision sets its
+/// age ([`Live::age`]).
 #[inline]
 fn report_into(
     worker: &Arc<dyn Worker>,
@@ -495,20 +495,16 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let (report, sampled_at) = if row.role == Role::Decode {
-        let Some((report, at, slot)) = loads.decode_report(worker.as_ref()) else {
-            return false;
-        };
-        row.decode_slot = slot;
-        (report, at)
-    } else if let Some(report) = loads.report_or_kept_for_worker(worker) {
-        report
-    } else {
+    let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
         return false;
     };
-    let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
+    if row.role == Role::Decode {
+        row.decode_slot = slot;
+    }
+    let (load, sampled_at_micros) = stated_report(sample.load, sample.sampled_at, row.role, clock);
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
+    row.load_publication = sample.publication;
     true
 }
 
@@ -1824,7 +1820,6 @@ struct Buffers {
     whole: Vec<Candidate>,
     stands: Standing,
     scratch: Scratch,
-    targets: Targets,
 }
 
 impl Buffers {

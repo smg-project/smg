@@ -31,7 +31,7 @@ use smg_worker::metrics::{
     series::{WorkerSeries, WorkerSeriesRecorder},
     writers::{
         describe_series as describe_worker_series, intern_string, KV_EVENT_APPLY_SECONDS,
-        KV_EVENT_LAG_SECONDS,
+        KV_EVENT_LAG_SECONDS, PD_ADMISSION_WINDOW,
     },
 };
 
@@ -66,23 +66,44 @@ mod handles {
 
     pub(super) type ByPath<H> = FxHashMap<String, H>;
     pub(super) type ByMethodAndPath<H> = FxHashMap<&'static str, ByPath<H>>;
-    /// Key by matched path, status, then error code. Keep the standard hasher for error codes
-    /// because response middleware can pass through a worker's code.
-    pub(super) type ByPathStatusAndError =
-        FxHashMap<String, FxHashMap<u16, HashMap<String, Counter>>>;
+    /// Key by matched path, status, then error code.
+    pub(super) type ByPathStatusAndError = FxHashMap<String, FxHashMap<u16, ByErrorCode>>;
+
+    /// The empty code skips hashing. Named codes keep the standard hasher because the recorder
+    /// accepts arbitrary strings from callers.
+    #[derive(Default)]
+    pub(super) struct ByErrorCode {
+        empty: Option<Counter>,
+        named: HashMap<String, Counter>,
+    }
+
+    impl ByErrorCode {
+        pub(super) fn with_counter(
+            &mut self,
+            error_code: &str,
+            build: impl FnOnce() -> Counter,
+            use_counter: impl FnOnce(&Counter),
+        ) {
+            if error_code.is_empty() {
+                use_counter(self.empty.get_or_insert_with(build));
+            } else {
+                with_handle(&mut self.named, error_code, build, use_counter);
+            }
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct StreamLabels {
-        pub(super) router_type: &'static str,
-        pub(super) backend_type: &'static str,
-        pub(super) endpoint: &'static str,
+        pub(super) router_type: *const str,
+        pub(super) backend_type: *const str,
+        pub(super) endpoint: *const str,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct SelectionLabels {
-        pub(super) worker_type: &'static str,
-        pub(super) connection_mode: &'static str,
-        pub(super) policy: &'static str,
+        pub(super) worker_type: *const str,
+        pub(super) connection_mode: *const str,
+        pub(super) policy: *const str,
     }
 
     #[derive(Default)]
@@ -248,8 +269,8 @@ mod handles {
         kept.with_borrow_mut(|slot| use_handle(slot.get_or_insert_with(build)));
     }
 
-    /// Use gateway constants or tuples of them. They are trusted keys for FxHash and form a
-    /// finite set, so the map needs no cap. Reuse handles per key as in [`with_single`].
+    /// Use gateway constants, their addresses or tuples of them: a finite set of trusted keys for
+    /// FxHash, so the map needs no cap. Reuse handles per key as in [`with_single`].
     pub(super) fn with_static<K: Copy + Eq + Hash, H>(
         kept: &'static LocalKey<RefCell<FxHashMap<K, H>>>,
         label: K,
@@ -267,23 +288,23 @@ mod handles {
         pub(super) static HTTP_REQUESTS: RefCell<ByMethodAndPath<Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static HTTP_DURATIONS: RefCell<ByMethodAndPath<Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static HTTP_RESPONSES: RefCell<ByPathStatusAndError> = RefCell::new(FxHashMap::default());
-        pub(super) static HTTP_RATE_LIMITS: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static HTTP_RATE_LIMITS: RefCell<FxHashMap<*const str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static HTTP_CONNECTIONS_ACTIVE: RefCell<Option<Gauge>> = const { RefCell::new(None) };
         pub(super) static STREAMS: RefCell<ByLabels<StreamLabels, StreamHandles>> = RefCell::new(FxHashMap::default());
         pub(super) static WORKER_SELECTIONS: RefCell<SelectionCache> = RefCell::new(SelectionCache::default());
         pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
-        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
-        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<PickClass, Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(*const str, *const str), Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<(*const str, *const str), Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static SELECTION_TTFTS: RefCell<ByLabels<PickClass, Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static MANUAL_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static CONSISTENT_HASHING_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static PREFIX_HASH_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
-        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
+        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<FxHashMap<*const str, Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static KV_INDEX_LOOKUPS: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static ROUTING_KEY_SOURCES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static ADMISSION_QUEUE_DEPTH: RefCell<Option<Gauge>> = const { RefCell::new(None) };
         pub(super) static ADMISSION_INFLIGHT: RefCell<Option<Gauge>> = const { RefCell::new(None) };
-        pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
+        pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(*const str, *const str), Counter>> = RefCell::new(FxHashMap::default());
         pub(super) static CONTROLLER_ASKS: RefCell<FxHashMap<(&'static str, &'static str), Histogram>> = RefCell::new(FxHashMap::default());
         pub(super) static REQUEST_BUFFERS_RELEASED_EARLY: RefCell<Option<Counter>> = const { RefCell::new(None) };
         pub(super) static TENANT_TOKENS: RefCell<TenantTokenCache> = RefCell::new(TenantTokenCache::default());
@@ -764,7 +785,7 @@ pub(crate) fn init_metrics() {
         "PD dispatches shed because no decode admission slot freed in time"
     );
     describe_gauge!(
-        "smg_pd_admission_window",
+        PD_ADMISSION_WINDOW,
         "Running window the PD admission gate bounds a decode worker by; 0 when admission is off for that worker"
     );
 
@@ -1470,14 +1491,10 @@ impl Metrics {
             return;
         }
         handles::HTTP_RESPONSES.with_borrow_mut(|by_path| {
-            handles::with_handle(
-                handles::nested(by_path, path)
-                    .entry(status_code)
-                    .or_default(),
-                error_code,
-                build,
-                |counter| counter.increment(1),
-            );
+            handles::nested(by_path, path)
+                .entry(status_code)
+                .or_default()
+                .with_counter(error_code, build, |counter| counter.increment(1));
         });
     }
 
@@ -1498,7 +1515,7 @@ impl Metrics {
     pub fn record_http_rate_limit(result: &'static str) {
         handles::with_static(
             &handles::HTTP_RATE_LIMITS,
-            result,
+            result as *const str,
             || counter!("smg_http_rate_limit_total", "result" => result),
             |count| count.increment(1),
         );
@@ -1763,7 +1780,7 @@ impl Metrics {
     pub fn record_request_body_path(path: &'static str, reason: &'static str) {
         handles::with_static(
             &handles::REQUEST_BODY_PATHS,
-            (path, reason),
+            (path as *const str, reason as *const str),
             || {
                 counter!(
                     "smg_router_request_body_path_total",
@@ -2086,9 +2103,14 @@ impl Metrics {
 
     /// The PD gate claims slots against the decode worker's running window. When the engine
     /// reports none, the gate abstains for that worker and the gauge reads zero.
+    #[deprecated(
+        since = "1.18.0",
+        note = "use `smg_worker::metrics::writers::Metrics::set_pd_admission_window`, which tracks \
+                plain-recorder cleanup on the worker's metric handles"
+    )]
     pub fn set_pd_admission_window(worker_url: &str, window: Option<u16>) {
         let worker = intern_string(worker_url);
-        gauge!("smg_pd_admission_window", "worker" => worker).set(window.map_or(0.0, f64::from));
+        gauge!(PD_ADMISSION_WINDOW, "worker" => worker).set(window.map_or(0.0, f64::from));
     }
 
     /// Set the number of requests SMG has admitted to a prefill worker.
@@ -2253,7 +2275,7 @@ impl Metrics {
     pub fn record_worker_cache_aware_policy_branch(selection: &'static str, branch: &'static str) {
         handles::with_static(
             &handles::CACHE_AWARE_BRANCHES,
-            (selection, branch),
+            (selection as *const str, branch as *const str),
             || {
                 counter!(
                     "smg_cache_aware_policy_branch_total",
@@ -2269,7 +2291,7 @@ impl Metrics {
     pub fn record_selection_decision(class: PickClass) {
         handles::with_static(
             &handles::SELECTION_DECISIONS,
-            class,
+            (class.selection as *const str, class.outcome as *const str),
             || {
                 counter!(
                     "smg_selection_decisions_total",
@@ -2327,7 +2349,7 @@ impl Metrics {
     pub fn record_cache_aware_match_ratio(selection: &'static str, ratio: f64) {
         handles::with_static(
             &handles::CACHE_AWARE_MATCH_RATIO,
-            selection,
+            selection as *const str,
             || histogram!("smg_cache_aware_match_ratio", "selection" => selection),
             |ratios| ratios.record(ratio),
         );

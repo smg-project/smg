@@ -3,7 +3,8 @@ use serde_json::{json, Value};
 use super::SECOND_TALLY;
 use crate::{
     document::spec::{
-        AcrossRanks, Admission, AdmissionMode, AppliedSpec, PolicySpec, SignalSpec, SpecError,
+        AcrossRanks, Admission, AdmissionMode, AppliedSpec, KeySourceSpec, PolicySpec,
+        RoutingKeySpec, SignalSpec, SpecError,
     },
     engine::framework::{limits::Answer, ADMISSIONS},
     stages::registry::StageRegistry,
@@ -137,8 +138,7 @@ fn a_load_limit_of_the_encode_side_is_taken_where_it_reads_reports() {
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut gated = admitting(presets.expect("presets"), sides);
-    gated.view.max_report_age_ms = Some(15_000);
+    let gated = admitting(presets.expect("presets"), sides);
     let taken = validated(&gated).expect("in this build");
     let admitted = taken.engine().admitted().expect("an admission is on");
     assert!(admitted.has_load_limits() && !admitted.holds());
@@ -282,8 +282,12 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
 
     let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
     let mut kept = limiting(single(), requests, 1.0);
-    let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
+    let rule = json!({ "rule_placed": "untold" });
     kept.view.headers = vec!["x-session-id".to_owned()];
+    kept.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-session-id".to_owned()),
+        ..KeySourceSpec::default()
+    }]));
     kept.set_rule(
         0,
         Some(serde_json::from_value(rule).expect("a well-formed rule")),
@@ -352,8 +356,12 @@ fn an_admission_of_load_limits_and_rate_limits_is_turned_on_with_both() {
 #[test]
 fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
     let keeps = |mut document: PolicySpec, binding: usize| {
-        let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
+        let rule = json!({ "rule_placed": "untold" });
         document.view.headers = vec!["x-session-id".to_owned()];
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some("x-session-id".to_owned()),
+            ..KeySourceSpec::default()
+        }]));
         let rule = serde_json::from_value(rule).expect("a well-formed rule");
         document.set_rule(binding, Some(rule));
         document
@@ -627,4 +635,95 @@ fn sent_settings_are_still_refused_when_no_stage_or_bound_load_limit_reads_sends
         refused_path(&admitting(pair, prefill_sends)),
         "profiles.d.sent_report_delay_ms"
     );
+}
+
+#[test]
+fn sent_load_limits_without_scheduler_keep_one_tally_and_honor_share() {
+    let unscheduled = |mut doc: PolicySpec, admission: Value| -> PolicySpec {
+        let built: Admission = serde_json::from_value(admission).expect("a well-formed admission");
+        doc.generation = 1;
+        doc.admissions.insert("batch".to_owned(), built);
+        doc.bindings[0].admission = Some("batch".to_owned());
+        doc
+    };
+
+    let shared = unscheduled(single(), json!({ "share": 0.5, "load_limits": sends() }));
+    let built = validated(&shared).expect("unscheduled sent load limit validates");
+    let admitted = built.engine().admitted().expect("an admission is on");
+    assert!(admitted.has_load_limits());
+    assert!(admitted.reads_sends());
+    assert!(!admitted.holds());
+    assert!(!admitted.queues_requests());
+    assert!(admitted.held_bands().is_none());
+    assert_eq!(built.engine().sent_credits.len(), 1);
+
+    let auto_sent = unscheduled(single(), json!({ "load_limits": sends() }));
+    let stating = StageRegistry::builtin().stating_hosts();
+    let counted = AppliedSpec::validate_in(&auto_sent, &stating, &[]).expect("validates");
+    let admitted = counted.engine().admitted().expect("admission");
+    assert!(admitted.awaits_hosts());
+    assert!(!admitted.alone());
+    assert!(!admitted.holds());
+
+    let alone = validated(&auto_sent).expect("validates");
+    let admitted = alone.engine().admitted().expect("admission");
+    assert!(!admitted.awaits_hosts());
+    assert!(admitted.alone());
+
+    let report_only = unscheduled(
+        single(),
+        json!({ "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }] } }),
+    );
+    let report_counted = AppliedSpec::validate_in(&report_only, &stating, &[]).expect("validates");
+    let admitted = report_counted.engine().admitted().expect("admission");
+    assert!(!admitted.awaits_hosts());
+    assert!(!admitted.alone());
+
+    let presets = PolicySpec::preset("least_load").expect("a built-in preset");
+    let mut cross_model = unscheduled(presets, json!({ "load_limits": sends() }));
+    let mut slow = cross_model.profiles["least_load"].clone();
+    slow.sent_ttl_ms = Some(9_000);
+    cross_model.profiles.insert("slow".to_owned(), slow);
+    let mut second = cross_model.bindings[0].clone();
+    second.matcher.model = "slow-*".to_owned();
+    second.profile = Some("slow".into());
+    cross_model.bindings.insert(0, second);
+    assert_eq!(
+        lacks(&cross_model),
+        ("bindings[1].admission".to_owned(), SECOND_TALLY)
+    );
+
+    let mut same_model = cross_model;
+    same_model.bindings[0].matcher.model = "*".to_owned();
+    same_model.bindings[0].matcher.prompt_tokens =
+        serde_json::from_value(json!({ "max": 100 })).expect("bounds");
+    assert_eq!(
+        lacks(&same_model),
+        ("bindings[1].admission".to_owned(), SECOND_TALLY)
+    );
+}
+
+#[test]
+fn scheduled_in_flight_alone_allows_distinct_profile_sent_timings() {
+    let in_flight =
+        json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let presets = PolicySpec::preset("least_load").expect("a built-in preset");
+    let mut cross_model = admitting(presets, in_flight);
+    let mut slow = cross_model.profiles["least_load"].clone();
+    slow.sent_ttl_ms = Some(9_000);
+    slow.sent_report_delay_ms = Some(50);
+    cross_model.profiles.insert("slow".to_owned(), slow);
+    let mut second = cross_model.bindings[0].clone();
+    second.matcher.model = "slow-*".to_owned();
+    second.profile = Some("slow".into());
+    cross_model.bindings.insert(0, second);
+
+    let counting = StageRegistry::builtin().counting_worker_load();
+    assert!(AppliedSpec::validate_in(&cross_model, &counting, &[]).is_ok());
+
+    let mut same_model = cross_model;
+    same_model.bindings[0].matcher.model = "*".to_owned();
+    same_model.bindings[0].matcher.prompt_tokens =
+        serde_json::from_value(json!({ "max": 100 })).expect("bounds");
+    assert!(AppliedSpec::validate_in(&same_model, &counting, &[]).is_ok());
 }

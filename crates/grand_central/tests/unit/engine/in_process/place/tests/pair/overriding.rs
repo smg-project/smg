@@ -159,8 +159,11 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
         let mut document = spec(&format!(
             r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }}, "sessions": "sticky""#
         ));
-        let rule =
-            format!(r#"{{ "sticky_header": "x-session-id", "inflight_cap": 65535{sides} }}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)
+                .expect("a routing key"),
+        );
+        let rule = format!(r#"{{ "inflight_cap": 65535{sides} }}"#);
         document.set_rule(
             0,
             Some(serde_json::from_str(&rule).expect("a sessions rule")),
@@ -476,4 +479,181 @@ fn a_pair_whose_binding_holds_no_name_declines_every_name() {
     }
     let plain = engine.place(&request).expect("a placement");
     assert_eq!(labels(&plain), ("p", Some("q")));
+}
+
+#[test]
+fn a_named_pair_profile_is_kept_when_prefill_sets_sent_report_delay_ms_under_a_load_limit() {
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "score": ["least-load"],
+                "pick": "best",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" },
+            "alt": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 2.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let placed = engine
+        .place_overriding(&request, b"alt")
+        .expect("pair override alt places");
+    assert_eq!(labels(&placed), ("alt", Some("alt")));
+    assert_eq!(
+        engine.place_overriding(&request, b"nobody").err(),
+        Some(DECLINED)
+    );
+}
+
+#[test]
+fn a_named_pair_profile_keeps_decode_load_limit_held_across_a_sweep_before_decode_ends() {
+    use crate::tracking::{lease::TransportClass, ReleaseReason};
+
+    let text = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "pre": {
+                "filter": ["healthy"],
+                "pick": "random",
+                "sent_report_delay_ms": 100
+            },
+            "dec": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "share": 1.0,
+                "load_limits": {
+                    "prefill": [{
+                        "metrics": [{ "name": "sent.uncached_tokens", "multiplier": 1.0 }],
+                        "limit": 1000.0
+                    }],
+                    "decode": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 1.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "pre", "decode": "dec" },
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .naming_profiles()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let engine = hosted(InProcess::new(applied));
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+
+    let decode_used = || {
+        let mut used = Vec::new();
+        engine.admission_load_limits(|row| {
+            if row.role == "decode" {
+                used.push(row.used);
+            }
+        });
+        used
+    };
+
+    let mut first = engine
+        .place_overriding(&request, b"pre")
+        .expect("pair override pre places");
+    assert_eq!(labels(&first), ("pre", Some("pre")));
+    assert_eq!(decode_used(), [1.0]);
+
+    engine.admitted_swept(Instant::now());
+    assert_eq!(
+        decode_used(),
+        [1.0],
+        "sweep before decode ends must keep the decode load limit full"
+    );
+    let second = engine.place_overriding(&request, b"pre");
+    let Err(Unplaced::Held(ticket)) = second else {
+        panic!("decode load limit must stay closed across a sweep: {second:?}");
+    };
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+
+    first.sent(Side::Prefill);
+    first.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
+    first.ended(Side::Decode, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+    engine.admitted_swept(Instant::now());
+    assert_eq!(decode_used(), [0.0]);
+
+    let reopened = engine
+        .place_overriding(&request, b"pre")
+        .expect("decode load limit reopens after first decode ends");
+    assert_eq!(labels(&reopened), ("pre", Some("pre")));
+
+    let mut inspected =
+        AppliedSpec::validate_in(&document, &catalog, &[]).expect("the spec validates");
+    let named = inspected.take_named();
+    let pre_spec = named
+        .iter()
+        .find(|entry| entry.name.as_ref() == "pre")
+        .and_then(|entry| entry.spec.as_ref())
+        .expect("override pre has its own variant spec");
+    let base_credits = &inspected.engine().sent_credits;
+    let variant_credits = &pre_spec.engine().sent_credits;
+    assert_eq!(variant_credits.len(), base_credits.len());
+    assert!(
+        variant_credits
+            .iter()
+            .zip(base_credits)
+            .all(|(variant, base)| Arc::ptr_eq(variant, base)),
+        "retained override shares the base generation's dispatch counters"
+    );
 }

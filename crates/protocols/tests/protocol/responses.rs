@@ -5620,3 +5620,305 @@ fn responses_schema_passthrough_for_ptc_tool_search_web_search_and_optional_ids(
     assert_eq!(wire["tool_choice"], payload["tool_choice"]);
     assert_eq!(wire["input"], payload["input"]);
 }
+
+#[test]
+fn responses_normalize_and_vendor_rules_parity_across_tool_and_text_shapes() {
+    let mut plain: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!"
+    }))
+    .unwrap();
+    plain.normalize();
+    assert!(plain.tool_choice.is_none());
+    assert_eq!(plain.parallel_tool_calls, None);
+    assert_eq!(plain.store, Some(true));
+    assert!(plain.validate().is_ok());
+
+    let mut empty_tools: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!",
+        "tools": []
+    }))
+    .unwrap();
+    empty_tools.normalize();
+    assert!(matches!(
+        empty_tools.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::None))
+    ));
+    assert_eq!(empty_tools.parallel_tool_calls, Some(true));
+    assert!(empty_tools.validate().is_ok());
+
+    let mut invalid_discovered: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "tool_search_output", "call_id": "ts_1", "tools": [{"not_a_tool": true}]}
+        ]
+    }))
+    .unwrap();
+    invalid_discovered.normalize();
+    assert!(invalid_discovered.tool_choice.is_none());
+    assert_eq!(invalid_discovered.parallel_tool_calls, None);
+
+    let mut valid_discovered: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "tool_search_output", "call_id": "ts_1", "tools": [
+                {"type": "function", "name": "f", "strict": true, "parameters": {"type": "object"}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    valid_discovered.normalize();
+    assert!(matches!(
+        valid_discovered.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto))
+    ));
+    assert_eq!(valid_discovered.parallel_tool_calls, Some(true));
+    assert_eq!(
+        valid_discovered.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "invalid_function_parameters"
+    );
+
+    let mut inline_tools: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "additional_tools", "tools": [
+                {"type": "function", "name": "f", "strict": true, "parameters": {"type": "object"}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    inline_tools.normalize();
+    assert!(matches!(
+        inline_tools.tool_choice,
+        Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto))
+    ));
+    assert_eq!(
+        inline_tools.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "invalid_function_parameters"
+    );
+
+    let non_openai_strict: ResponsesRequest = serde_json::from_value(json!({
+        "model": "qwen3",
+        "input": "Hello!",
+        "tools": [
+            {"type": "function", "name": "f", "strict": true, "parameters": {"type": "object"}}
+        ],
+        "text": {"format": {"type": "json_object"}}
+    }))
+    .unwrap();
+    assert!(non_openai_strict.validate().is_ok());
+
+    let openai_json_object: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!",
+        "text": {"format": {"type": "json_object"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        openai_json_object.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "json_object_requires_json_in_input"
+    );
+
+    let openai_strict_schema: ResponsesRequest = serde_json::from_value(json!({
+        "model": "gpt-5.4",
+        "input": "Hello!",
+        "text": {"format": {"type": "json_schema", "name": "out", "strict": true, "schema": {"type": "object"}}}
+    }))
+    .unwrap();
+    assert_eq!(
+        openai_strict_schema.validate().unwrap_err().field_errors()["__all__"][0].code,
+        "invalid_json_schema"
+    );
+}
+
+#[test]
+fn responses_request_custom_deserialize_decodes_all_43_fields_and_preserves_defaults_and_errors() {
+    let full = r#"{
+        "include": ["reasoning.encrypted_content"],
+        "background": true,
+        "instructions": "be concise",
+        "max_output_tokens": 128,
+        "max_tool_calls": 4,
+        "metadata": {"k": "v"},
+        "conversation": "conv_123",
+        "parallel_tool_calls": false,
+        "previous_response_id": null,
+        "reasoning": {"effort": "medium"},
+        "service_tier": "auto",
+        "store": true,
+        "stream": false,
+        "temperature": 0.6,
+        "tool_choice": "auto",
+        "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+        "top_logprobs": 2,
+        "top_p": 0.9,
+        "truncation": "auto",
+        "text": {"format": {"type": "text"}},
+        "user": "u1",
+        "request_id": "req_1",
+        "priority": 5,
+        "frequency_penalty": 0.1,
+        "presence_penalty": -0.1,
+        "stop": ["END"],
+        "prompt": {"id": "pmpt_1"},
+        "prompt_cache_key": "pck_1",
+        "prompt_cache_retention": "24h",
+        "safety_identifier": "sid_1",
+        "stream_options": {"include_obfuscation": true},
+        "context_management": [{"type": "compaction"}],
+        "prompt_cache_options": {"mode": "fast"},
+        "background_options": {"completion_window": "1h"},
+        "moderation": {"model": "omni"},
+        "image": {"context_compression": true},
+        "access_programs": {"cyber": false},
+        "client_metadata": {"trace": "abc"},
+        "top_k": 40,
+        "min_p": 0.05,
+        "repetition_penalty": 1.1,
+        "input": "hello all fields",
+        "model": "gpt-test"
+    }"#;
+    let req: ResponsesRequest = serde_json::from_str(full).expect("all 43 fields parse");
+    assert_eq!(req.model, "gpt-test");
+    assert!(matches!(&req.input, ResponseInput::Text(t) if t == "hello all fields"));
+    assert_eq!(req.include.as_ref().map(Vec::len), Some(1));
+    assert_eq!(req.background, Some(true));
+    assert_eq!(req.instructions.as_deref(), Some("be concise"));
+    assert_eq!(req.max_output_tokens, Some(128));
+    assert_eq!(req.max_tool_calls, Some(4));
+    assert_eq!(
+        req.metadata.as_ref().and_then(|m| m.get("k")),
+        Some(&json!("v"))
+    );
+    assert_eq!(
+        req.conversation.as_ref().map(|c| c.as_id()),
+        Some("conv_123")
+    );
+    assert_eq!(req.parallel_tool_calls, Some(false));
+    assert!(req.previous_response_id.is_none());
+    assert!(req.reasoning.is_some());
+    assert!(req.service_tier.is_some());
+    assert_eq!(req.store, Some(true));
+    assert_eq!(req.stream, Some(false));
+    assert_eq!(req.temperature, Some(0.6));
+    assert!(req.tool_choice.is_some());
+    assert_eq!(req.tools.as_ref().map(Vec::len), Some(1));
+    assert_eq!(req.top_logprobs, Some(2));
+    assert_eq!(req.top_p, Some(0.9));
+    assert!(req.truncation.is_some());
+    assert!(req.text.is_some());
+    assert_eq!(req.user.as_deref(), Some("u1"));
+    assert_eq!(req.request_id.as_deref(), Some("req_1"));
+    assert_eq!(req.priority, 5);
+    assert_eq!(req.frequency_penalty, Some(0.1));
+    assert_eq!(req.presence_penalty, Some(-0.1));
+    assert!(req.stop.is_some());
+    assert!(req.prompt.is_some());
+    assert_eq!(req.prompt_cache_key.as_deref(), Some("pck_1"));
+    assert_eq!(
+        req.prompt_cache_retention,
+        Some(PromptCacheRetention::Duration24h)
+    );
+    assert_eq!(req.safety_identifier.as_deref(), Some("sid_1"));
+    assert!(req.stream_options.is_some());
+    assert_eq!(req.context_management.as_ref().map(Vec::len), Some(1));
+    assert_eq!(req.prompt_cache_options, Some(json!({"mode": "fast"})));
+    assert_eq!(
+        req.background_options,
+        Some(json!({"completion_window": "1h"}))
+    );
+    assert_eq!(req.moderation, Some(json!({"model": "omni"})));
+    assert_eq!(req.image, Some(json!({"context_compression": true})));
+    assert_eq!(req.access_programs, Some(json!({"cyber": false})));
+    assert_eq!(
+        req.client_metadata.as_ref().and_then(|m| m.get("trace")),
+        Some(&json!("abc"))
+    );
+    assert_eq!(req.top_k, 40);
+    assert_eq!(req.min_p, 0.05);
+    assert_eq!(req.repetition_penalty, 1.1);
+    assert!(req.validate().is_ok());
+
+    let min: ResponsesRequest =
+        serde_json::from_str(r#"{"model":"m","input":"hi"}"#).expect("minimal");
+    assert_eq!(min.temperature, Some(1.0));
+    assert_eq!(min.priority, 0);
+    assert_eq!(min.top_k, -1);
+    assert_eq!(min.min_p, 0.0);
+    assert_eq!(min.repetition_penalty, 1.0);
+
+    let null_temp: ResponsesRequest =
+        serde_json::from_str(r#"{"model":"m","input":"hi","temperature":null}"#)
+            .expect("explicit null temperature");
+    assert_eq!(null_temp.temperature, None);
+
+    let opt_first: ResponsesRequest =
+        serde_json::from_str(r#"{"stream":true,"instructions":"sys","input":"hi","model":"m"}"#)
+            .expect("optional before required");
+    assert_eq!(opt_first.model, "m");
+    assert_eq!(opt_first.stream, Some(true));
+    assert_eq!(opt_first.instructions.as_deref(), Some("sys"));
+
+    for bad in [
+        r"{}",
+        r#"{"model":"m"}"#,
+        r#"{"input":"hi"}"#,
+        r#"{"model":"m","input":"hi","unknown_key":1}"#,
+        r#"{"model":"a","model":"b","input":"hi"}"#,
+        r#"{"model":"m","input":"hi","instructions":null,"instructions":"x"}"#,
+        r#"{"model":"m","input":"hi","priority":null}"#,
+        r#"{"model":"m","input":"hi","top_k":null}"#,
+        r#"{"model":"m","input":"hi","min_p":null}"#,
+        r#"{"model":"m","input":"hi","repetition_penalty":null}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<ResponsesRequest>(bad).is_err(),
+            "{bad}"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+        use openai_protocol::validated::ValidatedJson;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        for (body, expected_param, expected_code) in [
+            (
+                r#"{"model":"m","input":"hi","bogus":1}"#,
+                "bogus",
+                "unknown_parameter",
+            ),
+            (
+                r#"{"model":"m","input":"hi","priority":"high"}"#,
+                "priority",
+                "invalid_type",
+            ),
+            (r"{}", "input", "missing_required_parameter"),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let Err(resp) = rt.block_on(ValidatedJson::<ResponsesRequest>::from_request(req, &()))
+            else {
+                panic!("expected refusal for {body}");
+            };
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let bytes = rt
+                .block_on(to_bytes(resp.into_body(), usize::MAX))
+                .expect("body");
+            let env: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(env["error"]["param"], expected_param, "{env}");
+            assert_eq!(env["error"]["code"], expected_code, "{env}");
+        }
+    }
+}

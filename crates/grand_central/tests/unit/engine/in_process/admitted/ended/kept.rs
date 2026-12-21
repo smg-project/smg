@@ -4,7 +4,9 @@ use crate::engine::in_process::task::tests::publish_reports;
 fn keeping() -> PolicySpec {
     let mut document = admitting(stock("round_robin"), 1, sends_alone(100));
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }
@@ -75,7 +77,9 @@ fn a_load_limit_reads_the_kept_sends_in_flight_past_a_rows_far_bound() {
 fn keeping_under(number: u64, delay_ms: Option<u32>) -> PolicySpec {
     let mut document = counting(number, None, delay_ms);
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }
@@ -172,7 +176,9 @@ fn an_own_counts_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_
 
 fn kept_by(mut document: PolicySpec) -> PolicySpec {
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }
@@ -364,7 +370,13 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = kept_by(admitting(presets, number, load_limits));
-    document.view.max_report_age_ms = Some(15_000);
+    if !decode_sends {
+        document
+            .admissions
+            .get_mut("batch")
+            .expect("admission")
+            .scheduler = None;
+    }
     document
 }
 

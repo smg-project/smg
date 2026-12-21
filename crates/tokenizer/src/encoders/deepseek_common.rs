@@ -171,6 +171,33 @@ impl std::fmt::Display for InvalidToolMessagesDisplay<'_> {
     }
 }
 
+/// Maximum field count scanned linearly before falling back to hashed lookup.
+pub(super) const SMALL_OBJECT_MAX: usize = 6;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SMALL_SCAN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A field of a JSON object, as `Value::get` reads it. `preserve_order` makes `Map`
+/// an `IndexMap`, whose `get` SipHashes the key; a scan is cheaper on the few-key
+/// objects messages are, so objects up to [`SMALL_OBJECT_MAX`] keys are scanned.
+#[inline]
+pub(super) fn field<'m>(msg: &'m Value, key: &str) -> Option<&'m Value> {
+    let obj = msg.as_object()?;
+    if obj.len() <= SMALL_OBJECT_MAX {
+        #[cfg(test)]
+        SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
+        for (k, v) in obj {
+            if k == key {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    obj.get(key)
+}
+
 /// Mirrors V4's `find_last_user_index`: returns `None` if no user/developer
 /// message exists (Python returns -1).
 ///
@@ -179,7 +206,7 @@ impl std::fmt::Display for InvalidToolMessagesDisplay<'_> {
 /// the last user turn" predicate below is shared.
 pub(super) fn find_last_user_index(messages: &[Value]) -> Option<usize> {
     for idx in (0..messages.len()).rev() {
-        let role = messages[idx].get("role").and_then(|v| v.as_str());
+        let role = field(&messages[idx], "role").and_then(Value::as_str);
         if matches!(role, Some("user") | Some("developer")) {
             return Some(idx);
         }
@@ -263,7 +290,7 @@ pub(super) fn merge_tool_messages_would_change(
             {
                 return true;
             }
-            prev_user_mergeable = msg.get("task").is_none_or(Value::is_null);
+            prev_user_mergeable = field(msg, "task").is_none_or(Value::is_null);
         } else {
             prev_user_mergeable = false;
         }
@@ -376,8 +403,7 @@ fn taken_or_empty(msg: &mut Value, key: &str) -> Value {
 pub(super) fn tool_results_need_sorting(messages: &[Value]) -> bool {
     messages.iter().any(|msg| {
         text(msg, "role") == "user"
-            && msg
-                .get("content_blocks")
+            && field(msg, "content_blocks")
                 .and_then(Value::as_array)
                 .is_some_and(|blocks| {
                     blocks
@@ -470,7 +496,7 @@ enum Dropped {
 }
 
 fn dropped(at: usize, msg: &Value, last_user_idx: Option<usize>, kept_roles: &[&str]) -> Dropped {
-    let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    let role = text(msg, "role");
     if kept_roles.contains(&role) || at_or_after_last_user(at, last_user_idx) {
         Dropped::Kept
     } else if role == "assistant" {
@@ -579,9 +605,7 @@ pub(super) fn drop_thinking_would_change_keeping(
     messages.iter().enumerate().any(
         |(at, msg)| match dropped(at, msg, last_user_idx, kept_roles) {
             Dropped::Kept => false,
-            Dropped::Stripped => msg
-                .as_object()
-                .is_some_and(|obj| obj.contains_key("reasoning_content")),
+            Dropped::Stripped => field(msg, "reasoning_content").is_some(),
             Dropped::Gone => !keep(msg),
         },
     )
@@ -671,7 +695,7 @@ pub(super) fn to_json(value: &Value) -> String {
 pub(super) fn tools_from_openai_format(tools: &[Value]) -> Vec<&Value> {
     tools
         .iter()
-        .filter_map(|tool| tool.get("function"))
+        .filter_map(|tool| field(tool, "function"))
         .collect()
 }
 
@@ -680,10 +704,10 @@ pub(super) fn tool_calls_from_openai_format(tool_calls: &[Value]) -> Vec<Value> 
     tool_calls
         .iter()
         .filter_map(|tool_call| {
-            let function = tool_call.get("function")?;
+            let function = field(tool_call, "function")?;
             Some(json!({
-                "name": function.get("name").cloned().unwrap_or(Value::Null),
-                "arguments": function.get("arguments").cloned().unwrap_or(Value::Null),
+                "name": field(function, "name").cloned().unwrap_or(Value::Null),
+                "arguments": field(function, "arguments").cloned().unwrap_or(Value::Null),
             }))
         })
         .collect()
@@ -722,25 +746,61 @@ impl<'m> Turn<'m> {
                 len: messages.len(),
             });
         };
-        let tools = msg
-            .get("tools")
-            .and_then(|v| v.as_array())
+        let (role, content, reasoning_content, tools_raw, tool_calls_raw, response_format) =
+            match msg.as_object() {
+                None => ("", "", "", None, None, None),
+                Some(obj) if obj.len() <= SMALL_OBJECT_MAX => {
+                    #[cfg(test)]
+                    SMALL_SCAN_HITS.with(|c| c.set(c.get() + 1));
+                    let (mut role, mut content, mut reasoning_content) = ("", "", "");
+                    let (mut tools_raw, mut tool_calls_raw, mut response_format) =
+                        (None, None, None);
+                    for (k, v) in obj {
+                        match k.as_str() {
+                            "role" => role = v.as_str().unwrap_or(""),
+                            "content" => content = v.as_str().unwrap_or(""),
+                            "reasoning_content" => reasoning_content = v.as_str().unwrap_or(""),
+                            "tools" => tools_raw = v.as_array(),
+                            "tool_calls" => tool_calls_raw = v.as_array(),
+                            "response_format" => response_format = Some(v).filter(|v| truthy(v)),
+                            _ => {}
+                        }
+                    }
+                    (
+                        role,
+                        content,
+                        reasoning_content,
+                        tools_raw,
+                        tool_calls_raw,
+                        response_format,
+                    )
+                }
+                Some(obj) => (
+                    obj.get("role").and_then(Value::as_str).unwrap_or(""),
+                    obj.get("content").and_then(Value::as_str).unwrap_or(""),
+                    obj.get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    obj.get("tools").and_then(Value::as_array),
+                    obj.get("tool_calls").and_then(Value::as_array),
+                    obj.get("response_format").filter(|v| truthy(v)),
+                ),
+            };
+        let tools = tools_raw
             .map(|tools| tools_from_openai_format(tools))
             .filter(|tools| !tools.is_empty());
-        let tool_calls = msg
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
+        let tool_calls = tool_calls_raw
             .map(|tool_calls| tool_calls_from_openai_format(tool_calls))
             .filter(|tool_calls| !tool_calls.is_empty());
         Ok(Self {
             index,
             msg,
-            role: text(msg, "role"),
-            content: text(msg, "content"),
+            role,
+            content,
             tools,
-            response_format: msg.get("response_format").filter(|v| truthy(v)),
+            response_format,
             tool_calls,
-            reasoning_content: text(msg, "reasoning_content"),
+            reasoning_content,
         })
     }
 
@@ -758,8 +818,7 @@ impl<'m> Turn<'m> {
     /// `wo_eos`: the message ends without the EOS token (read on demand by
     /// the assistant arms of V4 and V4.1; V3.2 never asks).
     pub(super) fn wo_eos(&self) -> bool {
-        self.msg
-            .get("wo_eos")
+        field(self.msg, "wo_eos")
             .and_then(Value::as_bool)
             .unwrap_or(false)
     }
@@ -767,8 +826,9 @@ impl<'m> Turn<'m> {
 
 /// A string field of a message, empty when absent or not a string, as the
 /// references' `msg.get(key, "")` reads it.
+#[inline]
 pub(super) fn text<'m>(msg: &'m Value, key: &str) -> &'m str {
-    msg.get(key).and_then(|v| v.as_str()).unwrap_or("")
+    field(msg, key).and_then(Value::as_str).unwrap_or("")
 }
 
 /// The tool schemas as the tools templates take them: each tool's JSON, one
@@ -780,8 +840,8 @@ pub(super) fn tool_schemas(tools: &[&Value]) -> String {
 
 /// Python's `if msg.get("tools"):` — absent, null and `[]` are all falsy.
 pub(super) fn has_tools(msg: &Value) -> bool {
-    msg.get("tools")
-        .and_then(|v| v.as_array())
+    field(msg, "tools")
+        .and_then(Value::as_array)
         .is_some_and(|tools| !tools.is_empty())
 }
 
@@ -1223,6 +1283,185 @@ mod tests {
         let spoken = [json!({ "role": "developer", "content": "Be brief." })];
         let turn = Turn::read(0, &spoken).unwrap();
         assert_eq!(turn.developer_content().unwrap(), "Be brief.");
+    }
+
+    #[test]
+    fn small_object_field_matches_map_get_and_falls_back_above_cap() {
+        for non_obj in [json!(null), json!(true), json!(7), json!("s"), json!([1])] {
+            assert_eq!(
+                field(&non_obj, "role"),
+                non_obj.get("role"),
+                "non_obj={non_obj:?}"
+            );
+        }
+        assert_eq!(SMALL_OBJECT_MAX, 6);
+        for len in 0..=12usize {
+            let mut map = serde_json::Map::with_capacity(len);
+            for i in 0..len {
+                map.insert(format!("k{i}"), json!(i));
+            }
+            let val = Value::Object(map);
+            let mut probes = vec!["absent".to_string()];
+            if len > 0 {
+                probes.push("k0".to_string());
+                probes.push(format!("k{}", len - 1));
+            }
+            for key in &probes {
+                SMALL_SCAN_HITS.with(|c| c.set(0));
+                assert_eq!(field(&val, key), val.get(key), "len={len} key={key}");
+                let hits = SMALL_SCAN_HITS.with(|c| c.get());
+                assert_eq!(
+                    hits,
+                    usize::from(len <= 6),
+                    "len={len} key={key} fast-path gate"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turn_read_single_pass_matches_map_get_across_keys_types_and_escapes() {
+        let dup: Value = serde_json::from_str(
+            r#"{"role":"user","role":"assistant","content":"a","content":"b"}"#,
+        )
+        .unwrap();
+        let esc: Value =
+            serde_json::from_str(r#"{"\u0072ole":"user","\u0063ontent":"ok"}"#).unwrap();
+        let case_space = json!({
+            "Role": "user", "role ": "system", " content": "x", "CONTENT": "y",
+            "Reasoning_Content": "r", "Tools": [{"function": {"name": "f"}}],
+        });
+        let wrong_types = json!({
+            "role": 5, "content": null, "tool_calls": [], "tools": null,
+            "response_format": "", "reasoning_content": 42,
+        });
+        let truthy_rf =
+            json!({"role": "system", "content": "", "response_format": {"type": "json"}});
+        let all_six = json!({
+            "role": "assistant",
+            "content": "hello",
+            "reasoning_content": "think",
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+            "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "NYC"}}}],
+            "response_format": {"type": "json_schema"},
+        });
+        let wide_inner = json!({
+            "role": "assistant",
+            "content": "wide",
+            "tools": [{
+                "type": "function",
+                "function": {"name": "calc", "parameters": {}, "e0": 0, "e1": 1, "e2": 2, "e3": 3, "e4": 4},
+                "t0": 0, "t1": 1, "t2": 2, "t3": 3, "t4": 4,
+            }],
+            "tool_calls": [{
+                "function": {"name": "calc", "arguments": {"x": 1}, "f0": 0, "f1": 1, "f2": 2, "f3": 3, "f4": 4},
+                "c0": 0, "c1": 1, "c2": 2, "c3": 3, "c4": 4, "c5": 5,
+            }],
+        });
+        let non_obj = json!([1, 2]);
+        let empty = json!({});
+
+        let padded = |m: &Value, extra: usize| {
+            let mut m = m.clone();
+            if let Some(obj) = m.as_object_mut() {
+                for i in 0..extra {
+                    obj.insert(format!("pad_{i}"), json!(i));
+                }
+            }
+            m
+        };
+        let is_small = |v: &Value| v.as_object().is_some_and(|o| o.len() <= SMALL_OBJECT_MAX);
+        let assert_turn_matches_map_get = |msg: &Value, label: &str| {
+            let slice = [msg.clone()];
+            SMALL_SCAN_HITS.with(|c| c.set(0));
+            let turn = Turn::read(0, &slice).unwrap();
+            let total_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            let tools = msg.get("tools").and_then(Value::as_array);
+            let calls = msg.get("tool_calls").and_then(Value::as_array);
+            SMALL_SCAN_HITS.with(|c| c.set(0));
+            let _ = tools.map(|a| tools_from_openai_format(a));
+            let _ = calls.map(|a| tool_calls_from_openai_format(a));
+            let helper_hits = SMALL_SCAN_HITS.with(|c| c.get());
+            assert_eq!(
+                total_hits,
+                usize::from(is_small(msg)) + helper_hits,
+                "{label} scan gate"
+            );
+            let want_tools: Option<Vec<&Value>> = tools
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| t.get("function"))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|t| !t.is_empty());
+            let want_calls: Option<Vec<Value>> = calls
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|tc| {
+                            let f = tc.get("function")?;
+                            Some(json!({
+                                "name": f.get("name").cloned().unwrap_or(Value::Null),
+                                "arguments": f.get("arguments").cloned().unwrap_or(Value::Null),
+                            }))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|t| !t.is_empty());
+            assert_eq!(
+                turn.role,
+                msg.get("role").and_then(Value::as_str).unwrap_or(""),
+                "{label} role"
+            );
+            assert_eq!(
+                turn.content,
+                msg.get("content").and_then(Value::as_str).unwrap_or(""),
+                "{label} content"
+            );
+            assert_eq!(
+                turn.reasoning_content,
+                msg.get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                "{label} reasoning_content"
+            );
+            assert_eq!(
+                turn.response_format,
+                msg.get("response_format").filter(|v| truthy(v)),
+                "{label} response_format"
+            );
+            assert_eq!(turn.tools, want_tools, "{label} tools");
+            assert_eq!(turn.tool_calls, want_calls, "{label} tool_calls");
+        };
+
+        for (i, msg) in [
+            &dup,
+            &esc,
+            &case_space,
+            &wrong_types,
+            &truthy_rf,
+            &all_six,
+            &wide_inner,
+            &non_obj,
+            &empty,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_turn_matches_map_get(msg, &format!("raw case {i}"));
+            let pad_seven = padded(msg, SMALL_OBJECT_MAX + 1);
+            assert_turn_matches_map_get(&pad_seven, &format!("padded+7 case {i}"));
+            let pad_sixteen = padded(msg, SMALL_OBJECT_MAX + 10);
+            assert_turn_matches_map_get(&pad_sixteen, &format!("padded+16 case {i}"));
+        }
+        assert_eq!(Turn::read(0, &[dup]).unwrap().role, "assistant");
+        assert_eq!(Turn::read(0, &[esc]).unwrap().role, "user");
+        assert_eq!(Turn::read(0, &[case_space]).unwrap().role, "");
+
+        for len in [SMALL_OBJECT_MAX, SMALL_OBJECT_MAX + 1, SMALL_OBJECT_MAX + 6] {
+            let msg = padded(&all_six, len - 6);
+            assert_eq!(msg.as_object().unwrap().len(), len);
+            assert_turn_matches_map_get(&msg, &format!("all_six len={len}"));
+        }
     }
 
     /// The refusal sentences are the gateway's error bodies (its tokenizer
