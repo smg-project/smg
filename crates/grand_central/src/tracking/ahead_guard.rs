@@ -54,8 +54,14 @@ impl<D: InFlightDoor> GuardKept for AheadGuard<D> {
 
 impl<D: InFlightDoor> Drop for AheadGuard<D> {
     fn drop(&mut self) {
-        if let (false, Some((door, (worker, rank), _))) = (self.has_hold, self.target) {
-            door.guard_dropped(worker, rank);
+        if let Some((door, (worker, rank), _)) = self.target {
+            if !self.has_hold {
+                door.guard_dropped(worker, rank);
+            }
+            let (booked, booked_rank) = self.state.booked_worker();
+            if (booked, booked_rank) != (worker, rank) {
+                door.guard_dropped(booked, booked_rank);
+            }
         }
     }
 }

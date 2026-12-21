@@ -739,10 +739,8 @@ impl InProcess {
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         if let Some(admitted) = next.spec.engine().admitted() {
-            admitted.share_in_flight_slots(
-                offered,
-                Arc::clone(self.in_flight_slots.get_or_init(Arc::default)),
-            );
+            admitted
+                .share_in_flight_slots(Arc::clone(self.in_flight_slots.get_or_init(Arc::default)));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(
                     self.in_flight_wake_id(),
@@ -811,7 +809,7 @@ impl InProcess {
             .admitted()
             .is_some_and(|admitted| admitted.reads_in_flight());
         if reads_in_flight {
-            self.reads_in_flight.store(true, Ordering::Release);
+            self.reads_in_flight.store(true, Ordering::SeqCst);
         }
         self.keep_bookings(&next);
         if let Some(slots) = self.in_flight_slots.get() {

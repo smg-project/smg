@@ -471,10 +471,9 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn picked(&self, part: Part, left: i64, count_in_flight: bool) {
-        let load = &*self.load;
-        load.on.add(part, left);
+        self.load.on.add(part, left);
         if count_in_flight {
-            load.add_unsent(1);
+            self.load.add_unsent(1);
         }
         if self.unobservable {
             self.judged_unobservable(part, left, count_in_flight);
@@ -846,9 +845,6 @@ impl Since {
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
         let (id, first, _) = self.worker;
-        if let Some(slot) = &self.load.in_flight {
-            self.load_limits.retire_in_flight((id, first), slot);
-        }
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);

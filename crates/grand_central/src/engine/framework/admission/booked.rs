@@ -664,6 +664,7 @@ pub(crate) enum Key {
 /// A booking as a word names it apart from its lease: the lease's generation, whose document
 /// keeps the booking, and the booking's key in that document's table.
 pub(crate) type BookingKey = (u64, Key);
+pub(crate) type PairedSlot = ((WorkerId, u16), Arc<super::InFlightSlot>);
 
 /// The pool of a plan's one list, and of a pair's prefills, as a booking
 /// on an admission's load limits names its pools: the pool a single's word or a
@@ -895,8 +896,13 @@ impl Admitted {
         };
         let senders = self.senders.load();
         if pools & FIRST_POOL != 0 {
-            let first = (picked.id, picked.dp_rank);
-            booking.put(&senders, load_limits, 0, first, single);
+            booking.put(
+                &senders,
+                load_limits,
+                0,
+                (picked.id, picked.dp_rank),
+                single,
+            );
             if single && booking.on[0].is_some() {
                 booking.in_flight = Some(super::UnsentInFlight::Unsent);
             }
@@ -948,7 +954,13 @@ impl Admitted {
         if booking.pools & !pool == 0 {
             let mut booking = record.remove();
             drop(kept);
-            booking.sent(pool, went, sent, beside)
+            let hit = booking.sent(pool, went, sent, beside);
+            if !hit && pool == FIRST_POOL && self.reads_in_flight {
+                if let Some(m) = &booking.on[0] {
+                    self.rejudge_in_flight((m.worker.0, m.worker.1));
+                }
+            }
+            hit
         } else {
             booking.sent(pool, went, sent, beside)
         }
@@ -1344,12 +1356,10 @@ impl Admitted {
     }
     pub(crate) fn pair_primary_guard<R>(
         table: Option<&Bookings>,
-        current: Option<&Admitted>,
         key: Option<Key>,
-        target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
-    ) -> (R, Option<super::AheadState>, bool) {
+    ) -> (R, Option<super::AheadState>, Option<PairedSlot>) {
         if let (Some(table), Some(key)) = (table, key) {
             let _defer = super::defer_in_flight_observers();
             let mut kept = table.of(key).lock();
@@ -1379,9 +1389,7 @@ impl Admitted {
                         });
                         drop(kept);
                         drop(_defer);
-                        let reopened =
-                            current.is_some_and(|a| a.judge_in_flight(worker, Some(&slot)));
-                        return (guard, state, reopened);
+                        return (guard, state, Some((worker, slot)));
                     }
                     Some(super::UnsentInFlight::Ahead(state)) => {
                         let (guard, result_state, replace, took_unit) = {
@@ -1409,9 +1417,7 @@ impl Admitted {
                         }
                         drop(kept);
                         drop(_defer);
-                        let reopened = current
-                            .is_some_and(|a| a.judge_in_flight(worker, took_unit.then_some(&slot)));
-                        return (guard, result_state, reopened);
+                        return (guard, result_state, took_unit.then_some((worker, slot)));
                     }
                     None | Some(super::UnsentInFlight::Taken) => {}
                 }
@@ -1419,10 +1425,7 @@ impl Admitted {
             }
         }
         let guard = make_guard();
-        let reopened = target
-            .zip(current)
-            .is_some_and(|(worker, a)| a.judge_in_flight(worker, None));
-        (guard, None, reopened)
+        (guard, None, None)
     }
 
     /// Returns whether any stale-cross revalidation cleared an overload mark and owed a wake.

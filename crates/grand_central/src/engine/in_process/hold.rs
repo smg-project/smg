@@ -4,7 +4,7 @@
 use std::{
     cell::Cell,
     marker::PhantomData,
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,7 @@ use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{
-            Decision, LimitAmount, Pick, Queue, Share, Shed, ShedReason, Target, Trace, ADMISSION,
+            Decision, LimitAmount, Pick, Queue, Share, Shed, ShedReason, Trace, ADMISSION,
             ADMISSION_CLOSED,
         },
         decision_engine::{DecideOutcome, Request, RequestMaker},
@@ -192,18 +192,6 @@ impl Drop for RollbackBooking<'_> {
 }
 
 impl Booking<'_> {
-    #[cold]
-    #[inline(never)]
-    fn notify_reloaded_in_flight(&self, own: Loaded<'_, '_>, heard: u8, picked: Option<&Target>) {
-        if let Some(on) = picked.filter(|on| heard & FIRST != 0 && on.pair.is_none()) {
-            if own.document.applied != own.object.applied.load(Ordering::Acquire)
-                || !self.load_limits.reads_in_flight()
-            {
-                own.object.in_flight_picked((on.id, on.dp_rank));
-            }
-        }
-    }
-
     /// Return the turn before waking the next ticket.
     #[inline(always)]
     fn end(self, own: Loaded<'_, '_>) {
@@ -298,8 +286,10 @@ impl Booking<'_> {
                         charged_unrecorded: None,
                         armed: true,
                     });
-                    if own.object.reads_in_flight() {
-                        self.notify_reloaded_in_flight(own, heard, pick.targets.first());
+                    if own.reads_in_flight() && heard & FIRST != 0 {
+                        if let Some(on) = pick.targets.first().filter(|on| on.pair.is_none()) {
+                            own.in_flight_picked(own.document, (on.id, on.dp_rank));
+                        }
                     }
                 } else {
                     // A pick that takes no word tells no end: its record
@@ -386,8 +376,8 @@ impl Booking<'_> {
                     if let Some(rollback) = rollback.as_mut() {
                         rollback.pools = heard;
                     }
-                    if own.object.reads_in_flight() {
-                        self.notify_reloaded_in_flight(own, heard, Some(&on));
+                    if own.reads_in_flight() && heard & FIRST != 0 && on.pair.is_none() {
+                        own.in_flight_picked(own.document, (on.id, on.dp_rank));
                     }
                 } else {
                     admitted.unbook(key, heard);

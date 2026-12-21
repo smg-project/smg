@@ -660,10 +660,7 @@ impl InProcess {
         let wake_id = Arc::as_ptr(&tickets).addr();
         if let Some(admitted) = document.load().spec.engine().admitted() {
             admitted.share_first(&first);
-            admitted.share_in_flight_slots(
-                document.load().spec.generation(),
-                Arc::clone(in_flight_slots.get_or_init(Arc::default)),
-            );
+            admitted.share_in_flight_slots(Arc::clone(in_flight_slots.get_or_init(Arc::default)));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(wake_id, Arc::clone(&in_flight_wake.0));
             }
@@ -851,7 +848,7 @@ impl InProcess {
 
     #[inline]
     pub(crate) fn reads_in_flight(&self) -> bool {
-        self.reads_in_flight.load(Ordering::Acquire)
+        self.reads_in_flight.load(Ordering::SeqCst)
     }
 
     pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
@@ -879,49 +876,50 @@ impl InProcess {
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
     ) -> (R, Option<AheadState>) {
-        if key.is_none() && !self.reads_in_flight.load(Ordering::Acquire) {
+        if key.is_none() && !self.reads_in_flight() {
             return (make_guard(), None);
         }
-        let document = self.in_force();
-        let admitted = document.spec.engine().admitted().map(Arc::as_ref);
-        let current = admitted.filter(|a| a.reads_in_flight());
-        let owned;
-        let (table, booking_key) = match key {
-            Some((g, k)) if g == document.spec.generation() => (
-                admitted.filter(|a| a.holds()).map(Admitted::bookings),
-                Some(k),
-            ),
-            Some((g, k)) => {
-                owned = self.bookings_of(g);
-                (owned.as_deref(), Some(k))
+        let doc = self.document.load();
+        let owned = key.and_then(|(g, _)| {
+            if g != doc.spec.generation() {
+                return self.bookings_of(g);
             }
-            None => (None, None),
-        };
-        let (guard, state, reopened) =
-            Admitted::pair_primary_guard(table, current, booking_key, target, is_ahead, make_guard);
-        if reopened {
-            self.word_caught(|| self.wake_owed(&document));
+            let a = doc.spec.engine().admitted()?;
+            a.holds().then(|| a.shared_bookings())
+        });
+        let bk = key.map(|(_, k)| k);
+        let (guard, state, took) =
+            Admitted::pair_primary_guard(owned.as_deref(), bk, is_ahead, make_guard);
+        if self.reads_in_flight() {
+            self.judge_published(None, |_, a| match (took.as_ref(), target) {
+                (Some((b, _)), Some(t)) if *b != t => {
+                    a.rejudge_in_flight(*b);
+                    _ = a.judge_in_flight(t, None);
+                }
+                (Some((b, s)), _) => _ = a.judge_in_flight(*b, Some(s)),
+                (None, Some(t)) => _ = a.judge_in_flight(t, None),
+                (None, None) => {}
+            });
         }
         (guard, state)
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn in_flight_picked(&self, worker: (WorkerId, u16)) {
-        let document = self.document.load();
-        let Some(admitted) = document
-            .spec
-            .engine()
-            .admitted()
-            .filter(|a| a.reads_in_flight())
-        else {
-            return;
-        };
-        self.word_caught(|| {
-            if admitted.judge_in_flight(worker, None) {
-                self.wake_owed(&document);
-            }
-        });
+    pub(super) fn in_flight_picked(&self, own: &InForce, worker: (WorkerId, u16)) {
+        self.judge_published(Some(own), |_, a| _ = a.judge_in_flight(worker, None));
+    }
+
+    fn judge_published(&self, skip: Option<&InForce>, f: impl FnOnce(&InForce, &Admitted)) {
+        let doc = self.document.load();
+        let same = skip.is_some_and(|own| ptr::eq(&**doc, own));
+        let live = (!same).then(|| doc.spec.engine().admitted()).flatten();
+        if let Some(a) = live.filter(|a| a.reads_in_flight()) {
+            self.word_caught(|| {
+                f(&doc, a);
+                self.wake_owed(&doc);
+            });
+        }
     }
 
     /// Call before dispatch notification for a single placement.
@@ -968,10 +966,27 @@ impl InProcess {
     }
 
     pub(crate) fn in_flight_guard_dropped(door: &'static Self, worker: WorkerId, rank: u16) {
-        if !door.reads_in_flight.load(Ordering::Acquire) {
+        if !door.reads_in_flight() {
             return;
         }
-        door.in_flight_released_at(&door.in_force(), worker, rank);
+        door.in_flight_released_at(&door.document.load(), worker, rank);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn in_flight_said(&self, held: &HeldDecision<'_>, said: Said) {
+        self.judge_published(None, |doc, a| {
+            let t = (held.target.id, held.target.dp_rank);
+            let diff_gen = held.lease.generation != doc.spec.generation();
+            if !matches!(said, Said::Dispatched(..)) || diff_gen {
+                a.rejudge_in_flight(t);
+            }
+            if let Some(p) = held.decision.pick().filter(|p| p.targets.booked()) {
+                if let Some(b) = p.targets.first().filter(|b| (b.id, b.dp_rank) != t) {
+                    a.rejudge_in_flight((b.id, b.dp_rank));
+                }
+            }
+        });
     }
 
     fn in_flight_released_at(&self, document: &InForce, worker: WorkerId, rank: u16) {
@@ -1022,9 +1037,6 @@ impl InProcess {
             self.told_of(stood, document.spec.engine(), held, said);
             // The old engine took its charge with it. Don't consult the listing for that charge.
             self.lease_said(held, said, None);
-            if held.lease.side == Side::Single && self.reads_in_flight.load(Ordering::Acquire) {
-                self.in_flight_released_at(document, held.target.id, held.target.dp_rank);
-            }
             self.wake_owed(document);
             return;
         }
@@ -2653,6 +2665,8 @@ impl DecisionEngine for InProcess {
             Said::Released(..) => EventKind::Released,
         };
         let document = self.in_force();
+        #[cfg(test)]
+        tests::run_after_say_load();
         if held.lease.generation != document.tells_own() {
             self.told_older(&document, held, said);
         } else if match held.lease.side {
@@ -2661,11 +2675,8 @@ impl DecisionEngine for InProcess {
         } {
             self.told_in_line(&document, held, said);
         }
-        if held.lease.side == Side::Single
-            && !matches!(said, Said::Dispatched(..))
-            && self.reads_in_flight.load(Ordering::Acquire)
-        {
-            self.in_flight_released_at(&document, held.target.id, held.target.dp_rank);
+        if held.lease.side == Side::Single && self.reads_in_flight() {
+            self.in_flight_said(held, said);
         }
     }
 
@@ -2677,6 +2688,9 @@ impl DecisionEngine for InProcess {
         let _deferred = self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
         self.listings.swept();
+        if let Some(slots) = self.in_flight_slots.get() {
+            slots.prune();
+        }
         #[cfg(feature = "follower")]
         self.asked_swept(now);
         #[cfg(feature = "controller")]

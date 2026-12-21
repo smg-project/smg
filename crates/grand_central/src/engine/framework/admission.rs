@@ -22,7 +22,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
 use super::{
@@ -596,7 +596,7 @@ pub(crate) struct LoadLimits {
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
     model: Box<str>,
-    in_flight_slots: Option<(u64, Arc<InFlightSlots>)>,
+    in_flight_slots: Option<Arc<InFlightSlots>>,
     /// Process-unique identifier for the limits a ticket booked on.
     number: u64,
     counts: Arc<Counts>,
@@ -617,7 +617,7 @@ impl LoadLimits {
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
-        in_flight_slots: Option<(u64, Arc<InFlightSlots>)>,
+        in_flight_slots: Option<Arc<InFlightSlots>>,
         of: (&str, &Weak<Self>),
     ) -> Self {
         let every = hold.entries.every_level();
@@ -677,21 +677,6 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
-        }
-    }
-
-    fn join_in_flight(&self, key: Key, worker: &Arc<dyn Worker>) -> Arc<InFlightSlot> {
-        let Some((g, slots)) = &self.in_flight_slots else {
-            return Arc::new(InFlightSlot::default());
-        };
-        let slot_key = (self.name.clone(), self.model.clone(), key);
-        slots.join(slot_key, worker, *g)
-    }
-
-    pub(super) fn retire_in_flight(&self, key: Key, slot: &Arc<InFlightSlot>) {
-        if let Some((g, slots)) = &self.in_flight_slots {
-            let slot_key = (self.name.clone(), self.model.clone(), key);
-            slots.retire(slot_key, slot, *g);
         }
     }
 
@@ -1026,28 +1011,18 @@ pub(super) struct Since {
 /// Packs `(epoch: u32) << 32 | (unsent: u32)` in `state` so picks/releases advance `epoch` in one
 /// atomic op, while `tx_active`/`tx_epoch` bracket `worker.load()` transfers.
 #[derive(Debug, Default)]
-pub(in crate::engine) struct InFlightSlot {
+pub(crate) struct InFlightSlot {
     state: AtomicU64,
     tx_active: AtomicU32,
     tx_epoch: AtomicU64,
 }
 
 impl InFlightSlot {
-    const INC: u64 = (1_u64 << 32) | 1;
-    const DEC: u64 = (1_u64 << 32) - 1;
-    const UNSENT_MASK: u64 = u32::MAX as u64;
-
     #[inline(always)]
     pub(super) fn add_unsent(&self, by: i64) {
-        debug_assert!(by == 1 || by == -1);
-        let delta = if by > 0 { Self::INC } else { Self::DEC };
-        let prev = self.state.fetch_add(delta, SeqCst) & Self::UNSENT_MASK;
-        debug_assert!((by > 0 && prev < Self::UNSENT_MASK) || (by < 0 && prev > 0));
-    }
-
-    #[inline(always)]
-    const fn unsent_of(state: u64) -> i64 {
-        (state & Self::UNSENT_MASK) as i64
+        let delta = if by > 0 { (1 << 32) | 1 } else { (1 << 32) - 1 };
+        let prev = self.state.fetch_add(delta, SeqCst) & u64::from(u32::MAX);
+        debug_assert!((by == 1 && prev < u64::from(u32::MAX)) || (by == -1 && prev > 0));
     }
 
     #[inline(always)]
@@ -1058,52 +1033,48 @@ impl InFlightSlot {
     }
 }
 
-type InFlightSlotKey = (Box<str>, Box<str>, Key);
-type InFlightSlotEntry = (Weak<dyn Worker>, Weak<InFlightSlot>, u64);
+type SlotKey = (Box<str>, Box<str>, Key, (bool, usize));
+type Slot = (
+    Option<Weak<WorkerRuntime>>,
+    Weak<dyn Worker>,
+    Weak<InFlightSlot>,
+);
 
 #[derive(Debug, Default)]
-pub(crate) struct InFlightSlots(Mutex<FxHashMap<InFlightSlotKey, InFlightSlotEntry>>);
+pub(crate) struct InFlightSlots(Mutex<FxHashMap<SlotKey, Slot>>);
 
 impl InFlightSlots {
-    fn join(
-        &self,
-        k: InFlightSlotKey,
-        worker: &Arc<dyn Worker>,
-        generation: u64,
-    ) -> Arc<InFlightSlot> {
-        let mut map = self.0.lock();
-        if let Some((w, slot, seen)) = map.get_mut(&k) {
-            if w.strong_count() > 0 && std::ptr::eq(w.as_ptr().cast::<()>(), object(worker)) {
-                if let Some(slot) = slot.upgrade() {
-                    *seen = (*seen).max(generation);
-                    return slot;
-                }
+    fn alive(e: &Slot) -> bool {
+        e.0.as_ref()
+            .map_or_else(|| e.1.strong_count(), Weak::strong_count)
+            > 0
+    }
+
+    fn join(limits: &LoadLimits, key: Key, w: &Arc<dyn Worker>) -> Arc<InFlightSlot> {
+        let Some(slots) = &limits.in_flight_slots else {
+            return Arc::default();
+        };
+        let rt = w.runtime_state();
+        let id = rt.as_ref().map_or_else(
+            || (false, object(w).addr()),
+            |r| (true, Arc::as_ptr(r).addr()),
+        );
+        let k = (limits.name.clone(), limits.model.clone(), key, id);
+        let mut map = slots.0.lock();
+        if let Some(e) = map.get(&k).filter(|e| Self::alive(e)) {
+            if let Some(s) = e.2.upgrade() {
+                return s;
             }
         }
-        let slot = Arc::new(InFlightSlot::default());
-        map.insert(
-            k,
-            (Arc::downgrade(worker), Arc::downgrade(&slot), generation),
-        );
+        let slot = Arc::default();
+        let rw = rt.as_ref().map(Arc::downgrade);
+        map.insert(k, (rw, Arc::downgrade(w), Arc::downgrade(&slot)));
         slot
     }
 
-    fn retire(&self, k: InFlightSlotKey, slot: &Arc<InFlightSlot>, generation: u64) {
-        let slot_weak = Arc::downgrade(slot);
-        let mut map = self.0.lock();
-        if let Entry::Occupied(entry) = map.entry(k) {
-            let (_, cur, seen) = entry.get();
-            if cur.strong_count() == 0 || (Weak::ptr_eq(cur, &slot_weak) && *seen <= generation) {
-                entry.remove();
-            }
-        }
-    }
-
     pub(crate) fn prune(&self) {
-        let mut map = self.0.lock();
-        if !map.is_empty() {
-            map.retain(|_, (w, s, _)| s.strong_count() > 0 && w.strong_count() > 0);
-        }
+        let mut m = self.0.lock();
+        m.retain(|_, e| e.2.strong_count() > 0 && Self::alive(e));
     }
 }
 
@@ -1328,7 +1299,7 @@ impl WorkerLoad {
             return 0;
         };
         let Some(worker) = self.live_worker.as_ref().and_then(Weak::upgrade) else {
-            return InFlightSlot::unsent_of(slot.state.load(SeqCst));
+            return (slot.state.load(SeqCst) & u64::from(u32::MAX)) as i64;
         };
         let retry = matches!(mode, ReadMode::Restate);
         let usage_state = match mode {
@@ -1369,7 +1340,7 @@ impl WorkerLoad {
                             state.fetch_or(USAGE_READ, Relaxed);
                         }
                     }
-                    return guards.saturating_add(InFlightSlot::unsent_of(after));
+                    return guards.saturating_add((after & u64::from(u32::MAX)) as i64);
                 }
             }
             spins = spins.wrapping_add(1);
@@ -1484,6 +1455,10 @@ impl AheadState {
             state: AtomicU8::new(AHEAD_ACTIVE),
             outstanding: AtomicU32::new(1),
         }))
+    }
+
+    pub(crate) fn booked_worker(&self) -> (WorkerId, u16) {
+        (self.0.member.worker.0, self.0.member.worker.1)
     }
 
     /// Join only while a guard still carries the booking's unit.
@@ -1961,7 +1936,7 @@ impl Held {
                 live_worker: (pool == 0 && load_limits.reads_in_flight())
                     .then(|| Arc::downgrade(&self.worker)),
                 in_flight: (pool == 0)
-                    .then(|| load_limits.join_in_flight((id, first), &self.worker)),
+                    .then(|| InFlightSlots::join(load_limits, (id, first), &self.worker)),
                 rejudge: AtomicBool::new(false),
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
@@ -2254,7 +2229,7 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
-    in_flight_slots: OnceLock<(u64, Arc<InFlightSlots>)>,
+    in_flight_slots: OnceLock<Arc<InFlightSlots>>,
 }
 
 impl Drop for Admitted {
@@ -2312,8 +2287,8 @@ impl Admitted {
         let _ = self.in_flight_wake.set(InFlightWake { id, wake });
     }
 
-    pub(crate) fn share_in_flight_slots(&self, generation: u64, slots: Arc<InFlightSlots>) {
-        let _ = self.in_flight_slots.set((generation, slots));
+    pub(crate) fn share_in_flight_slots(&self, slots: Arc<InFlightSlots>) {
+        let _ = self.in_flight_slots.set(slots);
     }
 
     pub(crate) const fn sized(&self) -> bool {
