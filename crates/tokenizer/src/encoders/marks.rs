@@ -418,13 +418,17 @@ pub(crate) fn unmark(marked: &str) -> &str {
         .strip_prefix(START)
         .and_then(|rest| rest.strip_suffix(END))
         .expect("push_control requires a control! literal wrapped in START/END");
-    debug_assert!(!spelling.is_empty() && !has_marks(spelling));
+    assert!(
+        !spelling.is_empty() && !has_marks(spelling),
+        "control spelling must be non-empty and unmarked"
+    );
     spelling
 }
 
 /// Flat prompt built directly with its control-token byte ranges, bypassing
 /// `marks::flatten`. Spans are recorded from `text.len()` at push time, and
-/// private fields ensure callers can only append plain text via [`PromptSink`].
+/// private fields plus `pub(super)` [`PromptSink`] ensure callers outside
+/// `encoders` can only append plain text via [`SpanPrompt::push_str`].
 pub(crate) struct SpanPrompt {
     text: String,
     controls: Vec<Range<usize>>,
@@ -435,10 +439,16 @@ impl SpanPrompt {
     pub(crate) fn with_capacity(text_bytes: usize, control_count: usize) -> Self {
         #[cfg(test)]
         DIRECT_SPAN_CALLS.with(|c| c.set(c.get() + 1));
-        Self {
-            text: String::with_capacity(text_bytes),
-            controls: Vec::with_capacity(control_count),
-        }
+        let mut text = String::new();
+        let _ = text.try_reserve_exact(text_bytes);
+        let mut controls = Vec::new();
+        let _ = controls.try_reserve_exact(control_count);
+        Self { text, controls }
+    }
+
+    #[inline]
+    pub(crate) fn push_str(&mut self, text: &str) {
+        self.text.push_str(text);
     }
 
     #[inline]
@@ -467,7 +477,7 @@ impl std::fmt::Write for SpanPrompt {
 
 /// Output sink shared by marked-string rendering (`String`) and direct span
 /// emission ([`SpanPrompt`]).
-pub(crate) trait PromptSink: std::fmt::Write {
+pub(super) trait PromptSink: std::fmt::Write {
     fn push_str(&mut self, text: &str);
     fn push_control(&mut self, marked_token: &str);
     fn push_marked(&mut self, marked: &str);
@@ -953,6 +963,8 @@ mod tests {
         // Offset-0, adjacent, look-alike plain text, push_marked after prior bytes, and trailing control.
         let before_flatten = FLATTEN_CALLS.with(std::cell::Cell::get);
         let mut spans = SpanPrompt::with_capacity(128, 8);
+        assert_eq!(spans.text.capacity(), 128);
+        assert_eq!(spans.controls.capacity(), 8);
         spans.push_control(control!("<bos>"));
         spans.push_control(control!("<usr>"));
         spans.push_str("plain</think>text");
@@ -1002,6 +1014,11 @@ mod tests {
 
         // Fail-closed contract checks (no silent fallback on bad inputs).
         assert!(std::panic::catch_unwind(|| unmark("<bos>")).is_err());
+        assert!(std::panic::catch_unwind(|| unmark("\u{FDD0}\u{FDD1}")).is_err());
+        assert!(
+            std::panic::catch_unwind(|| unmark("\u{FDD0}<a>\u{FDD1}plain\u{FDD0}<b>\u{FDD1}"))
+                .is_err()
+        );
         assert!(std::panic::catch_unwind(|| {
             let mut s = SpanPrompt::with_capacity(16, 2);
             s.push_marked("\u{FDD0}<unclosed>");

@@ -958,6 +958,24 @@ impl EncoderCore {
         })
     }
 
+    #[inline]
+    fn can_encode_from_text(
+        &self,
+        text: &str,
+        controls: &[Range<usize>],
+        check_normalized: bool,
+        kept: Option<&[u32]>,
+    ) -> bool {
+        !self.matches_after_normalization()
+            && !self.has_flagged_control(text, controls, check_normalized)
+            && match kept {
+                Some(kept) => self
+                    .added()
+                    .is_some_and(|added| marks::flat_encode_keeps(added, kept, text, controls)),
+                None => self.flat_encode_is_segment_encode(text, controls),
+            }
+    }
+
     /// The ids of a prompt rendered by segments: each control segment as
     /// the id of its spelling, the plain text between two controls through
     /// the pre-tokenizer and the model as one text with no added token cut
@@ -4169,24 +4187,21 @@ impl HuggingFaceTokenizer {
             apply_deepseek_v32_spans(messages, params, assistant_prefix.map_or(0, str::len))?;
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
-            marks::PromptSink::push_str(&mut spans, &marks::strip(prefix));
+            spans.push_str(&marks::strip(prefix));
         }
-        let encoding = if !self.core.matches_after_normalization()
-            && !self
+        let encoding =
+            if self
                 .core
-                .has_flagged_control(spans.text(), spans.controls(), false)
-            && self
-                .core
-                .flat_encode_is_segment_encode(spans.text(), spans.controls())
-        {
-            PromptEncoding::FromText
-        } else {
-            let segments = marks::segments_from_spans(spans.text(), spans.controls());
-            let core = Arc::clone(&self.core);
-            PromptEncoding::Deferred(EncodeJob::new(move || {
-                core.encode_segments(&segments).map(Encoding::Plain)
-            }))
-        };
+                .can_encode_from_text(spans.text(), spans.controls(), false, None)
+            {
+                PromptEncoding::FromText
+            } else {
+                let segments = marks::segments_from_spans(spans.text(), spans.controls());
+                let core = Arc::clone(&self.core);
+                PromptEncoding::Deferred(EncodeJob::new(move || {
+                    core.encode_segments(&segments).map(Encoding::Plain)
+                }))
+            };
         Ok(ChatTemplateOutput {
             text: spans.into_text(),
             encoding,
@@ -4240,19 +4255,12 @@ impl HuggingFaceTokenizer {
             .filter(|_| matches!(self.renderer, Renderer::Jinja));
         // The matchers read the raw text: under a pipeline that matches an
         // added token after normalization the prompt is encoded by segments.
-        let flat_encode_is_segment_encode = !self.core.matches_after_normalization()
-            && !self.core.has_flagged_control(
-                &text,
-                &controls,
-                matches!(self.renderer, Renderer::Jinja),
-            )
-            && match kept {
-                Some(kept) => self
-                    .core
-                    .added()
-                    .is_some_and(|added| marks::flat_encode_keeps(added, kept, &text, &controls)),
-                None => self.core.flat_encode_is_segment_encode(&text, &controls),
-            };
+        let flat_encode_is_segment_encode = self.core.can_encode_from_text(
+            &text,
+            &controls,
+            matches!(self.renderer, Renderer::Jinja),
+            kept,
+        );
         let encoding = if flat_encode_is_segment_encode {
             PromptEncoding::FromText
         } else {
