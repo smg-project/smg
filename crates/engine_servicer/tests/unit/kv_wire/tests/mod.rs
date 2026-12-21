@@ -1247,3 +1247,519 @@ fn residency_agent_events_match_kvcr_ownership_only() {
     assert!(!is_residency_agent_event(&WireEvent::Unknown));
     assert!(!is_residency_agent_event(&WireEvent::Malformed("type")));
 }
+
+#[test]
+fn boolean_values_in_integer_fields_are_rejected_as_malformed() {
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        with(store(&[1], None, &[]), "token_ids", json!([true, 2, 3, 4])),
+        with(
+            store(&[2], None, &[]),
+            "token_ids",
+            json!([[true, 2], [2, 3], [3, 4], [4, 5]]),
+        ),
+        with(
+            store(&[3], None, &[]),
+            "token_ids",
+            json!([[1, false], [2, 3], [3, 4], [4, 5]]),
+        ),
+        with(
+            store(&[4], None, &[1, 2, 3, 4]),
+            "block_hashes",
+            json!([true]),
+        ),
+        with(store(&[5], None, &[1, 2, 3, 4]), "block_size", json!(true)),
+        with(
+            store(&[6], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(true),
+        ),
+        with(store(&[7], None, &[1, 2, 3, 4]), "group_idx", json!(true)),
+        with(remove(&[7]), "group_idx", json!(false)),
+        with(
+            with(
+                with(
+                    with(store(&[8], None, &[1, 2, 3, 4]), "lora_id", json!(true)),
+                    "kv_cache_spec_sliding_window",
+                    json!(true),
+                ),
+                "group_mask",
+                json!(true),
+            ),
+            "extra_keys",
+            json!([[true, ["mm", false]]]),
+        ),
+    ])]);
+    assert_eq!(batches[0].events.len(), 1, "{:?}", batches[0].events);
+    let kept = stored(&batches[0].events[0]);
+    assert_eq!(kept.blocks[0].block_hash, 8);
+    assert_eq!(kept.blocks[0].lora_id, None);
+    assert_eq!(kept.kv_cache_spec_sliding_window, None);
+    assert_eq!(kept.group_mask, None);
+    assert!(kept.blocks[0].extra_keys.is_empty());
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 8);
+}
+
+#[test]
+fn unreadable_parent_block_hash_is_malformed_not_root() {
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        with(
+            store(&[1], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        with(
+            store(&[2], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(false),
+        ),
+        with(
+            store(&[3], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(1.5),
+        ),
+        with(
+            store(&[4], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!([1]),
+        ),
+        json!(["BlockStored", [5], "bad", [1, 2, 3, 4], 4, null, "GPU"]),
+        store(&[10], None, &[1, 2, 3, 4]),
+        json!({
+            "type": "BlockStored",
+            "block_hashes": [11],
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "medium": "GPU",
+        }),
+        store(&[12], Some(0), &[1, 2, 3, 4]),
+    ])]);
+    assert_eq!(batches[0].events.len(), 3, "{:?}", batches[0].events);
+    assert_eq!(stored(&batches[0].events[0]).parent_block_hash, None);
+    assert_eq!(stored(&batches[0].events[1]).parent_block_hash, None);
+    assert_eq!(stored(&batches[0].events[2]).parent_block_hash, Some(0));
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 5);
+}
+
+#[test]
+fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
+    let overflow = u64::from(u32::MAX) + 1;
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(true)),
+        with(store(&[2], None, &[1, 2, 3, 4]), "group_idx", json!("bad")),
+        with(store(&[3], None, &[1, 2, 3, 4]), "group_idx", json!(-1)),
+        with(
+            store(&[4], None, &[1, 2, 3, 4]),
+            "group_idx",
+            json!(overflow),
+        ),
+        with(remove(&[1]), "group_idx", json!(true)),
+        with(remove(&[2]), "group_idx", json!("bad")),
+        with(remove(&[3]), "group_idx", json!(-1)),
+        with(remove(&[4]), "group_idx", json!(overflow)),
+        json!([
+            "BlockStored",
+            [5],
+            null,
+            [1, 2, 3, 4],
+            4,
+            null,
+            "GPU",
+            null,
+            null,
+            "bad"
+        ]),
+        json!(["BlockRemoved", [5], "GPU", "bad"]),
+        with(store(&[10], None, &[1, 2, 3, 4]), "group_idx", Value::Null),
+        with(
+            store(&[11], None, &[1, 2, 3, 4]),
+            "group_idx",
+            json!(u32::MAX),
+        ),
+        with(remove(&[10]), "group_idx", Value::Null),
+        with(remove(&[11]), "group_idx", json!(u32::MAX)),
+    ])]);
+    assert_eq!(batches[0].events.len(), 4, "{:?}", batches[0].events);
+    assert_eq!(stored(&batches[0].events[0]).group_idx, None);
+    assert_eq!(stored(&batches[0].events[1]).group_idx, Some(u32::MAX));
+    assert_eq!(removed(&batches[0].events[2]).group_idx, None);
+    assert_eq!(removed(&batches[0].events[3]).group_idx, Some(u32::MAX));
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 10);
+}
+
+#[test]
+fn malformed_non_main_store_preserves_group_window_and_snapshot_metadata() {
+    use crate::kv_state::{LiveState, SnapshotChunks};
+
+    let kindless_group1 = |hash: i64| {
+        with(
+            with(store(&[hash], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![
+            with(
+                store(&[10], None, &[1, 2, 3, 4]),
+                "cache_salt",
+                json!("tenant-a"),
+            ),
+            with(
+                window(&[10], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            remove_in(&[10], 1),
+            store(&[12], Some(10), &[5, 6, 7, 8]),
+        ]),
+        one(vec![
+            kindless_group1(11),
+            kindless_group1(10),
+            remove_in(&[11], 1),
+        ]),
+    ]);
+    assert_eq!(batches[0].events.len(), 2, "{:?}", batches[0].events);
+    assert_eq!(
+        stored(&batches[0].events[1]).cache_salt.as_deref(),
+        Some("tenant-a"),
+        "suppressed unshown removal must leave main parent intact"
+    );
+    assert_eq!(batches[1].events.len(), 3, "{:?}", batches[1].events);
+    for idx in [0, 1] {
+        let recovered = stored(&batches[1].events[idx]);
+        assert_eq!(recovered.group_idx, Some(1));
+        assert_eq!(
+            recovered.kv_cache_spec_kind.as_deref(),
+            Some("sliding_window")
+        );
+        assert_eq!(recovered.kv_cache_spec_sliding_window, Some(128));
+        assert!(recovered.blocks[0].token_ids.is_empty());
+    }
+    assert_eq!(removed(&batches[1].events[2]).block_hashes, vec![11]);
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 1);
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+    assert_eq!(normalizer.counts().group_removals, 1);
+
+    let mut state = LiveState::new();
+    for batch in &batches {
+        state.apply(batch);
+    }
+    let chunks: Vec<common::KvEventBatch> =
+        SnapshotChunks::at(state.snapshot(), 1, 2.0, 0).collect();
+    let group1_runs: Vec<_> = chunks[0]
+        .events
+        .iter()
+        .filter_map(|e| match &e.data {
+            Some(kv_cache_event::Data::Stored(s)) if s.group_idx == Some(1) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(group1_runs.len(), 1);
+    assert_eq!(group1_runs[0].blocks[0].block_hash, 10);
+    assert_eq!(
+        group1_runs[0].kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert_eq!(group1_runs[0].kv_cache_spec_sliding_window, Some(128));
+
+    // Inadmissible malformed stores (kvcr, remote, unknown medium) must not seed a group.
+    let (inadmissible, norm) = normalize_all(vec![one(vec![
+        store(&[10], None, &[1, 2, 3, 4]),
+        with(
+            with(
+                window(&[10], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            "ownership",
+            json!("kvcr"),
+        ),
+        with(
+            with(
+                window(&[10], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            "locality",
+            json!("REMOTE"),
+        ),
+        with(
+            with(
+                window(&[10], None, &[1, 2, 3, 4]),
+                "parent_block_hash",
+                json!("bad"),
+            ),
+            "medium",
+            json!("MARS"),
+        ),
+        remove_in(&[10], 1),
+    ])]);
+    assert_eq!(inadmissible[0].events.len(), 2);
+    assert_eq!(norm.counts().dropped(DropReason::Malformed), 3);
+    assert_eq!(norm.counts().dropped(DropReason::NonMainAttentionGroup), 0);
+}
+
+#[test]
+fn default_main_copies_honor_removals_after_malformed_non_main_store() {
+    let kindless_group1 = |hash: i64, salt: &str| {
+        with(
+            with(
+                with(store(&[hash], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+                "kv_cache_spec_kind",
+                Value::Null,
+            ),
+            "cache_salt",
+            json!(salt),
+        )
+    };
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        kindless_group1(10, "s1"),
+        with(store(&[20], None, &[1, 2, 3, 4]), "cache_salt", json!("s0")),
+        with(
+            window(&[10], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        with(remove_in(&[10, 20], 1), "medium", json!("CPU")),
+        remove_in(&[10, 20], 1),
+        remove_in(&[10, 20], 1),
+        store(&[11], Some(10), &[5, 6, 7, 8]),
+        store(&[21], Some(20), &[5, 6, 7, 8]),
+    ])]);
+    let events = &batches[0].events;
+    assert_eq!(events.len(), 5, "{events:?}");
+    let honored = removed(&events[2]);
+    assert_eq!(honored.block_hashes, vec![10]);
+    assert_eq!(honored.group_idx, Some(1));
+    assert_eq!(stored(&events[3]).cache_salt, None);
+    assert_eq!(stored(&events[4]).cache_salt.as_deref(), Some("s0"));
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 1);
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        2
+    );
+    assert_eq!(normalizer.counts().forwarded_removed, 1);
+    assert_eq!(normalizer.counts().group_removals, 0);
+
+    // Removing a default-main block before the group is learned (or clearing) leaves no stale copy.
+    let (cleaned, cleaned_norm) = normalize_all(vec![one(vec![
+        kindless_group1(30, "s3"),
+        remove_in(&[30], 1),
+        kindless_group1(40, "s4"),
+        json!({"type": "AllBlocksCleared"}),
+        with(
+            store(&[30, 40], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            "cache_salt",
+            json!("main"),
+        ),
+        with(
+            window(&[30], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        remove_in(&[30, 40], 1),
+        store(&[31], Some(30), &[9, 10, 11, 12]),
+        store(&[41], Some(40), &[9, 10, 11, 12]),
+    ])]);
+    let last_two = &cleaned[0].events[cleaned[0].events.len() - 2..];
+    assert_eq!(stored(&last_two[0]).cache_salt.as_deref(), Some("main"));
+    assert_eq!(stored(&last_two[1]).cache_salt.as_deref(), Some("main"));
+    assert_eq!(
+        cleaned_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+}
+
+#[test]
+fn malformed_store_never_overwrites_established_group_classification() {
+    let kindless_group0 = |hash: i64| {
+        with(
+            store(&[hash], None, &[1, 2, 3, 4]),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        store(&[1], None, &[1, 2, 3, 4]),
+        with(
+            with(
+                store(&[2], None, &[1, 2, 3, 4]),
+                "kv_cache_spec_kind",
+                json!("mamba"),
+            ),
+            "token_ids",
+            json!("bad"),
+        ),
+        kindless_group0(3),
+    ])]);
+    assert_eq!(batches[0].events.len(), 2, "{:?}", batches[0].events);
+    let follow = stored(&batches[0].events[1]);
+    assert_eq!(follow.group_idx, Some(0));
+    assert_eq!(follow.kv_cache_spec_kind.as_deref(), Some("full_attention"));
+    assert_eq!(follow.blocks[0].token_ids, vec![1, 2, 3, 4]);
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 1);
+    assert_eq!(normalizer.counts().group_stores, 0);
+}
+
+#[test]
+fn malformed_main_store_does_not_flip_main_seen_and_retains_kind_for_recovery() {
+    let kindless_group0 = |hash: i64| {
+        with(
+            store(&[hash], None, &[1, 2, 3, 4]),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![window(&[1], None, &[1, 2, 3, 4])]),
+        one(vec![with(
+            store(&[99], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        )]),
+        one(vec![window(&[2], None, &[5, 6, 7, 8])]),
+        one(vec![
+            kindless_group0(10),
+            window(&[10], None, &[1, 2, 3, 4]),
+        ]),
+    ]);
+    assert_eq!(
+        stored(&batches[2].events[0]).blocks[0].token_ids,
+        vec![5, 6, 7, 8],
+        "malformed main store must not flip main_seen"
+    );
+    let recovered_main = stored(&batches[3].events[0]);
+    assert_eq!(
+        recovered_main.kv_cache_spec_kind.as_deref(),
+        Some("full_attention")
+    );
+    assert_eq!(recovered_main.blocks[0].token_ids, vec![1, 2, 3, 4]);
+    assert!(stored(&batches[3].events[1]).blocks[0].token_ids.is_empty());
+    assert_eq!(normalizer.counts().window_only_stores, 2);
+    assert_eq!(normalizer.counts().group_stores, 1);
+
+    // Same recovery when the window store precedes the kindless main store in the batch.
+    let (reversed, _) = normalize_all(vec![
+        one(vec![window(&[1], None, &[1, 2, 3, 4])]),
+        one(vec![with(
+            store(&[99], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        )]),
+        one(vec![
+            window(&[10], None, &[1, 2, 3, 4]),
+            kindless_group0(10),
+        ]),
+    ]);
+    assert!(stored(&reversed[2].events[0]).blocks[0]
+        .token_ids
+        .is_empty());
+    assert_eq!(
+        stored(&reversed[2].events[1]).kv_cache_spec_kind.as_deref(),
+        Some("full_attention")
+    );
+
+    // A placeholder main store in the same batch must not flip batch_shows_main.
+    let (with_placeholder, ph_norm) = normalize_all(vec![one(vec![
+        window(&[1], None, &[1, 2, 3, 4]),
+        store(&[], None, &[1, 2, 3, 4]),
+    ])]);
+    assert_eq!(
+        stored(&with_placeholder[0].events[0]).blocks[0].token_ids,
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(ph_norm.counts().window_only_stores, 1);
+    assert_eq!(ph_norm.counts().dropped(DropReason::Placeholder), 1);
+}
+
+#[test]
+fn window_only_copies_count_per_group_tier_and_hash_across_main_transition() {
+    let root = engine_hash::sglang_chain(&[1, 2, 3, 4], 4, None)[0].1;
+    let main_root = engine_hash::sglang_chain(&[21, 22, 23, 24], 4, None)[0].1;
+    let child_a = engine_hash::sglang_chain(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)[1].1;
+    let child_b = engine_hash::sglang_chain(&[1, 2, 3, 4, 9, 10, 11, 12], 4, None)[1].1;
+    let child_c = engine_hash::sglang_chain(&[1, 2, 3, 4, 13, 14, 15, 16], 4, None)[1].1;
+    let mut normalizer = Normalizer::with_hash_check(EngineHash::Sglang);
+    let mut event_id = 0;
+    normalize(
+        &mut normalizer,
+        one(vec![
+            window(&[root], None, &[1, 2, 3, 4]),
+            window(&[root], None, &[1, 2, 3, 4]),
+            with(window(&[root], None, &[1, 2, 3, 4]), "medium", json!("CPU")),
+        ]),
+        1,
+        &mut event_id,
+    );
+    normalize(
+        &mut normalizer,
+        one(vec![
+            store(&[main_root], None, &[21, 22, 23, 24]),
+            with(remove_in(&[root], 1), "medium", json!("CPU")),
+            store(&[child_a], Some(root), &[5, 6, 7, 8]),
+            remove_in(&[root], 1),
+            store(&[child_b], Some(root), &[9, 10, 11, 12]),
+            remove_in(&[root], 1),
+            store(&[child_c], Some(root), &[13, 14, 15, 16]),
+        ]),
+        2,
+        &mut event_id,
+    );
+    let counts = normalizer.counts();
+    assert_eq!(counts.hash_checked, 6);
+    assert_eq!(counts.hash_mismatch, 0);
+    assert_eq!(
+        counts.hash_unverifiable, 1,
+        "child_c must be unverifiable once both GPU window-only copies are removed"
+    );
+}
+
+#[test]
+fn malformed_kvcr_events_preserve_residency_agent_ownership() {
+    let kvcr = batch_from(one(vec![
+        with(
+            with(store(&[1], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        with(
+            with(store(&[2], None, &[1, 2, 3, 4]), "ownership", json!("KVCR")),
+            "block_hashes",
+            json!("bad"),
+        ),
+        with(
+            with(store(&[3], None, &[1, 2, 3, 4]), "ownership", json!("kvcr")),
+            "group_idx",
+            json!("bad"),
+        ),
+        with(
+            with(remove(&[1]), "ownership", json!("kvcr")),
+            "block_hashes",
+            json!("bad"),
+        ),
+        with(
+            with(remove(&[2]), "ownership", json!("KVCR")),
+            "group_idx",
+            json!(true),
+        ),
+    ]));
+    assert!(kvcr.events.iter().all(is_residency_agent_event));
+    assert!(!kvcr.events.iter().any(is_unowned_clear));
+    assert!(!kvcr.events.iter().any(is_owned_clear));
+
+    let unowned = batch_from(one(vec![with(
+        store(&[1], None, &[1, 2, 3, 4]),
+        "parent_block_hash",
+        json!("bad"),
+    )]));
+    assert!(!unowned.events.iter().any(is_residency_agent_event));
+}

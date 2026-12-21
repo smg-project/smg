@@ -6,12 +6,16 @@
 
 mod common;
 
+use std::sync::{Mutex, PoisonError};
+
 use common::counting_alloc::{self, Counting};
-use engine_servicer::kv_wire::WireBatch;
+use engine_servicer::kv_wire::{tier_of, WireBatch};
 use serde_json::{json, Value};
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
+
+static ONE_PIN_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn calls_to_decode(event: &Value, events: usize) -> usize {
     let list: Vec<_> = (0..events).map(|_| event.clone()).collect();
@@ -25,6 +29,9 @@ fn calls_to_decode(event: &Value, events: usize) -> usize {
 
 #[test]
 fn a_key_of_a_tagged_map_event_allocates_nothing() {
+    let _one_at_a_time = ONE_PIN_AT_A_TIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let bare = json!({
         "type": "BlockStored",
         "block_hashes": [11, 12, 13, 14],
@@ -67,4 +74,23 @@ fn a_key_of_a_tagged_map_event_allocates_nothing() {
             "six more keys an event allocate nothing: one call a key with owned keys"
         );
     }
+}
+
+#[test]
+fn tier_lookup_allocates_nothing() {
+    let _one_at_a_time = ONE_PIN_AT_A_TIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let before = counting_alloc::total_calls();
+    for medium in [
+        None,
+        Some("GPU"),
+        Some("cpu_pinned"),
+        Some("STORAGE"),
+        Some("MARS"),
+    ] {
+        let _ = std::hint::black_box(tier_of(medium));
+    }
+    let calls = counting_alloc::total_calls() - before;
+    assert_eq!(calls, 0, "tier_of must not allocate");
 }
