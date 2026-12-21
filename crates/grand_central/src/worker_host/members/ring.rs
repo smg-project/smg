@@ -1,9 +1,13 @@
 //! Follows the gateway's ring wire contract: 150 points per address, hash `address#n` with decimal
 //! `n` from zero, no padding; position is the first eight BLAKE3 bytes little-endian.
 
-use std::{fmt, sync::Arc};
+use std::fmt;
+#[cfg(feature = "controller")]
+use std::{hash::BuildHasher, sync::Arc};
 
 use blake3::Hasher;
+#[cfg(feature = "controller")]
+use rustc_hash::FxBuildHasher;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -40,6 +44,8 @@ fn point_of(address: &str, number: u16) -> u64 {
 /// `moved` must map each old worker to its new index or [`GONE`]. Remapping preserves
 /// point order except at collisions, where the new list order can break ties differently.
 fn carried(before: &[(u64, u32)], moved: &[u32]) -> Vec<(u64, u32)> {
+    #[cfg(test)]
+    COUNTS.with(|c| c[0].set(c[0].get() + before.len()));
     let mut points = Vec::with_capacity(before.len());
     let mut met = false;
     for &(place, worker) in before {
@@ -116,6 +122,8 @@ impl MembersRing {
         let mut stays = vec![false; workers.len()];
         let kept = before.map_or_else(Vec::new, |before| before.kept_for(&workers, &mut stays));
         let joiners = stays.iter().filter(|stays| !**stays).count();
+        #[cfg(test)]
+        COUNTS.with(|c| c[1].set(c[1].get() + joiners));
         let mut joined = Vec::with_capacity(joiners * usize::from(POINTS));
         for (at, (address, _)) in (0_u32..).zip(&workers) {
             if stays[at as usize] {
@@ -128,40 +136,6 @@ impl MembersRing {
             points: merged(kept, joined),
             workers: workers.into(),
         }
-    }
-
-    pub(super) fn carry_or_over(lists: [LentList<'_>; 4], carried: &Arc<Self>) -> Arc<Self> {
-        if carried.same_workers(&lists) {
-            return Arc::clone(carried);
-        }
-        Arc::new(Self::over(lists.into_iter(), Some(carried)))
-    }
-
-    fn same_workers(&self, lists: &[LentList<'_>; 4]) -> bool {
-        if lists.iter().map(|l| l.workers.len()).sum::<usize>() != self.workers.len() {
-            return false;
-        }
-        let mut rest: Option<FxHashMap<&str, WorkerId>> = None;
-        let mut at = 0;
-        for list in lists {
-            for (i, w) in list.workers.iter().enumerate() {
-                let url = w.url();
-                let stated = list.facts.and_then(|f| f.get(i)?.id);
-                let id = stated.unwrap_or_else(|| WorkerId::from_address(url));
-                if rest.is_none() && (&*self.workers[at].0, self.workers[at].1) == (url, id) {
-                    at += 1;
-                } else if rest
-                    .get_or_insert_with(|| {
-                        self.workers[at..].iter().map(|(u, i)| (&**u, *i)).collect()
-                    })
-                    .remove(url)
-                    != Some(id)
-                {
-                    return false;
-                }
-            }
-        }
-        true
     }
 
     fn kept_for(&self, workers: &[(Box<str>, WorkerId)], stays: &mut [bool]) -> Vec<(u64, u32)> {
@@ -230,6 +204,78 @@ impl LentRing for MembersRing {
     fn walk_ids(&self, position: u64, take: &mut dyn FnMut(WorkerId) -> bool) {
         self.walk_from(position, |worker| take(self.workers[worker].1));
     }
+}
+
+#[cfg(feature = "controller")]
+impl MembersRing {
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub(crate) fn key(&self) -> (usize, u64) {
+        let sum = self.workers.iter().fold(0_u64, |s, (u, id)| {
+            s.wrapping_add(FxBuildHasher.hash_one((&**u, *id)))
+        });
+        (self.workers.len(), sum)
+    }
+
+    pub(super) fn lists_key(lists: &[LentList<'_>; 4]) -> (usize, u64) {
+        list_workers(lists).fold((0, 0_u64), |(n, s), pair| {
+            (n + 1, s.wrapping_add(FxBuildHasher.hash_one(pair)))
+        })
+    }
+
+    pub(crate) fn carry_or_over(lists: [LentList<'_>; 4], before: Option<&Arc<Self>>) -> Arc<Self> {
+        if let Some(ring) = before.filter(|r| r.same_workers(&lists)) {
+            return Arc::clone(ring);
+        }
+        Arc::new(Self::over(lists.into_iter(), before.map(Arc::as_ref)))
+    }
+
+    pub(crate) fn same_workers(&self, lists: &[LentList<'_>; 4]) -> bool {
+        #[cfg(test)]
+        COUNTS.with(|c| c[2].set(c[2].get() + 1));
+        if lists.iter().map(|l| l.workers.len()).sum::<usize>() != self.workers.len() {
+            return false;
+        }
+        let mut rest: Option<FxHashMap<&str, WorkerId>> = None;
+        let mut at = 0;
+        for (url, id) in list_workers(lists) {
+            if rest.is_none() && (&*self.workers[at].0, self.workers[at].1) == (url, id) {
+                at += 1;
+            } else if rest
+                .get_or_insert_with(|| self.workers[at..].iter().map(|(u, i)| (&**u, *i)).collect())
+                .remove(url)
+                != Some(id)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(feature = "controller")]
+fn list_workers<'a>(lists: &'a [LentList<'a>; 4]) -> impl Iterator<Item = (&'a str, WorkerId)> {
+    lists.iter().flat_map(|l| {
+        l.workers.iter().enumerate().map(|(i, w)| {
+            let id = l.facts.and_then(|f| f.get(i)?.id);
+            (
+                w.url(),
+                id.unwrap_or_else(|| WorkerId::from_address(w.url())),
+            )
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static COUNTS: [std::cell::Cell<usize>; 3] = const { [const { std::cell::Cell::new(0) }; 3] };
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_ring_counts() -> [usize; 3] {
+    COUNTS.with(|c| c.each_ref().map(|x| x.replace(0)))
 }
 
 #[cfg(test)]

@@ -559,7 +559,7 @@ impl DocumentManager {
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let bytes = kept.document.len();
         #[cfg(feature = "controller")]
-        let previous = self.standing().1;
+        let (standing, previous) = self.standing();
         #[cfg(feature = "controller")]
         let needs = next.needs();
         let mut run = Some(|| {
@@ -574,8 +574,8 @@ impl DocumentManager {
         let mut commit = || run.take().map_or(Ok(false), |run| run());
         #[cfg(feature = "controller")]
         let published = match &self.preparing {
-            Some(preparing) => preparing(needs, &mut commit)?,
-            None => commit()?,
+            Some(preparing) if generation > standing => preparing(needs, &mut commit)?,
+            _ => commit()?,
         };
         #[cfg(not(feature = "controller"))]
         let published = commit()?;

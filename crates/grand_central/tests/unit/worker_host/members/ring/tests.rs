@@ -238,6 +238,7 @@ fn a_rings_debug_form_states_counts_and_no_address() {
     }
 }
 
+#[cfg(feature = "controller")]
 #[test]
 fn carry_or_over_reuses_exact_ring_and_filters_subsets() {
     let empty = PublishedList::new(Arc::new([]));
@@ -262,14 +263,14 @@ fn carry_or_over_reuses_exact_ring_and_filters_subsets() {
     let same = list_of(&WORKERS, None);
     let reused = MembersRing::carry_or_over(
         [same.lent(), empty.lent(), empty.lent(), empty.lent()],
-        &carried,
+        Some(&carried),
     );
     assert!(Arc::ptr_eq(&reused, &carried), "same order reuses Arc");
 
     let rotated = list_of(&[WORKERS[2], WORKERS[0], WORKERS[1]], None);
     let reused_rot = MembersRing::carry_or_over(
         [rotated.lent(), empty.lent(), empty.lent(), empty.lent()],
-        &carried,
+        Some(&carried),
     );
     assert!(
         Arc::ptr_eq(&reused_rot, &carried),
@@ -279,7 +280,7 @@ fn carry_or_over_reuses_exact_ring_and_filters_subsets() {
     let re_id = list_of(&WORKERS, Some(&[10, 11, 12]));
     let rebuilt_id = MembersRing::carry_or_over(
         [re_id.lent(), empty.lent(), empty.lent(), empty.lent()],
-        &carried,
+        Some(&carried),
     );
     assert!(
         !Arc::ptr_eq(&rebuilt_id, &carried),
@@ -289,7 +290,7 @@ fn carry_or_over_reuses_exact_ring_and_filters_subsets() {
     let dup = list_of(&[WORKERS[0], WORKERS[0], WORKERS[1]], None);
     let rebuilt_dup = MembersRing::carry_or_over(
         [dup.lent(), empty.lent(), empty.lent(), empty.lent()],
-        &carried,
+        Some(&carried),
     );
     assert!(
         !Arc::ptr_eq(&rebuilt_dup, &carried),
@@ -299,11 +300,35 @@ fn carry_or_over_reuses_exact_ring_and_filters_subsets() {
     let sub = list_of(&WORKERS[..2], None);
     let filtered = MembersRing::carry_or_over(
         [sub.lent(), empty.lent(), empty.lent(), empty.lent()],
-        &carried,
+        Some(&carried),
     );
     assert!(!Arc::ptr_eq(&filtered, &carried));
     assert_eq!(
         walk(&filtered, SESSION_A),
         walk(&ring_over(&WORKERS[..2]), SESSION_A)
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn lists_key_matches_ring_key_across_rotations() {
+    let empty = PublishedList::new(Arc::new([]));
+    let list_of = |urls: &[&str]| {
+        let workers: Arc<[Arc<dyn Worker>]> =
+            urls.iter().map(|url| ready_worker(url, MODEL)).collect();
+        PublishedList::new(workers)
+    };
+    let fleet = ring_over(&WORKERS);
+    let rotated = list_of(&[WORKERS[2], WORKERS[0], WORKERS[1]]);
+    assert_eq!(
+        MembersRing::lists_key(&[rotated.lent(), empty.lent(), empty.lent(), empty.lent()]),
+        fleet.key(),
+        "order-independent ring key matches across rotations"
+    );
+    let sub = list_of(&WORKERS[..2]);
+    assert_ne!(
+        MembersRing::lists_key(&[sub.lent(), empty.lent(), empty.lent(), empty.lent()]),
+        fleet.key(),
+        "subset has a distinct key"
     );
 }

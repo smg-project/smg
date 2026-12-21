@@ -18,13 +18,13 @@ use smg_worker::{
 
 use super::{super::Generations, followed, sent, yaml, LEAST_LOAD};
 use crate::{
-    document::operator::test_support::stock,
+    document::operator::{test_support::stock, SpecRejected},
     engine::view::{Role, WireModes, WorkerId},
     policies::consistent_hashing::LentRing,
     service::{
         controller::{
             decision_slots::{
-                tests::{frame_for, ready, taken_at, GATEWAY},
+                tests::{frame_for, ready, taken_at, written_ready, GATEWAY},
                 Part,
             },
             frame_decision::{decide, FrameBuffers},
@@ -33,7 +33,7 @@ use crate::{
         },
         proto,
     },
-    store::{memory::seam, MemoryStore},
+    store::{memory::seam, MemoryStore, WorkerFacts},
     worker_host::{Members, Objects},
 };
 
@@ -373,6 +373,13 @@ fn concurrent_worker_join_between_outside_warm_and_publish_leaves_no_cold_genera
     let final_g = holder.registry().global_generation();
     assert!(final_m.has_ring());
     assert!(final_g.has_ring());
+    assert!(
+        ptr::eq(
+            holder.ring(&final_m, MODEL),
+            holder.ring(&final_g, UNKNOWN_MODEL_ID),
+        ),
+        "single-model racing join must share the re-warmed fleet ring"
+    );
     let walked = walk_ids(holder.ring(&final_m, MODEL), 0);
     assert_eq!(walked.len(), 5);
     assert!(
@@ -388,10 +395,17 @@ fn overload_switch_flip_keeps_every_replacement_generation_ring_warm() {
     let m2_ids = register_on(&store, &holder, "x", SECOND_MODEL, 2);
 
     yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
-    assert!(model_gen(&holder, MODEL).has_ring());
-    assert!(model_gen(&holder, SECOND_MODEL).has_ring());
-    assert!(holder.registry().global_generation().has_ring());
+    let m1_before = model_gen(&holder, MODEL);
+    let m2_before = model_gen(&holder, SECOND_MODEL);
+    let fleet_before = holder.registry().global_generation();
+    assert!(m1_before.has_ring());
+    assert!(m2_before.has_ring());
+    assert!(fleet_before.has_ring());
+    let m1_ring_before = holder.ring(&m1_before, MODEL) as *const _;
+    let m2_ring_before = holder.ring(&m2_before, SECOND_MODEL) as *const _;
+    let fleet_ring_before = holder.ring(&fleet_before, UNKNOWN_MODEL_ID) as *const _;
 
+    let _ = Objects::<Members>::take_ring_counts();
     let seen_fleet = parking_lot::Mutex::new(Vec::new());
     let laid = holder.state_overload_switch(&store, false, &|| {
         let m1 = model_gen(&holder, MODEL);
@@ -409,12 +423,30 @@ fn overload_switch_flip_keeps_every_replacement_generation_ring_warm() {
             fleet.has_ring(),
             "intermediate fleet replacement generation must already have a warm ring before publication"
         );
+        assert!(
+            ptr::eq(holder.ring(&m1, MODEL), m1_ring_before),
+            "intermediate model m replacement must reuse its staged ring"
+        );
+        assert!(
+            ptr::eq(holder.ring(&m2, SECOND_MODEL), m2_ring_before),
+            "intermediate model m2 replacement must reuse its staged ring"
+        );
+        assert!(
+            ptr::eq(holder.ring(&fleet, UNKNOWN_MODEL_ID), fleet_ring_before),
+            "intermediate fleet replacement must reuse its staged ring"
+        );
         let mut seen = seen_fleet.lock();
         if !seen.iter().any(|prev| Arc::ptr_eq(prev, &fleet)) {
             seen.push(fleet);
         }
         true
     });
+    let [carried_points, workers_hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        (carried_points, workers_hashed),
+        (0, 0),
+        "threshold-only overload flip must reuse per-model and fleet rings with zero point scans"
+    );
     assert_eq!(laid, 6);
     assert_eq!(
         seen_fleet.lock().len(),
@@ -487,5 +519,225 @@ fn overload_switch_flip_keeps_every_replacement_generation_ring_warm() {
             single_holder.ring(&sg, UNKNOWN_MODEL_ID),
         ),
         "single-model overload flip carries the shared ring without duplicating points"
+    );
+}
+
+#[test]
+fn deciding_thread_cold_ring_after_same_size_replacement_skips_same_workers() {
+    let (store, holder, door) = stating();
+    let initial = register_on(&store, &holder, "w", MODEL, 4);
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+    assert!(model_gen(&holder, MODEL).has_ring());
+
+    let replaced = written_ready(
+        &store,
+        &holder,
+        WorkerFacts {
+            key: "http://w0:8000".to_owned(),
+            engine: "http://w0:8000".to_owned(),
+            incarnation: 2,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            max_running: Some(4),
+            ..WorkerFacts::default()
+        },
+    );
+    assert_ne!(
+        replaced, initial[0],
+        "new incarnation assigns a new WorkerId"
+    );
+    let cold = model_gen(&holder, MODEL);
+    assert_eq!(cold.members().len(), 4);
+    assert!(!cold.has_ring(), "ordinary replacement leaves ring cold");
+
+    let _ = Objects::<Members>::take_ring_counts();
+    let ring = holder.ring(&cold, MODEL);
+    let [_, _, same_workers_calls] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        same_workers_calls, 0,
+        "deciding-thread cold ring build must not run same_workers before over"
+    );
+    let walked = walk_ids(ring, 0);
+    assert!(walked.contains(&replaced));
+    assert!(!walked.contains(&initial[0]));
+}
+
+#[test]
+fn cold_reload_with_many_single_worker_models_avoids_fleet_point_scans() {
+    let (store, holder, door) = stating();
+    let mut ids = Vec::new();
+    for i in 0..20 {
+        let model = format!("solo-{i}");
+        let id = ready(
+            &store,
+            &holder,
+            &format!("solo-w{i}"),
+            &model,
+            Role::Single,
+            WireModes::GRPC,
+        );
+        ids.push((model, id));
+    }
+    yaml(&door, POWER_OF_TWO).expect("power_of_two applies");
+
+    let _ = Objects::<Members>::take_ring_counts();
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+    let [carried_points, workers_hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        carried_points, 0,
+        "cold subset warm must build subsets independently instead of scanning fleet ring per model"
+    );
+    assert_eq!(
+        workers_hashed, 40,
+        "cold subset warm hashes 20 fleet workers and 20 single-worker subsets linearly"
+    );
+    for (model, id) in &ids {
+        let m = model_gen(&holder, model);
+        assert!(m.has_ring(), "model {model} must be pre-warmed");
+        assert_eq!(walk_ids(holder.ring(&m, model), 0), vec![*id]);
+    }
+}
+
+#[test]
+fn stale_generation_claim_skips_ring_warming() {
+    let (store, holder, door) = stating();
+    register_on(&store, &holder, "w", MODEL, 4);
+    yaml(&door, POWER_OF_TWO).expect("gen 1 power_of_two applies");
+    yaml(&door, LEAST_LOAD).expect("gen 2 least_load applies");
+    assert!(!model_gen(&holder, MODEL).has_ring());
+    assert!(!holder.registry().global_generation().has_ring());
+
+    let stale = format!(
+        "apiVersion: smg.policy/v1\ngeneration: 1\n{}",
+        CONSISTENT_HASHING
+            .strip_prefix("apiVersion: smg.policy/v1\n")
+            .expect("header")
+    );
+    let err = yaml(&door, stale).expect_err("stale explicit generation must be rejected");
+    assert!(
+        matches!(err, SpecRejected::Stale(_)),
+        "expected Stale, got {err:?}"
+    );
+    assert!(
+        !model_gen(&holder, MODEL).has_ring(),
+        "stale claim must not warm the running non-ring model generation"
+    );
+    assert!(
+        !holder.registry().global_generation().has_ring(),
+        "stale claim must not warm the running non-ring fleet generation"
+    );
+}
+
+#[test]
+fn mixed_untagged_and_tagged_reload_keeps_fleet_carry_entry() {
+    let (store, holder, door) = stating();
+    register_on(&store, &holder, "tagged", MODEL, 6);
+    for i in 0..2 {
+        let key = format!("http://untagged{i}:8000");
+        written_ready(
+            &store,
+            &holder,
+            WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                models: Vec::new(),
+                dp_size: 1,
+                max_running: Some(4),
+                ..WorkerFacts::default()
+            },
+        );
+    }
+
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+    assert!(holder.registry().global_generation().has_ring());
+    assert!(model_gen(&holder, MODEL).has_ring());
+
+    ready(
+        &store,
+        &holder,
+        "tagged-new",
+        MODEL,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let global = holder.registry().global_generation();
+    assert_eq!(global.members().len(), 9);
+    assert!(!global.has_ring());
+
+    let _ = Objects::<Members>::take_ring_counts();
+    let _ = holder.ring(&global, UNKNOWN_MODEL_ID);
+    let [_, workers_hashed, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        workers_hashed, 1,
+        "fleet ring carry must keep all 8 prior workers instead of being overwritten by untagged subset"
+    );
+}
+
+#[test]
+fn reload_with_more_than_eight_models_preserves_hot_entries_and_fleet_carry() {
+    let (store, holder, door) = stating();
+    for i in 0..12 {
+        let model = format!("m{i}");
+        register_on(&store, &holder, &format!("w{i}_"), &model, 2);
+    }
+
+    let hot = model_gen(&holder, "m0");
+    let _ = holder.ring(&hot, "m0");
+    assert!(holder.ring_cache_contains("m0"));
+
+    yaml(&door, CONSISTENT_HASHING).expect("consistent_hashing applies");
+    for i in 0..12 {
+        assert!(model_gen(&holder, &format!("m{i}")).has_ring());
+    }
+    assert!(
+        holder.ring_cache_contains("m0"),
+        "pre-existing hot model entry must not be evicted by warm_rings"
+    );
+    assert!(
+        holder.ring_cache_contains(UNKNOWN_MODEL_ID),
+        "fleet ring carry entry must stay reachable after warming > 8 models"
+    );
+
+    ready(
+        &store,
+        &holder,
+        "w0_extra",
+        "m0",
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let _ = Objects::<Members>::take_ring_counts();
+    let _ = holder.ring(&model_gen(&holder, "m0"), "m0");
+    let [carried_hot, hashed_hot, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(hashed_hot, 1, "hot model only hashes its joiner");
+    assert_eq!(
+        carried_hot,
+        2 * 150,
+        "hot model carries from its own 2-worker entry, not the 24-worker fleet"
+    );
+
+    let uncached = (1..12)
+        .map(|i| format!("m{i}"))
+        .find(|m| !holder.ring_cache_contains(m))
+        .expect("with 12 models and cap 8, at least one model is outside the LRU");
+    ready(
+        &store,
+        &holder,
+        "uncached_extra",
+        &uncached,
+        Role::Single,
+        WireModes::GRPC,
+    );
+    let _ = Objects::<Members>::take_ring_counts();
+    let _ = holder.ring(&model_gen(&holder, &uncached), &uncached);
+    let [_, hashed_uncached, _] = Objects::<Members>::take_ring_counts();
+    assert_eq!(
+        hashed_uncached, 1,
+        "uncached model falls back to the fleet carry entry and hashes only its joiner"
     );
 }
