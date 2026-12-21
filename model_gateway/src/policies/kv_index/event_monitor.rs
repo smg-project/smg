@@ -248,6 +248,11 @@ impl KvEventMonitor {
         self.collector.on_worker_added_without_stream(worker).await;
     }
 
+    /// Retire inherited engine-reported stalls for registered workers that have not joined a slot.
+    pub fn retire_unstarted_stalls(&self, workers: &[Arc<dyn Worker>]) {
+        self.collector.retire_unstarted_stalls(workers);
+    }
+
     /// Ends every worker's stream and drops every model's index and block size.
     pub async fn stop(&self) {
         self.collector.stop().await;

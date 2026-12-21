@@ -54,6 +54,25 @@ pub(crate) async fn start_kv_stream(
     }
 }
 
+pub(crate) fn retire_unstarted_stalls(app_context: &AppContext, workers: &[Arc<dyn Worker>]) {
+    if let Some(monitor) = app_context.kv_event_monitor.as_ref() {
+        monitor.retire_unstarted_stalls(workers);
+    }
+}
+
+pub(crate) struct RetireUnstartedStalls<'a>(
+    pub(crate) &'a AppContext,
+    pub(crate) &'a [Arc<dyn Worker>],
+);
+
+impl Drop for RetireUnstartedStalls<'_> {
+    fn drop(&mut self) {
+        if !self.1.is_empty() {
+            retire_unstarted_stalls(self.0, self.1);
+        }
+    }
+}
+
 /// Adds each registered worker to its model's policy in the policy registry and starts its stream
 /// of KV events or loads where one is wanted (`start_kv_stream`).
 pub struct UpdatePoliciesStep;
@@ -161,6 +180,7 @@ impl UpdatePoliciesStep {
         policy_hint: Option<&str>,
     ) {
         let mut updated_models = Vec::new();
+        let mut unstarted = RetireUnstartedStalls(app_context, workers);
 
         for worker in workers {
             let model_id = worker.model_id().to_string();
@@ -181,6 +201,7 @@ impl UpdatePoliciesStep {
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
             start_kv_stream(app_context, worker, needs_kv_events).await;
+            unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
 
             Self::warn_on_cache_aware_without_kv_events(&model_id, worker, needs_kv_events);
 
@@ -698,5 +719,97 @@ mod tests {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         only_the_warned_pairs_log("has dp_size > 1", |text| logs.contain(text));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceling_update_policies_step_retires_unstarted_rank_stalls() {
+        use smg_worker::identity::basic::StallReason;
+
+        let (app_context, monitor) = context_over(cache_aware());
+        let make = |rank: usize| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(MODEL))
+                    .dp_config(rank, 3)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            )
+        };
+        let arm_engine_wedge = |worker: &Arc<dyn Worker>| {
+            assert!(worker.set_stall(Some(StallReason::Wedged)));
+            worker
+                .runtime_state()
+                .expect("runtime")
+                .note_engine_stall(true);
+        };
+
+        let rank0 = make(0);
+        let old1 = make(1);
+        let old2 = make(2);
+        for w in [&rank0, &old1, &old2] {
+            app_context
+                .worker_registry
+                .register(Arc::clone(w))
+                .expect("registered");
+            monitor.on_worker_added(w, SubscriptionKind::Events).await;
+            arm_engine_wedge(w);
+        }
+
+        let new1 = make(1);
+        let new2 = make(2);
+        app_context
+            .worker_registry
+            .register_or_replace_clearing_drain(Arc::clone(&new1));
+        app_context
+            .worker_registry
+            .register_or_replace_clearing_drain(Arc::clone(&new2));
+
+        let mut data = create_worker_workflow_data(
+            WorkerSpec::new(rank0.base_url()),
+            WorkerRegistrationMode::Upsert,
+            Arc::clone(&app_context),
+            WorkerJobAsker::Api,
+        );
+        data.actual_workers = Some(vec![
+            Arc::clone(&rank0),
+            Arc::clone(&new1),
+            Arc::clone(&new2),
+        ]);
+        let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let mut step = UpdatePoliciesStep.execute(&mut context);
+        {
+            let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                std::future::Future::poll(step.as_mut(), &mut cx).is_pending(),
+                "step suspends restarting rank1 before reaching rank2"
+            );
+        }
+        drop(step);
+
+        assert_eq!(
+            rank0.stall_reason(),
+            Some(StallReason::Wedged),
+            "already-joined rank0 keeps its live stream's Wedged veto"
+        );
+        assert!(rank0.runtime_state().unwrap().engine_stalled());
+        assert_eq!(
+            new1.stall_reason(),
+            None,
+            "in-flight cancelled rank1 must retire its inherited engine wedge"
+        );
+        assert!(!new1.runtime_state().unwrap().engine_stalled());
+        assert_eq!(
+            new2.stall_reason(),
+            None,
+            "unstarted later rank2 must retire its inherited engine wedge on step timeout"
+        );
+        assert!(!new2.runtime_state().unwrap().engine_stalled());
+        monitor.stop().await;
     }
 }
