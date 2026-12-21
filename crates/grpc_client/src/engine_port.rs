@@ -131,6 +131,22 @@ pub async fn connect_with_tls(
     Ok(build(ch, Arc::new(NoopTraceInjector)))
 }
 
+/// Wrap an existing channel in the engine client for `runtime`.
+#[cfg(feature = "test-util")]
+pub fn from_channel(ch: Channel, runtime: RuntimeType) -> Conn {
+    let trace: crate::BoxedTraceInjector = Arc::new(NoopTraceInjector);
+    match runtime {
+        RuntimeType::Sglang => Ok(Arc::new(SglangSchedulerClient::from_channel(ch, trace))),
+        RuntimeType::Vllm => Ok(Arc::new(VllmEngineClient::from_channel(ch, trace))),
+        RuntimeType::Trtllm => Ok(Arc::new(TrtllmServiceClient::from_channel(ch, trace))),
+        RuntimeType::Mlx => Ok(Arc::new(MlxEngineClient::from_channel(ch, trace))),
+        RuntimeType::TokenSpeed => Ok(Arc::new(TokenSpeedSchedulerClient::from_channel(ch, trace))),
+        RuntimeType::Unspecified | RuntimeType::Generic | RuntimeType::External => {
+            Err(format!("Unknown runtime type: {runtime}"))
+        }
+    }
+}
+
 /// What [`GrpcConnector`] answers a worker of the host-local wire.
 pub const NO_HOST_LOCAL_WIRE: &str = "this host reaches an engine over gRPC alone: \
     a worker of the host-local wire connects through its gateway";
