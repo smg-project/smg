@@ -286,8 +286,8 @@ There is no bundled command for these calls.
 Send them with a gRPC client of your own, to the service `smg.policy.v1.GrandCentral` on the control listener.
 
 Each call needs a caller's name: with none, it answers `UNAUTHENTICATED`.
-Include `control` in the controller's `--identity-as-told` list and send the name in the `x-smg-principal` header.
-[The service's page](service.md#listeners) has the listeners' flags.
+Configure `--control-client-ca` on the controller so callers authenticate with a verified client certificate (`METHOD_MTLS`), or include `control` in `--identity-as-told` and send the name in `x-smg-principal`.
+[The service's page](service.md#tls-and-identity) has the listeners' TLS and identity flags.
 
 A listener named by `--identity-as-told` verifies nothing: whoever reaches it can send these calls under any name, an `ENFORCE` or a rollback among them.
 The controller takes the header's value as it arrives: it must be one name, and these calls compare it with nothing.

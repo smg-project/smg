@@ -447,6 +447,8 @@ Of a pair's target they are the sides that could not be sent to: a side that hel
 Where a target's prefill alone could not be sent to, the call's next decision keeps that target's decode under a picker that takes turns: the request takes one turn of the decode list.
 The decode is kept for the same decode profile and partner classes, while the decode profile's filters keep it.
 Where the key's claim finds a worker standing for it at its cap, the kept decode or another, the decode is placed again, with a turn of its own.
+Where every target lost its decode alone, the call's next decision keeps that prefill under a picker that takes turns: the request takes one turn of the prefill list.
+The prefill is kept for the same prefill profile, open classes and stated places, while the prefill profile's filters keep it.
 A worker the rule refuses is left out like one that is not ready.
 
 Behind the first decision of a single request or of a pair none of whose targets holds, whether the rule refused them or they were not ready, a rule the request states is asked of every worker of the list once, ready or not, and the later decisions are held to the workers it takes.

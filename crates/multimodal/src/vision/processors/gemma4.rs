@@ -17,7 +17,7 @@ use crate::{
         scratch,
         transforms::{
             pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes, ClipBicubic,
-            TransformError,
+            ClipResizeScratch, TransformError,
         },
     },
 };
@@ -372,7 +372,7 @@ impl Layout {
         Ok(Cow::Owned(resized.into_raw()))
     }
 
-    /// [`Self::pixels`], reusing `shared` when it matches this frame's source size.
+    /// [`Self::pixels`], reusing `shared` and `scratch` when `shared` matches this frame's size.
     fn pixels_shared<'a>(
         &self,
         raw: Cow<'a, [u8]>,
@@ -380,14 +380,23 @@ impl Layout {
         source_h: usize,
         filter: FilterType,
         shared: Option<&ClipBicubic>,
+        scratch: &'a mut ClipResizeScratch,
     ) -> Result<Cow<'a, [u8]>, TransformError> {
         if (self.height, self.width) == (source_h, source_w) {
             return Ok(raw);
         }
         if let Some(bytes) = shared
-            .and_then(|kernels| kernels.resize(source_w as u32, source_h as u32, raw.as_ref()))
+            .map(|k| scratch.resize(k, source_w as u32, source_h as u32, &raw))
+            .transpose()
+            .map_err(|error| {
+                TransformError::ReserveRefused(format!(
+                    "Gemma 4 resized frame ({}x{}): {error}",
+                    self.width, self.height
+                ))
+            })?
+            .flatten()
         {
-            return Ok(Cow::Owned(bytes));
+            return Ok(Cow::Borrowed(bytes));
         }
         self.pixels(raw, source_w, source_h, filter)
     }
@@ -418,6 +427,7 @@ struct BatchEncoder<'a> {
     pixels: &'a Pixels,
     writer: Option<Option<WireWriter>>,
     shared: Option<ClipBicubic>,
+    resize_scratch: ClipResizeScratch,
 }
 
 impl<'a> BatchEncoder<'a> {
@@ -427,6 +437,7 @@ impl<'a> BatchEncoder<'a> {
             pixels,
             writer: None,
             shared: None,
+            resize_scratch: ClipResizeScratch::default(),
         }
     }
 
@@ -442,6 +453,11 @@ impl<'a> BatchEncoder<'a> {
             .as_ref()
     }
 
+    fn clear_shared(&mut self) {
+        self.shared = None;
+        self.resize_scratch = ClipResizeScratch::default();
+    }
+
     /// Reuse the cached clip kernel for `source`, or build one when `share` is set for a run.
     fn shared_resize(
         &mut self,
@@ -449,14 +465,16 @@ impl<'a> BatchEncoder<'a> {
         source: (u32, u32),
         layout: &Layout,
     ) -> Option<&ClipBicubic> {
+        let target = (
+            u32::try_from(layout.width).ok()?,
+            u32::try_from(layout.height).ok()?,
+        );
         if self
             .shared
             .as_ref()
-            .is_some_and(|kernels| !kernels.takes(source.0, source.1))
+            .is_some_and(|kernels| !kernels.takes_to(source, target))
         {
-            // Drop any non-matching kernel before building or falling back so two wide kernels
-            // are never live simultaneously.
-            self.shared = None;
+            self.clear_shared();
         }
         if self.pixels.filter != FilterType::CatmullRom
             || (layout.height, layout.width) == (source.1 as usize, source.0 as usize)
@@ -466,15 +484,11 @@ impl<'a> BatchEncoder<'a> {
         if self
             .shared
             .as_ref()
-            .is_some_and(|kernels| kernels.takes(source.0, source.1))
+            .is_some_and(|kernels| kernels.takes_to(source, target))
         {
             return self.shared.as_ref();
         }
         if share {
-            let target = (
-                u32::try_from(layout.width).ok()?,
-                u32::try_from(layout.height).ok()?,
-            );
             self.shared = ClipBicubic::torch_aa(2, source, target);
             self.shared.as_ref()
         } else {
@@ -494,24 +508,28 @@ impl<'a> BatchEncoder<'a> {
         let (source_w, source_h) = (src_w as usize, src_h as usize);
         let raw = frame.rgb()?;
         let filter = self.pixels.filter;
-        let shared = self.shared_resize(share, (src_w, src_h), layout);
-        let data = layout.pixels_shared(raw, source_w, source_h, filter, shared)?;
-        // Drop a shared kernel once its last matching frame finishes so wide kernels do not stay
-        // live across unrelated later frames.
-        if !share
-            && self
-                .shared
-                .as_ref()
-                .is_some_and(|kernels| kernels.takes(src_w, src_h))
-        {
-            self.shared = None;
-        }
+        let _ = self.writer();
+        let has_shared = self.shared_resize(share, (src_w, src_h), layout).is_some();
         let params = self.params;
-        let written = if let Some(writer) = self.writer() {
-            write_patches_with_writer(writer, &data, layout, params, band)
-        } else {
-            write_patches_with_lut(&self.pixels.lut, &data, layout, params, band)
+        let written = {
+            let shared = has_shared.then_some(self.shared.as_ref()).flatten();
+            let data = layout.pixels_shared(
+                raw,
+                source_w,
+                source_h,
+                filter,
+                shared,
+                &mut self.resize_scratch,
+            )?;
+            if let Some(writer) = self.writer.as_ref().and_then(Option::as_ref) {
+                write_patches_with_writer(writer, &data, layout, params, band)
+            } else {
+                write_patches_with_lut(&self.pixels.lut, &data, layout, params, band)
+            }
         };
+        if !share && self.shared.is_some() {
+            self.clear_shared();
+        }
         band[written..].fill(0.0);
         Ok(())
     }
