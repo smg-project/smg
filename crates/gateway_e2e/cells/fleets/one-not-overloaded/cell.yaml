@@ -11,8 +11,7 @@ workers:
   - name: under
 
 script:
-  # Eight waiting requests reach the gateway's default threshold of
-  # --worker-overload-waiting-requests: seven workers state they are overloaded.
+  # Eight waiting requests reach the spec's load limit: seven workers state they are overloaded.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }

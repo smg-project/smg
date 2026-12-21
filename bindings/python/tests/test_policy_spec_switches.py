@@ -30,8 +30,6 @@ ROUND_ROBIN_ROW = (
 
 # A spec with a hold: an admission under ``enforce``. A gateway takes it.
 HOLDING = """apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -118,6 +116,31 @@ def test_the_print_is_the_document_alone(printed):
     document = yaml.safe_load(printed)
     assert document["apiVersion"] == "smg.policy/v1"
     assert document["profiles"] and document["bindings"]
+
+
+@pytest.mark.parametrize("interval_ms", [None, 1, 250, 30_000])
+def test_printed_load_limits_reopen_at_their_limit_at_any_poll_interval(capfd, interval_ms):
+    router = _Router(worker_urls=[], print_policy_spec=True, load_monitor_interval_ms=interval_ms)
+    router.start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
+    assert [limit["reopen_at_percent"] for limit in limits] == [100, 100]
+
+
+def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
+    router = _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_waiting_requests=None,
+        worker_overload_token_usage=None,
+    )
+    router.start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    assert not document.get("admissions")
+    assert document["bindings"]
+    for binding in document["bindings"]:
+        assert binding["overload"]["enabled"] is False
+        assert "admission" not in binding
 
 
 def test_the_print_holds_the_schedulers_default_cap():

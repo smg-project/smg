@@ -1,55 +1,23 @@
-//! Characters pre-formed as one symbol before a byte-level merge, where the
-//! vocabulary proves it exact: a piece of a multi-byte script then merges
-//! from its characters' tokens instead of from their bytes, and is cut
-//! between two characters no token holds adjacent, so a run of ideographs
-//! merges as segments of a character or two instead of as one long piece.
-//!
-//! A character `c` with a token of its own is *pre-formable* when (1) its
-//! bytes alone merge to that token and (2) every merge that takes the token
-//! as an operand ranks after the merges that form it; an occurrence of `c`
-//! is pre-formed when also (3) no token covers part of `c` together with
-//! the bytes beside it. For (3) the *fragment* tokens are read at load (a
-//! token that starts with continuation bytes, a token that ends in an
-//! incomplete character) and the bytes around the occurrence are compared
-//! with them. Then no merge crosses `c`'s boundary while `c` is in parts
-//! (its product would be a fragment token, excluded by 3), so the merges
-//! inside `c` commute with every other merge of the piece, and no merge
-//! taking `c` whole fires before `c` would have been whole (by 2): the
-//! sequence of merges, and so the ids, are the model's own. Two adjacent
-//! pre-formed characters whose pair no token holds cannot merge, directly
-//! or inside larger symbols (the product would hold both adjacent), so the
-//! piece is cut there and each segment merges on its own.
-//!
-//! The reference encoders of the engines this crate is measured against
-//! pre-form characters under the same three conditions.
+//! Characters pre-formed as one symbol before a byte-level merge, where the vocabulary proves it
+//! exact: its bytes alone merge to its token, every merge that takes the token ranks after those
+//! that form it, and no token covers part of it with the bytes beside it. The engines' reference
+//! encoders pre-form under the same three conditions.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Merge, MergeTable};
 
-/// Bits of a token id in a BMP entry; the rule index takes the rest.
 const ID_BITS: u32 = 22;
-/// Fragment rules the entry's high bits can index; a character whose new
-/// rule would be one more is declined (it merges from its bytes).
+/// Fragment rules the entry's high bits can index; a character needing one more is declined.
 const MAX_RULES: usize = 1 << (u32::BITS - ID_BITS);
-/// The id bits of a BMP entry.
 const ID_MASK: u32 = (1 << ID_BITS) - 1;
-/// A BMP entry of a character that does not pre-form.
 const NO_ENTRY: u32 = u32::MAX;
 /// No character: the symbol before was a byte, or there was none.
 pub(super) const NO_CHAR: u32 = u32::MAX;
-/// Filter bits per character pair, about one false positive in thirty (a
-/// false positive only forgoes a cut).
+/// Filter bits per character pair: about one false positive in thirty, which only forgoes a cut.
 const BIGRAM_BITS_PER_PAIR: usize = 32;
-/// Bytes past which a run merges from its characters wherever its script
-/// has any (see [`Preformed::pays_off`]).
 const LONG_RUN: usize = 32;
 
-/// The fragment tokens that could cover part of one pre-formable
-/// character: `heads` are the byte strings that, right before it, complete
-/// a token ending inside it; `tails` those that, right after it, complete a
-/// token starting inside it. `before` and `after` hold the heads' last and
-/// the tails' first bytes, so most occurrences are cleared by one bit test.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 struct Rule {
     before: [u64; 4],
@@ -58,41 +26,24 @@ struct Rule {
     tails: Vec<Box<[u8]>>,
 }
 
-/// The pre-formable characters of one vocabulary; see the module
-/// documentation. Empty for a vocabulary where none pre-forms.
 pub(super) struct Preformed {
-    /// Code point (BMP) -> `rule << ID_BITS | id` of the character's token,
-    /// or [`NO_ENTRY`]; `rule` indexes [`Self::rules`] (0: no fragment can
-    /// cover part of the character, it pre-forms anywhere). One load per
-    /// character. Empty when no character pre-forms.
+    /// Code point (BMP) -> `rule << ID_BITS | id` of the character's token, or [`NO_ENTRY`]; `rule`
+    /// 0 means no fragment can cover part of the character.
     bmp: Box<[u32]>,
-    /// The fragment contexts, deduplicated; `rules[0]` is empty.
     rules: Vec<Rule>,
-    /// Every pair of adjacent whole characters inside some token, as the
-    /// bits of a one-hash filter over `first << 21 | second`.
     bigrams: Box<[u64]>,
-    /// Bits per 64-code-point block of the BMP (see [`Self::pays_off`]):
-    /// `good`, at least eight pre-formable characters whose fragment checks
-    /// are cheap; `fair`, checks up to four times as costly; `some`, any.
     good: [u64; 16],
     fair: [u64; 16],
     some: [u64; 16],
 }
 
-/// A vocabulary's tokens as the raw bytes they stand for, with their ids:
-/// one buffer for all of them, where a block per token was a few hundred
-/// thousand blocks alive at the peak of a load.
 pub(super) struct Raws {
     bytes: Vec<u8>,
-    /// Per token: its id, where its bytes start and how many they are.
     spans: Vec<(u32, u32, u32)>,
-    /// False once a token's place did not fit the spans' 32 bits.
     whole: bool,
 }
 
 impl Raws {
-    /// For about `tokens` tokens of at most `bytes` bytes together: their
-    /// spans in one allocation, their bytes in one where `bytes` is known.
     pub(super) fn for_tokens(tokens: usize, bytes: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(bytes),
@@ -101,8 +52,6 @@ impl Raws {
         }
     }
 
-    /// Adds the token `id` with the bytes `raw` yields: nothing for a token
-    /// without bytes, with a byte missing, or whose bytes `keep` refuses.
     pub(super) fn push(
         &mut self,
         id: u32,
@@ -136,7 +85,6 @@ impl Raws {
 }
 
 impl Preformed {
-    /// No pre-formable character.
     pub(super) fn empty() -> Self {
         Self {
             bmp: Box::default(),
@@ -148,17 +96,14 @@ impl Preformed {
         }
     }
 
-    /// Whether no character pre-forms.
     pub(super) fn is_empty(&self) -> bool {
         self.bmp.is_empty()
     }
 
-    /// Characters that pre-form (somewhere).
     pub(super) fn characters(&self) -> usize {
         self.bmp.iter().filter(|&&e| e != NO_ENTRY).count()
     }
 
-    /// Bytes the tables hold, for the load log.
     pub(super) fn bytes(&self) -> usize {
         size_of_val(&*self.bmp)
             + size_of_val(&*self.bigrams)
@@ -176,20 +121,14 @@ impl Preformed {
                 .sum::<usize>()
     }
 
-    /// The pre-formable characters of a vocabulary under `table`: `raws`
-    /// are its tokens as the raw bytes they stand for, with their ids (a
-    /// model's alphabet spellings mapped back, a rank file's bytes as they
-    /// are); `min_operand` holds, per id, the least rank of a merge that
-    /// takes the id as an operand (`u32::MAX` for none).
+    /// `min_operand` holds, per id, the least rank of a merge taking the id as an operand
+    /// (`u32::MAX` for none).
     pub(super) fn analyse(table: &MergeTable, mut raws: Raws, min_operand: &[u32]) -> Self {
-        // A token the spans could not place is a fragment the analysis would
-        // miss, and a character could pre-form where it must not: none does.
+        // A token the spans could not place is a fragment the analysis would miss: none pre-forms.
         if !raws.whole {
             return Self::empty();
         }
         raws.spans.sort_unstable_by_key(|&(id, ..)| id);
-        // The fragment tokens: leading continuation bytes -> the rest;
-        // a trailing incomplete character -> the bytes before it.
         let mut heads: FxHashMap<&[u8], Vec<Box<[u8]>>> = FxHashMap::default();
         let mut tails: FxHashMap<&[u8], Vec<Box<[u8]>>> = FxHashMap::default();
         for (_, raw) in raws.iter() {
@@ -223,8 +162,6 @@ impl Preformed {
             if cp >= 0x1_0000 {
                 continue;
             }
-            // (1) the bytes alone merge to the token, and the greatest rank
-            // on the way.
             let mut word: Vec<u32> = raw.iter().map(|&b| table.byte_id(b)).collect();
             let mut max_rank = 0u32;
             loop {
@@ -245,15 +182,12 @@ impl Preformed {
             if word != [*id] {
                 continue;
             }
-            // (2) every merge that takes the token ranks after those.
             if min_operand
                 .get(*id as usize)
                 .is_some_and(|&rank| rank <= max_rank)
             {
                 continue;
             }
-            // (3) the fragments that could cover part of it, by its proper
-            // prefixes and suffixes.
             let mut rule = Rule::default();
             for k in 1..raw.len() {
                 for head in heads.get(&raw[..k]).into_iter().flatten() {
@@ -289,10 +223,6 @@ impl Preformed {
         if !any {
             return Self::empty();
         }
-        // A block is good with at least eight pre-formable characters whose
-        // fragment checks stay cheap: at most eight heads to compare on
-        // average where the byte before the character (inside a word of the
-        // script, a continuation byte) passes the bit test.
         let (mut good, mut fair, mut some) = ([0u64; 16], [0u64; 16], [0u64; 16]);
         for block in 0..1024usize {
             let (mut characters, mut heads_n) = (0usize, 0usize);
@@ -316,10 +246,6 @@ impl Preformed {
                 fair[block >> 6] |= 1 << (block & 63);
             }
         }
-        // Adjacent whole characters inside any token (a fragment token's
-        // whole characters count too), each pair once: their count sizes the
-        // filter. A pair stands in many tokens: one found again in the slot
-        // its last occurrence went through is not looked up in the set.
         let mut pairs: FxHashSet<u64> = FxHashSet::default();
         let mut last = [u64::MAX; 1 << 12];
         for (_, raw) in raws.iter() {
@@ -365,11 +291,8 @@ impl Preformed {
         }
     }
 
-    /// Whether `bytes` (not all ASCII) merges faster from its characters
-    /// than from its bytes, by the block of its first non-ASCII character:
-    /// an ideograph, a kana or a Hangul syllable (lead byte E3 to ED: the
-    /// frequent ones pre-form, however sparse their block), or a block of
-    /// cheap characters; the longer the run, the costlier the checks may be.
+    /// Lead bytes E3 to ED (ideographs, kana, Hangul) always pay off: the frequent ones pre-form,
+    /// however sparse their block.
     #[inline(always)]
     pub(super) fn pays_off(&self, bytes: &[u8]) -> bool {
         let Some(k) = bytes.iter().position(|&b| b >= 0x80) else {
@@ -429,14 +352,8 @@ impl Preformed {
     }
 }
 
-/// Whether `a` and `b` hold the same bytes, compared byte by byte from the
-/// end.
-///
-/// Not slice `==`: that is a `bcmp` call, and a call makes
-/// `merge_preformed_in` save and reload its live registers (7 to 9 of them)
-/// around every fragment it tests. On a short word that tests many fragments
-/// (one accented letter repeated nine times) the first encode takes about
-/// 40 % more instructions with the call, at identical work.
+/// Not slice `==`: that is a `bcmp` call, which makes `merge_preformed_in` save and reload its live
+/// registers around every fragment it tests.
 #[inline(always)]
 fn fragment_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -467,13 +384,11 @@ fn set_bit(set: &mut [u64; 4], byte: u8) {
     set[usize::from(byte >> 6)] |= 1 << (byte & 63);
 }
 
-/// Whether `byte` continues a UTF-8 character.
 #[inline(always)]
 pub(super) fn is_continuation(byte: u8) -> bool {
     (0x80..0xC0).contains(&byte)
 }
 
-/// Bytes of the character `lead` starts (1 for a byte that starts none).
 #[inline(always)]
 pub(super) fn char_len(lead: u8) -> usize {
     match lead {
@@ -484,7 +399,6 @@ pub(super) fn char_len(lead: u8) -> usize {
     }
 }
 
-/// The character `bytes` spells, when it spells exactly one.
 fn one_char(bytes: &[u8]) -> Option<char> {
     match whole_char(bytes)? {
         (cp, len) if len == bytes.len() => char::from_u32(cp),
@@ -492,11 +406,7 @@ fn one_char(bytes: &[u8]) -> Option<char> {
     }
 }
 
-/// The whole character at the start of `bytes` and its length, if one is
-/// there: the bytes its lead byte names, each after the first a
-/// continuation byte, spelling a code point in the range of that length
-/// (not an overlong form), not a surrogate and not past U+10FFFF. These
-/// are the sequences `str::from_utf8` takes as one character.
+/// The sequences accepted are those `str::from_utf8` takes as one character.
 #[inline(always)]
 fn whole_char(bytes: &[u8]) -> Option<(u32, usize)> {
     let lead = *bytes.first()?;
@@ -516,9 +426,8 @@ fn whole_char(bytes: &[u8]) -> Option<(u32, usize)> {
     (cp >= least && !(0xD800..0xE000).contains(&cp) && cp <= 0x10_FFFF).then_some((cp, len))
 }
 
-/// The code point the `len` bytes at `bytes` spell: a lead byte of that
-/// length and its continuation bytes, its range unchecked ([`whole_char`]
-/// refuses an overlong form, a surrogate or a value past U+10FFFF after).
+/// Range unchecked: [`whole_char`] refuses an overlong form, a surrogate or a value past U+10FFFF
+/// after.
 #[inline(always)]
 pub(super) fn code_point(bytes: &[u8], len: usize) -> u32 {
     let b0 = u32::from(bytes[0]);

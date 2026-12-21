@@ -1,5 +1,3 @@
-//! A lent pool word belongs to one list and is shared by `pick_alone` and `draw_first`.
-
 use std::{
     hash::Hasher,
     sync::atomic::{AtomicU64, Ordering},
@@ -32,21 +30,13 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
-/// Whole decisions key survivor rotations by worker ID and DP rank in list order so
-/// sets differing only in which ranks survived can rotate independently.
-/// A fixed table of 512 buckets needs no locks or allocation on the pick path.
-/// A new set claims an empty word when possible. Only a full bucket evicts a set, which
-/// draws a fresh start when it returns. Cycling through more than eight sets in one bucket
-/// can force a fresh start on every visit.
 /// Two sets racing for a word may take one position from each other's rotation.
 #[derive(Debug)]
 pub struct RoundRobin {
     buckets: Box<[RotationBucket]>,
-    /// Shared counter for starting positions and, in full buckets, eviction slots.
     claims: AtomicU64,
 }
 
-/// One cache line. A set occupies the word matching its tag.
 #[derive(Debug)]
 #[repr(align(64))]
 struct RotationBucket {
@@ -60,14 +50,12 @@ const BUCKET_BITS: u32 = 9;
 
 const ROTATION_BUCKETS: usize = 1 << BUCKET_BITS;
 
-/// An odd multiplier spreads sets across buckets even when only a row's DP rank differs.
 const KEY_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// A word no set has claimed: its tag has bit 31 set, which no key's tag has.
 const EMPTY_SLOT: u64 = u64::MAX;
 
-/// The tag sits above the next position. A carry into the tag forces a fresh start
-/// on the set's next claim.
+/// A carry from the position into the tag forces a fresh start on the set's next claim.
 const POSITION_BITS: u32 = 32;
 
 const POSITION_MASK: u64 = (1 << POSITION_BITS) - 1;
@@ -100,8 +88,6 @@ impl RoundRobin {
         Self::key_of(kept.iter().map(|&i| &candidates[i as usize]))
     }
 
-    /// The list caches this whole-list [`Self::set_key`] once. When every row passes,
-    /// [`Picker::pick_among`] can reuse it without reading rows.
     #[cfg(feature = "in-process")]
     pub(crate) fn whole_key(rows: &[Candidate]) -> u64 {
         Self::key_of(rows.iter())
@@ -109,7 +95,6 @@ impl RoundRobin {
 
     pub(crate) const KEY_OF_NONE: u64 = 0xcbf2_9ce4_8422_2325;
 
-    /// Mixing rank into the ID's high bits keeps [`Self::key_with`] to one multiply per row.
     #[inline(always)]
     pub(crate) fn name_of(row: &Candidate) -> u64 {
         row.id.0 ^ (u64::from(row.dp_rank) << 48)
@@ -136,9 +121,8 @@ impl RoundRobin {
         (bucket, tag << POSITION_BITS)
     }
 
-    /// The SplitMix64 finalizer spreads new sets and repeated claims after eviction across
-    /// rows. With one multiply, a claim cycle sharing a factor with the row count can
-    /// leave rows unvisited.
+    /// One multiply is not enough: a claim cycle sharing a factor with the row count can leave rows
+    /// unvisited.
     fn start_of(claim: u64) -> u64 {
         let mut z = claim.wrapping_add(KEY_MIX);
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -146,11 +130,8 @@ impl RoundRobin {
         (z ^ (z >> 31)) >> 32
     }
 
-    /// Without a lent [`PoolFacts::word`], the key identifies a list without reading rows.
-    /// The host must keep one list per key until membership changes (see [`PoolFacts::reach`]).
-    /// If alternating lists share a rotation, a row may always land on the turn of the
-    /// only caller that refuses it. Supplying the model fingerprint on only some requests
-    /// splits the pool into independent rotations by fingerprint and by name.
+    /// Without a lent word the host must keep one list per key until membership changes; if
+    /// alternating lists share a rotation, a row may always land on the one caller that refuses it.
     fn pool_key(facts: &RequestFacts<'_>, pool: &PoolFacts<'_>, rows: usize) -> u64 {
         let mut key = FxHasher::default();
         if facts.model_fingerprint == ModelFingerprint::NONE {
@@ -224,32 +205,22 @@ impl Picker for RoundRobin {
         true
     }
 
-    /// On a nonempty pool, advance the word once and test one worker without a table lookup.
-    /// Leave a refusal to the caller. Its pass rotates survivors via [`Self::pick_among`].
-    /// If the caller also finds no worker, it must undo the turn before a full decision
-    /// that draws pool turns. Otherwise the turn stands (see [`Picker::pick_alone`]).
+    /// If the caller also finds no worker, it must undo the turn before a full decision that draws
+    /// pool turns.
     fn pick_alone(
         &self,
         pool: &PoolWord<'_>,
         keep: &mut dyn FnMut(usize) -> bool,
     ) -> Option<usize> {
-        let rows = pool.rows;
-        if rows == 0 {
-            return None;
-        }
-        let turn = pool.word.fetch_add(1, Ordering::Relaxed) as usize % rows;
-        keep(turn).then_some(turn)
+        turn_alone_by(pool, keep)
     }
 
     fn pick_among(&self, set: u64, passed: usize) -> usize {
         self.advance(set) as usize % passed.max(1)
     }
 
-    /// Without a lent word, use `pool_key`. With no refusals an uninterrupted cycle visits
-    /// each row once. The full pass rotates survivors on a refused pick to avoid favoring
-    /// the next row. Alternates follow a kept pick in cyclic order, up to [`DRAW_BOUND`] refusals.
-    /// A nonzero attempt (even if the worker left) or a tried worker (even without a number)
-    /// marks a retry. Retries rotate among untried survivors without taking a pool turn.
+    /// A nonzero attempt (even if the worker left) or a tried worker marks a retry; retries rotate
+    /// among untried survivors without taking a pool turn.
     fn draw_first(
         &self,
         facts: &RequestFacts<'_>,
@@ -314,6 +285,19 @@ impl Picker for RoundRobin {
         let turn = self.advance(Self::set_key(candidates, kept)) as usize;
         push_turn(candidates, kept, turn, out);
     }
+}
+
+#[inline(always)]
+pub(crate) fn turn_alone_by(
+    pool: &PoolWord<'_>,
+    mut keep: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    let rows = pool.rows;
+    if rows == 0 {
+        return None;
+    }
+    let turn = pool.word.fetch_add(1, Ordering::Relaxed) as usize % rows;
+    keep(turn).then_some(turn)
 }
 
 #[cfg(test)]

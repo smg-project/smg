@@ -1,16 +1,5 @@
-//! Prometheus text for scrapes, off the request path. See
-//! [`InProcess::render_series`](crate::engine::InProcess::render_series) for families and labels.
-//! Build the page on each scrape so names removed from the spec disappear.
-//! A host recorder would retain their series.
-//!
-//! Each family has one writer per page. The controller's recorder owns the two spec
-//! families for its source, so its page appends only the other families here.
-//! Scrape labels distinguish the engine's own spec generation from the controller's.
-//!
-//! Host and spec metrics apply under every spec. Omit admission and tenant families
-//! when the spec requests none. Sheds appear from the engine's first shed onwards.
-//! The engine over worker lists keeps shed, tenant cut and spec apply counts
-//! for its lifetime across spec changes.
+//! Build the page on each scrape so names removed from the spec disappear; a host recorder would
+//! retain their series.
 
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
@@ -34,25 +23,21 @@ const TICKETS: Family = Family {
     help: "Tickets by their end.",
 };
 /// Under `can_preempt`, `band` belongs to the placed request and `by_band` to the arrival.
-/// Preemption can occur before or after the first byte.
 const PREEMPTED: Family = Family {
     name: "smg_policy_admission_preempted_total",
     kind: "counter",
     help: "Placed requests that an arrival put out.",
 };
-/// Waiting tickets leave the capped count at their turn, even before take-up.
 const HELD: Family = Family {
     name: "smg_policy_admission_held",
     kind: "gauge",
     help: "The tickets held now.",
 };
-/// One observation in seconds per ticket, recorded at its end.
 const WAIT: Family = Family {
     name: "smg_policy_admission_wait_seconds",
     kind: "histogram",
     help: "How long a ticket waited.",
 };
-/// `load_limit` indexes the role's list. No request is judged by the model pool's ratio.
 const LOAD_LIMIT_USE: Family = Family {
     name: "smg_policy_admission_load_limit_use_ratio",
     kind: "gauge",
@@ -61,9 +46,8 @@ const LOAD_LIMIT_USE: Family = Family {
 const LOAD_LIMIT_WORKERS: Family = Family {
     name: "smg_policy_admission_load_limit_workers",
     kind: "gauge",
-    help: "The workers a load limit counts. Zero says its reports are stale.",
+    help: "The workers a load limit counts. Zero means no worker qualified for counting.",
 };
-/// Among workers the limit counts, include those missing a running window the limit reads.
 const LOAD_LIMIT_WITHOUT_WINDOW: Family = Family {
     name: "smg_policy_admission_load_limit_workers_without_window",
     kind: "gauge",
@@ -79,7 +63,6 @@ const LIMIT_COUNTERS: Family = Family {
     kind: "gauge",
     help: "The counters a rate limit holds now.",
 };
-/// For limits that state a token kind, count tokens reported at good ends of charged requests.
 const LIMIT_TOKENS: Family = Family {
     name: "smg_policy_admission_rate_limit_tokens_total",
     kind: "counter",
@@ -96,7 +79,6 @@ const SPEC: Family = Family {
     kind: "gauge",
     help: "The generation of the policy spec the engine runs.",
 };
-/// `applied` includes startup. On `rejected` the previous spec stays in force.
 const SPEC_APPLIES: Family = Family {
     name: "smg_policy_spec_apply_total",
     kind: "counter",
@@ -109,24 +91,40 @@ const HOSTS: Family = Family {
     help:
         "Hosts deciding alone under the policy spec, as last stated to the engine (0: none stated).",
 };
-/// Current spec's wait in seconds for a first host count under `share: auto`, measured by upkeep.
 const HOSTS_WAIT: Family = Family {
     name: "smg_policy_hosts_wait_seconds",
     kind: "gauge",
     help: "How long the policy spec in force waited, or has waited so far, for a first count of hosts (0: it never waited).",
 };
-/// Keep model, binding and tenant out of the labels.
+/// A decode call decides the decode side again and counts it again.
+const SESSION_TABLE_FULL: Family = Family {
+    name: "smg_policy_session_table_full_total",
+    kind: "counter",
+    help: "Keyed decisions a full session table turned away at lookup.",
+};
 const SHEDS: Family = Family {
     name: "smg_policy_sheds_total",
     kind: "counter",
     help: "Sheds answered, by reason and by the stage or check that stopped the decision.",
 };
-/// The requests a host placed in its controller's stead, by [`crate::engine::ByHost`].
 #[cfg(feature = "follower")]
 const PLACED_WITHOUT_CONTROLLER: Family = Family {
     name: "smg_policy_placed_without_controller_total",
     kind: "counter",
     help: "Requests a gateway under a controller placed by itself, by why.",
+};
+#[cfg(feature = "follower")]
+const WITHOUT_CONTROLLER: Family = Family {
+    name: "smg_policy_without_controller_seconds",
+    kind: "gauge",
+    help:
+        "How long a gateway under a controller has had no session with one (0: a session stands).",
+};
+#[cfg(feature = "follower")]
+const WORKER_LIST_AGE: Family = Family {
+    name: "smg_policy_worker_list_age_seconds",
+    kind: "gauge",
+    help: "How long ago a gateway under a controller last wrote the worker list it follows: a whole list its controller told, or one change.",
 };
 
 /// The scrape's lowercase `reason` values differ from the names on the wire and in explanations.
@@ -155,7 +153,6 @@ struct Family {
 }
 
 impl Engine {
-    /// Leave `out` unchanged if the spec neither states nor reads a priority.
     pub(crate) fn render_tenant_cuts(&self, count: u64, out: &mut String) {
         let Family { name, kind, help } = TENANT_CUTS;
         if self.cuts_bands() {
@@ -192,10 +189,22 @@ impl Engine {
         }
     }
 
-    /// Append admission families to `out`, leaving it unchanged if the spec requests none.
-    /// The host supplies waiting tickets per admission in `waiting`. Missing names mean zero.
-    /// Read load limits and copy their names under the lock used to update them.
-    /// Format their rows after releasing it so decisions never wait for the scrape's text.
+    #[cfg(feature = "follower")]
+    pub(crate) fn render_followed(alone: f64, list_age: Option<f64>, out: &mut String) {
+        let gauges = [
+            (WITHOUT_CONTROLLER, Some(alone)),
+            (WORKER_LIST_AGE, list_age),
+        ];
+        for (Family { name, kind, help }, seconds) in gauges {
+            if let Some(seconds) = seconds {
+                let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+                let _ = writeln!(out, "{name} {seconds}");
+            }
+        }
+    }
+
+    /// Read load limits and copy their names under the lock used to update them; format rows after
+    /// releasing it so decisions never wait for the scrape.
     pub(crate) fn render_series(&self, waiting: &[(Arc<str>, u32)], out: &mut String) {
         let Some(admitted) = self.admitted() else {
             return;
@@ -234,7 +243,6 @@ impl Engine {
     }
 }
 
-/// Include both apply counts even when zero.
 pub(crate) fn render_spec(generation: u64, applied: u64, rejected: u64, out: &mut String) {
     let Family { name, kind, help } = SPEC;
     let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
@@ -255,9 +263,13 @@ pub(crate) fn render_hosts(hosts: u32, waited_micros: u64, out: &mut String) {
     let _ = writeln!(out, "{name} {seconds}");
 }
 
-/// With no counted workers the ratio is 1, except for an encoder pool with no list
-/// containing a worker. [`Engine::render_series`] writes 0 in that case and when
-/// the limit counts at least one worker but none supplies the running window it reads.
+pub(crate) fn render_session_table_full(turned_away: u64, out: &mut String) {
+    let Family { name, kind, help } = SESSION_TABLE_FULL;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {turned_away}");
+}
+
+/// With no counted workers the ratio is 1.
 fn ratio(used: f64, ceiling: f64) -> f64 {
     if ceiling > 0.0 {
         used / ceiling
@@ -312,10 +324,6 @@ impl Text {
         );
     }
 
-    /// Buckets include their upper bound. Each ticket end adds one wait to the histogram.
-    /// `count-only` issues no tickets. It retains the admission name's ticket totals,
-    /// zero if that name never held a request.
-    /// Without ageing, emit `aged` only for bands with a positive `aged` count from a prior spec.
     fn tickets(&mut self, tickets: &TicketCounts<'_>, waiting: u32) {
         let admission = escaped(tickets.admission);
         let name = TICKETS.name;
@@ -374,11 +382,6 @@ impl Text {
         );
     }
 
-    /// `rate_limit` indexes the admission's list. Include zero counts for first decisions.
-    /// For `refused` and `would-refuse`, [`Counts::by_amount`] groups by the first amount
-    /// without room. Keep amounts the limit states or still counts for that result.
-    /// Other results omit `amount`, which scrapes read as empty.
-    /// Emit all three token rows if the limit states any token kind, else none ([`Counts::told`]).
     fn limit(&mut self, (admission, limit): (&str, usize), counts: &Counts) {
         let admission = escaped(admission);
         let (requests, held) = (LIMIT_REQUESTS.name, LIMIT_COUNTERS.name);

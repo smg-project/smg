@@ -49,8 +49,6 @@ impl Qwen3VLVisionSpec {
             })
     }
 
-    /// `t` of media item `item`'s `video_grid_thw` row; `None` without a grid
-    /// of one row per item.
     fn video_grid_t(preprocessed: &PreprocessedEncoderInputs, item: usize) -> Option<usize> {
         match preprocessed.model_specific.get("video_grid_thw") {
             Some(ModelSpecificValue::IntTensor { data, shape })
@@ -62,8 +60,6 @@ impl Qwen3VLVisionSpec {
         }
     }
 
-    /// Frames per temporal group: the preprocessor config's value, else the
-    /// model config's, else the family's 2.
     fn temporal_patch_size(
         metadata: &ModelMetadata,
         preprocessor_config: Option<&PreProcessorConfig>,
@@ -79,8 +75,6 @@ impl Qwen3VLVisionSpec {
             .max(1)
     }
 
-    /// The rate the frames are taken to be sampled at when the decoder
-    /// reported no timing: the preprocessor config's `fps`, else the family's 2.
     fn sample_fps(preprocessor_config: Option<&PreProcessorConfig>) -> f64 {
         preprocessor_config
             .and_then(|config| config.get_extra::<f64>("fps"))
@@ -88,12 +82,9 @@ impl Qwen3VLVisionSpec {
             .unwrap_or(2.0)
     }
 
-    /// The seconds stamped on each of `grid_t` temporal groups, as the family's
-    /// reference processor computes them: every sampled frame's time is its
-    /// source index over the source rate, a group is stamped with the mean of
-    /// its first and last frame's time, and a trailing partial group repeats
-    /// its last frame. Without the decoder's sampling the frames are taken as
-    /// evenly spaced at `sample_fps`.
+    /// Stamps groups as the reference processor does: a frame's time is its source index over the
+    /// source rate, a group gets the mean of its first and last frame's time, and a trailing
+    /// partial group repeats its last frame.
     fn group_timestamps(
         sampling: Option<&VideoSamplingInfo>,
         grid_t: usize,
@@ -130,16 +121,9 @@ impl Qwen3VLVisionSpec {
         }
     }
 
-    /// The per-frame video placeholder body of the Qwen3-VL family: for every
-    /// temporal group its `<seconds>` stamp, then `<|vision_start|>`, the
-    /// group's pad tokens and `<|vision_end|>`, which is how the family's
-    /// reference processor expands the bare `<|video_pad|>`; the chat
-    /// template's outer `<|vision_start|>`/`<|vision_end|>` pair stays around
-    /// it. Each stamp is encoded on its own, as the reference does, with one
-    /// decimal place; a stamp the tokenizer cannot encode is the request's
-    /// error. Returns `None` when the layout cannot apply (no markers or
-    /// ragged token counts), leaving the caller to fall back to a flat pad
-    /// block.
+    /// Returns `None` when the layout cannot apply (no markers or ragged token counts), leaving the
+    /// caller to fall back to a flat pad block; a stamp the tokenizer cannot encode is the
+    /// request's error.
     fn per_frame_video_tokens(
         metadata: &ModelMetadata,
         pad_token_id: TokenId,
@@ -167,8 +151,6 @@ impl Qwen3VLVisionSpec {
         Ok(Some(tokens))
     }
 
-    /// One replacement per video, stamped from each clip's sampling when the
-    /// decoder reported it (`sampling[item]`), else at the assumed rate.
     fn video_replacements(
         &self,
         metadata: &ModelMetadata,
@@ -185,9 +167,6 @@ impl Qwen3VLVisionSpec {
             .iter()
             .enumerate()
             .map(|(item, &num_tokens)| {
-                // Every model routed to this spec (base VL and the 3.5/3.6
-                // family) takes the per-frame layout; a flat pad block only
-                // when the grid is unknown.
                 let per_frame = match Self::video_grid_t(preprocessed, item) {
                     Some(grid_t) => {
                         let timestamps = Self::group_timestamps(
@@ -221,8 +200,6 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         "qwen3_vl"
     }
 
-    /// `<|image_pad|>` / `<|video_pad|>` are the single-token targets the
-    /// serving engine expands itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(modality, Modality::Image | Modality::Video)
     }
@@ -236,13 +213,11 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
             || id.contains("qwen3.6")
             || model_type.is_some_and(|mt| mt == "qwen3_5" || mt == "qwen3_5_moe");
         let is_qwen4_exp = model_type.is_some_and(|mt| mt == "qwen4_exp");
-        // An LFM3-VL config holds this family's processor keys for an image
-        // and a video (the patch, merge and temporal sizes, the size edges)
-        // and names its pads by its own token ids.
+        // An LFM3-VL config holds this family's processor keys for image and video (patch,
+        // merge and temporal sizes, size edges) and names its pads by its own token ids.
         let is_lfm3_vl = model_type.is_some_and(|mt| mt == "lfm3_vl");
-        // A `cosmos3_omni` config wraps a Qwen3-VL vision tower and text
-        // model, and the serving engine prepares its media with this family's
-        // processor.
+        // A `cosmos3_omni` config wraps a Qwen3-VL vision tower and text model; the serving
+        // engine prepares its media with this family's processor.
         let is_cosmos3 = model_type.is_some_and(|mt| mt == "cosmos3_omni");
         is_qwen3_vl || is_qwen3_5 || is_qwen4_exp || is_lfm3_vl || is_cosmos3
     }
@@ -287,27 +262,8 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         }
     }
 
-    /// The family sets no per-request image or video count of its own: its
-    /// serving engines read both counts as unlimited (the processing info of
-    /// the Qwen2-VL line, which the Qwen3-VL and Qwen3.5 infos inherit,
-    /// declares `image: None, video: None`), the checkpoints' processor
-    /// configs bound an image's pixels and a clip's frames, not how many of
-    /// either, and the context length is the practical bound. Both stay
-    /// declared (an undeclared modality is refused as unsupported) without a
-    /// bound of the spec's, so the effective limit is the engine's advertised
-    /// one, else the deployment's `--mm-per-request-image-limit` /
-    /// `SMG_IMAGE_MAX_COUNT` for images and `SMG_VIDEO_MAX_COUNT` for video.
-    ///
-    /// What still bounds such a request, and where it lives. Before any
-    /// fetch: the per-request limit the model's workers advertise for their
-    /// engine, which caps the router's own limit in the gateway's limit
-    /// resolution, and the deployment's `SMG_IMAGE_MAX_COUNT` /
-    /// `SMG_VIDEO_MAX_COUNT` / `SMG_AUDIO_MAX_COUNT` (and
-    /// `--mm-per-request-image-limit` for images), read in the same
-    /// resolution. At or after the fetch: the gateway's cap on media bytes
-    /// in flight (`multimodal_max_inflight_bytes`), the engine's advertised
-    /// encoder budget and the context length. A number of the spec's own
-    /// would be a declared default again, not a bound of the family's.
+    /// Serving engines read image and video counts as unlimited; both stay declared because an
+    /// undeclared modality is refused as unsupported.
     fn modality_limits(
         &self,
         metadata: &ModelMetadata,
@@ -348,8 +304,8 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
     ) -> RegistryResult<Vec<PromptReplacement>> {
         let pad_token_id = Self::image_pad_token_id(metadata)?;
         let placeholder_token = self.placeholder_token(metadata)?;
-        // The chat template already wraps each image with <|vision_start|> ... <|vision_end|>,
-        // so we only expand the single <|image_pad|> placeholder to N pad tokens.
+        // The chat template already wraps each image in <|vision_start|> ... <|vision_end|>, so
+        // only the single <|image_pad|> expands, to N pad tokens.
         Ok(PromptReplacement::repeated_per_item(
             Modality::Image,
             &placeholder_token,
@@ -371,9 +327,6 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         }
     }
 
-    /// Video stamps come from each clip's sampled frames and source rate, as
-    /// the family's reference processor computes them from the frame indices
-    /// and the rate it is given.
     fn prompt_replacements_with_media(
         &self,
         metadata: &ModelMetadata,
@@ -399,20 +352,16 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         }
     }
 
-    /// The family's reference video processor picks `trunc(duration x 2)`
-    /// frames, at least 4 and at most 768, at the nearest frames of an even
-    /// spread; the prompt stamps carry those frames' times.
+    /// The reference video processor picks `trunc(duration x 2)` frames, at least 4 and at
+    /// most 768, at the nearest frames of an even spread; the stamps carry those times.
     fn video_frame_sampling(&self) -> FrameSampling {
         FrameSampling::EvenRounded
     }
 
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
-        // One layout per modality. A video batch carries `patches_per_video`
-        // and `video_grid_thw` and no image tensor at all, so slicing its
-        // patches by `patches_per_image` fails at assembly for every video;
-        // the image batch is the mirror case. The entry declares no legacy
-        // field map: the trait's default reads one, and this override
-        // replaces that default.
+        // A video batch carries `patches_per_video` and `video_grid_thw` and no image tensor, so
+        // slicing by `patches_per_image` fails; this override replaces the trait's default legacy
+        // field map.
         grid_patch_layouts_for(modality)
     }
 
@@ -439,7 +388,6 @@ mod tests {
     const VIDEO_PAD: TokenId = 151656;
     const VISION_START: TokenId = 151652;
     const VISION_END: TokenId = 151653;
-    /// Where the byte-encoding test tokenizer puts plain text.
     const TEXT_BASE: u32 = 1000;
 
     fn stamp(text: &str) -> Vec<TokenId> {
@@ -448,8 +396,6 @@ mod tests {
             .collect()
     }
 
-    /// One temporal group as the reference lays it out: the stamp, the
-    /// opener, the pads, the closer.
     fn group(seconds: &str, pads: usize) -> Vec<TokenId> {
         let mut tokens = stamp(&format!("<{seconds} seconds>"));
         tokens.push(VISION_START);
@@ -483,7 +429,6 @@ mod tests {
                 &test_preprocessed_with_tokens(&[ImageSize::new(448, 448)], &[196]),
             )
             .unwrap();
-        // Only pad tokens — vision_start/vision_end are already in the chat template
         assert_eq!(replacements[0].tokens.len(), 196);
         assert_eq!(replacements[0].tokens[0], 151655); // pad (image_token_id)
         assert_eq!(*replacements[0].tokens.last().unwrap(), 151655); // pad
@@ -537,10 +482,6 @@ mod tests {
         })
     }
 
-    /// Two temporal groups of 80 pads laid out as the reference processor
-    /// expands the bare `<|video_pad|>`: every group stamped and wrapped in its
-    /// own markers, the template's outer pair left in place. Without the
-    /// decoder's timing the stamps assume the 2 fps sampling rate.
     fn assert_two_groups_at_the_assumed_rate(model_type: &str, model_id: &str) {
         let tokenizer = video_tokenizer();
         let config = video_config(model_type);
@@ -574,18 +515,13 @@ mod tests {
 
     #[test]
     fn qwen3_vl_video_splits_temporal_grid() {
-        // Base Qwen3-VL (not the 3.5/3.6 family) takes the same per-frame
-        // layout: the engine's position pass expects one marker pair per
-        // temporal group.
+        // The engine's position pass expects one marker pair per temporal group.
         assert_two_groups_at_the_assumed_rate("qwen3_vl", "Qwen/Qwen3-VL-8B-Instruct");
     }
 
     #[test]
     fn qwen3_vl_video_stamps_follow_the_sampled_frames() {
-        // The decoder's sampling: a 1 s clip at 24 fps sampled at the four
-        // frames the reference picks. The reference stamps each temporal pair
-        // with the mean of its two frames' times: (0 + 8) / 2 / 24 = 0.17 and
-        // (15 + 23) / 2 / 24 = 0.79 seconds.
+        // (0 + 8) / 2 / 24 = 0.17 and (15 + 23) / 2 / 24 = 0.79 seconds.
         let tokenizer = video_tokenizer();
         let config = video_config("qwen3_vl");
         let metadata = ModelMetadata {
@@ -624,10 +560,8 @@ mod tests {
         expected.extend(group("0.8", 80));
         assert_eq!(replacements[0].tokens, expected);
 
-        // A trailing partial group repeats its last frame, as the reference
-        // pads the indices: frames 0, 10, 20 at 10 fps give (0 + 10) / 2 / 10
-        // and (20 + 20) / 2 / 10 seconds; a single group is laid out the same
-        // way, not as a flat pad block.
+        // A trailing partial group repeats its last frame: (0 + 10) / 2 / 10 and (20 + 20) / 2 / 10
+        // seconds.
         let media = [MediaItemInfo {
             video_sampling: Some(VideoSamplingInfo {
                 source_fps: 10.0,
@@ -681,15 +615,9 @@ mod tests {
         };
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("should match qwen3");
-        // Must match qwen3_vl spec, not qwen_vl
         assert_eq!(spec.name(), "qwen3_vl");
     }
 
-    /// The family bounds its images by context, not by count: the spec
-    /// declares the modality without a limit of its own (the ten it carried
-    /// was the first registry's default, never a count of the family's), so
-    /// a deployment knob is the only router-side bound; video stays declared
-    /// (without a count either) and audio stays unsupported.
     #[test]
     fn qwen3_vl_declares_images_without_a_count_of_its_own() {
         use std::collections::HashMap;
@@ -713,8 +641,6 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Image, count)])
                 .unwrap_or_else(|error| panic!("{count} images: {error}"));
         }
-        // A deployment's own cap (the flag, else the environment override)
-        // still binds.
         let capped = HashMap::from([(Modality::Image, 10)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Image, 11)], &capped),
@@ -734,11 +660,6 @@ mod tests {
         ));
     }
 
-    /// The family bounds its video by context, not by count: the spec
-    /// declares the modality without a limit of its own (the one clip it
-    /// carried was a declared default, never a count of the family's), so a
-    /// deployment's `SMG_VIDEO_MAX_COUNT` or the engine's advertised limit is
-    /// the only router-side bound.
     #[test]
     fn qwen3_vl_declares_video_without_a_count_of_its_own() {
         use std::collections::HashMap;
@@ -762,8 +683,6 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Video, count)])
                 .unwrap_or_else(|error| panic!("{count} clips: {error}"));
         }
-        // A deployment's own cap (the environment override, or the engine's
-        // advertised limit the gateway passes in) still binds.
         let capped = HashMap::from([(Modality::Video, 1)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Video, 2)], &capped),
@@ -857,8 +776,6 @@ mod tests {
         assert!(limits.contains_key(&Modality::Video));
     }
 
-    /// The media tokens of an LFM3-VL checkpoint: the pads carry its own
-    /// names, so only the ids of its config find them.
     const LFM3_IMAGE_PAD: u32 = 125_030;
     const LFM3_VIDEO_PAD: u32 = 125_029;
 
@@ -888,7 +805,6 @@ mod tests {
         let tokenizer = lfm3_vl_tokenizer();
         let config = lfm3_vl_config();
         let registry = ModelRegistry::new();
-        // Neither id names the family: the model type alone decides.
         for model_id in ["custom-model", "org/some-vl-2b"] {
             let metadata = ModelMetadata {
                 model_id,
@@ -899,8 +815,6 @@ mod tests {
                 .lookup(&metadata)
                 .expect("should match lfm3_vl alias");
             assert_eq!(spec.name(), "qwen3_vl", "{model_id}");
-            // Image and video are declared as for the family: video because
-            // the config holds a video token id.
             assert_eq!(
                 spec.modality_limits(&metadata).unwrap(),
                 HashMap::from([(Modality::Image, usize::MAX), (Modality::Video, usize::MAX)])
@@ -920,14 +834,9 @@ mod tests {
 
     #[test]
     fn lfm3_vl_video_splits_temporal_grid() {
-        // The model id names no family: the model type takes the layout of
-        // one stamped marker pair per temporal group.
         assert_two_groups_at_the_assumed_rate("lfm3_vl", "custom-model");
     }
 
-    /// The image section of an LFM3-VL processor config: a 200 x 120 picture
-    /// is raised to the smaller size edge (352 x 224, a 22 x 14 grid of
-    /// patches merged two by two) and its pad stands 77 times.
     #[test]
     fn lfm3_vl_image_is_prepared_by_its_own_section() {
         let tokenizer = lfm3_vl_tokenizer();
@@ -979,8 +888,6 @@ mod tests {
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("qwen3 spec");
 
-        // A video batch carries patches_per_video / video_grid_thw and nothing
-        // image-shaped: its patches are sliced by the sizes tensor it has.
         let video = spec.encoder_field_layouts_for(Modality::Video);
         assert_eq!(video.encoder_input, FieldLayout::flat("patches_per_video"));
         for key in [
@@ -1009,7 +916,6 @@ mod tests {
         assert!(!image.model_specific.contains_key("patches_per_video"));
     }
 
-    /// Knows the family's markers but cannot encode plain text.
     struct NoTextTokenizer(TestTokenizer);
 
     impl Tokenizer for NoTextTokenizer {
@@ -1028,8 +934,6 @@ mod tests {
 
     #[test]
     fn unencodable_stamp_text_is_rejected() {
-        // A stamp the tokenizer cannot encode is the request's error, as the
-        // sibling specs report it; a replacement is never built without it.
         let tokenizer = NoTextTokenizer(video_tokenizer());
         let config = video_config("qwen3_vl");
         let metadata = ModelMetadata {

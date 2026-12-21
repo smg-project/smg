@@ -11,11 +11,13 @@ name: Benchmark - Grand Central perf
 # valgrind's cachegrind (`--counters valgrind`): the instructions valgrind ran,
 # under an id of their own (valgrind_instructions_per_decision) that no table
 # reads beside perf stat's. As for the allocation calls, one decision is the
-# difference of two run lengths over the difference of the lengths. The count
-# follows neither the runner nor its load, so it is taken once a side
-# (`--counted-repeats 1`), three at a time beside the plain runs
-# (`--counted-jobs 3`), by the table's own lengths: shorter ones count a
-# warm-up (up to 6 % more a decision at 2,000 and 6,000).
+# difference of two run lengths over the difference of the lengths. Counts are
+# taken once a side (`--counted-repeats 1`), three at a time beside the plain runs
+# (`--counted-jobs 3`), and any cell over an instruction gate or growth bound is
+# confirmed by a second repeat (`--confirm-counted`) so non-overlap across repeats
+# guards against single-run noise without doubling clean run time, by the table's
+# own lengths: shorter ones count a warm-up (up to 6 % more a decision at 2,000
+# and 6,000).
 #
 # The two sides build at once, in two jobs, and the measuring job runs their
 # programs. The speed bar is not read here: its times want a quiet machine, and
@@ -23,21 +25,19 @@ name: Benchmark - Grand Central perf
 #
 # The job reports the summary in its step summary, as a pull-request comment
 # updated in place when the token may write one, and as an artifact. The
-# thresholds are crates/grand_central_perf/gates.toml's.
+# thresholds are crates/grand_central_perf/gates.toml's and growth.toml's.
 #
-# WHAT FAILS: allocation calls per decision over their 1 % gate on any cell at the
-# head's table's pool sizes, or of a cell gone from the head (`--fail-on
-# allocation_calls_per_decision`). The job's last lines and the comment name each
-# such id with its base, its head and the gate. One build's calls differed by at
-# most 0.20 % over every repeat of the 166 runs of 2026-12-11 to 2026-12-13.
+# WHAT FAILS: allocation calls per decision over their 1 % gate on any cell,
+# valgrind instructions per decision over their 1 % gate on steady cells, any
+# gated cell gone from the head (`--fail-on
+# allocation_calls_per_decision,valgrind_instructions_per_decision`), and any cell
+# over its 512/64 cross-size growth bound in `growth.toml` (outside its issue-tagged
+# allowlist).
 #
-# WHAT DOES NOT FAIL: instructions, the anonymous resident set and the time. They
-# are reported, and the summary marks the instructions and the memory over their
-# gates. Instructions can gate once valgrind's count of one build stays under half
-# its 1 % gate between runs. It does not yet: in those runs' results.json files,
-# one base commit measured in two runs or more differed by at most 0.28 % on ten
-# cells, and by up to 22 % on `eviction`, `ticket`, `scheduler-pass`,
-# `rate-limit-refused` and the `turn-` cells.
+# WHAT DOES NOT FAIL: valgrind instructions on the 9 unsteady clock and queue cells
+# (`eviction`, `ticket`, `scheduler-pass`, `rate-limit-refused` and the `turn-`
+# cells, excluded in `gates.toml`), the anonymous resident set and the time. They
+# are reported and never fail the run.
 #
 # A run that did not measure fails, and its last lines say that it is no verdict.
 # A mirror or a timeout fails the measuring job. A failed build fails its own job
@@ -76,9 +76,15 @@ permissions:
   contents: read
 
 jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+
   build:
     name: Build the ${{ matrix.side }}'s bench programs
-    if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -139,8 +145,11 @@ jobs:
   measure:
     name: Grand Central perf
     needs: build
+    # The default, success(), reads every job above this one, the verdict's too, and that one
+    # is skipped on a dispatch. What this job needs is the two builds.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 70
     permissions:
       contents: read
       pull-requests: write
@@ -183,21 +192,21 @@ jobs:
       # verdict, the run's 1, fails the job in the last step, after the comment.
       - name: Measure base against head
         id: measure
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           set +e
           : > "$RUNNER_TEMP/no-bars.toml"
           "$RUNNER_TEMP/sides/head/grand-central-perf" run \
             --base "$RUNNER_TEMP/sides/base" --head "$RUNNER_TEMP/sides/head" --out "$OUT" \
-            --counters valgrind --counted-repeats 1 --counted-jobs 3 \
-            --fail-on allocation_calls_per_decision \
+            --counters valgrind --counted-repeats 1 --counted-jobs 3 --confirm-counted \
+            --fail-on allocation_calls_per_decision,valgrind_instructions_per_decision \
             --bars "$RUNNER_TEMP/no-bars.toml" 2>&1 | tee grand-central-perf.log
           rc=${PIPESTATUS[0]}
           echo "gate_rc=$rc" >> "$GITHUB_OUTPUT"
           {
             echo "Base: ${{ steps.base.outputs.desc }}; head: ${{ github.sha }}; exit code $rc."
             echo
-            cat "$OUT/failures.md" "$OUT/summary.md" "$OUT/numbers.md" "$OUT/gate.md" 2>/dev/null
+            cat "$OUT/failures.md" "$OUT/summary.md" "$OUT/scaling.md" "$OUT/numbers.md" "$OUT/gate.md" 2>/dev/null
           } >> "$GITHUB_STEP_SUMMARY"
           # A failed run: the harness's own 2 (a cell that carries a warning, a program that
           # failed), a crash with no pages written, a signal's 137/143.
@@ -229,11 +238,32 @@ jobs:
             if ('${{ steps.measure.outcome }}' !== 'success' || read('summary.md') === '') {
               body = `${title}The run on ${sha} failed (exit ${rc || 'none'}): no numbers for this commit, and no verdict. ${log}\n`;
             } else {
-              const head = `${title}Base: ${{ steps.base.outputs.desc }}; head: ${sha}; instructions counted once a side under valgrind, the rest medians of 3 interleaved repeats a side. [Run](${run})\n\n${read('failures.md')}\n${read('summary.md')}`;
-              // A comment holds 65,536 characters: the full tables go in where they fit, and
-              // the verdict of every id stays in the run's summary and its artifact.
+              const max = 60000;
+              const intro = `${title}Base: ${{ steps.base.outputs.desc }}; head: ${sha}; instructions counted once a side under valgrind (failing cells confirmed by a second), the rest medians of 3 interleaved repeats a side. [Run](${run})\n\n`;
+              const failures = read('failures.md');
+              const summary = read('summary.md');
+              // A comment holds 65,536 characters: include full tables where they fit, then
+              // drop numbers.md, summary.md, and excess failure lines so updates never exceed the limit.
               const numbers = `\n<details><summary>every metric, cell by cell</summary>\n\n${read('numbers.md')}\n</details>\n`;
-              body = head.length + numbers.length < 60000 ? head + numbers : head;
+              const head = `${intro}${failures}\n${summary}`;
+              if (head.length + numbers.length <= max) {
+                body = head + numbers;
+              } else if (head.length <= max) {
+                body = head;
+              } else {
+                const note = `\n\n_Output truncated to fit the comment limit; full pages are in the [Run](${run}) summary and artifact._\n`;
+                const failOnly = `${intro}${failures}`;
+                if (failOnly.length + note.length <= max) {
+                  body = failOnly + note;
+                } else {
+                  const first = (failures.split('\n')[0] || `Exit code ${rc}.`).slice(0, 500);
+                  const budget = Math.max(0, max - intro.length - first.length - note.length);
+                  const rest = failures.slice(first.length, first.length + budget);
+                  const cut = rest.lastIndexOf('\n');
+                  const kept = cut > 0 ? rest.slice(0, cut) : '';
+                  body = `${intro}${first}${kept}${note}`.slice(0, max);
+                }
+              }
             }
             const comments = await github.paginate(github.rest.issues.listComments, { ...context.repo, issue_number: context.issue.number, per_page: 100 });
             const mine = comments.find(c => c.user && c.user.type === 'Bot' && c.body && c.body.startsWith(marker));
@@ -252,7 +282,9 @@ jobs:
             grand-central-perf.log
             grand-central-perf/cells.json
             grand-central-perf/results.json
+            grand-central-perf/results.txt
             grand-central-perf/summary.md
+            grand-central-perf/scaling.md
             grand-central-perf/numbers.md
             grand-central-perf/gate.md
             grand-central-perf/failures.md
@@ -271,7 +303,7 @@ jobs:
           case "${{ steps.measure.outputs.gate_rc }}" in
             0) ;;
             1)
-              echo "::error::a value the job fails on is over its gate or gone from the head: the lines above name each id, its base, its head and its gate"
+              echo "::error::a gated metric or growth bound failed: the lines above name each failing id or cell"
               exit 1 ;;
             *)
               echo "::error::the run's exit code was not recorded: this is no verdict on the pull request's cost"

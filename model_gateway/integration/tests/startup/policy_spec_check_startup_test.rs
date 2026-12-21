@@ -1,8 +1,3 @@
-//! `--check-policy-spec` checks the file as startup would and starts nothing.
-//! Success prints a pass line, the stages and built-in picker settings to stdout and exits 0.
-//! A refusal prints the startup error to stderr and exits 1. A parser error exits 2.
-//! Warnings from the check go to stderr as `WARNING:` rows and leave the exit code unchanged.
-
 use std::{
     io::{self, Write},
     net::TcpListener,
@@ -12,14 +7,11 @@ use std::{
 use smg_grand_central::document::PolicySpec;
 
 const ROUND_ROBIN_ROW: &str = r#"- "round_robin": filter=["healthy", "not-overloaded", "not-tried"] score=[] pick="round-robin""#;
+const MISSING_LIMIT: &str = "WARNING: Grand Central: bindings[0] requests overload handling for \
+                             single workers but states no load limit. Set load_limits.single in \
+                             an admission attached to the binding\n";
 
-/// A spec with a hold: an admission under `enforce`. A gateway takes it,
-/// but for one whose priority scheduler is on. It caps every tenant at
-/// 200, the highest value of the priority table: a spec that states a load
-/// limit and no cap earns a start's warning of the values nobody can claim.
 const HOLDING: &str = r#"apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 tenants:
   "*": { max_priority: 200 }
 profiles:
@@ -48,12 +40,10 @@ bindings:
     admission: batch
 "#;
 
-/// A spec that a start's engine warns of twice where it takes it. Its
-/// first binding reads no source of a routing key for its hash ring, and
-/// matches by a request's estimated uncached tokens under the view's
-/// default depth.
 const WARNED: &str = r#"apiVersion: smg.policy/v1
 generation: 1
+view:
+  max_block_hashes: 256
 profiles:
   ring:
     filter: [healthy]
@@ -69,7 +59,6 @@ bindings:
     profile: rest
 "#;
 
-/// The binary's whole answer to `args`.
 fn run(args: &[&str]) -> io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_smg-test-gateway"))
         .args(args)
@@ -80,15 +69,12 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// A file named `.yaml` that holds `words`.
 fn file_of(words: &str) -> io::Result<tempfile::NamedTempFile> {
     let mut file = tempfile::Builder::new().suffix(".yaml").tempfile()?;
     file.write_all(words.as_bytes())?;
     Ok(file)
 }
 
-/// The start's line for one worker and the spec at `path`, with `more`
-/// behind it.
 fn line<'a>(path: &'a str, more: &[&'a str]) -> Vec<&'a str> {
     let mut line = vec![
         "launch",
@@ -103,8 +89,7 @@ fn line<'a>(path: &'a str, more: &[&'a str]) -> Vec<&'a str> {
     line
 }
 
-/// A port that the test holds, with its number as a flag's value: a start
-/// of a line that names it cannot bind it.
+/// A start of a line that names this held port cannot bind it, so it ends at the bind.
 fn held_port() -> io::Result<(TcpListener, String)> {
     let held = TcpListener::bind("127.0.0.1:0")?;
     let port = held.local_addr()?.port();
@@ -122,7 +107,6 @@ fn rows_behind_the_pass<'a>(stdout: &'a str, path: &str) -> Vec<&'a str> {
     lines.collect()
 }
 
-/// Whether `stderr` is one `Error:` line that holds `Grand Central:`.
 fn is_the_starts_refusal(stderr: &str) -> bool {
     let one_line = stderr
         .strip_suffix('\n')
@@ -135,9 +119,11 @@ fn a_passing_check_lists_stages_by_profile_and_exits_zero() {
     const BEST: &str = r#"- "default": filter=["healthy", "not-overloaded", "not-tried"] score=["least-load"] pick="best""#;
     let preset = PolicySpec::preset("round_robin").expect("a preset");
     let preset = serde_yaml::to_string(&preset).expect("the preset as YAML");
-    // The port is held: a start of this line could not bind it.
     let (_held, port) = held_port().expect("a held port");
-    for (words, row) in [(preset.as_str(), ROUND_ROBIN_ROW), (HOLDING, BEST)] {
+    for (words, row, warnings) in [
+        (preset.as_str(), ROUND_ROBIN_ROW, MISSING_LIMIT),
+        (HOLDING, BEST, ""),
+    ] {
         let file = file_of(words).expect("a spec file");
         let path = file.path().to_str().expect("a UTF-8 path");
         let more = [
@@ -149,7 +135,7 @@ fn a_passing_check_lists_stages_by_profile_and_exits_zero() {
         ];
         let answer = run(&line(path, &more)).expect("the binary runs");
         assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
-        assert_eq!(text(&answer.stderr), "");
+        assert_eq!(text(&answer.stderr), warnings);
         let said = text(&answer.stdout);
         assert_eq!(rows_behind_the_pass(&said, path), [row]);
     }
@@ -246,8 +232,6 @@ fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
     let preset = serde_yaml::to_string(&preset).expect("the preset as YAML");
     let file = file_of(&preset).expect("a spec file");
     let path = file.path().to_str().expect("a UTF-8 path");
-    // Both ports are held: a start of this line logs its warnings, then
-    // ends at a bind.
     let (_held, port) = held_port().expect("a held port");
     let (_held_too, metrics) = held_port().expect("a held port");
     // A gateway of many routers serves pairs and encode requests too, and
@@ -264,22 +248,26 @@ fn a_spec_that_leaves_requests_out_passes_with_the_starts_warning_on_stderr() {
         rows_behind_the_pass(&text(&checked.stdout), path),
         [ROUND_ROBIN_ROW]
     );
-    // One row in the shape of the command line's own warnings: no clock,
-    // no level and no source file stand in it.
-    let row = "WARNING: Grand Central: the policy spec in force binds no plan for the requests \
+    let plans = "WARNING: Grand Central: the policy spec in force binds no plan for the requests \
                that need these plans: pd-pair, epd. Each such request is answered 501 \
                no_policy_plan_for_model\n";
-    assert_eq!(text(&checked.stderr), row, "a start logged: {logged}");
-    // A start of the same line logs the same words, and ends at its bind.
+    let warnings = [plans, MISSING_LIMIT];
+    assert_eq!(
+        text(&checked.stderr),
+        warnings.concat(),
+        "a start logged: {logged}"
+    );
     assert_eq!(started.status.code(), Some(1), "{logged}");
-    let words = row.trim_start_matches("WARNING: ").trim_end();
-    assert!(logged.lines().any(|row| row.ends_with(words)), "{logged}");
+    for warning in warnings {
+        let words = warning.trim_start_matches("WARNING: ").trim_end();
+        assert_eq!(
+            logged.lines().filter(|row| row.ends_with(words)).count(),
+            1,
+            "{logged}"
+        );
+    }
 }
 
-/// A start's engine warns of a spec where it takes it: of an estimate read
-/// at the view's default depth, and of a hash ring that no request can key.
-/// The check starts no engine, and says the same two warnings behind its
-/// pass, each one `WARNING:` row. A start of the same line logs each once.
 #[test]
 fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
     const OF_DEPTH: &str = "a binding's match or an admission's load limit reads a request's \
@@ -287,8 +275,6 @@ fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
     const OF_RING: &str = "a binding reads no source of a routing key";
     let file = file_of(WARNED).expect("a spec file");
     let path = file.path().to_str().expect("a UTF-8 path");
-    // Both ports are held: a start of this line logs its warnings, then
-    // ends at a bind.
     let (_held, port) = held_port().expect("a held port");
     let (_held_too, metrics) = held_port().expect("a held port");
     let mut start = line(path, &["--prometheus-port", &metrics]);
@@ -325,7 +311,6 @@ fn a_spec_that_the_engine_warns_of_passes_with_its_warnings_on_stderr() {
         "{said}"
     );
     assert!(of_ring.ends_with("generation=1 bindings=0"), "{said}");
-    // A start of the same line logs each once, and ends at its bind.
     assert_eq!(started.status.code(), Some(1), "{logged}");
     for words in [OF_DEPTH, OF_RING] {
         let times = logged.lines().filter(|row| row.contains(words)).count();
@@ -339,13 +324,8 @@ fn a_spec_that_a_start_would_refuse_is_the_starts_own_error_line_and_exit_one() 
     let holding = holding.path().to_str().expect("a UTF-8 path");
     let no_spec = file_of("not: [a spec\n").expect("a file");
     let no_spec = no_spec.path().to_str().expect("a UTF-8 path");
-    // The port is held here too. A start that took one of these lines would
-    // end at its bind, on another line: the case would fail, and not wait
-    // on a gateway that serves.
     let (_held, port) = held_port().expect("a held port");
     let listener = ["--host", "127.0.0.1", "--port", port.as_str()];
-    // The file that does not read, the hold beside the gateway's own
-    // scheduler, and the spec beside the option off.
     let mut scheduler = listener.to_vec();
     scheduler.push("--priority-scheduler-enabled");
     let mut off = vec!["launch", "--policy-spec", holding];
@@ -358,7 +338,6 @@ fn a_spec_that_a_start_would_refuse_is_the_starts_own_error_line_and_exit_one() 
         assert_eq!(checked.status.code(), Some(1), "{check:?}: {said}");
         assert_eq!(text(&checked.stdout), "", "{check:?}");
         assert!(is_the_starts_refusal(&said), "{check:?}: {said}");
-        // A start of the same line ends on the same line.
         let started = run(&start).expect("the binary runs");
         assert_eq!(started.status.code(), Some(1), "{start:?}");
         let ended = text(&started.stderr);
@@ -368,8 +347,6 @@ fn a_spec_that_a_start_would_refuse_is_the_starts_own_error_line_and_exit_one() 
 
 #[test]
 fn the_parser_refuses_the_switch_with_no_file_and_beside_the_print() {
-    // The parser knows the switch: it names the flag that the switch needs,
-    // and not an argument it did not expect.
     let alone = run(&["launch", "--check-policy-spec"]).expect("the binary runs");
     assert_eq!(alone.status.code(), Some(2));
     assert_eq!(text(&alone.stdout), "");

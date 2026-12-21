@@ -1,25 +1,12 @@
-//! The profile places the first request for an `x-talk` key. Later requests follow
-//! the pin on each side. The sessions rule keeps those picks from the profile.
-//!
-//! Where a load limit reads sends, admissions record kept picks separately by role
-//! at dispatch. Without a time limit, the limit subtracts ended sends from both
-//! the profile's count and the admissions' own count.
-//!
-//! With unchanged settings, the admissions' own count shares rows from the first
-//! takeover and retains the record of ended sends. It also keeps the earliest
-//! lease generation whose ends it accepts. When the report delay changes here,
-//! the final takeover replaces the first copy with a fresh one.
-//!
-//! Without a time limit, a fresh or copied count of kept sends treats held sends
-//! as ended. It accepts ends only for leases issued in the new generation or later.
-
 use super::*;
 use crate::engine::in_process::task::tests::publish_reports;
 
 fn keeping() -> PolicySpec {
     let mut document = admitting(stock("round_robin"), 1, sends_alone(100));
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }
@@ -34,7 +21,6 @@ fn talked<'a>(engine: &'static InProcess, members: &'a PublishedList) -> Placeme
     placement
 }
 
-/// The profile never saw the kept send, so its end must leave the profile's ended sends alone.
 #[test]
 fn an_end_of_a_pick_kept_from_its_profile_leaves_its_load_limit_by_the_own_count() {
     let engine = hosted(&keeping());
@@ -88,11 +74,12 @@ fn a_load_limit_reads_the_kept_sends_in_flight_past_a_rows_far_bound() {
     drop(first);
 }
 
-/// A stage in [`counting`] reads sends, so the profile can specify a report delay.
 fn keeping_under(number: u64, delay_ms: Option<u32>) -> PolicySpec {
     let mut document = counting(number, None, delay_ms);
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }
@@ -107,7 +94,6 @@ fn own_at(spec: &AppliedSpec, at: usize) -> u32 {
     admitted.expect("an admission is on").untold_sent(0, &row)
 }
 
-/// The old engine receives the worker's first kept send between the two takeovers.
 /// Return the new engine's own count just before and just after `succeed_again`.
 fn told_while_a_push_works(delay_ms: Option<u32>) -> (u32, u32) {
     let engine = hosted(&keeping_under(1, None));
@@ -158,8 +144,6 @@ fn a_pick_told_ahead_of_a_pushs_first_take_over_is_counted_once_behind_its_last_
     }
 }
 
-/// A worker can leave between decision and dispatch. The final membership check
-/// must follow the second copy because that copy can restore the departed worker's row.
 #[test]
 fn an_own_counts_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_step() {
     let engine = hosted(&keeping_under(1, None));
@@ -192,7 +176,9 @@ fn an_own_counts_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_
 
 fn kept_by(mut document: PolicySpec) -> PolicySpec {
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     document
 }
@@ -201,7 +187,6 @@ fn keeping_with(number: u64, load_limits: Value) -> PolicySpec {
     kept_by(admitting(stock("round_robin"), number, load_limits))
 }
 
-/// Under a time limit both counts ignore request ends. Between reports, sends count to expiry.
 #[test]
 fn a_kept_pick_under_a_time_limit_counts_to_its_limit() {
     let engine = hosted(&kept_by(counting(1, Some(60_000), None)));
@@ -282,8 +267,6 @@ fn a_push_under_another_report_delay_reads_a_kept_pick_in_flight_as_ended() {
     drop(first);
 }
 
-/// The old count retains the ended send until the worker's next report. The copy
-/// counts it again because the new time limit makes request ends irrelevant.
 #[test]
 fn a_push_that_sets_a_time_limit_leaves_the_kept_sends_as_they_stand() {
     let engine = hosted(&keeping_under(1, None));
@@ -316,7 +299,6 @@ fn a_push_that_sets_a_time_limit_leaves_the_kept_sends_as_they_stand() {
     drop(first);
 }
 
-/// Without admission, no row recorded the kept send. Its end cannot remove a later kept send.
 #[test]
 fn a_kept_pick_sent_under_a_spec_with_no_admission_takes_nothing_at_its_end() {
     let mut plain = kept_by(stock("round_robin"));
@@ -347,7 +329,6 @@ fn a_kept_pick_sent_under_a_spec_with_no_admission_takes_nothing_at_its_end() {
     drop(first);
 }
 
-/// With matching settings, both engines see a new row even after the final takeover.
 #[test]
 fn a_kept_pick_told_to_the_engine_before_a_push_counts_under_the_next_one() {
     let engine = hosted(&keeping_with(1, sends_alone(100)));
@@ -389,7 +370,13 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = kept_by(admitting(presets, number, load_limits));
-    document.view.max_report_age_ms = Some(15_000);
+    if !decode_sends {
+        document
+            .admissions
+            .get_mut("batch")
+            .expect("admission")
+            .scheduler = None;
+    }
     document
 }
 
@@ -413,7 +400,6 @@ fn with_decode_report(engine: &InProcess) -> (Sides, [PublishedList; 2]) {
     (sides, published)
 }
 
-/// Places both sides of `talk-1` without dispatching either.
 fn talk_paired<'a>(
     engine: &'static InProcess,
     published: &'a [PublishedList; 2],
@@ -437,7 +423,6 @@ fn talked_pair<'a>(
     pair
 }
 
-/// Kept sends held for the first worker on each side, in [`Sides`] order.
 fn own_of_sides(engine: &InProcess, sides: &Sides) -> [u32; 2] {
     let document = engine.document.load_full();
     let admitted = document.spec.engine().admitted();
@@ -489,8 +474,6 @@ fn a_kept_side_of_a_pair_leaves_its_own_pools_load_limit_at_its_own_end() {
     drop(first);
 }
 
-/// A host may list one worker on both sides. Each kept send and end updates
-/// only the admission count for its role.
 #[test]
 fn a_kept_decodes_end_leaves_the_prefills_count_of_a_worker_on_both_sides() {
     let engine = hosted(&keeping_pairs(1, true));
@@ -519,7 +502,6 @@ fn a_kept_decodes_end_leaves_the_prefills_count_of_a_worker_on_both_sides() {
     drop(first);
 }
 
-/// Issuing a kept decode with its prefill records no decode send until dispatch.
 #[test]
 fn a_kept_decode_released_in_the_place_of_its_send_ends_nothing() {
     let engine = hosted(&keeping_pairs(1, true));
@@ -545,8 +527,6 @@ fn a_kept_decode_released_in_the_place_of_its_send_ends_nothing() {
     drop(first);
 }
 
-/// A kept decode decided before the limit starts reading sends but dispatched afterward
-/// enters the new count as ended. The first pair's decode still counts through its profile.
 #[test]
 fn a_kept_decode_decided_ahead_of_its_pools_first_load_limit_of_sends_reads_as_nothing() {
     let engine = hosted(&keeping_pairs(1, false));
@@ -604,8 +584,6 @@ fn a_kept_decode_born_ended_stays_ended_across_the_next_push() {
     drop(first);
 }
 
-/// When the decode limit reads only reports, no admission row records the kept send.
-/// Its end cannot remove a later kept send from the same worker's new row.
 #[test]
 fn a_kept_decode_sent_ahead_of_its_pools_first_load_limit_of_sends_takes_nothing_at_its_end() {
     let engine = hosted(&keeping_pairs(1, false));

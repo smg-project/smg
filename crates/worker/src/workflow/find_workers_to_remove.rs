@@ -1,5 +1,3 @@
-//! Step to find workers to remove based on URL.
-
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -17,32 +15,16 @@ use crate::identity::{
     endpoint::Endpoint,
 };
 
-/// Request structure for worker removal.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkerRemovalRequest {
     pub url: String,
-    /// Revision guards keyed by registry worker id, as observed when the
-    /// removal was decided.
-    ///
-    /// A DP-aware URL expands into one worker per rank, each with its own
-    /// independent revision, and `find_workers_by_url` returns the
-    /// whole group for a base URL. A single revision therefore cannot guard
-    /// the group: it would retain only the ranks that happen to share it and
-    /// silently leave the rest registered against a Pod that is already gone.
-    ///
-    /// A worker missing from the map is a different incarnation than the one
-    /// observed, so it is left alone. An id mapped to `None` is removed at
-    /// whatever revision it holds: a `DELETE` names the id, and a worker
-    /// rebuilt under it since (a `PATCH`, a `PUT`, a label refresh) is the
-    /// one the `DELETE` named. `None` for the map removes every match
-    /// unguarded.
+    /// Revision guards by registry worker id; a worker missing from the map is left alone, an id
+    /// mapped to `None` is removed at any revision, and a `None` map removes every match.
     pub expected_revisions: Option<HashMap<String, Option<u64>>>,
 }
 
-/// Step to find workers to remove based on URL.
-///
-/// Uses registered URLs and DP base URLs, independent of the host's
-/// current DP setting. Backends need not be reachable during removal.
+/// Selects the registered workers at the removal's URL or under it as their DP base URL, keeping
+/// only those the revision pins allow.
 pub struct FindWorkersToRemoveStep;
 
 #[async_trait]
@@ -57,10 +39,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
         let mut workers_to_remove = find_workers_by_url(registry, &request.url);
 
         if let Some(expected_revisions) = &mut request.expected_revisions {
-            // The DELETE may have named a pending ZMQ registration whose
-            // handshake exposed its ranks before this job ran. Translate
-            // that pin to its children only, so drain and removal use their
-            // ordinary per-rank guards.
+            // A DELETE may name a pending ZMQ registration whose handshake already exposed its
+            // ranks; translate that pin to its children only.
             for worker in &workers_to_remove {
                 let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() else {
                     continue;
@@ -78,11 +58,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
                     }
                 }
             }
-            // Pin each worker to its own revision. An id absent from the map
-            // was registered after the snapshot; a revision that moved was
-            // replaced since. Either way that worker is skipped and the next
-            // reconcile pass re-evaluates it, while its siblings still drain.
-            // An id pinned at no revision is removed as it stands.
+            // An id absent from the map or a moved revision means a different worker, skipped until
+            // the next reconcile pass.
             workers_to_remove.retain(|worker| {
                 registry
                     .get_id_by_url(worker.url())
@@ -113,7 +90,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for FindWorkers
             Endpoint::redacted_str(&request.url)
         );
 
-        // The workers, their URLs and their models for the steps after this one.
         context.data.keep_only(workers_to_remove);
 
         Ok(StepResult::Success)

@@ -1,10 +1,3 @@
-//! The load monitor under a serve: its counts on the admin page, the overload
-//! thresholds a start states, a document that switches the default off, the
-//! overload word a regime stream tells of a worker the monitor judges, and
-//! that worker's report and health in the operators' snapshot. Beside them,
-//! the prober's count on that page, with a binding's shadow series, and an
-//! admission's load limits, which read each report the monitor publishes.
-
 use std::{
     io::Write,
     net::SocketAddr,
@@ -29,10 +22,11 @@ use smg_grand_central::{
             RequestFacts, SnapshotRequest,
         },
     },
-    store::{MemoryStore, Overload, Registrant, WorkerFacts},
+    store::{MemoryStore, Overload, Registrant, Signals, WorkerFacts},
     worker_host::{Members, Objects},
 };
-use smg_worker::health::overload::OverloadThresholds;
+use smg_grpc_client::{vllm_proto, VllmEngineClient};
+use smg_worker::{health::overload::OverloadThresholds, runtime::StallReason};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -43,27 +37,22 @@ use tonic::{codegen::tokio_stream::wrappers::ReceiverStream, Code, Streaming};
 
 use crate::{
     config,
-    engines::polled_engine,
-    net::{http_get, loopback},
+    engines::{mock_engine, polled_engine},
+    net::{http_get, http_post, loopback},
     ready, stating,
 };
 
-/// A metrics body of the first gauge family: three requests running, five
-/// waiting, three quarters of the KV cache in use.
 const METRICS_TEXT: &str = "# HELP vllm:num_requests_running Requests running.\n\
                             vllm:num_requests_running{model_name=\"m\"} 3\n\
                             vllm:num_requests_waiting{model_name=\"m\"} 5\n\
                             vllm:kv_cache_usage_perc{model_name=\"m\"} 0.75\n";
 
-/// An HTTP server answering `/metrics` with `body`, served until the
-/// returned sender drops. Returns its base URL.
 async fn metrics_server(
     body: &'static str,
 ) -> Result<(String, oneshot::Sender<()>), std::io::Error> {
     gauges_server(move || body.to_owned()).await
 }
 
-/// [`metrics_server`] whose body is what `page` answers at each read.
 async fn gauges_server(
     page: impl Fn() -> String + Clone + Send + Sync + 'static,
 ) -> Result<(String, oneshot::Sender<()>), std::io::Error> {
@@ -87,8 +76,6 @@ async fn gauges_server(
     Ok((format!("http://{addr}"), stop))
 }
 
-/// A ready worker at `key` on `wires`, of the first gauge family's engine
-/// kind, with the queue bound `waiting` where the row states one.
 fn ready_row(
     holder: &Objects<Members>,
     store: &MemoryStore,
@@ -114,7 +101,6 @@ fn ready_row(
     ready(holder, store, stated)
 }
 
-/// The value of the controller's series `name` on a metrics `page`.
 fn series(page: &str, name: &str) -> Option<u64> {
     let line = format!("smg_grand_central_{name} ");
     let value = page.lines().find_map(|read| read.strip_prefix(&line))?;
@@ -151,7 +137,6 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
         let _ = stopped.await;
     });
     let probe = async {
-        // Both reports are published, and the page has counted them.
         let started = Instant::now();
         let page = loop {
             let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
@@ -182,8 +167,6 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
             Some(0),
             "{page}"
         );
-        // The read worker stays over its bound: its verdict moved once,
-        // however many reports followed.
         assert_eq!(series(&page, "overload_flips_total"), Some(1), "{page}");
         let gauges = loads.borrow().report(&read).and_then(|(report, _)| {
             let rank = report.loads.first()?;
@@ -196,15 +179,9 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
     served.expect("a clean stop");
 }
 
-/// The serve joins its prober's count into the admin page. A row with no
-/// verdict yet is probed at once while the replica leads, and the page
-/// then shows the worker crate's series of health checks, under that
-/// crate's own name. A spec whose binding names a shadow has the
-/// binding's shadow series on the same page, at zero before any decision.
 #[tokio::test]
 async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
     const PATIENCE: Duration = Duration::from_secs(30);
-    /// The series of a regular worker's probes, up to its result.
     const PROBED: &str = "smg_worker_health_checks_total{worker_type=\"regular\",result=";
     const SHADOW: &str =
         "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"} 0\n";
@@ -224,7 +201,6 @@ async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
     document.generation = 1;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     store.apply(spec).expect("above the unbound start");
-    // A row with no connect signal behind its write: no verdict stands.
     let key = format!("http://{addr}");
     let pending = WorkerFacts {
         key: key.clone(),
@@ -247,7 +223,6 @@ async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
         let page = loop {
             let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
             assert_eq!(status, 200);
-            // Either result of the probe counts: the page shows the count.
             let probes = page.lines().filter_map(|line| {
                 let (_, count) = line.strip_prefix(PROBED)?.split_once("} ")?;
                 count.trim().parse::<u64>().ok()
@@ -338,14 +313,10 @@ async fn a_start_states_the_overload_thresholds_a_worker_with_none_is_judged_by(
                     .expect("the metrics page");
                 assert_eq!(status, 200);
                 let reported = loads.borrow().report(worker).is_some();
-                // Two reads of the worker's page are counted: the first
-                // one's report is judged by then.
                 let read_twice =
                     series(&page, "load_scrapes_total").is_some_and(|count| count >= 2);
-                // A verdict that stands has moved an odd number of times:
-                // once, and twice more where a read of the worker's page
-                // failed between two good ones. The failed read lifts the
-                // verdict and the next good one sets it again.
+                // A verdict that stands has moved an odd number of times: a failed read lifts it
+                // and the next good read sets it again.
                 let stands =
                     series(&page, "overload_flips_total").is_some_and(|flips| flips % 2 == 1);
                 if reported && read_twice && (stands || !vetoed) {
@@ -368,7 +339,6 @@ async fn a_start_states_the_overload_thresholds_a_worker_with_none_is_judged_by(
                 "the report states the page's gauges: {stated:?}"
             );
             if !vetoed {
-                // No failed read moves a verdict that never stood.
                 assert_eq!(
                     series(&page, "overload_flips_total"),
                     Some(0),
@@ -382,22 +352,12 @@ async fn a_start_states_the_overload_thresholds_a_worker_with_none_is_judged_by(
     }
 }
 
-/// A standalone controller reads the policy spec's overload switch at each
-/// document that takes force. One worker's page reads 5 queued requests,
-/// and its row states no threshold. A controller started with a count of 4
-/// vetoes it under a spec file whose binding leaves the switch on. The file
-/// is written again with the switch off while the controller runs: the
-/// verdict leaves when the file's watch applies the document, and no later
-/// read of the worker's page sets it again. Written again with the switch
-/// on, the verdict returns at the next report.
 #[tokio::test]
 async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_verdict() {
     use smg_grand_central::document::API_VERSION;
 
     const PATIENCE: Duration = Duration::from_secs(30);
 
-    /// The admin page's two counts once `holds` says so of them: the reads
-    /// of the worker's page, and the overload verdicts that moved.
     async fn counts(admin: SocketAddr, what: &str, holds: impl Fn(u64, u64) -> bool) -> (u64, u64) {
         let started = Instant::now();
         loop {
@@ -420,8 +380,6 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
     let (worker, _worker) = metrics_server(METRICS_TEXT)
         .await
         .expect("a metrics server");
-    // The controller's source is a file: each document enters through its
-    // door, as an operator's does.
     let switched = |enabled: bool| {
         format!(
             "apiVersion: {API_VERSION}\nprofiles:\n  p:\n    filter: [not-overloaded]\n    pick: random\nbindings:\n  - profile: p\n    overload:\n      enabled: {enabled}\n"
@@ -450,17 +408,12 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
         let _ = stopped.await;
     });
     let probe = async {
-        // A verdict that stands has moved an odd number of times, and one
-        // that is off an even number: a failed read of the worker's page
-        // lifts a verdict and the next good one sets it again.
         let stands = |_: u64, flips: u64| flips % 2 == 1;
         let (_, stood) = counts(admin, "the start's count vetoes the worker", stands).await;
         std::fs::write(file.path(), switched(false)).expect("the file is written again");
         let off = |_: u64, flips: u64| flips.is_multiple_of(2);
         let (read, lifted) = counts(admin, "the switch off lifts the verdict", off).await;
         assert!(lifted > stood, "the verdict moved: {stood} then {lifted}");
-        // Two more reads of the worker's page: the object states no
-        // threshold, so no report sets a verdict.
         let twice = |scrapes: u64, _: u64| scrapes >= read + 2;
         let (_, still) = counts(admin, "two more reads of the worker's page", twice).await;
         assert_eq!(still, lifted, "no read of the page set a verdict");
@@ -473,13 +426,6 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
     served.expect("a clean stop");
 }
 
-/// A served controller tells the overload word of a worker its load monitor
-/// judges, over the wire. One worker's page reads 5 queued requests, and
-/// the start vetoes a worker at 4. A regime stream on the control listener
-/// names the worker's model and a model no worker serves: each tick is a
-/// frame of each, by model. The worker is counted from the first frame,
-/// and once the monitor has judged its report the frame reads saturated
-/// with the report's queue. The stop ends the stream in its own words.
 #[tokio::test]
 async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_judges() {
     const PATIENCE: Duration = Duration::from_secs(30);
@@ -589,16 +535,6 @@ async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_jud
     served.expect("a clean stop");
 }
 
-/// A served controller tells a worker's load report and its health in the
-/// operators' snapshot, over the wire. One worker's page reads 5 queued
-/// requests, and the start vetoes a worker at 4. The health slice reads
-/// the worker ready from the first answer, under its worker row's id.
-///
-/// Once the monitor has judged the report and published it, the health
-/// reads overloaded too and the loads slice holds the worker's sample with
-/// the report's queue. The monitor sets its verdict ahead of the
-/// publication. An answer between the two reads overloaded with no sample,
-/// and the case asks again inside the same patience.
 #[tokio::test]
 async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
     const PATIENCE: Duration = Duration::from_secs(30);
@@ -656,10 +592,8 @@ async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
             };
             assert_eq!(health.worker_id, row.id, "{answer:?}");
             if health.health == healthy | overloaded {
-                // The monitor sets the verdict ahead of publishing the
-                // report, and a take reads the reports ahead of the
-                // health: an answer across that instant holds no sample
-                // yet, and the next one is asked.
+                // The monitor sets the verdict before it publishes the report, and a take reads
+                // reports before health, so an answer in between has no sample yet; ask again.
                 if let [sample] = answer.loads.as_slice() {
                     let load = sample.load.as_ref().expect("the report's row");
                     assert_eq!((sample.worker_id, load.queued), (row.id, 5), "{answer:?}");
@@ -681,8 +615,6 @@ async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
     served.expect("a clean stop");
 }
 
-/// One frame of band zero for the model `m` on a gateway's decide stream:
-/// whether its answer is a pick.
 async fn placed(
     requests: &mpsc::Sender<DecideRequest>,
     answers: &mut Streaming<DecideAnswer>,
@@ -708,8 +640,6 @@ async fn placed(
     Ok(matches!(answer.outcome, Some(decision::Outcome::Pick(_))))
 }
 
-/// The admin page at `admin` once it shows `row`, within `within`: an
-/// error where a read fails, or where no read shows the row in time.
 async fn page_showing(admin: SocketAddr, row: &str, within: Duration) -> Result<String, String> {
     let started = Instant::now();
     loop {
@@ -724,18 +654,6 @@ async fn page_showing(admin: SocketAddr, row: &str, within: Duration) -> Result<
     }
 }
 
-/// The serve tells its store's engine each report the load monitor
-/// publishes, so an admission's load limits follow the workers' load. The
-/// spec turns an admission on under `count-only`, with one load limit that
-/// reads each worker's running requests against a limit of eight. A
-/// worker's gauge page states three running requests, and a gateway's first
-/// frame enters that worker in the load limit: the admin page shows the
-/// load limit counting it, at three eighths.
-///
-/// The worker's page then states six. No decision restates a load limit behind
-/// its list's first ask, so the page reads three quarters only where the
-/// serve told the engine the monitor's next report. A second frame still
-/// fits, and is counted `passed`.
 #[tokio::test]
 async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
     const GATEWAY: &str = "gateway-a";
@@ -767,8 +685,6 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
     write!(
         file,
         "apiVersion: {API_VERSION}
-view:
-  max_report_age_ms: 60000
 profiles:
   p: {{pick: random}}
 admissions:
@@ -867,4 +783,307 @@ bindings:
     };
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn the_serve_renders_engine_kv_usage_gauges() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (streaming_addr, _streaming) = mock_engine(1).await.expect("a streaming mock engine");
+    let streaming = format!("http://{streaming_addr}");
+
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    let admin = controller.addresses().admin;
+    let (store, loads, holder) = (controller.store(), controller.loads(), controller.workers());
+    ready_row(&holder, &store, &streaming, WireModes::GRPC, None).expect("streaming row");
+
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let started = Instant::now();
+        let page = loop {
+            let reported = loads.borrow().report(&streaming).is_some();
+            let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
+            assert_eq!(status, 200);
+            if reported
+                && page.contains(&format!(
+                    "smg_engine_running_requests{{worker=\"{streaming}\""
+                ))
+            {
+                break page;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "timed out waiting for load report: {page}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let labels = format!(r#"worker="{streaming}",model="m",dp_rank="0",role="null""#);
+        for prefix in [
+            format!("smg_engine_token_usage{{{labels}}} "),
+            format!("smg_engine_cache_hit_rate{{{labels}}} "),
+            format!("smg_engine_kv_capacity_tokens{{{labels}}} "),
+        ] {
+            assert!(
+                page.lines().any(|line| line.starts_with(&prefix)),
+                "missing expected series prefix `{prefix}` on controller /metrics:\n{page}"
+            );
+        }
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn the_serve_renders_kv_index_and_event_series() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (streaming_addr, _streaming) = mock_engine(1).await.expect("a streaming mock engine");
+    let (polled_addr, _polled) = polled_engine(1).await.expect("a polled mock engine");
+    let streaming = format!("http://{streaming_addr}");
+    let polled = format!("http://{polled_addr}");
+
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    let admin = controller.addresses().admin;
+    let (store, loads, holder) = (controller.store(), controller.loads(), controller.workers());
+
+    let register_events = |key: &str| {
+        ready(
+            &holder,
+            &store,
+            WorkerFacts {
+                key: key.to_owned(),
+                engine: key.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                engine_kind: RuntimeType::Vllm.as_str().to_owned(),
+                models: vec!["m".to_owned()],
+                dp_size: 1,
+                signals: Signals {
+                    events: true,
+                    ..Signals::default()
+                },
+                ..WorkerFacts::default()
+            },
+        )
+        .expect("events row")
+    };
+    let streaming_id = register_events(&streaming);
+    register_events(&polled);
+
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let client = VllmEngineClient::connect(&streaming)
+            .await
+            .expect("connect to mock engine");
+        let mut stream = client
+            .generate(vllm_proto::GenerateRequest {
+                request_id: "kv-metrics-req".to_owned(),
+                input: Some(vllm_proto::generate_request::Input::Tokenized(
+                    vllm_proto::TokenizedInput {
+                        original_text: String::new(),
+                        input_ids: (1..=64).collect(),
+                    },
+                )),
+                sampling_params: Some(vllm_proto::SamplingParams {
+                    max_tokens: Some(4),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            })
+            .await
+            .expect("generate starts");
+        while let Some(frame) = tokio_stream::StreamExt::next(&mut stream).await {
+            frame.expect("stream frame");
+        }
+
+        let started = Instant::now();
+        let page = loop {
+            let reported = {
+                let reports = loads.borrow();
+                reports.report(&streaming).is_some() && reports.report(&polled).is_some()
+            };
+            let indexed = holder
+                .kv_tables()
+                .is_some_and(|tables| tables.indexed_blocks(streaming_id, 0) > 0);
+            let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
+            assert_eq!(status, 200);
+            if reported && indexed {
+                break page;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "timed out waiting for KV blocks: {page}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let expected_prefixes = [
+            format!("smg_kv_index_blocks{{worker=\"{streaming}\"}} "),
+            "smg_kv_index_entries{model=\"m\"} ".to_owned(),
+            format!(
+                "smg_kv_event_batches_total{{worker=\"{streaming}\",disposition=\"applied\"}} "
+            ),
+            format!(
+                "smg_kv_event_resyncs_total{{worker=\"{streaming}\",reason=\"out_of_range\"}} "
+            ),
+            format!(
+                "smg_kv_event_gaps_total{{worker=\"{streaming}\",outcome=\"replay_requested\"}} "
+            ),
+            format!("smg_kv_event_degraded_ranks{{worker=\"{streaming}\"}} 0"),
+            format!("smg_kv_events_unavailable{{worker=\"{streaming}\"}} 0"),
+        ];
+        for prefix in &expected_prefixes {
+            assert!(
+                page.lines().any(|line| line.starts_with(prefix)),
+                "missing expected series prefix `{prefix}` on controller /metrics:\n{page}"
+            );
+        }
+        // `polled_engine` refuses `SubscribeKvEvents` with UNIMPLEMENTED asynchronously.
+        let unavail = format!("smg_kv_events_unavailable{{worker=\"{polled}\"}} 1\n");
+        page_showing(admin, &unavail, PATIENCE)
+            .await
+            .expect("unavailable KV events gauge for polled engine");
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn the_serve_renders_worker_stalled_when_liveness_vetoes_a_dead_engine() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (addr, stop_engine) = polled_engine(1).await.expect("a polled mock engine");
+    let url = format!("http://{addr}");
+    let mock_admin_listener = TcpListener::bind(loopback())
+        .await
+        .expect("mock admin listener");
+    let mock_admin = mock_admin_listener.local_addr().expect("mock admin addr");
+    let (stop_mock_admin, mock_admin_stopped) = oneshot::channel::<()>();
+    let mut mock_admin_tasks = JoinSet::new();
+    mock_admin_tasks.spawn(mock_worker::admin::serve_with_listener_until(
+        Arc::new(mock_worker::config::Config::default()),
+        mock_admin_listener,
+        async move {
+            let _ = mock_admin_stopped.await;
+        },
+    ));
+
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    let admin = controller.addresses().admin;
+    let (store, loads, holder) = (controller.store(), controller.loads(), controller.workers());
+    ready_row(&holder, &store, &url, WireModes::GRPC, None).expect("polled row");
+    let worker = holder
+        .registry()
+        .get_by_url(&url)
+        .expect("registered worker");
+
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let started = Instant::now();
+        while loads.borrow().report(&url).is_none() {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "timed out waiting for first load report"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (status, before) = http_get(admin, "/metrics").await.expect("the metrics page");
+        assert_eq!(status, 200);
+        assert!(
+            !before.contains("smg_worker_stalled"),
+            "healthy engine exports no stall series:\n{before}"
+        );
+
+        let overrides = mock_worker::overrides::for_port(addr.port());
+        let engine_name = format!("grpc:{}", addr.port());
+        overrides.set_serving(false);
+        let (status, body) = http_post(
+            mock_admin,
+            &format!("/admin/fault/{engine_name}/load-fail?status=503"),
+        )
+        .await
+        .expect("inject load failure");
+        assert_eq!(status, 200, "load-fail injection failed: {body}");
+
+        let failed_at = Instant::now();
+        while worker.stall_reason() != Some(StallReason::Unreachable) {
+            assert!(
+                failed_at.elapsed() < PATIENCE,
+                "liveness did not veto failing engine within {PATIENCE:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let (status, stalled) = http_get(admin, "/metrics").await.expect("the metrics page");
+        assert_eq!(status, 200);
+        let expected = format!(r#"smg_worker_stalled{{worker="{url}",reason="unreachable"}} 1"#);
+        assert!(
+            stalled.lines().any(|line| line == expected),
+            "missing `{expected}` on controller /metrics:\n{stalled}"
+        );
+
+        overrides.set_serving(true);
+        let (status, body) = http_post(
+            mock_admin,
+            &format!("/admin/fault/{engine_name}/load-fail?status=0"),
+        )
+        .await
+        .expect("clear load failure");
+        assert_eq!(status, 200, "load-fail clear failed: {body}");
+
+        let restored_at = Instant::now();
+        while worker.stall_reason().is_some() {
+            assert!(
+                restored_at.elapsed() < PATIENCE,
+                "liveness did not clear veto after engine recovered within {PATIENCE:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let (status, recovered) = http_get(admin, "/metrics").await.expect("the metrics page");
+        assert_eq!(status, 200);
+        assert!(
+            !recovered.contains("smg_worker_stalled"),
+            "recovered worker still shows stall series:\n{recovered}"
+        );
+
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+    let _ = stop_engine.send(());
+    let _ = stop_mock_admin.send(());
+    let _ = mock_admin_tasks.join_next().await;
 }

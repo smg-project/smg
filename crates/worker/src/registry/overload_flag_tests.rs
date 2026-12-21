@@ -1,7 +1,3 @@
-//! A load monitor's verdict that arrives while a replacement or a removal is
-//! under way lands before the flag is lowered or is dropped once the worker
-//! is out: never on a worker on its way out, where no clear reaches it again.
-
 use std::thread;
 
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -9,11 +5,9 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use super::*;
 use crate::test_support::{ready_worker, BasicWorkerBuilder, WorkerRegistry};
 
-/// Runs `step` on another thread and stops it on `worker`'s publish lock
-/// once `reached` reads true. There the worker is set overloaded as the
-/// monitor would: at once where the edge lock is free, else after `step`
-/// lets it go. Answers whether the set took. Each wait also ends when the
-/// thread it waits on has finished, so a failing step fails the test.
+/// Runs `step` on another thread, stops it on the worker's publish lock once `reached` is true, and
+/// sets the worker overloaded there where the edge lock is free, else once `step` has ended.
+/// Returns whether the set took.
 fn set_overloaded_mid_step(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
@@ -32,7 +26,6 @@ fn set_overloaded_mid_step(
         let edge_free = registry.overload_transitions.try_lock().is_some();
         if edge_free {
             let monitor = scope.spawn(|| registry.set_worker_overloaded(worker, true));
-            // The set flips the flag, then waits on the publish lock held here.
             while !worker.is_overloaded() && !monitor.is_finished() {
                 thread::yield_now();
             }
@@ -188,12 +181,13 @@ fn a_leave_lowers_the_flag_and_writes_the_entry_under_one_hold() {
         assert!(registry.set_worker_overloaded(&worker, true));
 
         let mut seen_in_prepare = None;
-        let left = registry.leave_with_flag_lowered(&id, Some(&worker), entering, || {
+        let (left, update) = registry.leave_with_flag_lowered(&id, Some(&worker), entering, || {
             seen_in_prepare = Some((
                 registry.overload_transitions.try_lock().is_none(),
                 worker.is_overloaded(),
             ));
         });
+        drop(update);
 
         let row = format!("replaced: {replaced}");
         assert_eq!(seen_in_prepare, Some((true, false)), "{row}");

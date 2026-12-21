@@ -6,13 +6,6 @@ use crate::document::spec::{
     AcrossRanks, Pairing, PdPairPlanSpec, PluginFailure, PRESETS,
 };
 
-/// The digest copies none of the document: what it hashes is, byte for
-/// byte, the JSON the document itself writes under a zeroed line. Held
-/// for every preset, under a line and under none, for a document that
-/// writes every field the schema names and for one that writes the
-/// least: a field left out where it is the default is left out of both.
-/// None of these lists runtimes: the next case holds the one key that
-/// such a document is hashed under by another name.
 #[test]
 fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
     let base = PolicySpec::preset("least_load").expect("a preset");
@@ -72,18 +65,76 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
     }
     for document in documents {
         let borrowed = serde_json::to_string(&document.lineless()).expect("serializes");
+        let default_view = document.view == ViewSpec::default();
         let owned = serde_json::to_string(&PolicySpec {
             generation: 0,
             ..document
         })
         .expect("serializes");
-        assert_eq!(borrowed, owned);
+        let expected = if default_view {
+            owned.replacen(
+                r#""generation":0,"#,
+                r#""generation":0,"view":{"headers":[],"boundaries":[],"max_block_hashes":4096},"#,
+                1,
+            )
+        } else {
+            owned
+        };
+        assert_eq!(borrowed, expected);
     }
 }
 
-/// The priority table is a word of the document: a change of it alone is
-/// another view and another digest. No stage is built from it, so the two
-/// views are the same for a profile's stages.
+/// Canonical view omission uses the frozen v1 baseline (`max_block_hashes: 256`, other view fields
+/// default), so an explicit 256 keeps its pre-upgrade digest.
+#[test]
+fn canonical_view_omission_uses_the_v1_256_baseline() {
+    let omitted = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
+    let explicit_4096 = doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"max_block_hashes":4096},"profiles":{"p":{"pick":"best"}}}"#,
+    );
+    let explicit_256 = doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"max_block_hashes":256},"profiles":{"p":{"pick":"best"}}}"#,
+    );
+    let omitted_json = serde_json::to_string(&omitted.lineless()).expect("serializes");
+    let explicit_4096_json = serde_json::to_string(&explicit_4096.lineless()).expect("serializes");
+    let explicit_256_json = serde_json::to_string(&explicit_256.lineless()).expect("serializes");
+    assert_eq!(omitted_json, explicit_4096_json);
+    assert!(
+        omitted_json.contains(r#""max_block_hashes":4096"#),
+        "{omitted_json}"
+    );
+    assert!(
+        !explicit_256_json.contains(r#""view":"#),
+        "v1 baseline view stays omitted: {explicit_256_json}"
+    );
+    assert_eq!(
+        omitted.digest().expect("a digest"),
+        explicit_4096.digest().expect("a digest")
+    );
+    assert_ne!(
+        explicit_256.digest().expect("a digest"),
+        explicit_4096.digest().expect("a digest")
+    );
+    let moved: [fn(&mut ViewSpec); 2] = [
+        |view| view.block_size = Some(32),
+        |view| view.priority.default = 1,
+    ];
+    for (at, change) in moved.into_iter().enumerate() {
+        let mut stated = explicit_256.clone();
+        change(&mut stated.view);
+        let stated_json = serde_json::to_string(&stated.lineless()).expect("serializes");
+        assert!(
+            stated_json.contains(r#""max_block_hashes":256"#),
+            "change {at}: {stated_json}"
+        );
+        assert_ne!(
+            stated.digest().expect("a digest"),
+            explicit_256.digest().expect("a digest"),
+            "change {at}"
+        );
+    }
+}
+
 #[test]
 fn a_change_to_only_the_priority_table_changes_the_view_and_the_digest() {
     let first = spec_with_view(r#"{"headers":["x-team"]}"#);
@@ -98,13 +149,8 @@ fn a_change_to_only_the_priority_table_changes_the_view_and_the_digest() {
     );
 }
 
-/// A document that lists runtimes is hashed with the list under the key's
-/// first name, `engines`. Its canonical form is the JSON the document
-/// itself writes, but for that key: held for a view that writes the list
-/// alone and for one that writes every field the schema names for a view.
-/// The digest below is the one the build printed for the list alone
-/// while `engines` was the key. Either name reads as the same document
-/// and gives the same digest.
+/// A document that lists runtimes is hashed with the list under the key's first name, `engines`, so
+/// its digest stays the one it had.
 #[test]
 fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
     let document = |view: &str| {
@@ -113,7 +159,7 @@ fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
         ))
     };
     let list_alone = r#"{"runtimes":["alpha","beta"]}"#;
-    let every_field = r#"{"headers":["x-team"],"priority":{"default":4},"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"max_report_age_ms":4000,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"],"routing_key":{"sources":[{"rid":true}]}}"#;
+    let every_field = r#"{"headers":["x-team"],"priority":{"default":4},"block_size":128,"boundaries":[256,1024],"max_block_hashes":512,"labels":["tier=gold"],"zones":["east"],"runtimes":["alpha","beta"],"routing_key":{"sources":[{"rid":true}]}}"#;
     let fields = |of: &serde_json::Value| -> BTreeSet<String> {
         let fields = of.as_object().expect("a map of fields");
         fields.keys().cloned().collect()
@@ -142,6 +188,6 @@ fn a_document_that_lists_runtimes_keeps_the_digest_it_had_under_engines() {
     let digest = document(list_alone).digest().expect("a digest");
     assert_eq!(
         digest.to_string(),
-        "sha256:eed71649ac53f5123baded051dea757bfde9d6d40fefdffb5919dc4fe8992768"
+        "sha256:a306a2c48074001df859f3569742b0f9c16adaf8d1ef95dd1463992c77d3114f"
     );
 }

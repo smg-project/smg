@@ -1,6 +1,6 @@
 # One budget of 3 requests a minute for the whole admission, enforced: one
-# more every 20 seconds. A request that finds its one worker overloaded is
-# shed.
+# more every 20 seconds. A request that finds its one worker at its load
+# limit of 8 waiting requests is shed.
 apiVersion: smg.policy/v1
 profiles:
   default:
@@ -8,6 +8,9 @@ profiles:
     pick: round-robin
 admissions:
   rpm:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
     rate_limits:
       - by: admission
         requests_per_minute: 3

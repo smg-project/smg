@@ -1,7 +1,3 @@
-//! The stock round-robin pair here has no lease, send counts or session table.
-//! The engine receives no events on send, end or drop.
-//! The classic router keeps both worker handles with one empty word each.
-
 use super::*;
 use crate::tracking::lease::TransportClass;
 
@@ -16,7 +12,6 @@ fn ids(engine: &InProcess) -> u64 {
     engine.leases.0.load(atomic::Ordering::Relaxed)
 }
 
-/// Rejecting the prefill common to all targets lets the call retry here without releasing a lease.
 #[test]
 fn a_pair_the_stock_document_places_holds_no_lease() {
     let engine = stock();
@@ -54,7 +49,6 @@ fn a_pair_the_stock_document_places_holds_no_lease() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// As for a single request, a later spec cannot count sends the original placement never owed.
 #[test]
 fn a_pair_sent_behind_an_apply_is_not_counted_where_it_holds_no_lease() {
     let engine = stock();
@@ -96,7 +90,6 @@ fn a_pair_sent_behind_an_apply_is_not_counted_where_it_holds_no_lease() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// For release by name during unwinding on a leased pair, see `a_rule_that_panics_loses_no_lease`.
 #[test]
 fn a_rule_that_panics_over_a_pair_that_holds_no_lease_owes_nothing() {
     let failing = |_: &dyn Worker| -> bool { panic!("the route's rule failed") };

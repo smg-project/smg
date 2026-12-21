@@ -1,5 +1,3 @@
-//! Lifecycle subscriptions, membership catch-up, and lease events across spec applies.
-
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -72,7 +70,6 @@ fn a_withheld_session_key_is_withheld_from_the_lifecycle_too() {
         withheld.view.session_key = Reveal::None;
         let withheld = loaded(&runtime, withheld);
         let hashed = load(&runtime, name, component, mode::LEAST_IN_FLIGHT);
-        // Put the key in the request facts so the lease carries it before exposure is applied.
         let mut facts = RequestFacts::default();
         facts.model = "m";
         facts.session_key = Identity::hashed(0xBEEF);
@@ -95,7 +92,6 @@ fn a_withheld_session_key_is_withheld_from_the_lifecycle_too() {
     }
 }
 
-/// Profiles bound by one binder share one observer: the first scorer or picker adapter made.
 #[test]
 fn a_plugin_bound_to_two_profiles_observes_each_event_once() {
     let runtime = runtime();
@@ -114,8 +110,6 @@ fn a_plugin_bound_to_two_profiles_observes_each_event_once() {
     assert_eq!(counter_value(&plugin, counter::OBSERVED), 1);
 }
 
-/// Each engine build has its own observer: the later engine forwards from its first event, both
-/// while the first engine stands and after it is gone.
 #[test]
 fn a_plugin_bound_into_a_later_engine_observes_through_it() {
     let runtime = runtime();
@@ -143,8 +137,6 @@ fn a_plugin_bound_into_a_later_engine_observes_through_it() {
     assert_eq!(counter_value(&plugin, counter::OBSERVED), 4);
 }
 
-/// A row lists the kinds of event its module hears, none by default. With none listed, a thread
-/// that only tells makes no guest call and no instance; with some, only those kinds are told.
 #[test]
 fn a_module_hears_the_kinds_of_event_its_row_lists_and_no_other() {
     let tell = |engine: &Engine| {
@@ -200,7 +192,6 @@ fn a_module_hears_the_kinds_of_event_its_row_lists_and_no_other() {
     assert_eq!(counter_value(&plugin, counter::OBSERVED), 2);
 }
 
-/// A budget-gone open leaves the slot cold after an out-of-decision observe fault.
 #[test]
 fn an_observe_fault_leaves_no_mark_for_a_decision_that_never_touched_the_slot() {
     let runtime = runtime();
@@ -239,8 +230,6 @@ fn an_observe_fault_leaves_no_mark_for_a_decision_that_never_touched_the_slot() 
     );
 }
 
-/// A membership change is told once, on a thread that only tells: no guest call, no instance.
-/// Each decider's instance hears it before its next decision, one call a change.
 #[test]
 fn a_membership_told_once_reaches_every_deciders_instance_before_it_decides() {
     use smg_grand_central::tracking::Membership;
@@ -288,9 +277,6 @@ fn a_membership_told_once_reaches_every_deciders_instance_before_it_decides() {
         tell(Membership::Removed(WorkerId(101)));
         let removed = (acting(0), acting(1));
         let stats = plugin.stats();
-        // Expect the load's instance and the second decider's. An extra attempt
-        // with a long wall-clock decision can mean a slow init or destructor.
-        // A later init can then fold earlier changes into a single snapshot.
         let another = stats.instantiations > 2;
         if another && worst.get() >= INIT_FRAME / 2 && made < TRIES {
             made_again(
@@ -326,8 +312,6 @@ fn a_membership_told_once_reaches_every_deciders_instance_before_it_decides() {
     });
 }
 
-/// A new instance hears the list as one snapshot, whatever the host told: also one remade after a
-/// fault, and one made at the warm-up, which hears there and not at its first decision.
 #[test]
 fn an_instance_made_anew_hears_the_membership_as_it_stands() {
     use smg_grand_central::tracking::Membership;
@@ -370,8 +354,6 @@ fn an_instance_made_anew_hears_the_membership_as_it_stands() {
     assert_eq!(pick(), Some(102), "two members stand");
 }
 
-/// The models a worker left reach an instance level with the feed as one call, and the member
-/// count is unchanged.
 #[test]
 fn a_guest_level_with_the_feed_hears_the_models_a_worker_left() {
     use smg_grand_central::tracking::Membership;
@@ -388,8 +370,6 @@ fn a_guest_level_with_the_feed_hears_the_models_a_worker_left() {
     assert_eq!(plugin.stats().observed, level + 1, "one call for the word");
 }
 
-/// The feed keeps its last 64 changes: an instance up to 64 behind hears each, one call a change.
-/// One further behind, or behind a snapshot, hears the list as it stands, in one call.
 #[test]
 fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot() {
     tried(an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot_in_a_try);
@@ -433,8 +413,6 @@ fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot_in_a_try(made:
         "behind a snapshot: the list as it stands"
     );
     assert_eq!(pick(), (Some(103), 0), "level: no call");
-    // A replacement folds into the list: with the new id removed, two stand only if the replaced
-    // id went.
     engine.on_membership(&Membership::replaced(WorkerId(303), WorkerId(304)));
     engine.on_membership(&Membership::Removed(WorkerId(304)));
     plugin.forget_instance();
@@ -443,7 +421,6 @@ fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot_in_a_try(made:
     let made_after = pick();
     let took = began.elapsed();
     let stats = plugin.stats();
-    // An init attempt that reaches its wall-clock frame may leave no instance to hear the feed.
     let (begun, paid) = (
         stats.instantiations - stood.instantiations,
         stats.lazy_instantiations - stood.lazy_instantiations,
@@ -465,8 +442,6 @@ fn an_instance_behind_more_than_the_feed_keeps_hears_one_snapshot_in_a_try(made:
     true
 }
 
-/// A decision catches an instance up once, at the plugin's first open that reaches it: a change
-/// handed between a pair's two opens is heard at the next decision's first open.
 #[test]
 fn a_change_handed_between_a_pairs_opens_is_heard_at_the_next_decision() {
     use smg_grand_central::tracking::Membership;
@@ -497,8 +472,6 @@ fn a_change_handed_between_a_pairs_opens_is_heard_at_the_next_decision() {
     );
 }
 
-/// If prefill meets the open breaker and decode opens at the cool-down's end, decode's open makes
-/// the instance and catches it up before the side reads it.
 #[test]
 fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_it() {
     tried(a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_it_in_a_try);
@@ -587,8 +560,6 @@ fn a_pair_that_straddles_the_cool_down_hears_the_feed_at_the_open_that_reaches_i
     true
 }
 
-/// The pick of one decision over four rows, asserted to be the plugin's own answer: a bypass or
-/// an invalid answer picks a row too, by fallback.
 fn own_pick(plugin: &Plugin, engine: &Engine) -> Option<u64> {
     let before = plugin.stats();
     let picked = pick_ids(&decide(engine, &pool(4), 1)).first().copied();
@@ -656,15 +627,11 @@ fn the_feeds_list_holds_a_worker_once_and_takes_an_unknown_ones_replacement() {
     for old in [900, 901] {
         engine.on_membership(&Membership::replaced(WorkerId(old), WorkerId(101)));
     }
-    // Two members stand: 100, told twice, and 101, brought once by two replacements of workers
-    // the list never held.
     let picked = own_pick(&plugin, &engine);
     let stats = plugin.stats();
     assert_eq!(picked, Some(102), "{stats:?}");
 }
 
-/// The models a worker left reach an instance behind the feed in one call with all their names,
-/// ahead of the relabelling of the same write.
 #[test]
 fn an_instance_behind_hears_the_models_a_worker_left_ahead_of_its_relabelling() {
     use smg_grand_central::tracking::Membership;
@@ -682,7 +649,6 @@ fn an_instance_behind_hears_the_models_a_worker_left_ahead_of_its_relabelling() 
         engine.on_membership(&Membership::left(WorkerId(100), &models));
         engine.on_membership(&Membership::Relabelled(WorkerId(100)));
         // The guest adds one per model name and one for the following relabelling.
-        // An omitted or out-of-order departure changes the row, and a duplicate exceeds the pool.
         let picked = own_pick(&plugin, &engine);
         let stats = plugin.stats();
         assert_eq!(picked, Some(103), "{world}: {stats:?}");
@@ -691,8 +657,6 @@ fn an_instance_behind_hears_the_models_a_worker_left_ahead_of_its_relabelling() 
     }
 }
 
-/// A snapshot names ids and no pool: an instance further behind than the feed keeps hears one call
-/// for the list as it stands, and none for the models a worker left in the changes it missed.
 #[test]
 fn an_instance_that_hears_a_snapshot_for_what_it_missed_hears_no_left_word() {
     use smg_grand_central::tracking::Membership;
@@ -704,7 +668,7 @@ fn an_instance_that_hears_a_snapshot_for_what_it_missed_hears_no_left_word() {
     plugin.warm().expect("it warms");
     let warmed = plugin.stats().observed;
     engine.on_membership(&Membership::left(WorkerId(100), &models));
-    // The feed keeps 64 changes: with the left word, these 64 resizes make 65.
+    // The feed keeps `FEED_CHANGES` (64) changes: with the left word, these 64 resizes make 65.
     for _ in 0..64 {
         engine.on_membership(&Membership::Resized(WorkerId(101)));
     }
@@ -714,8 +678,6 @@ fn an_instance_that_hears_a_snapshot_for_what_it_missed_hears_no_left_word() {
     assert_eq!(stats.observed - warmed, 1, "one snapshot: {stats:?}");
 }
 
-/// A lease's dispatch and release reach the plugin once each when a later document builds its
-/// stage anew, in the same profile or another, unless the stage registry took a stage in between.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_anew() {
@@ -802,11 +764,8 @@ fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_ane
     let anew = format!(r#""profiles":{{"p":{{"filter":["healthy"],{named}}}}}"#);
     let elsewhere = format!(r#""profiles":{{"q":{{{named}}}}}"#);
     let unnamed = r#""profiles":{"p":{"pick":"round-robin"}}"#.to_owned();
-    // Another `view.max_report_age_ms`, or a `signals` block, keeps no profile whatever its text.
-    let viewed = format!(r#""view":{{"max_report_age_ms":5000}},{first}"#);
+    let viewed = format!(r#""view":{{"max_block_hashes":512}},{first}"#);
     let signalled = format!(r#""signals":{{"free":{{"unit":"blocks"}}}},{first}"#);
-    // An apply that names the plugin in no profile ends its hearing of this lease; naming it again
-    // does not take the lease up.
     let arms: [(&[&String], bool, u64); 9] = [
         (&[&anew], false, 2),
         (&[&anew, &anew], false, 2),
@@ -827,8 +786,6 @@ fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_ane
         );
         let calls = Arc::new(AtomicU64::new(0));
         let (plugin, counted) = (Arc::clone(&hears), Arc::clone(&calls));
-        // A stage built anew holds nothing of the lease and is told no word of it: only the plugin
-        // (the stage's `lasting_part`) hears on, and its fallback does not.
         let scorer = move || -> Box<dyn Scorer> {
             let fallback: Box<dyn Scorer> = Box::new(Counts(Arc::clone(&counted)));
             Box::new(PluginScorer::new(plugin.bind(), Some(fallback)))
@@ -856,8 +813,6 @@ fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_ane
         assert_eq!(issued, (1, 1), "{later:?}: the lease's issue");
 
         if takes {
-            // A stage added gives the registry another number, so no stage is kept by name
-            // across the two builds.
             let more = || -> Box<dyn Scorer> { Box::new(Counts(Arc::default())) };
             let free = stages.scorer("counts", more);
             free.expect("a free name, the stage's own");

@@ -36,8 +36,6 @@ This spec holds the bands below 0 while every worker has four requests, queued o
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -67,7 +65,7 @@ bindings:
 | Field | Here | What it does |
 |---|---|---|
 | `load_limits` | one load limit of the `single` role | Up to six across all roles. See [Load limits](#load-limits). |
-| `scheduler` | its three words | Its mode, `Retry-After` and queues. Write it when a limit counts sends. Omit it for reports alone. |
+| `scheduler` | its three words | Its mode, `Retry-After` and queues. Optional: omit it to steer placement without holding requests. |
 | `mode` | `enforce` | Holds requests; `count-only`, the default, only checks and counts. |
 | `retry_after_s` | 10 to 30 | The range of seconds that a refusal's `Retry-After` is drawn from; each end is from 1 to 65535. |
 | `queues` | one queue | The scheduler lists one to eight queues. |
@@ -88,10 +86,11 @@ A spec from an earlier release may write words that left this block: it is refus
 An admission that wrote no `priority` then held the bands below 0 alone, so its queue writes `priority: -1`, as the queue above does.
 
 The load limit adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report that have not ended, `sent.requests`.
-`view.max_report_age_ms` is the longest age at which a load report still counts.
-Set it above the time between two reports, or each report goes stale before the next comes.
-A gateway that runs alone polls each worker's load every 10 seconds by default: `--load-monitor-interval` sets that in seconds, and `--load-monitor-interval-ms` in milliseconds.
-Under a [controller](#where-it-runs) the controller polls, every 10 seconds by default, and its own two flags set that.
+A worker's latest load record counts at any age.
+
+gRPC workers push load records to the gateway or its [controller](#where-it-runs) over `SubscribeKvEvents`.
+The gateway or controller polls HTTP workers every 10 seconds by default.
+Set its HTTP interval with `--load-monitor-interval` in seconds or `--load-monitor-interval-ms` in milliseconds.
 
 The engine reads a worker again at each of its load reports, and once a second in between.
 So a held request's turn can come up to a second after the end that freed a worker for it.
@@ -116,8 +115,8 @@ An SMG gateway runs this spec: start it with `--grand-central on --policy-spec F
 
 The spec takes the place of the gateway's routing flags, and the start refuses each of them beside it.
 To keep the routing that you run now, start from the spec that your flags mean: `--print-policy-spec` prints it.
-Add the `admissions` block to that file, and name the admission on each binding whose requests may wait.
-A load limit that reads a `load.` name needs `view.max_report_age_ms` there too.
+Extend the printed admissions or add an `admissions` block if there is none.
+Name the admission on each binding whose requests may wait.
 
 ## Keep each worker under its size
 
@@ -128,8 +127,6 @@ This spec adds one to the worked example's profile, with the same metrics as the
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter:
@@ -225,8 +222,6 @@ The queue at 99 holds priorities -99 through 99.
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 tenants: { "*": { max_priority: 100 } }
 profiles:
   default:
@@ -298,8 +293,6 @@ This admission holds band 0 too, and gives the bands below 0 a longer wait and a
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -388,8 +381,6 @@ This admission gives its upper queue `can_preempt` among its words, and its lowe
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 tenants: { "*": { max_priority: 100 } }
 profiles:
   default:
@@ -454,11 +445,11 @@ That room can come late, or not at all:
 - A `sent.` name beside the `load.` name lets the room of a request sent after the worker's last report come at once.
 - A load report can also cross the request: measured before its send, and received after its end.
   The send then stays counted until that worker's next report, under any load limit.
-  A worker that reports no more holds the room until its report goes stale.
+  A worker that reports no more holds the room for as long as the load limit counts it.
 - Under load limits of `sent.` names alone, a load report may already have taken the request's send out of the count.
   Its end then frees no room: it was put out for nothing, and the request that put it out waits on.
 - A request whose worker the load limit counts no more frees no room either.
-  Such a worker is not ready, or its report went stale, or it left the list.
+  Such a worker is not ready, or it holds no report, or it left the list.
 - Under `sent.uncached_tokens` a request put out frees what it held of the sum, and the look reads that much.
   Before its send it holds its booked estimate, and after it what its send counts, which can be more or less.
 - Where a load limit counts sends under a profile's `sent_ttl_ms`, the end of a request takes no send out of the count.
@@ -514,35 +505,35 @@ For the `decode` role it counts whole tokens: a decode worker prefills nothing.
 One test of the gateway runs it under a controller: a generation over gRPC, under `count-only`.
 Four tests of the gateway run it on a pair's `prefill` pool, over gRPC: [What works where](what-works-where.md) lists where each feature runs.
 
-Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16: a gateway there hashes a prompt by the spec's size.
+With `view.block_size` unset, a gateway under a controller hashes by the size its controller told last, or 16 tokens where it told none; an explicit `view.block_size` wins.
 With another size no block of a prompt matches the controller's index of cache events.
 
 Some rules of a load limit:
 
-- A scheduler requires a limit that reads `sent.requests`, `sent.tokens` or `sent.uncached_tokens`.
+- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric.
   Such a load limit counts a request from the moment it is sent, ahead of the next report.
 - A load limit that reads `sent.` names alone bounds what is sent between two load reports, not the work in flight.
   A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.
 - To bound the work in flight, read a `load.` name beside the `sent.` name: the report's own figure then counts that work.
 - An SMG gateway is a host that tells a request's end: it does so for each request of a binding whose admission has load limits.
-- A load limit that reads a `load.` name needs `view.max_report_age_ms`, the longest age of a report that still counts.
-  A report no older than that is *fresh*.
+- A load report counts at any age.
   A load limit that reads a signal needs that signal's `max_age_ms`.
 - A load limit counts only the workers of its pool that a decision could pick.
   A worker that is unhealthy, draining, under a [liveness doubt](glossary.md#how-a-decision-works) or behind an open [circuit breaker](glossary.md#when-a-part-fails) is not counted, and a worker that `not-overloaded` would drop still counts.
-- A load limit that reads a `load.` name counts a worker only under a fresh report, and one that reads a signal only under a fresh value of that signal.
+- A load limit that reads a `load.` name counts a worker only under a report, and one that reads a signal only under a fresh value of that signal.
 - A load limit that reads `sent.` metrics alone counts every such worker, with or without a report.
 - Where the admission's bindings list worker labels in `labels`, a load limit counts only the workers of its role that carry them.
-- Where a load limit counts no worker, none has capacity: this happens under stale reports, and where no worker can be picked.
+- A queue can reserve only measured capacity.
+  A worker outside that count can still serve requests if it passes the profile's filters.
 - The exception: where no worker is registered for the load limit to count, healthy or not, no request is held.
   Each is answered at once, as any request that no worker can take: 503 `no_available_workers`, or on some routes 404 `model_not_found` where the model has no worker at all.
 - A load limit of the `encode` role differs: it learns its workers from the requests that carry media, and reads what those workers report.
   [The load limits](admission.md#the-load-limits) has its other rules.
 - Encoder limits steer selection without holding tickets.
 
-A failed poll leaves the last report in force until it expires.
-Then the worker fails any limit that needs that report.
-Only a limit that also counts sends can hold a request for a fresh report.
+A failed HTTP poll preserves the previous report.
+A successful response omitting a virtual worker's rank withdraws its report: until the rank reports again, it adds no measured capacity and only limits that read no report veto it.
+Only a limit that also counts sends can hold a request.
 No request of another band is held, but each held request uses one of the `--max-concurrent-requests` places: a hold that fills leaves fewer places for every other request.
 
 ## A prefill-decode pair
@@ -553,8 +544,6 @@ Under the `pd-pair` plan, list each load limit under the role it reads, `prefill
 <!-- a host that holds requests -->
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   prefill:
     filter: [healthy, not-overloaded, not-tried]
@@ -576,6 +565,8 @@ admissions:
         - limit: 750
           metrics:
             - name: load.active_kv_permille
+            - name: sent.requests
+              multiplier: 10
           reopen_at_percent: 95
     scheduler:
       mode: enforce
@@ -592,8 +583,7 @@ bindings:
 ```
 
 The first load limit holds the bands below 0 while every prefill worker has 200,000 prompt tokens, waiting to be computed or just sent.
-At 750 per thousand active KV usage, the second limit steers requests away from the decode worker.
-It never holds a request.
+The second holds them while every decode worker has 750 per thousand active KV usage, counting each newly sent request as 10.
 
 ## Try it in `count-only` first
 
@@ -614,9 +604,9 @@ Under a controller, the controller pushes a changed spec, and no gateway restart
 
 Three things skew the `count-only` counts:
 
-- `share` is the part of each worker's ceiling that one gateway may use, and [Several gateways](#several-gateways) explains it.
+- `share` is one gateway's part of each worker's ceiling: see [Several gateways](#several-gateways).
   At the whole `share`, requests that arrive together each find the same workers with capacity, so `would-hold` reads low under a burst.
-  Without a mesh or router selector, `auto` reads the whole.
+  A controller judges at the whole; so does `auto` with no controller, mesh or `--router-selector`.
 - No request waits under `count-only`, so a request that finds a worker with capacity counts as `passed`.
   Under `enforce` it would wait behind a request already held for its model.
 - Work that `enforce` would have held stays on the workers, and keeps them overloaded for longer.
@@ -657,7 +647,8 @@ Under `enforce` they work with a hold like this:
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
 | The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
-| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | It stays, after the hold: a request whose turn has come waits for a prefill slot like any other. |
+| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | Beside `--policy-spec` the gateway refuses it, with its two queue flags. Under a controller with no `--policy-spec` it stays, after the hold. |
+| The decode admission, `--pd-admission-wait-secs` and `--disable-pd-admission` | It stays, after the hold: over gRPC or ZMQ a pair can wait a second time, for a free place on its decode worker. |
 
 A gateway alone refuses a spec whose `enforce` schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
 That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
@@ -665,7 +656,16 @@ Under a controller a scheduler's cap counts for all the gateways, so no gateway 
 Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
 It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
 
-A request whose turn has come can wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
+Beside `--policy-spec` a request waits for no prefill slot: the start refuses `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`.
+It refuses them under a controller too, where the gateway states `--policy-spec`.
+In the spec, write the cap as a load limit of the `prefill` role on `sent.requests`, and the wait as a queue of that admission's scheduler.
+
+That load limit is not a strict cap on the requests in flight.
+`sent.requests` counts a send until its request ends or its worker's report states it, so more requests than the limit can prefill on one worker at once.
+[Load limits](#load-limits) shows how a `load.` name beside it counts the work a report states.
+Where the cap must be strict, keep the three flags and state no `--policy-spec`.
+
+Under a controller with no `--policy-spec`, a request whose turn has come can still wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
 That limit is off unless its flag is above zero, and it counts the requests in flight on each prefill worker.
 
 ## Several gateways
@@ -676,8 +676,11 @@ With no controller, each gateway keeps its own hold and its own view of the work
 Under `auto` a gateway with a mesh or a router selector under Kubernetes discovery (`--router-selector`) takes one part in as many as there are gateways.
 It counts the Ready pods under its selector, or without one its mesh's members once per address.
 Gateways outside the selector that share the workers are not counted: there, write `share` as a number.
-Any other gateway takes the whole: set its `share` to one over the number of gateways, or together they can take a worker to that many times its ceiling.
-The scheduler's cap then bounds each gateway, not all of them together.
+
+Any other gateway with no controller takes the whole.
+Set its `share` to one over the number of gateways, or together they can take a worker to that many times its ceiling.
+
+With no controller, the scheduler's cap bounds each gateway, not all of them together: `share` parts each worker's ceiling, never the cap.
 
 With `share` under 1 a gateway keeps to its part of each worker.
 It counts its own requests on a worker divided by the share, beside the work of others that the worker's report states.
@@ -697,7 +700,7 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 |---|---|
 | `smg_policy_admission_requests_total{admission,band,result}` | Requests in a band that may wait, by their first answer. |
 | `smg_policy_admission_load_limit_use_ratio{admission,model,role,load_limit}` | Its workers' summed load over their summed ceilings. It judges no request. A load limit that counts no worker reads 1; an `encode` load limit that knows none reads 0. |
-| `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` | The workers a load limit counts; 0 means that it counts none, as when every report is stale. An `encode` load limit also reads 0 while it knows none. |
+| `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` | The workers a load limit counts; 0 means that it counts none, as when no worker is ready. An `encode` load limit also reads 0 while it knows none. |
 | `smg_policy_admission_load_limit_workers_without_window{admission,model,role,load_limit}` | The counted workers that state no running window under `limit: load.max_running`. Such a worker always has capacity, and is in neither sum of the ratio. |
 | `smg_policy_admission_held{admission}` | The tickets that wait now. Under a controller, a gateway's own can read up to twice the scheduler's cap: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 | `smg_policy_admission_wait_seconds{admission}` | How long each held request waited. |
@@ -730,6 +733,8 @@ The values of `end`:
 | `client` | The gateway gave the ticket up, as when the client left. |
 | `abandoned` | The turn came, and the gateway did not ask again in time. |
 
+Under a controller, a request still held at a gateway's shutdown counts `client` on the controller's page, not `closed`.
+
 No series counts the tickets that wait in one band.
 Subtract instead: the band's count of `smg_policy_admission_requests_total` under `held`, less its counts of `smg_policy_admission_tickets_total` under every `end`.
 The difference is the band's tickets with no end yet: those that wait, and those whose turn came, until the gateway asks again.
@@ -745,12 +750,13 @@ It writes one warning for each worker that states no running window under `limit
 
 | What | What happens, and what to do |
 |---|---|
-| The load reports stop. | After expiry, only a mixed limit can hold requests for a report. Alert on `smg_policy_admission_load_limit_workers` at 0 with `smg_policy_admission_load_limit_use_ratio` at 1. |
+| The load reports stop. | The last report counts at any age, so a load limit keeps reading it. Only a mixed limit can hold requests for a report. |
+| A load limit counts no worker. | No worker qualified (unready, missing report field or fresh signal, or a `limit` signal at most 0). Alert on `smg_policy_admission_load_limit_workers` at 0 with `smg_policy_admission_load_limit_use_ratio` at 1. |
 | A gateway under a controller shows no gauge of a load limit. | It hears no load report, so a load limit that reads one counts nothing there: its page shows no gauge, its log no warning. Alert on the controller's series. |
-| Requests end sooner than reports come. | A load limit counts a send past its request's end where the host tells no end or the profile sets `sent_ttl_ms`, and reads high; read loads more often with `--load-monitor-interval`. |
+| Requests end sooner than reports come. | Sends can outlast requests when the host reports no end or the profile sets `sent_ttl_ms`. For HTTP workers, shorten `--load-monitor-interval`. |
 | A load limit adds `load.running` to `sent.requests`, and requests end sooner than reports come. | `load.running` still counts requests that ended since its report, beside `sent.requests` for those in flight: about twice the requests in service, more as load falls. Find the limit under `count-only`. |
 | A load limit's ratio reads over 1. | Under `count-only`, the default, no request waits: each is placed and counted. Under `enforce` only the bands that a queue takes are checked: every other request is sent and counted. |
-| A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag, where a stage reads the tally. |
+| A worker's load figures lag behind its work. | A report then misses the newest sends, and the load limit reads low until one does. Set the profile's [`sent_report_delay_ms`](policy-spec.md#the-tally-of-sends) just above that lag. |
 | `sent_report_delay_ms` is longer than that lag. | The load limit counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests wait needlessly. |
 | One worker fills while others have capacity. | A load limit says whether a request waits, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
 | Requests for higher queues keep arriving, and the lowest band never gets its turn. | The queue's `timeout_ms` bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's queue lets the queue's first request go ahead. |

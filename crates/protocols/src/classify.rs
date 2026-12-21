@@ -8,17 +8,13 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use validator::Validate;
+use validator::{Validate, ValidationErrors};
 
 use super::{
     common::{routing_text_of_input, GenerationRequest, UsageInfo},
-    embedding::validate_input,
+    embedding::{impl_input_request_deserialize, input_validation_errors, validate_input},
     validated::Normalizable,
 };
-
-// ============================================================================
-// Classify API
-// ============================================================================
 
 /// Classification request - compatible with the serving engine's /v1/classify API.
 /// Its one rule is the public API's rule on `input` (`validate_input`: its
@@ -27,7 +23,7 @@ use super::{
 /// the validated extractor answers a body outside it in the gateway's error
 /// envelope before any worker sees it.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, Validate, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct ClassifyRequest {
     /// ID of the model to use
     pub model: String,
@@ -38,7 +34,6 @@ pub struct ClassifyRequest {
     /// - Token IDs: [1, 2, 3] (advanced usage)
     ///
     /// Nothing empty: the public API's shape rule, shared with the embeddings route.
-    #[validate(custom(function = "validate_input"))]
     pub input: Value,
 
     /// Optional user identifier
@@ -53,6 +48,35 @@ pub struct ClassifyRequest {
     /// Additional fields not explicitly defined above (e.g. engine-specific parameters)
     #[serde(flatten)]
     pub other: serde_json::Map<String, Value>,
+}
+
+impl_input_request_deserialize!(
+    ClassifyRequest,
+    "struct ClassifyRequest",
+    fast: [],
+    extra: [
+        (User, user, "user", String, 1 << 2),
+        (Rid, rid, "rid", String, 1 << 3),
+        (Priority, priority, "priority", i32, 1 << 4),
+    ],
+);
+
+impl Validate for ClassifyRequest {
+    #[inline]
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        if matches!(&self.input, Value::String(text) if !text.is_empty()) {
+            return Ok(());
+        }
+        validate_classify_request_slow(self)
+    }
+}
+
+#[inline(never)]
+fn validate_classify_request_slow(req: &ClassifyRequest) -> Result<(), ValidationErrors> {
+    match validate_input(&req.input) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(input_validation_errors(&req.input, err)),
+    }
 }
 
 impl Normalizable for ClassifyRequest {}
@@ -74,10 +98,6 @@ impl GenerationRequest for ClassifyRequest {
         routing_text_of_input(&self.input)
     }
 }
-
-// ============================================================================
-// Classify Response
-// ============================================================================
 
 /// Single classification result
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

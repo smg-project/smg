@@ -1,6 +1,3 @@
-// OpenAI Responses API types
-// https://platform.openai.com/docs/api-reference/responses
-
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -31,10 +28,6 @@ use crate::{
     profile::is_openai_vendor_model,
     validated::Normalizable,
 };
-
-// ============================================================================
-// Responses API Tool Choice
-// ============================================================================
 
 /// Simple tool-choice option strings supported by the Responses API.
 ///
@@ -149,11 +142,8 @@ impl<'de> Deserialize<'de> for ResponsesFunctionToolChoice {
     where
         D: serde::Deserializer<'de>,
     {
-        // Accept either the spec-flat `{type, name}` or the legacy
-        // Chat-nested `{type, function: {name}}` shape. The helper lets
-        // both fields be absent so serde can bind whichever wire form
-        // the caller sent; we then pick one and fail loudly if neither
-        // provides a function name.
+        // Accepts either the spec-flat `{type, name}` or the legacy Chat-nested `{type, function:
+        // {name}}` shape, and fails if neither provides a function name.
         #[derive(Deserialize)]
         struct Helper {
             #[serde(rename = "type")]
@@ -336,8 +326,7 @@ impl ResponsesToolChoice {
                 mode: mode.clone(),
                 tools: tools.clone(),
             },
-            // The regular router downgrades custom tools to function tools
-            // (single `input` string parameter), so pinning the chat
+            // The regular router downgrades custom tools to function tools, so pinning the chat
             // tool_choice by name preserves the forcing semantics.
             Self::Custom { name, .. } => ChatToolChoice::Function {
                 tool_type: "function".to_string(),
@@ -353,11 +342,8 @@ impl ResponsesToolChoice {
     }
 }
 
-// ============================================================================
-// Response Tools (MCP and others)
-// ============================================================================
-
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+// `Serialize` is hand-written in `response_ser` (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseTool {
@@ -880,9 +866,6 @@ pub enum CustomToolGrammarSyntax {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
-// Variant names intentionally mirror the spec's `input_*` tag set; the shared
-// prefix communicates the input-only restriction that justifies this enum's
-// existence (see type-level docs above).
 #[expect(
     clippy::enum_variant_names,
     reason = "variant names mirror spec `input_*` tags by design"
@@ -1217,9 +1200,6 @@ pub struct ShellExit {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", deny_unknown_fields)]
 #[serde(rename_all = "snake_case")]
-// Variant names intentionally mirror the spec's `*_file` tag set; the shared
-// `File` postfix tracks the spec verbatim and keeps the type discriminator
-// symmetric with the JSON wire shape.
 #[expect(
     clippy::enum_variant_names,
     reason = "variant names mirror spec `create_file` / `delete_file` / `update_file` tags by design"
@@ -1563,10 +1543,6 @@ pub struct RequireApprovalFilter {
     pub read_only: Option<bool>,
 }
 
-// ============================================================================
-// Computer Tool
-// ============================================================================
-
 /// Computer-use preview tool payload.
 ///
 /// Spec (openai-responses-api-spec.md §tools): `ComputerUsePreview
@@ -1721,10 +1697,6 @@ pub enum ComputerCallOutputContent {
     },
 }
 
-// ============================================================================
-// Reasoning Parameters
-// ============================================================================
-
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ResponseReasoningParam {
@@ -1833,15 +1805,12 @@ impl ReasoningSummary {
     }
 }
 
-// ============================================================================
-// Input/Output Items
-// ============================================================================
-
 /// Content can be either a simple string or array of content parts (for SimpleInputMessage)
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum StringOrContentParts {
     String(String),
+    #[serde(deserialize_with = "crate::kind_read::list")]
     Array(Vec<ResponseContentPart>),
 }
 
@@ -1936,6 +1905,7 @@ pub enum ResponseInputOutputItem {
     Message {
         id: String,
         role: String,
+        #[serde(deserialize_with = "crate::kind_read::list")]
         content: Vec<ResponseContentPart>,
         #[serde(skip_serializing_if = "Option::is_none")]
         status: Option<String>,
@@ -1951,11 +1921,11 @@ pub enum ResponseInputOutputItem {
         /// strips non-conforming IDs before resending history.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
+        #[serde(default, deserialize_with = "crate::kind_read::list_or_null")]
         summary: Vec<SummaryTextContent>,
         #[serde(
             default,
-            deserialize_with = "deserialize_null_as_empty_vec",
+            deserialize_with = "crate::kind_read::list_or_null",
             skip_serializing_if = "Vec::is_empty"
         )]
         content: Vec<ResponseReasoningContent>,
@@ -2487,45 +2457,54 @@ pub enum ResponseInputOutputItem {
 /// field, and the same for a `message` sent without an `id`, which fails
 /// its tagged variant and lands in the same fallback. Both are read field
 /// by field instead, so the refusal names the field (`content[1].detail:
-/// unknown variant ...`); every other item is read in place by the reader
-/// of the tagged shapes alone ([`TaggedItem`]) when its `type` names one,
-/// and by the derived reader otherwise or when that shape refuses it, its
-/// refusal traced to the part it is about when the item carries parts, or
-/// to the item's own field (see [`typed_item_refusal`]).
+/// unknown variant ...`); every other item is read in place when its `type` names
+/// a tagged shape — first by [`try_take_hot_tagged_item`] for the four hot kinds
+/// (`message`, `reasoning`, `function_call`, `function_call_output`) and directly
+/// by [`TaggedItem`] for every other tagged kind (or when declined) — and by the
+/// derived reader otherwise or on refusal (see [`typed_item_refusal`]).
 struct InputItem(ResponseInputOutputItem);
 
 impl<'de> Deserialize<'de> for InputItem {
+    #[inline(never)]
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let fields = ItemFields::deserialize(deserializer)?;
+        let mut fields = ItemFields::deserialize(deserializer)?;
         let has = |name: &str| fields.get(name).is_some();
-        let item_type = fields.get("type");
-        let kind = item_type.and_then(Value::as_str);
-        // A message without a `type` carries a role and a content, or one
-        // of them and no `id`: an `{id, content}` or `{id, role}` stays the
-        // item reference the derived reader reads it as. A `message` with an
-        // `id` and a string `content` is the untagged shape too (the derived
-        // reader drops the `id`), read field by field so its refusal names
-        // the field and not the `content` the shape takes.
-        let by_field = if has("type") {
+        let type_idx = fields.0.iter().position(|(key, _)| key == "type");
+        let kind = type_idx.and_then(|idx| fields.0[idx].1.as_str());
+        // A message without a `type` carries a role and a content, or one of them and no `id`; a
+        // `message` with an `id` and string `content` is read field by field so its refusal names
+        // the field.
+        let by_field = if type_idx.is_some() {
             kind == Some("message")
                 && (!has("id") || fields.get("content").is_some_and(Value::is_string))
         } else {
             (has("role") && has("content")) || (!has("id") && (has("role") || has("content")))
         };
         let tag = (kind == Some("message")).then_some(SimpleInputMessageTypeTag::Message);
+        let is_hot = matches!(
+            kind,
+            Some("message" | "reasoning" | "function_call" | "function_call_output")
+        );
         let item = if by_field {
             simple_input_message(fields, tag)
         } else {
             // An item reference carries a `type` and has no tagged shape.
-            let in_place = item_type
+            let in_place = type_idx
                 .filter(|_| kind.is_some_and(|kind| kind != "item_reference"))
-                .and_then(|item_type| {
-                    let entries = fields.0.iter().map(|(name, value)| (name.as_str(), value));
-                    tagged_item(
-                        item_type,
-                        MapDeserializer::<_, serde_json::Error>::new(entries),
-                    )
-                    .ok()
+                .and_then(|idx| {
+                    (if is_hot {
+                        try_take_hot_tagged_item(idx, &mut fields)
+                    } else {
+                        None
+                    })
+                    .or_else(|| {
+                        let entries = fields.0.iter().map(|(name, value)| (name.as_str(), value));
+                        tagged_item(
+                            &fields.0[idx].1,
+                            MapDeserializer::<_, serde_json::Error>::new(entries),
+                        )
+                        .ok()
+                    })
                 });
             match in_place {
                 Some(item) => Ok(item),
@@ -2602,10 +2581,16 @@ fn simple_input_message(
     mut fields: ItemFields,
     r#type: Option<SimpleInputMessageTypeTag>,
 ) -> Result<ResponseInputOutputItem, String> {
-    let role = required_field(&mut fields, "role")?;
+    let role = required_string(&mut fields, "role")?;
     let content = match fields.take("content") {
         Some(Value::String(text)) => StringOrContentParts::String(text),
-        Some(Value::Array(parts)) => StringOrContentParts::Array(content_parts("content", &parts)?),
+        Some(Value::Array(parts)) => StringOrContentParts::Array(if parts.is_empty() {
+            Vec::new()
+        } else if let Some(extras) = validate_parts(&parts) {
+            take_parts(parts, extras)
+        } else {
+            content_parts("content", &parts)?
+        }),
         Some(other) => {
             let expected: &dyn serde::de::Expected = &"a string or an array of content parts";
             let error =
@@ -2614,7 +2599,7 @@ fn simple_input_message(
         }
         None => return Err("missing field `content`".to_string()),
     };
-    let phase = optional_field(&mut fields, "phase")?;
+    let phase = optional_message_phase(&mut fields)?;
     Ok(ResponseInputOutputItem::SimpleInputMessage {
         content,
         role,
@@ -2624,8 +2609,12 @@ fn simple_input_message(
 }
 
 /// The parts under `field`, each from its buffered value so a refusal names
-/// the part and its field.
+/// the part and its field. Inside [`crate::kind_read::enter_direct`], reads through
+/// `ByKind` directly; any refusal retries outside the guard to format the path.
 fn content_parts(field: &str, parts: &[Value]) -> Result<Vec<ResponseContentPart>, String> {
+    if crate::kind_read::is_direct() {
+        return crate::kind_read::slice(parts).map_err(|error| error.to_string());
+    }
     parts
         .iter()
         .enumerate()
@@ -2703,7 +2692,7 @@ fn typed_item_refusal(item: &Value, derived: serde_json::Error) -> String {
     };
     if kind == Some("item_reference") {
         let mut fields = ItemFields(fields.clone().into_iter().collect());
-        return required_field::<String>(&mut fields, "id")
+        return required_string(&mut fields, "id")
             .err()
             .unwrap_or_else(|| derived.to_string());
     }
@@ -2762,6 +2751,7 @@ enum TaggedItem {
     Message {
         id: String,
         role: String,
+        #[serde(deserialize_with = "crate::kind_read::list")]
         content: Vec<ResponseContentPart>,
         status: Option<String>,
         #[serde(default)]
@@ -2771,9 +2761,9 @@ enum TaggedItem {
     Reasoning {
         #[serde(default)]
         id: Option<String>,
-        #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
+        #[serde(default, deserialize_with = "crate::kind_read::list_or_null")]
         summary: Vec<SummaryTextContent>,
-        #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
+        #[serde(default, deserialize_with = "crate::kind_read::list_or_null")]
         content: Vec<ResponseReasoningContent>,
         #[serde(default)]
         encrypted_content: Option<String>,
@@ -3165,30 +3155,369 @@ fn refused_field(
     None
 }
 
-/// `fields[name]` as a `T`, the refusal naming the field; serde's words for
-/// a missing one.
-fn required_field<T: serde::de::DeserializeOwned>(
-    fields: &mut ItemFields,
+#[cold]
+#[inline(never)]
+fn field_value_error<T: serde::de::DeserializeOwned>(
     name: &str,
+    value: Value,
 ) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|error| format!("{name}: {error}"))
+}
+
+fn required_string(fields: &mut ItemFields, name: &str) -> Result<String, String> {
     match fields.take(name) {
-        Some(value) => serde_json::from_value(value).map_err(|error| format!("{name}: {error}")),
+        Some(Value::String(text)) => Ok(text),
+        Some(other) => field_value_error(name, other),
         None => Err(format!("missing field `{name}`")),
     }
 }
 
-/// `fields[name]` as a `T` when present and not null, the refusal naming
-/// the field.
-fn optional_field<T: serde::de::DeserializeOwned>(
-    fields: &mut ItemFields,
-    name: &str,
-) -> Result<Option<T>, String> {
-    match fields.take(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| format!("{name}: {error}")),
+fn parse_message_phase(text: &str) -> Option<MessagePhase> {
+    match text {
+        "commentary" => Some(MessagePhase::Commentary),
+        "final_answer" => Some(MessagePhase::FinalAnswer),
+        _ => None,
     }
+}
+
+fn optional_message_phase(fields: &mut ItemFields) -> Result<Option<MessagePhase>, String> {
+    match fields.take("phase") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if parse_message_phase(&s).is_some() => Ok(parse_message_phase(&s)),
+        Some(other) => field_value_error("phase", other).map(Some),
+    }
+}
+
+fn obj_type(m: &serde_json::Map<String, Value>) -> Option<&str> {
+    m.iter()
+        .find(|(k, _)| k.as_str() == "type")
+        .and_then(|(_, v)| v.as_str())
+}
+
+fn has_str(m: &serde_json::Map<String, Value>, key: &str) -> bool {
+    m.iter().any(|(k, v)| k == key && v.is_string())
+}
+
+fn parse_details(v: &Value) -> Option<(Detail, Option<FileDetail>)> {
+    let s = match v {
+        Value::String(s) => s.as_str(),
+        Value::Object(m) if m.len() == 1 => m
+            .iter()
+            .next()
+            .filter(|(_, x)| x.is_null() || x.as_object().is_some_and(serde_json::Map::is_empty))?
+            .0
+            .as_str(),
+        _ => return None,
+    };
+    Some(match s {
+        "auto" => (Detail::Auto, Some(FileDetail::Auto)),
+        "low" => (Detail::Low, Some(FileDetail::Low)),
+        "high" => (Detail::High, Some(FileDetail::High)),
+        "original" => (Detail::Original, None),
+        _ => return None,
+    })
+}
+
+type PartExtras = Vec<(usize, Vec<Annotation>, Option<ChatLogProbs>)>;
+
+fn validate_parts(parts: &[Value]) -> Option<PartExtras> {
+    let mut extras = Vec::new();
+    for (idx, value) in parts.iter().enumerate() {
+        let m = value.as_object()?;
+        if !match obj_type(m) {
+            Some("input_text") => has_str(m, "text"),
+            Some("refusal") => has_str(m, "refusal"),
+            Some("output_text") => {
+                let (mut has_text, mut ann, mut lp): (bool, Option<Vec<Annotation>>, _) =
+                    (false, None, None);
+                for (k, v) in m {
+                    match k.as_str() {
+                        "text" => has_text = v.is_string(),
+                        "annotations" if v.as_array().is_some_and(Vec::is_empty) => {}
+                        "annotations" if v.is_array() => ann = Some(Vec::deserialize(v).ok()?),
+                        "annotations" => return None,
+                        "logprobs" if !v.is_null() => lp = Some(ChatLogProbs::deserialize(v).ok()?),
+                        _ => {}
+                    }
+                }
+                if has_text && (ann.is_some() || lp.is_some()) {
+                    if extras.is_empty() {
+                        extras.reserve_exact(1);
+                    }
+                    extras.push((idx, ann.unwrap_or_default(), lp));
+                }
+                has_text
+            }
+            Some(k @ ("input_image" | "input_file")) => {
+                let img = k == "input_image";
+                m.iter().all(|(f, v)| match f.as_str() {
+                    "file_id" => v.is_null() || v.is_string(),
+                    "image_url" if img => v.is_null() || v.is_string(),
+                    "file_data" | "file_url" | "filename" if !img => v.is_null() || v.is_string(),
+                    "detail" => {
+                        v.is_null() || parse_details(v).is_some_and(|(_, fd)| img || fd.is_some())
+                    }
+                    _ => true,
+                })
+            }
+            _ => false,
+        } {
+            return None;
+        }
+    }
+    Some(extras)
+}
+
+fn take_parts(parts: Vec<Value>, extras: PartExtras) -> Vec<ResponseContentPart> {
+    use ResponseContentPart as P;
+    let mut ex = extras.into_iter().peekable();
+    let mut out = Vec::with_capacity(parts.len());
+    for (i, value) in parts.into_iter().enumerate() {
+        let Value::Object(m) = value else { continue };
+        let kind = match obj_type(&m) {
+            Some("input_text") => 1u8,
+            Some("refusal") => 2,
+            Some("output_text") => 3,
+            Some("input_image") => 4,
+            _ => 5,
+        };
+        let (mut text, mut refusal) = (String::new(), String::new());
+        let (mut d, mut fd, mut data, mut id, mut url, mut name) =
+            (None, None, None, None, None, None);
+        for (k, v) in m {
+            match (k.as_str(), v) {
+                ("text", Value::String(s)) => text = s,
+                ("refusal", Value::String(s)) => refusal = s,
+                ("detail", v) => {
+                    (d, fd) = parse_details(&v).map_or((None, None), |(a, b)| (Some(a), b));
+                }
+                ("file_id", Value::String(s)) => id = Some(s),
+                ("image_url", Value::String(s)) if kind == 4 => url = Some(s),
+                ("file_data", Value::String(s)) if kind == 5 => data = Some(s),
+                ("file_url", Value::String(s)) if kind == 5 => url = Some(s),
+                ("filename", Value::String(s)) if kind == 5 => name = Some(s),
+                _ => {}
+            }
+        }
+        out.push(match kind {
+            1 => P::InputText { text },
+            2 => P::Refusal { refusal },
+            3 => {
+                let (annotations, logprobs) = ex
+                    .next_if(|x| x.0 == i)
+                    .map_or_else(Default::default, |x| (x.1, x.2));
+                P::OutputText {
+                    text,
+                    annotations,
+                    logprobs,
+                }
+            }
+            4 => P::InputImage {
+                detail: d,
+                file_id: id,
+                image_url: url,
+            },
+            _ => P::InputFile {
+                detail: fd,
+                file_data: data,
+                file_id: id,
+                file_url: url,
+                filename: name,
+            },
+        });
+    }
+    out
+}
+
+fn take_map_str(m: serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    m.into_iter().find_map(|(k, v)| match v {
+        Value::String(s) if k == key => Some(s),
+        _ => None,
+    })
+}
+
+fn take_tagged_texts<T>(e: &mut [(String, Value)], i: Option<usize>, f: fn(String) -> T) -> Vec<T> {
+    match i.map(|i| std::mem::take(&mut e[i].1)) {
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::Object(m) => take_map_str(m, "text").map(f),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn str_idx(idx: usize, value: &Value, allow_null: bool) -> Option<Option<usize>> {
+    match value {
+        Value::String(_) => Some(Some(idx)),
+        Value::Null if allow_null => Some(None),
+        _ => None,
+    }
+}
+
+fn take_opt_str(entries: &mut [(String, Value)], idx: Option<usize>) -> Option<String> {
+    match std::mem::take(&mut entries[idx?].1) {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// Moves the four hot kinds out of `f`; returning `None` leaves `f` untouched
+/// because every check runs before the first `std::mem::take`.
+#[inline(never)]
+fn try_take_hot_tagged_item(i: usize, f: &mut ItemFields) -> Option<ResponseInputOutputItem> {
+    match f.0[i].1.as_str()? {
+        "message" => try_take_message(f),
+        "reasoning" => try_take_reasoning(f),
+        "function_call" => try_take_function_item(f, false),
+        "function_call_output" => try_take_function_item(f, true),
+        _ => None,
+    }
+}
+
+fn try_take_message(fields: &mut ItemFields) -> Option<ResponseInputOutputItem> {
+    let (mut id, mut role, mut content, mut status, mut phase) = (None, None, None, None, None);
+    for (idx, (key, val)) in fields.0.iter().enumerate() {
+        match key.as_str() {
+            "id" => id = str_idx(idx, val, false)?,
+            "role" => role = str_idx(idx, val, false)?,
+            "content" if val.is_array() => content = Some(idx),
+            "content" => return None,
+            "status" => status = str_idx(idx, val, true)?,
+            "phase" => match val {
+                Value::Null => phase = None,
+                Value::String(s) => phase = Some(parse_message_phase(s)?),
+                _ => return None,
+            },
+            _ => {}
+        }
+    }
+    let (id, role, content) = (id?, role?, content?);
+    let extras = validate_parts(fields.0[content].1.as_array()?)?;
+    let e = &mut fields.0;
+    let content = match std::mem::take(&mut e[content].1) {
+        Value::Array(p) => take_parts(p, extras),
+        _ => Vec::new(),
+    };
+    Some(ResponseInputOutputItem::Message {
+        id: take_opt_str(e, Some(id)).unwrap_or_default(),
+        role: take_opt_str(e, Some(role)).unwrap_or_default(),
+        content,
+        status: take_opt_str(e, status),
+        phase,
+    })
+}
+
+fn try_take_reasoning(fields: &mut ItemFields) -> Option<ResponseInputOutputItem> {
+    let (mut id, mut summary, mut content, mut enc, mut status) = (None, None, None, None, None);
+    let tagged = |idx, val: &Value, tag| match val {
+        Value::Null => Some(None),
+        Value::Array(a) => a
+            .iter()
+            .all(|v| {
+                v.as_object()
+                    .is_some_and(|m| obj_type(m) == Some(tag) && has_str(m, "text"))
+            })
+            .then_some(Some(idx)),
+        _ => None,
+    };
+    for (idx, (key, val)) in fields.0.iter().enumerate() {
+        match key.as_str() {
+            "id" => id = str_idx(idx, val, true)?,
+            "summary" => summary = tagged(idx, val, "summary_text")?,
+            "content" => content = tagged(idx, val, "reasoning_text")?,
+            "encrypted_content" => enc = str_idx(idx, val, true)?,
+            "status" => status = str_idx(idx, val, true)?,
+            _ => {}
+        }
+    }
+    let e = &mut fields.0;
+    Some(ResponseInputOutputItem::Reasoning {
+        id: take_opt_str(e, id),
+        summary: take_tagged_texts(e, summary, |text| SummaryTextContent::SummaryText { text }),
+        content: take_tagged_texts(e, content, |text| ResponseReasoningContent::ReasoningText {
+            text,
+        }),
+        encrypted_content: take_opt_str(e, enc),
+        status: take_opt_str(e, status),
+    })
+}
+
+fn take_caller(e: &mut [(String, Value)], caller: Option<(usize, bool)>) -> Option<ToolCallCaller> {
+    match caller? {
+        (_, false) => Some(ToolCallCaller::Direct),
+        (i, true) => match std::mem::take(&mut e[i].1) {
+            Value::Object(m) => {
+                take_map_str(m, "caller_id").map(|caller_id| ToolCallCaller::Program { caller_id })
+            }
+            _ => None,
+        },
+    }
+}
+
+fn try_take_function_item(f: &mut ItemFields, is_output: bool) -> Option<ResponseInputOutputItem> {
+    use ResponseInputOutputItem as I;
+    let (mut id, mut call_id, mut caller, mut name, mut ns) = (None, None, None, None, None);
+    let (mut args, mut out, mut status) = (None, None, None);
+    for (idx, (key, val)) in f.0.iter().enumerate() {
+        match key.as_str() {
+            "id" => id = str_idx(idx, val, true)?,
+            "call_id" => call_id = str_idx(idx, val, is_output)?,
+            "caller" => match val {
+                Value::Null => caller = None,
+                Value::Object(m) => match obj_type(m) {
+                    Some("direct") => caller = Some((idx, false)),
+                    Some("program") if has_str(m, "caller_id") => caller = Some((idx, true)),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            "name" => name = str_idx(idx, val, is_output)?,
+            "namespace" => ns = str_idx(idx, val, true)?,
+            "arguments" if !is_output => args = str_idx(idx, val, false)?,
+            "output" if !is_output => out = str_idx(idx, val, true)?,
+            "output" if matches!(val, Value::String(_) | Value::Array(_)) => out = Some(idx),
+            "output" => return None,
+            "status" => status = str_idx(idx, val, true)?,
+            _ => {}
+        }
+    }
+    if is_output {
+        let oi = out?;
+        let ex = match &f.0[oi].1 {
+            Value::Array(p) => Some(validate_parts(p)?),
+            _ => None,
+        };
+        let e = &mut f.0;
+        let output = match (std::mem::take(&mut e[oi].1), ex) {
+            (Value::String(s), _) => StringOrContentParts::String(s),
+            (Value::Array(p), Some(ex)) => StringOrContentParts::Array(take_parts(p, ex)),
+            _ => StringOrContentParts::Array(Vec::new()),
+        };
+        return Some(I::FunctionCallOutput {
+            id: take_opt_str(e, id),
+            call_id: take_opt_str(e, call_id),
+            caller: take_caller(e, caller),
+            name: take_opt_str(e, name),
+            namespace: take_opt_str(e, ns),
+            output,
+            status: take_opt_str(e, status),
+        });
+    }
+    let (ci, ni, ai) = (call_id?, name?, args?);
+    let e = &mut f.0;
+    Some(I::FunctionToolCall {
+        id: take_opt_str(e, id),
+        call_id: take_opt_str(e, Some(ci)).unwrap_or_default(),
+        caller: take_caller(e, caller),
+        name: take_opt_str(e, Some(ni)).unwrap_or_default(),
+        namespace: take_opt_str(e, ns),
+        arguments: take_opt_str(e, Some(ai)).unwrap_or_default(),
+        output: take_opt_str(e, out),
+        status: take_opt_str(e, status),
+    })
 }
 
 /// The value as serde describes a refused one (`integer `7``, `map`, ...).
@@ -3276,7 +3605,8 @@ pub enum Annotation {
     FilePath { file_id: String, index: u32 },
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+crate::kind_read::by_kind! {
+#[derive(Debug, Clone, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseContentPart {
@@ -3289,7 +3619,7 @@ pub enum ResponseContentPart {
         logprobs: Option<ChatLogProbs>,
     },
     #[serde(rename = "input_text")]
-    InputText { text: String },
+    InputText { text: String, },
     /// `type: "input_image"` — reference to an image supplied by the client.
     /// Exactly one of `file_id` / `image_url` is typically set; both may be
     /// absent when only `detail` is being conveyed.
@@ -3320,7 +3650,8 @@ pub enum ResponseContentPart {
     /// `type: "refusal"` — model refusal surfaced as a content part (spec's
     /// `ResponseOutputRefusal`).
     #[serde(rename = "refusal")]
-    Refusal { refusal: String },
+    Refusal { refusal: String, },
+}
 }
 
 impl ResponseContentPart {
@@ -3346,25 +3677,29 @@ impl ResponseContentPart {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+crate::kind_read::by_kind! {
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseReasoningContent {
     #[serde(rename = "reasoning_text")]
-    ReasoningText { text: String },
+    ReasoningText { text: String, },
+}
 }
 
+crate::kind_read::by_kind! {
 /// Tagged content element carried in `Reasoning.summary`.
 ///
 /// OpenAI spec: `summary: array of SummaryTextContent { text, type: "summary_text" }`.
 /// Replaces the prior `Vec<String>` wire-type that broke bidirectional
 /// interoperability with spec-compliant clients.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryTextContent {
     #[serde(rename = "summary_text")]
-    SummaryText { text: String },
+    SummaryText { text: String, },
+}
 }
 
 /// MCP Tool information for the mcp_list_tools output item
@@ -3425,7 +3760,7 @@ where
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseOutputItem {
@@ -3746,10 +4081,6 @@ pub enum ResponseOutputItem {
     },
 }
 
-// ============================================================================
-// Built-in Tool Call Types
-// ============================================================================
-
 /// Status for web search tool calls (`WebSearchCallStatus` in the spec).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -3984,7 +4315,7 @@ pub struct IncompleteDetails {
 /// set none), so neither is skipped here. `mode`, `context` and
 /// `generate_summary` echo the request's when it set them, and are left out
 /// otherwise.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct ReasoningInfo {
     pub effort: Option<String>,
     pub summary: Option<String>,
@@ -4010,12 +4341,8 @@ impl From<&ResponseReasoningParam> for ReasoningInfo {
     }
 }
 
-// ============================================================================
-// Text Format (structured outputs)
-// ============================================================================
-
 /// Text configuration for structured output requests
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct TextConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<TextFormat>,
@@ -4052,7 +4379,7 @@ pub enum Verbosity {
 
 /// Text format: text (default), json_object (legacy), or json_schema (recommended)
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum TextFormat {
     #[serde(rename = "text")]
@@ -4091,16 +4418,12 @@ pub enum IncludeField {
     WebSearchCallResults,
 }
 
-// ============================================================================
-// Usage Types (Responses API format)
-// ============================================================================
-
 /// OpenAI Responses API usage format (different from standard UsageInfo).
 ///
 /// The public schema marks `input_tokens_details` and `output_tokens_details`
 /// required, so both blocks are always on the wire (zeros when nothing was
 /// cached or no reasoning tokens were counted).
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct ResponseUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
@@ -4118,7 +4441,7 @@ pub enum ResponsesUsage {
     Modern(ResponseUsage),
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct InputTokensDetails {
     pub cached_tokens: u32,
 }
@@ -4131,7 +4454,7 @@ impl From<&PromptTokenUsageInfo> for InputTokensDetails {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 pub struct OutputTokensDetails {
     pub reasoning_tokens: u32,
 }
@@ -4223,10 +4546,6 @@ impl ResponsesUsage {
     }
 }
 
-// ============================================================================
-// Helper Functions for Defaults
-// ============================================================================
-
 fn default_top_k() -> i32 {
     -1
 }
@@ -4243,16 +4562,12 @@ fn default_temperature() -> Option<f32> {
     Some(1.0)
 }
 
-// ============================================================================
-// Request/Response Types
-// ============================================================================
-
 /// The body of `POST /v1/responses`.
 ///
 /// Unknown top-level parameters are rejected (`deny_unknown_fields`), as the
 /// public API rejects them with `unknown_parameter`; a parameter the gateway
 /// accepts must be declared here, including the sampling extensions below.
-#[derive(Debug, Clone, Deserialize, Serialize, Validate, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Validate, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[validate(schema(function = "validate_responses_cross_parameters"))]
 pub struct ResponsesRequest {
@@ -4471,6 +4786,370 @@ pub struct ResponsesRequest {
     pub repetition_penalty: f32,
 }
 
+#[inline(always)]
+fn write_fresh_responses_field<T>(slot: &mut T, value: T) {
+    std::mem::forget(std::mem::replace(slot, value));
+}
+
+#[inline(always)]
+fn default_responses_request_with(input: ResponseInput, model: String) -> ResponsesRequest {
+    ResponsesRequest {
+        include: None,
+        background: None,
+        input,
+        instructions: None,
+        max_output_tokens: None,
+        max_tool_calls: None,
+        metadata: None,
+        model,
+        conversation: None,
+        parallel_tool_calls: None,
+        previous_response_id: None,
+        reasoning: None,
+        service_tier: None,
+        store: None,
+        stream: None,
+        temperature: default_temperature(),
+        tool_choice: None,
+        tools: None,
+        top_logprobs: None,
+        top_p: None,
+        truncation: None,
+        text: None,
+        user: None,
+        request_id: None,
+        priority: 0,
+        frequency_penalty: None,
+        presence_penalty: None,
+        stop: None,
+        prompt: None,
+        prompt_cache_key: None,
+        prompt_cache_retention: None,
+        safety_identifier: None,
+        stream_options: None,
+        context_management: None,
+        prompt_cache_options: None,
+        background_options: None,
+        moderation: None,
+        image: None,
+        access_programs: None,
+        client_metadata: None,
+        top_k: default_top_k(),
+        min_p: 0.0,
+        repetition_penalty: default_repetition_penalty(),
+    }
+}
+
+macro_rules! responses_seq_field {
+    (def, $seq:expr, $slot:expr, $idx:expr) => {
+        if let Some(value) = $seq.next_element()? {
+            write_fresh_responses_field($slot, value);
+        }
+    };
+    ($other:ident, $seq:expr, $slot:expr, $idx:expr) => {
+        let value = $seq.next_element()?.ok_or_else(|| {
+            serde::de::Error::invalid_length($idx, &"struct ResponsesRequest with 43 elements")
+        })?;
+        write_fresh_responses_field($slot, value);
+    };
+}
+
+macro_rules! responses_request_fields {
+    ($( $variant:ident => $field:ident : $seq_kind:ident ),* $(,)?) => {
+        #[derive(Clone, Copy)]
+        #[repr(u8)]
+        enum ResponsesRequestField {
+            $( $variant, )*
+        }
+
+        const RESPONSES_REQUEST_FIELDS: &[&str] = &[$( stringify!($field), )*];
+
+        impl ResponsesRequestField {
+            #[inline(always)]
+            const fn bit(self) -> u64 {
+                1u64 << (self as u8)
+            }
+
+            #[cold]
+            const fn name(self) -> &'static str {
+                match self {
+                    $( Self::$variant => stringify!($field), )*
+                }
+            }
+
+            #[inline]
+            fn from_str(key: &str) -> Option<Self> {
+                match key {
+                    $( stringify!($field) => Some(Self::$variant), )*
+                    _ => None,
+                }
+            }
+
+            #[cold]
+            fn from_index(index: u64) -> Option<Self> {
+                const ALL: &[ResponsesRequestField] = &[$( ResponsesRequestField::$variant, )*];
+                usize::try_from(index).ok().and_then(|i| ALL.get(i).copied())
+            }
+        }
+
+        const _: () = assert!(RESPONSES_REQUEST_FIELDS.len() <= u64::BITS as usize);
+        const _: () = assert!(RESPONSES_REQUEST_FIELDS.len() == 43);
+
+        #[inline(never)]
+        fn finish_responses_request_with_optional_fields<'de, A: serde::de::MapAccess<'de>>(
+            mut field: ResponsesRequestField,
+            mut map: A,
+            model: Option<String>,
+            input: Option<ResponseInput>,
+        ) -> Result<ResponsesRequest, A::Error> {
+            const REQUIRED_MASK: u64 =
+                ResponsesRequestField::Input.bit() | ResponsesRequestField::Model.bit();
+
+            let mut seen = field.bit();
+            let input_val = match input {
+                Some(v) => {
+                    seen |= ResponsesRequestField::Input.bit();
+                    v
+                }
+                None => ResponseInput::Text(String::new()),
+            };
+            let model_val = match model {
+                Some(v) => {
+                    seen |= ResponsesRequestField::Model.bit();
+                    v
+                }
+                None => String::new(),
+            };
+            let mut req = default_responses_request_with(input_val, model_val);
+            loop {
+                match field {
+                    $(
+                        ResponsesRequestField::$variant => {
+                            write_fresh_responses_field(&mut req.$field, map.next_value()?);
+                        }
+                    )*
+                }
+                let Some(next) = map.next_key_seed(ResponsesRequestKeySeed)? else {
+                    break;
+                };
+                let bit = next.bit();
+                if seen & bit != 0 {
+                    return Err(serde::de::Error::duplicate_field(next.name()));
+                }
+                seen |= bit;
+                field = next;
+            }
+            if seen & REQUIRED_MASK != REQUIRED_MASK {
+                return Err(missing_required_responses_field(seen));
+            }
+            Ok(req)
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn read_responses_request_seq<'de, A: serde::de::SeqAccess<'de>>(
+            mut seq: A,
+            req: &mut ResponsesRequest,
+        ) -> Result<(), A::Error> {
+            let mut idx: usize = 0;
+            $(
+                responses_seq_field!($seq_kind, seq, &mut req.$field, idx);
+                idx += 1;
+            )*
+            let _ = idx;
+            Ok(())
+        }
+
+        const _: fn(&ResponsesRequest) = |req| {
+            let ResponsesRequest { $( $field: _, )* } = req;
+        };
+    };
+}
+
+responses_request_fields! {
+    Include => include : opt,
+    Background => background : def,
+    Input => input : req,
+    Instructions => instructions : opt,
+    MaxOutputTokens => max_output_tokens : opt,
+    MaxToolCalls => max_tool_calls : opt,
+    Metadata => metadata : opt,
+    Model => model : req,
+    Conversation => conversation : opt,
+    ParallelToolCalls => parallel_tool_calls : opt,
+    PreviousResponseId => previous_response_id : opt,
+    Reasoning => reasoning : opt,
+    ServiceTier => service_tier : opt,
+    Store => store : opt,
+    Stream => stream : def,
+    Temperature => temperature : def,
+    ToolChoice => tool_choice : opt,
+    Tools => tools : opt,
+    TopLogprobs => top_logprobs : opt,
+    TopP => top_p : opt,
+    Truncation => truncation : opt,
+    Text => text : opt,
+    User => user : opt,
+    RequestId => request_id : opt,
+    Priority => priority : def,
+    FrequencyPenalty => frequency_penalty : opt,
+    PresencePenalty => presence_penalty : opt,
+    Stop => stop : opt,
+    Prompt => prompt : opt,
+    PromptCacheKey => prompt_cache_key : opt,
+    PromptCacheRetention => prompt_cache_retention : opt,
+    SafetyIdentifier => safety_identifier : opt,
+    StreamOptions => stream_options : opt,
+    ContextManagement => context_management : opt,
+    PromptCacheOptions => prompt_cache_options : def,
+    BackgroundOptions => background_options : def,
+    Moderation => moderation : def,
+    Image => image : def,
+    AccessPrograms => access_programs : def,
+    ClientMetadata => client_metadata : def,
+    TopK => top_k : def,
+    MinP => min_p : def,
+    RepetitionPenalty => repetition_penalty : def,
+}
+
+struct ResponsesRequestKeySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ResponsesRequestKeySeed {
+    type Value = ResponsesRequestField;
+
+    #[inline]
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ResponsesRequestKeySeed {
+    type Value = ResponsesRequestField;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline]
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        ResponsesRequestField::from_str(value)
+            .ok_or_else(|| serde::de::Error::unknown_field(value, RESPONSES_REQUEST_FIELDS))
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        ResponsesRequestField::from_index(value).ok_or_else(|| {
+            serde::de::Error::invalid_value(
+                serde::de::Unexpected::Unsigned(value),
+                &"field index 0 <= i < 43",
+            )
+        })
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => {
+                let text = String::from_utf8_lossy(value);
+                Err(serde::de::Error::unknown_field(
+                    &text,
+                    RESPONSES_REQUEST_FIELDS,
+                ))
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn missing_required_responses_field<E: serde::de::Error>(seen: u64) -> E {
+    if seen & ResponsesRequestField::Input.bit() == 0 {
+        serde::de::Error::missing_field(ResponsesRequestField::Input.name())
+    } else {
+        serde::de::Error::missing_field(ResponsesRequestField::Model.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for ResponsesRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ResponsesRequestVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ResponsesRequestVisitor {
+            type Value = ResponsesRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("struct ResponsesRequest")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut req = default_responses_request_with(
+                    ResponseInput::Text(String::new()),
+                    String::new(),
+                );
+                read_responses_request_seq(seq, &mut req)?;
+                Ok(req)
+            }
+
+            #[inline(never)]
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut model: Option<String> = None;
+                let mut input: Option<ResponseInput> = None;
+                while let Some(field) = map.next_key_seed(ResponsesRequestKeySeed)? {
+                    match field {
+                        ResponsesRequestField::Model => {
+                            if model.is_some() {
+                                return Err(serde::de::Error::duplicate_field(field.name()));
+                            }
+                            model = Some(map.next_value()?);
+                        }
+                        ResponsesRequestField::Input => {
+                            if input.is_some() {
+                                return Err(serde::de::Error::duplicate_field(field.name()));
+                            }
+                            input = Some(map.next_value()?);
+                        }
+                        optional => {
+                            return finish_responses_request_with_optional_fields(
+                                optional, map, model, input,
+                            );
+                        }
+                    }
+                }
+                let Some(input) = input else {
+                    return Err(serde::de::Error::missing_field(
+                        ResponsesRequestField::Input.name(),
+                    ));
+                };
+                let Some(model) = model else {
+                    return Err(serde::de::Error::missing_field(
+                        ResponsesRequestField::Model.name(),
+                    ));
+                };
+                Ok(default_responses_request_with(input, model))
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "ResponsesRequest",
+            RESPONSES_REQUEST_FIELDS,
+            ResponsesRequestVisitor,
+        )
+    }
+}
+
 /// The request's `input`: the conversation as an array of input items, or
 /// one text.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -4600,28 +5279,27 @@ impl Normalizable for ResponsesRequest {
     /// 2. Apply parallel_tool_calls defaults
     /// 3. Apply store field defaults
     fn normalize(&mut self) {
-        let has_declared_tools = all_declared_tools(self).next().is_some();
+        if self.tool_choice.is_none() || self.parallel_tool_calls.is_none() {
+            let has_declared_tools = has_declared_tools(self);
 
-        // 1. Apply tool_choice defaults (preserve any caller-supplied value)
-        if self.tool_choice.is_none() {
-            if has_declared_tools {
-                self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto));
-            } else if self.tools.is_some()
-                && self.previous_response_id.is_none()
-                && self.conversation.is_none()
-            {
-                // A continuation can inherit inline tools. Leave its choice
-                // open until the backend has loaded the preceding turn.
-                self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
+            if self.tool_choice.is_none() {
+                if has_declared_tools {
+                    self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::Auto));
+                } else if self.tools.is_some()
+                    && self.previous_response_id.is_none()
+                    && self.conversation.is_none()
+                {
+                    // A continuation can inherit inline tools. Leave its choice
+                    // open until the backend has loaded the preceding turn.
+                    self.tool_choice = Some(ResponsesToolChoice::Options(ToolChoiceOptions::None));
+                }
+            }
+
+            if self.parallel_tool_calls.is_none() && (self.tools.is_some() || has_declared_tools) {
+                self.parallel_tool_calls = Some(true);
             }
         }
 
-        // 2. Apply default for parallel_tool_calls if tools are present
-        if self.parallel_tool_calls.is_none() && (self.tools.is_some() || has_declared_tools) {
-            self.parallel_tool_calls = Some(true);
-        }
-
-        // 3. Ensure store defaults to true if not specified
         if self.store.is_none() {
             self.store = Some(true);
         }
@@ -4743,7 +5421,6 @@ pub fn validate_conversation_id(conv: &ConversationRef) -> Result<(), Validation
         ));
     }
 
-    // Check if the conversation ID contains only valid characters
     let is_valid = conv_id
         .chars()
         .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
@@ -4757,6 +5434,57 @@ pub fn validate_conversation_id(conv: &ConversationRef) -> Result<(), Validation
         ));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn any_valid_discovered_tool(tools: &[Value]) -> bool {
+    tools
+        .iter()
+        .any(|value| ResponseTool::deserialize(value).is_ok())
+}
+
+#[inline(never)]
+fn items_have_declared_tools(items: &[ResponseInputOutputItem]) -> bool {
+    items.iter().any(|item| match item {
+        ResponseInputOutputItem::AdditionalTools { tools, .. } => !tools.is_empty(),
+        ResponseInputOutputItem::ToolSearchOutput { tools, .. } => {
+            !tools.is_empty() && any_valid_discovered_tool(tools)
+        }
+        _ => false,
+    })
+}
+
+#[inline(never)]
+fn items_have_tool_source(items: &[ResponseInputOutputItem]) -> bool {
+    items.iter().any(|item| match item {
+        ResponseInputOutputItem::AdditionalTools { tools, .. } => !tools.is_empty(),
+        ResponseInputOutputItem::ToolSearchOutput { tools, .. } => !tools.is_empty(),
+        _ => false,
+    })
+}
+
+/// Whether `request` declares any top-level, inline, or valid discovered tool.
+fn has_declared_tools(request: &ResponsesRequest) -> bool {
+    if request.tools.as_deref().is_some_and(|t| !t.is_empty()) {
+        return true;
+    }
+    match &request.input {
+        ResponseInput::Items(items) => items_have_declared_tools(items),
+        ResponseInput::Text(_) => false,
+    }
+}
+
+/// Whether `request` carries any non-empty tool declaration source without
+/// deserializing discovered tool payloads.
+fn has_any_tool_source(request: &ResponsesRequest) -> bool {
+    if request.tools.as_deref().is_some_and(|t| !t.is_empty()) {
+        return true;
+    }
+    match &request.input {
+        ResponseInput::Items(items) => items_have_tool_source(items),
+        ResponseInput::Text(_) => false,
+    }
 }
 
 /// Iterate over top-level, inline, and discovered tool declarations.
@@ -4893,10 +5621,8 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
         return Ok(());
     };
 
-    // `none` and `auto` name no tool, so they stand without tools (with nothing
-    // to call, `auto` answers in text as an omitted `tool_choice` does); Codex
-    // sends `tools: []` with `tool_choice: "auto"` when it compacts a
-    // conversation.
+    // `none` and `auto` name no tool, so they stand without tools; Codex sends `tools: []` with
+    // `tool_choice: "auto"` when it compacts a conversation.
     if matches!(
         tool_choice,
         ResponsesToolChoice::Options(ToolChoiceOptions::None | ToolChoiceOptions::Auto)
@@ -4917,12 +5643,8 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
             .map(|(tool, inline)| (tool.as_ref(), *inline))
     };
 
-    // Validate tool references exist
     match tool_choice {
         ResponsesToolChoice::Function(choice) => {
-            // Accessor goes through `function_name()` so we stay agnostic to
-            // the underlying wire shape (flat vs. legacy nested) — both are
-            // normalized at deserialize time.
             if let Some(name) = tool_choice.function_name() {
                 let found = tools().any(|(tool, from_inline)| {
                     match (tool, choice.namespace.as_deref()) {
@@ -4957,7 +5679,6 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
             tools: allowed_tools,
             ..
         } => {
-            // Validate mode is "auto" or "required"
             if mode != "auto" && mode != "required" {
                 return Err(invalid(
                     "tool_choice_invalid_mode",
@@ -4967,12 +5688,6 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
                 ));
             }
 
-            // Validate that all function tool references exist. A short list
-            // searches the declarations for each reference; a longer one
-            // reads each declared name once for all its references, so its
-            // work grows with the references plus the declarations.
-            // Note: MCP and hosted tools don't need existence validation here
-            // as they are resolved dynamically at runtime
             let undeclared = if allowed_tools.len() > SEARCHED_ALLOWED_REFERENCES {
                 first_undeclared_function(allowed_tools, bare_function_names(tools()))
             } else {
@@ -5007,9 +5722,7 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
                 ));
             }
         }
-        // Remaining variants have no cross-field existence constraints —
-        // hosted built-ins, MCP server selection, custom tool names, and
-        // `apply_patch` / `shell` are resolved at routing time.
+        // Hosted, MCP, custom, `apply_patch` and `shell` choices are resolved at routing time.
         ResponsesToolChoice::Options(_)
         | ResponsesToolChoice::Types { .. }
         | ResponsesToolChoice::Mcp { .. }
@@ -5023,14 +5736,11 @@ fn validate_tool_choice_with_tools(request: &ResponsesRequest) -> Result<(), Val
 
 /// Schema-level validation for cross-field dependencies
 fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(), ValidationError> {
-    // 1. Validate tool_choice requires tools (enhanced)
     validate_tool_choice_with_tools(request)?;
 
-    // 2. `top_logprobs` without `include: ["message.output_text.logprobs"]` is
-    //    accepted as the public API accepts it: the logprobs are simply not
-    //    attached to the output text.
+    // `top_logprobs` without `include: ["message.output_text.logprobs"]` is accepted as the public
+    // API accepts it; the logprobs are simply not attached.
 
-    // 3. Validate conversation and previous_response_id are mutually exclusive
     if request.conversation.is_some() && request.previous_response_id.is_some() {
         return Err(invalid(
             "mutually_exclusive_parameters",
@@ -5038,22 +5748,30 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
         ));
     }
 
-    // 4. The public OpenAI API's rules on request content beyond the schema
-    //    hold for OpenAI's own models only; a self-hosted model passes these
-    //    shapes through to the engine, whose grammar compiler decides what it
-    //    can constrain (see `profile::is_openai_vendor_model`).
-    if is_openai_vendor_model(&request.model) {
+    // The public API's content rules hold for OpenAI's own models only; a self-hosted model passes
+    // these shapes to the engine, whose grammar compiler decides.
+    if needs_openai_structured_output_rules(request) && is_openai_vendor_model(&request.model) {
         validate_openai_structured_output_rules(request)?;
     }
 
-    // 5. `background: true` with `store: false` is a valid pair, as in the
-    //    public API: the gateway keeps such a response for its polling
-    //    window, then retains nothing of it.
-
-    // Tool-result-only continuations are valid; validate_response_input checks
-    // individual items without requiring a message already held in history.
+    // `background: true` with `store: false` is valid, as in the public API: the response is kept
+    // for its polling window, then nothing is retained.
 
     Ok(())
+}
+
+/// Whether `request` has a declared tool or a structured text format that
+/// `validate_openai_structured_output_rules` inspects.
+fn needs_openai_structured_output_rules(request: &ResponsesRequest) -> bool {
+    matches!(
+        request.text.as_ref().and_then(|t| t.format.as_ref()),
+        Some(
+            TextFormat::JsonSchema {
+                strict: Some(true),
+                ..
+            } | TextFormat::JsonObject
+        )
+    ) || has_any_tool_source(request)
 }
 
 /// The public OpenAI API's structured-output rules: a strict function schema
@@ -5061,22 +5779,25 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
 /// text format pins `additionalProperties: false` on every object node, and a
 /// `json_object` format needs the word "json" somewhere in the prompt
 /// (instructions or input text).
+#[inline(never)]
 fn validate_openai_structured_output_rules(
     request: &ResponsesRequest,
 ) -> Result<(), ValidationError> {
-    for (tool, _) in all_declared_tools(request) {
-        match tool.as_ref() {
-            ResponseTool::Function(function_tool) => {
-                validate_strict_function_schema(&function_tool.function)?;
-            }
-            ResponseTool::Namespace(namespace) => {
-                for member in &namespace.tools {
-                    if let NamespaceTool::Function(function_tool) = member {
-                        validate_strict_function_schema(&function_tool.function)?;
+    if has_any_tool_source(request) {
+        for (tool, _) in all_declared_tools(request) {
+            match tool.as_ref() {
+                ResponseTool::Function(function_tool) => {
+                    validate_strict_function_schema(&function_tool.function)?;
+                }
+                ResponseTool::Namespace(namespace) => {
+                    for member in &namespace.tools {
+                        if let NamespaceTool::Function(function_tool) = member {
+                            validate_strict_function_schema(&function_tool.function)?;
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -5242,10 +5963,6 @@ pub fn validate_input_message_role(role: &str) -> Result<(), ValidationError> {
     ))
 }
 
-// ============================================================================
-// Field-Level Validation Functions
-// ============================================================================
-
 /// Validates response input is not empty and has valid content
 fn validate_response_input(input: &ResponseInput) -> Result<(), ValidationError> {
     match input {
@@ -5258,7 +5975,6 @@ fn validate_response_input(input: &ResponseInput) -> Result<(), ValidationError>
             if items.is_empty() {
                 return Err(invalid("input_items_empty", "Input items cannot be empty"));
             }
-            // Validate each item has valid content
             for (item_idx, item) in items.iter().enumerate() {
                 validate_input_item(item, item_idx)?;
             }
@@ -5325,10 +6041,8 @@ fn validate_input_item(
         ResponseInputOutputItem::Compaction { .. } => {}
         ResponseInputOutputItem::ComputerCall { .. } => {}
         ResponseInputOutputItem::ComputerCallOutput { .. } => {}
-        // CustomToolCall is model-generated and echoed back on multi-turn
-        // replay; matches the FunctionToolCall arm above with no content
-        // validation so a parameterless custom tool with empty input can
-        // round-trip cleanly.
+        // No content validation, so a parameterless custom tool with empty input can round-trip on
+        // replay.
         ResponseInputOutputItem::CustomToolCall { .. } => {}
         ResponseInputOutputItem::CustomToolCallOutput { output, .. } => match output {
             CustomToolCallOutputContent::Text(s) if s.is_empty() => {
@@ -5345,41 +6059,20 @@ fn validate_input_item(
             }
             _ => {}
         },
-        // ShellCall is model-generated and echoed back on multi-turn replay;
-        // mirrors FunctionToolCall above with no content validation so a
-        // parameterless shell call can round-trip cleanly.
         ResponseInputOutputItem::ShellCall { .. } => {}
         ResponseInputOutputItem::ShellCallOutput { .. } => {
-            // The router returns 501 for shell calls, so SMG never synthesises
-            // a ShellCallOutput itself. Skip content validation here so
-            // round-tripping a previously-recorded response (even with an
-            // empty chunk list) stays lossless — the cross-turn replay
-            // contract is the motivating use case for keeping this arm
-            // content-agnostic.
+            // SMG never synthesises a ShellCallOutput (shell calls get 501); content is not
+            // validated so a recorded response, even with an empty chunk list, replays.
         }
-        // A bare reference to a prior item; no content to validate.
         ResponseInputOutputItem::ItemReference { .. } => {}
-        // ApplyPatchCall is model-generated and echoed back on multi-turn
-        // replay; matches the FunctionToolCall / CustomToolCall arms with no
-        // diff/path validation — the operation payload is structurally
-        // enforced by the `ApplyPatchOperation` enum, and accepting empty
-        // diffs for `create_file` / `update_file` preserves round-trip
-        // fidelity with items emitted by upstream providers.
+        // Empty diffs for `create_file` / `update_file` are accepted to round-trip items emitted by
+        // upstream providers.
         ResponseInputOutputItem::ApplyPatchCall { .. } => {}
-        // ApplyPatchCallOutput.output is optional log text per spec
-        // (openai-responses-api-spec.md §ApplyPatchCallOutput L251); an
-        // absent or empty log is spec-legal (a clean `completed` with no
-        // output, or a `failed` where the executor had nothing to log) so
-        // no emptiness check applies here.
         ResponseInputOutputItem::ApplyPatchCallOutput { .. } => {}
-        // Validation mirrors `ComputerCall` / `ImageGenerationCall` above
-        // (no payload-level content checks).
         ResponseInputOutputItem::LocalShellCall { .. } => {}
         ResponseInputOutputItem::LocalShellCallOutput { .. } => {}
-        // MCP call/list-tools input items replayed for stateless multi-turn.
-        // Matches `McpApprovalRequest` above with no content validation so an
-        // abridged or in-flight call (output / error absent) can round-trip
-        // cleanly.
+        // No content validation, so an abridged or in-flight call (output / error absent) can
+        // round-trip.
         ResponseInputOutputItem::McpCall { .. } => {}
         ResponseInputOutputItem::McpListTools { .. } => {}
         ResponseInputOutputItem::ToolSearchCall { .. }
@@ -5482,15 +6175,10 @@ pub fn validate_response_tools_at(
     tools: &[ResponseTool],
     prefix: &str,
 ) -> Result<(), ValidationError> {
-    // MCP server_label must be present and unique (case-insensitive).
     let mut seen_mcp_labels: HashSet<String> = HashSet::new();
 
     for (idx, tool) in tools.iter().enumerate() {
         match tool {
-            // A function has a name, and its parameters are a JSON Schema
-            // object (the strict-mode pin on additionalProperties is a
-            // public-API rule applied under the OpenAI vendor profile in the
-            // cross-parameter validation).
             ResponseTool::Function(function_tool) => {
                 let function = &function_tool.function;
                 if function.name.is_empty() {
@@ -5500,17 +6188,11 @@ pub fn validate_response_tools_at(
                 validate_function_parameters(function, at)?;
                 validate_function_tool_keys(function, at)?;
             }
-            // A custom tool has a name: the model is given a function of that
-            // name for it.
             ResponseTool::Custom(custom) => {
                 if custom.name.is_empty() {
                     return Err(empty_tool_name(&format!("{prefix}[{idx}].name")));
                 }
             }
-            // A namespace has a name, and so has each of its members: the
-            // model addresses a member as `namespace.member`. A function
-            // member is handed to the model as a function of its own, so its
-            // parameters are held to a top-level function's rule.
             ResponseTool::Namespace(namespace) => {
                 if namespace.name.is_empty() {
                     return Err(empty_tool_name(&format!("{prefix}[{idx}].name")));
@@ -5551,8 +6233,6 @@ pub fn validate_response_tools_at(
                 ));
             }
 
-            // OpenAI spec-compatible validation: require a non-empty label that starts with a
-            // letter and contains only letters, digits, '-' and '_'.
             let valid = raw_label.starts_with(|c: char| c.is_ascii_alphabetic())
                 && raw_label
                     .chars()
@@ -5576,9 +6256,6 @@ pub fn validate_response_tools_at(
                 ));
             }
 
-            // One of `server_url` or `connector_id` is required, and the two
-            // are mutually exclusive. Reject payloads that set both so
-            // downstream target resolution is unambiguous.
             if mcp.server_url.is_some() && mcp.connector_id.is_some() {
                 return Err(invalid(
                     "mcp_tool_conflicting_targets",
@@ -5833,29 +6510,15 @@ pub fn generate_id(prefix: &str) -> String {
 /// or a bare id, the shape the crate wrote before, which stored responses
 /// keep.
 mod response_conversation {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serialize};
 
     use crate::common::ConversationRef;
 
     /// The object the public API writes.
     #[derive(Serialize)]
-    struct ResponseConversation<'a> {
+    pub(super) struct ResponseConversation<'a> {
         /// The id of the conversation the response is linked to.
-        id: &'a str,
-    }
-
-    #[expect(
-        clippy::ref_option,
-        reason = "serde's `with` hands the field to its serializer by reference"
-    )]
-    pub(super) fn serialize<S: Serializer>(
-        conversation: &Option<String>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match conversation {
-            Some(id) => ResponseConversation { id }.serialize(serializer),
-            None => serializer.serialize_none(),
-        }
+        pub(super) id: &'a str,
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
@@ -5881,7 +6544,7 @@ mod response_conversation {
 /// `conversation` is omitted when the response is not linked to one, as the
 /// public API does.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[non_exhaustive]
 pub struct ResponsesResponse {
     /// Response ID
@@ -5911,7 +6574,7 @@ pub struct ResponsesResponse {
     /// reader does: a response stored before the object was written is
     /// served back with the bare id, and a client generated from the schema
     /// reads it too.
-    #[serde(default, with = "response_conversation")]
+    #[serde(default, deserialize_with = "response_conversation::deserialize")]
     #[schemars(with = "Option<ConversationRef>")]
     pub conversation: Option<String>,
 
@@ -6065,6 +6728,385 @@ impl ResponsesResponse {
     /// Check if the response terminated as incomplete (max_output_tokens / content_filter)
     pub fn is_incomplete(&self) -> bool {
         matches!(self.status, ResponseStatus::Incomplete)
+    }
+}
+
+// Direct `Serialize` impls for Responses wire types: per-slot wrappers inline hot
+// fields without changing wire JSON, empty containers skip iterator setup, and
+// cold variants stay out-of-line.
+mod response_ser {
+    use serde::{
+        ser::{SerializeMap, SerializeSeq, SerializeStruct},
+        Serialize, Serializer,
+    };
+
+    use super::*;
+
+    #[cold]
+    #[inline(never)]
+    fn ser_cold<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        v.serialize(s)
+    }
+
+    #[inline(never)]
+    fn ser_oob<T: Serialize + ?Sized, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        v.serialize(s)
+    }
+
+    struct Slot<const S: u8, const COLD: bool, T>(T);
+    impl<const S: u8, const COLD: bool, T: Serialize> Serialize for Slot<S, COLD, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            if COLD {
+                ser_cold(&self.0, s)
+            } else {
+                self.0.serialize(s)
+            }
+        }
+    }
+
+    struct Opt<const S: u8, const COLD: bool, T>(Option<T>);
+    impl<const S: u8, const COLD: bool, T: Serialize> Serialize for Opt<S, COLD, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match &self.0 {
+                Some(v) if COLD => ser_cold(&Some(v), s),
+                Some(v) => s.serialize_some(v),
+                None => s.serialize_none(),
+            }
+        }
+    }
+
+    struct Slice<'a, const S: u8, const OOB: bool, T>(&'a [T]);
+    impl<const S: u8, const OOB: bool, T: Serialize> Serialize for Slice<'_, S, OOB, T> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            if self.0.is_empty() {
+                s.serialize_seq(Some(0))?.end()
+            } else if OOB {
+                ser_oob(self.0, s)
+            } else {
+                let mut seq = s.serialize_seq(Some(self.0.len()))?;
+                for item in self.0 {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+        }
+    }
+
+    struct Meta<'a>(&'a HashMap<String, Value>);
+    impl Serialize for Meta<'_> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            if self.0.is_empty() {
+                s.serialize_map(Some(0))?.end()
+            } else {
+                ser_oob(self.0, s)
+            }
+        }
+    }
+
+    struct SerToolChoice<'a>(&'a ResponsesToolChoice);
+    impl Serialize for SerToolChoice<'_> {
+        #[inline(always)]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self.0 {
+                ResponsesToolChoice::Options(o) => o.serialize(s),
+                other => ser_cold(other, s),
+            }
+        }
+    }
+
+    macro_rules! ser_struct {
+        (@cnt req $e:expr) => { 1usize };
+        (@cnt nonempty $e:expr) => { usize::from(!$e.is_empty()) };
+        (@cnt $opt:ident $e:expr) => { usize::from($e.is_some()) };
+        (@emit $s:ident, req $k:expr, $e:expr) => { $s.serialize_field($k, &$e)?; };
+        (@emit $s:ident, opt $k:expr, $e:expr) => {
+            if let Some(v) = $e { $s.serialize_field($k, &Some(v))?; } else { $s.skip_field($k)?; }
+        };
+        (@emit $s:ident, optbare $k:expr, $e:expr) => {
+            if let Some(v) = $e { $s.serialize_field($k, &v)?; } else { $s.skip_field($k)?; }
+        };
+        (@emit $s:ident, optref $k:expr, $e:expr) => {
+            if $e.is_some() { $s.serialize_field($k, $e)?; } else { $s.skip_field($k)?; }
+        };
+        (@emit $s:ident, nonempty $k:expr, $e:expr) => {
+            if $e.is_empty() { $s.skip_field($k)?; } else { $s.serialize_field($k, &$e)?; }
+        };
+        (@me $m:ident, req $k:expr, $e:expr) => { $m.serialize_entry($k, &$e)?; };
+        (@me $m:ident, optbare $k:expr, $e:expr) => { if let Some(v) = $e { $m.serialize_entry($k, &v)?; } };
+        (map $ser:expr, { $( $kind:ident $k:expr => $e:expr );* $(;)? }) => {{
+            let mut m = $ser.serialize_map(Some(0usize $( + ser_struct!(@cnt $kind $e) )*))?;
+            $( ser_struct!(@me m, $kind $k, $e); )*
+            m.end()
+        }};
+        ($ser:expr, $name:expr, { $( $kind:ident $k:expr => $e:expr );* $(;)? }) => {{
+            let mut s = $ser.serialize_struct($name, 0usize $( + ser_struct!(@cnt $kind $e) )*)?;
+            $( ser_struct!(@emit s, $kind $k, $e); )*
+            s.end()
+        }};
+    }
+
+    macro_rules! impl_ser_structs {
+        ($( #[$attr:meta] $ty:ident { $( $kind:ident $f:ident => $e:expr );* $(;)? } )*) => {
+            $(
+                impl Serialize for $ty {
+                    #[$attr]
+                    fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                        let Self { $( $f, )* } = self;
+                        ser_struct! { s, stringify!($ty), { $( $kind stringify!($f) => $e );* } }
+                    }
+                }
+            )*
+        };
+    }
+
+    macro_rules! impl_tagged_enum {
+        (@cold $ty:ident { $( $cvar:ident => $ctag:literal [ $( $ckind:ident $cf:ident ),* ]; )+ }) => {
+            #[cold]
+            #[inline(never)]
+            fn cold<Ser: Serializer>(val: &$ty, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                match val {
+                    $(
+                        $ty::$cvar { $( $cf, )* } => ser_struct! { s, stringify!($ty), {
+                            req "type" => $ctag;
+                            $( $ckind stringify!($cf) => $cf );*
+                        }},
+                    )+
+                    other => other.serialize(s),
+                }
+            }
+        };
+        (@cold $ty:ident {}) => {};
+        (
+            #[$attr:meta] $ty:ident {
+                hot { $( $hvar:ident $( { $( $hf:ident ),* } )? => $htag:literal slot $hslot:literal [ $( $hkind:ident $hk:ident => $he:expr );* $(;)? ]; )* }
+                cold { $( $cvar:ident => $ctag:literal [ $( $ckind:ident $cf:ident ),* ]; )* }
+            }
+        ) => {
+            impl Serialize for $ty {
+                #[$attr]
+                fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                    impl_tagged_enum!(@cold $ty { $( $cvar => $ctag [ $( $ckind $cf ),* ]; )* });
+                    match self {
+                        $(
+                            Self::$hvar $( { $( $hf, )* } )? => ser_struct! { s, stringify!($ty), {
+                                req "type" => Slot::<$hslot, false, _>($htag);
+                                $( $hkind stringify!($hk) => $he );*
+                            }},
+                        )*
+                        $( other @ Self::$cvar { .. } => cold(other, s), )*
+                    }
+                }
+            }
+        };
+    }
+
+    macro_rules! cold_tools {
+        (newtypes { $($nv:ident($nt:ty) => $tag:literal),* $(,)? } units { $($uv:ident => $utag:literal),* $(,)? }) => {
+            #[inline(never)]
+            fn ser_cold_tool<Ser: Serializer>(tool: &ResponseTool, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+                match tool {
+                    $(ResponseTool::$nv(t) => {
+                        #[derive(Serialize)]
+                        #[serde(tag = "type")]
+                        enum Tagged<'a> { #[serde(rename = $tag)] V(&'a $nt) }
+                        Tagged::V(t).serialize(s)
+                    })*
+                    $(ResponseTool::$uv => ser_struct! { s, "ResponseTool", { req "type" => $utag; } },)*
+                }
+            }
+        };
+    }
+
+    cold_tools! {
+        newtypes {
+            Function(FunctionTool) => "function", WebSearchPreview(WebSearchPreviewTool) => "web_search_preview", WebSearch(WebSearchTool) => "web_search",
+            CodeInterpreter(CodeInterpreterTool) => "code_interpreter", Mcp(McpTool) => "mcp", FileSearch(FileSearchTool) => "file_search",
+            ImageGeneration(ImageGenerationTool) => "image_generation", ComputerUsePreview(ComputerUsePreviewTool) => "computer_use_preview",
+            Custom(CustomTool) => "custom", Namespace(NamespaceToolDef) => "namespace", Shell(ShellTool) => "shell",
+            ApplyPatch(ApplyPatchTool) => "apply_patch", ToolSearch(ToolSearchTool) => "tool_search",
+        }
+        units { Computer => "computer", LocalShell => "local_shell", ProgrammaticToolCalling => "programmatic_tool_calling" }
+    }
+
+    #[inline(never)]
+    fn ser_fn_tool<Ser: Serializer>(f: &Function, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+        let Function {
+            name,
+            description,
+            parameters,
+            strict,
+            extra: _,
+        } = f;
+        ser_struct! { map s, {
+            req "type" => Slot::<64, false, _>("function");
+            req "name" => Slot::<65, false, _>(name.as_str());
+            optbare "description" => description.as_deref().map(Slot::<66, false, _>);
+            req "parameters" => Opt::<67, false, _>(parameters.as_ref());
+            optbare "strict" => strict.map(Slot::<68, false, _>);
+        }}
+    }
+
+    impl Serialize for ResponseTool {
+        #[inline]
+        fn serialize<Ser: Serializer>(&self, s: Ser) -> Result<Ser::Ok, Ser::Error> {
+            match self {
+                Self::Function(t) if t.function.extra.is_empty() => ser_fn_tool(&t.function, s),
+                other => ser_cold_tool(other, s),
+            }
+        }
+    }
+
+    impl_tagged_enum! {
+        #[inline] SummaryTextContent {
+            hot { SummaryText { text } => "summary_text" slot 46 [req text => Slot::<47, false, _>(text.as_str())]; }
+            cold {}
+        }
+    }
+
+    impl_tagged_enum! {
+        #[inline] TextFormat {
+            hot {
+                Text => "text" slot 34 [];
+                JsonObject => "json_object" slot 35 [];
+            }
+            cold { JsonSchema => "json_schema" [req name, req schema, opt description, opt strict]; }
+        }
+    }
+
+    impl_tagged_enum! {
+        #[inline] ResponseContentPart {
+            hot {
+                OutputText { text, annotations, logprobs } => "output_text" slot 43 [
+                    req text => Slot::<44, false, _>(text.as_str());
+                    req annotations => Slice::<45, true, _>(annotations.as_slice());
+                    opt logprobs => logprobs.as_ref().map(Slot::<75, true, _>);
+                ];
+            }
+            cold {
+                InputText => "input_text" [req text];
+                InputImage => "input_image" [optref detail, opt file_id, opt image_url];
+                InputFile => "input_file" [optref detail, opt file_data, opt file_id, opt file_url, opt filename];
+                Refusal => "refusal" [req refusal];
+            }
+        }
+    }
+
+    impl_tagged_enum! {
+        #[inline(never)] ResponseOutputItem {
+            hot {
+                Message { id, role, content, status, phase } => "message" slot 48 [
+                    req id => Slot::<49, false, _>(id.as_str());
+                    req role => Slot::<50, false, _>(role.as_str());
+                    req content => Slice::<51, false, _>(content.as_slice());
+                    req status => Slot::<52, false, _>(status.as_str());
+                    opt phase => phase.as_ref().map(Slot::<74, false, _>);
+                ];
+                Reasoning { id, summary, content, encrypted_content, status } => "reasoning" slot 53 [
+                    req id => Slot::<54, false, _>(id.as_str());
+                    req summary => Slice::<55, false, _>(summary.as_slice());
+                    req content => Slice::<56, true, _>(content.as_slice());
+                    opt encrypted_content => encrypted_content.as_deref().map(Slot::<73, false, _>);
+                    opt status => status.as_deref().map(Slot::<57, false, _>);
+                ];
+                FunctionToolCall { id, call_id, name, namespace, arguments, output, status } => "function_call" slot 58 [
+                    opt id => id.as_deref().map(Slot::<59, false, _>);
+                    req call_id => Slot::<60, false, _>(call_id.as_str());
+                    req name => Slot::<61, false, _>(name.as_str());
+                    opt namespace => namespace.as_deref().map(Slot::<71, false, _>);
+                    req arguments => Slot::<62, false, _>(arguments.as_str());
+                    opt output => output.as_deref().map(Slot::<72, false, _>);
+                    req status => Slot::<63, false, _>(status.as_str());
+                ];
+            }
+            cold {
+                CustomToolCall => "custom_tool_call" [req call_id, req input, req name, opt id, opt namespace];
+                McpListTools => "mcp_list_tools" [req id, req server_label, req tools, opt error];
+                McpCall => "mcp_call" [req id, req status, opt approval_request_id, req arguments, opt error, req name, req output, req server_label];
+                McpApprovalRequest => "mcp_approval_request" [req id, req server_label, req name, req arguments];
+                WebSearchCall => "web_search_call" [req id, req status, req action, opt results];
+                CodeInterpreterCall => "code_interpreter_call" [req id, req status, req container_id, opt code, opt outputs];
+                FileSearchCall => "file_search_call" [req id, req status, req queries, opt results];
+                ImageGenerationCall => "image_generation_call" [req id, opt action, opt background, opt output_format, opt quality, req result, opt revised_prompt, opt size, req status];
+                Compaction => "compaction" [req id, req encrypted_content];
+                ComputerCall => "computer_call" [req id, req call_id, opt action, opt actions, req status, req pending_safety_checks];
+                ComputerCallOutput => "computer_call_output" [opt id, req call_id, req output, nonempty acknowledged_safety_checks, opt status];
+                ShellCall => "shell_call" [req id, req call_id, req action, opt environment, req status, opt created_by];
+                ShellCallOutput => "shell_call_output" [req id, req call_id, req output, opt max_output_length, req status, opt created_by];
+                ApplyPatchCall => "apply_patch_call" [req id, req call_id, req operation, req status];
+                ApplyPatchCallOutput => "apply_patch_call_output" [req id, req call_id, req status, opt output];
+                LocalShellCall => "local_shell_call" [req id, req call_id, req action, req status];
+                LocalShellCallOutput => "local_shell_call_output" [req id, req output, opt status];
+            }
+        }
+    }
+
+    impl_ser_structs! {
+        #[inline]
+        ReasoningInfo {
+            req effort => Opt::<32, false, _>(effort.as_deref());
+            req summary => Opt::<33, false, _>(summary.as_deref());
+            opt mode => mode.as_deref().map(Slot::<76, false, _>);
+            opt context => context.as_deref().map(Slot::<77, false, _>);
+            opt generate_summary => generate_summary.as_deref().map(Slot::<78, false, _>);
+        }
+        #[inline]
+        TextConfig {
+            opt format => format.as_ref().map(Slot::<69, false, _>);
+            opt verbosity => verbosity.as_ref().map(Slot::<70, false, _>);
+        }
+        #[inline]
+        InputTokensDetails { req cached_tokens => Slot::<41, false, _>(*cached_tokens); }
+        #[inline]
+        OutputTokensDetails { req reasoning_tokens => Slot::<42, false, _>(*reasoning_tokens); }
+        #[inline]
+        ResponseUsage {
+            req input_tokens => Slot::<36, false, _>(*input_tokens);
+            req output_tokens => Slot::<37, false, _>(*output_tokens);
+            req total_tokens => Slot::<38, false, _>(*total_tokens);
+            req input_tokens_details => Slot::<39, false, _>(input_tokens_details);
+            req output_tokens_details => Slot::<40, false, _>(output_tokens_details);
+        }
+        #[inline(never)]
+        ResponsesResponse {
+            req id => Slot::<0, false, _>(id.as_str());
+            req object => Slot::<1, false, _>(object.as_str());
+            req created_at => Slot::<2, false, _>(*created_at);
+            req completed_at => Opt::<3, false, _>(*completed_at);
+            req background => Opt::<4, false, _>(*background);
+            optbare conversation => conversation.as_deref().map(|id| Slot::<79, true, _>(response_conversation::ResponseConversation { id }));
+            req status => Slot::<5, false, _>(status);
+            req error => Opt::<6, true, _>(error.as_ref());
+            req incomplete_details => Opt::<7, true, _>(incomplete_details.as_ref());
+            req instructions => Opt::<8, false, _>(instructions.as_deref());
+            req max_output_tokens => Opt::<9, false, _>(*max_output_tokens);
+            req max_tool_calls => Opt::<10, false, _>(*max_tool_calls);
+            req model => Slot::<11, false, _>(model.as_str());
+            req output => Slice::<12, false, _>(output.as_slice());
+            req parallel_tool_calls => Slot::<13, false, _>(*parallel_tool_calls);
+            req previous_response_id => Opt::<14, false, _>(previous_response_id.as_deref());
+            req prompt_cache_key => Opt::<15, false, _>(prompt_cache_key.as_deref());
+            req prompt_cache_retention => Opt::<16, true, _>(prompt_cache_retention.as_ref());
+            req reasoning => Opt::<17, false, _>(reasoning.as_ref());
+            req service_tier => Opt::<18, false, _>(service_tier.as_ref());
+            req store => Slot::<19, false, _>(*store);
+            req temperature => Opt::<20, false, _>(*temperature);
+            req text => Opt::<21, false, _>(text.as_ref());
+            req tool_choice => SerToolChoice(tool_choice);
+            req tools => Slice::<23, false, _>(tools.as_slice());
+            req top_logprobs => Opt::<24, false, _>(*top_logprobs);
+            req top_p => Opt::<25, false, _>(*top_p);
+            req truncation => Opt::<26, false, _>(truncation.as_deref());
+            req usage => Opt::<27, false, _>(usage.as_ref());
+            req user => Opt::<28, false, _>(user.as_deref());
+            req safety_identifier => Opt::<29, false, _>(safety_identifier.as_deref());
+            req frequency_penalty => Opt::<30, false, _>(*frequency_penalty);
+            req presence_penalty => Opt::<31, false, _>(*presence_penalty);
+            req metadata => Meta(metadata);
+        }
     }
 }
 
@@ -6467,11 +7509,6 @@ mod tests {
     /// lacks, shows here, where the compiler cannot see it.
     #[test]
     fn the_tagged_mirror_reads_every_variant_as_the_public_reader_does() {
-        // The kinds the public schema lists: every object shape whose `type`
-        // is pinned to one word, under the variants and not under the
-        // definitions (the named types the fields refer to, tagged in their
-        // own right); the two untagged shapes left out, whatever the
-        // generator makes of them.
         fn pinned_kinds(schema: &Value, kinds: &mut std::collections::BTreeSet<String>) {
             match schema {
                 Value::Object(fields) => {
@@ -7439,13 +8476,11 @@ mod tests {
             ))
         };
 
-        // 40 declared names, in the order of the declarations and against it.
         let declared = members[..40].to_vec();
         assert_eq!(refusal(&declared), None);
         let reversed: Vec<String> = declared.iter().rev().cloned().collect();
         assert_eq!(refusal(&reversed), None);
 
-        // One name nothing declares is among the last references.
         for at in [0, 20, 39] {
             let mut asked = declared.clone();
             asked[at] = "undeclared".to_owned();
@@ -7456,15 +8491,11 @@ mod tests {
             );
         }
 
-        // Two names nothing declares: the list is refused for the one it
-        // names first.
         let mut asked = declared.clone();
         asked[3] = "first_missing".to_owned();
         asked[39] = "later_missing".to_owned();
         assert_eq!(refusal(&asked), not_found("first_missing"));
 
-        // 20 names nothing declares: the declared names run out while more
-        // than 16 references are looked for.
         let mut asked = declared.clone();
         for (at, name) in asked.iter_mut().enumerate() {
             if at % 2 == 1 {
@@ -7512,8 +8543,6 @@ mod tests {
         let names = |names: &[&str]| -> Vec<String> {
             names.iter().map(|name| (*name).to_owned()).collect()
         };
-        // The inline `functions` namespace holds a function member and a
-        // custom member.
         let mut inline_functions = namespace_tool("functions", &names(&["inline_member"]));
         inline_functions["tools"]
             .as_array_mut()
@@ -7554,9 +8583,6 @@ mod tests {
                 "a list of {length} declared names"
             );
 
-            // A member of a top-level namespace, a member of another inline
-            // namespace, a custom member of the inline `functions` namespace
-            // and a name nothing declares.
             for missing in ["top_member", "elsewhere", "inline_custom", "undeclared"] {
                 for at in [0, length - 1] {
                     let mut asked = declared.clone();
@@ -7576,6 +8602,76 @@ mod tests {
                 tool_choice_refusal(&request(&asked)),
                 not_found("first_missing"),
                 "a list of {length} with two names nothing declares"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_move_hot_tagged_items_and_simple_messages_match_derived_reader() {
+        let cases = [
+            r#"{"type":"message","id":"m1","role":"assistant","status":"completed","phase":"final_answer","content":[{"type":"output_text","text":"ok","annotations":[],"logprobs":null},{"type":"refusal","refusal":"no","text":"ignored"}]}"#,
+            r#"{"content":[{"type":"input_text","text":"hi","file_id":"ignored"},{"type":"input_image","image_url":"https://e/a.png","detail":"original"}],"role":"user","id":"m2","type":"message"}"#,
+            r#"{"role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_file","filename":"f.pdf","detail":"high"}],"phase":"commentary"}"#,
+            r#"{"type":"message","id":null,"role":"user","content":[{"type":"input_text","text":"hi"}]}"#,
+            r#"{"type":"message","id":"m3","role":"assistant","phase":{"commentary":null},"content":[{"type":"output_text","text":"hi","annotations":[{"type":"url_citation","url":"https://e","title":"t","start_index":0,"end_index":1}]}]}"#,
+            r#"{"type":"reasoning","id":null,"summary":null,"content":null,"encrypted_content":"enc","status":"completed"}"#,
+            r#"{"summary":[{"text":"s","type":"summary_text"}],"content":[{"type":"reasoning_text","text":"r"}],"type":"reasoning"}"#,
+            r#"{"arguments":"{}","call_id":"c1","name":"f","type":"function_call","id":"fc1","namespace":"ns","output":null,"status":"completed","caller":null}"#,
+            r#"{"type":"function_call","call_id":"c2","name":"f","arguments":"{}","caller":{"type":"direct"}}"#,
+            r#"{"type":"function_call","call_id":"c2b","name":"f","arguments":"{}","caller":{"type":"direct","caller_id":"ignored"}}"#,
+            r#"{"type":"function_call","call_id":"c3","name":"f","arguments":"{}","caller":{"type":"program","caller_id":"p1"}}"#,
+            r#"{"type":"function_call_output","call_id":"c1","output":"ok","status":"completed","arguments":123}"#,
+            r#"{"output":[{"type":"input_text","text":"ok"},{"type":"input_image","file_id":"f1","detail":"auto"}],"type":"function_call_output","caller":{"type":"direct"}}"#,
+            r#"{"type":"item_reference","id":"item_1"}"#,
+            r#"{"type":"item_reference"}"#,
+            r#"{"role":"user","content":[{"type":"input_text","text":"ok"},{"type":"input_image","detail":"bad"}]}"#,
+            r#"{"role":"user","content":[{"type":"input_file","detail":"original"}]}"#,
+            r#"{"type":"message","id":"m4","role":"user","content":[{"type":"input_text","text":"ok"},{"type":"output_text","text":"x","annotations":null}]}"#,
+            r#"{"type":"message","id":"m5","role":"user","content":[{"type":"input_text","text":"ok"},{"type":"input_image","detail":"bad"}]}"#,
+            r#"{"type":"function_call","name":"f","arguments":"{}"}"#,
+            r#"{"type":"function_call_output","call_id":"c1"}"#,
+            r#"{"type":"reasoning","summary":[{"type":"summary_text"}]}"#,
+            r#"{"role":7,"content":"hi"}"#,
+            r#"{"role":"user","content":"hi","phase":"bad"}"#,
+            r#"{"role":"user","content":"hi","phase":{"commentary":null}}"#,
+            r#"{"type":"message","id":"m6","role":"user","content":[{"type":"input_image","detail":{"auto":null}}]}"#,
+            r#"{"type":"message","id":"m7","role":"assistant","content":[{"type":"output_text","text":"hi","logprobs":{"content":[]}}]}"#,
+            r#"{"role":"user","content":[{"type":"input_file","filename":"a.pdf","detail":{"low":null}}]}"#,
+            r#"{"type":"function_call","call_id":"c1","name":"f","caller":{"type":"program","caller_id":"p1"}}"#,
+            r#"{"type":"function_call_output","call_id":"c1","caller":{"type":"program","caller_id":"p1"}}"#,
+        ];
+        for raw in cases {
+            let value: Value = serde_json::from_str(raw).expect("valid JSON");
+            let from_derived = ResponseInputOutputItem::deserialize(&value)
+                .ok()
+                .map(|item| format!("{:?}", ResponseInput::Items(vec![item])));
+            let wrapped = format!(r#"{{"model":"m","input":[{raw}]}}"#);
+            let from_str = serde_json::from_str::<ResponsesRequest>(&wrapped)
+                .ok()
+                .map(|req| format!("{:?}", req.input));
+            let from_val = serde_json::from_value::<ResponsesRequest>(
+                serde_json::json!({"model": "m", "input": [value]}),
+            )
+            .ok()
+            .map(|req| format!("{:?}", req.input));
+            assert_eq!(from_str, from_derived, "from_str mismatch on {raw}");
+            assert_eq!(from_val, from_derived, "from_value mismatch on {raw}");
+        }
+
+        let err = serde_json::from_str::<ResponsesRequest>(
+            r#"{"model":"m","input":[{"type":"message","id":"m5","role":"user","content":[{"type":"input_text","text":"ok"},{"type":"input_image","detail":"bad"}]}]}"#,
+        )
+        .expect_err("bad detail at index 1");
+        assert!(err.to_string().contains("content[1].detail"), "{err}");
+
+        for bad in [
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}","extra":1e400}]}"#,
+            r#"{"model":"m","input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}","extra":"\udc00"}]}"#,
+            r#"{"model":"m","input":[{"type":"message","id":"m1","role":"user","content":[{"type":"input_text","text":"a","text":"b"}]}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ResponsesRequest>(bad).is_err(),
+                "expected refusal on {bad}"
             );
         }
     }

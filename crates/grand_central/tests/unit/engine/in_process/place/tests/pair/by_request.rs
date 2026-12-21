@@ -1,10 +1,3 @@
-//! Placement labels keep the first decision's profiles. Its sample names the binding.
-//! `decode_again` matches its own request for worker labels, decode profile and session rule.
-//! A saved name can override the profile if the matched binding accepts that name.
-//! Since prefill has run, an unmatched decode uses the model's first pair binding, if any.
-//! The session rule or view supplies the key. `inflight_cap: 65535` disables the cap so the
-//! first request can stay in flight without blocking the pin.
-
 use smg_worker::identity::basic::WorkerLoadGuard;
 
 use super::*;
@@ -17,7 +10,6 @@ use crate::{
 const LONG: &[u32] = &[7; 8];
 const SHORT: &[u32] = &[7; 7];
 
-/// Both sizes share the least-load decode profile. `long` differs from `prefill` only in name.
 fn sized_pairs() -> PolicySpec {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
@@ -42,7 +34,6 @@ fn pairs_by_size() -> &'static InProcess {
     hosted(engine_of(&sized_pairs()))
 }
 
-/// A missing prompt counts as zero tokens.
 #[test]
 fn a_pair_is_placed_by_the_binding_its_prompt_size_names() {
     let engine = pairs_by_size();
@@ -107,7 +98,6 @@ fn pairs_by_caller() -> &'static InProcess {
     hosted(InProcess::new(spec.expect("the document validates")))
 }
 
-/// Tenant matches precede priority here. Without a caller the pair has no tenant and priority zero.
 #[test]
 fn a_pair_is_placed_by_the_binding_its_caller_names() {
     let engine = pairs_by_caller();
@@ -139,7 +129,6 @@ fn a_pair_is_placed_by_the_binding_its_caller_names() {
     assert_eq!(placed_by(None, 0, 0, "none"), ("prefill", Some(2)));
 }
 
-/// Override permission on another model's binding cannot unlock this pair's binding.
 #[test]
 fn a_pairs_name_is_ignored_beside_a_match_on_the_request() {
     let mut document = sized_pairs();
@@ -200,12 +189,13 @@ fn a_decode_decided_again_runs_the_one_decode_profile_whatever_size_its_call_sta
     }
 }
 
-/// The same header pins the decode only under the short prompt's session rule.
 #[test]
 fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding() {
     let mut document = sized_pairs();
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":65535}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"inflight_cap":65535}"#);
     document.set_rule(1, Some(rule.expect("a sessions rule")));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -222,7 +212,6 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
         request
     };
     let (named, other) = (&lists.decodes[0], &lists.decodes[1]);
-    // Sending both sides establishes the session pins.
     other.increment_load();
     let mut first = engine.place(&sized(SHORT, false)).expect("a placement");
     assert_eq!(lists.places(&first), (0, 0));
@@ -272,7 +261,6 @@ fn a_decode_decided_again_no_binding_takes_runs_under_the_models_first_pair_bind
     named.decrement_load();
 }
 
-/// Long prompts rotate decodes. Short prompts keep the least-load picker from `sized_pairs`.
 fn sized_decodes() -> PolicySpec {
     let mut document = sized_pairs();
     let turned = document.profiles["prefill"].clone();
@@ -284,7 +272,6 @@ fn sized_decodes() -> PolicySpec {
     document
 }
 
-/// Two picks of the idle decode distinguish least load from rotation.
 #[test]
 fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
     let engine = hosted(engine_of(&sized_decodes()));
@@ -316,7 +303,6 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
 
 const BRIEF: &[u32] = &[7; 3];
 
-/// The first match wins, so the gold requirement takes precedence where the ranges overlap.
 fn gold_for_long_prompts() -> &'static InProcess {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
@@ -338,7 +324,6 @@ fn gold_for_long_prompts() -> &'static InProcess {
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// The gold restriction applies independently to both sides, even when the gold decode is busier.
 #[test]
 fn a_fact_of_the_request_chooses_the_labels_a_pair_is_held_to() {
     let engine = gold_for_long_prompts();
@@ -362,7 +347,6 @@ fn a_fact_of_the_request_chooses_the_labels_a_pair_is_held_to() {
     loaded.decrement_load();
 }
 
-/// `BRIEF` exercises the fallback to the first binding's gold requirement.
 #[test]
 fn a_decode_decided_again_is_held_to_the_labels_of_its_requests_binding() {
     let engine = gold_for_long_prompts();
@@ -387,7 +371,6 @@ fn a_decode_decided_again_is_held_to_the_labels_of_its_requests_binding() {
     }
 }
 
-/// An allowed override applies one profile to both sides without changing the matched binding.
 #[test]
 fn a_pairs_binding_beside_a_match_takes_a_name() {
     let mut document = sized_pairs();
@@ -425,7 +408,6 @@ fn a_pairs_binding_beside_a_match_takes_a_name() {
     }
 }
 
-/// The saved override must still beat the long binding's rotation after the prefill send.
 #[test]
 fn a_named_pairs_decode_decided_again_beside_a_match_goes_by_its_name() {
     let mut document = sized_decodes();
@@ -456,14 +438,15 @@ fn a_named_pairs_decode_decided_again_beside_a_match_goes_by_its_name() {
 const TALK: [(&str, &str); 1] = [("x-talk", "s-1")];
 const KEY: &str = "s-1";
 
-/// `Some(cap)` enables `x-talk` sessions for short prompts only. The cap counts in-flight
-/// requests per worker and key. `None` leaves both bindings without a session rule.
 fn talks(cap: Option<u16>, generation: u64) -> AppliedSpec {
     let mut document = sized_pairs();
     document.generation = generation;
     document.view.headers = vec!["x-talk".to_owned()];
     if let Some(cap) = cap {
-        let rule = format!(r#"{{"sticky_header":"x-talk","inflight_cap":{cap}}}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"),
+        );
+        let rule = format!(r#"{{"inflight_cap":{cap}}}"#);
         let rule = serde_json::from_str(&rule).expect("a sessions rule");
         document.set_rule(1, Some(rule));
     }
@@ -484,8 +467,6 @@ fn talk<'a>(
     request
 }
 
-/// The prefill guard records its send. With `again`, the decode guard counts the request
-/// before dispatch. Otherwise it records the send too.
 fn placed(
     engine: &'static InProcess,
     lists: &Lists,
@@ -509,9 +490,6 @@ fn placed(
     (answers, [prefill, decode])
 }
 
-/// Exclude this request once from the first decode's session count only if `ahead` counts it
-/// under the key this call reads. Only a move returns a new answer. The guard adopts a returned
-/// cleartext key even on the same worker and keeps its key if none is returned.
 fn called(
     answers: &PlacedPair,
     ahead: WorkerLoadGuard,
@@ -530,7 +508,6 @@ fn counts(decode: &Arc<dyn Worker>) -> (usize, usize) {
     (decode.load(), decode.routing_key_inflight(KEY))
 }
 
-/// Subtracting an unkeyed request from the session count would let the pin exceed a cap of one.
 #[test]
 fn an_answers_guard_counts_under_the_key_its_decode_call_read() {
     // Each decode's counts are (all requests in flight, requests in flight under `KEY`).
@@ -553,7 +530,6 @@ fn an_answers_guard_counts_under_the_key_its_decode_call_read() {
         assert!(guard.counts(taken), "a cap of {cap}, {size} token ids");
         let counted = [&lists.decodes[0], &lists.decodes[1]].map(counts);
         assert_eq!(counted, behind, "a cap of {cap}, {size} token ids");
-        // A new guard must recover the same key from the moved answer.
         if let Some(moved) = &moved {
             let _twin = moved.ahead(None);
             assert_eq!(counts(taken), (2, 2), "a second guard of the answer");
@@ -561,7 +537,6 @@ fn an_answers_guard_counts_under_the_key_its_decode_call_read() {
     }
 }
 
-/// If the engine supplies no key, `Placed::ahead` can count under the route's key instead.
 #[test]
 fn a_decode_call_reads_its_first_decode_without_the_request_under_its_guards_key() {
     let cases = [
@@ -575,7 +550,8 @@ fn a_decode_call_reads_its_first_decode_without_the_request_under_its_guards_key
         let _session = placed(engine, &lists, &classes, SHORT, false);
         let other = &lists.decodes[1];
         (0..2).for_each(|_| other.increment_load());
-        let request = talk(&lists, &classes, LONG, true);
+        let mut request = talk(&lists, &classes, LONG, true);
+        request.headers = &();
         let placement = engine.place(&request).expect("a placement");
         (0..2).for_each(|_| other.decrement_load());
         assert_eq!(lists.places(&placement), (0, 0), "the route's {own}");
@@ -593,7 +569,6 @@ fn a_decode_call_reads_its_first_decode_without_the_request_under_its_guards_key
     }
 }
 
-/// Hosts managing their own guards must use the returned key even if the worker stays.
 #[test]
 fn a_decode_call_names_the_key_it_read_where_the_first_call_read_another() {
     for (first, named, later) in [(LONG, Some(KEY), (0, 1)), (SHORT, None, (0, 0))] {
@@ -605,7 +580,10 @@ fn a_decode_call_names_the_key_it_read_where_the_first_call_read_another() {
         let _session = placed(engine, &lists, &classes, SHORT, false);
         let other = &lists.decodes[1];
         (0..2).for_each(|_| other.increment_load());
-        let request = talk(&lists, &classes, first, true);
+        let mut request = talk(&lists, &classes, first, true);
+        if first == LONG {
+            request.headers = &();
+        }
         let mut placement = engine.place(&request).expect("a placement");
         (0..2).for_each(|_| other.decrement_load());
         assert_eq!(lists.places(&placement), (0, 0), "{size} token ids");
@@ -621,7 +599,6 @@ fn a_decode_call_names_the_key_it_read_where_the_first_call_read_another() {
     }
 }
 
-/// Here removing the rule leaves no key to check. Load decides and the guard keeps its key.
 #[test]
 fn a_spec_put_in_force_between_a_pairs_two_calls_moves_the_count_with_the_key() {
     let engine = hosted(InProcess::new(talks(None, 1)));
@@ -652,23 +629,13 @@ fn a_spec_put_in_force_between_a_pairs_two_calls_moves_the_count_with_the_key() 
     assert_eq!(counted, [(1, 0), (1, 1)]);
 }
 
-/// `Some` sets a rule for short prompts only. The view then tries `x-chat` before request ID.
-/// `None` gives each binding its own header rule.
 fn keyed_pairs(rule: Option<&str>) -> &'static InProcess {
     let mut document = sized_pairs();
     document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
-    if let Some(rule) = rule {
-        let key = r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#;
-        document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
-        let rule = serde_json::from_str(rule).expect("a sessions rule");
-        document.set_rule(1, Some(rule));
-    } else {
-        for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
-            let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
-            let rule = serde_json::from_str(&rule).expect("a sessions rule");
-            document.set_rule(at, Some(rule));
-        }
-    }
+    let key = r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#;
+    document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
+    let rule = serde_json::from_str(rule.unwrap_or("{}")).expect("a sessions rule");
+    document.set_rule(1, Some(rule));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("the document validates")))
@@ -678,13 +645,12 @@ const BOTH: [(&str, &str); 2] = [("x-talk", "t-1"), ("x-chat", "c-1")];
 const TALK_ALONE: [(&str, &str); 1] = [("x-talk", "t-1")];
 const CHAT_ALONE: [(&str, &str); 1] = [("x-chat", "c-1")];
 
-/// With separate rules, only the matched header counts. An unchanged key yields `None`.
 #[test]
 fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
     // Request ID, headers, both prompts, initial key and binding, then the returned key.
     type Case = (
         &'static str,
-        &'static dyn HeaderRead,
+        [&'static dyn HeaderRead; 2],
         [&'static [u32]; 2],
         Option<&'static str>,
         u32,
@@ -702,36 +668,55 @@ fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
         request.decode_again = true;
         request
     };
-    let cases: [Case; 7] = [
-        ("long", &BOTH, [LONG, LONG], Some("t-1"), 0, None),
-        ("short", &BOTH, [SHORT, SHORT], Some("c-1"), 1, None),
-        ("plain", &CHAT_ALONE, [LONG, LONG], None, 0, None),
-        ("other-header", &TALK_ALONE, [SHORT, SHORT], None, 1, None),
-        ("cut", &BOTH, [LONG, SHORT], Some("t-1"), 0, Some("c-1")),
-        ("grown", &BOTH, [SHORT, LONG], Some("c-1"), 1, Some("t-1")),
+    let cases: [Case; 6] = [
+        ("long", [&BOTH, &BOTH], [LONG, LONG], Some("c-1"), 0, None),
+        (
+            "short",
+            [&BOTH, &BOTH],
+            [SHORT, SHORT],
+            Some("c-1"),
+            1,
+            None,
+        ),
+        (
+            "other-header",
+            [&TALK_ALONE, &TALK_ALONE],
+            [SHORT, SHORT],
+            Some("other-header"),
+            1,
+            None,
+        ),
+        ("cut", [&BOTH, &BOTH], [LONG, SHORT], Some("c-1"), 0, None),
         (
             "keyed-late",
-            &CHAT_ALONE,
+            [&TALK_ALONE, &CHAT_ALONE],
             [LONG, SHORT],
-            None,
+            Some("keyed-late"),
             0,
             Some("c-1"),
         ),
+        (
+            "dropped-header",
+            [&CHAT_ALONE, &TALK_ALONE],
+            [LONG, SHORT],
+            Some("c-1"),
+            0,
+            Some("dropped-header"),
+        ),
     ];
-    for (id, headers, [first, again], key, binding, later) in cases {
-        let asked = stated(first, headers, id);
+    for (id, [first_h, again_h], [first, again], key, binding, later) in cases {
+        let asked = stated(first, first_h, id);
         let mut placement = engine.place(&asked).expect("a placement");
         assert_eq!(placement.routing_key, key, "{id}");
         let record = engine.explained(id.as_bytes());
         let record = record.expect("the decision is kept");
         assert_eq!(record.binding, Some(binding), "{id}");
         placement.sent(Side::Prefill);
-        let keyed = placement.decode_again_keyed(&stated(again, headers, id));
+        let keyed = placement.decode_again_keyed(&stated(again, again_h, id));
         assert_eq!(keyed, Ok(later), "{id}");
     }
 }
 
-/// With no request ID here, `x-talk` alone supplies no key. Long prompts have no session rule.
 #[test]
 fn a_rule_pins_a_pairs_routing_key_at_both_of_its_calls() {
     const MISNAMED: [(&str, &str); 1] = [("x-talk", "c-1")];

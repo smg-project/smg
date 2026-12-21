@@ -1,49 +1,7 @@
-//! A `GenerateRequest` of the TokenSpeed, vLLM or SGLang wire sent as HTTP/2
-//! data frames: the message's small fields in one scratch frame, every
-//! inline tensor payload of at least `FRAME_MIN_BYTES` as a frame of its
-//! own, shared with the request and never copied. prost's one-buffer
-//! encoding copies a large image tensor into a buffer of the whole
-//! message's size on every call; above the allocator's oversize threshold
-//! that copy is a fresh mapping and its page faults, paid per request.
-//!
-//! The body is the generated encoding byte for byte. prost writes a
-//! message's fields in field-number order (a oneof at the lowest number
-//! among its arms), so each message on the path to a tensor is written in
-//! three parts: its fields before the path's field, encoded by prost from a
-//! copy that holds only those; the path's field key and length, written
-//! here with the length prost computes for the sub-message; and its fields
-//! after the path's field, encoded by prost from a copy that holds only
-//! those. The TokenSpeed path mirrors four field numbers of the scheduler
-//! proto: `mm_inputs` 9 of `GenerateRequest`, `items` 1 of
-//! `MultimodalInputs`, `encoder_input` 3 of `MultimodalItem`, `inline` 3 of
-//! `TensorData` (its payload oneof is the message's last field, so a
-//! tensor's other fields all come before it); only the item's primary
-//! encoder input rides as a frame. The vLLM path mirrors `mm_inputs` 7 and
-//! every element of `extra_mm_inputs` 11 of `GenerateRequest`,
-//! `pixel_values` 2 and the value 2 of every `model_specific_tensors` 3
-//! entry of `MultimodalInputs` (an entry written as prost writes a map
-//! entry: the key unless it is empty, the value unless it is the default,
-//! in the map's own order), `inline` 1 of `TensorData` (its payload oneof
-//! is the message's first field, so the payload leads the shape and dtype).
-//! The SGLang path mirrors `mm_inputs` 3 and every element of
-//! `extra_mm_inputs` 21 of its `GenerateRequest`, `pixel_values` 4 and the
-//! value of every `model_specific_tensors` 9 entry of its `MultimodalInputs`,
-//! and `data` 1 of its `TensorData` (a plain bytes field and the message's
-//! first, so the payload leads there too); its raw media lists are owned
-//! byte vectors and stay in the scratch.
-//! Every message on any path is taken apart by an exhaustive pattern, so
-//! a field added to any of them stops this module from compiling until the
-//! layout names it; the tests compare the joined frames with
-//! `encode_to_vec` over a matrix of requests and decode them back. A
-//! request without a large inline payload is one frame of the plain
-//! encoding, written once behind a reserved prefix with the length taken
-//! from the buffer, as the crate's codec writes it. The request is
-//! consumed: its fields move into the partial
-//! messages prost encodes, so the caller keeps no tensor once the frames
-//! exist; the length prefix is checked against the four-byte gRPC limit as
-//! tonic's encoder checks it. Nothing in this module is `unsafe`, and
-//! nothing in it is public: the hand-mirrored layouts stay inside the
-//! crate.
+//! The joined frames must be prost's encoding byte for byte: prost writes fields in field-number
+//! order, and the tags below hand-mirror the protos' field numbers. Every message on a path is
+//! destructured by an exhaustive pattern, so a new proto field stops this module from compiling
+//! until the layout places it.
 
 use std::future::poll_fn;
 
@@ -69,24 +27,16 @@ use crate::{
     vllm_proto as vllm,
 };
 
-/// Payloads shorter than this are copied into the scratch like any field:
-/// a frame per tiny payload would cost more than its copy.
 const FRAME_MIN_BYTES: usize = 64 * 1024;
 
-/// The gRPC message prefix: the compression flag and the four-byte length.
 const PREFIX_BYTES: usize = 5;
 
-/// The frames of a message being written: a scratch for the small fields,
-/// cut into a frame whenever a payload frame follows.
 struct Frames {
     scratch: BytesMut,
     frames: Vec<Bytes>,
 }
 
 impl Frames {
-    /// A builder for a message of `len` encoded bytes, `framed_bytes` of
-    /// them riding as payload frames, its gRPC prefix written: the scratch
-    /// holds every byte that is not a payload frame without growing.
     fn for_message(len: usize, framed_bytes: usize) -> Result<Self, Status> {
         let prefix = prefix_of(len)?;
         let mut out = Self {
@@ -98,19 +48,6 @@ impl Frames {
         Ok(out)
     }
 
-    /// The one frame of a message none of whose payloads rides as a frame
-    /// of its own: the prefix reserved, the message written once, the
-    /// length taken from the buffer, as the crate's codec writes a plain
-    /// request. A text-only request that carries a prompt goes through the
-    /// codec's one-pass writer, as the codec writes it, with this frame as
-    /// the buffer: the writer reserves the frame's length for one walk of
-    /// the request's other fields. A message the writer's entry refuses is
-    /// prost's one write, with no walk over its length before it unless it
-    /// carries media: then the buffer is reserved to that length first (the
-    /// codec's own rule, [`reserves_for`]); else it starts at tonic's eager
-    /// size, so a plain request grows it no more than the codec's buffer
-    /// grows. The message is consumed: the writer takes its request id and
-    /// its prompt out of it.
     fn whole<M: Message + 'static>(mut message: M) -> Result<Vec<Bytes>, Status> {
         let mut scratch = if reserves_for(&message) {
             BytesMut::with_capacity(PREFIX_BYTES + message.encoded_len())
@@ -126,20 +63,17 @@ impl Frames {
         Ok(vec![scratch.freeze()])
     }
 
-    /// The scratch so far becomes a frame.
     fn flush(&mut self) {
         if !self.scratch.is_empty() {
             self.frames.push(self.scratch.split().freeze());
         }
     }
 
-    /// `payload` as a frame of its own, after the scratch so far.
     fn payload(&mut self, payload: Bytes) {
         self.flush();
         self.frames.push(payload);
     }
 
-    /// The key of a length-delimited field and the length that follows it.
     fn length_delimited(&mut self, tag: u32, len: usize) {
         encode_key(tag, WireType::LengthDelimited, &mut self.scratch);
         encode_varint(len as u64, &mut self.scratch);
@@ -151,8 +85,7 @@ impl Frames {
     }
 }
 
-/// The four-byte length of the gRPC prefix, or the refusal tonic's encoder
-/// gives a message longer than it can carry.
+/// The refusal tonic's encoder gives a message longer than the four-byte prefix can carry.
 fn prefix_of(len: usize) -> Result<u32, Status> {
     u32::try_from(len).map_err(|_| {
         Status::resource_exhausted(format!(
@@ -161,10 +94,8 @@ fn prefix_of(len: usize) -> Result<u32, Status> {
     })
 }
 
-/// One entry of a `map<string, M>` field `tag` as prost writes it: the
-/// entry's key and length, then the key as field 1 unless it is empty and
-/// the value as field 2 unless it is the default, the value through
-/// `value_frames` so a large payload still takes its own frame.
+/// prost writes the key as field 1 unless it is empty and the value as field 2 unless it is the
+/// default.
 fn map_entry_frames<M: Message + Default + PartialEq>(
     tag: u32,
     key: String,
@@ -191,12 +122,6 @@ fn map_entry_frames<M: Message + Default + PartialEq>(
     }
 }
 
-/// The body frames of the gRPC message for a TokenSpeed `GenerateRequest`:
-/// the 5-byte length prefix and the message, every inline encoder input of at
-/// least `FRAME_MIN_BYTES` as a frame of its own. The joined frames are the
-/// message's generated encoding byte for byte. The request is consumed; a
-/// message longer than the four-byte prefix can carry is refused as tonic's
-/// encoder refuses it.
 pub(crate) fn tokenspeed_frames(req: ts::GenerateRequest) -> Result<Vec<Bytes>, Status> {
     let framed_bytes: usize = req
         .mm_inputs
@@ -207,8 +132,7 @@ pub(crate) fn tokenspeed_frames(req: ts::GenerateRequest) -> Result<Vec<Bytes>, 
     }
     let mut out = Frames::for_message(req.encoded_len(), framed_bytes)?;
     let mm_len = req.mm_inputs.as_ref().map_or(0, Message::encoded_len);
-    // Every field named, so a field added to the message is a compile error
-    // here until the layout places it before or after the media inputs.
+    // Exhaustive: a field added to the message does not compile until the layout places it.
     let ts::GenerateRequest {
         request_id,
         tokenized,
@@ -236,7 +160,6 @@ pub(crate) fn tokenspeed_frames(req: ts::GenerateRequest) -> Result<Vec<Bytes>, 
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
-    // Field 9: the media inputs hold the items alone.
     out.length_delimited(9, mm_len);
     let items = match mm_inputs {
         Some(ts::MultimodalInputs { items }) => items,
@@ -256,10 +179,6 @@ pub(crate) fn tokenspeed_frames(req: ts::GenerateRequest) -> Result<Vec<Bytes>, 
     Ok(out.finish())
 }
 
-/// One item of the media inputs: its fields before the encoder input, the
-/// encoder input with the payload as a frame of its own, its fields after.
-/// An item without a large inline payload is written whole, in order. The
-/// item is consumed either way.
 fn item_frames(item: ts::MultimodalItem, out: &mut Frames) {
     let item_len = item.encoded_len();
     let tensor_len = item.encoder_input.as_ref().map_or(0, Message::encoded_len);
@@ -299,20 +218,17 @@ fn item_frames(item: ts::MultimodalItem, out: &mut Frames) {
         }
     };
     out.length_delimited(1, item_len);
-    // Fields 1-2.
     ts::MultimodalItem {
         modality,
         content_hash,
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
-    // Field 3: the tensor's fields before its payload, then the payload as
-    // the next frame; the payload oneof is the tensor's last field.
+    // The payload oneof is the tensor's last field, so it follows the tensor's other fields.
     out.length_delimited(3, tensor_len);
     tensor.encode_raw(&mut out.scratch);
     out.length_delimited(3, payload.len());
     out.payload(payload);
-    // Fields 4-6.
     ts::MultimodalItem {
         model_specific_tensors,
         placeholders,
@@ -322,13 +238,10 @@ fn item_frames(item: ts::MultimodalItem, out: &mut Frames) {
     .encode_raw(&mut out.scratch);
 }
 
-/// Whether an inline payload rides as a frame of its own.
 fn frames_its_own(bytes: &Bytes) -> bool {
     bytes.len() >= FRAME_MIN_BYTES
 }
 
-/// The length of the item's inline encoder payload when it rides as a frame
-/// of its own.
 fn framed_payload_len(item: &ts::MultimodalItem) -> Option<usize> {
     match item.encoder_input.as_ref()?.payload.as_ref()? {
         ts::tensor_data::Payload::Inline(bytes) if frames_its_own(bytes) => Some(bytes.len()),
@@ -336,13 +249,6 @@ fn framed_payload_len(item: &ts::MultimodalItem) -> Option<usize> {
     }
 }
 
-/// The body frames of the gRPC message for a vLLM `GenerateRequest`: the
-/// 5-byte length prefix and the message, every inline tensor payload of at
-/// least `FRAME_MIN_BYTES` as a frame of its own, in the media inputs and in
-/// every extra media input alike. The joined frames are the message's
-/// generated encoding byte for byte. The request is consumed; a message
-/// longer than the four-byte prefix can carry is refused as tonic's encoder
-/// refuses it.
 pub(crate) fn vllm_frames(req: vllm::GenerateRequest) -> Result<Vec<Bytes>, Status> {
     let framed_bytes = req.mm_inputs.as_ref().map_or(0, framed_inputs_len)
         + req
@@ -354,9 +260,7 @@ pub(crate) fn vllm_frames(req: vllm::GenerateRequest) -> Result<Vec<Bytes>, Stat
         return Frames::whole(req);
     }
     let mut out = Frames::for_message(req.encoded_len(), framed_bytes)?;
-    // Every field named, so a field added to the message is a compile error
-    // here until the layout places it before, between or after the two
-    // media paths.
+    // Exhaustive: a field added to the message does not compile until the layout places it.
     let vllm::GenerateRequest {
         request_id,
         input,
@@ -372,7 +276,6 @@ pub(crate) fn vllm_frames(req: vllm::GenerateRequest) -> Result<Vec<Bytes>, Stat
         chat_template_kwargs_json,
         cache_salt,
     } = req;
-    // Fields 1-6, in prost's order, moved.
     vllm::GenerateRequest {
         request_id,
         sampling_params,
@@ -382,12 +285,10 @@ pub(crate) fn vllm_frames(req: vllm::GenerateRequest) -> Result<Vec<Bytes>, Stat
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
-    // Field 7.
     if let Some(inputs) = mm_inputs {
         out.length_delimited(7, inputs.encoded_len());
         inputs_frames(inputs, &mut out);
     }
-    // Fields 8-10.
     vllm::GenerateRequest {
         kv_transfer_params_json,
         data_parallel_rank,
@@ -395,12 +296,10 @@ pub(crate) fn vllm_frames(req: vllm::GenerateRequest) -> Result<Vec<Bytes>, Stat
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
-    // Field 11, every element in order.
     for inputs in extra_mm_inputs {
         out.length_delimited(11, inputs.encoded_len());
         inputs_frames(inputs, &mut out);
     }
-    // Fields 12-14.
     vllm::GenerateRequest {
         ec_transfer_params_json,
         chat_template_kwargs_json,
@@ -411,11 +310,7 @@ pub(crate) fn vllm_frames(req: vllm::GenerateRequest) -> Result<Vec<Bytes>, Stat
     Ok(out.finish())
 }
 
-/// One media input of a vLLM request, its field key and length already
-/// written: the pixel values and the model-specific tensors with every
-/// large inline payload as a frame of its own, then its fields after them.
-/// A media input without a large inline payload is written whole, in order.
-/// The input is consumed either way.
+/// One media input of a vLLM request, its field key and length already written.
 fn inputs_frames(inputs: vllm::MultimodalInputs, out: &mut Frames) {
     if framed_inputs_len(&inputs) == 0 {
         inputs.encode_raw(&mut out.scratch);
@@ -433,15 +328,12 @@ fn inputs_frames(inputs: vllm::MultimodalInputs, out: &mut Frames) {
         modality,
         encoder_input_key,
     } = inputs;
-    // Field 2.
     if let Some(tensor) = pixel_values {
         tensor_frames(2, tensor, out);
     }
-    // Field 3: the map's entries, in the map's own order.
     for (key, tensor) in model_specific_tensors {
         map_entry_frames(3, key, tensor, out, tensor_frames);
     }
-    // Fields 4-11.
     vllm::MultimodalInputs {
         im_token_id,
         mm_placeholders,
@@ -456,10 +348,7 @@ fn inputs_frames(inputs: vllm::MultimodalInputs, out: &mut Frames) {
     .encode_raw(&mut out.scratch);
 }
 
-/// A vLLM tensor as field `tag` of the message being written: an inline
-/// payload of at least `FRAME_MIN_BYTES` as the next frame, led by its own
-/// key and length and followed by the tensor's shape and dtype (the payload
-/// oneof is the tensor's first field); any other tensor whole, in order.
+/// The payload oneof is the vLLM tensor's first field, so it comes before shape and dtype.
 fn tensor_frames(tag: u32, tensor: vllm::TensorData, out: &mut Frames) {
     out.length_delimited(tag, tensor.encoded_len());
     match tensor {
@@ -481,8 +370,6 @@ fn tensor_frames(tag: u32, tensor: vllm::TensorData, out: &mut Frames) {
     }
 }
 
-/// The bytes of a vLLM media input's inline payloads that ride as frames of
-/// their own: the pixel values and every model-specific tensor.
 fn framed_inputs_len(inputs: &vllm::MultimodalInputs) -> usize {
     inputs.pixel_values.as_ref().map_or(0, framed_tensor_len)
         + inputs
@@ -492,8 +379,6 @@ fn framed_inputs_len(inputs: &vllm::MultimodalInputs) -> usize {
             .sum::<usize>()
 }
 
-/// The length of a vLLM tensor's inline payload when it rides as a frame of
-/// its own, else 0.
 fn framed_tensor_len(tensor: &vllm::TensorData) -> usize {
     match &tensor.payload {
         Some(vllm::tensor_data::Payload::Inline(bytes)) if frames_its_own(bytes) => bytes.len(),
@@ -501,13 +386,6 @@ fn framed_tensor_len(tensor: &vllm::TensorData) -> usize {
     }
 }
 
-/// The body frames of the gRPC message for an SGLang `GenerateRequest`: the
-/// 5-byte length prefix and the message, every inline tensor payload of at
-/// least `FRAME_MIN_BYTES` as a frame of its own, in the media inputs and in
-/// every extra media input alike. The joined frames are the message's
-/// generated encoding byte for byte. The request is consumed; a message
-/// longer than the four-byte prefix can carry is refused as tonic's encoder
-/// refuses it.
 pub(crate) fn sglang_frames(req: sg::GenerateRequest) -> Result<Vec<Bytes>, Status> {
     let framed_bytes = req.mm_inputs.as_deref().map_or(0, sglang_framed_inputs_len)
         + req
@@ -519,9 +397,7 @@ pub(crate) fn sglang_frames(req: sg::GenerateRequest) -> Result<Vec<Bytes>, Stat
         return Frames::whole(req);
     }
     let mut out = Frames::for_message(req.encoded_len(), framed_bytes)?;
-    // Every field named, so a field added to the message is a compile error
-    // here until the layout places it before, between or after the two
-    // media paths.
+    // Exhaustive: a field added to the message does not compile until the layout places it.
     let sg::GenerateRequest {
         request_id,
         tokenized,
@@ -548,19 +424,16 @@ pub(crate) fn sglang_frames(req: sg::GenerateRequest) -> Result<Vec<Bytes>, Stat
         prepared_input,
         cache_partition,
     } = req;
-    // Fields 1-2, moved.
     sg::GenerateRequest {
         request_id,
         tokenized,
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
-    // Field 3, out of its box.
     if let Some(inputs) = mm_inputs {
         out.length_delimited(3, inputs.encoded_len());
         sglang_inputs_frames(*inputs, &mut out);
     }
-    // Fields 4-20.
     sg::GenerateRequest {
         sampling_params,
         return_logprob,
@@ -582,12 +455,10 @@ pub(crate) fn sglang_frames(req: sg::GenerateRequest) -> Result<Vec<Bytes>, Stat
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
-    // Field 21, every element in order.
     for inputs in extra_mm_inputs {
         out.length_delimited(21, inputs.encoded_len());
         sglang_inputs_frames(inputs, &mut out);
     }
-    // Fields 22-24.
     sg::GenerateRequest {
         prepared_control,
         prepared_input,
@@ -598,12 +469,7 @@ pub(crate) fn sglang_frames(req: sg::GenerateRequest) -> Result<Vec<Bytes>, Stat
     Ok(out.finish())
 }
 
-/// One media input of an SGLang request, its field key and length already
-/// written: the media references, the pixel values with a large inline
-/// payload as a frame of its own, the raw media lists and modalities, the
-/// model-specific tensors the same way, then the fields after them. A media
-/// input without a large inline payload is written whole, in order. The
-/// input is consumed either way.
+/// One media input of an SGLang request, its field key and length already written.
 fn sglang_inputs_frames(inputs: sg::MultimodalInputs, out: &mut Frames) {
     if sglang_framed_inputs_len(&inputs) == 0 {
         inputs.encode_raw(&mut out.scratch);
@@ -623,7 +489,6 @@ fn sglang_inputs_frames(inputs: sg::MultimodalInputs, out: &mut Frames) {
         mm_placeholders,
         feature_hash,
     } = inputs;
-    // Fields 1-3.
     sg::MultimodalInputs {
         image_urls,
         video_urls,
@@ -631,12 +496,10 @@ fn sglang_inputs_frames(inputs: sg::MultimodalInputs, out: &mut Frames) {
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
-    // Field 4.
     if let Some(tensor) = pixel_values {
         sglang_tensor_frames(4, tensor, out);
     }
-    // Fields 5-8: the raw media lists are owned byte vectors, not shared
-    // buffers; they stay in the scratch.
+    // The raw media lists are owned byte vectors, not shared buffers; they stay in the scratch.
     sg::MultimodalInputs {
         image_data,
         video_data,
@@ -645,11 +508,9 @@ fn sglang_inputs_frames(inputs: sg::MultimodalInputs, out: &mut Frames) {
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
-    // Field 9: the map's entries, in the map's own order.
     for (key, tensor) in model_specific_tensors {
         map_entry_frames(9, key, tensor, out, sglang_tensor_frames);
     }
-    // Fields 10-12.
     sg::MultimodalInputs {
         im_token_id,
         mm_placeholders,
@@ -659,11 +520,7 @@ fn sglang_inputs_frames(inputs: sg::MultimodalInputs, out: &mut Frames) {
     .encode_raw(&mut out.scratch);
 }
 
-/// An SGLang tensor as field `tag` of the message being written: a payload
-/// of at least `FRAME_MIN_BYTES` as the next frame, led by its own key and
-/// length and followed by the tensor's shape and dtype (the payload is the
-/// tensor's first field, a plain bytes field); any other tensor whole, in
-/// order.
+/// The payload is the SGLang tensor's first field, a plain bytes field.
 fn sglang_tensor_frames(tag: u32, tensor: sg::TensorData, out: &mut Frames) {
     out.length_delimited(tag, tensor.encoded_len());
     if !frames_its_own(&tensor.data) {
@@ -683,8 +540,6 @@ fn sglang_tensor_frames(tag: u32, tensor: sg::TensorData, out: &mut Frames) {
     .encode_raw(&mut out.scratch);
 }
 
-/// The bytes of an SGLang media input's inline payloads that ride as frames
-/// of their own: the pixel values and every model-specific tensor.
 fn sglang_framed_inputs_len(inputs: &sg::MultimodalInputs) -> usize {
     inputs
         .pixel_values
@@ -697,8 +552,6 @@ fn sglang_framed_inputs_len(inputs: &sg::MultimodalInputs) -> usize {
             .sum::<usize>()
 }
 
-/// The length of an SGLang tensor's payload when it rides as a frame of its
-/// own, else 0.
 fn sglang_framed_tensor_len(tensor: &sg::TensorData) -> usize {
     if frames_its_own(&tensor.data) {
         tensor.data.len()
@@ -707,11 +560,6 @@ fn sglang_framed_tensor_len(tensor: &sg::TensorData) -> usize {
     }
 }
 
-/// The unary-streaming call with `frames` as the request body over the
-/// client's own channel: the request headers (the trace metadata among them)
-/// and the gRPC content type, the response read as `R` messages. Transport
-/// errors map through tonic's `Status::from_error`, as the generated client
-/// maps them.
 pub(crate) async fn call_with_frames<R>(
     channel: &Channel,
     path: &'static str,
@@ -738,16 +586,8 @@ where
     response_stream(response, max_decoding_message_size)
 }
 
-/// The request of a framed call: a POST of `body` to the method's `path`
-/// over HTTP/2, the caller's headers under the two every call carries.
-///
-/// The path is a constant of this crate and is read where it stands. A
-/// request builder that is given a path as text parses a copy of it on the
-/// heap, and the channel's clone of that copy, taken to put the origin in
-/// front of it, turns the copy into a shared buffer: two allocations a call
-/// for a path that never changes. The bytes of a constant are neither
-/// copied nor counted. A path that does not parse is the call's internal
-/// status, as it was.
+/// The constant `path` is read in place: text given to a request builder is parsed into a heap copy
+/// the channel's clone turns into a shared buffer, two allocations a call.
 fn call_request<B>(
     path: &'static str,
     headers: http::HeaderMap,
@@ -769,10 +609,8 @@ fn call_request<B>(
     Ok(request)
 }
 
-/// The response of a framed call as a stream of `R`, read as tonic's own
-/// client reads it: a status in the headers (a trailers-only response) is the
-/// error it names, or an empty stream when it is OK; otherwise the body
-/// streams its messages and ends on its trailers.
+/// A status in the headers is a trailers-only response: the error it names, or an empty stream when
+/// OK.
 fn response_stream<B, R>(
     response: http::Response<B>,
     max_decoding_message_size: Option<usize>,
@@ -806,7 +644,6 @@ mod tests {
     use super::*;
     use crate::{codec::scratch_capacity, common_proto::ShmHandle};
 
-    /// The 1080p float32 class and the 4k float32 class of the bed's corpus.
     const CLASS_1080P: usize = 1920 * 1080 * 3 * 4;
     const CLASS_4K: usize = 4096 * 2304 * 3 * 4;
 
@@ -851,8 +688,6 @@ mod tests {
         }
     }
 
-    /// Every field of every message on the path set, the fields after the
-    /// path's field included: the proof that the frames keep prost's order.
     fn request_with_every_field() -> ts::GenerateRequest {
         let mut item = inline_item(1, FRAME_MIN_BYTES + 3);
         item.modality = 1;
@@ -897,12 +732,10 @@ mod tests {
         (len, all[5..].to_vec())
     }
 
-    /// The frames of `req`, which stays with the caller for the comparison.
     fn frames_of(req: &ts::GenerateRequest) -> Vec<Bytes> {
         tokenspeed_frames(req.clone()).expect("a request the prefix can carry")
     }
 
-    /// The inline payload of the request's first item.
     fn first_payload(req: &ts::GenerateRequest) -> &Bytes {
         match &req.mm_inputs.as_ref().unwrap().items[0]
             .encoder_input
@@ -915,7 +748,6 @@ mod tests {
         }
     }
 
-    /// The joined frames are the generated encoding and decode to the request.
     fn assert_identical<M>(req: &M, frames: &[Bytes])
     where
         M: Message + Default + PartialEq + std::fmt::Debug,
@@ -1005,7 +837,6 @@ mod tests {
         assert_identical(&plain, &frames);
     }
 
-    /// A tokenized prompt: ids across the varint widths and the rendered text.
     fn prompt() -> ts::TokenizedInput {
         ts::TokenizedInput {
             input_ids: (0..1_114u32)
@@ -1015,9 +846,7 @@ mod tests {
         }
     }
 
-    /// A text-only request that carries a prompt is one frame of prost's
-    /// bytes, written by the codec's one-pass writer: on a fresh thread the
-    /// writer's scratch holds its packed ids afterwards.
+    /// On a fresh thread the one-pass writer's scratch holds its packed ids afterwards.
     #[test]
     fn a_text_only_prompt_is_one_frame_through_the_one_pass_writer() {
         std::thread::spawn(|| {
@@ -1039,11 +868,6 @@ mod tests {
         .expect("the text-only pin holds");
     }
 
-    /// A request with media never reaches the one-pass writer, whatever
-    /// carries the media: a payload that rides as a frame of its own, a small
-    /// payload inline in the one frame, a shared-memory handle. Each is
-    /// prost's bytes and the thread's scratch stays empty: the writer's entry
-    /// refused the request.
     #[test]
     fn a_request_with_media_never_reaches_the_one_pass_writer() {
         std::thread::spawn(|| {
@@ -1167,9 +991,6 @@ mod tests {
         assert_identical(&req, &frames);
     }
 
-    /// The vLLM wire: the same matrix over its message, whose tensors sit in
-    /// `pixel_values`, in a map and in extra media inputs, and whose inline
-    /// payload is the tensor's first field.
     mod vllm_wire {
         use std::collections::HashMap;
 
@@ -1220,8 +1041,6 @@ mod tests {
             }
         }
 
-        /// Media inputs with `pixel_values` and the named model-specific
-        /// tensors, nothing else.
         fn inputs(
             pixel_values: Option<vllm::TensorData>,
             tensors: impl IntoIterator<Item = (&'static str, vllm::TensorData)>,
@@ -1244,9 +1063,6 @@ mod tests {
             }
         }
 
-        /// Every field of the media inputs set: a large and a small inline
-        /// tensor, a shared-memory one, an empty key and a default value in
-        /// the map, every list, the flat keys.
         fn inputs_with_every_field(fill: u8) -> vllm::MultimodalInputs {
             vllm::MultimodalInputs {
                 pixel_values: Some(inline_tensor(fill, FRAME_MIN_BYTES + 3)),
@@ -1270,9 +1086,6 @@ mod tests {
             }
         }
 
-        /// Every field of the request set, the fields between and after the
-        /// two media paths included: the proof that the frames keep prost's
-        /// order around both.
         fn request_with_every_field() -> vllm::GenerateRequest {
             vllm::GenerateRequest {
                 request_id: "every-field".into(),
@@ -1302,7 +1115,6 @@ mod tests {
             }
         }
 
-        /// The frames of `req`, which stays with the caller for the comparison.
         fn frames_of(req: &vllm::GenerateRequest) -> Vec<Bytes> {
             vllm_frames(req.clone()).expect("a request the prefix can carry")
         }
@@ -1430,9 +1242,8 @@ mod tests {
         fn every_field_set_keeps_prosts_field_order_around_both_media_paths() {
             let req = request_with_every_field();
             let frames = frames_of(&req);
-            // Two large inline tensors in each of the two media inputs that
-            // hold them: prefix and head, then a payload and the bytes after
-            // it, four times.
+            // Two large inline tensors in each of the two media inputs that hold them: prefix and
+            // head, then a payload and the bytes after it, four times.
             assert_eq!(frames.len(), 9);
             assert_identical(&req, &frames);
         }
@@ -1450,8 +1261,6 @@ mod tests {
             assert_identical(&plain, &frames);
         }
 
-        /// A tokenized prompt: ids across the varint widths and the rendered
-        /// text.
         fn prompt() -> vllm::generate_request::Input {
             vllm::generate_request::Input::Tokenized(vllm::TokenizedInput {
                 original_text: "a rendered conversation ".repeat(175),
@@ -1461,9 +1270,6 @@ mod tests {
             })
         }
 
-        /// A text-only request that carries a prompt is one frame of prost's
-        /// bytes, written by the codec's one-pass writer: on a fresh thread
-        /// the writer's scratch holds its packed ids afterwards.
         #[test]
         fn a_text_only_prompt_is_one_frame_through_the_one_pass_writer() {
             std::thread::spawn(|| {
@@ -1485,11 +1291,6 @@ mod tests {
             .expect("the text-only pin holds");
         }
 
-        /// A request with media never reaches the one-pass writer, whatever
-        /// carries the media: a payload that rides as a frame of its own, a
-        /// small payload inline in the one frame, an extra media input, a
-        /// media reference. Each is prost's bytes and the thread's scratch
-        /// stays empty: the writer's entry refused the request.
         #[test]
         fn a_request_with_media_never_reaches_the_one_pass_writer() {
             std::thread::spawn(|| {
@@ -1542,10 +1343,6 @@ mod tests {
         }
     }
 
-    /// The SGLang wire: the same matrix over its message, whose tensors sit
-    /// in `pixel_values`, in a map and in extra media inputs, whose payload
-    /// is a plain bytes field and the tensor's first, and whose raw media
-    /// lists stay in the scratch.
     mod sglang_wire {
         use std::collections::HashMap;
 
@@ -1567,8 +1364,6 @@ mod tests {
             }
         }
 
-        /// Media inputs with `pixel_values` and the named model-specific
-        /// tensors, nothing else.
         fn inputs(
             pixel_values: Option<sg::TensorData>,
             tensors: impl IntoIterator<Item = (&'static str, sg::TensorData)>,
@@ -1591,9 +1386,6 @@ mod tests {
             }
         }
 
-        /// Every field of the media inputs set: the three reference lists, a
-        /// large and a small inline tensor, the three raw media lists, an
-        /// empty key and a default value in the map, the placeholders.
         fn inputs_with_every_field(fill: u8) -> sg::MultimodalInputs {
             sg::MultimodalInputs {
                 image_urls: vec!["image-1".into()],
@@ -1618,9 +1410,6 @@ mod tests {
             }
         }
 
-        /// Every field of the request set, the seventeen fields between the
-        /// two media paths included: the proof that the frames keep prost's
-        /// order around both.
         fn request_with_every_field() -> sg::GenerateRequest {
             sg::GenerateRequest {
                 request_id: "every-field".into(),
@@ -1666,7 +1455,6 @@ mod tests {
             }
         }
 
-        /// The frames of `req`, which stays with the caller for the comparison.
         fn frames_of(req: &sg::GenerateRequest) -> Vec<Bytes> {
             sglang_frames(req.clone()).expect("a request the prefix can carry")
         }
@@ -1792,9 +1580,8 @@ mod tests {
         fn every_field_set_keeps_prosts_field_order_around_both_media_paths() {
             let req = request_with_every_field();
             let frames = frames_of(&req);
-            // Two large inline tensors in each of the two media inputs that
-            // hold them: prefix and head, then a payload and the bytes after
-            // it, four times.
+            // Two large inline tensors in each of the two media inputs that hold them: prefix and
+            // head, then a payload and the bytes after it, four times.
             assert_eq!(frames.len(), 9);
             assert_identical(&req, &frames);
         }
@@ -1812,8 +1599,6 @@ mod tests {
             assert_identical(&plain, &frames);
         }
 
-        /// A tokenized prompt: ids across the varint widths and the rendered
-        /// text.
         fn prompt() -> sg::TokenizedInput {
             sg::TokenizedInput {
                 original_text: "a rendered conversation ".repeat(175),
@@ -1823,9 +1608,6 @@ mod tests {
             }
         }
 
-        /// A text-only request that carries a prompt is one frame of prost's
-        /// bytes, written by the codec's one-pass writer: on a fresh thread
-        /// the writer's scratch holds its packed ids afterwards.
         #[test]
         fn a_text_only_prompt_is_one_frame_through_the_one_pass_writer() {
             std::thread::spawn(|| {
@@ -1847,12 +1629,6 @@ mod tests {
             .expect("the text-only pin holds");
         }
 
-        /// A request with media never reaches the one-pass writer, whatever
-        /// carries the media: a payload that rides as a frame of its own, a
-        /// small payload inline in the one frame, an extra media input of
-        /// either size, raw media bytes, a media reference. Each is prost's
-        /// bytes and the thread's scratch stays empty: the writer's entry
-        /// refused the request.
         #[test]
         fn a_request_with_media_never_reaches_the_one_pass_writer() {
             std::thread::spawn(|| {
@@ -1905,9 +1681,6 @@ mod tests {
         }
     }
 
-    /// The request line of a framed call: the method path is the constant's
-    /// own bytes, so a call neither copies the path nor counts its clones,
-    /// and the caller's headers sit under the two every call carries.
     #[test]
     fn the_call_request_reads_its_path_in_place() {
         const PATH: &str = "/package.Service/Method";

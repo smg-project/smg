@@ -1,5 +1,3 @@
-//! Encode fixtures shared with the frame decision tests.
-
 use std::sync::atomic::Ordering;
 
 use super::{
@@ -20,7 +18,6 @@ use crate::{
 
 pub(crate) const ENCODED: &str = "model-encoded";
 
-/// `picks` lists encode, prefill and decode pickers in order. Each picks after its health filter.
 pub(crate) fn encode_plan_in(
     catalog: &StageRegistry,
     generation: u64,
@@ -48,13 +45,10 @@ pub(crate) fn encode_plan_in(
         .expect("the catalog holds every stage the document names")
 }
 
-/// Generation 1 uses a seeded draw on each side.
 pub(crate) fn encode_plan() -> AppliedSpec {
     encode_plan_in(&StageRegistry::builtin(), 1, ["random"; 3])
 }
 
-/// When set, `only` limits reachability to one gateway. For encoders and prefills,
-/// `pushes` advertises their end of the handoff. `vision` means the worker accepts images.
 #[derive(Clone, Copy)]
 pub(crate) struct Stated {
     pub(crate) wires: WireModes,
@@ -70,7 +64,6 @@ pub(crate) const PUSHING: Stated = Stated {
     vision: false,
 };
 
-/// `member_stating` with default hard demands.
 pub(crate) fn member_of(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -100,8 +93,6 @@ pub(crate) fn member_stating(
     written_ready(store, objects, member_facts(model, member, stated, demands))
 }
 
-/// Encoders and prefills with `pushes` share one runtime and push class.
-/// To add capabilities such as reference processing, edit the facts before `written_ready`.
 pub(crate) fn member_facts(
     model: &str,
     (name, role): (&str, Role),
@@ -138,7 +129,6 @@ pub(crate) fn member_facts(
     }
 }
 
-/// Each item gets its own hash within request `n`.
 pub(crate) fn frame_of(
     model: &str,
     n: u8,
@@ -211,7 +201,6 @@ async fn a_served_encode_request_is_answered_its_pairs_leases_and_each_items_enc
     assert_eq!(bed.store.live(GATEWAY), 2);
 }
 
-/// The pair's issue checks store membership for both sides when both are issued.
 #[tokio::test]
 async fn a_served_encode_request_whose_decode_is_no_member_of_the_store_gets_no_lease() {
     let mut bed = bed(Some(encode_plan()), true, (2, 8), []);
@@ -229,7 +218,6 @@ async fn a_served_encode_request_whose_decode_is_no_member_of_the_store_gets_no_
     assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
 }
 
-/// Even an empty key list with `encode` present reaches the binding check.
 #[tokio::test]
 async fn a_served_frame_with_items_is_not_decided_alone_under_a_plan_that_pairs_no_side() {
     let mut bed = leading([]);
@@ -252,7 +240,6 @@ async fn a_served_frame_with_items_is_not_decided_alone_under_a_plan_that_pairs_
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
 }
 
-/// Encoding can outlast the dispatch deadline. Here late dispatch restores both bookings.
 #[tokio::test]
 async fn an_encode_requests_pair_sent_behind_its_dispatch_deadline_is_counted_while_it_runs() {
     use std::time::Duration;
@@ -313,7 +300,6 @@ async fn an_encode_requests_pair_sent_behind_its_dispatch_deadline_is_counted_wh
     assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
 }
 
-/// Model the client's encode dispatch report before the pair's dispatch deadline.
 #[tokio::test]
 async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
     use std::time::Duration;
@@ -385,7 +371,6 @@ async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
     assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
 }
 
-/// The notification rule in `pair` also covers both pinned sides under `epd`.
 #[tokio::test]
 async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
     use std::sync::Arc;
@@ -415,12 +400,12 @@ async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
         let document = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
-          "view": { "headers": ["x-session-id"] },
+          "view": { "headers": ["x-session-id"], "routing_key": { "sources": [{ "header": "x-session-id" }] } },
           "profiles": {
             "encoders": { "filter": ["healthy"], "pick": "random" },
             "sides": { "filter": ["healthy"], "pick": "worded" }
           },
-          "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
+          "sessions": { "sticky": { "inflight_cap": 65535 } },
           "bindings": [
             { "plan": "epd",
               "profile": { "encode": "encoders", "prefill": "sides", "decode": "sides" },

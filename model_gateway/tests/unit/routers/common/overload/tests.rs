@@ -118,8 +118,6 @@ fn fallback_respects_open_and_half_open_circuit_execution() {
     assert!(fallback_if_all_vetoed(&pool, "m", STAGE_SELECTION, false).is_none());
 }
 
-/// The shed is a distinct 503, taken from the candidate pool rather than
-/// the model index.
 #[test]
 fn all_overloaded_sheds_with_distinct_503_code() {
     let a = worker("http://127.0.0.1:9801", "m");
@@ -173,8 +171,6 @@ fn shed_responses_are_not_retried() {
     assert!(!is_retryable_response(&dispatch));
 }
 
-/// Both shed kinds advertise the poll interval as Retry-After — the veto
-/// cannot clear faster — while staying terminal for the retry layer.
 #[test]
 fn shed_responses_carry_retry_after() {
     let a = worker("http://127.0.0.1:9821", "m");
@@ -197,8 +193,6 @@ fn shed_responses_carry_retry_after() {
     }
 }
 
-/// An empty pool is a 404/unavailable question for the caller, not a shed
-/// and not a fallback.
 #[test]
 fn empty_pool_is_not_a_shed() {
     assert!(shed_if_all_overloaded(&[], "nobody", true).is_none());
@@ -206,9 +200,6 @@ fn empty_pool_is_not_a_shed() {
     assert!(!all_overloaded(&[]));
 }
 
-/// The steering default: an all-overloaded pool routes to its least-loaded
-/// routable worker; a pool with an eligible worker left is not touched,
-/// and a worker that is also unhealthy is never the fallback.
 #[test]
 fn equally_loaded_workers_share_the_fallback_and_a_lighter_one_wins() {
     use rand::{rngs::StdRng, SeedableRng};
@@ -276,10 +267,6 @@ fn all_overloaded_falls_back_to_the_least_loaded_routable_worker() {
     );
 }
 
-/// A liveness veto steers but never refuses: when every ready worker is
-/// vetoed by the tracker the request goes to the least-loaded of them,
-/// after any worker vetoed by overload alone, and under shedding never
-/// to an overloaded one.
 #[test]
 fn all_stalled_falls_back_to_the_least_loaded_ready_worker() {
     use smg_worker::identity::basic::StallReason;
@@ -367,4 +354,72 @@ fn dispatch_recheck_sheds_only_for_a_flagged_worker() {
             .expect("gateway error code header"),
         "worker_overload_protection_shed"
     );
+}
+
+#[test]
+fn evaluate_veto_miss_returns_all_outcomes() {
+    use smg_worker::identity::basic::StallReason;
+
+    for read in [VetoRead::Published, VetoRead::Live] {
+        assert!(matches!(
+            evaluate_veto_miss(&[], "m", STAGE_SELECTION, true, false, false, read),
+            VetoOutcome::Unavailable
+        ));
+
+        let a = worker("http://127.0.0.1:9901", "m");
+        let b = worker("http://127.0.0.1:9902", "m");
+        a.increment_load();
+        let pool = vec![Arc::clone(&a), Arc::clone(&b)];
+
+        match evaluate_veto_miss(&pool, "m", STAGE_SELECTION, true, false, false, read) {
+            VetoOutcome::AvailableNow(workers, any_unvetoed) => {
+                assert!(workers.is_empty());
+                assert!(any_unvetoed);
+            }
+            other => panic!("expected uncollected AvailableNow, got {other:?}"),
+        }
+        match evaluate_veto_miss(&pool, "m", STAGE_SELECTION, true, false, true, read) {
+            VetoOutcome::AvailableNow(workers, any_unvetoed) => {
+                assert_eq!(workers.len(), 2);
+                assert!(Arc::ptr_eq(&workers[0], &a));
+                assert!(Arc::ptr_eq(&workers[1], &b));
+                assert!(any_unvetoed);
+            }
+            other => panic!("expected collected AvailableNow([a, b]), got {other:?}"),
+        }
+
+        a.set_overloaded(true);
+        b.set_overloaded(true);
+        assert!(matches!(
+            evaluate_veto_miss(&pool, "m", STAGE_SELECTION, true, false, false, read),
+            VetoOutcome::AllOverloaded
+        ));
+        match evaluate_veto_miss(&pool, "m", STAGE_SELECTION, false, false, false, read) {
+            VetoOutcome::Steered(w) => assert!(Arc::ptr_eq(&w, &b)),
+            other => panic!("expected Steered(b), got {other:?}"),
+        }
+        match evaluate_veto_miss(&pool, "m", STAGE_SELECTION, false, true, true, read) {
+            VetoOutcome::AvailableNow(workers, any_unvetoed) => {
+                assert_eq!(workers.len(), 2);
+                assert!(Arc::ptr_eq(&workers[0], &a));
+                assert!(Arc::ptr_eq(&workers[1], &b));
+                assert!(!any_unvetoed);
+            }
+            other => panic!("expected overload-lifted AvailableNow([a, b]), got {other:?}"),
+        }
+
+        a.set_overloaded(false);
+        assert!(a.set_stall(Some(StallReason::Wedged)));
+        match evaluate_veto_miss(&pool, "m", STAGE_SELECTION, true, false, false, read) {
+            VetoOutcome::Steered(w) => assert!(Arc::ptr_eq(&w, &a)),
+            other => panic!("expected Steered(a) stalled worker under shedding, got {other:?}"),
+        }
+
+        a.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        b.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+        assert!(matches!(
+            evaluate_veto_miss(&pool, "m", STAGE_SELECTION, true, false, false, read),
+            VetoOutcome::Unavailable
+        ));
+    }
 }

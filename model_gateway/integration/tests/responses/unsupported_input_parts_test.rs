@@ -1,10 +1,3 @@
-//! A Responses request whose message carries a part the chat pipeline has no
-//! form for (an `input_file`; an `input_image` named by a `file_id` alone) is
-//! refused at the door under the chat route's `unsupported_content_part`,
-//! naming the part, with nothing dispatched. Before, the part was dropped on
-//! the way to the chat pipeline and the request answered 200 with the same
-//! usage as without it, as if the document had never been sent.
-
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -27,9 +20,6 @@ use crate::{common, scripted_worker};
 
 const MODEL: &str = "responses-unsupported-parts-model";
 
-/// The router's answer to one Responses request over one scripted gRPC
-/// worker: the status, the JSON body (`Null` for a stream) and the number
-/// of generations the worker saw.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -101,10 +91,6 @@ fn responses_request(parts: Value, stream: bool) -> Value {
     })
 }
 
-/// An `input_file` beside the text, and an `input_image` that names only a
-/// `file_id`, are refused as `400 unsupported_content_part` naming the part,
-/// on the plain and the streamed path alike, and the worker sees no
-/// generation; the same message with its text alone is served.
 #[tokio::test]
 async fn a_part_the_chat_pipeline_has_no_form_for_is_refused_before_dispatch() {
     let cases = [

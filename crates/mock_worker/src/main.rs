@@ -1,11 +1,5 @@
-//! mock-worker: spin up many mock HTTP and/or gRPC inference workers in one
-//! process to scale-test the SMG gateway's routing and runtime behavior.
-//!
-//! Workers are protocol-accurate stand-ins for vLLM/SGLang engines: HTTP
-//! workers answer the probe + chat/generate surface; gRPC workers serve one
-//! engine's scheduler service (`--grpc-wire`; the gateway tokenizes and speaks
-//! token ids).
-//! All responses are canned — there is no real model.
+//! mock-worker: many mock HTTP and/or gRPC inference workers in one process, to scale-test the SMG
+//! gateway's routing and runtime behavior.
 
 #![expect(
     clippy::print_stdout,
@@ -22,18 +16,13 @@ use tokio::sync::watch;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // The process-level TLS crypto provider, before anything builds a TLS
-    // configuration or an HTTP client.
+    // Before anything builds a TLS configuration or an HTTP client.
     mock_worker::tls::install_crypto_provider();
-    // Coloured on a terminal only: a log file or a pipe holds plain lines, so
-    // a launcher that reads the level words of the last lines finds them.
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_ansi(std::io::stdout().is_terminal())
         .init();
 
-    // Help goes to stdout and succeeds, so `mock-worker --help` also shows
-    // that the binary runs.
     if std::env::args()
         .skip(1)
         .any(|arg| arg == "-h" || arg == "--help")
@@ -50,9 +39,8 @@ async fn main() -> ExitCode {
         }
     };
 
-    // A capture file that cannot be opened is a config error. Each gRPC worker
-    // opens it again, and one that cannot would stop while the process kept
-    // running, so check it once before any worker starts.
+    // A capture file that cannot be opened is a config error. Check it once here: a gRPC worker
+    // that failed to open it later would stop while the process kept running.
     if let Some(path) = &cfg.replay.capture {
         if let Err(e) = Capture::open(path) {
             eprintln!(
@@ -63,8 +51,6 @@ async fn main() -> ExitCode {
         }
     }
 
-    // A script file that cannot be read or holds a bad line is a config
-    // error too: checked once here, loaded for every worker.
     if let Some(path) = &cfg.replay.script {
         match mock_worker::script::load(path) {
             Ok(answers) => tracing::info!(
@@ -87,19 +73,11 @@ async fn main() -> ExitCode {
         cfg.model_id,
     );
 
-    // The termination signals are listened for before any port is bound: as
-    // PID 1 of a container the process would otherwise drop a SIGTERM that
-    // arrives once it is reachable, and live on until the SIGKILL at the end
-    // of the grace period.
+    // Before any port is bound: as PID 1 of a container the process would drop a SIGTERM that
+    // arrives once it is reachable.
     let mut signals = Signals::install();
-    // What tells every worker to stop accepting work.
     let (stop, stopped) = watch::channel(false);
 
-    // Spawn each worker as its own task so they run across the whole runtime
-    // (join_all would poll them all on a single task) and an unexpected exit is
-    // surfaced instead of silently masked. The admin API is a set of its own:
-    // it serves the workers' operators, not the gateway, so it is not counted
-    // as a worker and does not keep the process up once none is left.
     let mut workers = tokio::task::JoinSet::new();
     let mut admin = tokio::task::JoinSet::new();
     for i in 0..cfg.http_count {
@@ -151,16 +129,6 @@ async fn main() -> ExitCode {
         workers.len()
     );
 
-    // A worker exiting on its own (a port already in use, a ZMQ rank whose
-    // frontend never answered) is logged and must not tear down the fleet:
-    // the remaining workers keep serving. The last worker's exit ends the
-    // process with a failure status: a fleet that serves nothing is a failed
-    // start, and a launcher that waits for it to answer would otherwise wait
-    // until its own bound. That line is a warning: the worker's own last
-    // line said why it stopped, and a launcher that quotes a log's last
-    // error line should quote that one. Otherwise only a termination signal
-    // stops the process. When a set is empty `join_next` yields None, so that
-    // select arm is disabled and we wait on the signal.
     let signal = {
         let mut next = pin!(signals.next());
         loop {
@@ -170,6 +138,8 @@ async fn main() -> ExitCode {
                         tracing::error!("mock worker task panicked: {e}");
                     }
                     if workers.is_empty() {
+                        // A warning: a launcher quotes the last ERROR line, the worker's own
+                        // reason.
                         tracing::warn!(
                             "the last mock worker stopped; nothing left to serve, exiting with a failure status"
                         );
@@ -193,11 +163,6 @@ async fn main() -> ExitCode {
         }
     };
 
-    // The drain, as a serving engine does it under SIGTERM: from here on no
-    // worker accepts a connection or admits a request; the requests in flight
-    // finish, up to the deadline; then the process exits cleanly either way,
-    // so the grace period of a pod is an upper bound rather than its lifetime.
-    // A second signal ends the wait at once.
     let deadline = cfg.drain_timeout;
     tracing::info!(
         "{signal}: draining {} in-flight request(s), up to {:.1} s",
@@ -234,15 +199,10 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Resolves once the process asks its workers to stop (or is gone).
 async fn stop_requested(mut stopped: watch::Receiver<bool>) {
     let _ = stopped.wait_for(|stop| *stop).await;
 }
 
-/// The termination signals: SIGTERM (what a container runtime sends when a
-/// pod is deleted) and SIGINT (ctrl-c). The listeners are installed when the
-/// value is created, not when it is first polled; `next` names each signal
-/// as it arrives, so a second one can cut the drain short.
 #[cfg(unix)]
 struct Signals {
     terminate: Option<Signal>,
@@ -254,8 +214,6 @@ impl Signals {
     fn install() -> Self {
         use tokio::signal::unix::{signal, SignalKind};
 
-        // A listener that could not be installed is logged and never fires;
-        // the other one still stops the process.
         let listen = |kind: SignalKind, name: &str| match signal(kind) {
             Ok(signal) => Some(signal),
             Err(e) => {
@@ -269,7 +227,6 @@ impl Signals {
         }
     }
 
-    /// The next termination signal to arrive, by name.
     async fn next(&mut self) -> &'static str {
         let Self {
             terminate,
@@ -298,7 +255,6 @@ impl Signals {
     }
 }
 
-/// Ctrl-c, the one termination signal every platform has.
 #[cfg(not(unix))]
 struct Signals;
 

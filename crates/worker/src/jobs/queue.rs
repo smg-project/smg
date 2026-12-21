@@ -1,6 +1,3 @@
-//! Dispatches jobs, keeps work behind an in-flight job, and hands outcomes
-//! to callers waiting for them. The host supplies the jobs and runs them.
-
 use std::{
     collections::VecDeque,
     pin::pin,
@@ -41,9 +38,7 @@ pub trait QueueJob: Clone + Send + Sync + 'static {
     fn shown_key(job_type: &str, key: &str) -> String;
     /// Whether the job is a removal, which the kept slot takes first.
     fn is_removal(&self) -> bool;
-    /// One job for two kept removals that can run together, or both back.
-    /// The bound on the removals kept for a key is the job type's: a type
-    /// that merges none keeps every one.
+    /// Merges two kept removals that can run together into one job, else returns both in `Err`.
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)>;
     /// The asker shown in logs and used to identify a kept removal.
     fn asker(&self) -> Option<&WorkerJobAsker> {
@@ -51,7 +46,6 @@ pub trait QueueJob: Clone + Send + Sync + 'static {
     }
 }
 
-/// The host of a queue. It brings the jobs and runs them.
 #[async_trait]
 pub trait JobHost: Send + Sync + 'static {
     /// The jobs this host runs.
@@ -59,7 +53,7 @@ pub trait JobHost: Send + Sync + 'static {
     /// The host's name in errors when it has shut down.
     const NAME: &'static str;
 
-    /// Runs the job to its end. `run` gives the job its cancel mark.
+    /// Runs the job to its end.
     async fn execute(self: &Arc<Self>, job: &Self::Job, run: &JobRun<'_>)
         -> Result<String, String>;
     /// The id whose cancel mark the job owns, if any.
@@ -70,24 +64,23 @@ pub trait JobHost: Send + Sync + 'static {
     fn accepted(&self, _job: &Self::Job) {}
     /// Called on failure before the job's status turns terminal.
     fn failed(&self, _job: &Self::Job) {}
+    /// Called on failure before the job's status turns terminal, with [`Self::mark_id`]'s id.
+    fn failed_with_id(&self, job: &Self::Job, _own_id: Option<&WorkerId>) {
+        self.failed(job);
+    }
 }
 
 /// The cancel marks available to a running job.
 pub struct JobRun<'a> {
-    /// Cancel marks keyed by worker id.
     pub cancelled_before_start: &'a DashSet<WorkerId>,
-    /// The id whose mark this job may take.
     pub own_id: Option<&'a WorkerId>,
-    /// Set by the job when a `DELETE` ended it: its id keeps no failed status.
     pub ended_by_delete: &'a AtomicBool,
 }
 
 /// The queue capacity and the number of dispatcher permits.
 #[derive(Clone, Debug)]
 pub struct JobQueueConfig {
-    /// Number of slots in the submission channel.
     pub queue_capacity: usize,
-    /// Number of jobs the dispatcher can hand off at once.
     pub max_concurrent_jobs: usize,
 }
 
@@ -102,36 +95,17 @@ impl Default for JobQueueConfig {
 
 /// Queues jobs for a host and tracks their status and outcomes.
 pub struct JobQueue<H: JobHost> {
-    /// Channel for submitting jobs, each with the id of the waiter for its
-    /// outcome when a caller waits on it
     tx: mpsc::Sender<Queued<H::Job>>,
-    /// The host owns the queue. The weak reference lets it shut down.
     host: Weak<H>,
-    /// Job status tracking by worker URL
     status_map: Arc<DashMap<String, JobStatus>>,
-    /// Semaphore to limit concurrent job execution
     concurrency_limit: Arc<Semaphore>,
-    /// The waiters of [`Self::submit_and_wait`], by job key: a job's outcome
-    /// is handed to its waiter when the job ends.
     outcomes: Outcomes,
-    /// The next waiter's id: what tells a caller's waiter from a later one
-    /// under the same key.
     next_waiter_id: AtomicU64,
-    /// The jobs kept per key while another job holds it (`submit_or_defer`).
-    /// That job's completion runs them in turn (`run_kept`), and so does its
-    /// claim when it goes before a slot is held (`start_kept_turn`).
     kept: Arc<DashMap<String, Kept<H::Job>>>,
-    /// Cancel marks by id. A job reads and clears only the mark it owns.
     cancelled_before_start: Arc<DashSet<WorkerId>>,
-    /// How many `DELETE`s hold the mark of an id: one that takes its own
-    /// mark back leaves it while another holds it. A count ends with its
-    /// mark: the next mark set drops the count of a mark that is gone.
     mark_holders: DashMap<WorkerId, usize>,
 }
 
-/// A job handed to the dispatcher with the id of the waiter for its outcome,
-/// when a caller waits on it: the outcome goes to that waiter alone, never to
-/// a later caller's under the same key.
 struct Queued<J> {
     job: J,
     waiter: Option<u64>,
@@ -140,15 +114,10 @@ struct Queued<J> {
 /// Why [`JobQueue::submit_and_wait`] returned no success message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobOutcomeError {
-    /// The queue took no job: it is closed, or its host is gone.
     NotQueued(String),
-    /// The job ran and failed, with its reason.
     Failed(String),
     /// The job did not end within the wait; it keeps running.
     TimedOut(Duration),
-    /// A caller is waiting on a job under this key already: the job runs
-    /// once and its outcome goes to that caller. The key is written as a
-    /// log line writes it.
     InFlight(String),
 }
 
@@ -176,9 +145,8 @@ impl<H: JobHost> std::fmt::Debug for JobQueue<H> {
 mod slots {
     use super::*;
 
-    /// The caller waiting on a job's outcome under the job's key, one per key
-    /// at a time; `id` is the caller's own, so a caller leaving takes its own
-    /// entry alone.
+    /// The caller waiting on a job's outcome under the job's key, one per key at a time; `id` is
+    /// the caller's own, so a caller leaving takes its own entry alone.
     pub struct Waiter {
         pub id: u64,
         pub sender: oneshot::Sender<Result<String, String>>,
@@ -187,11 +155,8 @@ mod slots {
     /// The waiters for a job's outcome, by job key.
     pub type Outcomes = Arc<DashMap<String, Waiter>>;
 
-    /// Removes the caller's waiter when the caller leaves
-    /// [`JobQueue::submit_and_wait`] by any path: a submit refused, a wait
-    /// cancelled while the queue is full, a timeout, or the outcome delivered
-    /// (which removed it already). The entry goes only while it is still this
-    /// caller's, so a later waiter under the same key stays.
+    /// Removes the caller's own waiter when the caller leaves [`JobQueue::submit_and_wait`] by any
+    /// path.
     pub struct WaiterSlot {
         pub outcomes: Outcomes,
         pub key: String,
@@ -205,8 +170,8 @@ mod slots {
         }
     }
 
-    /// Removals kept for a key run in the order first kept, before the latest
-    /// job of any other kind. The job type decides which removals can merge.
+    /// The jobs kept for one key: its removals, taken in order before the latest job of any other
+    /// kind.
     pub struct Kept<J> {
         pub removals: VecDeque<J>,
         pub other: Option<J>,
@@ -226,15 +191,12 @@ mod slots {
             self.removals.is_empty() && self.other.is_none()
         }
 
-        /// The next job to run, taking removals first.
         pub(super) fn take_next(&mut self) -> Option<J> {
             self.removals.pop_front().or_else(|| self.other.take())
         }
 
-        /// Keeps a job or puts one with a refused claim back at the front.
         pub(super) fn place(&mut self, mut job: J, newer_wins: bool) {
             if job.is_removal() {
-                // Check each kept removal once. A merge takes its held spot.
                 for checked in 0..self.removals.len() {
                     let Some(held) = self.removals.pop_front() else {
                         break;
@@ -263,13 +225,8 @@ mod slots {
     }
 }
 
-/// A claimed submission's hold on its own status entry while it waits for a
-/// slot: dropped with its caller before the slot is held (a cancelled request
-/// on a full queue) or ended by a refused submission, it takes the claim back
-/// out, so no pending entry outlives the submission it was made for. A job
-/// kept behind the claim was told it will run, and no job ends under the key
-/// when the caller leaves: the kept jobs' turn starts from there
-/// ([`JobQueue::start_kept_turn`]). A refused submission starts none.
+/// Dropped before its slot is held, the claim takes its status entry back out and starts the turn
+/// of jobs kept behind it, unless the submission was refused.
 struct Claim<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
     url: &'a str,
@@ -290,14 +247,7 @@ impl<H: JobHost> Drop for Claim<'_, H> {
     }
 }
 
-/// A kept job while the caller that took it submits it (`submit_or_defer`).
-/// That caller's wait for a slot can be cancelled with it (a request dropped
-/// on a full queue), and the job may have been kept for another caller, who
-/// was told it will run: dropped during the wait, the job goes back to the
-/// front of the kept jobs. The guard is dropped before the submission, so the
-/// job is back when the submission's claim goes and starts the kept jobs'
-/// turn ([`Claim`]): the job that held the key may have ended with none left
-/// to run them. A job that holds the key by then runs them at its end.
+/// Dropped while its caller waits for a slot, the kept job goes back to the front of the kept jobs.
 struct Taken<'a, H: JobHost> {
     queue: &'a JobQueue<H>,
     url: &'a str,
@@ -314,8 +264,7 @@ impl<H: JobHost> Drop for Taken<'_, H> {
 }
 
 impl<H: JobHost> JobQueue<H> {
-    /// Starts a dispatcher and a task that expires old statuses. The queue
-    /// keeps a weak reference to the host. Requires a running Tokio runtime.
+    /// Requires a running Tokio runtime.
     pub fn new(config: JobQueueConfig, host: Weak<H>) -> Arc<Self> {
         let (tx, mut rx) = mpsc::channel(config.queue_capacity);
 
@@ -342,7 +291,6 @@ impl<H: JobHost> JobQueue<H> {
             mark_holders: DashMap::new(),
         });
 
-        // Single dispatcher task
         let host = host.clone();
         let status = status_map.clone();
         let sem = concurrency_limit.clone();
@@ -355,7 +303,6 @@ impl<H: JobHost> JobQueue<H> {
         )]
         tokio::spawn(async move {
             while let Some(queued) = rx.recv().await {
-                // Acquire permit (blocks if at concurrency limit)
                 let Ok(permit) = sem.clone().acquire_owned().await else {
                     error!("Semaphore closed, stopping dispatcher");
                     break;
@@ -388,9 +335,6 @@ impl<H: JobHost> JobQueue<H> {
             debug!("Job dispatcher stopped");
         });
 
-        // Spawn cleanup task for old job statuses (TTL 5 minutes). It holds
-        // the map weakly, so it ends once the queue and every other task it
-        // started are gone.
         let cleanup_status_map = Arc::downgrade(&status_map);
         #[expect(
             clippy::disallowed_methods,
@@ -403,16 +347,15 @@ impl<H: JobHost> JobQueue<H> {
         queue
     }
 
-    /// Get current queue and concurrency status
+    /// Returns the number of queued jobs and the number of free dispatcher permits.
     pub fn get_load_info(&self) -> (usize, usize) {
         let queue_depth = self.tx.max_capacity() - self.tx.capacity();
         let available_permits = self.concurrency_limit.available_permits();
         (queue_depth, available_permits)
     }
 
-    /// Claims the key unless a job of its type is pending or processing.
-    /// The check and claim are one step, so only the caller that holds the
-    /// claim can prepare the job and pass it to [`Self::submit_claimed`].
+    /// Only the caller that holds the claim can prepare the job and pass it to
+    /// [`Self::submit_claimed`].
     pub fn claim_if_idle(&self, job: &H::Job) -> bool {
         Self::claim(&self.status_map, job.key(), job.job_type())
     }
@@ -424,7 +367,6 @@ impl<H: JobHost> JobQueue<H> {
         self.submit_inner(job, true, None).await
     }
 
-    /// A claim blocks jobs of the same type. Different types can share a key.
     fn claim(status_map: &DashMap<String, JobStatus>, url: &str, job_type: &'static str) -> bool {
         match status_map.entry(url.to_string()) {
             Entry::Occupied(e)
@@ -440,16 +382,7 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// Submit unless a job of any type is pending or processing for this URL.
-    /// For a best-effort submission that must not take an in-flight job's
-    /// status under the key: a label refresh while the worker's registration
-    /// is still processing would take that job's entry (and let the in-flight
-    /// guard admit a second registration). Returns `Ok(false)` when one is in
-    /// flight; the caller's next occasion submits again. A job of another type
-    /// submitted after the claim keeps its entry too: the pending status
-    /// written once a slot is held, the claim's return on a refused or dropped
-    /// submission and a job's later status writes touch only this job's own
-    /// entry (`record_own_status`).
+    /// `Ok(false)` when a job of any type is in flight; the caller's next occasion submits again.
     pub async fn submit_unless_in_flight(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         let job_type = job.job_type();
@@ -459,12 +392,8 @@ impl<H: JobHost> JobQueue<H> {
         self.submit_inner(job, true, None).await.map(|()| true)
     }
 
-    /// Submit `job` unless a registration is pending or processing under its
-    /// URL: the check and the job's claim are one entry operation, and the
-    /// job's pending status is then written over its own entry only, once it
-    /// holds a slot, so a registration that claims the URL during the wait
-    /// keeps its entry. `Ok(false)` when a registration holds the URL; any
-    /// other entry (another type's, or an ended job's) is taken.
+    /// `Ok(false)` when a registration holds the URL; any other entry (another type's, or an ended
+    /// job's) is taken.
     pub async fn submit_unless_registering(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         let job_type = job.job_type();
@@ -482,15 +411,8 @@ impl<H: JobHost> JobQueue<H> {
         self.submit_inner(job, true, None).await.map(|()| true)
     }
 
-    /// Keeps a job that finds its key held. The holder's completion runs the
-    /// kept jobs in order, and a holder whose caller leaves before its slot
-    /// starts their turn then. If the holder ended before the job was kept,
-    /// this call tries to submit the next kept job. Returns `Ok(true)` when
-    /// it submits from the same group it kept. Non-removals share a group
-    /// and removals are grouped by asker for this answer. A kept job this
-    /// call took goes back to the front of the kept jobs when the caller
-    /// leaves before the job holds a slot, and the kept jobs run from there:
-    /// at once where no job holds the key, else when that job ends.
+    /// Returns `Ok(true)` when it submits from the same group it kept; non-removals share a group
+    /// and removals are grouped by asker.
     pub async fn submit_or_defer(&self, job: H::Job) -> Result<bool, String> {
         let worker_url = job.key().to_string();
         if Self::claim_unless_in_flight(&self.status_map, &worker_url, job.job_type()) {
@@ -510,9 +432,8 @@ impl<H: JobHost> JobQueue<H> {
         } else {
             removal_asker.is_none()
         };
-        // Declared before the guard, so dropped after it: when the caller
-        // leaves, the job is put back first, and the submission's claim goes
-        // then and starts the kept jobs' turn.
+        // Declared before the guard, so dropped after it: the job is put back first, then the
+        // submission's claim goes and starts the kept jobs' turn.
         let submission = pin!(self.submit_inner(next.clone(), true, None));
         let mut taken = Taken {
             queue: self,
@@ -524,10 +445,6 @@ impl<H: JobHost> JobQueue<H> {
         submitted.map(|()| own)
     }
 
-    /// Starts the turn of the jobs kept under `url` ([`Self::run_kept`]) as a
-    /// task, for a caller that leaves with no job of its own to end and run
-    /// them. Where no runtime is entered they stay kept for the next job's
-    /// end under the key.
     fn start_kept_turn(&self, job_type: &'static str, url: &str) {
         if !self.kept.contains_key(url) {
             return;
@@ -545,8 +462,7 @@ impl<H: JobHost> JobQueue<H> {
         let status_map = self.status_map.clone();
         let kept = self.kept.clone();
         let marks = self.cancelled_before_start.clone();
-        // Like the task of a job, whose end runs the kept jobs the same way,
-        // this one is not waited for at shutdown.
+        // Like a job's task, this one is not waited for at shutdown.
         runtime.spawn(async move {
             if let Some(host) = host.upgrade() {
                 Self::run_kept(&url, &host, &status_map, &kept, &marks).await;
@@ -554,14 +470,12 @@ impl<H: JobHost> JobQueue<H> {
         });
     }
 
-    /// Keeps `job` for `url` under the rules of [`Kept`].
     fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
         kept.entry(url.to_string()).or_default().place(job, true);
     }
 
-    /// Takes the next kept job and claims the URL under the same lock, so
-    /// two runners cannot take jobs out of order. A refused job goes back
-    /// in place. The entry goes when it has no jobs left.
+    /// Takes the next kept job and claims the URL under the same lock, so two runners cannot take
+    /// jobs out of order.
     fn take_next(
         kept: &DashMap<String, Kept<H::Job>>,
         url: &str,
@@ -581,8 +495,6 @@ impl<H: JobHost> JobQueue<H> {
         Some(job)
     }
 
-    /// Runs the kept jobs in order, each under its own status. If another
-    /// job has taken the URL, its completion runs the jobs still kept.
     async fn run_kept(
         worker_url: &str,
         host: &Arc<H>,
@@ -627,7 +539,7 @@ impl<H: JobHost> JobQueue<H> {
                 );
             }
             if result.is_err() {
-                host.failed(&job);
+                host.failed_with_id(&job, own_id.as_ref());
             }
             Self::record_job_completion(job_type, worker_url, start.elapsed(), &result, status_map);
             if let Some(id) = own_id {
@@ -636,7 +548,6 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// Any in-flight job under the key blocks the claim, whatever its type.
     fn claim_unless_in_flight(
         status_map: &DashMap<String, JobStatus>,
         url: &str,
@@ -658,25 +569,16 @@ impl<H: JobHost> JobQueue<H> {
         self.submit_inner(job, false, None).await
     }
 
-    /// `submit`, with the pending status written over this job's own claim
-    /// alone when `claimed` ([`Self::submit_claimed`],
-    /// [`Self::submit_unless_in_flight`]): a job of another type that took the
-    /// URL during the wait for a slot keeps its entry, where a plain submission
-    /// writes its own over whatever is there. `waiter` is the id of the caller
-    /// waiting on the outcome, [`Self::submit_and_wait`]'s own; none otherwise.
     async fn submit_inner(
         &self,
         job: H::Job,
         claimed: bool,
         waiter: Option<u64>,
     ) -> Result<(), String> {
-        // Extract values before moving job
         let job_type = job.job_type();
         let worker_url = job.key().to_string();
-        // A claimed submission holds its entry only as long as it lives:
-        // ended or dropped before a slot is held, the claim goes with it. A
-        // plain one builds no guard (built eagerly, a guard would drop at once
-        // and take another job's same-type entry with it).
+        // A plain submission builds no guard: built eagerly, it would drop at once and take another
+        // job's same-type entry with it.
         let mut claim = claimed.then(|| Claim {
             queue: self,
             url: &worker_url,
@@ -691,10 +593,8 @@ impl<H: JobHost> JobQueue<H> {
             return Err(format!("Job queue shutting down: {} dropped", H::NAME));
         };
 
-        // A slot in the queue first: the wait for one (a full queue) can be
-        // cancelled with the caller and must leave nothing behind, so nothing
-        // is recorded before a slot is held; from the slot on, the hand-over
-        // is synchronous and cannot fail.
+        // Nothing is recorded before a slot is held: the wait for one can be cancelled with the
+        // caller; from the slot on, the hand-over is synchronous and cannot fail.
         let Ok(permit) = self.tx.reserve().await else {
             // The channel refuses a slot only once its receiver is gone.
             if let Some(claim) = claim.as_mut() {
@@ -706,7 +606,6 @@ impl<H: JobHost> JobQueue<H> {
         if let Some(claim) = claim.as_mut() {
             claim.held = true;
         }
-        // Record pending status
         Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
         host.accepted(&job);
         permit.send(Queued { job, waiter });
@@ -722,10 +621,7 @@ impl<H: JobHost> JobQueue<H> {
         Ok(())
     }
 
-    /// Submit `job` and wait for its outcome: the job's own success message
-    /// or its failure, as the status map records them, without a poll.
-    /// `timeout` bounds the wait; a job that outlives it keeps running and
-    /// its outcome is dropped.
+    /// A job that outlives `timeout` keeps running and its outcome is dropped.
     pub async fn submit_and_wait(
         &self,
         job: H::Job,
@@ -745,7 +641,6 @@ impl<H: JobHost> JobQueue<H> {
                 entry.insert(Waiter { id, sender: tx });
             }
         }
-        // The waiter leaves with the caller, whichever way the caller leaves.
         let _slot = WaiterSlot {
             outcomes: Arc::clone(&self.outcomes),
             key,
@@ -764,10 +659,6 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// Hands a finished job's outcome to the waiter the job was queued for,
-    /// while that waiter is still under the key. A job queued without a
-    /// waiter, or whose waiter left and a later caller took the key, delivers
-    /// nothing; a waiter that gave up (its receiver dropped) is a no-op.
     fn deliver_outcome(
         outcomes: &Outcomes,
         key: &str,
@@ -804,8 +695,7 @@ impl<H: JobHost> JobQueue<H> {
         };
     }
 
-    /// Takes back the mark one `DELETE` set for this id. The mark stays
-    /// while another `DELETE` holds it.
+    /// Takes back the mark one `DELETE` set for this id.
     pub fn clear_cancel_mark(&self, id: &WorkerId) {
         if let Entry::Occupied(mut count) = self.mark_holders.entry(id.clone()) {
             *count.get_mut() -= 1;
@@ -816,7 +706,6 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// Process a single job with status tracking and error handling
     async fn process_job(
         queued: Queued<H::Job>,
         host: Weak<H>,
@@ -831,8 +720,6 @@ impl<H: JobHost> JobQueue<H> {
         let worker_url = job.key().to_string();
         let start = std::time::Instant::now();
 
-        // Update to processing: this job's entry only (a job of another type
-        // submitted for the URL since this one was queued keeps its status).
         Self::record_own_status(
             &status_map,
             &worker_url,
@@ -847,10 +734,8 @@ impl<H: JobHost> JobQueue<H> {
             H::Job::shown_key(job_type, &worker_url)
         );
 
-        // Release concurrency slot immediately. The semaphore bounds how many
-        // jobs can be dequeued concurrently (preventing thundering herd), but
-        // long-running waits (e.g. 30-min worker health checks) must not hold
-        // a slot or they starve the queue for all other job types.
+        // Release the slot immediately: long waits (e.g. 30-min worker health checks) must not hold
+        // one or they starve the queue for all other job types.
         drop(permit);
 
         match host.upgrade() {
@@ -877,7 +762,7 @@ impl<H: JobHost> JobQueue<H> {
                     );
                 }
                 if result.is_err() {
-                    host.failed(&job);
+                    host.failed_with_id(&job, own_id.as_ref());
                 }
                 Self::record_job_completion(job_type, &worker_url, duration, &result, &status_map);
                 if let Some(id) = own_id {
@@ -910,11 +795,8 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// Keeps the failure of a job that owned an id under that id as well as
-    /// under its URL, before the host releases the id: a reader of the id
-    /// meets no gap between pending and failed. A URL keeps one such failure:
-    /// a later one replaces it. A job a `DELETE` ended (its own word, or a
-    /// mark still set) keeps none: its id reads no status.
+    /// Keeps the failure under the id before the host releases it, so a reader of the id meets no
+    /// gap between pending and failed; a job a `DELETE` ended keeps none.
     fn keep_own_failure(
         status_map: &DashMap<String, JobStatus>,
         marks: &DashSet<WorkerId>,
@@ -933,16 +815,14 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// Ends the mark of a job's id with the job. A mark still set was set
-    /// after the job's reads, by a `DELETE` that was told it ended the
-    /// registration: the failure kept under the id goes with the mark.
+    /// A mark still set was set after the job's reads by a `DELETE` told it ended the registration,
+    /// so the failure kept under the id goes with it.
     fn end_mark(status_map: &DashMap<String, JobStatus>, marks: &DashSet<WorkerId>, id: &WorkerId) {
         if marks.remove(id).is_some() {
             status_map.remove(id.as_str());
         }
     }
 
-    /// Update job status on completion
     fn record_job_completion(
         job_type: &'static str,
         worker_url: &str,
@@ -977,11 +857,6 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// The pending status under `url` once a slot is held: written over
-    /// whatever is there, or, for a claimed submission (`own_only`), over this
-    /// job's own claim alone (`record_own_status`), so a job of another type
-    /// that took the URL during the wait keeps its entry and the in-flight
-    /// guard that reads it.
     fn write_pending(
         status_map: &DashMap<String, JobStatus>,
         url: &str,
@@ -1000,11 +875,8 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// Writes a job's status under its URL (`None` removes it) unless the
-    /// entry there is another job's: a job of another type submitted for the
-    /// URL after this one was queued keeps its status for its lifetime, since
-    /// the in-flight guards (the reconciler's, `submit_unless_in_flight`) read
-    /// that entry. A vacant entry is written as before.
+    /// Leaves the entry alone when it belongs to a job of another type, since the in-flight guards
+    /// read that entry; `None` removes it.
     fn record_own_status(
         status_map: &DashMap<String, JobStatus>,
         url: &str,
@@ -1036,18 +908,13 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// A status is reclaimed only once terminal and older than the TTL.
-    /// Pending/processing entries are the reconciler's in-flight guard: a
-    /// long registration wave holds jobs in those states well past any
-    /// fixed TTL, and purging them makes every discovery pass resubmit
-    /// duplicate jobs for workers already mid-registration.
+    /// Pending/processing entries are the reconciler's in-flight guard and must not expire, or
+    /// every discovery pass resubmits duplicate jobs for workers mid-registration.
     fn status_expired(status: &JobStatus, now: u64, ttl: u64) -> bool {
         !matches!(status.status.as_str(), "pending" | "processing")
             && now.saturating_sub(status.timestamp) >= ttl
     }
 
-    /// Cleanup old terminal job statuses (TTL 5 minutes) until the queue and
-    /// every other task it started are gone.
     async fn cleanup_old_statuses(status_map: Weak<DashMap<String, JobStatus>>) {
         const CLEANUP_INTERVAL: Duration = Duration::from_secs(60); // Run every minute
         const STATUS_TTL: u64 = 300; // 5 minutes in seconds

@@ -90,7 +90,8 @@ fn the_render_context_enumerates_its_names_once() {
     let base = Arc::new(RenderContext {
         messages: Value::from_object(Vec::<Value>::new()),
         add_generation_prompt: Value::from(false),
-        strftime_now: Value::from(()),
+        now: None,
+        strftime_now: OnceLock::from(Value::from(())),
         tools: Value::from(()),
         documents: Value::from(()),
         bos_token: Value::UNDEFINED,

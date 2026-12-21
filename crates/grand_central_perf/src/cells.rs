@@ -1,7 +1,3 @@
-//! Each cell at a pool size has two plain runs for allocations, time and memory.
-//! When counting instructions, two separate runs use `perf stat` or Valgrind.
-//! See [`lengths_of`] for the lengths of each pair and [`per_decision`] for the metrics.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -16,6 +12,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use gateway_perf::{
     cells::{Results, SideResults},
+    gate::Gates,
     hms, loadavg,
     paths::interleaved_order,
     report::thousands,
@@ -28,6 +25,7 @@ use crate::{
     programs::{lock, Side},
     report::{self, FailingMetrics},
     run::{self, Counter, Memory, Ran},
+    scaling::{Growth, Scaling, SIZES as SCALING_SIZES},
     table::{distinct, Cell, Plan, Table},
 };
 
@@ -36,24 +34,16 @@ pub struct Settings {
     pub out: PathBuf,
     pub base: Side,
     pub head: Side,
-    /// An empty list selects the pull-request set. See [`Table::plan`] for controls.
     pub cells: Vec<String>,
-    /// Defaults to the head table's pool sizes.
     pub sizes: Vec<u32>,
-    /// Interleaved repeats per side.
     pub repeats: usize,
     pub counters: Option<Counter>,
-    /// The reason for the counter choice, in one sentence.
     pub counters_note: String,
-    /// Replaces the table's plain run lengths. See [`lengths_of`] for cell overrides.
     pub counts: Option<[u64; 2]>,
-    /// Replaces the plain lengths for counted runs, with the same cell overrides.
     pub counted_counts: Option<[u64; 2]>,
-    /// When counting instructions, count the first N repeats per side. Unset means all.
     pub counted_repeats: Option<usize>,
-    /// Concurrent counts alongside plain runs. If unset, run counts alone in each cell's turn.
+    pub confirm_counted: bool,
     pub counted_jobs: Option<usize>,
-    /// CPU list for pinning all runs, if set.
     pub cores: Option<String>,
     pub failing: FailingMetrics,
 }
@@ -67,7 +57,6 @@ impl Settings {
         }
     }
 
-    /// Record both commit labels so reports need no access to the build folders.
     pub fn setup_text(&self) -> String {
         let counted = self
             .counters
@@ -82,6 +71,9 @@ impl Settings {
                 counted.push_str(&format!(" in the first {repeats} repeats a side"));
             }
             _ => {}
+        }
+        if self.counters.is_some() && self.confirm_counted {
+            counted.push_str(" (a failing cell confirmed by a second)");
         }
         let pinned = self
             .cores
@@ -98,41 +90,27 @@ impl Settings {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Counted {
-    /// The two run lengths, the shorter first.
     pub counts: [u64; 2],
-    /// The allocation calls of one decision, as each plain run's line says them.
     pub allocations: Option<[f64; 2]>,
-    /// The nanoseconds of one decision, as the long run's line says them.
     pub nanos: Option<f64>,
-    /// Each plain run's memory.
     pub memory: [Memory; 2],
     pub instructions: Option<Executed>,
 }
 
-/// The counted runs of a cell at one pool size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Executed {
     pub counter: Counter,
-    /// Their two run lengths, the shorter first.
     pub counts: [u64; 2],
     pub instructions: [f64; 2],
 }
 
-/// Six decimals preserve the printed precision for gates and control differences.
-/// Adding zero normalizes negative zero.
 fn kept(value: f64) -> f64 {
+    // `+ 0.0` turns a negative zero into zero.
     (value * 1e6).round() / 1e6 + 0.0
 }
 
-/// Divide the change in totals by the extra decisions in each pair. Shared setup and
-/// untimed first decisions cancel for instructions and allocation calls. Scale the change
-/// in peak anonymous memory to 10,000 decisions. Omit each difference unless the second
-/// run of its pair is longer. Time and absolute memory come from the long plain run.
 pub fn per_decision(counted: &Counted) -> BTreeMap<String, f64> {
     let mut values = BTreeMap::new();
-    let mut put = |metric: &str, value: f64| {
-        values.insert(metric.to_string(), kept(value));
-    };
     let [short, long] = counted.counts;
     let more = long.checked_sub(short).filter(|more| *more > 0);
     let more = more.map(|more| more as f64);
@@ -140,12 +118,14 @@ pub fn per_decision(counted: &Counted) -> BTreeMap<String, f64> {
         let [short, long] = executed.counts;
         let [first, second] = executed.instructions;
         if long > short {
-            put(
-                executed.counter.metric(),
-                (second - first) / (long - short) as f64,
-            );
+            // Keep full f64 precision so growth ratios across custom run lengths do not drift past ULP bounds.
+            let rate = (second - first) / (long - short) as f64 + 0.0;
+            values.insert(executed.counter.metric().to_string(), rate);
         }
     }
+    let mut put = |metric: &str, value: f64| {
+        values.insert(metric.to_string(), kept(value));
+    };
     if let (Some(more), Some([first, second])) = (more, counted.allocations) {
         // Four decimal places leave reconstructed totals uncertain by a few calls.
         // Keep only thousandths of a call per decision.
@@ -184,7 +164,6 @@ pub const ADDED: [(&str, &str); 4] = [
     ("ns_per_decision", "ns_added_per_decision"),
 ];
 
-/// Subtract the control for each metric in [`ADDED`] present in both maps.
 pub fn added(
     own: &BTreeMap<String, f64>,
     control: &BTreeMap<String, f64>,
@@ -198,7 +177,6 @@ pub fn added(
     values
 }
 
-/// The record of one cell at one pool size on one side (`cells.json`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CellRecord {
@@ -206,20 +184,13 @@ pub struct CellRecord {
     pub cell: String,
     pub workers: u32,
     pub repeat: usize,
-    /// The program the side's table runs the cell by: its package, bench and features.
     pub program: String,
-    /// The line of the long run.
     pub line: Vec<String>,
-    /// Plain run lengths, short first.
     pub counts: Vec<u64>,
-    /// The instructions of the two counted runs.
     pub instructions: Vec<f64>,
     pub counted_counts: Vec<u64>,
-    /// The words of each plain run's result line.
     pub words: Vec<BTreeMap<String, String>>,
-    /// Each plain run's memory.
     pub memory: Vec<Memory>,
-    /// The cell's processes, start to end, together.
     pub seconds: f64,
     pub loadavg_0: f64,
     pub loadavg_1: f64,
@@ -244,8 +215,6 @@ pub struct Lengths {
     pub counted: [u64; 2],
 }
 
-/// Use the head's lengths on both sides to compare long-run memory, or the base's for
-/// base-only cells. The cell's own lengths override both run settings.
 pub fn lengths_of(table: &Table, cell: &Cell, settings: &Settings) -> Lengths {
     let plain = table.counts_of(cell, settings.counts);
     let counted = cell.counts.or(settings.counted_counts).unwrap_or(plain);
@@ -314,16 +283,13 @@ fn run_cell(
     Ok(count)
 }
 
-/// Two successive counted runs for one cell and pool size share a scratch folder.
 #[derive(Clone, Debug)]
 pub struct Count {
-    /// The record's name, `side/cell/workers/rrepeat`.
     name: String,
     counter: Counter,
     exe: PathBuf,
     lines: [Vec<String>; 2],
     lengths: [u64; 2],
-    /// The word of the program's result line that says its length.
     counted: String,
 }
 
@@ -332,7 +298,6 @@ impl Count {
         self.run_by(|line| run::counted(self.counter, &self.exe, line, cores, scratch))
     }
 
-    /// The two counted runs, each line run by `count`. An error names the cell, wherever they ran.
     fn run_by(
         &self,
         mut count: impl FnMut(&[String]) -> Result<(f64, Ran)>,
@@ -373,7 +338,6 @@ impl CellRecord {
     }
 }
 
-/// With `counted_jobs` set, any returned [`Count`] is still pending.
 pub fn measure(
     settings: &Settings,
     side: &Side,
@@ -381,6 +345,21 @@ pub fn measure(
     lengths: Lengths,
     workers: u32,
     repeat: usize,
+) -> Result<(CellRecord, Option<Count>)> {
+    let cores = settings.cores.as_deref();
+    measure_with(settings, side, cell, lengths, workers, repeat, &|c, dir| {
+        c.run(cores, dir)
+    })
+}
+
+fn measure_with(
+    settings: &Settings,
+    side: &Side,
+    cell: &Cell,
+    lengths: Lengths,
+    workers: u32,
+    repeat: usize,
+    counting: &(impl Fn(&Count, &Path) -> Result<(Executed, f64)> + Sync),
 ) -> Result<(CellRecord, Option<Count>)> {
     let mut record = CellRecord {
         side: side.name.to_string(),
@@ -396,7 +375,7 @@ pub fn measure(
     if settings.counted_jobs.is_none() {
         if let Some(count) = count.take() {
             let scratch = settings.out.join("work");
-            let (executed, seconds) = count.run(settings.cores.as_deref(), &scratch)?;
+            let (executed, seconds) = counting(&count, &scratch)?;
             record.take(executed, seconds);
         }
     }
@@ -426,7 +405,6 @@ pub fn measure(
     Ok((record, count))
 }
 
-/// A record's index, the count of its counted runs and their seconds.
 type Taken = (usize, Executed, f64);
 
 struct Owed<'a> {
@@ -450,9 +428,6 @@ impl Owed<'_> {
     }
 }
 
-/// Counts can run alongside plain runs because machine load affects timing but not counts.
-/// Each count has its own folder and returns its record index. On failure the other side
-/// stops at its next cell. A counted run's error takes precedence over a plain run's.
 fn count_beside<T>(
     jobs: usize,
     scratch: &Path,
@@ -510,7 +485,6 @@ fn count_beside<T>(
     })
 }
 
-/// Instruction bars require counts in every head repeat for cells the head runs.
 fn bar_counted_short<'a>(
     bars: &'a Bars,
     ran: &[&str],
@@ -523,7 +497,6 @@ fn bar_counted_short<'a>(
     bars.bars.iter().find(judged)
 }
 
-/// Compare each cell with the control scheduled for its side, pool and repeat.
 fn beside(records: &mut [CellRecord], plan: &Plan<'_>) {
     let found: Vec<Option<BTreeMap<String, f64>>> = records
         .iter()
@@ -543,7 +516,6 @@ fn beside(records: &mut [CellRecord], plan: &Plan<'_>) {
     }
 }
 
-/// One map of `<cell>/<workers>/<metric>` to value per side and repeat.
 pub fn results_of(settings: &Settings, records: &[CellRecord]) -> Results {
     let side = |name: &str| {
         let mut runs: BTreeMap<usize, BTreeMap<String, f64>> = BTreeMap::new();
@@ -579,15 +551,14 @@ pub fn results_of(settings: &Settings, records: &[CellRecord]) -> Results {
 
 pub const CELLS_FILE: &str = "cells.json";
 
-/// The file of a run's results, in the gateway perf crate's shape.
+pub const HEAD_CELLS_FILE: &str = "head-cells.json";
+
 pub const RESULTS_FILE: &str = "results.json";
 
 pub const RESULT_LINES_FILE: &str = "results.txt";
 
 pub const LOCK_FILE: &str = "run.lock";
 
-/// List cells in run order whose command or program differs across sides at the same
-/// pool size. Their results can reflect that difference as well as code changes.
 pub fn differing(records: &[CellRecord]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for record in records.iter().filter(|record| record.side == "pr") {
@@ -602,7 +573,6 @@ pub fn differing(records: &[CellRecord]) -> Vec<String> {
     found
 }
 
-/// Reports use head cells in run order followed by base-only cells.
 pub fn order_of(records: &[CellRecord]) -> Vec<&str> {
     let mut order: Vec<&str> = Vec::new();
     let head = records.iter().filter(|record| record.side == "pr");
@@ -615,31 +585,42 @@ pub fn order_of(records: &[CellRecord]) -> Vec<&str> {
     order
 }
 
-/// How many records carry a warning: a run of them fails, and so does their report.
 pub fn warnings(records: &[CellRecord]) -> usize {
     let warned = |record: &&CellRecord| !record.warnings.is_empty();
     records.iter().filter(warned).count()
 }
 
-/// Return the pages and number of records with warnings. With the same gates, bars and
-/// failing metrics, `run` and `report` must produce the same text and exit code.
 pub fn pages_of(
     results: &Results,
     records: &[CellRecord],
     gates: Option<&Path>,
     bars: Option<&Path>,
+    growth: Option<&Path>,
     failing: &FailingMetrics,
 ) -> Result<(report::Pages, usize)> {
     let (order, turned) = (order_of(records), differing(records));
-    let pages = report::pages(results, &order, &turned, gates, bars, failing)?;
+    let pages = report::pages(results, &order, &turned, gates, bars, growth, failing)?;
     Ok((pages, warnings(records)))
 }
 
-/// [`pages_of`] the finished run in the folder `out`, by its two files.
+fn pages_of_loaded(
+    results: &Results,
+    records: &[CellRecord],
+    gates: &Gates,
+    bars: &Bars,
+    growth: &Growth,
+    failing: &FailingMetrics,
+) -> Result<(report::Pages, usize)> {
+    let (order, turned) = (order_of(records), differing(records));
+    let pages = report::pages_with(results, &order, &turned, gates, bars, growth, failing)?;
+    Ok((pages, warnings(records)))
+}
+
 pub fn finished(
     out: &Path,
     gates: Option<&Path>,
     bars: Option<&Path>,
+    growth: Option<&Path>,
     failing: &FailingMetrics,
 ) -> Result<(report::Pages, usize)> {
     let read = |name: &str| {
@@ -650,11 +631,165 @@ pub fn finished(
         .with_context(|| format!("{RESULTS_FILE} of {}", out.display()))?;
     let records: Vec<CellRecord> = serde_json::from_str(&read(CELLS_FILE)?)
         .with_context(|| format!("{CELLS_FILE} of {}", out.display()))?;
-    pages_of(&results, &records, gates, bars, failing)
+    let head_path = out.join(HEAD_CELLS_FILE);
+    if let Some(text) = match fs::read_to_string(&head_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("reading {}", head_path.display())),
+    } {
+        let names: Vec<String> = serde_json::from_str(&text)
+            .with_context(|| format!("{HEAD_CELLS_FILE} of {}", out.display()))?;
+        let gates = report::gates_of(gates)?;
+        let bars = bars.map_or_else(Bars::builtin, Bars::load)?;
+        let growth = growth.map_or_else(Growth::builtin, |p| {
+            Growth::load_checked(p, |c| names.iter().any(|n| n == c))
+        })?;
+        return pages_of_loaded(&results, &records, &gates, &bars, &growth, failing);
+    }
+    pages_of(&results, &records, gates, bars, growth, failing)
 }
 
-/// Run the interleaved cells and write the results. See the [crate docs](crate) for exit codes.
-pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>) -> Result<i32> {
+fn confirm_targets(
+    results: &Results,
+    gates: &Gates,
+    growth: &Growth,
+    failing: &FailingMetrics,
+    plan: &Plan<'_>,
+) -> Result<BTreeSet<(String, String, u32)>> {
+    let mut targets = BTreeSet::new();
+    for row in report::compare_paired(results, gates)? {
+        if !failing.fails_the_run(&row) || row.verdict != "regression" {
+            continue;
+        }
+        let Some((cell, workers, metric)) = report::parts(&row.bench_id) else {
+            continue;
+        };
+        if !metric.contains("_instructions_") {
+            continue;
+        }
+        for side in ["base", "pr"] {
+            targets.insert((side.to_string(), cell.to_string(), workers));
+            if metric.ends_with("_added_per_decision") {
+                if let Some(control) = plan.control(cell, side == "base") {
+                    targets.insert((side.to_string(), control.to_string(), workers));
+                }
+            }
+        }
+    }
+    for row in Scaling::of(results).judge(growth) {
+        if row.fails() {
+            for workers in SCALING_SIZES {
+                targets.insert(("pr".to_string(), row.cell.clone(), workers));
+            }
+        }
+    }
+    Ok(targets)
+}
+
+fn pending_confirms(
+    settings: &Settings,
+    records: &[CellRecord],
+    targets: &BTreeSet<(String, String, u32)>,
+    counter: Counter,
+    repeat: usize,
+) -> Vec<(usize, Count)> {
+    let head = &settings.head.table;
+    let mut pending = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        if record.repeat != repeat {
+            continue;
+        }
+        if !targets.contains(&(record.side.clone(), record.cell.clone(), record.workers)) {
+            continue;
+        }
+        let side = settings.side(&record.side);
+        let Some(own) = side.table.cell(&record.cell) else {
+            continue;
+        };
+        let (table, deciding) = head
+            .cell(&record.cell)
+            .map_or((&settings.base.table, own), |cell| (head, cell));
+        let lengths = lengths_of(table, deciding, settings).counted;
+        let program = &side.table.programs[&own.program];
+        let name = format!(
+            "{}/{}/{}/r{repeat}",
+            record.side, record.cell, record.workers
+        );
+        pending.push((
+            index,
+            Count {
+                name,
+                counter,
+                exe: side.program(&own.program),
+                lines: lengths.map(|length| own.line(record.workers, length)),
+                lengths,
+                counted: program.counted.clone(),
+            },
+        ));
+    }
+    pending
+}
+
+const CONFIRM_PENDING: &str = "confirmation count did not finish";
+
+fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)? + "\n";
+    let tmp = path.with_extension("json.tmp");
+    if let Err(err) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
+    Ok(())
+}
+
+fn write_initial_raw(out: &Path, records: &[CellRecord], results: &Results) -> Result<()> {
+    // Publish cells before results so a failed cells write never marks the folder finished.
+    write_json_atomic(&out.join(CELLS_FILE), records)?;
+    write_json_atomic(&out.join(RESULTS_FILE), results)?;
+    Ok(())
+}
+
+fn write_confirmed_raw(out: &Path, records: &[CellRecord], results: &Results) -> Result<()> {
+    // Publish results before cells so a failed write never clears pending warnings over stale results.
+    write_json_atomic(&out.join(RESULTS_FILE), results)?;
+    write_json_atomic(&out.join(CELLS_FILE), records)?;
+    Ok(())
+}
+
+pub fn run_cells(
+    settings: &Settings,
+    gates: Option<&Path>,
+    bars: Option<&Path>,
+    growth: Option<&Path>,
+) -> Result<i32> {
+    let read_gates = report::gates_of(gates)?;
+    let read_bars = bars.map_or_else(Bars::builtin, Bars::load)?;
+    let read_growth = Growth::load_for_run(growth, &settings.head.table)?;
+    run_cells_loaded(settings, &read_gates, &read_bars, &read_growth)
+}
+
+pub fn run_cells_loaded(
+    settings: &Settings,
+    gates: &Gates,
+    bars: &Bars,
+    growth: &Growth,
+) -> Result<i32> {
+    let cores = settings.cores.as_deref();
+    let counting = |count: &Count, folder: &Path| count.run(cores, folder);
+    run_cells_with(settings, gates, bars, growth, &counting)
+}
+
+fn run_cells_with(
+    settings: &Settings,
+    gates: &Gates,
+    bars: &Bars,
+    growth: &Growth,
+    counting: &(impl Fn(&Count, &Path) -> Result<(Executed, f64)> + Sync),
+) -> Result<i32> {
     let (base, head) = (&settings.base.table, &settings.head.table);
     let plan = head.plan(base, &settings.cells)?;
     let Plan { cells, gone, .. } = &plan;
@@ -675,6 +810,8 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
                 cell.name
             );
         }
+        // A bench that refuses a size ends its cell mid-run, and the cells before it are lost.
+        cell.runs_at(&sizes)?;
     }
     // Only a name absent from the base table makes a cell new. Treating a missing
     // base program as a new cell could let the comparison pass without running it.
@@ -688,10 +825,20 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
                 cell.name
             );
         }
+        cell.runs_at(&sizes)?;
     }
-    let read_bars = bars.map_or_else(Bars::builtin, Bars::load)?;
+    if settings.confirm_counted
+        && settings
+            .counted_repeats
+            .is_none_or(|first| first >= settings.repeats)
+    {
+        bail!(
+            "--confirm-counted needs --counted-repeats fewer than the {} repeats",
+            settings.repeats
+        );
+    }
     let ran: Vec<&str> = cells.iter().map(|cell| cell.name.as_str()).collect();
-    let short = bar_counted_short(&read_bars, &ran, settings.counted_repeats, settings.repeats);
+    let short = bar_counted_short(bars, &ran, settings.counted_repeats, settings.repeats);
     if let Some(bar) = short {
         bail!(
             "bar {}/{} reads every repeat, and --counted-repeats {} counts instructions in fewer than the {} repeats",
@@ -714,6 +861,8 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
             settings.out.display()
         );
     }
+    let head_cells: Vec<&str> = head.cells.iter().map(|c| c.name.as_str()).collect();
+    write_json_atomic(&settings.out.join(HEAD_CELLS_FILE), &head_cells)?;
     println!(
         "out {}\nbase {}\nhead {}\ncounters: {}\n{} cells at {:?}, {}",
         settings.out.display(),
@@ -728,13 +877,12 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     let mut notes = BTreeSet::new();
     let jobs = settings.counted_jobs.unwrap_or(1);
     let scratch = settings.out.join("work");
-    let cores = settings.cores.as_deref();
-    let counting = |count: &Count, folder: &Path| count.run(cores, folder);
     let ((), counted) = count_beside(jobs, &scratch, counting, |owed| {
         let mut take = |side: &Side, cell: &Cell, lengths: Lengths, repeat: usize| {
             for &workers in &sizes {
                 owed.going()?;
-                let (record, count) = measure(settings, side, cell, lengths, workers, repeat)?;
+                let (record, count) =
+                    measure_with(settings, side, cell, lengths, workers, repeat, counting)?;
                 if let Some(count) = count {
                     owed.send(records.len(), count)?;
                 }
@@ -745,7 +893,6 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
         for (repeat, name) in interleaved_order(settings.repeats) {
             let side = settings.side(name);
             for cell in cells {
-                // Each side uses its own command with the lengths from `lengths_of`.
                 let Some(own) = side.table.cell(&cell.name) else {
                     notes.insert(format!("{name} has no cell {}: it is new", cell.name));
                     continue;
@@ -766,17 +913,68 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
         println!("{note}");
     }
     beside(&mut records, &plan);
-    let results = results_of(settings, &records);
+    let mut results = results_of(settings, &records);
     let out = &settings.out;
-    fs::write(
-        out.join(CELLS_FILE),
-        serde_json::to_string_pretty(&records)? + "\n",
-    )?;
-    fs::write(
-        out.join(RESULTS_FILE),
-        serde_json::to_string_pretty(&results)? + "\n",
-    )?;
-    let (pages, warned) = pages_of(&results, &records, gates, bars, &settings.failing)?;
+    let (mut pages, mut warned) =
+        match pages_of_loaded(&results, &records, gates, bars, growth, &settings.failing) {
+            Ok(pair) => pair,
+            Err(err) => {
+                write_initial_raw(out, &records, &results)?;
+                return Err(err);
+            }
+        };
+    let confirm = if settings.confirm_counted && pages.code == 1 && warned == 0 {
+        if let (Some(counter), Some(first)) = (settings.counters, settings.counted_repeats) {
+            let targets = match confirm_targets(&results, gates, growth, &settings.failing, &plan) {
+                Ok(targets) => targets,
+                Err(err) => {
+                    write_initial_raw(out, &records, &results)?;
+                    return Err(err);
+                }
+            };
+            let pending = pending_confirms(settings, &records, &targets, counter, first + 1);
+            if pending.is_empty() {
+                None
+            } else {
+                Some((first + 1, pending))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((repeat, pending)) = confirm {
+        // Record pending warnings in the initial snapshot so no warning-free regression lands on disk.
+        for &(index, _) in &pending {
+            records[index].warnings.push(CONFIRM_PENDING.to_string());
+        }
+        write_initial_raw(out, &records, &results)?;
+        println!(
+            "confirming {} counted runs at repeat {repeat}",
+            pending.len()
+        );
+        let confirm_scratch = scratch.join("confirm");
+        let ((), more) = count_beside(jobs, &confirm_scratch, counting, |owed| {
+            for (index, count) in pending {
+                owed.send(index, count)?;
+            }
+            Ok(())
+        })?;
+        for (index, executed, seconds) in more {
+            records[index]
+                .warnings
+                .retain(|warning| warning != CONFIRM_PENDING);
+            records[index].take(executed, seconds);
+        }
+        beside(&mut records, &plan);
+        results = results_of(settings, &records);
+        write_confirmed_raw(out, &records, &results)?;
+        (pages, warned) =
+            pages_of_loaded(&results, &records, gates, bars, growth, &settings.failing)?;
+    } else {
+        write_initial_raw(out, &records, &results)?;
+    }
     fs::write(out.join("summary.md"), &pages.summary)?;
     fs::write(out.join("numbers.md"), &pages.numbers)?;
     fs::write(out.join("scaling.md"), &pages.scaling)?;
@@ -786,7 +984,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     fs::write(out.join(RESULT_LINES_FILE), &pages.results)?;
     println!("\n{}", pages.printed());
     println!(
-        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, {RESULT_LINES_FILE}, summary.md, numbers.md, scaling.md, gate.md, bars.md, failures.md)",
+        "results: {} ({CELLS_FILE}, {HEAD_CELLS_FILE}, {RESULTS_FILE}, {RESULT_LINES_FILE}, summary.md, numbers.md, scaling.md, gate.md, bars.md, failures.md)",
         out.display()
     );
     if warned > 0 {

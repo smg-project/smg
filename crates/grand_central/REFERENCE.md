@@ -158,6 +158,7 @@ The standalone service settles them for each request that it decides, at the end
 A pair's is its decode's end, and so is an `epd` request's.
 A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for each request that it decides.
 A limit's `burst_s` bounds its burst: a counter holds that many seconds of each amount, and 60 where the word is left out.
+A limit's `tenants` gives named tenants amounts of their own: a host's own process runs it, and the standalone service runs it and copies its spending to standbys.
 
 A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
 Each tenant has its own budget unless the limit sets `shared: true` for one budget across the admission.
@@ -477,6 +478,7 @@ Each refusal that prints "is not in this build" has an item here.
 
 - A rate limit in `enforce` whose amount times its admission's `share`, written as a number, is under 1, in an admission that a binding names.
   The refusal prints "a rate limit in `enforce` whose amount times `share` is under 1" at `admissions.NAME.rate_limits[N].mode`.
+  An amount that an entry of the limit's `tenants` states counts as the limit's own.
 
 - A count of hosts for an SMG gateway's own spec under a controller's address (`--grand-central-address`): that spec follows none there.
   An admission's `share: auto` in it, written or left out, reads the whole for the requests such a gateway decides alone.

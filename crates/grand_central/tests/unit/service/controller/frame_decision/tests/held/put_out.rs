@@ -1,19 +1,12 @@
-//! When a `can_preempt` arrival queues at a full limit, the controller looks for the most recent
-//! eligible send at a lower priority. A named lease counts as preempted on abandonment or
-//! cancellation with zero time to first token. The send must leave the counts before the
-//! controller refreshes the worker's sums and tries the first ticket's booking in the same call.
-
 use super::*;
 use crate::{engine::in_process::Turned, service::proto::completed::Class};
 
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// At 25% of one send, reopening requires a refreshed count of zero.
 fn crossed_at_two(right: bool) -> AppliedSpec {
     full_at_two(right, serde_json::json!(25))
 }
 
-/// Two requests fill the two workers. `reopen` is a percentage of the per-worker limit.
 fn full_at_two(right: bool, reopen: serde_json::Value) -> AppliedSpec {
     let document = PolicySpec::preset("round_robin").expect("a preset of this build");
     let load_limit = serde_json::json!({
@@ -28,9 +21,6 @@ fn full_at_two(right: bool, reopen: serde_json::Value) -> AppliedSpec {
     )
 }
 
-/// With `right`, priorities -10 through -1 can preempt requests in the lower queue (below -10)
-/// before their first byte. Without it one queue holds all negative priorities. Both setups
-/// allow eight waiting requests in total, each for up to one second.
 pub(super) fn granting(
     mut document: PolicySpec,
     load_limits: serde_json::Value,
@@ -90,7 +80,7 @@ fn leased_naming(bed: &Bed, id: u8, number: u32) -> Lease {
     let filed = store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, &taken, 1, &decision, booked)
+        issue(store, world, objects, &taken, 1, &decision, booked)
     });
     filed.expect("the store files the lease").expect("a pick")
 }
@@ -107,7 +97,7 @@ fn leased_in(bed: &Bed, id: u8, band: i32) -> Lease {
     let filed = store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        issue(store, world, &taken, 1, &decision, booked)
+        issue(store, world, objects, &taken, 1, &decision, booked)
     });
     filed.expect("the store files the lease").expect("a pick")
 }
@@ -137,7 +127,6 @@ fn ended_with_no_byte(lease: &Lease) -> proto::Completed {
     }
 }
 
-/// The gateway's session list carries ticket turns and leases named for preemption.
 pub(super) fn session_of(store: &MemoryStore, gateway: GatewayId) -> Arc<Turned> {
     store.with_snapshot(|world| world.front().turned_of(gateway))
 }
@@ -169,12 +158,10 @@ pub(super) fn tries(store: &MemoryStore) -> [u64; 3] {
     store.with_snapshot(|world| world.front().tries())
 }
 
-/// The names that the store's engine counted as carried by no frame.
 fn untold(store: &MemoryStore) -> u64 {
     store.with_snapshot(|world| world.front().untold())
 }
 
-/// Without the refresh, the sums would still include both sends and the booking would fail.
 #[test]
 fn the_room_of_a_lease_put_out_goes_to_the_arrivals_ticket_over_a_crossed_load_limit() {
     let bed = bed_of(crossed_at_two(true));
@@ -223,15 +210,14 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let ended = a_completed(sent[1].id.0, sent[1].booked);
     completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
-    assert!(turns.take().is_empty(), "the end owes no turn");
-    pass(store);
     assert_eq!(counted_out(store), None, "its first byte went");
     assert_eq!(turns.take(), [ticket], "one worker has room again");
+    pass(store);
+    assert!(turns.take().is_empty());
 }
 
 #[test]
 fn a_lease_that_nobody_named_leaves_the_list_at_its_end() {
-    // The load limit reopens under its ceiling, as by default.
     let bed = bed_of(full_at_two(true, serde_json::json!(90)));
     let store = &bed.0;
     let hand = open(store, GATEWAY);
@@ -271,7 +257,6 @@ fn an_arrival_names_no_lease_whose_send_was_not_heard() {
     assert_eq!(session.take_named(), [first.id.0], "the one that was sent");
 }
 
-/// An invalid target index ends the booking with no send, so preempting it would free no room.
 #[test]
 fn an_arrival_names_no_lease_whose_dispatch_named_no_target_under_any_side() {
     let sides = [
@@ -346,7 +331,6 @@ fn a_named_lease_released_as_abandoned_was_put_out() {
     );
 }
 
-/// A session without a list models a gateway that cannot read ticket or preemption frames.
 #[test]
 fn a_gateway_whose_session_took_no_list_is_told_no_lease() {
     let bed = bed_of(crossed_at_two(true));
@@ -373,7 +357,7 @@ fn under_a_document_that_states_no_right_nobody_is_named() {
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 0]);
     assert_eq!(counted_out(store), None);
-    assert!(turns.take().is_empty(), "no turn at an unnamed lease's end");
-    pass(store);
     assert_eq!(turns.take(), [ticket], "one worker has room again");
+    pass(store);
+    assert!(turns.take().is_empty());
 }

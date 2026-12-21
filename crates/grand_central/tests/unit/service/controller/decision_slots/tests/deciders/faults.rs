@@ -1,8 +1,5 @@
-//! The cases of a panic in a decision or in a decider's thread.
-
 use super::*;
 
-/// The lines a case's own subscriber wrote.
 #[derive(Clone, Default)]
 struct Logged(Arc<Mutex<Vec<u8>>>);
 
@@ -17,9 +14,6 @@ impl io::Write for Logged {
     }
 }
 
-/// A decider of the case's own, on the case's thread: a streak of
-/// faults writes one line, and a decision that does not fault ends the
-/// streak.
 #[test]
 fn a_streak_of_faults_writes_one_line_and_a_decision_ends_it() {
     // The second read of the clock panics: the view is built by then.
@@ -49,7 +43,6 @@ fn a_streak_of_faults_writes_one_line_and_a_decision_ends_it() {
             assert_eq!(busy(&ask(&mut decider, id)), Reason::Unspecified);
         }
         assert_eq!(written(), 1, "one line for the streak");
-        // A decision that does not fault ends the streak.
         let answer = ask(&mut decider, 4);
         assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
         bed.script.steps.lock().extend(fault());
@@ -59,15 +52,11 @@ fn a_streak_of_faults_writes_one_line_and_a_decision_ends_it() {
     assert_eq!(bed.counts.faults.load(Ordering::Relaxed), 4);
 }
 
-/// A decider's thread holds the guard from its start: one that unwinds
-/// is told, to a receiver taken after the word too; one that returns at
-/// its queue's end, and a decision's own panic, are not.
 #[tokio::test]
 async fn a_thread_that_unwinds_is_told_and_one_that_returns_is_not() {
     let told = Arc::new(watch::Sender::new(false));
     let returned = watched(0, &told, || {}).expect("the thread starts").join();
     assert!(returned.is_ok() && !*told.subscribe().borrow());
-    // No receiver stands at the unwind: the word is kept for the next.
     let unwound = watched(1, &told, || {
         panic!("the case's own panic, outside a decision")
     })
@@ -75,16 +64,12 @@ async fn a_thread_that_unwinds_is_told_and_one_that_returns_is_not() {
     .join();
     assert!(unwound.is_err() && *told.subscribe().borrow());
 
-    // A decision that panics is caught: its decider's thread goes on,
-    // and the deciders tell nothing.
     let spec = Some(preset("random", 1));
     let mut bed = bed(spec, true, (1, 8), [Step::Panic]);
     assert_eq!(busy(&bed.ask(frame(1, 1)).await), Reason::Unspecified);
     let answer = bed.ask(frame(2, 2)).await;
     assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
     assert!(!*bed.deciders.ended().borrow());
-    // The word a thread's unwind says is the one the deciders show, and
-    // a receiver made after it reads it by its value.
     bed.deciders.tell_unwound();
     assert!(*bed.deciders.ended().borrow());
     let mut late = bed.deciders.ended();
@@ -106,7 +91,6 @@ async fn a_decision_that_panics_is_answered_busy_with_no_reason_and_its_decider_
     );
 }
 
-/// The `random` picker, which panics at the first pick of a case.
 #[derive(Debug)]
 struct PanicsOnce(Arc<AtomicBool>);
 
@@ -132,10 +116,6 @@ impl Picker for PanicsOnce {
     }
 }
 
-/// A stage that panics inside a decision is held by the engine's own
-/// catch, which refuses the request. Its decider answers it `Busy`
-/// with no reason and counts it as a fault, as one its own catch held,
-/// files no lease, and decides the next request.
 #[tokio::test]
 async fn a_stage_that_panics_in_a_decision_is_answered_busy_and_counted_as_a_fault() {
     let fired = Arc::new(AtomicBool::new(false));
@@ -153,9 +133,6 @@ async fn a_stage_that_panics_in_a_decision_is_answered_busy_and_counted_as_a_fau
     assert_eq!(bed.counts.faults.load(Ordering::Relaxed), 1);
 }
 
-/// A panic's payload can panic at its own drop. The decider frees it
-/// under a catch of its own: the request is answered, its thread stands
-/// and the deciders tell nothing.
 #[tokio::test]
 async fn a_panic_whose_payload_panics_at_its_drop_costs_its_own_request_alone() {
     let spec = Some(preset("random", 1));

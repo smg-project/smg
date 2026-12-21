@@ -1,36 +1,18 @@
-//! The forced call: the whole output is the arguments of the function the request forces, as the
-//! engine writes it under the JSON-schema constraint the gateway builds when `tool_choice` names a
-//! function (the function's `parameters` as the schema), with no marker and no name in the output.
-//! The one format known from the request rather than from the model, with the function's name in
-//! [`Declared::forcing`](crate::Declared::forcing); no operator names it. A required call under
-//! the same constraint is a list of `{"name": …, "parameters": …}` objects, which the
-//! [`json`](super::json()) table reads. A model that thinks first writes its thought before the
-//! JSON where the engine lets it, so the gateway reads such a request with the variant of the
-//! model's own table ([`Format::with_forced_call`]): the thought as the table reads one, then
-//! what this format or the list reads; of a table without a thought the variant is this format
-//! with the table's markers dropped before the JSON.
-//!
-//! ```text
-//! {"city": "Paris"}
-//! ```
-//!
-//! Notes on this format, and on what it leaves open: `docs/tables.md`.
+//! The forced call: the whole output is the arguments of the function the request forces, written
+//! under the JSON-schema constraint built from its `parameters`, with no marker and no name.
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
 use crate::format::{CallSyntax, Emits, Format};
 
-/// The forced call's format.
 pub fn forced() -> Format {
     Format::new("forced")
         .state("arguments", Emits::Arguments)
         .calls(CallSyntax::ForcedArguments)
 }
 
-/// The JSON schema the engine writes the forced call under, which this table then reads: the
-/// `parameters` of the first of `tools` named `function`, as the gateway builds it where the
-/// model's own table has no tag for the call. `None` when no tool of that name is declared.
+/// `None` when no tool of that name is declared.
 pub fn arguments_schema(tools: &[Tool], function: &str) -> Option<Value> {
     tools
         .iter()
@@ -93,8 +75,6 @@ mod tests {
 
     #[test]
     fn the_output_is_the_forced_functions_arguments_however_it_is_cut() {
-        // What the engine writes for `tool_choice: {"type": "function", "function": {"name":
-        // "get_weather"}}` under the gateway's schema: the arguments object alone.
         let arguments = "{\"city\": \"Paris\", \"days\": [1, 2.5, true, null]}";
         let declared = Declared::default().forcing("get_weather");
         for pieces in [
@@ -113,14 +93,8 @@ mod tests {
         }
     }
 
-    /// The forced call has no delimiter to close it: its value is the whole output, and the
-    /// output's end is the call's own end where the value is whole there. A number or a literal
-    /// the bytes end on is whole only then, and its call ends closed at the model's stop, as
-    /// the object that closed at its brace does. At a cut a literal is whole all the same,
-    /// since no byte could have followed it, and a number is not: `12` may be what the limit
-    /// left of `123`, so its call is the one the limit cut, its bytes delivered as they are.
-    /// A value the end found unfinished is the call the stop found open, or the one the limit
-    /// cut.
+    /// A number the bytes end on is whole only at the model's stop: at a cut, `12` may be what the
+    /// limit left of `123`.
     #[test]
     fn a_value_whole_where_the_output_ends_closes_its_call_and_an_unfinished_one_does_not() {
         let declared = Declared::default().forcing("get_weather");
@@ -218,8 +192,6 @@ mod tests {
         assert_eq!(format.name(), "forced");
         assert_eq!(format.turn_opener(), None);
         assert!(format.grammar(&[], true, false).is_none());
-        // With tools to write, neither it nor a table's forced variant derives one: the
-        // request's own schema is the constraint, for a named call and a required list alike.
         let tools = weather_tools();
         assert!(format.grammar(&tools, true, false).is_none());
         for written in [ForcedCall::Arguments, ForcedCall::List] {
@@ -233,13 +205,9 @@ mod tests {
 
     const ARGUMENTS: &str = "{\"q\": 1}";
     const LIST: &str = "[{\"name\": \"lookup\", \"parameters\": {\"q\": 1}}]";
-    /// A prompt that opens the model's turn and leaves the thought to the model, and one whose
-    /// template opened the thought.
     const TURN: &str = "<|im_start|>assistant\n";
     const THINKING: &str = "<|im_start|>assistant\n<think>\n";
 
-    /// Qwen3's table as a request that forces `lookup` reads with it, the JSON written as
-    /// `written` says, after `prompt`.
     fn forced_qwen3(
         written: ForcedCall,
         prompt: &'static str,
@@ -262,9 +230,6 @@ mod tests {
 
     #[test]
     fn a_thought_before_the_forced_arguments_is_the_thought_and_the_rest_is_the_call() {
-        // An engine that holds the output to the schema once the thought is over writes the
-        // thought, its close, and the arguments alone. The template opened the thought; the
-        // model's own blank line after the close, where it writes one, is wrapping.
         for output in ["plan</think>{\"q\": 1}", "plan</think>\n\n{\"q\": 1}"] {
             let read = forced_qwen3(ForcedCall::Arguments, THINKING);
             assert_eq!(
@@ -273,7 +238,6 @@ mod tests {
                 "{output}"
             );
         }
-        // The model opens the thought itself, as its first piece, behind whitespace or not.
         for output in [
             "<think>plan</think>{\"q\": 1}",
             "\n<think>plan</think>{\"q\": 1}",
@@ -285,7 +249,6 @@ mod tests {
                 "{output}"
             );
         }
-        // No thought: the output is the arguments from its first byte, as `forced` reads it.
         for output in [ARGUMENTS, "\n{\"q\": 1}"] {
             let read = forced_qwen3(ForcedCall::Arguments, TURN);
             assert_eq!(
@@ -294,7 +257,6 @@ mod tests {
                 "{output}"
             );
         }
-        // A prompt that closed the thought itself leaves the output in the call.
         let read = forced_qwen3(
             ForcedCall::Arguments,
             "<|im_start|>assistant\n<think>\n\n</think>\n\n",
@@ -304,8 +266,6 @@ mod tests {
 
     #[test]
     fn a_marker_inside_the_forced_json_is_its_text_and_moves_nothing() {
-        // A string of the arguments may hold any of the table's markers: once the value began,
-        // none of them has a row.
         let arguments = "{\"q\": \"a</think><think>b<tool_call>c</tool_call>\"}";
         let output = format!("plan</think>{arguments}");
         let read = forced_qwen3(ForcedCall::Arguments, THINKING);
@@ -315,7 +275,6 @@ mod tests {
             (said.reasoning.as_str(), said.content.as_str()),
             ("plan", "")
         );
-        // The same inside a call of the list.
         let list = "[{\"name\": \"lookup\", \"parameters\": {\"q\": \"a</think><think>b\"}}]";
         let output = format!("plan</think>{list}");
         let read = forced_qwen3(ForcedCall::List, THINKING);
@@ -333,8 +292,6 @@ mod tests {
         );
     }
 
-    /// The markers of `table`, each with whether the table ignores it: those a JSON string can
-    /// hold as they are written.
     fn markers(table: Table) -> Vec<(String, bool)> {
         let format = table.format();
         format
@@ -345,7 +302,6 @@ mod tests {
             .collect()
     }
 
-    /// `arguments` as a forced call writes it: alone, or as the one call of a required list.
     fn written_as(written: ForcedCall, arguments: &str) -> String {
         match written {
             ForcedCall::Arguments => arguments.to_string(),
@@ -355,10 +311,6 @@ mod tests {
 
     #[test]
     fn every_marker_of_every_table_is_the_forced_jsons_text_inside_it() {
-        // A string of the JSON may hold any marker of the model's table, one a row moves on or
-        // one the table ignores: once the value began the marker is the value's text. Every
-        // table of the registry, every marker, the call written either way, whole and cut
-        // anywhere.
         let mut ignoring = Vec::new();
         for table in Table::ALL {
             for (marker, ignored) in markers(table) {
@@ -389,8 +341,6 @@ mod tests {
 
     #[test]
     fn a_marker_the_table_ignores_is_wrapping_still_around_the_forced_json() {
-        // Before the value's first byte and after its last, a marker the table ignores is the
-        // template's wrapping, dropped where it stands as the table drops it everywhere.
         for table in Table::ALL {
             for (marker, _) in markers(table).into_iter().filter(|(_, ignored)| *ignored) {
                 for written in [ForcedCall::Arguments, ForcedCall::List] {
@@ -412,11 +362,6 @@ mod tests {
 
     #[test]
     fn the_beginning_of_a_marker_the_end_cut_short_inside_the_forced_json_is_its_text() {
-        // The output ends inside a string of the JSON, on bytes the engine would take for a tag
-        // the end cut short where a state reads text (`Format::is_cut_tag`): the beginning of a
-        // marker, itself beginning with a whole structural token. Inside the value they are the
-        // value's bytes, as the whole marker's would be, at a cut and at the model's own stop.
-        // Every table whose variant has such a tail, the call written either way.
         let mut tables = Vec::new();
         for table in Table::ALL {
             for written in [ForcedCall::Arguments, ForcedCall::List] {
@@ -457,12 +402,6 @@ mod tests {
 
     #[test]
     fn a_required_list_under_the_json_answer_option_reads_as_a_json_syntax() {
-        // A request may ask for a JSON answer and require a call: the required list is then
-        // read under the JSON-answer option, as a list with no marker is. A marker spelled
-        // inside a string of a call's arguments is the argument's text, with the option as
-        // without it. Where the model wrote text in the list's place, a marker the table
-        // ignores inside a string of that text is the string's under the option; without the
-        // option the table drops it. Every table, whole and cut anywhere.
         let mut ignoring = Vec::new();
         for table in Table::ALL {
             let read = |json_answer: bool| {
@@ -499,8 +438,6 @@ mod tests {
         assert!(ignoring.len() >= 3, "{ignoring:?}");
     }
 
-    /// A table built by hand, as the builder lets anyone build one: content, and a thought
-    /// between `<a>` and `</a>`.
     fn built() -> Format {
         Format::new("built")
             .terminal("open", "<a>")
@@ -511,7 +448,6 @@ mod tests {
             .transition("inside", "close", "content")
     }
 
-    /// What the forced variant of `table`, which must validate, says of `output` after `prompt`.
     fn variant_says(table: Format, prompt: &str, output: &str) -> Said {
         let format = table.with_forced_call(ForcedCall::Arguments);
         format.validate().expect("the variant validates");
@@ -521,9 +457,6 @@ mod tests {
 
     #[test]
     fn a_start_row_goes_from_the_variant() {
-        // The variant's first state holds the call, where no start row may stand: the row goes,
-        // so the output is the JSON from its first byte, and a thought is read where its marker
-        // opens it.
         let table = built().starts_in("inside");
         table.validate().expect("the table validates");
         assert_eq!(variant_says(table.clone(), "", ARGUMENTS), one_call(""));
@@ -535,10 +468,6 @@ mod tests {
 
     #[test]
     fn an_unopened_row_stays_on_a_thought_and_goes_where_it_would_name_the_call() {
-        // A prompt that opens no turn starts the output where the unopened row says. A row that
-        // names a thought keeps its state in the variant. One that names any other state would
-        // name the call, where no unopened turn may start, and goes: the output starts in the
-        // call, as it does without the row.
         let unopened = "User: hi";
         let on_the_thought = built()
             .opens_turn("<|assistant|>")
@@ -556,9 +485,6 @@ mod tests {
 
     #[test]
     fn the_row_listed_first_stands_where_two_states_now_one_read_a_marker_differently() {
-        // Content and the answer are one state in the variant, and each reads `<a>` its own way:
-        // content opens the thought on it, the answer returns to content. The variant reads the
-        // marker by the row the table lists first.
         let table = |rows: [(&str, &str, &str); 2]| {
             let format = Format::new("built")
                 .terminal("open", "<a>")
@@ -575,12 +501,10 @@ mod tests {
         };
         let opens = ("content", "open", "inside");
         let returns = ("answer", "open", "content");
-        // The thought's row first: the marker opens the thought.
         assert_eq!(
             variant_says(table([opens, returns]), "", "<a>plan</a>{\"q\": 1}"),
             one_call("plan")
         );
-        // The answer's row first: the marker is wrapping before the JSON and opens no thought.
         assert_eq!(
             variant_says(table([returns, opens]), "", "<a>{\"q\": 1}"),
             one_call("")
@@ -589,8 +513,6 @@ mod tests {
 
     #[test]
     fn an_anchor_names_the_state_its_own_became_in_the_variant() {
-        // The thought is the table's third state and the variant's second, and the answer is
-        // the arguments state there: an anchor follows the state it named.
         let table = Format::new("built")
             .terminal("open", "<a>")
             .terminal("close", "</a>")
@@ -622,10 +544,6 @@ mod tests {
 
     #[test]
     fn a_marker_led_back_into_the_call_is_wrapping_before_the_forced_json() {
-        // Before the value's first byte a marker whose row leads from the arguments state back
-        // into it moves nothing and is dropped: an answer's opener, a thought's closer the
-        // table reads where no thought is open, by a row of its own or one the parser alone
-        // read in the table. Every table, every such marker, the call written either way.
         let mut tables = Vec::new();
         for table in Table::ALL {
             for written in [ForcedCall::Arguments, ForcedCall::List] {
@@ -653,9 +571,6 @@ mod tests {
 
     #[test]
     fn bytes_no_function_names_are_reported_with_every_marker_after_their_first() {
-        // With no function forced the bytes are reported, not read. A thought before them is
-        // still the thought, and from their first byte a marker is among them, as it is inside
-        // a named call's value.
         let read = |output: &str| {
             let format = qwen3(CallSyntax::Json).with_forced_call(ForcedCall::Arguments);
             let mut engine = Engine::new(format, Declared::default());
@@ -708,12 +623,6 @@ mod tests {
         }
     }
 
-    /// A required call's list the end of the stream leaves open is no prose: the engine held
-    /// the output to the list. What the list still held (the separators after a call, the next
-    /// call's object the end cut before its arguments began, a started call's object behind
-    /// its arguments) is refused: counted once a run and never content, behind a whole call or
-    /// with none before it, however the bytes were cut. A call whose arguments began keeps the
-    /// argument bytes that arrived.
     #[test]
     fn a_required_list_the_end_leaves_open_says_its_calls_and_no_content() {
         let whole = "[{\"name\": \"lookup\", \"parameters\": {\"q\": 1}}";
@@ -726,7 +635,6 @@ mod tests {
                 vec![lookup.clone()],
                 vec!["{\"name\": \"fet"],
             ),
-            // The next call's name is whole and its arguments never began: no call started.
             (
                 format!("{whole}, {{\"name\": \"fetch\", \"parameters\":"),
                 vec![lookup.clone()],
@@ -742,9 +650,6 @@ mod tests {
                 vec![lookup.clone(), ("fetch".to_string(), "{\"u".to_string())],
                 vec![],
             ),
-            // A started call the end cut before its item's closing brace keeps its arguments,
-            // and what its object held behind them is refused: the newline and the indent an
-            // indented list writes there, or the name written after the parameters.
             (
                 "[\n  {\"name\": \"lookup\", \"parameters\": {\"q\": 1}\n  ".to_string(),
                 vec![lookup.clone()],
@@ -757,12 +662,9 @@ mod tests {
             ),
         ] {
             let read = forced_qwen3(ForcedCall::List, TURN);
-            // Every read of the output holds what follows: whole, one character at a time and
-            // at every two-way cut.
             let said = the_same_at_every_cut(
                 |pieces| {
                     let events = read(pieces);
-                    // What a chat client reads as content: the content and the malformed text.
                     assert_eq!(crate::tagged::shown(&events), "", "{output}: {pieces:?}");
                     assert_eq!(
                         crate::tagged::refused(&events),
@@ -796,13 +698,9 @@ mod tests {
             );
             assert_eq!(said.calls, expected, "{output}");
         }
-        // The bracket alone, with no object after it, is what the list with no marker says of
-        // it: the model's text, as before.
         let events = forced_qwen3(ForcedCall::List, TURN)(&["["]);
         assert_eq!(crate::tagged::shown(&events), "[");
         assert!(crate::tagged::refused(&events).is_empty(), "{events:?}");
-        // One call written as an object alone, with no bracket, is a call too, as the list
-        // with no marker reads it.
         let alone = "{\"name\": \"lookup\", \"parameters\": {\"q\": 1}}";
         let said = the_same_at_every_cut(forced_qwen3(ForcedCall::List, TURN), alone);
         assert_eq!(said.calls, vec![lookup]);
@@ -822,8 +720,6 @@ mod tests {
 
     #[test]
     fn a_request_that_keeps_the_thought_in_the_content_reads_it_there_before_the_call() {
-        // The variant without reasoning, made of the forced one: the thought is content and its
-        // markers, the rows into and out of the call here, stay dropped.
         let format = qwen3(CallSyntax::Json)
             .with_forced_call(ForcedCall::Arguments)
             .without_reasoning();
@@ -844,10 +740,6 @@ mod tests {
         }
     }
 
-    /// The thoughts a forced variant keeps, each with a way into it and a marker that closes it:
-    /// the prompt and the output's first bytes that leave the engine inside the thought, and
-    /// the text of a terminal with a row from the thought to the call, once for every such row
-    /// (a recovery row the table lists beside the thought's own close is one).
     fn thoughts(format: &Format) -> Vec<(String, String, String)> {
         let thought = |state: usize| format.emits(state) == Emits::Reasoning;
         let closes = |state: usize| -> Vec<String> {
@@ -889,11 +781,8 @@ mod tests {
 
     #[test]
     fn every_table_reads_a_forced_call_after_each_way_into_its_thought() {
-        // Every table of the registry, the call written either way: an engine runs the variant
-        // (it validates), and where the table reads a thought, each way into one (a marker's
-        // row from outside it, a turn anchor that starts the output inside it) reads the
-        // thought and then the JSON as the call. A table with a start row would start a turn of
-        // text inside the thought, which the variant cannot say: none has one.
+        // A table with a start row would start a turn of text inside the thought, which the variant
+        // cannot say: none has one.
         let mut with_a_thought = Vec::new();
         for table in Table::ALL {
             for (written, json) in [(ForcedCall::Arguments, ARGUMENTS), (ForcedCall::List, LIST)] {
@@ -927,9 +816,6 @@ mod tests {
                         "{} after {prompt:?}: {output}",
                         table.name()
                     );
-                    // A prompt that wrote the thought and closed it leaves the output in the
-                    // call, whichever way the thought was entered: the JSON is the call from
-                    // its first byte.
                     let closed = format!(
                         "{}{prompt}{opened}plan{close}",
                         format.turn_opener().unwrap_or_default()
@@ -946,7 +832,6 @@ mod tests {
                         with_a_thought.push(table.name());
                     }
                 }
-                // With no thought written, the output is the JSON from its first byte.
                 let mut engine = Engine::new(format, Declared::default().forcing("lookup"));
                 assert_eq!(
                     said(&drive(&mut engine, "", &[json])),
@@ -960,10 +845,6 @@ mod tests {
         assert!(with_a_thought.len() >= 20, "{with_a_thought:?}");
     }
 
-    /// A table's recovery rows are rows of its variant too: Kimi K3 reads a thought the model
-    /// closed with the answer's close tag, and the variant reads the JSON after it as the call,
-    /// as after the thought's own close. The sweep above reads the variant's own rows, so a
-    /// variant made without them would pass it: this case names the row.
     #[test]
     fn a_thought_a_recovery_row_closes_is_the_thought_and_then_the_call() {
         for (written, json) in [(ForcedCall::Arguments, ARGUMENTS), (ForcedCall::List, LIST)] {
@@ -984,10 +865,6 @@ mod tests {
         }
     }
 
-    /// The cells of the sweep that `holds` picks: every table of the registry, the prompt's
-    /// thought never opened, closed by the prompt or open, wherever the engines start a grammar,
-    /// one call and many. A cell is the table, whether the thought is open, the start and whether
-    /// one call.
     fn swept(
         holds: impl Fn(Table, Options) -> bool,
     ) -> Vec<(&'static str, bool, GrammarStart, bool)> {
@@ -1018,19 +895,6 @@ mod tests {
         cells
     }
 
-    /// Where the forced JSON arises under a table: the request's own schema constrains the
-    /// output only where the table has no tag of its own for the forced call, and the variant
-    /// reads the output there. Swept over every table of the registry, wherever the engines
-    /// start a grammar, the prompt's thought open, closed by the prompt or never opened, one call
-    /// and many, and over the tools a request may carry. For tools every syntax writes, every
-    /// table has a tag but three: a table that reads no calls (`plain`), and the Inkling tables
-    /// (`inkling`, `inkling2`) with the prompt's thought open where the grammar starts at the
-    /// first token. A request whose every tool the table's syntax cannot write leaves that table
-    /// without a tag in every cell: a name with a space, a quote or a newline on `kimi_k2` and
-    /// `kimi`; a name or a required key with a quote and a bracket, or an empty required key, on
-    /// `muse_spark`; a name with a space, a newline or an opening bracket on `gpt_oss`; a tool
-    /// with no name on every table. One tool the syntax writes keeps the tag. A table that gains
-    /// or loses a tag moves this list, and with it the outputs the variant reads.
     #[test]
     fn a_forced_call_has_its_own_tag_but_on_three_tables_and_for_tools_a_table_cannot_write() {
         use serde_json::json;
@@ -1043,7 +907,6 @@ mod tests {
         };
         let city = || json!({"type": "object", "properties": {"city": {"type": "string"}}});
         let keyed = |key: &str| json!({"type": "object", "properties": {key: {"type": "string"}}, "required": [key]});
-        // Each request's tools, with the tables that have no tag for them in any cell.
         let shapes: Vec<(&str, Vec<Tool>, &[&str])> = vec![
             ("two simple tools", weather_tools(), &[]),
             (
@@ -1120,7 +983,6 @@ mod tests {
             });
             assert_eq!(without, expected, "{what}");
         }
-        // A tool with no name cannot be called by any syntax: no table has a tag anywhere.
         let unnamed = [tool("", city())];
         assert_eq!(
             swept(|table, options| table.format().grammar_for(&unnamed, options).is_none()).len(),

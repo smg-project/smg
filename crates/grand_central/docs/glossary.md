@@ -58,7 +58,7 @@ Every word here is one the crate's own pages use.
 | release | The report that a picked request was given up; it ends the request's lease too. | |
 | draining | The state of a worker that a drain has marked as leaving: it gets no new request. A removal drains the worker, waits its drain window, then removes it. | A worker's drain rate, a number of its load report that `least-load` reads; a gateway's own drain at its shutdown. |
 | KV cache | A worker's cache, kept in token blocks. The cache stages favor a worker whose cache holds a request's prefix, and each worker reports how full its cache is. | |
-| overload | A worker's state once its queue reaches 8 requests or its KV-cache use reaches 0.8; a worker's registration can set other thresholds. | *Overloaded* under a load limit, an admission's own word. |
+| overload | A worker's state once it reaches a load limit of its role, by default 8 queued requests or 0.8 KV-cache use. A standalone controller reads the registration's thresholds. | *Overloaded* under a load limit, an admission's own word. |
 | liveness doubt | The liveness check's doubt that a worker still answers. The pages also call it a liveness veto. | |
 | fallback | Running the filters again when they left no worker: first without the overload check, then without the liveness check too. | A plugin's fallback stage, which answers when the plugin declines or fails. |
 | load report | The numbers a worker reports of its load, such as its running and queued requests and its KV use; they are polled from the worker, or pushed by it. | |
@@ -230,7 +230,7 @@ Every word here is one the crate's own pages use.
 | Term | What it means | Not to be confused with |
 |---|---|---|
 | fault | A panic that Grand Central caught and counted, in `smg_policy_faults_total`: a decision's, an event's or an upkeep step's. | |
-| circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. The service's breaker opens for 30 seconds after five failures in a row. | Each gateway's own breaker, with its own settings. |
+| circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. The service's breaker opens for 60 seconds after ten failures in a row. | Each gateway's own breaker, with its own settings. |
 | veto | Something that keeps a worker out of a decision: the overload veto, a liveness veto, or the veto a gateway sends the service while its own breaker is open. | |
 | unproven worker list | A leader's worker list that began empty. Until workers register and it stops changing, at most 120 seconds, gateways that kept an older list get `Busy` and decide requests themselves. | |
 | `again` | The mark on a request that a gateway sends again because its stream ended before the answer came. It ends the earlier lease where that still waits for dispatch. | |

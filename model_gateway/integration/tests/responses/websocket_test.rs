@@ -1,4 +1,3 @@
-//! The experimental transport must reuse production Responses routing.
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{body::Body, http::Request};
@@ -266,7 +265,6 @@ async fn prewarm_discovers_openai_models_before_the_first_generation() {
     const MODEL: &str = "cold-openai-fixture";
     let discovery_calls = Arc::new(AtomicUsize::new(0));
     let observed = discovery_calls.clone();
-    // The fixture publishes model inventory but has no generation endpoint.
     let worker = Router::new().route(
         "/v1/models",
         get(move |headers: HeaderMap| async move {

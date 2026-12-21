@@ -50,6 +50,8 @@ DOCUMENT_REPLACES = (
     "balance_token_usage_threshold",
     "overload_token_usage_threshold",
     "worker_overload_protection",
+    "worker_overload_waiting_requests",
+    "worker_overload_token_usage",
     "worker_overload_shed",
     "overlap_decay",
     "selection_temperature",
@@ -1161,12 +1163,15 @@ class RouterArgs:
             help=(
                 "Run a policy document with Grand Central."
                 " The document replaces the routing options. A policy name, a policy's"
-                " own setting, the overload switch and shed flag, the warm-up and"
+                " own setting, the overload settings, the warm-up and"
                 f" pairing settings, --{prefix}routing-key-override,"
                 f" --{prefix}grouped-dp-sticky and --{prefix}dp-minimum-tokens-scheduler"
-                " are each refused beside it by name where not at the default. The two"
-                " overload thresholds stand beside it: the gateway builds its workers"
-                " with them, unless the document switches its overload block off."
+                " are each refused beside it by name where not at the default. The"
+                " document states its own load limits. The gateway's own Prefill admission"
+                f" (--{prefix}prefill-max-inflight-requests-per-worker and its two queue"
+                " options) is refused beside it too: the document writes that wait as a"
+                " queue, and that cap as a load limit, which is no strict cap on requests"
+                " in flight."
             ),
         )
         if not use_router_prefix:
@@ -1864,6 +1869,11 @@ class RouterArgs:
             help=(
                 "Maximum in-flight Prefill requests per worker in PD or EPD mode."
                 " A non-positive value disables the limit (default: -1)."
+                f" Refused beside --{prefix}policy-spec, as the two Prefill queue options are:"
+                " a policy spec writes the cap as a load limit of its `prefill` role, and"
+                " holds the wait in a queue of that admission's scheduler."
+                " That load limit is not a strict cap on requests in flight: where the cap"
+                f" must be strict, keep this option and state no --{prefix}policy-spec."
             ),
         )
         pd_group.add_argument(
@@ -1873,6 +1883,7 @@ class RouterArgs:
             help=(
                 "Maximum number of requests waiting for Prefill admission."
                 " Defaults to 100 when Prefill admission is enabled; 0 disables waiting."
+                f" Refused beside --{prefix}policy-spec."
             ),
         )
         pd_group.add_argument(
@@ -1882,6 +1893,7 @@ class RouterArgs:
             help=(
                 "Maximum time in seconds a request may wait for Prefill admission."
                 " Defaults to 60 when Prefill admission is enabled."
+                f" Refused beside --{prefix}policy-spec."
             ),
         )
         parser.add_argument(
@@ -2869,8 +2881,9 @@ class RouterArgs:
             type=int,
             default=RouterArgs.health_success_threshold,
             help=(
-                "Number of consecutive health check successes before marking worker healthy"
-                " (at least 1)"
+                "Number of consecutive health check successes before a taken-out or"
+                " failed worker returns to rotation (at least 1; a pending worker"
+                " enters on its first passing check)"
             ),
         )
         health_group.add_argument(
@@ -3606,7 +3619,8 @@ class RouterArgs:
             help=(
                 "Explicit async runtime worker-thread count, at least 1. Leave unset to"
                 " use the runtime's default (the available parallelism, which honors the"
-                " cgroup CPU quota and is therefore container-aware)"
+                " cgroup CPU quota and is therefore container-aware). The rayon pool starts"
+                " with that count, at most the CPUs, unless RAYON_NUM_THREADS sets one"
             ),
         )
 

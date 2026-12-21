@@ -1,9 +1,5 @@
-//! A mixed limit can preempt a request. Reports alone cannot.
-
 use super::*;
 
-/// One report a worker of the two: the worker at each place states
-/// `queued[place]` requests in its queue.
 fn stating_queued(queued: [i32; 2]) -> Arc<LoadSnapshot> {
     let reports = queued.into_iter().enumerate();
     let reports = reports.map(|(at, queued)| (url(at), one_rank_load_reqs_only(queued, 0.0, 0.0)));
@@ -17,8 +13,7 @@ async fn a_request_put_out_that_a_report_states_hands_its_room_on_at_the_next_re
             { "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }], "reopen_at_percent": 25 },
         ],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     let members = PublishedList::new(pool(2));
     let single = |priority: i32, ticket: Option<Ticket>| {
@@ -56,8 +51,6 @@ async fn a_request_put_out_that_a_report_states_hands_its_room_on_at_the_next_re
         assert!(matches!(still, Err(Unplaced::Held(_))), "{why}: {still:?}");
     };
 
-    // The host ends the request it was told to give up, and the upkeep
-    // passes: the worker's report states the request still.
     let left = [0, 1].map(|at| i32::from(out.worker.url() != url(at)));
     drop((out, wait));
     for pass in 0..2 {
@@ -92,19 +85,18 @@ async fn a_request_put_out_that_a_report_states_hands_its_room_on_at_the_next_re
     drop((stays, placed));
 }
 
-/// 0.31 less 40 percent reads a step over 0.186; three queued at 0.062 are 0.186 and close it.
 #[test]
 fn a_gate_that_reads_a_report_closes_at_its_ceiling() {
+    // 0.31 less 40% reads a float step over 0.186, so only the slack lets 3 × 0.062 close it.
     gates_close(&[(4.0, 1.0, 75, 0, 1), (0.31, 0.062, 40, 2, 3)]);
 }
 
-/// Three queued at 0.99 read a step under 2.97, a limit of 3 less 1 percent: the gate is full.
 #[test]
 fn a_report_of_three_closes_the_gate() {
+    // Three at 0.99 read a float step under 2.97, so only the slack closes the gate.
     gates_close(&[(3.0, 0.99, 1, 2, 3)]);
 }
 
-/// Rows: limit, multiplier, headroom percent, a queue leaving the gate open, one closing it.
 fn gates_close(rows: &[(f64, f64, u8, i32, i32)]) {
     for &(limit, multiplier, headroom, open, full) in rows {
         let load_limits = json!({
@@ -117,8 +109,7 @@ fn gates_close(rows: &[(f64, f64, u8, i32, i32)]) {
                 },
             ],
         });
-        let mut document = holding(stock("round_robin"), 1, load_limits, 4);
-        document.view.max_report_age_ms = Some(15_000);
+        let document = holding(stock("round_robin"), 1, load_limits, 4);
         let engine = hosted(&document);
         let list = pool(1);
         let members = PublishedList::new(Arc::clone(&list));
@@ -156,8 +147,7 @@ fn a_report_only_limit_never_puts_a_request_out() {
             { "limit": 1, "metrics": [{ "name": "load.queued" }] },
         ],
     });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    document.view.max_report_age_ms = Some(15_000);
+    let document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
     let engine = hosted(&document);
     let members = PublishedList::new(pool(2));
     let listed = two_listed(engine, &members);
@@ -173,8 +163,6 @@ fn a_report_only_limit_never_puts_a_request_out() {
 
 #[test]
 fn an_arrival_that_lacks_room_under_a_time_limit_puts_nobody_out() {
-    // A profile whose stage reads the count of sends, each send for most
-    // of a second, and a load limit of one request a worker.
     let limit_ms = 800;
     let engine_of = |workers: usize| {
         let load_limits =
@@ -190,8 +178,6 @@ fn an_arrival_that_lacks_room_under_a_time_limit_puts_nobody_out() {
         assert!(held, "the load limit is full: the arrival takes a ticket");
     };
 
-    // One listed request, sent: its send counts, and its end would free
-    // no room.
     let (engine, members) = engine_of(1);
     let single = |priority: i32| request(priority, 0, None, WorkerLists::Single(members.lent()));
     let listed = single(-100);

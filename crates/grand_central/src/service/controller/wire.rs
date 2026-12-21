@@ -1,28 +1,6 @@
-//! The decide wire: a `DecideRequest` read as the engine's request, and the
-//! engine's decision as the wire's answer.
-//!
-//! A frame is checked once, where it is read ([`Checked::new`]): what the wire
-//! can say and the engine's record cannot hold is refused there, by the field's
-//! name, before the request takes a place in a queue. The read after it
-//! ([`Lists::of`]) borrows the frame and cannot fail. Where the record is narrower:
-//! - an enum the frame leaves unset reads as the record's default (single phase,
-//!   token hashes), and a number that names no value of it is refused;
-//! - a count wider than the record (the attempt, the media counts) saturates;
-//! - a header name past the record's 256 is refused (saturated, it would read as
-//!   another's), and a list over [`MAX_HEADERS`](crate::document::spec::MAX_HEADERS);
-//! - a range the contract fixes, the id's length among them, refuses a frame; a bound
-//!   a spec generation sets never does, since the gateway may be a generation behind.
-//!   Block hashes past what the deciding generation reads are cut, the first kept.
-//!
-//! A session key's hash form is the session's value; the check reads the key's
-//! fingerprint back from it once ([`key_of_session`](crate::engine::view::key_of_session)),
-//! so one key names one session in either form, and the one value that gives
-//! no key's fingerprint is refused. A tenant's hash form is its fingerprint.
-//! A prompt carried as text is dropped at the check, so a queued frame holds
-//! none, and marked ([`Checked::has_text`]): its decider has no decision for it.
-//! A pick's answer ([`decided`]) carries the lease its decider had the store file
-//! and the time left to name the dispatch (a pair's: two sides under one id,
-//! prefill first). A shed and a queue ticket carry no lease.
+//! The decide wire: a `DecideRequest` read as the engine's request, and the engine's decision as
+//! the wire's answer. A bound a spec generation sets never refuses a frame, since the gateway may
+//! be a generation behind.
 
 use std::{
     mem,
@@ -30,8 +8,6 @@ use std::{
 };
 
 use super::gateways::SpecAnswer;
-// Re-exported for the controller's files and cases, which read these names
-// here; their home is `service::protocol::frame_ranges`, shared with the gateway.
 pub(crate) use crate::service::protocol::frame_ranges::{
     asked_decode, asked_ticket, ranges, stated_demands, stated_items, Refusal, MAX_FRAME,
     MAX_REQUEST_ID,
@@ -58,13 +34,8 @@ use crate::{
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
 };
 
-/// The ids that lead a frame's entry and are no part of its prompt: the
-/// one page of its cache partition ([`Checked::entry_ids`]).
 pub(crate) const ENTRY_MARKER_IDS: usize = crate::worker_host::SentTrees::PAGE;
 
-/// A hash as one page of a controller's tree of sent prefixes
-/// ([`SentTrees::PAGE`](crate::worker_host::SentTrees::PAGE)): its low
-/// half, then its high half.
 fn halves(hash: u64) -> [u32; crate::worker_host::SentTrees::PAGE] {
     let [a, b, c, d, e, f, g, h] = hash.to_le_bytes();
     [
@@ -73,39 +44,22 @@ fn halves(hash: u64) -> [u32; crate::worker_host::SentTrees::PAGE] {
     ]
 }
 
-/// The bit of a [`Checked`] frame's rare words for one that carried its
-/// prompt as text.
 const TEXT: u8 = 1;
 
-/// The bit for a frame whose gateway asks its request again
-/// (`DecideRequest.again`).
 const AGAIN: u8 = 1 << 1;
 
-/// The bit for a pair's frame whose decode is sent after its prefill has
-/// run (`DecideRequest.decode_later`).
 const DECODE_LATER: u8 = 1 << 2;
 
-/// The bit for a frame that asks the decode side of a lease
-/// (`DecideRequest.decode_of`).
 const DECODE_OF: u8 = 1 << 3;
 
-/// The bit for a frame that is an encode request: it carries the request's
-/// items (`DecideRequest.encode`), with a key or with none.
 const ITEMS: u8 = 1 << 4;
 
-/// The bit for a frame whose request names the profile that decides it
-/// (`DecideRequest.named_profile`).
 const PROFILE: u8 = 1 << 5;
 
-/// The bit for a frame whose request holds a ticket
-/// (`DecideRequest.ticket`).
 const TICKET: u8 = 1 << 6;
 
-/// A `DecideRequest` the engine's record holds whole.
-///
-/// Made on the heap where its frame is checked ([`Self::new`]) and handed to
-/// its decider as one pointer, as the record is some hundreds of bytes wide.
-/// The decider frees it where it answers, or the stream where it refuses the frame.
+/// Made on the heap where its frame is checked; the decider frees it where it answers, or the
+/// stream where it refuses the frame.
 #[derive(Debug)]
 pub(crate) struct Checked {
     id: Vec<u8>,
@@ -113,44 +67,19 @@ pub(crate) struct Checked {
     constraints: proto::Constraints,
     phase: Phase,
     hash_kind: HashKind,
-    /// The session key's fingerprint, for a frame that carries the key as
-    /// the session's value; `0` for one that carries it plain or carries none.
+    /// `0` for a frame that carries the key plain or carries none.
     session_key: u64,
-    /// One bit for each thing few frames say ([`TEXT`] to [`TICKET`]): `0` for
-    /// a frame that says none, so a decider reads them by one test.
     rare: u8,
-    /// Whether the host takes no ticket: `DecideRequest.holds_requests` false, or
-    /// [`Self::say_no_ticket`]. Not a rare bit: every frame of such a host has it.
     no_ticket: bool,
-    /// The number the frame's request names its worker by
-    /// (`DecideRequest.named_worker`), as it came.
     named: Option<u32>,
-    /// The request's hard demands (`DecideRequest.demands`); the default
-    /// for a frame that states none.
     demands: Demands,
-    /// The request's body size in tokens (`DecideRequest.body_tokens`), as it
-    /// came; `0` for a frame that states none.
     body_tokens: u32,
-    /// The lease whose decode side the frame asks; `0` for a frame that
-    /// asks none.
     decode_of: u64,
-    /// The ticket the frame's request holds; `0` for a frame that holds
-    /// none.
     ticket: u64,
-    /// The items of an encode request (`DecideRequest.encode`). Boxed, so every
-    /// other frame's record holds one pointer and no room for the list.
     items: Option<Box<Items>>,
-    /// The profile the request names (`DecideRequest.named_profile`), as its host
-    /// read it from its client; empty, with no room held, for a frame that names none.
     named_profile: Box<[u8]>,
 }
 
-/// An encode request's items as its frame carried them
-/// (`DecideRequest.encode`), with the room its answer takes for where they
-/// go (`DecideAnswer.encode`): an encoder a key at most. Both are made
-/// where the frame is checked, on its stream's thread. A deciding thread
-/// fills the room and makes no list. A pick's stream frees both, and any
-/// other answer frees them where it is decided.
 #[derive(Debug)]
 struct Items {
     stated: proto::EncodeItems,
@@ -158,37 +87,19 @@ struct Items {
 }
 
 impl Checked {
-    /// Checks `request`, or refuses it by the first field the record cannot
-    /// hold. Its size is not asked here: the transport held the frame to
-    /// [`MAX_FRAME`] as received, and a frame reads to no more than that.
-    /// A frame with no facts, or with no constraints, reads as one that
-    /// leaves every field of them unset.
-    ///
-    /// The record is made on the heap, once. The frame's facts are read
-    /// where the frame holds them and move into it from there: a local
-    /// that took them first would copy them twice.
+    /// Its size is not asked here: the transport held the frame to [`MAX_FRAME`] as received.
     pub(crate) fn new(mut request: proto::DecideRequest) -> Result<Box<Self>, Refusal> {
         if !(1..=MAX_REQUEST_ID).contains(&request.request_id.len()) {
             return Err(Refusal::OutOfRange("request_id"));
         }
         let facts = request.facts.get_or_insert_default();
-        // The prompt as text is said and not kept: no step reads it yet.
         let text = !mem::take(&mut facts.prompt_text).is_empty();
         let (phase, hash_kind, session_key) = ranges(facts)?;
         let decode_of = asked_decode(request.decode_of)?;
-        // A frame that asks a lease's decode side is read at the decode
-        // phase, whatever its facts say, and is no pair's first request:
-        // its `decode_later` is not read.
         let phase = if decode_of == 0 { phase } else { Phase::Decode };
         let later = request.decode_later && decode_of == 0;
         let ticket = asked_ticket(request.ticket, decode_of)?;
-        // A frame takes a ticket where it says that its host holds
-        // requests. The ticket of one that does not is held to its range
-        // and not read, as over an older session.
         let holds = request.holds_requests;
-        // Items are read on an encode-phase frame, decided at the prefill phase as
-        // its pair's one request; on another phase (a lease's decode side, whatever
-        // its facts say) they are out of range, so no frame with items is decided without them.
         stated_items(request.encode.as_ref(), phase, decode_of)?;
         let items = request.encode.map(|stated| {
             let placed = proto::EncodePlaced {
@@ -206,8 +117,6 @@ impl Checked {
         } else {
             phase
         };
-        // A name is read on every frame, a decode call's too: its lease
-        // keeps none, so the call states its request's again.
         named_profile(&request.named_profile)?;
         let named_profile = request.named_profile.into_boxed_slice();
         let rare = (u8::from(text) * TEXT)
@@ -226,13 +135,8 @@ impl Checked {
             session_key,
             rare,
             no_ticket: !holds,
-            // Kept whatever the frame's phase: a bound frame's decision reads it where
-            // the spec names a target source, over one list only if its profile is the
-            // plain hash ring, and on each side of a pair that reads it, an encode's too.
             named: request.named_worker,
             demands,
-            // Kept as the frame states it, whatever the frame's phase: the
-            // charge of a limit of tokens reads it, and no decision does.
             body_tokens: request.body_tokens,
             decode_of,
             ticket,
@@ -241,15 +145,11 @@ impl Checked {
         }))
     }
 
-    /// Says that the frame's gateway takes no ticket: its stream says so
-    /// of each frame it takes over a session of an older protocol. A
-    /// ticket such a frame states is not read.
     pub(crate) const fn say_no_ticket(&mut self) {
         self.rare &= !TICKET;
         self.no_ticket = true;
     }
 
-    /// The model the request is for: its deciders' key.
     pub(crate) fn model(&self) -> &str {
         &self.facts.model
     }
@@ -258,119 +158,67 @@ impl Checked {
         self.phase
     }
 
-    /// The decision's seed, which its trace carries and its naming draws from.
     pub(crate) const fn seed(&self) -> u64 {
         self.facts.seed
     }
 
-    /// The time the request gives its decision, counted from its frame's
-    /// receipt.
     pub(crate) fn budget(&self) -> Duration {
         Duration::from_micros(u64::from(self.facts.budget_micros))
     }
 
-    /// Whether any of the frame's rare bits ([`TEXT`] to [`TICKET`]) is set: a
-    /// decider asks this of every request once, and which bit only where one is.
     pub(crate) const fn says_more(&self) -> bool {
         self.rare != 0
     }
 
-    /// Whether the request carried its prompt as text, for the controller
-    /// to hash.
     pub(crate) const fn has_text(&self) -> bool {
         self.rare & TEXT != 0
     }
 
-    /// Whether the request's gateway sent it before under this id and
-    /// holds no answer to it (`DecideRequest.again`).
     pub(crate) const fn again(&self) -> bool {
         self.rare & AGAIN != 0
     }
 
-    /// Whether the pair's decode is sent after its prefill has run
-    /// (`DecideRequest.decode_later`): its first decision files the decode
-    /// side chosen.
     pub(crate) const fn decode_later(&self) -> bool {
         self.rare & DECODE_LATER != 0
     }
 
-    /// The lease whose decode side the frame asks
-    /// (`DecideRequest.decode_of`); `None` for a frame that asks none.
     pub(crate) fn decode_of(&self) -> Option<LeaseId> {
         (self.rare & DECODE_OF != 0).then_some(LeaseId(self.decode_of))
     }
 
-    /// The ticket the frame's request holds (`DecideRequest.ticket`): an
-    /// earlier answer queued the request under it, and the frame asks that
-    /// request again. `None` for a frame that states none, and for one
-    /// whose host takes no ticket.
     pub(crate) fn ticket(&self) -> Option<u64> {
         (self.rare & TICKET != 0).then_some(self.ticket)
     }
 
-    /// Whether the frame's host holds requests: the frame says so
-    /// (`DecideRequest.holds_requests`), over a session that takes a
-    /// ticket ([`Self::say_no_ticket`]). A controller issues no ticket to
-    /// any other frame.
     pub(crate) const fn takes_tickets(&self) -> bool {
         !self.no_ticket
     }
 
-    /// Whether the frame is an encode request: it carried the request's
-    /// items (`DecideRequest.encode`) at the encode phase, and is read at
-    /// the prefill phase as its pair's one request ([`Self::phase`]).
     pub(crate) const fn carries_items(&self) -> bool {
         self.rare & ITEMS != 0
     }
 
-    /// The number the frame's request names its worker by
-    /// (`DecideRequest.named_worker`), as its host read it under the
-    /// target source of its spec's routing key
-    /// ([`KeySources::target`](crate::document::KeySources::target));
-    /// `None` for a frame that names no worker. The widest number is a
-    /// text that was no number: it reaches no worker of any list.
+    /// The widest number is a text that was no number: it reaches no worker of any list.
     pub(crate) const fn named_worker(&self) -> Option<u32> {
         self.named
     }
 
-    /// Whether the frame's request names the profile that decides it
-    /// (`DecideRequest.named_profile`): one of the words few frames say.
     pub(crate) const fn names_profile(&self) -> bool {
         self.rare & PROFILE != 0
     }
 
-    /// The profile the frame's request names, as its host read it from its
-    /// client; empty for a frame that names none. The decision is made
-    /// under the document the engine holds for the name, where the binding
-    /// that takes the frame lets a request name its profile
-    /// ([`Loaded::naming`](crate::engine::in_process::Loaded::naming)).
     pub(crate) fn named_profile(&self) -> &[u8] {
         &self.named_profile
     }
 
-    /// The request's hard demands as the frame states them
-    /// (`DecideRequest.demands`). The count of a frame that names its
-    /// worker reads them: a worker they leave out takes no number. A pair
-    /// that reads the number on neither side runs no count, and its
-    /// decision holds them as every frame's does.
     pub(crate) const fn demands(&self) -> Demands {
         self.demands
     }
 
-    /// The size of the request's body in tokens, as its host stated it
-    /// (`DecideRequest.body_tokens`); zero for a frame that states none. A
-    /// limit of tokens charges the request by it. No decision reads it:
-    /// the size a request is placed by is its facts' own
-    /// ([`Self::facts`]).
     pub(crate) const fn body_tokens(&self) -> u32 {
         self.body_tokens
     }
 
-    /// The keys of an encode request's items as the engine takes them, in
-    /// the request's order, on `room`: a buffer the frame's decider keeps
-    /// across frames, which goes back emptied ([`spent_keys`]). Empty for
-    /// a frame that is no encode request, and for a request with no key.
-    /// The keys borrow the frame.
     pub(crate) fn item_keys(&self, room: Vec<Identity<'static>>) -> Vec<Identity<'_>> {
         let mut keys = spent_keys(room);
         if let Some(items) = self.items.as_deref() {
@@ -380,16 +228,6 @@ impl Checked {
         keys
     }
 
-    /// The items of an encode request as the engine takes them, over
-    /// `keys` ([`Self::item_keys`]). A request with no key is one all the
-    /// same: it still says what it asks of its pair's decode. A frame that
-    /// is no encode request ([`Self::carries_items`]) states no item and
-    /// asks nothing. The items' one key is the frame's where it states one
-    /// (`EncodeItems.one`), with a form or with none: one with no form
-    /// still says that the items are taken as one. The items are lent no
-    /// ring here: their decider lends the replica's own where the encode
-    /// profile places a key by its text, and the encode stage's own ring
-    /// places them under any other.
     pub(crate) fn items<'a>(&'a self, keys: &'a [Identity<'a>]) -> EncodeItems<'a> {
         let Some(items) = self.items.as_deref() else {
             return EncodeItems::default();
@@ -404,13 +242,6 @@ impl Checked {
         }
     }
 
-    /// What an answer takes of its frame: the frame's id and, for an
-    /// encode request whose `decision` picks, where the pick puts its
-    /// items. `placed` is what the frame's decider holds of that decision
-    /// ([`EncodePlaced`]): each key's encoder is written onto the room the
-    /// frame brought, so its deciding thread makes no list. `None` beside
-    /// any other answer, which places no item. Both are taken out of the
-    /// record where it lies, and the record is freed here.
     pub(crate) fn into_answer(
         mut self: Box<Self>,
         decision: &Decision,
@@ -426,42 +257,26 @@ impl Checked {
         (mem::take(&mut self.id), encode)
     }
 
-    /// How many block hashes the frame carries: a read hands the engine
-    /// as many as its generation reads of them ([`Self::hashes_read`]).
     pub(crate) fn hashes(&self) -> usize {
         self.facts.block_hashes.len()
     }
 
-    /// How many of the frame's block hashes a decision under `spec` reads:
-    /// the depth of the generation's stages, in blocks as the frame's host
-    /// hashed them ([`AppliedSpec::block_hashes_read`]).
     pub(crate) fn hashes_read(&self, spec: &AppliedSpec) -> usize {
         spec.block_hashes_read(self.hash_kind, self.facts.block_size)
     }
 
-    /// The ids that name the frame's prompt in its controller's tree of sent prefixes,
-    /// by its first `depth` block hashes, and the tokens one page stands for. A block is
-    /// one page, its hash's two halves ([`SentTrees::PAGE`](crate::worker_host::SentTrees::PAGE)),
-    /// whatever its size, so a match ends where a block ends; the engine counts a page as
-    /// one block's tokens ([`TokenKey::page_tokens`](crate::engine::TokenKey::page_tokens)).
-    /// A block's size is the frame's, or `block`, the spec's, where the frame states none;
-    /// a text frame's is a window in bytes, at [`TEXT_BYTES_PER_TOKEN`] a token. `None`
-    /// where no block is read (no hash, or `depth` zero), the block has no size, a text
-    /// window is no whole number of tokens, or the frame holds no whole block (one hash
-    /// and a `prompt_tokens` above zero and under one block's). In line: as a call it
-    /// cost a token frame's decision 37 instructions (Callgrind).
-    ///
-    /// # Invariants
-    /// - A token frame's first page is its partition's seed ([`RequestFacts::namespace_seed`]):
-    ///   two partitions can carry the same hashes. The engine takes it off a match's length.
-    /// - A text frame's first page is that seed with every bit turned: a text entry and
-    ///   a token entry share no head in the one tree a model.
-    /// - Only [`MAX_BLOCK_HASHES`](crate::document::spec::MAX_BLOCK_HASHES) bounds the
-    ///   length. The tokens may pass `u32`; the engine reads that as the most it holds.
+    pub(crate) const fn token_block_size(&self) -> u32 {
+        match self.hash_kind {
+            HashKind::Token => self.facts.block_size,
+            HashKind::Text => 0,
+        }
+    }
+
+    /// Invariants: a token frame's first page is its partition's seed, and a text frame's is that
+    /// seed with every bit turned, so text and token entries share no head in one tree.
     #[inline(always)]
     pub(crate) fn entry_ids(&self, depth: usize, block: u32) -> Option<(Vec<u32>, u32)> {
         let stated = self.facts.block_size;
-        // The tokens one page stands for.
         let size = match self.hash_kind {
             HashKind::Token if stated == 0 => block,
             HashKind::Token => stated,
@@ -469,8 +284,6 @@ impl Checked {
             HashKind::Text => stated / TEXT_BYTES_PER_TOKEN,
         };
         let hashes = &self.facts.block_hashes;
-        // One hash beside a count under one block is no block's hash, and a
-        // block of no size has none for its page to state.
         let counted = self.facts.prompt_tokens;
         if size == 0 || (hashes.len() < 2 && counted != 0 && counted < size) {
             return None;
@@ -479,8 +292,6 @@ impl Checked {
         if read.is_empty() {
             return None;
         }
-        // The partition's page, then a page a block. The kind is read again
-        // where the page is written: no seed is carried over the allocation.
         let mut entry = Vec::with_capacity(1 + read.len());
         let seed = self.facts.namespace_seed;
         entry.push(halves(match self.hash_kind {
@@ -491,36 +302,25 @@ impl Checked {
         Some((entry.into_flattened(), size))
     }
 
-    /// The request's id as its frame carried it: its lease's record keeps
-    /// the id's fingerprint.
     pub(crate) fn id(&self) -> &[u8] {
         &self.id
     }
 
-    /// The request's id, for its answer: taken out of the record where it
-    /// lies, and the record is freed here.
     pub(crate) fn into_id(mut self: Box<Self>) -> Vec<u8> {
         mem::take(&mut self.id)
     }
 
-    /// The wires the request's gateway states it speaks: `None` where it
-    /// states none. A bit this build does not know is dropped, as the
-    /// record drops it: a gateway that states such bits alone states wires,
-    /// and none that a member of this build shares.
     pub(crate) fn wires(&self) -> Option<WireModes> {
         let stated = self.constraints.wire_modes;
         (stated != 0)
             .then(|| WireModes::from_bits(u8::try_from(stated & 0b111).unwrap_or_default()))
     }
 
-    /// The request's subset hint, absent where its gateway gives none: a
-    /// present 0 is a decision over no candidates.
+    /// A present 0 is a decision over no candidates.
     pub(crate) const fn subset(&self) -> Option<u32> {
         self.constraints.subset_hint
     }
 
-    /// The media the frame's request holds, in the engine's form: each count
-    /// at the record's width, and none for a frame that states no media.
     #[inline]
     pub(crate) fn media(&self) -> MediaCounts {
         let stated = self.facts.media.as_ref();
@@ -534,18 +334,6 @@ impl Checked {
             .unwrap_or_default()
     }
 
-    /// The frame's facts in the engine's form: every fact the frame
-    /// carries, its block hashes as deep as `depth` and its budget as
-    /// `budget_micros`, what is left of it at the decision. The request
-    /// borrows the frame and `lists`, the frame's own as its decider read
-    /// them ([`Lists::of`]).
-    ///
-    /// A fact that is the deciding program's own stands at rest: the
-    /// decision's instant, the rows the program names and what it lends
-    /// beside its candidates. A program that holds one writes it over this.
-    ///
-    /// The one reader of a frame's facts: whichever engine decides, its
-    /// request is made of this.
     #[inline]
     pub(crate) fn facts<'a>(
         &'a self,
@@ -563,7 +351,6 @@ impl Checked {
             streaming: facts.streaming,
             max_output_tokens: facts.max_output_tokens,
             prompt_tokens: facts.prompt_tokens,
-            // The first hashes, as deep as the generation reads.
             block_hashes: facts
                 .block_hashes
                 .get(..depth)
@@ -582,59 +369,30 @@ impl Checked {
             media,
             seed: facts.seed,
             block_size: facts.block_size,
-            // A frame states a count and no text's length.
             prompt_chars: 0,
             prompt_bytes: 0,
-            // The decision's instant and the candidates' column are its
-            // deciding program's own.
             now_micros: 0,
             affinity: &[],
-            // In-process only: the rows the deciding host names.
             named: None,
-            // The wire carries the name: each read of the request's
-            // session fingerprints it.
+            // The wire carries the name: each read of the request's session fingerprints it.
             model_fingerprint: ModelFingerprint::NONE,
-            // The request's maker sets it: no frame carries it.
             session_counted: false,
-            // The frame carries no signal cells: they stand beside the
-            // candidates of the program that decides.
             signal_cells: None,
             client_key: facts.client_key,
-            // No frame carries a ring: its stated places are read beside the ring
-            // its deciding program lends ([`Self::ring_places`]); at rest the ring
-            // stage places by its own, as it learns it from the rows.
             ring: None,
             ring_positions: &[],
             decode_ring_positions: None,
-            // The frame states who handed the key. A host older than the
-            // field states nothing: its frame reads false, and a prefix
-            // ring places it by its key, as before the field.
+            // A host older than the field states nothing: its frame reads false.
             session_key_from_rid: facts.session_key_from_rid,
-            // No frame carries what a worker holds of the prompt: a single request's
-            // decider estimates it, and the request it makes states it
-            // (`EntryRequest::estimated`).
-            held_blocks: 0,
+            held_tokens: 0,
+            decode_kv: None,
         }
     }
 
-    /// The places the frame states of its request on its host's hash ring
-    /// (`RequestFacts.ring_positions`), the first the one a ring stage
-    /// reads, and none from a host that states none. The frame's check
-    /// held their count to the field's range. A deciding program that
-    /// keeps that ring over its own rows lends it with them
-    /// ([`FrameRequest::lending`](super::frame_request::FrameRequest::lending)).
     pub(crate) fn ring_places(&self) -> &[u64] {
         &self.facts.ring_positions
     }
 
-    /// The frame's constraints in the engine's form: the workers its
-    /// gateway just missed, the wires it states, the lifted veto, the later
-    /// decode and the subset hint. What the deciding program adds of its
-    /// own stands at rest: no position is held back and the request may
-    /// take every place of its list.
-    ///
-    /// The one reader of a frame's constraints, as [`Self::facts`] is of
-    /// its facts.
     #[inline]
     pub(crate) fn constraints<'a>(&'a self, lists: &'a FrameLists<'_>) -> Constraints<'a> {
         let constraints = &self.constraints;
@@ -643,38 +401,26 @@ impl Checked {
             wire_modes: self.wires().unwrap_or_default(),
             overload_lifted: constraints.overload_lifted,
             decode_later: self.decode_later(),
-            // A frame's request is counted by the leases on file alone.
             counted_on_decode: false,
             subset_hint: constraints.subset_hint,
             demands: self.demands,
             stalled: &[],
             held: &[],
-            // No frame holds a request to places.
             places: None,
-            // The number a pair's decision counts is its maker's to state
-            // ([`FrameRequest::naming_decode`]): this reader states none.
             target_worker: None,
-            // The places a number counts are the pair's door's to state.
             counted: false,
         }
     }
 }
 
-/// The lists of one request in the engine's form, on buffers their decider
-/// keeps across requests: a read allocates only while they grow.
 #[derive(Debug, Default)]
 pub(crate) struct Lists {
     tried: Vec<WorkerId>,
     excluded: Vec<WorkerId>,
-    /// Empty between reads: a request's headers borrow its frame.
     headers: Vec<Header<'static>>,
 }
 
 impl Lists {
-    /// Reads `frame`'s three lists onto these buffers, in the engine's
-    /// form: the tried and the excluded ids, and the headers, which borrow
-    /// the frame. The lists stand for as long as the answer is held
-    /// ([`FrameLists`]): what an earlier frame left here is gone.
     #[inline]
     pub(crate) fn of<'a>(&'a mut self, frame: &'a Checked) -> FrameLists<'a> {
         let (facts, constraints) = (&frame.facts, &frame.constraints);
@@ -696,11 +442,6 @@ impl Lists {
     }
 }
 
-/// One frame's lists in the engine's form ([`Lists::of`]), lent to the
-/// frame's request for as long as the request is read
-/// ([`Checked::facts`], [`Checked::constraints`]). The headers borrow the
-/// frame. Their buffer goes back to the decider's where this is dropped,
-/// emptied: the next frame's headers take it.
 #[derive(Debug)]
 pub(crate) struct FrameLists<'a> {
     lists: &'a mut Lists,
@@ -713,9 +454,7 @@ impl Drop for FrameLists<'_> {
     }
 }
 
-/// `spent`'s buffer, emptied, for the headers of another frame. Nothing is
-/// left to map: the collect keeps the buffer and names the other frame's
-/// lifetime.
+/// The collect keeps the buffer and names the other frame's lifetime.
 fn emptied<'a>(mut spent: Vec<Header<'_>>) -> Vec<Header<'a>> {
     spent.clear();
     spent
@@ -727,9 +466,6 @@ fn emptied<'a>(mut spent: Vec<Header<'_>>) -> Vec<Header<'a>> {
         .collect()
 }
 
-/// `spent`'s buffer, emptied, for the keys of another frame's items, as
-/// [`emptied`] hands a frame's headers on: a decider keeps one buffer for
-/// the keys of every encode request it decides.
 pub(crate) fn spent_keys<'a>(mut spent: Vec<Identity<'_>>) -> Vec<Identity<'a>> {
     spent.clear();
     let keys = spent.into_iter().map(|key| Identity {
@@ -739,9 +475,6 @@ pub(crate) fn spent_keys<'a>(mut spent: Vec<Identity<'_>>) -> Vec<Identity<'a>> 
     keys.collect()
 }
 
-/// A tenant in the form its frame carries: the fingerprint, or the plain
-/// key, fingerprinted here. Absent when the frame carries none, a
-/// fingerprint of zero or an empty name.
 fn identity(wire: Option<&proto::Identity>) -> Identity<'_> {
     match wire.and_then(|identity| identity.form.as_ref()) {
         Some(Form::Hash(hash)) => Identity::hashed(*hash),
@@ -750,48 +483,29 @@ fn identity(wire: Option<&proto::Identity>) -> Identity<'_> {
     }
 }
 
-/// A count at the record's width: one past it reads as the widest.
 fn narrowed(count: u32) -> u16 {
     u16::try_from(count).unwrap_or(u16::MAX)
 }
 
-/// What a pick's lease is handed over with, beside the lease. One word of
-/// the three: the queue's entry stays the size it was.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Beside {
-    /// A single's lease: nothing.
     Alone,
-    /// A pair's pick: the decode side's session key. Its lease is the prefill
-    /// side's under this key: one id, one record, one index and token count.
     Decode(Session),
-    /// A decode call's pick: its issue. Its sender takes it back where the answer does
-    /// not leave; the prefill under the same lease keeps its booking ([`Leased::given_up`]).
     Issue(DecodeIssue),
 }
 
-/// A pick's lease as its decider hands it over: the lease the store filed,
-/// what its decision left of the lease's dispatch span, and when that span
-/// ends.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Leased {
-    /// The lease as the store filed it.
     pub(crate) lease: Lease,
-    /// What the lease is handed over with.
     pub(crate) beside: Beside,
-    /// What is left of its dispatch span: at the decision's last read as
-    /// its decider hands it over, at the send as its stream sends it.
     pub(crate) left: Duration,
-    /// When the span ends: the dispatch deadline the store filed.
     pub(crate) due: Instant,
 }
 
 impl Leased {
-    /// The least of a dispatch span a lease is handed over with: the wire
-    /// tells the span in whole milliseconds, and under one is none.
+    /// The wire tells the span in whole milliseconds, and under one is none.
     pub(crate) const LEAST: Duration = Duration::from_millis(1);
 
-    /// The lease as its stream sends it at `now`, a read of the clock
-    /// behind its decider's last: with what is left of the span there.
     pub(crate) fn sent_at(self, now: Instant) -> Self {
         Self {
             left: self.due.saturating_duration_since(now),
@@ -799,14 +513,6 @@ impl Leased {
         }
     }
 
-    /// Gives the lease up for an answer that does not leave, under
-    /// `reason`, by a word handed to its file through `hand`, as a
-    /// `Released` frame's word is: whoever may act at the file next applies
-    /// it and tells its engine, so no stage hears it beside its decider at
-    /// work. A decode call's answer takes its one issue back, and the side
-    /// stands chosen for the first pick's dispatch
-    /// ([`MemoryStore::hand_taken_back`]).
-    /// Any other lease is released whole.
     pub(crate) fn given_up(&self, store: &MemoryStore, hand: &Hand, reason: ReleaseReason) {
         match self.beside {
             Beside::Issue(issue) => {
@@ -818,65 +524,35 @@ impl Leased {
         }
     }
 
-    /// Whether too little of the span is left to hand the lease over.
     pub(crate) fn spent(&self) -> bool {
         self.left < Self::LEAST
     }
 
-    /// Whether the lease's id was minted for this answer. A decode call's
-    /// was not: its lease is its pair's, minted for that pair's first
-    /// answer, under that answer's term.
+    /// A decode call's lease was not minted for this answer: it is its pair's, minted for that
+    /// pair's first answer.
     pub(crate) const fn minted(&self) -> bool {
         !matches!(self.beside, Beside::Issue(_))
     }
 }
 
-/// Where an encode request's pick puts its items, as its decider hands it
-/// over with the decision (`DecideAnswer.encode`): the encoder of each
-/// placed key, and whether the one key was placed in the items' stead. It
-/// is the frame's own record of its items with the answer's list filled
-/// ([`Checked::into_answer`]): the stream that sends the answer moves the
-/// list into its frame and frees the rest.
 #[derive(Debug)]
 pub(crate) struct ItemsPlaced(Box<Items>);
 
-/// A decider's answer as its stream's queue holds it. A decision waits as
-/// it was made, with the lease issued for its pick, and its frame is built
-/// where its stream sends it, behind that send's read of the fence and of
-/// the lease's span: the lists a frame carries (a pick's targets, the
-/// trace's top, the lease) are made and freed on the thread that encodes
-/// them, and a deciding thread makes none. An encode request's pick waits
-/// with where its items go, written on the room its frame brought
-/// ([`ItemsPlaced`]).
 #[derive(Debug)]
 pub(crate) enum Decided {
-    /// A decision made under `term` for the request `id`, and the lease
-    /// its decider hands over with it.
     Decision {
         id: Vec<u8>,
         term: u64,
         decision: Decision,
         lease: Option<Leased>,
-        /// Where an encode request's pick puts its items; `None` for
-        /// every other answer.
         encode: Option<ItemsPlaced>,
-        /// The ticket the decision minted ([`minted`]). Where the answer
-        /// does not leave, that ticket is given up.
+        /// The ticket the decision minted, given up where the answer does not leave.
         minted: Option<u64>,
-        /// The amount a rate limit under `count-only` had no room for at the
-        /// request's charge, and the request went on; `None` where none lacked.
         would_refuse: Option<LimitAmount>,
     },
-    /// An answer that carries no list: a `Busy`.
     Frame(proto::DecideAnswer),
 }
 
-/// The ticket `decision` minted for a frame that stated `stated`: a queue
-/// answer's number that is not the frame's own. Its gateway learns the
-/// number from that answer alone. Where the answer does not leave, nobody
-/// holds the ticket: it is given up, or it would keep its place to its
-/// turn. A ticket the frame stated stands: its gateway holds it from an
-/// earlier answer.
 pub(crate) fn minted(decision: &Decision, stated: Option<u64>) -> Option<u64> {
     match decision {
         Decision::Queue(queue) if stated != Some(queue.ticket) => Some(queue.ticket),
@@ -884,18 +560,6 @@ pub(crate) fn minted(decision: &Decision, stated: Option<u64>) -> Option<u64> {
     }
 }
 
-/// The answer that carries `decision`, made under `term`, with the lease
-/// the store filed for it where it is a pick that was issued one, and
-/// what that lease's dispatch span has left where the answer is sent. A pair's pick
-/// carries two leases of one id, the prefill side's first, or the prefill
-/// side's alone where its decode side was not issued. An encode request's
-/// pick carries where its items go beside the decision (`encode`), and no
-/// lease for an encoder. It states the amount that a rate limit under
-/// `count-only` had no room for at the request's charge (`would_refuse`,
-/// `Decision.would_refuse`) beside a pick, a queue and a shed that no rate
-/// limit made, and none where no such limit lacked. A shed that a rate
-/// limit in `enforce` made states none: the engine tells no such amount
-/// there, and the shed names its own.
 pub(crate) fn decided(
     id: Vec<u8>,
     term: u64,
@@ -905,7 +569,6 @@ pub(crate) fn decided(
     would_refuse: Option<LimitAmount>,
 ) -> proto::DecideAnswer {
     let mut decision = self::decision(decision);
-    // An answer beside which no such limit lacked pays this one test.
     if would_refuse.is_some() {
         decision.would_refuse = limit_amount(would_refuse).into();
     }
@@ -934,20 +597,12 @@ pub(crate) fn decided(
     }
 }
 
-/// A duration as a wire field's milliseconds: the field's largest value
-/// for a longer one.
 pub(super) fn millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
-/// A lease this controller minted, as the wire carries it under the term
-/// that minted it, with `left`: what is left, where it is sent, of the time
-/// its gateway has to name the dispatch. The term is the one in the id's
-/// own bits ([`LeaseId::MINTED_UNDER`]): a decode call answered under a
-/// later term names a lease an earlier one minted. The decide call issues
-/// one kind of lease, a credit: on a single request's target, or on each
-/// side of a pair under one id. A snapshot's row of a lease on file tells
-/// it by this too.
+/// The term is the one in the id's own bits ([`LeaseId::MINTED_UNDER`]): a decode call answered
+/// under a later term names a lease an earlier one minted.
 pub(super) fn lease(lease: &Lease, left: Duration) -> proto::Lease {
     let side = match lease.side {
         Side::Single => proto::Side::Single,
@@ -969,10 +624,6 @@ pub(super) fn lease(lease: &Lease, left: Duration) -> proto::Lease {
     }
 }
 
-/// The answer of a request this controller does not decide, for `reason`:
-/// the gateway decides it locally at once, or asks again for a request
-/// it holds on a ticket. No pacing hint rides it yet: when the gateway
-/// asks again is its own pause's to say.
 pub(crate) fn busy(id: Vec<u8>, term: u64, reason: Reason) -> proto::DecideAnswer {
     proto::DecideAnswer {
         request_id: id,
@@ -985,7 +636,6 @@ pub(crate) fn busy(id: Vec<u8>, term: u64, reason: Reason) -> proto::DecideAnswe
     }
 }
 
-/// The frame that grants its stream `window` more requests.
 pub(crate) fn credit(term: u64, window: u32) -> proto::DecideAnswer {
     proto::DecideAnswer {
         request_id: Vec::new(),
@@ -995,9 +645,6 @@ pub(crate) fn credit(term: u64, window: u32) -> proto::DecideAnswer {
     }
 }
 
-/// A decision as the wire carries it. Its lease is its answer's to add,
-/// and so is the amount that a rate limit under `count-only` had no room
-/// for ([`decided`]): a decision's record keeps neither.
 pub(super) fn decision(decision: &Decision) -> proto::Decision {
     let outcome = match decision {
         Decision::Pick(pick) => Outcome::Pick(proto::Pick {
@@ -1044,10 +691,6 @@ const fn shed_reason(reason: ShedReason) -> proto::ShedReason {
     }
 }
 
-/// An amount as the wire says it. A limit's shed names the first amount
-/// that had no room, and every other shed names none. An answer names the
-/// first that a rate limit under `count-only` had no room for, and none
-/// where no such limit lacked.
 const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
     match amount {
         None => proto::LimitAmount::Unspecified,
@@ -1060,15 +703,12 @@ const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
     }
 }
 
-/// A redacted snapshot row, with its age at the take's clock.
 pub(super) fn snapshot_row(row: &crate::store::WorkerRow, now: Instant) -> proto::WorkerRow {
     let mut told = super::workers::worker_wire::row(row);
     told.admitted_age_ms = super::replication::age_ms(now, row.admitted_at);
     told
 }
 
-/// The mode a generation runs in, as the contract names it: an audit's
-/// where its document bears an audit's mark, an enforce's otherwise.
 const fn mode_of(audit: bool) -> proto::ApplyMode {
     if audit {
         proto::ApplyMode::Audit
@@ -1077,7 +717,6 @@ const fn mode_of(audit: bool) -> proto::ApplyMode {
     }
 }
 
-/// The operator's status in the contract's form.
 pub(super) fn spec_status(status: Status) -> proto::SpecStatus {
     let mode = if status.applied.is_some() {
         mode_of(status.audit)
@@ -1096,7 +735,6 @@ pub(super) fn spec_status(status: Status) -> proto::SpecStatus {
     }
 }
 
-/// The source's document as the spec read call answers it.
 pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
     proto::PolicySpecDocument {
         generation: document.generation,
@@ -1109,8 +747,6 @@ pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
     }
 }
 
-/// A generation on file as the spec read call answers it. One this build
-/// does not read is answered as stored: no digest, and no mode.
 pub(super) fn stored_document(stored: Stored) -> proto::PolicySpecDocument {
     match stored {
         Stored::Read(document) => spec_document(document),
@@ -1129,8 +765,6 @@ pub(super) fn stored_document(stored: Stored) -> proto::PolicySpecDocument {
     }
 }
 
-/// A gateway's answer to a pushed policy spec as the spec read call lists
-/// it: the gateway by its subject, and the answer as its session kept it.
 pub(super) fn ack_row((gateway_id, answer): (String, SpecAnswer)) -> proto::GatewayAckRow {
     proto::GatewayAckRow {
         gateway_id,
@@ -1140,9 +774,6 @@ pub(super) fn ack_row((gateway_id, answer): (String, SpecAnswer)) -> proto::Gate
     }
 }
 
-/// The source's document as a push carries it, to a gateway's session and
-/// in a standby's event: the source's bytes in the form it wrote them,
-/// under the door's number and digest. No needs are told.
 pub(super) fn spec_push(document: Document) -> proto::SpecPush {
     proto::SpecPush {
         generation: document.generation,
@@ -1153,7 +784,6 @@ pub(super) fn spec_push(document: Document) -> proto::SpecPush {
     }
 }
 
-/// The source's document and its status as a standby is sent them.
 pub(super) fn generation_event(document: Document) -> proto::GenerationEvent {
     let (applied, mode) = (unix_micros(document.applied), mode_of(document.audit));
     let push = spec_push(document);
@@ -1169,7 +799,6 @@ pub(super) fn generation_event(document: Document) -> proto::GenerationEvent {
     }
 }
 
-/// The feeds before and after a document's verdict.
 pub(super) fn needs_diff((before, after): (Vec<NeedsRow>, Vec<NeedsRow>)) -> proto::NeedsDiff {
     proto::NeedsDiff {
         before: Some(needs_summary(before)),
@@ -1177,7 +806,6 @@ pub(super) fn needs_diff((before, after): (Vec<NeedsRow>, Vec<NeedsRow>)) -> pro
     }
 }
 
-/// A time as the contract carries it, or zero where it cannot be stated.
 pub(super) fn unix_micros(at: SystemTime) -> i64 {
     at.duration_since(UNIX_EPOCH)
         .ok()
@@ -1185,12 +813,6 @@ pub(super) fn unix_micros(at: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
-/// What a host must feed for these rows, as the contract writes it: a row
-/// for each of the engine's rows that has a flag to set
-/// ([`crate::engine::Engine::needs_rows`]), in their order. A need the contract's row has
-/// no flag for is not told here: a worker's requests in flight, the
-/// sessions in flight, a key's in-flight count, the affinity column and
-/// the signal cells are the controller's own to hold.
 pub(super) fn needs_summary(rows: Vec<NeedsRow>) -> proto::NeedsSummary {
     let models = rows
         .into_iter()
@@ -1226,7 +848,6 @@ pub(super) fn needs_summary(rows: Vec<NeedsRow>) -> proto::NeedsSummary {
     proto::NeedsSummary { models }
 }
 
-/// The role a phase's decision places on, as the contract writes it.
 const fn role(phase: Phase) -> proto::Role {
     match phase {
         Phase::Single => proto::Role::Single,

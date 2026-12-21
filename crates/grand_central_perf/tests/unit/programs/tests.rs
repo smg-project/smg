@@ -1,6 +1,7 @@
 use std::{cell::Cell, fs::Permissions, os::unix::fs::symlink};
 
 use super::*;
+use crate::run::spawn_past_busy_file;
 
 const MESSAGES: &str = r#"{"reason":"compiler-artifact","package_id":"p","target":{"kind":["lib"],"name":"in_process"},"executable":null}
 {"reason":"compiler-artifact","package_id":"p","target":{"kind":["bench"],"name":"decision"},"executable":"/t/release/deps/decision-1"}
@@ -93,6 +94,19 @@ fn repository(dir: &Path) {
     git(dir, &[&identity[..], &commit[..]].concat()).unwrap();
 }
 
+/// What a program prints. A build copied it a moment ago, and a child of another test may
+/// still hold the copy open for writing, so it is started as a run starts one.
+fn printed(program: &Path) -> String {
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (child, _) = spawn_past_busy_file(&mut command).unwrap();
+    let said = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&said.stdout).into_owned()
+}
+
 #[test]
 fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     let dir = tempfile::tempdir().unwrap();
@@ -100,10 +114,7 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     repository(&repo);
     let commit = git(&repo, &["rev-parse", "HEAD"]).unwrap();
     assert_eq!(standing(&repo), commit);
-    let says = |side: &Side| {
-        let said = Command::new(side.program("engine")).output().unwrap();
-        String::from_utf8_lossy(&said.stdout).into_owned()
-    };
+    let says = |side: &Side| printed(&side.program("engine"));
 
     let moved = "fn main() {\n    println!(\"cell=small decisions=8\");\n}\n";
     fs::write(repo.join("benches/engine.rs"), moved).unwrap();
@@ -158,10 +169,7 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     let target = dir.path().join("target");
     let build = |label: &str| build_side(&repo, Some(&target), &out, label);
     let open = || Side::open("pr", &out).unwrap();
-    let says = |side: &Side, program: &str| {
-        let said = Command::new(side.program(program)).output().unwrap();
-        String::from_utf8_lossy(&said.stdout).into_owned()
-    };
+    let says = |side: &Side, program: &str| printed(&side.program(program));
     let builds = || {
         let folders = fs::read_dir(out.join(BUILDS)).unwrap().flatten();
         folders
@@ -173,13 +181,11 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
         fs::create_dir_all(other).unwrap();
         fs::write(other.join("a file"), "kept\n").unwrap();
     }
-    // Simulate interruption between creating the lock file and writing the commit.
     let left = out.join(BUILDS).join("left");
     fs::create_dir(&left).unwrap();
     fs::write(left.join(HELD), "").unwrap();
     let error = Side::open("pr", &left).unwrap_err();
     assert!(format!("{error:#}").contains("is not whole"), "{error:#}");
-    // The harness must leave `held` and `current` available as program names.
     let table_file = repo.join(table::IN_TREE);
     let alike = ["held", "current"].map(|name| {
         format!(
@@ -231,7 +237,6 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     assert_eq!(says(&first, "engine"), "cell=small decisions=7\n");
     assert_eq!(builds(), 2);
 
-    // Only the direct path still pins the first build after these drops.
     drop((first, still, third));
     build("fourth").unwrap();
     assert_eq!((open().commit.as_str(), builds()), ("fourth", 2));
@@ -270,7 +275,6 @@ fn a_lock_on_a_file_that_left_its_folder_keeps_no_build() {
     assert!(locked(opened(), &path, false).unwrap().is_some());
 }
 
-/// After interruption, a commit file permits a direct open once a shared lock is available.
 #[test]
 fn a_builds_folder_is_no_side_while_its_builder_holds_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -386,11 +390,72 @@ fn a_build_that_cannot_be_named_leaves_no_folder() {
     let repo = dir.path().join("repo");
     repository(&repo);
     let out = dir.path().join("head");
-    // A folder stands where the side's name goes: no file is renamed onto it.
     fs::create_dir_all(out.join(CURRENT).join("kept")).unwrap();
     let target = dir.path().join("target");
     let error = build_side(&repo, Some(&target), &out, "first").unwrap_err();
     assert!(format!("{error:#}").contains("naming"), "{error:#}");
     assert_eq!(fs::read_dir(out.join(BUILDS)).unwrap().count(), 0);
     assert!(out.join(CURRENT).join("kept").is_dir());
+}
+
+#[test]
+fn build_and_base_disable_incremental_compilation_even_when_repo_enables_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    repository(&repo);
+    fs::create_dir_all(repo.join(".cargo")).unwrap();
+    fs::write(
+        repo.join(".cargo/config.toml"),
+        "[build]\nincremental = true\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-env-changed=CARGO_INCREMENTAL\");\n    \
+         println!(\"cargo:rustc-env=SEEN_CARGO_INCREMENTAL={}\", \
+         std::env::var(\"CARGO_INCREMENTAL\").unwrap_or_default());\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("benches/engine.rs"),
+        "fn main() {\n    println!(\"incremental={}\", env!(\"SEEN_CARGO_INCREMENTAL\"));\n}\n",
+    )
+    .unwrap();
+    git(
+        &repo,
+        &["add", ".cargo/config.toml", "build.rs", "benches/engine.rs"],
+    )
+    .unwrap();
+    let identity = [
+        "-c",
+        "user.name=a test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ];
+    let commit = [
+        "commit",
+        "-q",
+        "--no-verify",
+        "-m",
+        "record CARGO_INCREMENTAL",
+    ];
+    git(&repo, &[&identity[..], &commit[..]].concat()).unwrap();
+
+    let says = |side: &Side| printed(&side.program("engine"));
+
+    let head = dir.path().join("head");
+    let head_target = dir.path().join("head-target");
+    build_side(&repo, Some(&head_target), &head, &standing(&repo)).unwrap();
+    let side = Side::open("pr", &head).unwrap();
+    assert_eq!(says(&side), "incremental=0\n");
+
+    let base = dir.path().join("base");
+    let base_target = dir.path().join("base-target");
+    build_base(&repo, "HEAD", &base, Some(&base_target)).unwrap();
+    let side = Side::open("base", &base).unwrap();
+    assert_eq!(says(&side), "incremental=0\n");
 }

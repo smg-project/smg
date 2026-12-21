@@ -3,7 +3,12 @@ generation: 1
 view:
   headers: [x-team, x-user, x-smg-routing-key]
   boundaries: []
-  max_block_hashes: 256
+  max_block_hashes: 4096
+  routing_key:
+    sources:
+      - header: x-team
+      - header: x-user
+      - header: x-smg-routing-key
 profiles:
   manual:
     filter: [healthy, not-overloaded, not-tried]
@@ -11,15 +16,20 @@ profiles:
     pick: manual
 sessions:
   manual:
-    sticky_header: x-team
-    headers: [x-team, x-user, x-smg-routing-key]
     ttl_s: 900
     sweep_s: 15
     assignment: min_group
     inflight_cap: 65535
     issue_session_id: false
     recovery: original
+admissions:
+  worker_load_single:
+    load_limits:
+      single:
+        - { limit: 8.0, metrics: [{ name: load.queued }], reopen_at_percent: 100.0 }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }], reopen_at_percent: 100.0 }
 bindings:
   - match: { model: "*" }
     profile: manual
     sessions: manual
+    admission: worker_load_single

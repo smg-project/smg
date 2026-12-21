@@ -1,8 +1,13 @@
-# A least-requests profile; the sessions rule reads its key from `x-a`,
-# then from `x-b`. `x-pin` requests go to one worker each and carry no key.
+# A least-requests profile; the key is read from `x-a`, then from `x-b`
+# (`view.routing_key`), and the last binding's rule pins it. `x-pin` requests
+# go to one worker each and carry no key.
 apiVersion: smg.policy/v1
 view:
   headers: [x-pin, x-a, x-b]
+  routing_key:
+    sources:
+      - header: x-a
+      - header: x-b
   labels: [max_model_len=65536, max_model_len=32768]
 profiles:
   default:
@@ -10,9 +15,7 @@ profiles:
     score: [least-requests]
     pick: best
 sessions:
-  sticky:
-    sticky_header: x-a
-    headers: [x-a, x-b]
+  sticky: {}
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [a] } }
     labels: [max_model_len=65536]

@@ -1,10 +1,3 @@
-//! [`build_head`] builds the checkout as it stands. [`build_base`] uses the same Cargo
-//! commands for a revision. [`build_side`] publishes the programs under their table names
-//! alongside `cells.toml` and `commit` in `.builds/<number>`.
-//!
-//! Each [`Side`] keeps the build it opened for its lifetime. Later builds leave its files
-//! unchanged and may remove the folder only after all readers release it.
-
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind},
@@ -21,14 +14,12 @@ use crate::table::{self, Table};
 
 pub const COMMIT_FILE: &str = "commit";
 
-/// Names the last complete build relative to the side's folder.
 const CURRENT: &str = "current.build";
 
 const NEXT: &str = "current.next";
 
 const BUILDS: &str = ".builds";
 
-/// Marks a harness build. Readers share its lock for the life of the side so cleanup skips it.
 const HELD: &str = "held.lock";
 
 const BUILD_LOCK: &str = "build.lock";
@@ -90,13 +81,9 @@ impl Drop for Held {
 
 #[derive(Clone, Debug)]
 pub struct Side {
-    /// `base` or `pr`.
     pub name: &'static str,
-    /// The pinned build folder, or the side's own folder if it names no build.
     pub dir: PathBuf,
-    /// Falls back to the original table if the folder has none.
     pub table: Table,
-    /// The commit the programs were built from, where the folder says it.
     pub commit: String,
     _held: Option<Arc<Held>>,
 }
@@ -134,7 +121,6 @@ impl Side {
         executable(&self.program(name))
     }
 
-    /// The side's commit, or words that say its folder names none.
     pub fn commit_text(&self) -> &str {
         if self.commit.is_empty() {
             "no commit named"
@@ -152,7 +138,6 @@ impl Side {
     }
 }
 
-/// A missing lock file gives `None`. Other open errors must reach the caller.
 fn shared(build: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
     let path = build.join(HELD);
     match File::open(&path) {
@@ -162,9 +147,7 @@ fn shared(build: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
     }
 }
 
-/// After taking the shared lock, return `None` if the path no longer names the opened file.
-/// A lock on a removed file protects no build. If an exclusive lock blocks the reader,
-/// wait when `wait` is set and otherwise return `None`.
+/// A lock on a file no longer at `path` protects no build, so the name is checked under the lock.
 fn locked(file: File, path: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
     let locking = || format!("locking {}", path.display());
     let Some(held) = Held::shared(file, wait).with_context(locking)? else {
@@ -179,11 +162,6 @@ fn locked(file: File, path: &Path, wait: bool) -> Result<Option<Arc<Held>>> {
     Ok((ours.dev() == stands.dev() && ours.ino() == stands.ino()).then(|| Arc::new(held)))
 }
 
-/// Wait for a named build's lock. The builder unlocks after publication and cleanup may
-/// lock it during removal. Recheck the name under the shared lock and retry once on loss.
-/// A direct path with [`HELD`] needs an immediate shared lock and a commit file. This
-/// allows a build interrupted after writing its commit to open once unlocked.
-/// Without a build name or marker, accept a hand-filled folder.
 fn pinned(dir: &Path) -> Result<(PathBuf, Option<Arc<Held>>)> {
     let named = || fs::read_to_string(dir.join(CURRENT)).ok();
     for _ in 0..2 {
@@ -218,7 +196,6 @@ pub fn executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The last Cargo JSON artifact with the requested bench name, bench kind and an executable.
 pub fn executable_of(messages: &str, bench: &str) -> Option<PathBuf> {
     messages
         .lines()
@@ -252,7 +229,6 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Keep the tree's table text with the build, falling back to the frozen original if absent.
 fn tree_table(tree: &Path) -> Result<(Table, String)> {
     let own = tree.join(table::IN_TREE);
     let text = if own.exists() {
@@ -268,12 +244,6 @@ fn tree_table(tree: &Path) -> Result<(Table, String)> {
     Ok((table, text))
 }
 
-/// Publish all programs, the table and commit by one rename. A failure before the rename
-/// leaves the previous build current. An unlock error leaves the new build published.
-/// Concurrent builds of the same side are refused. Without `target`, Cargo chooses its target.
-///
-/// Hold the new folder's exclusive lock from staging through publication or failed-build
-/// cleanup so readers opening it directly cannot lose their programs.
 pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) -> Result<()> {
     let (table, text) = tree_table(tree)?;
     fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
@@ -291,16 +261,14 @@ pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) 
     Ok(())
 }
 
-/// Choose a number above the largest present. The current build stays until its successor
-/// is named, so a reader of a published name cannot wait on a different build's lock.
-/// Create [`HELD`] when staging so [`superseded`] can recognize an interrupted build.
+/// A number above the largest present: the current build stands until its successor is named, so
+/// a reader of the published name never waits on a staged build's lock.
 fn staged(out: &Path) -> Result<(PathBuf, Held)> {
     let builds = out.join(BUILDS);
     fs::create_dir_all(&builds).with_context(|| format!("creating {}", builds.display()))?;
     let listed = fs::read_dir(&builds).with_context(|| format!("reading {}", builds.display()))?;
     let numbered = |entry: fs::DirEntry| entry.file_name().to_str()?.parse::<u32>().ok();
     let last = listed.flatten().filter_map(numbered).max();
-    // The sum is made in 64 bits: no folder's number takes it over the top.
     let mut number = last.map_or(0, |last| u64::from(last) + 1);
     loop {
         let stage = builds.join(number.to_string());
@@ -318,17 +286,19 @@ fn staged(out: &Path) -> Result<(PathBuf, Held)> {
     }
 }
 
-/// Separate Cargo commands keep each bench's features from being unified with another's.
 fn programs_into(tree: &Path, target: Option<&Path>, table: &Table, stage: &Path) -> Result<()> {
     for (name, program) in &table.programs {
-        // An explicit manifest stops Cargo searching parent folders if the tree has none.
+        // One command a program, as a single command would unify the programs' features.
+        // Disable incremental compilation so `[build] incremental = true` or a caller's env cannot
+        // override `[profile.bench]` and skew instruction counts.
         let mut cargo = Command::new("cargo");
         cargo
             .args(["bench", "--locked", "-p", &program.package])
             .args(["--bench", &program.bench, "--no-run"])
             .arg("--manifest-path")
             .arg(tree.join("Cargo.toml"))
-            .arg("--message-format=json-render-diagnostics");
+            .arg("--message-format=json-render-diagnostics")
+            .env("CARGO_INCREMENTAL", "0");
         if !program.features.is_empty() {
             cargo.args(["--features", &program.features.join(",")]);
         }
@@ -365,9 +335,7 @@ fn programs_into(tree: &Path, target: Option<&Path>, table: &Table, stage: &Path
     Ok(())
 }
 
-/// Write the commit last among the build contents so [`pinned`] can recognize a complete build.
-/// Harness files beside programs must contain a dot or be `commit`. The table rejects both
-/// as program names.
+/// Write the commit last among the build contents so `pinned` can recognize a complete build.
 fn publish(out: &Path, stage: &Path, text: &str, commit: &str) -> Result<()> {
     fs::write(stage.join(table::FILE), text)?;
     fs::write(stage.join(COMMIT_FILE), format!("{commit}\n"))?;
@@ -378,8 +346,6 @@ fn publish(out: &Path, stage: &Path, text: &str, commit: &str) -> Result<()> {
     fs::rename(&next, &current).with_context(|| format!("naming {}", current.display()))
 }
 
-/// Try to remove only folders under [`BUILDS`] with a [`HELD`] marker, except `keep`.
-/// Hold the lock exclusively through removal to exclude readers.
 fn superseded(out: &Path, keep: &Path) {
     let Ok(entries) = fs::read_dir(out.join(BUILDS)) else {
         return;
@@ -392,6 +358,7 @@ fn superseded(out: &Path, keep: &Path) {
         let Ok(file) = OpenOptions::new().write(true).open(build.join(HELD)) else {
             continue;
         };
+        // `_held`, never `_`: the lock is held through the removal to exclude readers.
         if let Ok(Some(_held)) = Held::alone(file) {
             let _ = fs::remove_dir_all(&build);
         }
@@ -414,7 +381,6 @@ pub fn build_head(repo: &Path, out: &Path) -> Result<()> {
     build_side(repo, None, out, &commit)
 }
 
-/// Drop requests removal of the detached worktree even if the build failed.
 struct Worktree {
     repo: PathBuf,
     dir: PathBuf,
@@ -431,8 +397,6 @@ impl Drop for Worktree {
     }
 }
 
-/// Take an exclusive process lock without truncating the file. The lock ends at process exit
-/// even on failure. Contention reports `busy`. Other failures preserve the system error.
 pub fn lock(path: &Path, busy: &str) -> Result<Held> {
     let mut open = OpenOptions::new();
     let opened = open.create(true).write(true).truncate(false).open(path);
@@ -457,10 +421,7 @@ fn beside_checkout(top: &Path) -> Result<PathBuf> {
     Ok(top.with_file_name(beside))
 }
 
-/// Build `rev` in a detached worktree. Default target is `target/grand-central-perf/base-target`.
 pub fn build_base(repo: &Path, rev: &str, out: &Path, target: Option<&Path>) -> Result<()> {
-    // Use the checkout root even from subfolders. Its lock rejects a second base build
-    // through cleanup so neither build can remove the other's worktree.
     let top = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"])?);
     let home = top.join("target").join("grand-central-perf");
     let target = target.map_or_else(|| home.join("base-target"), Path::to_path_buf);
@@ -479,6 +440,7 @@ pub fn build_base(repo: &Path, rev: &str, out: &Path, target: Option<&Path>) -> 
         git(repo, &["worktree", "remove", "--force", &src_text])?;
     }
     git(repo, &["worktree", "add", "--detach", &src_text, &commit])?;
+    // Declared after `_held`, so the lock outlives this worktree's removal on drop.
     let worktree = Worktree {
         repo: repo.to_path_buf(),
         dir: src,

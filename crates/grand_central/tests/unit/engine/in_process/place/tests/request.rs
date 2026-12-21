@@ -1,14 +1,5 @@
-//! Prompt hashing and lease sizing use the decision's spec even after a reload.
-//!
-//! `states_session_key` and `states_client_key` must agree with `make` and leave
-//! the same keys as an unqueried maker. Check the client key only if the routing
-//! lookup found none. The next `make` reuses those results, including absence, once
-//! in the same generation. Later calls or a new generation reread their sources.
-
 use super::*;
 
-/// Here the first usable routing source wins. A header hidden from stages leaves
-/// only a fingerprint, while a key from the request ID stays in the clear.
 #[test]
 fn the_routing_value_and_the_clients_value_come_from_the_documents_sources() {
     let engine = keyed();
@@ -57,7 +48,6 @@ fn the_routing_value_and_the_clients_value_come_from_the_documents_sources() {
     assert_eq!((facts.session_key, facts.client_key), (Identity::NONE, 0));
 }
 
-/// The attempt number need not count tried workers. The next decision excludes missed targets.
 #[test]
 fn a_request_is_made_of_what_its_caller_states() {
     let engine = preset("round_robin");
@@ -115,7 +105,6 @@ fn a_request_is_made_of_what_its_caller_states() {
         made.make(engine.standing_spec()).facts.phase,
         Phase::Prefill
     );
-    // A client's tokens and text reach no log line.
     let prompt = Prompt {
         tokens: Some(&[7, 8, 9]),
         text: Some("secret words"),
@@ -127,8 +116,6 @@ fn a_request_is_made_of_what_its_caller_states() {
     assert!(!shown.contains("secret"), "{shown}");
 }
 
-/// Sampling a plain decision needs its ID without building the request.
-/// The view must list a header for construction to initialize the header list.
 #[test]
 fn a_request_states_its_id_with_no_making() {
     let engine = preset("manual");
@@ -153,7 +140,6 @@ fn a_request_states_its_id_with_no_making() {
     assert!(made.request_id(engine.standing_spec()).is_empty());
 }
 
-/// The explain ID identifies a kept decision and cannot supply a missing routing key.
 #[test]
 fn an_explain_id_is_no_id_of_the_request_made() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -215,8 +201,6 @@ fn each_making_draws_a_seed_of_its_own() {
     assert!(here.is_disjoint(&there), "two threads draw apart");
 }
 
-/// Text alone states no token count. A stage crediting unsized sends uses its own
-/// mean. The classic router's `least_load` uses mean prefill cost without token IDs.
 #[test]
 fn the_prompts_blocks_are_hashed_under_its_partition_once() {
     let engine = preset("cache_aware");
@@ -350,7 +334,6 @@ fn a_prompt_is_hashed_under_the_document_its_decision_runs_under() {
     assert!(made.make(&in_force).facts.block_hashes.is_empty());
 }
 
-/// The picker reloads a spec that needs no prompt size before the lease is issued.
 #[test]
 fn a_plain_picks_lease_sizes_its_prompt_under_its_decisions_document() {
     const NAME: &str = "sizes-alone";
@@ -436,7 +419,6 @@ fn a_plain_picks_lease_sizes_its_prompt_under_its_decisions_document() {
     assert!(matches!(place, Place::Alone(_)), "{place:?}");
     host.set(engine).expect("hosted once");
 
-    // A text of 200 two-byte characters, held as text alone.
     let text = "\u{e9}".repeat(200);
     let members = PublishedList::new(pool(4));
     let request = PlaceRequest {
@@ -454,8 +436,6 @@ fn a_plain_picks_lease_sizes_its_prompt_under_its_decisions_document() {
     assert_eq!(*chars.lock(), [200], "sized under the decision's document");
 }
 
-/// The plain path must agree with the full request on prompt size.
-/// Here a single pick returns just a place, so it needs no clock read.
 #[test]
 fn a_plain_request_says_so_and_is_answered_a_place() {
     let engine = preset("round_robin");
@@ -496,7 +476,6 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
     };
     assert_eq!(sizes(&engine, &worded), (0, 0, 400));
     assert_eq!(sizes(&preset("bucket"), &worded), (0, 200, 400));
-    // Token IDs take precedence. Skip the text scan and report neither text length.
     let both = PlaceRequest {
         prompt: Prompt {
             tokens: Some(&tokens),
@@ -514,7 +493,6 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
     let decided = engine.decide_at(&Made::new(&engine, &plain, &[]), clock);
     assert!(matches!(decided, Ok(Decided::Alone(pick)) if pick.place < 4));
     assert_eq!(read.get(), 0, "a place dates nothing");
-    // Worker facts alone do not rule out a plain pick. With no demands it needn't read them.
     let stating = PublishedList::with_facts(Arc::clone(&list), |_| {
         let mut facts = FixedFacts::default();
         facts.demands.runtime = 7;
@@ -572,8 +550,6 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
     assert_eq!(Made::new(&engine, &again, &[]).plain(), said);
 }
 
-/// A later decode requires `decode_again` and a plan to pick after prefill.
-/// The flag applies to pairs, including those in encode requests. One or zero lists ignore it.
 #[test]
 fn the_later_decode_is_stated_where_the_document_picks_it_so() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -609,8 +585,6 @@ fn the_later_decode_is_stated_where_the_document_picks_it_so() {
     }
 }
 
-/// `HeaderMap` normalizes names to lowercase but preserves non-text bytes.
-/// A routing source skips such a value and tries the next source.
 #[test]
 fn a_header_map_hands_the_documents_sources_their_values() {
     let engine = keyed();
@@ -637,7 +611,6 @@ fn a_header_map_hands_the_documents_sources_their_values() {
     assert_eq!(keys(&headers), (fingerprint(b"request-1"), true));
 }
 
-/// No classic policy reads the output limit. This spec reserves it in tokens for the call.
 #[test]
 fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{
@@ -649,7 +622,6 @@ fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
     let engine = hosted(engine_of(&document));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // Five requests in flight on the list's first worker: half its capacity.
     for _ in 0..5 {
         list[0].increment_load();
     }
@@ -670,7 +642,6 @@ fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
 #[test]
 fn a_sessions_rule_pins_the_value_the_requests_own_id_handed() {
     let rule = SessionsSpec {
-        sticky_header: String::new(),
         assignment: Assignment::Delegate,
         recovery: Recovery::Latest,
         ..PolicySpec::preset("manual")
@@ -711,7 +682,6 @@ fn a_sessions_rule_pins_the_value_the_requests_own_id_handed() {
     assert_eq!(went(&second, Some("conv-2_t1")), other, "another id");
 }
 
-/// Header indices refer to the view, even when the request omits the first header.
 #[derive(Debug)]
 struct BlueRoute;
 
@@ -819,11 +789,8 @@ fn a_request_is_shown_its_listed_headers_in_the_views_order_at_any_count() {
     }
 }
 
-/// Changing only the view's header list keeps the stages. A retained stage must
-/// interpret its index in the new list exactly as a rebuilt stage would.
 #[test]
 fn a_stage_kept_across_a_new_header_list_reads_its_place_of_that_list() {
-    /// An absent first header is recorded as empty text.
     #[derive(Debug)]
     struct ReadsFirst(Arc<Mutex<Vec<String>>>);
 
@@ -895,7 +862,6 @@ fn a_stage_kept_across_a_new_header_list_reads_its_place_of_that_list() {
     }
 }
 
-/// A sessions rule follows its header by name when the view changes its position.
 #[test]
 fn a_sessions_rule_reads_its_header_behind_a_new_header_list() {
     let listing = |generation: u64, headers: &[&str]| {
@@ -1130,8 +1096,6 @@ fn two_clients() -> PolicySpec {
     document
 }
 
-/// A missing client header allows fallback. An empty value or one without visible
-/// text stops the search even if the next source has a value.
 #[test]
 fn a_makers_word_of_its_clients_value_is_its_makings_own() {
     fn said(engine: &InProcess, headers: &dyn HeaderRead) -> bool {

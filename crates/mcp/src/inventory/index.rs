@@ -1,12 +1,3 @@
-//! Qualified tool index with multi-key lookup.
-//!
-//! Thread-safe cache for MCP capabilities across all connected servers.
-//! Provides multiple indices for efficient lookup:
-//! - By qualified name (server + tool)
-//! - By simple name (with collision handling)
-//! - By server (for bulk operations)
-//! - By category (for filtering)
-
 use std::collections::HashSet;
 
 use dashmap::DashMap;
@@ -15,14 +6,12 @@ use tracing::warn;
 use super::types::{QualifiedToolName, ToolCategory, ToolEntry, ALIAS_SERVER_KEY};
 use crate::core::config::{Prompt, Resource, Tool};
 
-/// Cached prompt with metadata
 #[derive(Clone)]
 pub(crate) struct CachedPrompt {
     pub server_name: String,
     pub prompt: Prompt,
 }
 
-/// Cached resource with metadata
 #[derive(Clone)]
 pub(crate) struct CachedResource {
     pub server_name: String,
@@ -69,27 +58,21 @@ impl ToolInventory {
             .map(|entry| (entry.server_key().to_string(), entry.tool.clone()))
     }
 
-    /// Check if a tool with the given simple name is registered.
     pub fn has_tool(&self, tool_name: &str) -> bool {
         self.tools_by_simple_name.contains_key(tool_name)
     }
 
-    /// Insert a tool. On collision, both are stored; first registered is "primary".
-    ///
-    /// Note: The `tool_name` parameter is kept for API compatibility but the tool's
-    /// internal name field is used. They should match for consistency.
+    /// `_tool_name` is unused and should match `tool.name`, the indexed name.
     pub fn insert_tool(&self, _tool_name: String, server_key: String, tool: Tool) {
         let entry = ToolEntry::from_server_tool(&server_key, tool);
         self.insert_entry(entry);
     }
 
-    /// Insert a full tool entry with all metadata.
     pub fn insert_entry(&self, entry: ToolEntry) {
         let qualified = entry.qualified_name.clone();
         let tool_name = qualified.tool_name().to_string();
         let server_key = qualified.server_key().to_string();
 
-        // Log collision warning (single lookup)
         if let Some(existing) = self.tools_by_simple_name.get(&tool_name) {
             if !self.tools_by_qualified.contains_key(&qualified) {
                 let existing_servers: Vec<&str> = existing.iter().map(|q| q.server_key()).collect();
@@ -100,16 +83,13 @@ impl ToolInventory {
             }
         }
 
-        // Update category index
         self.tools_by_category
             .entry(entry.category)
             .or_default()
             .insert(qualified.clone());
 
-        // Insert into primary index
         self.tools_by_qualified.insert(qualified.clone(), entry);
 
-        // Update simple name index
         self.tools_by_simple_name
             .entry(tool_name)
             .and_modify(|v| {
@@ -119,23 +99,17 @@ impl ToolInventory {
             })
             .or_insert_with(|| vec![qualified.clone()]);
 
-        // Update server index
         self.tools_by_server
             .entry(server_key)
             .or_default()
             .insert(qualified);
     }
 
-    /// Get the full tool entry by qualified name.
     pub fn get_entry(&self, server_key: &str, tool_name: &str) -> Option<ToolEntry> {
         let qualified = QualifiedToolName::new(server_key, tool_name);
         self.tools_by_qualified.get(&qualified).map(|e| e.clone())
     }
 
-    /// The entries of the servers named, each with its server's place in
-    /// `server_keys` (the first, for a key named twice) and cloned once.
-    /// Read through the server index: the cost follows these servers' tools,
-    /// not the size of the inventory or the shard count of its maps.
     pub(crate) fn entries_of_servers(&self, server_keys: &[String]) -> Vec<(usize, ToolEntry)> {
         let mut entries = Vec::new();
         for (rank, server_key) in server_keys.iter().enumerate() {
@@ -159,9 +133,7 @@ impl ToolInventory {
         entries
     }
 
-    /// Atomically update a tool entry if it exists.
-    ///
-    /// Returns true if the entry was found and updated, false otherwise.
+    /// Applies `f` to the entry under its lock and returns true, or false when there is no entry.
     pub fn update_entry<F>(&self, server_key: &str, tool_name: &str, f: F) -> bool
     where
         F: FnOnce(&mut ToolEntry),
@@ -175,23 +147,19 @@ impl ToolInventory {
         }
     }
 
-    /// Register an alias for a tool.
     pub fn register_alias(&self, alias_name: String, target: QualifiedToolName) {
         self.aliases.insert(alias_name, target);
     }
 
-    /// Resolve an alias to its target qualified name.
     pub fn resolve_alias(&self, alias_name: &str) -> Option<QualifiedToolName> {
         self.aliases.get(alias_name).map(|e| e.clone())
     }
 
-    /// Get a tool by name, resolving aliases if necessary.
+    /// Finds a tool by name through [`Self::get_tool`], else through the alias of that name.
     pub fn get_tool_or_alias(&self, name: &str) -> Option<(String, Tool)> {
-        // First try direct lookup
         if let Some(result) = self.get_tool(name) {
             return Some(result);
         }
-        // Then try alias resolution
         if let Some(target) = self.resolve_alias(name) {
             return self
                 .get_tool_qualified(target.server_key(), target.tool_name())
@@ -200,7 +168,6 @@ impl ToolInventory {
         None
     }
 
-    /// List all tools in a specific category.
     pub fn list_by_category(&self, category: ToolCategory) -> Vec<ToolEntry> {
         self.tools_by_category
             .get(&category)
@@ -213,7 +180,6 @@ impl ToolInventory {
             .unwrap_or_default()
     }
 
-    /// List all registered aliases.
     pub fn list_aliases(&self) -> Vec<(String, QualifiedToolName)> {
         self.aliases
             .iter()
@@ -221,7 +187,6 @@ impl ToolInventory {
             .collect()
     }
 
-    /// Returns all tools. If collisions exist, all versions are included.
     pub fn list_tools(&self) -> Vec<(String, String, Tool)> {
         self.tools_by_qualified
             .iter()
@@ -236,7 +201,6 @@ impl ToolInventory {
             .collect()
     }
 
-    /// Get a specific server's tool by qualified name.
     pub fn get_tool_qualified(&self, server_key: &str, tool_name: &str) -> Option<Tool> {
         let qualified = QualifiedToolName::new(server_key, tool_name);
         self.tools_by_qualified
@@ -244,18 +208,15 @@ impl ToolInventory {
             .map(|entry| entry.tool.clone())
     }
 
-    /// Check if a tool exists by qualified name.
     pub fn has_tool_qualified(&self, server_key: &str, tool_name: &str) -> bool {
         let qualified = QualifiedToolName::new(server_key, tool_name);
         self.tools_by_qualified.contains_key(&qualified)
     }
 
-    /// Whether a tool stands under `name`, read without building a name.
     pub(crate) fn holds(&self, name: &QualifiedToolName) -> bool {
         self.tools_by_qualified.contains_key(name)
     }
 
-    /// List all tools with their qualified names.
     pub fn list_tools_qualified(&self) -> Vec<(QualifiedToolName, Tool)> {
         self.tools_by_qualified
             .iter()
@@ -266,7 +227,6 @@ impl ToolInventory {
             .collect()
     }
 
-    /// Get all servers that have registered a tool with the given name.
     pub fn get_tool_servers(&self, tool_name: &str) -> Vec<String> {
         self.tools_by_simple_name
             .get(tool_name)
@@ -286,12 +246,10 @@ impl ToolInventory {
             .map(|entry| (entry.server_name.clone(), entry.prompt.clone()))
     }
 
-    /// Check if a prompt with the given name is registered.
     pub fn has_prompt(&self, prompt_name: &str) -> bool {
         self.prompts.contains_key(prompt_name)
     }
 
-    /// Insert or update a prompt.
     pub fn insert_prompt(&self, prompt_name: String, server_name: String, prompt: Prompt) {
         self.prompts.insert(
             prompt_name,
@@ -324,12 +282,10 @@ impl ToolInventory {
             .map(|entry| (entry.server_name.clone(), entry.resource.clone()))
     }
 
-    /// Check if a resource with the given URI is registered.
     pub fn has_resource(&self, resource_uri: &str) -> bool {
         self.resources.contains_key(resource_uri)
     }
 
-    /// Insert or update a resource.
     pub fn insert_resource(&self, resource_uri: String, server_name: String, resource: Resource) {
         self.resources.insert(
             resource_uri,
@@ -355,30 +311,20 @@ impl ToolInventory {
             .collect()
     }
 
-    /// Clear all cached items for a server: its tools (with the aliases that
-    /// target them), its prompts and its resources. Uses the server index for
-    /// O(tools_per_server) removal.
+    /// Like [`Self::clear_server_tool_entries`], but also clear the server's prompts and resources.
     pub fn clear_server_tools(&self, server_key: &str) {
         self.clear_server_tool_entries(server_key);
         self.clear_server_prompts(server_key);
         self.clear_server_resources(server_key);
     }
 
-    /// Clear a server's tools and the aliases that target them, each alias's
-    /// own entry under the alias server key included, so a tool the server
-    /// dropped is not still offered under its alias. Prompts and resources
-    /// stay.
+    /// Removes the server's tools and the aliases that target them; prompts and resources stay.
     pub fn clear_server_tool_entries(&self, server_key: &str) {
         self.retain_server_tool_entries(server_key, &HashSet::new());
     }
 
-    /// Keep the server's tools named in `listed` and drop its others, with
-    /// the aliases that target a dropped tool, index and entry alike. An
-    /// alias that targets a kept tool takes that tool's definition as it is
-    /// now: its entry is a copy, and the listing may have changed the tool.
-    /// A refresh or a reconnect installs its listing first and calls this
-    /// after, so a reader never finds the server without the tools both
-    /// listings hold.
+    /// Call after inserting the new listing so tools common to both listings stay visible; unlisted
+    /// tools are removed with aliases still targeting them.
     pub fn retain_server_tool_entries(&self, server_key: &str, listed: &HashSet<String>) {
         let dropped: Vec<QualifiedToolName> = self
             .tools_by_server
@@ -402,10 +348,7 @@ impl ToolInventory {
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .partition(|(_, target)| listed.contains(target.tool_name()));
         self.drop_aliases(gone);
-        // The entry under the alias key is a copy of the target's tool, taken
-        // when the alias was registered: a kept alias takes the tool again,
-        // unless another server took the alias's name over since the read
-        // above.
+        // Update the copy only if the alias entry still points to the target we read.
         for (alias, target) in kept {
             let tool = self
                 .tools_by_qualified
@@ -425,10 +368,8 @@ impl ToolInventory {
         }
     }
 
-    /// Drop the aliases a retain read as targeting a dropped tool, index and
-    /// entry alike. An alias goes only while the index still holds the
-    /// target that was read: a name another server took over since the read
-    /// is the taker's, and stays.
+    /// Remove the alias mapping and entry only if the index still names the target we read.
+    /// Another server may have taken over the alias.
     fn drop_aliases(&self, gone: Vec<(String, QualifiedToolName)>) {
         for (alias, target) in gone {
             let removed = self.aliases.remove_if(&alias, |_, held| *held == target);
@@ -457,19 +398,15 @@ impl ToolInventory {
             .retain(|_, cached| cached.server_name != server_key);
     }
 
-    /// Remove one entry from the primary, category and simple-name indexes
-    /// (the server index is the caller's).
+    /// The caller must update the server index separately.
     fn remove_entry(&self, qualified: &QualifiedToolName) {
         let tool_name = qualified.tool_name().to_string();
-        // Get entry before removing to access metadata
         if let Some((_, entry)) = self.tools_by_qualified.remove(qualified) {
-            // Remove from category index
             if let Some(mut cat_set) = self.tools_by_category.get_mut(&entry.category) {
                 cat_set.remove(qualified);
             }
         }
 
-        // Remove from simple name index
         if let Some(mut entry) = self.tools_by_simple_name.get_mut(&tool_name) {
             entry.retain(|q| q != qualified);
         }

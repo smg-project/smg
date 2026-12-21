@@ -1,8 +1,5 @@
-//! Preparation stage for the chat + generate pipeline
-//!
-//! Dispatches to ChatPreparationStage or GeneratePreparationStage based on
-//! request type, through their inherent futures: the stage call boxes once
-//! (this stage's `async_trait` future), not once more for the inner stage.
+//! Dispatches through the inner stages' inherent futures, so the stage call boxes once (this
+//! stage's `async_trait` future), not once more for the inner stage.
 
 use async_trait::async_trait;
 use axum::response::Response;
@@ -18,15 +15,13 @@ use crate::routers::{
     },
 };
 
-/// Preparation stage for chat + generate pipelines
 pub(crate) struct ChatGeneratePreparationStage {
     chat_stage: ChatPreparationStage,
     generate_stage: GeneratePreparationStage,
 }
 
 impl ChatGeneratePreparationStage {
-    /// `wire_pools`: the pools the pipeline's mode selects from, for the
-    /// multimodal wire dtype.
+    /// `wire_pools`: the pools the pipeline's mode selects from, for the multimodal wire dtype.
     pub fn new(wire_pools: &'static [RoutingPool]) -> Self {
         Self {
             chat_stage: ChatPreparationStage::new(wire_pools),

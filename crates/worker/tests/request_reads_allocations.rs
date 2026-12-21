@@ -1,20 +1,12 @@
-//! Allocation calls of what a request reads of the registry and of the
-//! worker it is sent to, by the count of workers registered under its model.
-
 #![cfg(feature = "test-util")]
-#![expect(
-    unsafe_code,
-    reason = "count allocation calls through the test allocator"
-)]
 #![expect(clippy::print_stderr, reason = "report the measured allocation counts")]
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-    sync::Arc,
-};
+#[path = "common/counting_alloc.rs"]
+mod counting_alloc;
 
+use std::{hint::black_box, sync::Arc};
+
+use counting_alloc::calls_of;
 use smg_worker::{
     identity::basic::Worker,
     load::inflight::WorkerLoadGuard,
@@ -22,54 +14,12 @@ use smg_worker::{
     test_support::{ready_worker, BasicWorkerBuilder, WorkerRegistry},
 };
 
-thread_local! {
-    static CALLS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: the caller's layout is passed through to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: the system allocator returned this pointer for this layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        CALLS.with(|calls| calls.set(calls.get() + 1));
-        // SAFETY: the caller upholds the system allocator's reallocation contract.
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
-
 const MODEL: &str = "served-model";
 
-/// The counts of workers a row is taken at.
 const WORKERS: [usize; 4] = [2, 8, 32, 128];
 
-/// The reads of the registry by the model's name, its answer whether any
-/// retry override still allows a retry, and the worker's answer whether it
-/// takes a request: none allocates.
 const REGISTRY_READS: usize = 10;
 
-/// The allocation calls of one run of `read` on this thread.
-fn calls_of<T>(read: impl FnOnce() -> T) -> usize {
-    let before = CALLS.with(Cell::get);
-    let answer = read();
-    let calls = CALLS.with(Cell::get) - before;
-    drop(black_box(answer));
-    calls
-}
-
-/// A registry with `workers` ready workers under [`MODEL`], and one of them.
 fn registry_of(workers: usize) -> (WorkerRegistry, Arc<dyn Worker>) {
     let registry = WorkerRegistry::new();
     for index in 0..workers {
@@ -85,8 +35,6 @@ fn registry_of(workers: usize) -> (WorkerRegistry, Arc<dyn Worker>) {
     (registry, one)
 }
 
-/// Each read a request makes, with its allocation calls: the registry by the
-/// model's name, then the worker the request is sent to.
 fn reads_of_a_request(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
@@ -129,8 +77,7 @@ fn reads_of_a_request(
     ]
 }
 
-/// The reads of a request at each count of [`WORKERS`], each taken on its
-/// second run: the first builds what the later ones share.
+/// Each row is taken on its second run: the first builds what the later ones share.
 fn rows() -> Vec<Vec<(&'static str, usize)>> {
     WORKERS
         .iter()
@@ -144,9 +91,6 @@ fn rows() -> Vec<Vec<(&'static str, usize)>> {
         .collect()
 }
 
-/// No read grows with the count of workers, and the first
-/// [`REGISTRY_READS`] allocate nothing. Returns the calls of the load guard
-/// and of the outcome record.
 fn held(rows: &[Vec<(&'static str, usize)>]) -> (usize, usize) {
     let first = &rows[0];
     for (row, workers) in rows.iter().zip(WORKERS) {
@@ -160,11 +104,8 @@ fn held(rows: &[Vec<(&'static str, usize)>]) -> (usize, usize) {
 
 #[test]
 fn what_a_request_reads_does_not_grow_with_the_count_of_workers() {
-    // No store installed: each metric write of a request builds its key.
     eprintln!("no store installed");
     let bare = rows();
-    // The store and the recorder flag, as a host sets them at its start:
-    // a record keeps the handle it builds from here on.
     series::installed_or_default();
     handles::recorder_installed();
     eprintln!("handles kept");
@@ -177,9 +118,6 @@ fn what_a_request_reads_does_not_grow_with_the_count_of_workers() {
     );
 }
 
-/// The endpoint a request is sent on is joined in one allocation, and a
-/// plain, a data-parallel rank's and a trailing-slash registration all join
-/// to the same bytes.
 #[test]
 fn an_endpoint_url_is_joined_in_one_allocation() {
     const ENDPOINT: &str = "http://127.0.0.1:20000/generate";

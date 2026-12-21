@@ -45,8 +45,12 @@ jobs:
     runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
     permissions:
       contents: read
+      pull-requests: read # the labels the comment check reads
     steps:
       - uses: actions/checkout@v7
+        with:
+          # the merge commit's parents too: the comment check compares with the first
+          fetch-depth: 2
 
       # The cluster runners share one NAT egress IP and GitHub intermittently
       # 401s anonymous git from it, even for public repos — pre-commit's
@@ -64,6 +68,48 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+
+      # The limits on Rust comments (CONTRIBUTING.md, "Comments"). COMMENT_LIMIT is the mode.
+      # warn: a result over the limits, or a check that cannot run, passes with a warning.
+      # block: either fails this job and so finish, and no other job: nothing else needs this
+      # one. The label comments-ok then lets one pull request over the limits through; it is
+      # read when the step runs, since a rerun keeps the event the run started with.
+      - name: Check the amount of Rust comments
+        if: github.event_name == 'pull_request'
+        env:
+          COMMENT_LIMIT: warn
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          errors=$(mktemp) || errors=/dev/null
+          status=0
+          base=$(scripts/ci_change_base.sh pull_request "" "$HEAD_SHA" 2> "$errors") || true
+          if [ -z "$base" ]; then
+            echo "no commit to compare with" >> "$errors"
+            status=2
+          elif [ "$COMMENT_LIMIT" = warn ]; then
+            python3 scripts/check_comment_limit.py --warn "$base" HEAD 2> "$errors" || status=$?
+          else
+            python3 scripts/check_comment_limit.py "$base" HEAD 2> "$errors" || status=$?
+          fi
+          cat "$errors" >&2
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          elif [ "$COMMENT_LIMIT" = warn ]; then
+            echo "::warning::the comment check could not run (exit $status): $(tail -n 1 "$errors")"
+            exit 0
+          elif [ "$status" -ne 1 ]; then
+            exit "$status"
+          fi
+          if ! labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name'); then
+            echo "cannot read the labels of the pull request"
+            exit 1
+          fi
+          if ! grep -qx comments-ok <<< "$labels"; then
+            exit 1
+          fi
+          echo "the label comments-ok lets this pull request through" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install pre-commit
         run: pip install pre-commit
@@ -846,7 +892,7 @@ jobs:
           retention-days: 30
 
   detect-changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: read
@@ -1056,6 +1102,9 @@ jobs:
               # The harness's coverage test holds its known gaps file to Grand
               # Central's spec schema, which it reads from that crate's folder.
               - 'crates/grand_central/policyspec.schema.json'
+              # The perf harness's preset test holds its cell table to Grand
+              # Central's list of presets, which it reads from this file.
+              - 'crates/grand_central/src/names.rs'
               - 'crates/protocols/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'
@@ -1105,6 +1154,18 @@ jobs:
               - 'scripts/ci_cargo_audit.sh'
               - '.github/workflows/pr-test-rust.yml'
 
+      # The commit the two classify steps below compare with: on a pull request the first
+      # parent of the merge commit checked out, since main can have moved past the event's
+      # base.sha; on a push the tip it replaced. A script that fails leaves the output
+      # empty, and both steps then keep every lane.
+      - name: Find the commit this change was made on
+        id: change-base
+        env:
+          BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "base=$(scripts/ci_change_base.sh "$GITHUB_EVENT_NAME" "$BEFORE" "$HEAD_SHA")" >> "$GITHUB_OUTPUT"
+
       # The comment-only shortcut: a change that edits nothing but comments in Rust
       # sources (scripts/ci_comments_only.py; a doc comment counts only in a file where
       # no macro reads it) builds the binaries its base built. On a pull request the
@@ -1118,7 +1179,7 @@ jobs:
         id: comment-only
         env:
           FORCE_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ steps.change-base.outputs.base }}
         run: |
           comment_only=false
           if [ "$FORCE_FULL" = "true" ]; then
@@ -1157,7 +1218,7 @@ jobs:
           # output, the summary and the lanes agree (the same expression the "Decide
           # the e2e lanes" step reads for its own shortcut).
           FORCE_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ steps.change-base.outputs.base }}
           COMMENT_ONLY_PUSH: ${{ github.event_name == 'push' && steps.comment-only.outputs.comment-only == 'true' }}
         run: |
           from=""
@@ -2602,7 +2663,7 @@ jobs:
     # created, so a wait for a runner here is a wait for every later head.
     # The job reads this file and the results of the jobs above, nothing of
     # a pool.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -2701,7 +2762,7 @@ jobs:
     needs: [benchmarks]
     # A hosted runner, for the reason `finish` has one: once the benchmarks
     # ended, this job runs on a cancelled run too.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: always() && contains(fromJSON('["success", "failure"]'), needs.benchmarks.result)
     permissions:
       contents: read

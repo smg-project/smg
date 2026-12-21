@@ -1,12 +1,5 @@
-//! The cost of one decision over the rows a host names in the affinity
-//! column's place: the `cache_aware` preset over `common`'s settled fleet,
-//! the holders of its column named as a host names them (the deepest first,
-//! at most the picker's sample) and no column fed, at 8, 64, 128, 512 and
-//! 1,024 candidates. Ids: `policy_affinity_named/decide/cache_aware/<n>`; the same
-//! decision over the column is `policy_affinity/decide/cache_aware/<n>` of
-//! the `affinity` target. The settled fleet warms nobody, so no warming row
-//! is named. A bench target of its own: a row added to the gated `affinity`
-//! binary would move that binary's rows through its inlining.
+//! A bench target of its own: a row added to the gated `affinity` binary would move that binary's
+//! rows through its inlining.
 
 #![expect(
     clippy::expect_used,
@@ -55,8 +48,6 @@ fn decide(c: &mut Criterion) {
         build_view(&fleet, &mut rows);
         let mut held = Vec::with_capacity(n);
         build_column(&fleet, &mut held);
-        // The holders of the fleet's column as a host names them: the deepest
-        // first, at most the sample of the profile that decides.
         let mut holders: Vec<AffinityHolder> = (0u32..)
             .zip(&held)
             .filter(|(_, entry)| entry.overlap_blocks > 0 || entry.predicted_blocks > 0)
@@ -81,9 +72,6 @@ fn decide(c: &mut Criterion) {
                 .copied()
                 .take_while(|holder| holder.overlap_blocks == edge)
                 .collect();
-            // The group at the cap's edge: an even stride through it stands
-            // in for the host's draw; which of its rows are named moves no
-            // cost.
             let left = cap - fit;
             holders.truncate(fit);
             holders.extend((0..left).map(|k| group[k * group.len() / left]));

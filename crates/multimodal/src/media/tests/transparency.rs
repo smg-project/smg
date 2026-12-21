@@ -14,7 +14,6 @@ fn png_colour_type_comes_from_the_header_alone() {
 
 #[test]
 fn the_blend_is_the_reference_loader_s() {
-    // Pillow's paste through the alpha mask over (255, 255, 255).
     let rgba = image::RgbaImage::from_raw(
         4,
         1,
@@ -62,8 +61,6 @@ fn each_policy_treats_a_transparent_pixel_its_own_way() {
     assert!(kept.color().has_alpha());
 }
 
-/// A 2x1 8-bit truecolour PNG (colour type 2) with the pixels (85, 170, 0)
-/// and (40, 50, 60) and a `tRNS` key of (85, 170, 0).
 const RGB_WITH_KEY: [u8; 90] = [
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x40, 0xe8,
@@ -73,9 +70,8 @@ const RGB_WITH_KEY: [u8; 90] = [
     0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-/// The compositing loader takes a truecolour image with a colour key to
-/// RGBA before it flattens, so the key pixel is laid over white; dropping
-/// the alpha keeps its stored colour.
+/// The compositing loader takes a truecolour image with a colour key to RGBA before it
+/// flattens, so the key pixel is laid over white; dropping the alpha keeps its stored colour.
 #[test]
 fn a_truecolour_pngs_key_is_laid_over_white() {
     let rgb = |policy| {
@@ -91,8 +87,6 @@ fn a_truecolour_pngs_key_is_laid_over_white() {
     assert_eq!(rgb(TransparencyPolicy::DropAlpha), [85, 170, 0, 40, 50, 60]);
 }
 
-/// A 2x1 16-bit truecolour PNG with the pixels (0x0012, 0x0034, 0x0056) and
-/// (0x1234, 0x5678, 0x9abc) and a black `tRNS` key.
 const RGB16_WITH_BLACK_KEY: [u8; 96] = [
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x10, 0x02, 0x00, 0x00, 0x00, 0x2b, 0xd0, 0x34,
@@ -102,8 +96,6 @@ const RGB16_WITH_BLACK_KEY: [u8; 96] = [
     0x89, 0xa5, 0xf2, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-/// A 2x1 16-bit greyscale PNG with the samples 0x0030 and 0x0064 and a
-/// `tRNS` key of 0x0130.
 const GREY16_WITH_KEY: [u8; 84] = [
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x81, 0xd9, 0xfc,
@@ -113,9 +105,8 @@ const GREY16_WITH_KEY: [u8; 84] = [
     0xae, 0x42, 0x60, 0x82,
 ];
 
-/// At 16 bits a sample the compositing loader matches the low bytes of the
-/// key against the narrowed samples: the first pixel narrows to black, the
-/// key's low bytes, so it is laid over white though the decoder keeps it.
+/// At 16 bits a sample the compositing loader matches the key's low bytes against the narrowed
+/// samples: the first pixel narrows to black, so it is laid over white though the decoder keeps it.
 #[test]
 fn a_sixteen_bit_truecolour_key_is_matched_on_the_narrowed_samples() {
     let rgb = |policy| {
@@ -150,19 +141,13 @@ fn a_sixteen_bit_grey_key_is_matched_on_the_clipped_samples() {
     );
 }
 
-/// The reference's integer blend of one pixel over white.
 fn blend(px: [u8; 4]) -> [u8; 3] {
     let alpha = u32::from(px[3]);
     [px[0], px[1], px[2]].map(|c| ((u32::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8)
 }
 
-/// A loop of the blend: `pixels` over white into `out`, three bytes a pixel.
 type Blend = fn(&[[u8; 4]], &mut [u8]);
 
-/// The two loops of the blend and the entry that selects between them, each
-/// called directly, so that both loops hold whichever one this core selects:
-/// the table read, the arithmetic of the AVX2 clone (built here for the
-/// baseline target) and the selected clone.
 const BLENDS: &[(&str, Blend)] = &[
     ("the table", blend_over_white_by_table),
     #[cfg(target_arch = "x86_64")]
@@ -170,7 +155,6 @@ const BLENDS: &[(&str, Blend)] = &[
     ("the selected clone", blend_over_white),
 ];
 
-/// Each of [`BLENDS`] writes the reference's blend of `pixels`.
 fn assert_each_blend(pixels: &[[u8; 4]]) {
     for (name, blend_into) in BLENDS {
         let mut out = vec![0; 3 * pixels.len()];
@@ -181,11 +165,6 @@ fn assert_each_blend(pixels: &[[u8; 4]]) {
     }
 }
 
-/// Every channel value at every alpha, 65,536 pixels, with the alpha of
-/// each pixel apart from both its neighbors': value `i % 256`, alpha
-/// `(i / 256 + 97 * value) % 256`. Red is the value and green its
-/// complement, so each pixel has a channel at 127 or under, which a blend at
-/// a neighbor's alpha moves by 48 or more.
 #[cfg(target_arch = "x86_64")]
 fn every_value_at_every_alpha_neighbors_apart() -> Vec<[u8; 4]> {
     (0..65_536_usize)
@@ -197,8 +176,6 @@ fn every_value_at_every_alpha_neighbors_apart() -> Vec<[u8; 4]> {
         .collect()
 }
 
-/// `want` blends `pixels` as `got` does, pixel by pixel, the first one apart
-/// named with its place in its group of eight.
 #[cfg(target_arch = "x86_64")]
 fn assert_blended_alike(pixels: &[[u8; 4]], got: &[u8], want: &[u8], what: &str) {
     assert_eq!(got.len(), want.len(), "{what}");
@@ -208,13 +185,6 @@ fn assert_blended_alike(pixels: &[[u8; 4]], got: &[u8], want: &[u8], what: &str)
     }
 }
 
-/// The 256-bit words of eight pixels: on a core with AVX2 (and a build
-/// without it on for all of its code) they take every whole group of eight
-/// and write the reference's blend of each of its pixels, and nothing behind
-/// the last group; elsewhere they take none and write nothing. Every length
-/// up to two groups and a tail from pixel 12,345 on, and two lengths that
-/// hold every channel value at every alpha; neighbors' alphas differ
-/// throughout.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn the_words_of_eight_pixels_blend_every_whole_group() {
@@ -236,12 +206,6 @@ fn the_words_of_eight_pixels_blend_every_whole_group() {
     }
 }
 
-/// The two forms of the blend are held equal on any core: the table, which
-/// the clone without AVX2 reads, called directly, against the AVX2 clone's
-/// form, the words of eight pixels and the arithmetic behind them (on a core
-/// without AVX2 the words take no pixel, and the arithmetic alone is held to
-/// the table). Every channel value at every alpha in each of the eight
-/// places of a group, and every length from 0 to 40 from each place.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn the_table_and_the_words_blend_alike_in_every_place() {
@@ -262,7 +226,6 @@ fn the_table_and_the_words_blend_alike_in_every_place() {
     for place in 0..8 {
         let (got, want) = (by_words(&pixels), by_table(&pixels));
         assert_blended_alike(&pixels, &got, &want, &format!("moved by {place}"));
-        // Each pixel one place on in its group (65,536 is a multiple of 8).
         pixels.rotate_right(1);
     }
     for start in 0..8 {
@@ -274,8 +237,6 @@ fn the_table_and_the_words_blend_alike_in_every_place() {
     }
 }
 
-/// Every channel value at every alpha, 65,536 pixels: the composite and each
-/// loop of the blend are the reference's blend.
 #[test]
 fn the_blend_holds_for_every_value_at_every_alpha() {
     let rgba = image::RgbaImage::from_fn(256, 256, |value, alpha| {
@@ -291,9 +252,6 @@ fn the_blend_holds_for_every_value_at_every_alpha() {
     assert_each_blend(pixels);
 }
 
-/// Every row length from 1 to 131 pixels, the first pixel never opaque: the
-/// pixels behind the last full vector of a row are blended like the rest, by
-/// the composite and by each loop of the blend.
 #[test]
 fn the_blend_holds_in_the_tail_behind_full_vectors() {
     for width in 1..=131 {
@@ -312,8 +270,6 @@ fn the_blend_holds_in_the_tail_behind_full_vectors() {
     }
 }
 
-/// The same four pixels in a container seven bytes longer than the image:
-/// the composite ends at the image's pixels.
 #[test]
 fn the_blend_ends_at_the_images_pixels() {
     let mut container = vec![
@@ -328,9 +284,6 @@ fn the_blend_ends_at_the_images_pixels() {
     );
 }
 
-/// A 320x320 image, 307,200 bytes of output (the pool's 512 KiB class): the
-/// composite is written into a buffer of the pool, where a debug build's
-/// buffer arrives holding the sentinel, and the image returns that buffer.
 #[test]
 fn the_composite_is_written_into_a_pool_buffer() {
     static MINE: BufferPool = BufferPool::new();
@@ -351,11 +304,6 @@ fn the_composite_is_written_into_a_pool_buffer() {
     });
 }
 
-/// Every `(luma, alpha)` pair (all 65,536 combinations) through the direct
-/// `ImageLumaA8` composite, `apply_transparency`, table, arithmetic, and AVX2
-/// 16-pixel kernel (at every lane offset 0..16) matches `main`'s
-/// `composite_over_white(&la.to_rgba8())` bit-for-bit; `DropAlpha` matches
-/// `to_rgb8()` and `KeepAlpha` preserves `ImageLumaA8`.
 #[test]
 fn luma_a_composite_matches_reference_for_all_65536_pairs_and_every_lane() {
     let la = image::GrayAlphaImage::from_fn(256, 256, |luma, alpha| {
@@ -402,7 +350,6 @@ fn luma_a_composite_matches_reference_for_all_65536_pairs_and_every_lane() {
         blend_luma_a_by_arithmetic(&pairs, &mut by_arith);
         assert_eq!(by_arith.as_slice(), via_rgba.as_raw().as_slice());
 
-        // Exercise all 16 lane positions in the 256-bit AVX2 kernel.
         let kernel = std::arch::is_x86_feature_detected!("avx2") && !cfg!(target_feature = "avx2");
         for rot in 0..16 {
             let mut expected = vec![0u8; pairs.len() * 3];
@@ -424,9 +371,6 @@ fn luma_a_composite_matches_reference_for_all_65536_pairs_and_every_lane() {
     }
 }
 
-/// Every row width 1..=131, overlong containers, all-opaque images, and
-/// leading-opaque images with a first transparent pixel around the
-/// `OPAQUE_BLOCK` boundary match `composite_over_white(&la.to_rgba8())`.
 #[test]
 fn luma_a_composite_holds_at_every_tail_length_opaque_lead_and_overlong_container() {
     for width in 1..=131u32 {
@@ -442,14 +386,12 @@ fn luma_a_composite_holds_at_every_tail_length_opaque_lead_and_overlong_containe
         );
     }
 
-    // Overlong backing container: trailing bytes past 2*w*h are ignored.
     let mut raw = vec![10, 255, 10, 0, 10, 128, 200, 1];
     raw.extend_from_slice(&[9; 7]);
     let la = image::GrayAlphaImage::from_raw(4, 1, raw).expect("4x1 LA8");
     let expected = composite_over_white(&image::DynamicImage::ImageLumaA8(la.clone()).to_rgba8());
     assert_eq!(composite_luma_a_over_white(&la).as_raw(), expected.as_raw());
 
-    // Opaque-lead boundary cases around OPAQUE_BLOCK (1024).
     for (first_transparent, expected_lead) in [
         (None, 2500usize),
         (Some(0), 0),
@@ -486,10 +428,6 @@ fn luma_a_composite_holds_at_every_tail_length_opaque_lead_and_overlong_containe
     }
 }
 
-/// 16-bit gray-alpha inputs (`ImageLumaA16`) narrowed by
-/// `narrow_sixteen_bit_colour` (high byte of each sample) and composited
-/// directly match `composite_over_white(&narrowed.to_rgba8())` across all
-/// 65,536 high-byte pairs and varied low bytes.
 #[test]
 fn luma_a16_narrowing_and_composite_match_rgba_reference() {
     // Built directly from the 16-bit high bytes apart from the narrowing: a
@@ -520,9 +458,6 @@ fn luma_a16_narrowing_and_composite_match_rgba_reference() {
     }
 }
 
-/// Direct `ImageLumaA8` composite and alpha drop both write into a pooled
-/// buffer (`512 KiB` class for 400x400) and `apply_transparency` recycles the
-/// source buffer back to the pool.
 #[test]
 fn luma_a_composite_and_drop_alpha_use_pool_buffers() {
     static MINE: BufferPool = BufferPool::new();
@@ -537,10 +472,8 @@ fn luma_a_composite_and_drop_alpha_use_pool_buffers() {
             &[],
             TransparencyPolicy::CompositeOverWhite,
         );
-        // Source 320,000 B buffer (512 KiB class) was recycled by apply_transparency.
         assert_eq!(MINE.held(), 512 << 10);
         buffer_pool::recycle_image(rgb);
-        // Output 480,000 B buffer (512 KiB class) was also from the pool.
         assert_eq!(MINE.held(), 2 * (512 << 10));
 
         let mut src2 = buffer_pool::take(400 * 400 * 2);
@@ -554,19 +487,13 @@ fn luma_a_composite_and_drop_alpha_use_pool_buffers() {
             &[],
             TransparencyPolicy::DropAlpha,
         );
-        // The drop returns RGB8, not the gray-alpha input handed back.
         assert!(dropped.as_rgb8().is_some());
-        // One 512 KiB buffer backs `dropped` and `la2`'s buffer was recycled:
-        // an unpooled `la.to_rgb8()` output would leave both pooled buffers idle.
         assert_eq!(MINE.held(), 512 << 10);
         buffer_pool::recycle_image(dropped);
         assert_eq!(MINE.held(), 2 * (512 << 10));
     });
 }
 
-/// Gray-alpha headers (`La8`, `La16`, and 16-bit greyscale PNGs with a `tRNS`
-/// key whose header reports `La16`) keep `main`'s decode reservation across
-/// unresized, capped keyed-16-bit, and narrow-strip inputs.
 #[test]
 fn gray_alpha_and_keyed_16bit_gray_reservations_match_main() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -615,7 +542,6 @@ fn gray_alpha_and_keyed_16bit_gray_reservations_match_main() {
         total.load(Ordering::Relaxed)
     };
 
-    // Unresized La8 (10 B/px) and La16 (11 B/px) under CompositeOverWhite.
     let la8 = png_header(100, 50, 8, 4, None);
     assert_eq!(
         charge(&la8, None, TransparencyPolicy::CompositeOverWhite),
@@ -627,9 +553,8 @@ fn gray_alpha_and_keyed_16bit_gray_reservations_match_main() {
         100 * 50 * 11
     );
 
-    // Keyed 16-bit greyscale PNG (reports La16) capped 1008x1008 -> 504:
-    // reserves 11,176,704 B, above the 8,128,512 B RGBA32F generic resize pass
-    // at this cap (a cap nearer the source's size needs more than the charge).
+    // Keyed 16-bit greyscale PNG (reports La16) capped 1008x1008 -> 504: reserves 11,176,704 B,
+    // above the 8,128,512 B RGBA32F generic resize pass at this cap.
     let keyed_l16 = png_header(1008, 1008, 16, 0, Some(&[0x01, 0x30]));
     assert_eq!(
         charge(

@@ -1,18 +1,15 @@
-//! Readiness, the state gauge and the `Leader` call check the shard threads' [`Fence`]
-//! at the instant they answer, even with a process lease. A role sent by message can be stale.
-//!
-//! [`start`] runs the elector on a dedicated thread so backend calls block only that thread.
-//! Only that thread reads or writes the lease for this replica. It normally steps once per
-//! renew period and handles [`ElectionNotifier`] messages between steps.
-//!
-//! Close the fence before attempting release so two fences cannot be open for one lease.
-//! A hand-over leaves the thread in the election. Shutdown ends it without another take.
+//! Readiness, the state gauge and the `Leader` call check the [`Fence`] at the instant they answer:
+//! a role sent by message can be stale. Close the fence before attempting release so two fences
+//! cannot be open for one lease.
 
 use std::{
     fmt, io,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc, Arc, Weak,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -43,15 +40,11 @@ const RELEASE_ATTEMPTS: u32 = 3;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum LeasePlace {
-    /// Each replica elects itself independently. Multiple replicas need a shared lease.
     #[default]
     Process,
-    /// A file on a local filesystem: the replicas of one host.
     File(PathBuf),
-    /// A `Lease` object of `coordination.k8s.io/v1`.
     #[cfg(feature = "kubernetes")]
     Kubernetes {
-        /// `None` uses the client's default namespace, the pod's namespace in a cluster.
         namespace: Option<String>,
         name: String,
     },
@@ -77,28 +70,19 @@ impl fmt::Display for LeasePlace {
     }
 }
 
-/// Defaults to one replica that elects itself ([`LeasePlace::Process`]). See `docs/service.md`,
-/// "Leader election". Fields may be added. Outside this crate, start from the default,
-/// set fields and end patterns with `..`.
-///
-/// Clients use [`advertise`](Self::advertise) to dial the leader without a Service.
-/// A shared lease requires it if the gateway listener binds a wildcard address.
-/// Use standard IP notation. Wildcards and hostnames ending in a number are refused.
+/// How a replica elects its leader; the default is a lone replica that elects itself
+/// ([`LeasePlace::Process`]).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ElectionConfig {
     pub lease: LeasePlace,
-    /// Defaults to a 3 s lease, 1 s renew period and 2 s renew deadline.
     pub settings: ElectionSettings,
-    /// Dialable `host` or `host:port` for the holder identity and `Leader`. A bare host takes
-    /// the gateway listener's bound port. `None` uses its address when it binds a specific one.
     pub advertise: Option<String>,
     /// Highest term saved before a restore or a switch to one controller. The binary reads
     /// `SMG_GRAND_CENTRAL_LAST_SHARED_TERM`. A lone controller's clock must pass this term.
     pub last_shared_term: Option<u64>,
 }
 
-/// Unique per instance. The holder is `controller-id@host:port`, or just the id without an address.
 pub(crate) fn identity(controller_id: &str, address: Option<&str>) -> String {
     match address {
         Some(address) => format!("{controller_id}@{address}"),
@@ -113,7 +97,6 @@ fn split_identity(identity: &str) -> (&str, &str) {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LeaseError {
-    /// The first take can create the lease file, never its directory.
     #[error("the lease file's directory {}: {source}", .directory.display())]
     Directory {
         directory: PathBuf,
@@ -122,10 +105,8 @@ pub enum LeaseError {
     },
     #[error("the lease file's directory {} is not a directory", .0.display())]
     NotADirectory(PathBuf),
-    /// No client configuration for the `Lease` object's API server.
     #[error("the Lease's client: {0}")]
     Client(String),
-    /// The elector refused its settings or its identity.
     #[error(transparent)]
     Elector(#[from] ElectError),
     #[error("the wall clock reads before {TERMS_FROM_DATE}, the date controller terms count from")]
@@ -144,7 +125,6 @@ pub enum LeaseError {
     ClockBehindLease { term: u64, last: u64 },
 }
 
-/// The date a controller's start term counts its seconds from, as [`TERMS_FROM`] is.
 const TERMS_FROM_DATE: &str = "2026-01-01T00:00:00Z";
 
 fn start_term(at: SystemTime, election: &ElectionConfig) -> Result<u64, LeaseError> {
@@ -168,7 +148,6 @@ fn start_term(at: SystemTime, election: &ElectionConfig) -> Result<u64, LeaseErr
 }
 
 /// Open the lease before listeners serve so a missing backend can prevent startup.
-/// Use the runtime the election thread will block on for Kubernetes calls.
 pub(crate) async fn elector(
     election: &ElectionConfig,
     identity: String,
@@ -181,7 +160,6 @@ pub(crate) async fn elector(
 
 async fn opened(election: &ElectionConfig, identity: String) -> Result<Elector, LeaseError> {
     match &election.lease {
-        // A private record needs no wait for a previous holder (see `Elector::alone`).
         LeasePlace::Process => Ok(Elector::alone(identity, election.settings)?),
         LeasePlace::File(path) => {
             let directory = match path.parent() {
@@ -242,9 +220,8 @@ fn kubernetes_lease(
     ))
 }
 
-/// Limit each timeout to the renew deadline to keep a stalled call from outliving the
-/// fence. Client retries on 429, 503 or 504 could exceed that bound, so leave retries
-/// to the next election step.
+/// Limit each timeout to the renew deadline so a stalled call cannot outlive the fence; client
+/// retries on 429, 503 or 504 could exceed that bound.
 #[cfg(feature = "kubernetes")]
 fn lease_config(mut inferred: kube::Config, deadline: Duration) -> kube::Config {
     inferred.connect_timeout = Some(deadline);
@@ -259,43 +236,54 @@ pub(crate) struct ElectionObservation {
     /// Holder [`identity`], empty on a free lease, a failed step, `Waiting` or a record below
     /// `term`. Never pair a holder with a term no lease write stored for it.
     pub(crate) holder: String,
-    /// The highest term this replica saw, in the lease or said by a caller.
     pub(crate) term: u64,
-    /// Readiness waits for the first successful look. A step waiting on the clock does not count.
     pub(crate) looked: bool,
-    /// This replica's takes of a record another replica wrote, by whether its standby was
-    /// synced: not synced first ([`Elector::took_over`]).
     pub(crate) takeovers: [u64; 2],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FailedStep {
+    Renew,
+    RenewLate,
+    Take,
+}
+
+impl FailedStep {
+    /// The `kind` label of each step, in the order of [`StepFailures::read`].
+    pub(crate) const KINDS: [&str; 3] = ["renew", "renew_late", "take"];
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StepFailures([AtomicU64; FailedStep::KINDS.len()]);
+
+impl StepFailures {
+    fn count(&self, step: FailedStep) {
+        self.0[step as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn read(&self) -> [u64; FailedStep::KINDS.len()] {
+        self.0.each_ref().map(|count| count.load(Relaxed))
+    }
+}
+
 pub(crate) struct Leader {
-    /// The leader's id; empty when nobody is named.
     pub(crate) controller_id: String,
-    /// Its dialable address; empty when nobody is named or it has none.
     pub(crate) address: String,
-    /// The fence's term if this replica leads, otherwise [`Leadership::known_term`].
     pub(crate) term: u64,
     pub(crate) is_leader: bool,
 }
 
-/// Why a call that needs a led store is not served ([`Leadership::led`]).
 pub(crate) enum NotLed {
-    /// The fence read closed at the call's instant.
     Elsewhere {
-        /// Dialable address, empty if the leader is unknown or has no address.
         holder: String,
     },
     /// The fence shows a term the store's log does not lead.
     Store(NotLeading),
 }
 
-/// Callers supply neither term nor observation when asking who leads. Service calls and
-/// deciders share the fence, log and observation channel. Each clone has its own receiver
-/// and copies of the immutable id, address and holder identity.
 #[derive(Clone, Debug)]
 pub(crate) struct Leadership {
     controller_id: String,
-    /// Dialable `host:port`, empty when none can be advertised.
     address: String,
     identity: String,
     fence: Arc<Fence>,
@@ -304,8 +292,6 @@ pub(crate) struct Leadership {
 }
 
 impl Leadership {
-    /// Use the id and address of `elector`'s replica, the standing from its election thread
-    /// and the log its store journals to.
     pub(crate) fn new(
         controller_id: String,
         address: String,
@@ -327,8 +313,7 @@ impl Leadership {
         self.fence.leader_term(now)
     }
 
-    /// The higher of the standing's term and the last term held. End the borrow of
-    /// `standing` before reading the fence.
+    /// End the borrow of `standing` before reading the fence.
     pub(crate) fn known_term(&self) -> u64 {
         let seen = self.standing.borrow().term;
         self.highest(seen)
@@ -338,9 +323,6 @@ impl Leadership {
         seen.max(self.fence.term())
     }
 
-    /// With the election thread's standing, successive answers never go backwards in term.
-    /// The elector never takes below its highest known term. A closed fence requires a second
-    /// read for the last held term (see [`Self::leader_elsewhere`]).
     pub(crate) fn leader(&self, now: Instant) -> Leader {
         match self.leading(now) {
             Some(term) => Leader {
@@ -353,8 +335,6 @@ impl Leadership {
         }
     }
 
-    /// After a closed fence reading, use [`ElectionObservation::holder`]. Suppress even
-    /// that name if it is ours or our last take had a higher term than the observation.
     pub(crate) fn leader_elsewhere(&self) -> Leader {
         let standing = self.standing.borrow();
         let term = self.highest(standing.term);
@@ -375,15 +355,6 @@ impl Leadership {
         }
     }
 
-    /// If the fence shows a term at `now`, check the log once. Its refusal distinguishes
-    /// a temporary failure from one lasting the whole lead. If the fence reads closed,
-    /// [`Self::leader`] checks again at the same `now` for the address. An open fence
-    /// on that second read gives this replica's own address.
-    ///
-    /// # Errors
-    ///
-    /// [`NotLed::Elsewhere`] where the fence is closed at `now`, and
-    /// [`NotLed::Store`] where the log does not lead the term it shows.
     pub(crate) fn led(&self, now: Instant) -> Result<u64, NotLed> {
         match self.leading(now) {
             Some(term) => match self.log.leads(term) {
@@ -404,8 +375,6 @@ impl Leadership {
         &self.identity
     }
 
-    /// Only for the worker row watch source, which must check that this replica still leads
-    /// under the term that admitted the watch.
     pub(crate) fn fence(&self) -> Arc<Fence> {
         Arc::clone(&self.fence)
     }
@@ -413,12 +382,8 @@ impl Leadership {
 
 enum Word {
     Stop,
-    /// [`ElectionNotifier::saw`] uses `Some`. Only tests send `None` directly
-    /// to ask the holder to leave regardless of term.
     StepDown(Option<u64>),
-    /// See [`ElectionNotifier::hand_over`] and [`ElectionNotifier::hand_over_told`].
     HandOver(u64, Option<oneshot::Sender<()>>),
-    /// Whether this replica was named, the term and the take (see [`ElectionNotifier::named`]).
     Named(bool, u64, Take),
 }
 
@@ -428,10 +393,10 @@ pub(crate) struct Running {
     words: Arc<mpsc::Sender<Word>>,
     floor_clock: Option<Pace>,
     end: Option<oneshot::Receiver<()>>,
+    failures: Arc<StepFailures>,
 }
 
 impl Running {
-    /// Request shutdown without waiting for [`give_up`]. Use [`Self::ended`] to wait.
     pub(crate) fn stop(&self) {
         let _ = self.words.send(Word::Stop);
     }
@@ -443,7 +408,10 @@ impl Running {
         }
     }
 
-    /// Resolves after cleanup on normal exit or a caught loop panic, then at once on later calls.
+    pub(crate) fn failed_steps(&self) -> Arc<StepFailures> {
+        Arc::clone(&self.failures)
+    }
+
     pub(crate) async fn ended(&mut self) {
         if let Some(end) = self.end.as_mut() {
             // If cleanup itself panics, dropping the sender also signals the end.
@@ -453,8 +421,6 @@ impl Running {
     }
 }
 
-/// The election thread handles term reports and hand-overs through [`step_down`].
-/// [`Running`] controls the channel's lifetime.
 #[derive(Clone)]
 pub(crate) struct ElectionNotifier {
     words: Weak<mpsc::Sender<Word>>,
@@ -462,14 +428,9 @@ pub(crate) struct ElectionNotifier {
 }
 
 impl ElectionNotifier {
-    /// Report a caller's term floor. On a lone controller or Kubernetes, return a retry
-    /// time without asking the leader to leave if a valid floor's successor is ahead of
-    /// the clock. With no second term record, losing the lease could let a take reuse a term.
-    ///
-    /// A replica without a lease may try to rewrite a release it saw under a lower term
-    /// using its highest known term. It skips empty records and those it counts as gone
-    /// (see [`Elector::step_down`]). If the write fails, the floor still counts.
-    /// The thread logs the failure without retrying that request.
+    /// On a lone controller or Kubernetes, return a retry time without asking the leader to leave
+    /// if the floor's successor is ahead of the clock: with no second term record, losing the lease
+    /// could let a take reuse a term.
     pub(crate) fn saw(&self, above: u64) -> Result<FloorDelivery, ElectError> {
         term_said(Some(above))?;
         let retry_second = above + 1;
@@ -491,39 +452,18 @@ impl ElectionNotifier {
         })
     }
 
-    /// Request a leave without raising the term floor. Delivery needs a live [`Running`]
-    /// handle. The thread ignores the request unless it still holds the lease for term
-    /// `under`. Deciders ask when lease ids pass their mark so the next term can restart them.
     pub(crate) fn hand_over(&self, under: u64) {
         if let Some(words) = self.words.upgrade() {
             let _ = words.send(Word::HandOver(under, None));
         }
     }
 
-    /// Like [`Self::hand_over`], but try to signal `left` after the release attempt, even on
-    /// write failure. Drop it unsent if the thread is gone or the term is no longer held.
-    /// A take still waiting to lead may cover an unseen holder. It names nobody, drops
-    /// `left` unsent and passes the remaining wait to every candidate. Otherwise a named
-    /// hand-over on a shared lease requests half a renew period for candidates that read
-    /// no name (see [`Elector::names_a_successor`]).
     pub(crate) fn hand_over_told(&self, under: u64, left: oneshot::Sender<()>) {
         if let Some(words) = self.words.upgrade() {
             let _ = words.send(Word::HandOver(under, Some(left)));
         }
     }
 
-    /// The leader names the same successor on streams for the term it left, and only after
-    /// [`Self::hand_over_told`] signals that the fence closed and the take owed no wait.
-    /// If the stream ends with a name, report whether it was ours (`own`) with the term and
-    /// take the leader says it left. If an older leader omits them, use the holder and term dialed.
-    ///
-    /// Holders keep their schedule. A standby acts on one name at most between steps,
-    /// passing the term and take to its elector. If named, it steps at once but must still
-    /// win the lease. Otherwise it waits at least one renew period from the thread's read.
-    ///
-    /// Either standby can skip the release's wait if the name binds to the last take seen
-    /// held and the release matches within one renew deadline of that sight. See
-    /// [`Elector::named_under`] for binding and expiry.
     pub(crate) fn named(&self, own: bool, under: u64, take: Take) {
         if let Some(words) = self.words.upgrade() {
             let _ = words.send(Word::Named(own, under, take));
@@ -538,7 +478,6 @@ pub(crate) enum FloorDelivery {
     Stopped,
 }
 
-/// At each take, pass the term to `store`. Publish each step's observation to `standing`.
 pub(crate) fn start(
     mut elector: Elector,
     store: Arc<MemoryStore>,
@@ -547,15 +486,21 @@ pub(crate) fn start(
     let (words, heard) = mpsc::channel();
     let (end, ended) = oneshot::channel();
     let floor_clock = elector.begin_serving().map_err(io::Error::other)?;
+    let failures = Arc::new(StepFailures::default());
+    let counted = Arc::clone(&failures);
     thread::Builder::new()
         .name("election".to_owned())
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                run_loop(&mut elector, &store, &standing, &heard)
+                run_loop(&mut elector, &store, &standing, &heard, &counted)
             }));
             // Cleanup after unwind is safe. Release closes the fence before I/O, a stale
             // held record only fails the compare-and-swap, and the elector's locks do not poison.
-            give_up(&mut elector);
+            give_up(&mut elector, &counted);
+            let term = elector.fence().term();
+            if term > 0 {
+                lead_left(&store, term);
+            }
             let failure = match result {
                 Ok(seen) => {
                     publish_end(&elector, &standing, seen);
@@ -563,7 +508,6 @@ pub(crate) fn start(
                 }
                 Err(failure) => Some(failure),
             };
-            // The controller may already have dropped the receiver.
             let _ = end.send(());
             if let Some(failure) = failure {
                 resume_unwind(failure);
@@ -573,6 +517,7 @@ pub(crate) fn start(
         words: Arc::new(words),
         floor_clock,
         end: Some(ended),
+        failures,
     })
 }
 
@@ -583,9 +528,6 @@ struct LeaseCleanup {
 }
 
 impl LeaseCleanup {
-    /// Only acquisition waits for release callbacks. Keep reading the holder while clearing
-    /// old request leases before taking a shared lease again. A lone replica keeps its
-    /// request leases and waits for active restores instead.
     fn ready(&mut self, elector: &Elector, store: &Arc<MemoryStore>) -> bool {
         if elector.is_holder() || store.led() <= self.cleared_through {
             return true;
@@ -631,6 +573,7 @@ fn run_loop(
     store: &Arc<MemoryStore>,
     standing: &watch::Sender<ElectionObservation>,
     words: &mpsc::Receiver<Word>,
+    failures: &StepFailures,
 ) -> ElectionObservation {
     let period = elector.settings().renew_period;
     let deadline = elector.settings().renew_deadline;
@@ -646,9 +589,10 @@ fn run_loop(
     loop {
         let ready = cleanup.ready(elector, store);
         // Schedule renewals from the step's start to preserve the fence margin.
-        // A step that takes a full period or more leaves no scheduled delay.
         let began = Instant::now();
-        let ticked = elector.tick_with_readiness(began, ready, |term| taken(store, term));
+        let held = elector.is_holder();
+        let ticked =
+            elector.tick_with_readiness(began, ready, |term, synced| taken(store, term, synced));
         // Before naming a holder, count our own term and every record read, even
         // if the step later failed. A restored file or replaced Lease can lose history.
         seen.term = seen.term.max(elector.highest_term());
@@ -666,9 +610,11 @@ fn run_loop(
                         }
                     }
                     TickOutcome::Renewed { .. } => {
-                        // The gap since the previous stamp includes store delays and failed steps.
                         let since = stamped.map(|last| last.elapsed());
                         let closed = since.is_some_and(|since| since > deadline);
+                        if closed {
+                            failures.count(FailedStep::RenewLate);
+                        }
                         if closed && !late {
                             warn!(
                                 identity = elector.identity(),
@@ -679,9 +625,20 @@ fn run_loop(
                         late = closed;
                         stamped = Some(began);
                     }
+                    TickOutcome::Lost { term, .. } => {
+                        stamped = None;
+                        late = false;
+                        lead_left(store, *term);
+                    }
                     _ => {
                         stamped = None;
                         late = false;
+                        if held && !elector.is_holder() {
+                            let term = elector.fence().term();
+                            if term > 0 {
+                                lead_left(store, term);
+                            }
+                        }
                     }
                 }
                 // Loss to an empty holder can mean release or erasure.
@@ -721,13 +678,13 @@ fn run_loop(
                     &mut leading,
                 );
                 if let (Some(followed), TickOutcome::Acquired { term }) = (followed, &tick) {
-                    // If a higher term fits, leave before publishing so the standing never
-                    // names this take as leader. The next take must exceed the followed term.
-                    // At equality, pass no term because a holder told its own term stays.
+                    // If a higher term fits, leave before publishing so the standing never names
+                    // this take as leader; at equality pass no term, as a holder told its own term
+                    // stays.
                     let above = (followed > *term).then_some(followed);
                     // Even at equality, keep the lease with a closed fence if no successor fits.
                     let left = match term_said(Some(followed)) {
-                        Ok(()) => leaves(elector, above, &mut leading, &mut seen),
+                        Ok(()) => leaves(elector, store, above, &mut leading, &mut seen, failures),
                         Err(_) => None,
                     };
                     match left {
@@ -742,6 +699,11 @@ fn run_loop(
                 }
             }
             Err(error) => {
+                failures.count(if held {
+                    FailedStep::Renew
+                } else {
+                    FailedStep::Take
+                });
                 if !failing {
                     warn!(
                         identity = elector.identity(),
@@ -754,9 +716,6 @@ fn run_loop(
             }
         }
         standing.send_replace(seen.clone());
-        // After leaving on a word or log conflict, a lone replica drains queued words in order.
-        // Stop or disconnect ends the loop there. Otherwise step as soon as the queue is empty.
-        // Any take must exceed floors counted here. Later words wait until after that step.
         let mut next = if again {
             began
         } else if !ready && elector.is_alone() {
@@ -792,7 +751,9 @@ fn run_loop(
                         under,
                         "the leader that left named this replica its successor; its step follows at once"
                     );
-                    break false;
+                    named = true;
+                    next = began;
+                    continue;
                 }
                 Ok(Word::Named(false, under, take)) => {
                     elector.named_under(under, &take);
@@ -805,7 +766,8 @@ fn run_loop(
                     continue;
                 }
             };
-            let Some(left) = leaves(elector, above, &mut leading, &mut seen) else {
+            let Some(left) = leaves(elector, store, above, &mut leading, &mut seen, failures)
+            else {
                 continue;
             };
             if left.moved {
@@ -814,7 +776,6 @@ fn run_loop(
             if let Some(told) = told {
                 let _ = told.send(());
             }
-            // A leave on a shared lease keeps the scheduled step.
             if left.alone {
                 next = began;
             }
@@ -837,7 +798,6 @@ fn publish_end(
     standing.send_replace(seen);
 }
 
-/// Group consecutive steps that follow nobody by reason to avoid duplicate log messages.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Streak {
     #[default]
@@ -845,25 +805,24 @@ enum Streak {
     Gone,
     Waiting,
     Clock(u64),
-    /// A release this replica waits out longer for its sync.
     Unsynced,
 }
 
-/// Call [`MemoryStore::lead_taken`] before raising the term so any rows present at the first
-/// take must belong to earlier leaders. Raise the term before stamping the fence so the log
-/// rejects the old leader's snapshots and events. Let go of the engine's tickets before the
-/// rise too, so no ticket asked under the new term is let go; a decision of an older term
-/// files none after it.
-/// Return false if the log already followed this term or higher.
-pub(crate) fn taken(store: &MemoryStore, term: u64) -> bool {
-    store.lead_taken();
+/// Call [`MemoryStore::lead_taken`] and let go of the engine's tickets before raising the term, so
+/// no ticket asked under the new term is let go; raise the term before stamping the fence so the
+/// log rejects the old leader's snapshots and events. Returns false if the log already followed
+/// this term or higher.
+pub(crate) fn taken(store: &MemoryStore, term: u64, synced: bool) -> bool {
+    store.lead_taken(term, synced);
     store.with_snapshot(|world| world.front().lead_taken(term << LeaseId::MINTED_UNDER));
     store.set_term(term);
     store.followed().is_none()
 }
 
-/// Return the followed term if the take started no term in the log.
-/// After `Gone`, log the next holder followed even if it is the same one.
+fn lead_left(store: &MemoryStore, term: u64) {
+    store.with_snapshot(|world| world.front().lead_left(term));
+}
+
 fn report(
     elector: &Elector,
     tick: &TickOutcome,
@@ -958,9 +917,6 @@ fn report(
             debug!(identity = elector.identity(), ?tick, "election step");
         }
     }
-    // A take with no known holder to wait out may need one renew deadline from the
-    // write's return. Even without that wait, a slow step can leave the fence closed
-    // until a renewal lands within the deadline.
     match tick {
         // Renewals cannot open a lead for a term the log did not start.
         TickOutcome::Acquired { .. } if followed.is_some() => {}
@@ -1001,24 +957,26 @@ fn report(
 #[derive(Clone, Copy)]
 struct Left {
     moved: bool,
-    /// Whether this replica left a lease that no other candidate can take.
     alone: bool,
 }
 
-/// A leave closes the fence, so report the next opening as a new lead. A higher term
-/// invalidates the observed holder even without a leave (see [`ElectionObservation::holder`]).
 fn leaves(
     elector: &mut Elector,
+    store: &MemoryStore,
     above: Option<u64>,
     leading: &mut bool,
     seen: &mut ElectionObservation,
+    failures: &StepFailures,
 ) -> Option<Left> {
-    let left = step_down(elector, above)?;
-    if left {
+    let was_holder = elector.is_holder();
+    let left = step_down(elector, above, failures)?;
+    let lost = was_holder && !elector.is_holder();
+    if left || lost {
         *leading = false;
+        lead_left(store, elector.fence().term());
     }
     let highest = elector.highest_term();
-    let moved = left || highest > seen.term;
+    let moved = left || lost || highest > seen.term;
     if moved {
         seen.holder.clear();
         seen.term = seen.term.max(highest);
@@ -1033,13 +991,9 @@ fn holds_under(elector: &Elector, under: u64) -> bool {
     elector.is_holder() && elector.fence().term() == under
 }
 
-/// [`Elector::step_down`] counts valid terms. A term with no successor yields `None` uncounted.
-/// A holder tries to release at its highest term if `above` exceeds its term or is absent.
-/// `Some(false)` means no leave. `Some(true)` includes a holder's failed release.
-/// On leaving a shared lease, defer takes for one lease duration and retry failed releases each
-/// step in place of renewal. A lone controller skips the hold but waits out the next term's second.
-fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
-    // Judged by the word alone: a release can also fail on a stored term.
+/// `Some(false)` means no leave; `Some(true)` includes a holder's failed release. A term with no
+/// successor yields `None` uncounted.
+fn step_down(elector: &mut Elector, above: Option<u64>, failures: &StepFailures) -> Option<bool> {
     if let Err(error) = term_said(above) {
         warn!(
             identity = elector.identity(),
@@ -1068,6 +1022,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
         }
         Ok(false) => Some(false),
         Err(error) if elector.is_holder() => {
+            failures.count(FailedStep::Renew);
             warn!(
                 identity = elector.identity(),
                 above,
@@ -1077,6 +1032,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
             Some(true)
         }
         Err(error) => {
+            failures.count(FailedStep::Take);
             warn!(
                 identity = elector.identity(),
                 above,
@@ -1088,10 +1044,7 @@ fn step_down(elector: &mut Elector, above: Option<u64>) -> Option<bool> {
     }
 }
 
-/// Try release immediately on shutdown. Space attempt starts at least one renew period apart,
-/// with no extra delay if an attempt took that long. The fence stays closed even on failure.
-/// A release can allow an immediate take but must pass on any wait the take still owed.
-fn give_up(elector: &mut Elector) {
+fn give_up(elector: &mut Elector, failures: &StepFailures) {
     let period = elector.settings().renew_period;
     // The lease may have moved since the last step. A previous release may also have
     // landed despite a lost reply, allowing another candidate to take the lease.
@@ -1113,6 +1066,7 @@ fn give_up(elector: &mut Elector) {
                 return;
             }
             Err(error) => {
+                failures.count(FailedStep::Renew);
                 warn!(identity = elector.identity(), attempt, %error, "the release failed");
             }
         }

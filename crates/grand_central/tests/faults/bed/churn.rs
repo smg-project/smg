@@ -1,5 +1,3 @@
-//! Receipts and membership changes for the worker churn cases.
-
 use std::{
     collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr, TcpListener},
@@ -47,7 +45,6 @@ fn free_port() -> Result<u16, String> {
         .map_err(|error| format!("a free port: {error}"))
 }
 
-/// An HTTP worker that holds each request for a fixed time.
 struct MockWorker {
     addr: SocketAddr,
     admin: SocketAddr,
@@ -57,8 +54,6 @@ struct MockWorker {
 }
 
 impl MockWorker {
-    /// Returns once the worker's own admin API names its port, which it does
-    /// only once bound: a process on a taken port is not taken for it.
     async fn start(hold: Duration, log: &Path) -> Result<Self, String> {
         on_free_ports(|| async {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?));
@@ -282,8 +277,6 @@ impl History {
         Ok(last)
     }
 
-    // The controller limit holds from the first request to the last answer.
-    // Only the overload before we pause replies can prove the load filled a worker.
     pub fn peaks(&self, local: &HashSet<usize>) -> Result<(usize, usize), String> {
         self.pending()?;
         let mut held = HashSet::new();
@@ -348,8 +341,7 @@ impl History {
     }
 }
 
-// A cancelled handler leaves through Drop too. Its receipt must stop counting
-// toward /v1/loads even if no gateway is left to read the error.
+// A cancelled handler leaves through Drop too; its receipt must stop counting toward /v1/loads.
 struct Forward<'a> {
     history: &'a Mutex<History>,
     id: usize,
@@ -383,8 +375,6 @@ impl Drop for Forward<'_> {
     }
 }
 
-/// The mock records arrivals only. Its registered endpoint counts a request
-/// until it releases the mock's answer to the gateway.
 pub struct CountedWorker {
     worker: MockWorker,
     address: SocketAddr,
@@ -799,7 +789,6 @@ impl Gateway {
                         return false;
                     };
                     if decision_not_kept(status, &page) {
-                        // The gateway's 404 ends with the name it states to the leader.
                         name = page["error"]
                             .as_str()
                             .and_then(|s| s.rsplit_once("gateway_id ").map(|(_, name)| name))
@@ -837,7 +826,6 @@ impl Controllers {
         Ok((id, started))
     }
 
-    /// The requests the leader's `admission` holds now, which must be some.
     pub async fn holding(&self, admission: &str) -> Result<u32, String> {
         let (status, page) = http_get(self.leader().admin, "/metrics").await?;
         if status != 200 {
@@ -941,7 +929,6 @@ impl Controllers {
         step.request(&row)
     }
 
-    /// Waits until the replica that leads no longer holds `worker`.
     async fn gone(&self, worker: u64) -> Result<(), String> {
         let started = Instant::now();
         while rows_at(self.leader())

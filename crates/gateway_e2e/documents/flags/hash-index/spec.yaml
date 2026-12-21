@@ -3,7 +3,7 @@ generation: 1
 view:
   headers: []
   boundaries: [512, 2048]
-  max_block_hashes: 256
+  max_block_hashes: 4096
 index:
   "*": { kind: hash, ttl_s: 90, max_size: 67108864, sweep_s: 120 }
 profiles:
@@ -18,6 +18,13 @@ profiles:
       - kv-pressure
       - least-load
     pick: { best: { sample: 16 } }
+admissions:
+  worker_load_single:
+    load_limits:
+      single:
+        - { limit: 8.0, metrics: [{ name: load.queued }], reopen_at_percent: 100.0 }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }], reopen_at_percent: 100.0 }
 bindings:
   - match: { model: "*" }
     profile: cache_aware
+    admission: worker_load_single

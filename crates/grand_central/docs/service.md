@@ -43,7 +43,7 @@ Then use the service:
 
 - A registration's `spec.health_policy` sets its probes, and one left unset takes the controller's defaults: see [Probes](worker-rows.md#probes).
 
-- Under the default policy a registered worker is ready about a minute after it registers: its first probe runs at once and its second 60 s later.
+- A registered worker whose checks are on is probed at once and is ready as soon as that first check passes, whatever its `success_threshold`.
   One whose checks are off (`disabled`) is ready at its registration.
 
 - Use `Session` and `Decide` on the gateway listener to ask for a worker.
@@ -575,7 +575,6 @@ A gateway you host can call the standalone service.
 Use the generated client or the crate's `service::client::Client` or `service::client::blocking::Client`.
 The crate's clients need the `follower` feature.
 It builds the protocol and the clients, and no part of the controller.
-The `client` feature turns on `follower` and `controller` together.
 
 **The stock gateway.**
 
@@ -596,12 +595,14 @@ The `client` feature turns on `follower` and `controller` together.
 
 - It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
 
-- So it hashes a prompt by the spec's `view.block_size`, or by 16 tokens where the spec states none.
-  Set that field to the size of your workers' cache blocks.
-  With another size no block of a prompt matches the service's index of cache events, for any stage.
+- When `view.block_size` is unset, it hashes by the model's size as the service told it last, or by 16 tokens where the service told none.
+  An explicit `view.block_size` still wins.
 
-- The service's leader writes one warning for each model whose block size of record is not the spec's, with both sizes.
-  It writes one more where either size moves, and none under a spec that reads no block of a prompt.
+- The service tells the sizes in `Welcome.hashing`, and again within a tenth of the grace period of a size it learns, corrects or drops.
+  A gateway of an earlier release reads neither, and hashes by `view.block_size` or by 16 tokens.
+
+- When `view.block_size` is set explicitly, the service's leader warns once per model whose block size of record differs, naming both sizes.
+  It warns again when either size moves, and not when `view.block_size` is unset or the spec reads no block.
 
 - A model's size of record is the widest that its workers' stored blocks stated.
   It is dropped when the model's last cache-event stream at the service ends.
@@ -900,7 +901,7 @@ The `client` feature turns on `follower` and `controller` together.
 - It dials and asks `Leader`, opens a session and sends one decision at a time.
 
 - It reads the session's frames at each report: a pushed spec leaves the stream's window then.
-  Its `Hello` says no `reads_counts`, so a controller sends it no count frame.
+  Its `Hello` says no `reads_counts`, so a controller sends it no count frame and no `HashingPush`.
   A client that reports nothing reads none.
   A gateway that stays holds a `Link`, which reads every frame.
 
@@ -971,8 +972,11 @@ The call takes no principal.
 
 - Start with `Hello` naming the caller and a protocol range containing 2 or 3.
 
-- `Welcome` returns identity, limits and the spec generation in force, 0 where the controller runs none.
-  It leaves needs and hashing unset.
+- `Welcome` returns identity, limits, the spec generation in force (0 where the controller runs none) and each model's block size of record in `hashing`.
+  It leaves `needs` unset.
+
+- A size of record that moves behind the `Welcome` is told again in a `HashingPush` (`ControllerFrame.hashing`), the list whole, within a tenth of the grace period.
+  It goes to a session whose `Hello` sets `reads_counts`, and a reader that knows no such frame reads past it.
 
 - A new session replaces the earlier one for that gateway.
   Hello can restore vetoes.
@@ -1155,11 +1159,11 @@ The controller also records it on the served worker's circuit breaker, under a l
 - The side must be live when the frame arrives.
   A second completion of a side records nothing, and neither does one behind its release.
 
-- Five failures in a row open the breaker for 30 seconds.
-  Each must come within 60 seconds of the one before, and any gateway's success starts the count again.
+- Ten failures in a row open the breaker for 60 seconds.
+  Each must come within 120 seconds of the one before, and any gateway's success starts the count again.
 
-- After the 30 seconds every request passes.
-  Two successes in a row close the breaker, and one failure opens it again.
+- After the 60 seconds every request passes.
+  Three successes in a row close the breaker, and one failure opens it again.
 
 - A failure is a status the worker's rule retries: 408, 500, 502, 503 or 504 by default.
   A 429 records nothing.
@@ -1176,7 +1180,7 @@ The controller also records it on the served worker's circuit breaker, under a l
   A frame that fails either records nothing and is not refused.
   The encode side records nothing, as under a lease.
 
-- One session's failed ends under own ids are recorded one short of what opens the worker's breaker: four in a row under the default of five.
+- One session's failed ends under own ids are recorded one short of what opens the worker's breaker: nine in a row under the default of ten.
   Its next is recorded nowhere, until its own good end for that worker starts the count again.
 
 - So one session's own ends alone open no breaker.
@@ -1185,7 +1189,7 @@ The controller also records it on the served worker's circuit breaker, under a l
   A frame sent twice is counted twice, inside the bound.
 
 - The count is of what the session recorded.
-  A good end under a lease does not start it again, and it keeps no 60-second window.
+  A good end under a lease does not start it again, and it keeps no 120-second window.
   Both err to recording less.
 
 - An end under an own id moves no breaker that is not closed.
@@ -1207,8 +1211,9 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - An open breaker holds a worker back only under a filter that reads it, such as `healthy`.
 
-- A standby's breakers start closed when it takes the lead.
-  A worker the old leader held back is tried again, and five failed ends in a row hold it back again.
+- A standby that has not led before takes the lead with its breakers closed.
+  A worker the old leader held back is tried again, and ten failed ends in a row hold it back again.
+  A standby that led before keeps its own breakers.
 
 - A leader doubts a worker by the worker crate's liveness check, on the worker's own object, and every decision reads it.
   A replica runs that check while it leads, so a new leader doubts a worker again once its own check sees it.
@@ -1222,8 +1227,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - The service refuses `with_needs`.
 
-- A replica whose first take of the lead finds no row in its store leads an unproven worker list.
-  A controller that starts again is one, and so is a standby that followed no row.
+- A replica whose first take finds no row leads an unproven worker list.
+  An unsynced standby does too, even over rows it already holds.
   Its registrations are still to come, and a row may wait for its probes.
 
 - That leader holds a watch that resumes from a position of another run, one its log never held.
@@ -1251,8 +1256,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 
 - A watch that asks for a snapshot is never held: it gets the list as it stands, proven or not.
 
-- A replica whose first take of the lead is over a row leads a proven list and holds no watch.
-  A standby that holds its leader's rows is one, and it tells a row that still waits for its probes as pending.
+- A synced standby that takes the lead over a row leads a proven list and holds no watch.
+  It tells a row that still waits for its probes as pending.
 
 - A leader that gives its lead up and takes it again keeps what its first take found.
   A gateway's term floor above the leader's term makes a leader do so.

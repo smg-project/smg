@@ -1,30 +1,79 @@
-//! A sample is outstanding spending on the decision clock. Reporting totals stay local.
-
-use std::mem;
-
 use super::{
-    Amount, Counter, Counters, Limit, RateLimitBy, Relaxed, Slot, Tenants, SHARDS, TENANTS,
+    tenants::SHARDS, Amount, Budget, Counter, Counters, Limit, RateLimitBy, Slot, TENANTS,
 };
 
+fn amount_bits(amount: &Amount) -> [u64; 4] {
+    [
+        amount.whole.get().to_bits(),
+        amount.bucket.get().to_bits(),
+        amount.a_micro.get().to_bits(),
+        amount.stated.to_bits(),
+    ]
+}
+
+fn same_budget(left: &Budget, right: &Budget) -> bool {
+    left.0
+        .iter()
+        .zip(&right.0)
+        .all(|(left, right)| amount_bits(left) == amount_bits(right))
+}
+
+fn hash_budget(hash: &mut blake3::Hasher, budget: &Budget) {
+    for amount in &budget.0 {
+        for bits in amount_bits(amount) {
+            hash.update(&bits.to_be_bytes());
+        }
+    }
+}
+
+fn row_refilled_to(budget: &Budget, old: &[f64], elapsed: u64, new: &[f64], rounding: f64) -> bool {
+    let rates = budget
+        .0
+        .iter()
+        .filter(|amount| amount.stated.is_finite())
+        .map(|amount| elapsed as f64 * amount.a_micro.get());
+    old.iter().zip(rates).zip(new).all(|((&was, paid), &now)| {
+        let expected = (was - paid).max(0.0);
+        expected == now
+            || (expected > 0.0 && now > 0.0 && (expected - now).abs() <= (was * rounding).min(0.5))
+    })
+}
+
 impl Limit {
-    /// What every build agrees on about the budget: each field of its amounts, not the document.
+    /// What every build agrees on about the budget: each field of its amounts, and of each named
+    /// tenant's that differs, not the document. Cached on `Named`: only a limit that does not follow
+    /// has a digest, and its budgets never move.
     pub(crate) fn fixed_budget_digest(&self) -> Option<String> {
         if self.follows() {
             return None;
         }
-        let mut hash = blake3::Hasher::new();
-        for Amount {
-            whole,
-            bucket,
-            a_micro,
-            stated,
-        } in &self.budget.0
-        {
-            for value in [whole.get(), bucket.get(), a_micro.get(), *stated] {
-                hash.update(&value.to_be_bytes());
+        let digest = || {
+            let mut hash = blake3::Hasher::new();
+            hash_budget(&mut hash, &self.budget);
+            if let Some(named) = &self.named {
+                let mut entries: Vec<_> = named
+                    .slots
+                    .iter()
+                    .copied()
+                    .filter(|&(tenant, _)| tenant != 0)
+                    .collect();
+                entries.sort_unstable_by_key(|&(tenant, _)| tenant);
+                for (tenant, place) in entries {
+                    let Some(budget) = named.budgets.get(place) else {
+                        continue;
+                    };
+                    if !same_budget(budget, &self.budget) {
+                        hash.update(&tenant.to_be_bytes());
+                        hash_budget(&mut hash, budget);
+                    }
+                }
             }
-        }
-        Some(format!("blake3:{}", hash.finalize()))
+            format!("blake3:{}", hash.finalize())
+        };
+        Some(match &self.named {
+            Some(named) => named.digest.get_or_init(digest).clone(),
+            None => digest(),
+        })
     }
 
     pub(crate) fn amount_mask(&self) -> u32 {
@@ -44,11 +93,12 @@ impl Limit {
 
     fn pack<const N: usize>(
         &self,
+        budget: &Budget,
         mut counter: Counter<N>,
         now: u64,
         spent: &mut Vec<f64>,
     ) -> bool {
-        counter.refill(&self.budget, now);
+        counter.refill(budget, now);
         let values = counter
             .spent
             .into_iter()
@@ -61,7 +111,13 @@ impl Limit {
         true
     }
 
-    fn unpack<const N: usize>(&self, values: &[f64], age: u64, now: u64) -> Counter<N> {
+    fn unpack<const N: usize>(
+        &self,
+        budget: &Budget,
+        values: &[f64],
+        age: u64,
+        now: u64,
+    ) -> Counter<N> {
         let mut counter = Counter::<N>::default();
         let mut values = values.iter();
         for (place, set) in counter.spent.iter_mut().zip(self.budget.states()) {
@@ -69,40 +125,40 @@ impl Limit {
                 *place = values.next().copied().unwrap_or_default();
             }
         }
-        counter.refill(&self.budget, age);
+        counter.refill(budget, age);
         counter.refilled_at = now;
         counter
     }
 
-    pub(crate) fn refilled_to(&self, old: &[f64], elapsed: u64, new: &[f64]) -> bool {
-        let rates = self
-            .budget
-            .0
-            .iter()
-            .filter(|amount| amount.stated.is_finite());
-        let refill = rates.map(|amount| elapsed as f64 * amount.a_micro.get());
+    pub(crate) fn refilled_to(&self, keys: &[u64], old: &[f64], elapsed: u64, new: &[f64]) -> bool {
+        let width = self.amount_mask().count_ones() as usize;
+        if width == 0 || old.len() != new.len() {
+            return false;
+        }
         // Refusals can round once per microsecond. A whole request or token must still count.
         let rounding = (elapsed as f64 + 4.0) * f64::EPSILON;
-        old.len() == new.len()
-            && old
-                .iter()
-                .zip(refill.cycle())
-                .zip(new)
-                .all(|((&was, paid), &now)| {
-                    let expected = (was - paid).max(0.0);
-                    expected == now
-                        || (expected > 0.0
-                            && now > 0.0
-                            && (expected - now).abs() <= (was * rounding).min(0.5))
-                })
+        match self.by {
+            RateLimitBy::Admission => {
+                keys.is_empty()
+                    && old.len() == width
+                    && row_refilled_to(&self.budget, old, elapsed, new, rounding)
+            }
+            RateLimitBy::Tenant => {
+                keys.len().checked_mul(width) == Some(old.len())
+                    && keys
+                        .iter()
+                        .copied()
+                        .zip(old.chunks_exact(width).zip(new.chunks_exact(width)))
+                        .all(|(key, (old, new))| {
+                            row_refilled_to(self.budget_of(key), old, elapsed, new, rounding)
+                        })
+            }
+        }
     }
 }
 
-/// Read each shard separately. A sweep and new charges can cross a scan.
-/// Every counter is projected to one instant, last: `now`, or the latest
-/// refill the scan found where a charge refilled a counter after `now`. A
-/// counter dated earlier than its own refill would be paid that interval
-/// twice by the copy's age.
+/// Every counter is projected to one instant: `now`, or the latest refill the scan found after
+/// `now`; a counter dated before its own refill would be paid that interval twice.
 pub(crate) fn sample(limit: &Limit, now: u64) -> Option<(Vec<u64>, Vec<f64>, u32, u64)> {
     match &limit.state().counters {
         Slot::Plain(counters) => sample_from(counters, limit, now),
@@ -120,31 +176,19 @@ fn sample_from<const N: usize>(
         Counters::Admission(whole) => {
             let counter = whole.lock().0;
             let at = now.max(counter.refilled_at);
-            limit.pack(counter, at, &mut spent);
+            limit.pack(&limit.budget, counter, at, &mut spent);
             return Some((Vec::new(), spent, 0, at));
         }
         Counters::Tenants(tenants) => tenants,
     };
-    let mut rows = Vec::with_capacity(tenants.held.load(Relaxed));
-    let mut blocked = 0;
-    for (index, shard) in tenants.shards.iter().enumerate() {
-        let shard = shard.0.lock();
-        if shard.past_bound != 0 || shard.inherited {
-            blocked |= 1 << index;
-        }
-        if rows.len() + shard.counters.len() > TENANTS {
-            return None;
-        }
-        rows.extend(shard.counters.iter().map(|(&key, &counter)| (key, counter)));
-    }
-    rows.sort_unstable_by_key(|&(key, _)| key);
+    let (rows, blocked) = tenants.rows()?;
     let at = rows
         .iter()
         .fold(now, |at, (_, counter)| at.max(counter.refilled_at));
     let mut keys = Vec::with_capacity(rows.len());
     spent.reserve(rows.len() * limit.amount_mask().count_ones() as usize);
     for (key, counter) in rows {
-        if limit.pack(counter, at, &mut spent) {
+        if limit.pack(limit.budget_of(key), counter, at, &mut spent) {
             keys.push(key);
         }
     }
@@ -162,21 +206,26 @@ struct Rows<'a> {
 
 impl Rows<'_> {
     fn prepare<const N: usize>(&self, limit: &Limit) -> Option<Counters<N>> {
-        let row = |values: &[f64]| limit.unpack(values, self.age, self.now);
         let mut prepared = Counters::new(limit.by());
         match &mut prepared {
-            Counters::Admission(whole) => whole.get_mut().0 = row(self.spent),
+            Counters::Admission(whole) => {
+                whole.get_mut().0 = limit.unpack(&limit.budget, self.spent, self.age, self.now);
+            }
             Counters::Tenants(tenants) => {
-                for (&key, amounts) in self.keys.iter().zip(self.spent.chunks_exact(self.width)) {
-                    let shard = tenants.shards[Tenants::<N>::index(key)].0.get_mut();
-                    if shard.counters.insert(key, row(amounts)).is_some() {
-                        return None;
-                    }
+                let rows = self
+                    .keys
+                    .iter()
+                    .copied()
+                    .zip(self.spent.chunks_exact(self.width))
+                    .map(|(key, values)| {
+                        (
+                            key,
+                            limit.unpack(limit.budget_of(key), values, self.age, self.now),
+                        )
+                    });
+                if !tenants.fill(rows, self.refund_mask) {
+                    return None;
                 }
-                for (index, shard) in tenants.shards.iter_mut().enumerate() {
-                    shard.0.get_mut().inherited = self.refund_mask & (1 << index) != 0;
-                }
-                *tenants.held.get_mut() = self.keys.len();
             }
         }
         Some(prepared)
@@ -250,15 +299,7 @@ impl Replacement {
             (Counters::Admission(whole), Counters::Admission(new)) => {
                 whole.lock().0 = new.get_mut().0;
             }
-            (Counters::Tenants(tenants), Counters::Tenants(new)) => {
-                let mut locked = tenants.shards.each_ref().map(|shard| shard.0.lock());
-                for (held, next) in locked.iter_mut().zip(&mut new.shards) {
-                    let next = next.0.get_mut();
-                    mem::swap(&mut held.counters, &mut next.counters);
-                    held.inherited = next.inherited;
-                }
-                tenants.held.store(*new.held.get_mut(), Relaxed);
-            }
+            (Counters::Tenants(tenants), Counters::Tenants(new)) => tenants.take_over(new),
             _ => return false,
         }
         true
