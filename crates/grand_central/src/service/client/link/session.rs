@@ -63,17 +63,15 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
-type Pushed = Option<(u64, Arc<SpecPush>)>;
-
 #[derive(Debug)]
 pub(super) struct Shared {
     state: Mutex<State>,
     dialing: AsyncMutex<()>,
-    spec: Option<watch::Sender<Pushed>>,
+    spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
     // The count of gateways a frame of the controller stated last (`ControllerFrame.gateways`):
     // 0 until one states a count, and 1 where no controller is to state one. Written under
     // the state's lock (`Self::count`).
-    gateways: Option<watch::Sender<u32>>,
+    gateways: watch::Sender<u32>,
     hashing: Arc<ToldBlockSizes>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
@@ -228,8 +226,8 @@ impl Shared {
                 roomless: BTreeSet::new(),
             }),
             dialing: AsyncMutex::new(()),
-            spec: Some(watch::Sender::new(None)),
-            gateways: Some(watch::Sender::new(0)),
+            spec: watch::Sender::new(None),
+            gateways: watch::Sender::new(0),
             hashing: Arc::default(),
             says_breaker: AtomicBool::new(false),
             keys: Mutex::default(),
@@ -257,16 +255,12 @@ impl Shared {
         self.dialing.lock().await
     }
 
-    pub(super) fn spec_pushes(&self) -> watch::Receiver<Pushed> {
-        self.spec
-            .as_ref()
-            .map_or_else(|| watch::channel(None).1, watch::Sender::subscribe)
+    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<(u64, Arc<SpecPush>)>> {
+        self.spec.subscribe()
     }
 
     pub(super) fn gateways(&self) -> watch::Receiver<u32> {
-        self.gateways
-            .as_ref()
-            .map_or_else(|| watch::channel(0).1, watch::Sender::subscribe)
+        self.gateways.subscribe()
     }
 
     #[inline]
@@ -284,23 +278,18 @@ impl Shared {
     /// the frame's term at or above the floor: counts are kept in frame order, none of a session
     /// let go. [`Self::welcomed`] and [`Self::alone`] keep 1 where no controller is to state one.
     fn count(&self, gateways: Option<u32>) -> bool {
-        let Some(sender) = &self.gateways else {
-            return false;
-        };
         gateways
             .filter(|&gateways| gateways != 0)
             .is_some_and(|gateways| {
-                sender.send_if_modified(|last| mem::replace(last, gateways) != gateways)
+                self.gateways
+                    .send_if_modified(|last| mem::replace(last, gateways) != gateways)
             })
     }
 
     fn alone(&self, welcome: &Arc<Welcome>) {
         let state = self.state.lock();
         // Read in a statement of its own: the count's writer takes the lock that this read holds.
-        let none = self
-            .gateways
-            .as_ref()
-            .is_some_and(|gateways| *gateways.borrow() == 0);
+        let none = *self.gateways.borrow() == 0;
         let alone = none && Arc::ptr_eq(&state.welcome, welcome) && self.count(Some(1));
         drop(state);
         if alone {
@@ -314,11 +303,7 @@ impl Shared {
 
     fn awaits_alone(&self, welcome: &Arc<Welcome>) -> bool {
         let state = self.state.lock();
-        Arc::ptr_eq(&state.welcome, welcome)
-            && self
-                .gateways
-                .as_ref()
-                .is_some_and(|gateways| *gateways.borrow() == 0)
+        Arc::ptr_eq(&state.welcome, welcome) && *self.gateways.borrow() == 0
     }
 
     async fn sleep_alone(shared: Weak<Self>, welcome: Arc<Welcome>) {
@@ -1066,10 +1051,7 @@ impl Shared {
                 Self::end(state, session, Error::NotLeader(not_leader.leader_address));
             }
             Some(controller_frame::Frame::Spec(push)) => {
-                let before = self
-                    .spec
-                    .as_ref()
-                    .and_then(|spec| spec.send_replace(Some((session, Arc::new(push)))));
+                let before = self.spec.send_replace(Some((session, Arc::new(push))));
                 drop(state);
                 drop(before);
             }
@@ -1279,8 +1261,8 @@ impl Drop for Shared {
         let state = self.state.get_mut();
         let open = state.open.take();
         let seated = state.seated.take();
-        let spec = self.spec.take();
-        let gateways = self.gateways.take();
+        let spec = mem::replace(&mut self.spec, watch::Sender::new(None));
+        let gateways = mem::replace(&mut self.gateways, watch::Sender::new(0));
         let mut first = None;
         if let Some(open) = open {
             catching(&mut first, move || open.drop_contained());

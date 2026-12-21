@@ -469,8 +469,8 @@ async fn reader_clean_eof_final_shared_drop_isolates_panicking_spec_and_gateways
     assert_eq!(poll(next_spec.as_mut()), Poll::Ready(None));
     assert!(matches!(poll(next_gateways.as_mut()), Poll::Ready(Err(_))));
 
-    drop((decide, reports, requests));
     within(decide_reader)
         .await
         .expect("sibling decide reader must exit cleanly");
+    drop((decide, reports, requests));
 }
