@@ -591,29 +591,27 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         let mut grids = Vec::with_capacity(images.len() * 3);
         let mut rows = Vec::with_capacity(images.len());
         let mut written = 0;
-        let shared = if do_resize && images.len() > 1 {
-            let (w0, h0) = (images[0].width(), images[0].height());
-            let same_size = images
-                .iter()
-                .filter(|img| img.width() == w0 && img.height() == h0)
-                .count();
-            ClipBicubic::torch_aa_lanczos(
-                same_size,
-                (w0, h0),
-                (plans[0].width as u32, plans[0].height as u32),
-            )
-        } else {
-            None
-        };
+        let mut shared: Option<ClipBicubic> = None;
         let mut reuse_buf: Vec<u8> = Vec::new();
-        for (image, plan) in images.iter().zip(&plans) {
+        let mut resize_scratch = ClipResizeScratch::default();
+        for (idx, (image, plan)) in images.iter().zip(&plans).enumerate() {
             let (width, height, data) = pil_rgb_bytes(image);
+            let source = (width as u32, height as u32);
+            let target = (plan.width as u32, plan.height as u32);
+            let next_same = images
+                .get(idx + 1)
+                .is_some_and(|next| (next.width(), next.height()) == source);
+            if shared.as_ref().is_some_and(|k| !k.takes_to(source, target)) {
+                shared = None;
+                resize_scratch.drop_slots_from(0);
+                reuse_buf = Vec::new();
+            }
+            if do_resize && shared.is_none() && next_same {
+                shared = ClipBicubic::torch_aa_lanczos(2, source, target);
+            }
             let item_rows = plan.grid_h * plan.grid_w;
             let dst = &mut out[written * features..][..item_rows * features];
-            let reused = match shared
-                .as_ref()
-                .filter(|k| k.takes(width as u32, height as u32))
-            {
+            let reused = match shared.as_ref() {
                 Some(kernels) => {
                     let frame_bytes = frame_byte_len(*plan)?;
                     if reuse_buf.len() != frame_bytes {
@@ -623,13 +621,23 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
                             .map_err(refused_frame)?;
                         reuse_buf.resize(frame_bytes, 0);
                     }
-                    kernels.resize_into(width as u32, height as u32, &data, &mut reuse_buf)
+                    resize_scratch.resize_into(kernels, source.0, source.1, &data, &mut reuse_buf)
                 }
                 None => false,
             };
             if reused {
                 patchify_group(&[&reuse_buf], *plan, settings, dst);
+                if !next_same {
+                    shared = None;
+                    resize_scratch.drop_slots_from(0);
+                    reuse_buf = Vec::new();
+                }
             } else {
+                if shared.is_some() {
+                    shared = None;
+                    resize_scratch.drop_slots_from(0);
+                    reuse_buf = Vec::new();
+                }
                 let frame = resized_frame(data, width, height, *plan, do_resize)?;
                 patchify_group(&[&frame.data], *plan, settings, dst);
             }
@@ -1535,14 +1543,15 @@ mod tests {
         };
         let src = pattern_rgb(64, 48, 9);
         let expected = resize_lanczos_torch_aa_rgb_bytes(&src, 64, 48, 28, 28).unwrap();
+        let mut scratch = ClipResizeScratch::default();
         let mut out = vec![0xA5u8; expected.len()];
-        assert!(kernels.resize_into(64, 48, &src, &mut out));
+        assert!(scratch.resize_into(&kernels, 64, 48, &src, &mut out));
         assert_eq!(out, expected);
 
         let mut untouched = vec![0x5Au8; expected.len()];
-        assert!(!kernels.resize_into(32, 48, &src, &mut untouched));
-        assert!(!kernels.resize_into(64, 48, &src[..src.len() - 3], &mut untouched));
-        assert!(!kernels.resize_into(64, 48, &src, &mut untouched[..expected.len() - 1]));
+        assert!(!scratch.resize_into(&kernels, 32, 48, &src, &mut untouched));
+        assert!(!scratch.resize_into(&kernels, 64, 48, &src[..src.len() - 3], &mut untouched));
+        assert!(!scratch.resize_into(&kernels, 64, 48, &src, &mut untouched[..expected.len() - 1]));
         assert!(untouched.iter().all(|&b| b == 0x5A));
     }
 
@@ -1592,10 +1601,11 @@ mod tests {
     }
     #[test]
     fn transposed_source_and_target_pairs_match_one_off_lanczos() {
+        let mut scratch = ClipResizeScratch::default();
         if let Some(kernels) = ClipBicubic::torch_aa_lanczos(2, (64, 32), (28, 28)) {
             let src_t = pattern_rgb(32, 64, 17);
             let mut out = vec![0x5Au8; 28 * 28 * 3];
-            assert!(!kernels.resize_into(32, 64, &src_t, &mut out));
+            assert!(!scratch.resize_into(&kernels, 32, 64, &src_t, &mut out));
             assert!(out.iter().all(|&b| b == 0x5A));
         }
 
@@ -1608,8 +1618,8 @@ mod tests {
             let want_tall = resize_lanczos_torch_aa_rgb_bytes(&src, 64, 48, 14, 28).unwrap();
             let (mut got_wide, mut got_tall) =
                 (vec![0xA5u8; want_wide.len()], vec![0xA5u8; want_tall.len()]);
-            assert!(k_wide.resize_into(64, 48, &src, &mut got_wide));
-            assert!(k_tall.resize_into(64, 48, &src, &mut got_tall));
+            assert!(scratch.resize_into(&k_wide, 64, 48, &src, &mut got_wide));
+            assert!(scratch.resize_into(&k_tall, 64, 48, &src, &mut got_tall));
             assert_eq!(got_wide, want_wide);
             assert_eq!(got_tall, want_tall);
             assert_ne!(got_wide, got_tall);

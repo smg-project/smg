@@ -6401,20 +6401,6 @@ impl ClipBicubic {
         (self.takes(width, height) && data_len == expected_in).then_some(expected_out)
     }
 
-    /// Resizes `data` (`width` x `height` RGB) directly into `out` (`target` RGB
-    /// bytes, overwritten whole), returning `false` on a size or length mismatch.
-    pub(crate) fn resize_into(&self, width: u32, height: u32, data: &[u8], out: &mut [u8]) -> bool {
-        let Some(expected_out) = self.checked_lens(width, height, data.len()) else {
-            return false;
-        };
-        if out.len() != expected_out {
-            return false;
-        }
-        self.kernels
-            .resample_into::<3>(data, self.source, self.target, Buffers::Fresh, out);
-        true
-    }
-
     pub(crate) fn resize(&self, width: u32, height: u32, data: &[u8]) -> Option<Vec<u8>> {
         let ((in_w, in_h), (out_w, out_h)) = (self.source, self.target);
         let expected = in_w.saturating_mul(in_h).saturating_mul(3);
