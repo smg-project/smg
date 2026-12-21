@@ -12,10 +12,11 @@ use super::{
     common::{
         default_true, deserialize_null_as_empty_vec, deserialize_null_as_false,
         deserialize_null_as_true, empty_tool_name, invalid, invalid_at, is_false, is_true,
-        json_type_name, on_field, validate_json_schema_shape, validate_logit_bias, validate_stop,
-        CachePartition, ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse,
-        FunctionChoice, GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool,
-        ToolCall, ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
+        json_type_name, on_field, push_custom_error, push_range_error, schema_validation_error,
+        validate_json_schema_shape, validate_logit_bias, validate_stop, CachePartition,
+        ChatLogProbs, ContentPart, Function, FunctionCall, FunctionCallResponse, FunctionChoice,
+        GenerationRequest, ResponseFormat, StreamOptions, StringOrArray, Tool, ToolCall,
+        ToolCallDelta, ToolChoice, ToolChoiceValue, ToolReference, Usage,
     },
     sampling_params::{validate_top_k_value, validate_top_p_value},
 };
@@ -436,6 +437,29 @@ pub enum MessageContent {
     Parts(Vec<ContentPart>),
 }
 
+#[cold]
+#[inline(never)]
+fn duplicate_field_reason_at<E: de::Error>(index: usize, error: E) -> E {
+    let reason = error.to_string();
+    if reason.starts_with("duplicate field `") {
+        de::Error::custom(format!("{reason}, in `content[{index}]`"))
+    } else {
+        error
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn part_error_at<E: de::Error>(index: usize, error: &serde_json::Error) -> E {
+    de::Error::custom(part_reason_at(index, error))
+}
+
+#[cold]
+#[inline(never)]
+fn non_object_part<E: de::Error>(index: usize, value: Value) -> Result<ContentPart, E> {
+    serde_json::from_value(value).map_err(|error| part_error_at(index, &error))
+}
+
 /// A string is the text, a list is the parts. A part's refusal is kept as
 /// the refusal, under the part's place in the list (`content[1]`): a derived
 /// untagged read would replace it with its own generic words, and serde's
@@ -453,10 +477,17 @@ impl<'de> Deserialize<'de> for MessageContent {
                 formatter.write_str("a string or a list of content parts")
             }
 
+            #[inline(always)]
+            fn visit_borrowed_str<E: de::Error>(self, text: &'de str) -> Result<Self::Value, E> {
+                Ok(MessageContent::Text(text.to_owned()))
+            }
+
+            #[inline(always)]
             fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
                 Ok(MessageContent::Text(text.to_owned()))
             }
 
+            #[inline(always)]
             fn visit_string<E: de::Error>(self, text: String) -> Result<Self::Value, E> {
                 Ok(MessageContent::Text(text))
             }
@@ -464,25 +495,15 @@ impl<'de> Deserialize<'de> for MessageContent {
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut parts = Vec::new();
                 loop {
-                    // Only a repeated key's refusal takes the part's place (any other error is
-                    // the deserializer's own), and as it is: the key is the client's and may
-                    // hold the separator `part_reason_at` splits on.
-                    let next = seq.next_element_seed(StrictValue).map_err(|error| {
-                        let reason = error.to_string();
-                        if reason.starts_with("duplicate field `") {
-                            de::Error::custom(format!("{reason}, in `content[{}]`", parts.len()))
-                        } else {
-                            error
-                        }
-                    })?;
+                    let next = seq
+                        .next_element_seed(StrictValue)
+                        .map_err(|error| duplicate_field_reason_at(parts.len(), error))?;
                     let Some(value) = next else { break };
                     let part = match value {
-                        Value::Object(fields) => ContentPart::from_fields(fields),
-                        other => serde_json::from_value(other),
-                    }
-                    .map_err(|error| {
-                        <A::Error as de::Error>::custom(part_reason_at(parts.len(), &error))
-                    })?;
+                        Value::Object(fields) => ContentPart::from_fields(fields)
+                            .map_err(|error| part_error_at(parts.len(), &error))?,
+                        other => non_object_part(parts.len(), other)?,
+                    };
                     parts.push(part);
                 }
                 Ok(MessageContent::Parts(parts))
@@ -499,6 +520,8 @@ impl<'de> Deserialize<'de> for MessageContent {
 /// `missing field `content[1].image_url.url``, `..., in `image_url`` is
 /// `..., in `content[1].image_url``, a reason naming no body ends
 /// `, in `content[1]``.
+#[cold]
+#[inline(never)]
 fn part_reason_at(index: usize, error: &serde_json::Error) -> String {
     let reason = error.to_string();
     if let Some(field) = reason.strip_prefix("missing field `") {
@@ -1445,12 +1468,19 @@ where
     })
 }
 
+#[cold]
+#[inline(never)]
+fn empty_messages_error() -> validator::ValidationError {
+    invalid(
+        "empty_array",
+        "Invalid 'messages': empty array. Expected an array with minimum length 1, but got an empty array instead.".to_string(),
+    )
+}
+
+#[inline]
 fn validate_messages(messages: &[ChatMessage]) -> Result<(), validator::ValidationError> {
     if messages.is_empty() {
-        return Err(invalid(
-            "empty_array",
-            "Invalid 'messages': empty array. Expected an array with minimum length 1, but got an empty array instead.".to_string(),
-        ));
+        return Err(empty_messages_error());
     }
 
     Ok(())
@@ -1848,50 +1878,6 @@ impl ChatCompletionRequest {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn add_range_error<T: Serialize>(
-    errors: &mut Option<ValidationErrors>,
-    field: &'static str,
-    val: T,
-    min: Option<T>,
-    max: Option<T>,
-) {
-    let mut err = validator::ValidationError::new("range");
-    if let Some(min) = min {
-        err.add_param(Cow::from("min"), &min);
-    }
-    if let Some(max) = max {
-        err.add_param(Cow::from("max"), &max);
-    }
-    err.add_param(Cow::from("value"), &val);
-    errors
-        .get_or_insert_with(ValidationErrors::new)
-        .add(field, err);
-}
-
-#[cold]
-#[inline(never)]
-fn add_custom_error<T: Serialize + ?Sized>(
-    errors: &mut Option<ValidationErrors>,
-    field: &'static str,
-    value: &T,
-    mut err: validator::ValidationError,
-) {
-    err.add_param(Cow::from("value"), &value);
-    errors
-        .get_or_insert_with(ValidationErrors::new)
-        .add(field, err);
-}
-
-#[cold]
-#[inline(never)]
-fn schema_error(err: validator::ValidationError) -> ValidationErrors {
-    let mut errors = ValidationErrors::new();
-    errors.add("__all__", err);
-    errors
-}
-
 #[inline]
 fn check_range<T: ValidateRange<T> + Copy + Serialize>(
     errors: &mut Option<ValidationErrors>,
@@ -1902,7 +1888,7 @@ fn check_range<T: ValidateRange<T> + Copy + Serialize>(
 ) {
     if let Some(val) = value {
         if !val.validate_range(min, max, None, None) {
-            add_range_error(errors, field, val, min, max);
+            push_range_error(errors, field, val, min, max);
         }
     }
 }
@@ -1915,7 +1901,7 @@ fn check_custom<T: Serialize + ?Sized>(
     check: fn(&T) -> Result<(), validator::ValidationError>,
 ) {
     if let Err(err) = check(value) {
-        add_custom_error(errors, field, value, err);
+        push_custom_error(errors, field, value, err);
     }
 }
 
@@ -1928,7 +1914,7 @@ fn check_custom_copy<T: Copy + Serialize>(
 ) {
     if let Some(val) = value {
         if let Err(err) = check(val) {
-            add_custom_error(errors, field, &val, err);
+            push_custom_error(errors, field, &val, err);
         }
     }
 }
@@ -1995,7 +1981,7 @@ impl ChatCompletionRequest {
         if let Some(errors) = errors {
             return Err(errors);
         }
-        validate_chat_cross_parameters(self, provider()).map_err(schema_error)
+        validate_chat_cross_parameters(self, provider()).map_err(schema_validation_error)
     }
 
     /// Normalize and validate using one [`ProviderProfile::for_model`] lookup:

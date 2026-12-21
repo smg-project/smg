@@ -255,7 +255,7 @@ fn label_binding(
     side: Bound,
     config: &RoutingSettings,
     view_headers: &mut Vec<String>,
-    key: &OneKey,
+    key: Option<&RoutingKeySpec>,
     rules: &mut BTreeMap<String, SessionsSpec>,
 ) -> Result<BindingSpec, RoutingSettingsError> {
     let name = policy.name();
@@ -390,17 +390,17 @@ pub(super) fn written_with<'a>(
     }
     for (binding, (sides, bound)) in document.bindings.iter_mut().zip(bound) {
         let (headers, rules) = (&mut document.view.headers, &mut document.sessions);
-        bound.write(config, sides, binding, headers, &key, rules)?;
+        bound.write(config, sides, binding, headers, key.as_ref(), rules)?;
     }
     if let Some(single) = single {
         for (at, ((model, policy), (_, side))) in labels.iter().zip(sides_of_labels).enumerate() {
             let (headers, rules) = (&mut document.view.headers, &mut document.sessions);
-            let binding = label_binding(model, policy, side, config, headers, &key, rules)
+            let binding = label_binding(model, policy, side, config, headers, key.as_ref(), rules)
                 .map_err(|refusal| label_refused(model, policy, refusal))?;
             document.bindings.insert(single + at, binding);
         }
     }
-    document.view.routing_key = key.list.filter(|_| key.in_view);
+    document.view.routing_key = key;
     write_overload_limits(
         &mut document,
         config.overload_thresholds(),
@@ -885,7 +885,7 @@ impl Bound {
         sides: usize,
         binding: &mut BindingSpec,
         view_headers: &mut Vec<String>,
-        key: &OneKey,
+        key: Option<&RoutingKeySpec>,
         rules: &mut BTreeMap<String, SessionsSpec>,
     ) -> Result<(), RoutingSettingsError> {
         let Some((eviction_interval_secs, max_idle_secs, assignment_mode)) = self.manual else {
@@ -904,7 +904,7 @@ impl Bound {
                 binding.sessions = Some(named_rule(rules, "sticky", rule));
                 // The in-flight cap counts requests by key text. List session headers
                 // in the view so their values are available.
-                *view_headers = key.list.as_ref().map(session_headers).unwrap_or_default();
+                *view_headers = key.map(session_headers).unwrap_or_default();
             }
             return Ok(());
         };
@@ -922,17 +922,11 @@ impl Bound {
         } else {
             None
         };
-        let list = key.list.as_ref().ok_or(RoutingSettingsError::NoPart {
+        let list = key.ok_or(RoutingSettingsError::NoPart {
             policy: "manual",
             part: "key sources",
         })?;
         let headers = session_headers(list);
-        let by_rule = !key.in_view;
-        let sticky_header = headers
-            .first()
-            .filter(|_| by_rule)
-            .cloned()
-            .unwrap_or_default();
         let (ttl_s, sweep_s) = pin_times(
             ("max_idle_secs", max_idle_secs),
             ("eviction_interval_secs", eviction_interval_secs),
@@ -941,12 +935,6 @@ impl Bound {
         // Keep the manual preset's `RulePlaced::Told`: the gateway's manual policy places keyed
         // requests itself.
         let rule = SessionsSpec {
-            sticky_header,
-            headers: if by_rule && headers.len() > 1 {
-                headers
-            } else {
-                Vec::new()
-            },
             ttl_s,
             sweep_s,
             assignment: assignment_mode,
@@ -975,16 +963,10 @@ fn named_rule(
     name
 }
 
-struct OneKey {
-    list: Option<RoutingKeySpec>,
-    in_view: bool,
-}
-
 #[derive(Default)]
 struct KeyLists {
     named: Option<(&'static str, RoutingKeySpec)>,
     unnamed: Option<&'static str>,
-    in_view: Option<&'static str>,
 }
 
 impl KeyLists {
@@ -993,18 +975,17 @@ impl KeyLists {
         bindings: impl IntoIterator<Item = &'a mut Bound>,
         config: &RoutingSettings,
     ) -> Result<(), RoutingSettingsError> {
-        let written = self.in_view.is_some();
+        let written = self.named.is_some();
         for bound in bindings {
             self.read_binding(bound)?;
         }
         match &self.named {
-            Some((_, list)) if self.in_view.is_some() && !written => within_a_block(list, config),
+            Some((_, list)) if !written => within_a_block(list, config),
             _ => Ok(()),
         }
     }
 
     fn read_binding(&mut self, bound: &mut Bound) -> Result<(), RoutingSettingsError> {
-        let by_rule = bound.manual.is_some();
         let (mut silent, mut speaking) = (None, None);
         for (policy, list) in mem::take(&mut bound.keys) {
             let (own, other) = if list.sources.is_empty() {
@@ -1017,7 +998,7 @@ impl KeyLists {
             }
             own.get_or_insert(policy);
             if !list.sources.is_empty() {
-                self.read_list(policy, list, by_rule)?;
+                self.read_list(policy, list)?;
             }
         }
         silent.map_or(Ok(()), |policy| self.read_none(policy))
@@ -1027,16 +1008,9 @@ impl KeyLists {
         &mut self,
         policy: &'static str,
         list: RoutingKeySpec,
-        by_rule: bool,
     ) -> Result<(), RoutingSettingsError> {
-        let plain = |source: &KeySourceSpec| {
-            !source.rid && source.max_bytes.is_none() && !source.client && !source.target
-        };
-        if !(by_rule && !list.strip_lineage && list.sources.iter().all(plain)) {
-            if let Some(unnamed) = self.unnamed {
-                return Err(two_lists(unnamed, policy));
-            }
-            self.in_view.get_or_insert(policy);
+        if let Some(unnamed) = self.unnamed {
+            return Err(two_lists(unnamed, policy));
         }
         let Some((first, key)) = &mut self.named else {
             self.named = Some((policy, list));
@@ -1055,18 +1029,15 @@ impl KeyLists {
     }
 
     fn read_none(&mut self, policy: &'static str) -> Result<(), RoutingSettingsError> {
-        if let Some(view) = self.in_view {
-            return Err(two_lists(view, policy));
+        if let Some((first, _)) = &self.named {
+            return Err(two_lists(first, policy));
         }
         self.unnamed.get_or_insert(policy);
         Ok(())
     }
 
-    fn one_key(self) -> OneKey {
-        OneKey {
-            list: self.named.map(|(_, list)| list),
-            in_view: self.in_view.is_some(),
-        }
+    fn one_key(self) -> Option<RoutingKeySpec> {
+        self.named.map(|(_, list)| list)
     }
 }
 
@@ -1219,8 +1190,6 @@ fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettin
         ),
     )?;
     Ok(SessionsSpec {
-        sticky_header: String::new(),
-        headers: Vec::new(),
         ttl_s,
         sweep_s,
         assignment: sticky.assignment_mode,

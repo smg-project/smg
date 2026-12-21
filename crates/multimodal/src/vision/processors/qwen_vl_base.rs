@@ -3174,17 +3174,25 @@ mod buffer_pool_tests {
                     .expect("the patch bytes")
             };
             let first = patches(&processor);
-            let held = MINE.held();
-            assert!(held > 0, "the patch buffer came back to the pool");
+            assert_eq!(MINE.held(), 0, "the moved patch buffer is owned by caller");
+            let address = first.as_ptr();
             let reference = first.clone();
             buffer_pool::recycle(first);
+            let held = MINE.held();
+            assert!(held > 0, "the patch buffer came back to the pool");
             let second = patches(&processor);
+            assert_eq!(
+                second.as_ptr(),
+                address,
+                "the second run took the first run's buffer"
+            );
+            assert!(second == reference, "the bytes differ on the reused buffer");
+            buffer_pool::recycle(second);
             assert_eq!(
                 MINE.held(),
                 held,
                 "the second run took and returned pooled buffers"
             );
-            assert!(second == reference, "the bytes differ on the reused buffer");
         });
     }
 
