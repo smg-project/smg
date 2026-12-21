@@ -525,8 +525,8 @@ async fn a_restored_ticket_offered_for_preemption_keeps_its_wait_and_charge_spec
     let whole = waited.max_wait_micros;
     assert!(whole > 900_000, "queue timeout: {whole}");
 
+    tokio::time::sleep(Duration::from_millis(45)).await;
     drop((first, first_wait));
-    engine.sweep(Instant::now() + Duration::from_millis(200));
     assert_eq!(engine.turn(waited).await, Turn::Now);
     drop((second, second_wait));
 
@@ -558,7 +558,7 @@ async fn a_restored_ticket_offered_for_preemption_keeps_its_wait_and_charge_spec
         panic!("put back must be held");
     };
     assert!(
-        back.max_wait_micros <= whole - 200_000,
+        back.max_wait_micros <= whole - 40_000,
         "restored preemption offer must deduct prior wait: {} of {whole}",
         back.max_wait_micros
     );

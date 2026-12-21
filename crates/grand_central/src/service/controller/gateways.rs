@@ -131,6 +131,7 @@ struct Table {
     rows: FxHashMap<GatewayId, Row>,
     deadlines: BTreeSet<(Instant, GatewayId)>,
     led: Option<u64>,
+    left: u64,
     took: Option<Instant>,
     moved: bool,
     sessions: u64,
@@ -436,8 +437,7 @@ impl Gateways {
         let Some(session) = table.sessions.checked_add(1) else {
             return Err(Refused::Exhausted);
         };
-        let shown = self.fence.leader_term(now);
-        self.observe(&mut table, shown, now);
+        let shown = self.observe(&mut table, now);
         // Seat only under the term this read shows: a Hello read under a term the
         // election has left would replace a session of the current term.
         check_hello_term(term, shown)?;
@@ -520,7 +520,7 @@ impl Gateways {
 
     pub(crate) fn presence(&self, gateway: GatewayId, now: Instant) -> Option<Presence> {
         let mut table = self.table.lock();
-        self.observe(&mut table, self.fence.leader_term(now), now);
+        self.observe(&mut table, now);
         let row = table.rows.get(&gateway)?;
         (!self.over(row, now)).then(|| Presence {
             end: row.ended.subscribe(),
@@ -558,7 +558,7 @@ impl Gateways {
     /// and updates [`Self::resized`] when the block-size change count moved.
     pub(crate) fn sweep(&self, now: Instant) -> usize {
         let mut table = self.table.lock();
-        if !self.observe(&mut table, self.fence.leader_term(now), now) {
+        if self.observe(&mut table, now).is_none() {
             return 0;
         }
         let mut gone = Vec::new();
@@ -806,7 +806,7 @@ impl Gateways {
 
     pub(crate) fn seen(&self, now: Instant) -> Vec<Seen> {
         let mut table = self.table.lock();
-        self.observe(&mut table, self.fence.leader_term(now), now);
+        self.observe(&mut table, now);
         let held = table.rows.iter().filter(|(_, row)| !self.over(row, now));
         held.map(|(&gateway, row)| Seen {
             gateway,
@@ -879,9 +879,11 @@ impl Gateways {
         held
     }
 
-    /// Returns whether the read shows a leader. At the first read under a higher term, or after a
-    /// closed fence, every absent gateway's grace period restarts at `now`.
-    fn observe(&self, table: &mut Table, term: Option<u64>, now: Instant) -> bool {
+    /// Returns the active leader term if leading. At the first read under a higher term, or after
+    /// a closed fence, every absent gateway's grace period restarts at `now`; an explicitly closed
+    /// fence drops held admission tickets once per ended term without releasing gateway leases.
+    fn observe(&self, table: &mut Table, now: Instant) -> Option<u64> {
+        let (term, last, closed) = self.fence.state(now);
         match (term, table.led) {
             // The term the table was last read under, or a read that lost a race to a
             // later one: nothing changes.
@@ -908,7 +910,12 @@ impl Gateways {
             }
             (None, None) => {}
         }
-        term.is_some()
+        if term.is_none() && closed && last > table.left {
+            table.left = last;
+            self.store
+                .with_snapshot(|world| world.front().lead_left(last));
+        }
+        term
     }
 
     fn over(&self, row: &Row, now: Instant) -> bool {

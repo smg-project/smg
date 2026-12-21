@@ -445,9 +445,76 @@ pub(crate) fn install_handshake_relay(
     boot_replay_endpoint: &str,
     boot_topic: &str,
 ) {
-    if locality == EndpointLocality::SameHost {
+    let (managed, _) = crate::engine_link::client_managed_ranks(client);
+    let expected = client.engine_count();
+    let same_host = locality == EndpointLocality::SameHost;
+    let covers = |r: Arc<KvEventRelay>| {
+        managed.len() == expected
+            && managed
+                .iter()
+                .all(|&rank| r.sources().iter().any(|s| s.rank == rank))
+    };
+    if same_host && shared.kv_relay().is_none_or(covers) {
         return;
     }
+    if same_host {
+        let boot_ranks: Vec<i32> = shared
+            .kv_relay()
+            .map(|r| r.sources().iter().map(|s| s.rank).collect())
+            .unwrap_or_default();
+        warn!(?boot_ranks, managed_ranks = ?managed, "reconciling same-host boot KV-event relay");
+    }
+    let install_offset = || {
+        let replay = (!boot_replay_endpoint.is_empty()).then_some(boot_replay_endpoint);
+        let mut sources = Vec::with_capacity(managed.len());
+        let (mut endpoints, mut replays) = (BTreeSet::new(), BTreeSet::new());
+        let mut duplicate = false;
+        for &rank in &managed {
+            if let Ok(off) = u32::try_from(rank) {
+                let endpoint = endpoint_for_rank(boot_endpoint, off);
+                let replay_endpoint = replay.map(|ep| endpoint_for_rank(ep, off));
+                duplicate |= !endpoints.insert(endpoint.clone())
+                    || replay_endpoint
+                        .as_ref()
+                        .is_some_and(|ep| !replays.insert(ep.clone()));
+                sources.push(RankSource {
+                    rank,
+                    endpoint,
+                    replay_endpoint,
+                    topic: None,
+                });
+            }
+        }
+        if !boot_endpoint.is_empty()
+            && !sources.is_empty()
+            && sources.len() == expected
+            && !duplicate
+        {
+            if !same_host {
+                warn!(
+                    endpoint = %boot_endpoint,
+                    ranks = expected,
+                    "connected engines reported no kv_events_config at handshake; \
+                     falling back to port-offsetting kv_events_endpoint on a \
+                     single host"
+                );
+            }
+            shared.install_kv_relay(KvEventRelay::new(RelayConfig::from_sources(
+                sources, boot_topic,
+            )));
+        } else {
+            warn!(
+                endpoint = %boot_endpoint,
+                replay_endpoint = %boot_replay_endpoint,
+                managed_ranks = ?managed,
+                engines = expected,
+                duplicate,
+                "fallback KV-event sources are not one distinct publisher per connected engine; \
+                 disabling relay"
+            );
+            shared.disable_kv_relay();
+        }
+    };
     match sources_from_engines(client.engines(), locality) {
         HandshakeKvSources::Ready { sources } => {
             let relay = KvEventRelay::new(RelayConfig::from_sources(sources, ""));
@@ -456,6 +523,7 @@ pub(crate) fn install_handshake_relay(
         HandshakeKvSources::Unroutable => {
             shared.disable_kv_relay();
         }
+        HandshakeKvSources::NoneReported if same_host => install_offset(),
         HandshakeKvSources::NoneReported => {
             if shared.kv_relay().is_none() && !boot_endpoint.is_empty() {
                 if let Some(reason) = fallback_refusal_reason(
@@ -474,23 +542,7 @@ pub(crate) fn install_handshake_relay(
                     );
                     shared.disable_kv_relay();
                 } else {
-                    warn!(
-                        endpoint = %boot_endpoint,
-                        ranks = client.engine_count(),
-                        "connected engines reported no kv_events_config at handshake; \
-                         falling back to port-offsetting kv_events_endpoint on a \
-                         single host"
-                    );
-                    if let Some(relay) = KvEventRelay::for_publisher(
-                        boot_endpoint,
-                        Some(boot_replay_endpoint),
-                        boot_topic,
-                        u32::try_from(client.engine_count()).unwrap_or(1),
-                    ) {
-                        shared.install_kv_relay(relay);
-                    } else {
-                        shared.disable_kv_relay();
-                    }
+                    install_offset();
                 }
             } else if shared.kv_relay().is_none() {
                 shared.disable_kv_relay();
@@ -511,8 +563,8 @@ pub(crate) trait LoadSource: Send + Sync {
 
 pub(crate) trait RankLoads: Send + Sync {
     /// Status and record come from a single lookup so a snapshot arriving between two reads cannot
-    /// certify an earlier placeholder; `None` while the engine is not connected or past the
-    /// connected ranks.
+    /// certify an earlier placeholder; `None` while the engine is not connected or for an
+    /// unmanaged rank.
     fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)>;
 
     #[cfg(test)]
@@ -524,6 +576,19 @@ pub(crate) trait RankLoads: Send + Sync {
     fn engine_link(&self) -> &EngineLink;
 
     fn rank_count(&self) -> usize;
+
+    fn managed_ranks(&self) -> std::borrow::Cow<'_, [i32]> {
+        self.engine_link().managed_ranks(self.rank_count())
+    }
+
+    fn rank_mask(&self) -> Option<u64> {
+        match self.engine_link().connected_ranks() {
+            Some((_, mask)) => mask,
+            None => {
+                smg_grpc_client::engine_load::dp_rank_mask_of(self.managed_ranks().iter().copied())
+            }
+        }
+    }
 }
 
 /// Sets `waiting_uncached_tokens` from `queued`, the queued token-work each wire puts on its
@@ -559,6 +624,7 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             // gateway never certifies it as verified active KV.
             Some(0)
         };
+        record.dp_rank_mask = state.rank_mask();
         Some(record)
     }
 
@@ -668,6 +734,7 @@ pub(crate) fn load_changed(last: &common::EngineLoad, current: &common::EngineLo
         || last.engine_reports_steps != current.engine_reports_steps
         || last.prefill_pending_tokens != current.prefill_pending_tokens
         || last.dp_rank_count != current.dp_rank_count
+        || last.dp_rank_mask != current.dp_rank_mask
 }
 
 /// Ignore rate noise while publishing meaningful absolute or relative movement.
@@ -1177,7 +1244,6 @@ impl KvEventRelay {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn sources(&self) -> &[RankSource] {
         &self.config.sources
     }

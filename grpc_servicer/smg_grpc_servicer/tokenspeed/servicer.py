@@ -42,7 +42,13 @@ from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 from smg_grpc_servicer import mm_shm
 from smg_grpc_servicer.engine_status import grpc_code_for_http_status
 from smg_grpc_servicer.health_probe import await_probe
-from smg_grpc_servicer.load_record import LoadSource, SnapshotLoadSource, stream_load_records
+from smg_grpc_servicer.load_record import (
+    LoadSource,
+    SnapshotLoadSource,
+    dp_rank_mask,
+    stamp_dp_ranks,
+    stream_load_records,
+)
 from smg_grpc_servicer.mm_rdma import RdmaPixelPuller
 from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
@@ -959,8 +965,9 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
             max_total_num_tokens=self._max_total_num_tokens(),
             max_running_requests=running_window(self.async_llm.server_args),
         )
-        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = max(1, int(self._config.server_args.attention_dp_size or 1))
+        if record is not None:
+            ranks = range(max(1, int(self._config.server_args.attention_dp_size or 1)))
+            stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
         return record
 
     def _load_source(self) -> LoadSource:
