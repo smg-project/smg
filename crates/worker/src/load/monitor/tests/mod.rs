@@ -5945,3 +5945,57 @@ async fn batched_removal_and_replacement_of_refreshed_workers_reconcile_original
     assert!(monitor.group_handles.lock().contains_key(&key("m-next")));
     monitor.stop().await;
 }
+
+#[tokio::test]
+async fn superseded_pushed_load_cannot_restore_retired_push_marker() {
+    use crate::identity::basic::RuntimeType;
+
+    let (registry, monitor) = build_monitor();
+    let make = || -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-superseded-push:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(crate::test_support::no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let old = make();
+    let id = registry.register(Arc::clone(&old)).unwrap();
+    monitor.apply_pushed_load(&old, 0, &pushed(1), Instant::now());
+    let old_rt = old.runtime_state().expect("old runtime");
+    assert!(old_rt.pushes_load_records());
+
+    let next = make();
+    assert!(registry.replace(&id, Arc::clone(&next)));
+    let next_rt = next.runtime_state().expect("next runtime");
+    assert!(
+        Arc::ptr_eq(&old_rt, &next_rt),
+        "same-URL replacement shares runtime"
+    );
+
+    liveness::retire_engine_stall(&next, "load stream disabled");
+    assert!(
+        !next_rt.pushes_load_records(),
+        "retire_engine_stall must clear inherited pushed_loads on streamless replacement"
+    );
+
+    monitor.apply_pushed_load(&old, 0, &pushed(2), Instant::now());
+    assert!(
+        !next_rt.pushes_load_records(),
+        "superseded worker load report must not restore pushed_loads on shared runtime"
+    );
+
+    monitor.apply_pushed_load(&next, 0, &pushed(3), Instant::now());
+    assert!(
+        next_rt.pushes_load_records(),
+        "current worker's pushed load must still mark pushes_load_records"
+    );
+    liveness::retire_engine_stall(&old, "load stream disabled");
+    assert!(
+        next_rt.pushes_load_records(),
+        "stale retire_engine_stall on superseded worker must not clear successor push marker"
+    );
+}

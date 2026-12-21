@@ -1366,7 +1366,9 @@ impl BasicWorker {
 
     fn veto_state(&self, rt: &WorkerRuntime) -> (bool, bool) {
         let mut v = rt.veto_snapshot();
-        if v.1 == Some(StallReason::Unreachable) && liveness::expire_unreachable(self, rt, None) {
+        if v.1 == Some(StallReason::Unreachable)
+            && liveness::expire_unreachable(self, rt, None, None)
+        {
             v = rt.veto_snapshot();
         }
         (v.0, v.1.is_some())

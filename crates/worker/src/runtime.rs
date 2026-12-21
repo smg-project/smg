@@ -1137,7 +1137,11 @@ impl WorkerRuntime {
         })?))
     }
 
-    pub(crate) fn note_request_transport_failure(&self, now: u64) -> Option<Option<StallReason>> {
+    pub(crate) fn note_request_transport_failure(
+        &self,
+        now: u64,
+        _lock: &MutexGuard<'_, ()>,
+    ) -> Option<Option<StallReason>> {
         let now = now.max(1) << FAILED_MS_SHIFT;
         let prev = self.update_liveness(|w| {
             let mon = ((w & STALL_MASK) == UNREACH || w > FLAGS_MASK) && w & REQUEST_ONLY_BIT == 0;
@@ -1162,26 +1166,45 @@ impl WorkerRuntime {
         Some((stall_of(p)?, p & REQUEST_ONLY_BIT != 0))
     }
 
+    fn veto_step(
+        &self,
+        w: u64,
+        max: Option<Duration>,
+        stale: Duration,
+        t: u64,
+    ) -> Option<(u64, bool)> {
+        let (m, q) = (STALL_MASK | REQUEST_ONLY_BIT, UNREACH | REQUEST_ONLY_BIT);
+        if w & m != q || w <= FLAGS_MASK {
+            return None;
+        }
+        let age = |ms: u64| Duration::from_millis(t.saturating_sub(ms));
+        if self.pushes_load_records()
+            && !stale.is_zero()
+            && age(self.last_contact_ms.load(Ordering::Acquire)) >= stale
+        {
+            return Some((w & !(REQUEST_ONLY_BIT | ENGINE_STALLED_BIT), false));
+        }
+        max.is_some_and(|b| age(w >> FAILED_MS_SHIFT) >= b)
+            .then_some((w & KEEP_FLAGS, true))
+    }
+
+    pub(crate) fn veto_ready(&self, max: Option<Duration>, stale: Duration, t: u64) -> bool {
+        self.veto_step(self.liveness_word.load(Ordering::Acquire), max, stale, t)
+            .is_some()
+    }
+
     pub(crate) fn try_expire_request_veto(
         &self,
         max: Option<Duration>,
         stale: Duration,
         t: u64,
+        _lock: &MutexGuard<'_, ()>,
     ) -> bool {
-        let (m, q) = (STALL_MASK | REQUEST_ONLY_BIT, UNREACH | REQUEST_ONLY_BIT);
-        let age = |ms: u64| Duration::from_millis(t.saturating_sub(ms));
         let mut expired = false;
         self.update_liveness(|w| {
-            expired = false;
-            if w & m != q || w <= FLAGS_MASK {
-                return None;
-            }
-            let c = self.last_contact_ms.load(Ordering::Acquire);
-            if self.pushes_load_records() && !stale.is_zero() && age(c) >= stale {
-                return Some((w & OVERLOADED_BIT) | UNREACH);
-            }
-            expired = max.is_some_and(|b| age(w >> FAILED_MS_SHIFT) >= b);
-            expired.then_some(w & KEEP_FLAGS)
+            let (next, exp) = self.veto_step(w, max, stale, t)?;
+            expired = exp;
+            Some(next)
         })
         .is_some()
             && expired
@@ -1415,9 +1438,13 @@ impl WorkerRuntime {
         self.liveness_lock.lock()
     }
 
+    pub(crate) fn try_liveness_lock(&self) -> Option<MutexGuard<'_, ()>> {
+        self.liveness_lock.try_lock()
+    }
+
     pub fn note_contact(&self) {
         self.last_contact_ms
-            .store(super::health::liveness::now_ms(), Ordering::Relaxed);
+            .store(super::health::liveness::now_ms(), Ordering::Release);
         self.liveness_word.fetch_and(FLAGS_MASK, Ordering::AcqRel);
         self.contact_wake.notify_one();
     }
@@ -1436,7 +1463,7 @@ impl WorkerRuntime {
             return;
         }
         self.last_token_ms.store(now, Ordering::Relaxed);
-        self.last_contact_ms.store(now, Ordering::Relaxed);
+        self.last_contact_ms.store(now, Ordering::Release);
         self.liveness_word.fetch_and(FLAGS_MASK, Ordering::AcqRel);
         self.contact_wake.notify_one();
     }
@@ -2068,6 +2095,30 @@ mod tests {
 
     use super::*;
     use crate::health::liveness::now_ms;
+
+    impl WorkerRuntime {
+        pub(crate) fn try_expire_request_veto_with(
+            &self,
+            max: Option<Duration>,
+            stale: Duration,
+            t: u64,
+            _liveness: &MutexGuard<'_, ()>,
+            mut on_stale: impl FnMut(),
+        ) -> bool {
+            let mut expired = false;
+            self.update_liveness(|w| {
+                expired = false;
+                let (next, exp) = self.veto_step(w, max, stale, t)?;
+                if !exp {
+                    on_stale();
+                }
+                expired = exp;
+                Some(next)
+            })
+            .is_some()
+                && expired
+        }
+    }
 
     #[test]
     fn a_token_within_the_stamped_millisecond_records_nothing_new_and_keeps_the_semantics() {

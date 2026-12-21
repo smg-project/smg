@@ -1283,7 +1283,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let url = worker.url();
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
-            state.note_load_record();
+            liveness::note_load_record(worker, state);
             state.enable_load_timeline();
         } else {
             worker.enable_load_timeline();
