@@ -1257,7 +1257,7 @@ impl<G: Generation> WorkerMonitor<G> {
             return;
         }
         if let Some(state) = worker.runtime_state() {
-            state.forget_load_records();
+            state.retire_load_records();
         }
         let had_pushed = reports.get(url).is_some_and(|file| file.pushed_by(worker));
         if let Some(file) = had_pushed.then(|| reports.remove(url)).flatten() {
@@ -1271,14 +1271,17 @@ impl<G: Generation> WorkerMonitor<G> {
             .is_some_and(|s| {
                 had_pushed || s.load.source == LoadReportSource::Events || !loads_wanted
             });
-        if had_pushed || withdraw || (!loads_wanted && self.sink.polls(worker.as_ref())) {
+        if had_pushed || withdraw || !loads_wanted {
             let mut order = self.polls.lock();
             order.retired += 1;
             let retired = order.retired;
             let key = Arc::as_ptr(worker).addr();
             order.last.entry(key).or_default().retired = retired;
         }
-        if had_pushed || (withdraw && reports.get(url).is_none_or(|file| file.pushed_by(worker))) {
+        if had_pushed
+            || ((withdraw || !loads_wanted)
+                && reports.get(url).is_none_or(|file| file.pushed_by(worker)))
+        {
             self.sink.forget(worker);
         }
         if withdraw {
@@ -1726,6 +1729,21 @@ impl<G: Generation> WorkerMonitor<G> {
             outcomes.len()
         );
         let skipped = self.load_state.publish(outcomes);
+        if let Some(classic) = &self.classic {
+            let polled: Vec<_> = group_loads
+                .iter()
+                .map(|(w, r, cap)| PolledReport {
+                    worker: w,
+                    report: r,
+                    carries_rank_capacity: *cap,
+                })
+                .collect();
+            let tick = GroupTick {
+                workers: &[],
+                reports: &polled,
+            };
+            classic.update_rank_cache(&tick);
+        }
         drop(reports);
         if !group_loads.is_empty() {
             let rows = group_loads.iter().map(|(_, load, _)| load.loads.len());
@@ -1734,7 +1752,12 @@ impl<G: Generation> WorkerMonitor<G> {
                 self.poll_counts.published(published);
             }
         }
-        self.end_tick(workers, &group_loads);
+        let tail: &[_] = if self.classic.is_some() {
+            &[]
+        } else {
+            &group_loads
+        };
+        self.end_tick(workers, tail);
         true
     }
 
@@ -3153,20 +3176,20 @@ struct PollAnswer {
 static NEXT_POLL_COMPLETION: AtomicU64 = AtomicU64::new(1);
 
 impl PollAnswer {
-    fn new(asked: Instant, version: Option<(u64, u64)>, engine: EngineAnswer) -> Self {
+    fn new(
+        asked: Instant,
+        started: u64,
+        version: Option<(u64, u64)>,
+        engine: EngineAnswer,
+    ) -> Self {
         Self {
             asked,
             received: tokio::time::Instant::now().into_std(),
-            started: 0,
+            started,
             version,
             engine,
             completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
         }
-    }
-
-    fn with_started(mut self, started: u64) -> Self {
-        self.started = started;
-        self
     }
 }
 
@@ -3362,7 +3385,7 @@ impl OpenFetches {
                     &counts,
                 )
                 .await;
-                PollAnswer::new(now, version, answer).with_started(started)
+                PollAnswer::new(now, started, version, answer)
             }));
         }
     }
@@ -8284,6 +8307,7 @@ mod native_loads_tests {
                 std::slice::from_ref(&w),
                 vec![PollAnswer::new(
                     at + Duration::from_secs(1),
+                    0,
                     None,
                     vec![(Arc::clone(&w), Some(poll))],
                 )],
@@ -9669,15 +9693,19 @@ mod native_loads_tests {
             "m",
             &workers,
             vec![
-                PollAnswer::new(now, None, vec![(Arc::clone(&failed), None)]).with_started(started),
+                PollAnswer::new(now, started, None, vec![(Arc::clone(&failed), None)]),
                 PollAnswer::new(
                     now,
+                    started,
                     None,
                     vec![(Arc::clone(&retired), Some(host_answer(1)))],
-                )
-                .with_started(started),
-                PollAnswer::new(now, None, vec![(Arc::clone(&kept), Some(host_answer(1)))])
-                    .with_started(started),
+                ),
+                PollAnswer::new(
+                    now,
+                    started,
+                    None,
+                    vec![(Arc::clone(&kept), Some(host_answer(1)))],
+                ),
             ],
         ));
         assert!(
@@ -9720,6 +9748,293 @@ mod native_loads_tests {
         );
         let fleet = WorkerManager::fleet_loads(&registry, &monitor.load_snapshot(), None, "test");
         assert!(fleet.loads.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retire_pushed_loads_fences_in_flight_poll_when_polls_turns_false() {
+        #[derive(Debug)]
+        struct SwitchablePolls(Arc<AtomicBool>);
+
+        impl LoadConsumer for SwitchablePolls {
+            fn needs_loads(&self) -> bool {
+                true
+            }
+            fn polls(&self, _worker: &dyn Worker) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn reconcile_in_flight(&self, _worker: &dyn Worker) {}
+        }
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let polls_enabled = Arc::new(AtomicBool::new(true));
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(SwitchablePolls(Arc::clone(&polls_enabled))),
+            60,
+            false,
+            false,
+        ));
+        let (worker, started, release) = gated_worker(
+            "grpc://polls-off-retire.invalid:50051",
+            ConnectionMode::Grpc,
+            OverloadUpdate::default(),
+            host_answer(9),
+        );
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        let group_key = WorkerGroupKey {
+            model_id: "m".to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        let mut open = OpenFetches::new(&monitor);
+        let interval = Duration::from_secs(60);
+        let poll_fut = async {
+            poll_group(
+                &monitor,
+                &group_key,
+                interval,
+                Instant::now(),
+                &mut open,
+                Some(tokio::time::Instant::now() + Duration::from_millis(50)),
+                None,
+            )
+            .await;
+            poll_group(
+                &monitor,
+                &group_key,
+                interval,
+                Instant::now(),
+                &mut open,
+                None,
+                None,
+            )
+            .await;
+        };
+        let drive_fut = async {
+            started.notified().await;
+            tokio::time::advance(Duration::from_millis(60)).await;
+            tokio::task::yield_now().await;
+
+            polls_enabled.store(false, Ordering::Relaxed);
+            monitor.retire_pushed_loads(&worker);
+            release.notify_one();
+        };
+        tokio::join!(poll_fut, drive_fut);
+
+        assert!(
+            monitor.load_snapshot().get(worker.url()).is_none(),
+            "disabling polls(worker) while a fetch is open must fence the stale poll answer"
+        );
+
+        polls_enabled.store(true, Ordering::Relaxed);
+        let next_poll = poll_group_once(&monitor, &group_key, interval, Instant::now());
+        let next_drive = async {
+            started.notified().await;
+            release.notify_one();
+        };
+        tokio::join!(next_poll, next_drive);
+        assert!(
+            monitor.load_snapshot().get(worker.url()).is_some(),
+            "a fresh poll after polls(worker) re-enables must publish normally"
+        );
+    }
+
+    #[tokio::test]
+    async fn retire_pushed_loads_during_end_tick_does_not_repopulate_dp_rank_cache() {
+        use std::sync::OnceLock;
+
+        #[derive(Debug)]
+        struct RetireOnReconcile {
+            monitor: OnceLock<Arc<WorkerMonitor>>,
+            target: Arc<dyn Worker>,
+            fired: AtomicBool,
+        }
+
+        impl LoadConsumer for RetireOnReconcile {
+            fn needs_loads(&self) -> bool {
+                false
+            }
+            fn reconcile_in_flight(&self, _worker: &dyn Worker) {
+                if !self.fired.swap(true, Ordering::Relaxed) {
+                    if let Some(monitor) = self.monitor.get() {
+                        monitor.retire_pushed_loads(&self.target);
+                    }
+                }
+            }
+        }
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker = reg_worker(&registry, "grpc://dp-cache-retire.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+        });
+        let consumer = Arc::new(RetireOnReconcile {
+            monitor: OnceLock::new(),
+            target: Arc::clone(&worker),
+            fired: AtomicBool::new(false),
+        });
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::clone(&consumer),
+            60,
+            false,
+            true,
+        ));
+        let _ = consumer.monitor.set(Arc::clone(&monitor));
+
+        let dp_response = WorkerLoadResponse {
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_used_tokens: 100,
+                    max_total_num_tokens: 1000,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_used_tokens: 50,
+                    max_total_num_tokens: 1000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (run, started) = {
+            let order = monitor.polls.lock();
+            (order.run, order.retired)
+        };
+        let now = Instant::now();
+        assert!(monitor.publish_polled(
+            run,
+            "m",
+            std::slice::from_ref(&worker),
+            vec![PollAnswer::new(
+                now,
+                started,
+                None,
+                vec![(Arc::clone(&worker), Some(dp_response))],
+            )],
+        ));
+        assert!(consumer.fired.load(Ordering::Relaxed));
+        assert!(monitor.load_snapshot().get(worker.url()).is_none());
+        assert_eq!(
+            monitor
+                .worker_load_manager
+                .select_and_increment_lowest_dp_load(worker.as_ref(), 1),
+            None,
+            "retirement between snapshot publication and end_tick must not leave DP rank cache repopulated"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_monitor_stop_preserves_engine_stalled_on_wedged_worker() {
+        use crate::common_proto::EngineLoad;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let worker = reg_worker(&registry, "grpc://stop-keeps-stall.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+        });
+        let stalled = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, 0, &stalled, Instant::now());
+        let runtime = worker.runtime_state().expect("runtime");
+        assert!(runtime.pushes_load_records());
+        assert!(runtime.engine_stalled());
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+
+        monitor.stop().await;
+        assert!(!runtime.pushes_load_records());
+        assert!(
+            runtime.engine_stalled(),
+            "WorkerMonitor::stop() must preserve engine_stalled"
+        );
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            Some(StallReason::Wedged),
+            "drained wedged worker must not readmit after WorkerMonitor::stop()"
+        );
+    }
+
+    #[tokio::test]
+    async fn retire_pushed_loads_for_stale_handle_preserves_successor_state() {
+        use crate::common_proto::EngineLoad;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let url = "grpc://stale-direct-retire.invalid:50051";
+        let old = reg_worker(&registry, url, |b| b.connection_mode(ConnectionMode::Grpc));
+        let successor: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new("m"))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        successor.set_status(WorkerStatus::Ready);
+        registry.register_or_replace(Arc::clone(&successor));
+
+        let stalled = EngineLoad {
+            running_requests: 4,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&successor, 0, &stalled, Instant::now());
+        monitor.flush_pushed();
+        let successor_rt = successor.runtime_state().expect("successor runtime");
+        assert!(monitor.load_snapshot().get(url).is_some());
+        assert!(monitor.has_receipt(url, 0));
+        assert!(successor_rt.pushes_load_records());
+        assert!(successor_rt.engine_stalled());
+
+        monitor.retire_pushed_loads(&old);
+
+        assert!(
+            monitor.load_snapshot().get(url).is_some(),
+            "stale handle retirement must not withdraw successor report"
+        );
+        assert!(
+            monitor.has_receipt(url, 0),
+            "stale handle retirement must not clear successor receipt"
+        );
+        assert!(
+            successor_rt.pushes_load_records(),
+            "stale handle retirement must not clear successor push marker"
+        );
+        assert!(
+            successor_rt.engine_stalled(),
+            "stale handle retirement must not clear successor engine_stalled"
+        );
     }
 }
 

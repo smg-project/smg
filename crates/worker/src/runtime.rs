@@ -1327,8 +1327,13 @@ impl WorkerRuntime {
 
     /// The monitor that took this worker's load records stopped: the worker
     /// reads as one whose stream never pushed, until that stream's next
-    /// record ([`Self::note_load_record`]).
+    /// record ([`Self::note_load_record`]). Preserves `engine_stalled`.
     pub(crate) fn forget_load_records(&self) {
+        self.pushed_loads.store(false, Ordering::Relaxed);
+    }
+
+    /// Clears `pushed_loads` and `engine_stalled` when a worker's load stream is retired.
+    pub(crate) fn retire_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
         self.engine_stalled.store(false, Ordering::Relaxed);
     }
@@ -2767,7 +2772,7 @@ mod tests {
     }
 
     #[test]
-    fn forget_load_records_clears_engine_stalled() {
+    fn forget_load_records_preserves_engine_stalled_while_retire_clears_it() {
         let runtime = WorkerRuntime::new("grpc://w:30002", WorkerStatus::Ready);
         runtime.note_load_record();
         runtime.note_engine_stall(true);
@@ -2777,8 +2782,16 @@ mod tests {
         runtime.forget_load_records();
         assert!(!runtime.pushes_load_records());
         assert!(
+            runtime.engine_stalled(),
+            "forgetting load records on monitor stop must preserve engine_stalled"
+        );
+
+        runtime.note_load_record();
+        runtime.retire_load_records();
+        assert!(!runtime.pushes_load_records());
+        assert!(
             !runtime.engine_stalled(),
-            "forgetting load records must clear engine_stalled"
+            "retiring load records must clear engine_stalled"
         );
     }
 }

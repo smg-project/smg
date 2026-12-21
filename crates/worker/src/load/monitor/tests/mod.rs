@@ -3553,7 +3553,7 @@ fn polled(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>, answer: WorkerLoadR
         run,
         worker.model_id(),
         members,
-        vec![PollAnswer::new(Instant::now(), None, engine)]
+        vec![PollAnswer::new(Instant::now(), 0, None, engine)]
     ));
 }
 
@@ -4094,7 +4094,7 @@ async fn a_partial_poll_that_excludes_a_pushed_rank_clears_its_engine_gauges() {
                     run,
                     worker.model_id(),
                     members,
-                    vec![PollAnswer::new(now, None, engine)]
+                    vec![PollAnswer::new(now, 0, None, engine)]
                 ));
                 if flush_after {
                     monitor.apply_pushed_load(
@@ -4149,7 +4149,7 @@ async fn a_partial_poll_never_exports_an_excluded_pushed_rank_after_not_ready_tr
                 run,
                 worker.model_id(),
                 members,
-                vec![PollAnswer::new(now, None, engine)]
+                vec![PollAnswer::new(now, 0, None, engine)]
             ));
             if flush_after {
                 monitor.apply_pushed_load(&worker, 0, &pushed(3), now + Duration::from_millis(10));
