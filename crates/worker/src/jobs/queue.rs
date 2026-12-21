@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    future::Future,
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -240,8 +241,9 @@ mod slots {
     }
 }
 
-/// Dropped before its slot is held, the claim takes its status entry back out and starts the turn
-/// of jobs kept behind it, unless the submission was refused.
+/// Dropped before its slot is held, the claim gives the key back to the latest live claim it
+/// displaced; with none, it removes its status entry. A superseded claim drops its displaced
+/// record. Unless an in-flight owner remains or the submission was refused, it starts kept jobs.
 #[must_use = "dropping StatusClaim releases the claim; pass it to submit_with_claim"]
 pub struct StatusClaim<H: JobHost> {
     host: Weak<H>,
@@ -279,8 +281,12 @@ impl<H: JobHost> Drop for StatusClaim<H> {
                     entry.remove();
                 } else {
                     slot.get_mut().1.retain(|(id, _)| *id != self.claim_id);
-                    return;
+                    if is_in_flight(entry.get()) {
+                        return;
+                    }
                 }
+            } else if is_in_flight(entry.get()) {
+                return;
             }
         }
         if !self.refused {
@@ -434,13 +440,13 @@ impl<H: JobHost> JobQueue<H> {
     /// A submission refused or dropped before it holds a slot owns no job, so
     /// its claim goes with it (`submit_inner`'s hold on the entry).
     #[deprecated(note = "use claim_status_if_idle and submit_with_claim")]
-    pub async fn submit_claimed(&self, job: H::Job) -> Result<(), String> {
+    pub fn submit_claimed(&self, job: H::Job) -> impl Future<Output = Result<(), String>> + '_ {
         let (url, jt) = (job.key().to_string(), job.job_type());
         let _g = self.status_map.entry(url.clone());
         let id = self.status_claims.legacy.remove(&(url.clone(), jt));
         drop(_g);
         let claim = Some(self.make_claim(url, jt, id.map_or(0, |v| v.1)));
-        self.submit_inner(job, claim, None).await
+        self.submit_inner(job, claim, None)
     }
 
     fn make_claim(&self, url: String, job_type: &'static str, claim_id: u64) -> StatusClaim<H> {
@@ -1036,13 +1042,13 @@ impl<H: JobHost> JobQueue<H> {
             {
                 let slot = claim.and_then(|(c, id)| Some((id, c.slots.get_mut(url)?)));
                 if let Some((id, mut s)) = slot {
-                    match status {
-                        Some(st) if is_in_flight(&st) => {
-                            if let Some((_, p)) = s.1.iter_mut().find(|(p, _)| *p == id) {
-                                *p = st;
+                    if let Some(pos) = s.1.iter().position(|(p, _)| *p == id) {
+                        match status {
+                            Some(st) if is_in_flight(&st) => s.1[pos].1 = st,
+                            _ => {
+                                s.1.drain(..=pos);
                             }
                         }
-                        _ => s.1.retain(|(p, _)| *p != id),
                     }
                 }
                 debug!(

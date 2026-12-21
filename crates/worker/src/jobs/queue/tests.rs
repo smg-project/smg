@@ -1825,3 +1825,281 @@ async fn deprecated_claim_if_idle_prevents_delayed_submit_claimed_from_stealing_
     retry_tx.send(()).unwrap();
     wait_status_cleared(&queue, key).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_superseded_claim_wakes_kept_jobs_when_owner_already_failed() {
+    let ScriptQueue {
+        host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<Hooked>::new(true);
+    let y = kept_x_and_hooked_y(&queue, &mut started).await;
+    let x = Hooked { name: "x", ..y };
+    let held = queue.tx.reserve().await.unwrap();
+
+    let mut plain = Box::pin(queue.submit(Hooked {
+        name: "plain",
+        removal: false,
+        at_merge: None,
+    }));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut plain)
+        .await
+        .is_err());
+
+    let mut leaves = Box::pin(queue.submit_or_defer(x));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
+        .await
+        .is_err());
+    assert!(!queue.kept.contains_key("one-key"));
+
+    drop(held);
+    plain.await.unwrap();
+    assert_eq!(next(&mut started).await.name, "plain");
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while host.failures.lock().unwrap().len() < 2
+            || queue
+                .get_status("one-key")
+                .is_none_or(|status| status.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("displacing plain job and initial holder finish");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(!queue.kept.contains_key("one-key"));
+    let status = queue
+        .get_status("one-key")
+        .expect("failed plain job retains its terminal status");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "failed")
+    );
+
+    drop(leaves);
+    let woken = tokio::time::timeout(Duration::from_millis(100), started.recv())
+        .await
+        .expect("cancelling superseded claim must wake deferred removal once owner failed")
+        .expect("started channel stays open");
+    assert_eq!(woken.name, "x");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while host.failures.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("woken removal runs to completion");
+    let status = queue
+        .get_status("one-key")
+        .expect("woken removal records its terminal status");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Removal", "failed")
+    );
+}
+
+#[expect(
+    deprecated,
+    reason = "exercises the SemVer-retained tokenless claim API"
+)]
+#[tokio::test(start_paused = true)]
+async fn dropping_an_unpolled_legacy_submit_claimed_future_clears_legacy_claim_and_rolls_back() {
+    let mut script = ScriptQueue::<Work>::new(false);
+    let queue = script.queue.clone();
+    let key = Work::Other("first").key();
+
+    assert!(queue.claim_if_idle(&Work::Other("first")));
+    let cleanup = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("cleanup claims");
+    queue
+        .submit_with_claim(Work::Removal("cleanup"), cleanup)
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut script.started).await,
+        Work::Removal("cleanup")
+    ));
+    script.release.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
+
+    assert!(
+        !queue.claim_if_idle(&Work::Other("blocked")),
+        "unconsumed legacy claim blocks retries until submit_claimed consumes it"
+    );
+
+    let unpolled = queue.submit_claimed(Work::Other("first"));
+    drop(unpolled);
+
+    assert!(
+        queue.claim_if_idle(&Work::Other("retry")),
+        "dropping unpolled submit_claimed must clear Claims::legacy for later legacy retries"
+    );
+    queue.submit_claimed(Work::Other("retry")).await.unwrap();
+    assert!(matches!(
+        next(&mut script.started).await,
+        Work::Other("retry")
+    ));
+    wait_status_cleared(&queue, key).await;
+
+    assert!(queue.claim_if_idle(&Work::Other("unpolled")));
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("kept")).await,
+        Ok(false)
+    );
+    let unpolled = queue.submit_claimed(Work::Other("unpolled"));
+    drop(unpolled);
+    let woken = tokio::time::timeout(Duration::from_millis(100), script.started.recv())
+        .await
+        .expect("dropping unpolled submit_claimed must roll back pending status and wake kept jobs")
+        .expect("started channel stays open");
+    assert!(matches!(woken, Work::Removal("kept")));
+    wait_status_cleared(&queue, key).await;
+
+    assert!(queue.claim_if_idle(&Work::Other("after")));
+    drop(queue.submit_claimed(Work::Other("after")));
+    assert!(queue.get_status(key).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn displaced_claim_completion_retires_older_prefix_and_preserves_newer_claims() {
+    let key = Work::Other("first").key();
+
+    // Case 1: [A running, B accepted & succeeds, C pending & cancelled] retires A with B.
+    let (a_tx, a_rx) = oneshot::channel();
+    let (b_tx, b_rx) = oneshot::channel();
+    let (host, mut started, mut failed) = RaceHost::new(vec![("first", a_rx), ("cleanup", b_rx)]);
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&host),
+    );
+
+    let claim_a = queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("A claims");
+    queue
+        .submit_with_claim(Work::Other("first"), claim_a)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "first");
+
+    let claim_b = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("B claims");
+    queue
+        .submit_with_claim(Work::Removal("cleanup"), claim_b)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "cleanup");
+
+    let held = queue.tx.reserve().await.unwrap();
+    let claim_c = queue
+        .claim_status_if_idle(&Work::Other("retry"))
+        .expect("C claims");
+    let mut submit_c = Box::pin(queue.submit_with_claim(Work::Other("retry"), claim_c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut submit_c)
+            .await
+            .is_err()
+    );
+
+    b_tx.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    drop(submit_c);
+    drop(held);
+
+    assert!(
+        queue.get_status(key).is_none(),
+        "cancelling C after B succeeded must not restore obsolete registration A"
+    );
+    let fresh = queue
+        .claim_status_if_idle(&Work::Other("fresh"))
+        .expect("fresh registration must not be blocked by retired registration A");
+    drop(fresh);
+
+    a_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "first");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        queue.get_status(key).is_none(),
+        "late failure of retired registration A must not reappear"
+    );
+
+    // Case 2: [A running, B running & succeeds, C running, D pending & cancelled] keeps C.
+    let (a_tx, a_rx) = oneshot::channel();
+    let (b_tx, b_rx) = oneshot::channel();
+    let (c_tx, c_rx) = oneshot::channel();
+    let (host, mut started, mut failed) =
+        RaceHost::new(vec![("first", a_rx), ("cleanup", b_rx), ("newer", c_rx)]);
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            ..JobQueueConfig::default()
+        },
+        Arc::downgrade(&host),
+    );
+
+    let claim_a = queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("A claims");
+    queue
+        .submit_with_claim(Work::Other("first"), claim_a)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "first");
+
+    let claim_b = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("B claims");
+    queue
+        .submit_with_claim(Work::Removal("cleanup"), claim_b)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "cleanup");
+
+    let claim_c = queue
+        .claim_status_if_idle(&Work::Other("newer"))
+        .expect("C claims");
+    queue
+        .submit_with_claim(Work::Other("newer"), claim_c)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "newer");
+
+    let claim_d = queue
+        .claim_status_if_idle(&Work::Removal("fourth"))
+        .expect("D claims");
+    b_tx.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    drop(claim_d);
+
+    let status = queue
+        .get_status(key)
+        .expect("cancelling D must restore newer live claim C");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+    assert!(queue
+        .claim_status_if_idle(&Work::Other("blocked"))
+        .is_none());
+
+    a_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "first");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let status = queue
+        .get_status(key)
+        .expect("retired A's late failure must not overwrite restored C");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+
+    c_tx.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
+}
