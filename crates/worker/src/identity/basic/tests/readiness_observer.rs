@@ -1118,3 +1118,72 @@ fn basic_worker_readiness_observer_returned_publish_lock_defers_until_unlock() {
         .join()
         .expect("returned publish_lock test thread panicked");
 }
+
+#[test]
+fn basic_worker_readiness_observer_raw_publish_lock_flushes_when_deferred_observer_panics() {
+    #[derive(Debug)]
+    struct PanickingObserver;
+
+    impl WorkerReadinessObserver for PanickingObserver {
+        fn on_readiness_changed(&self) {
+            panic!("deferred B observer panic");
+        }
+    }
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let worker_a = worker_with_breaker("http://raw-flush-a:8000", Duration::from_secs(60));
+        let worker_b = worker_with_breaker("http://raw-flush-b:8000", Duration::from_secs(60));
+        worker_a.set_status(WorkerStatus::Ready);
+        worker_b.set_status(WorkerStatus::Ready);
+        let rt_a = worker_a.runtime_state().expect("worker A runtime");
+        let rt_b = worker_b.runtime_state().expect("worker B runtime");
+
+        let spy_a = WorkerSpy::new(&worker_a);
+        let _guard_a_obs = rt_a
+            .register_readiness_observer(Arc::clone(&spy_a) as Arc<dyn WorkerReadinessObserver>);
+        let _guard_b_obs = rt_b.register_readiness_observer(Arc::new(PanickingObserver));
+
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let guard_a = rt_a.publish_lock();
+            rt_b.with_publish_lock(|| rt_b.mark_published_stale());
+            rt_a.mark_published_stale();
+            assert_eq!(spy_a.calls(), 0);
+            drop(guard_a);
+            rt_a.flush_readiness_notifications();
+        }))
+        .expect_err("panicking B observer must propagate");
+        assert_eq!(
+            err.downcast_ref::<&str>().copied(),
+            Some("deferred B observer panic")
+        );
+        assert_eq!(spy_a.calls(), 2);
+        assert_eq!(spy_a.take_observed(), vec![true, true]);
+
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard_a = rt_a.publish_lock();
+            assert_eq!(rt_a.swap_published_state(CIRCUIT_OPEN_CODE), AVAILABLE_CODE);
+            panic!("caller unwind under raw publish_lock");
+        }))
+        .expect_err("caller panic must propagate");
+        assert_eq!(
+            err.downcast_ref::<&str>().copied(),
+            Some("caller unwind under raw publish_lock")
+        );
+        assert_eq!(spy_a.calls(), 4);
+        assert_eq!(spy_a.take_observed(), vec![true, true]);
+
+        let _ = tx.send(());
+    });
+
+    assert!(
+        !matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "raw publish_lock unwind flush deadlocked readiness observer"
+    );
+    handle
+        .join()
+        .expect("raw publish_lock unwind flush test thread panicked");
+}
