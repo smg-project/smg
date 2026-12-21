@@ -417,6 +417,7 @@ pub(crate) enum OfLease {
         pools: u8,
         band: i32,
         ended: Option<Side>,
+        decode_tokens: Option<u32>,
     },
     Listed {
         room: Arc<LoadLimits>,

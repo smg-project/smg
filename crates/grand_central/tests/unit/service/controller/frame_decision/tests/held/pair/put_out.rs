@@ -373,3 +373,213 @@ fn a_pair_put_out_frees_its_decodes_room_at_its_last_word() {
         "the decode's worker is restated at its own word"
     );
 }
+
+fn filed_pair_frame((store, objects): &Bed, frame: proto::DecideRequest) -> (Lease, Option<Lease>) {
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let filed = store.deciding(|world| {
+        let decided = decide_pair(store, world, objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        issue_pair(store, world, objects, &taken, 1, &decision, booked)
+    });
+    filed.expect("the store files the leases").expect("a pick")
+}
+
+fn call_decode_away(
+    (store, objects): &Bed,
+    lease: LeaseId,
+    tokens: u32,
+    (away_from, toward): (WorkerId, WorkerId),
+) -> WorkerId {
+    let busy = objects.read_row(away_from).expect("row").facts.engine;
+    let idle = objects.read_row(toward).expect("row").facts.engine;
+    let loads = LoadSnapshot::from_loads_for_test(
+        [
+            (busy, one_rank_load(5, 0.1, 10.0)),
+            (idle, one_rank_load(0, 0.1, 10.0)),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let mut call = at_call(2, lease, WireModes::NONE, None);
+    let facts = call.facts.as_mut().expect("the frame's facts");
+    facts.priority = -100;
+    facts.prompt_tokens = tokens;
+    call.holds_requests = true;
+    let (_, issued) = leased_call_reading(store, objects, call, Instant::now(), &loads);
+    let (side, _) = issued.expect("the call issues the side");
+    assert_eq!(side.tokens, tokens);
+    side.booked
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DecodeMove {
+    IssuedFallback,
+    ChosenFallback,
+    DeferredCall { dispatched: bool },
+    IssuedFallbackBeforePrefill,
+}
+
+#[test]
+fn a_moved_controller_decode_updates_its_preemption_listing_worker() {
+    use DecodeMove::{ChosenFallback, DeferredCall, IssuedFallback, IssuedFallbackBeforePrefill};
+
+    let cases = [
+        IssuedFallback,
+        ChosenFallback,
+        DeferredCall { dispatched: false },
+        DeferredCall { dispatched: true },
+        IssuedFallbackBeforePrefill,
+    ];
+    for kind in cases {
+        for block_original in [true, false] {
+            let bed = if matches!(kind, DeferredCall { .. }) {
+                let document = PolicySpec::pair_presets(TURNS, "least_load").expect("the pair");
+                let limits = serde_json::json!({
+                    "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+                });
+                pair_bed(granting(document, limits, true))
+            } else {
+                full_at_two_decodes()
+            };
+            let (store, objects) = &bed;
+            let hand = open(store, GATEWAY);
+            let session = session_of(store, GATEWAY);
+            let later = matches!(kind, ChosenFallback | DeferredCall { .. });
+            let (moved, _) = pair_of(&bed, 1, later);
+            let sides = store.sides(GATEWAY, moved.id).expect("pair on file");
+            let decode = sides.decode.expect("decode side");
+            let (d0, _) = decode.target_at(0).expect("first decode");
+            let (d1, _) = decode.target_at(1).expect("fallback decode");
+            assert_ne!(d0, d1, "two distinct decode workers");
+
+            match kind {
+                IssuedFallback | ChosenFallback => {
+                    send(&bed, &hand, &moved, proto::Side::Prefill);
+                    let fallback = sent(&moved, proto::Side::Decode, 1);
+                    lifecycle::dispatched(store, &hand, &fallback, Instant::now())
+                        .expect("the frame reads");
+                    completed(store, &hand, &prefill_ended(&moved)).expect("the prefill ends");
+                }
+                DeferredCall { dispatched } => {
+                    send(&bed, &hand, &moved, proto::Side::Prefill);
+                    let current = call_decode_away(&bed, moved.id, 128, (d0, d1));
+                    assert_eq!(current, d1, "deferred call moved decode to d1");
+                    if dispatched {
+                        send(&bed, &hand, &moved, proto::Side::Decode);
+                    }
+                    completed(store, &hand, &prefill_ended(&moved)).expect("the prefill ends");
+                }
+                IssuedFallbackBeforePrefill => {
+                    completed(store, &hand, &prefill_ended(&moved)).expect("the prefill ends");
+                    let fallback = sent(&moved, proto::Side::Decode, 1);
+                    lifecycle::dispatched(store, &hand, &fallback, Instant::now())
+                        .expect("the frame reads");
+                }
+            }
+            pass(store);
+
+            let label = format!("{kind:?}, block_original={block_original}");
+            if block_original {
+                stand(objects, store, d1, WorkerStatus::NotReady);
+                pass(store);
+                if matches!(kind, ChosenFallback | DeferredCall { .. }) {
+                    let (blocker, blocker_decode) = filed_pair_frame(&bed, arrival(2));
+                    assert_eq!(
+                        blocker_decode.expect("issued decode").booked,
+                        d0,
+                        "{label}: blocker fills original decode worker"
+                    );
+                    send(&bed, &hand, &blocker, proto::Side::Prefill);
+                    send(&bed, &hand, &blocker, proto::Side::Decode);
+                    pass(store);
+                }
+                let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+                assert!(
+                    session.take_named().is_empty(),
+                    "{label}: arrival blocked on original d0 must not evict decode moved to d1"
+                );
+            } else {
+                stand(objects, store, d0, WorkerStatus::NotReady);
+                pass(store);
+                let ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+                assert_eq!(
+                    session.take_named(),
+                    [moved.id.0],
+                    "{label}: arrival blocked on actual d1 must evict the moved decode"
+                );
+                let last = given_up(&moved, proto::Side::Decode, d1);
+                completed(store, &hand, &last).expect("the frame reads");
+                assert_eq!(counted_out(store), Some(1), "{label}: counted once");
+                assert_eq!(
+                    turned(store, GATEWAY),
+                    [ticket],
+                    "{label}: ending the moved decode reopens d1 for the waiting ticket"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_moved_controller_decode_updates_worker_and_token_credit_together() {
+    for (initial_tokens, moved_tokens, expect_evict) in [(10, 60, true), (90, 20, false)] {
+        let document = PolicySpec::pair_presets(TURNS, "least_load").expect("the pair");
+        let limits = serde_json::json!({
+            "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{
+                "limit": 100,
+                "metrics": [{ "name": "sent.tokens" }],
+                "reopen_at_percent": 50,
+            }],
+        });
+        let bed = pair_bed(granting(document, limits, true));
+        let (store, objects) = &bed;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let mut first = pair_frame(1, true);
+        first.facts.as_mut().expect("facts").prompt_tokens = initial_tokens;
+        let (moved, _) = filed_pair_frame(&bed, first);
+        let sides = store.sides(GATEWAY, moved.id).expect("pair on file");
+        let decode = sides.decode.expect("decode side");
+        let (d0, _) = decode.target_at(0).expect("first decode");
+        let (d1, _) = decode.target_at(1).expect("second decode");
+        assert_ne!(d0, d1);
+
+        send(&bed, &hand, &moved, proto::Side::Prefill);
+        let current = call_decode_away(&bed, moved.id, moved_tokens, (d0, d1));
+        assert_eq!(current, d1, "deferred call moved decode to d1");
+        send(&bed, &hand, &moved, proto::Side::Decode);
+        completed(store, &hand, &prefill_ended(&moved)).expect("the prefill ends");
+
+        stand(objects, store, d0, WorkerStatus::NotReady);
+        pass(store);
+        let mut fill = arrival(2);
+        fill.facts.as_mut().expect("facts").prompt_tokens = 105 - moved_tokens;
+        let (filler, filler_decode) = filed_pair_frame(&bed, fill);
+        assert_eq!(filler_decode.expect("issued decode").booked, d1);
+        send(&bed, &hand, &filler, proto::Side::Prefill);
+        send(&bed, &hand, &filler, proto::Side::Decode);
+        pass(store);
+
+        let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+        let named = session.take_named();
+        if expect_evict {
+            assert_eq!(
+                named,
+                [moved.id.0],
+                "moved {moved_tokens}-token decode on d1 reopens d1 to 50"
+            );
+        } else {
+            assert!(
+                named.is_empty(),
+                "moved {moved_tokens}-token decode on d1 cannot reopen d1 using old {initial_tokens}-token credit"
+            );
+        }
+    }
+}

@@ -347,6 +347,7 @@ pub(crate) fn take_offered() -> Option<OfLease> {
         pools,
         band,
         ended: None,
+        decode_tokens: None,
     })
 }
 
@@ -411,6 +412,7 @@ impl Loaded<'_, '_> {
                     pools,
                     band,
                     ended,
+                    decode_tokens,
                 },
                 Said::Dispatched(dispatch, _),
             ) => {
@@ -419,6 +421,9 @@ impl Loaded<'_, '_> {
                 let first = |listed: &Listed| {
                     if let Some(ended) = ended {
                         room.sent_listed(listed, ended, None);
+                    }
+                    if let Some(tokens) = decode_tokens {
+                        room.sent_listed(listed, Side::Decode, Some((tokens, 0)));
                     }
                     let (side, held) = sent(*dispatch);
                     room.sent_listed(listed, side, held);
@@ -431,7 +436,13 @@ impl Loaded<'_, '_> {
             (OfLease::Offered { .. }, _) => {}
             (OfLease::Listed { room, listed }, Said::Dispatched(dispatch, _)) => {
                 let (side, counted) = sent(*dispatch);
-                room.sent_listed(&listed, side, counted);
+                match (side, counted) {
+                    (Side::Decode, Some((tokens, _))) => {
+                        let placed = went();
+                        listed.set_decode(Some(admitted), &room, &placed, tokens);
+                    }
+                    _ => room.sent_listed(&listed, side, counted),
+                }
                 admitted.keep_out(lease, OfLease::Listed { room, listed });
             }
             (OfLease::Listed { room, listed }, _) => {

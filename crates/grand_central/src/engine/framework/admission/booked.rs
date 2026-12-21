@@ -886,14 +886,42 @@ impl Admitted {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn counted_side(&self, lease: u64, side: Side, tokens: Option<(u32, u32)>) {
+    pub(crate) fn ended_side(&self, lease: u64, side: Side) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
-        match (standing.outs.get_mut(&lease), tokens) {
-            (Some(OfLease::Listed { room, listed }), count) => {
-                room.sent_listed(listed, side, count);
+        match standing.outs.get_mut(&lease) {
+            Some(OfLease::Listed { room, listed }) => room.sent_listed(listed, side, None),
+            Some(OfLease::Offered {
+                ended,
+                decode_tokens,
+                ..
+            }) => {
+                *ended = Some(side);
+                if side == Side::Decode {
+                    *decode_tokens = None;
+                }
             }
-            (Some(OfLease::Offered { ended, .. }), None) => *ended = Some(side),
-            _ => {}
+            None => {}
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn counted_decode(&self, lease: u64, placed: &Target, tokens: u32) {
+        let mut standing = self.bookings.of(Key::Lease(lease)).lock();
+        match standing.outs.get_mut(&lease) {
+            Some(OfLease::Listed { room, listed }) => {
+                listed.set_decode(Some(self), room, placed, tokens);
+            }
+            Some(OfLease::Offered {
+                ended,
+                decode_tokens,
+                ..
+            }) => {
+                if *ended == Some(Side::Decode) {
+                    *ended = None;
+                }
+                *decode_tokens = Some(tokens);
+            }
+            None => {}
         }
     }
 
