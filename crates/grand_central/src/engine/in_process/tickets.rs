@@ -728,11 +728,6 @@ impl Ticket {
         self.waiter.end(NOW);
     }
 
-    fn turn(&mut self, now: Instant, booked: TurnBooking) {
-        self.mark_turned(now, booked);
-        self.notify_turn();
-    }
-
     fn booked_room(&self) -> Option<u64> {
         match self.stands {
             Stands::Turned(_, booked) => booked.room(),
@@ -935,7 +930,6 @@ impl File {
                     TurnBooking::None
                 };
                 ticket.mark_turned(now, booked);
-                Self::tell(told, ticket, id);
                 turned = true;
             }
             // No rings or by-size order here: tested before the loop.
@@ -943,6 +937,7 @@ impl File {
             *waiting = waiting.saturating_sub(1);
             if let Some(ticket) = filed {
                 ticket.notify_turn();
+                Self::tell(told, ticket, id);
             }
             if unlisted && turned {
                 break;
@@ -976,13 +971,13 @@ impl File {
                     TurnBooking::None
                 };
                 ticket.mark_turned(now, booked);
-                Self::tell(told, ticket, id);
                 turned = true;
             }
             order.leave_first(filed.as_deref());
             *waiting = waiting.saturating_sub(1);
             if let Some(ticket) = filed {
                 ticket.notify_turn();
+                Self::tell(told, ticket, id);
             }
             if unlisted && turned {
                 break;
@@ -1030,10 +1025,10 @@ impl File {
                 ticket.counts = Counts::Aged;
                 ticket.starved = true;
                 ticket.mark_turned(now, TurnBooking::Aged(room.number()));
-                Self::tell(turned, ticket, id);
                 order.leave(&(band, id), ticket);
                 *waiting = waiting.saturating_sub(1);
                 ticket.notify_turn();
+                Self::tell(turned, ticket, id);
                 true
             });
         }
@@ -1265,10 +1260,10 @@ impl File {
                 break;
             }
             ticket.mark_turned(now, TurnBooking::Room(room.number()));
-            Self::tell(turned, ticket, id);
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
             ticket.notify_turn();
+            Self::tell(turned, ticket, id);
         }
         if order.len() > 1 {
             Self::chosen(tickets, turned, (order, waiting), room, now);
@@ -1311,10 +1306,10 @@ impl File {
                 break;
             }
             ticket.mark_turned(now, TurnBooking::Room(room.number()));
-            Self::tell(turned, ticket, id);
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
             ticket.notify_turn();
+            Self::tell(turned, ticket, id);
         }
         if order.len() > 1 {
             Self::chosen(tickets, turned, (order, waiting), room, now);
@@ -1395,13 +1390,13 @@ impl File {
             let booked = room.book(ticket.part, ticket.pools, Some(band));
             if booked {
                 ticket.mark_turned(now, TurnBooking::Room(room.number()));
-                Self::tell(turned, ticket, at.1);
                 order.leave(&at, ticket);
                 *waiting = waiting.saturating_sub(1);
             }
             by.went(order, at, booked);
             if booked {
                 ticket.notify_turn();
+                Self::tell(turned, ticket, at.1);
             }
         }
     }
@@ -2907,6 +2902,7 @@ impl Tickets {
     fn applied(file: &mut File, rooms: &impl Rooms, now: Instant) {
         file.under = file.under.max(rooms.number());
         let mut moves: FxHashMap<(Arc<str>, Arc<str>), Vec<Move>> = FxHashMap::default();
+        let mut turned = Vec::new();
         for (&id, ticket) in &mut file.tickets {
             if ticket.stands == Stands::Closed {
                 continue;
@@ -2931,8 +2927,8 @@ impl Tickets {
                 ticket.counts = Counts::Nothing;
             }
             if ticket.stands == Stands::Waiting {
-                ticket.turn(now, TurnBooking::None);
-                File::tell(&mut file.turned, ticket, id);
+                ticket.mark_turned(now, TurnBooking::None);
+                turned.push(id);
             }
         }
         let tickets = &file.tickets;
@@ -2952,6 +2948,12 @@ impl Tickets {
         }
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
+        for id in turned {
+            if let Some(ticket) = file.tickets.get(&id) {
+                ticket.notify_turn();
+                File::tell(&mut file.turned, ticket, id);
+            }
+        }
         let _ = file.wake_all(rooms, now, true);
     }
 

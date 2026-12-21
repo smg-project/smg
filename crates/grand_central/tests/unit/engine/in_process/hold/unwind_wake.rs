@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     future::Future,
+    panic::{catch_unwind, AssertUnwindSafe},
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -882,4 +883,310 @@ async fn nested_fault_in_panic_payload_drop_does_not_steal_outer_recovery_wake()
     );
     assert!(!admitted.takes_owed());
     drop(place(Some(t3)).expect("t3 places cleanly"));
+}
+
+#[tokio::test]
+async fn panicking_gateway_waker_with_spare_capacity_does_not_double_book_ticket() {
+    struct ReleaseGuardFilter(Arc<Mutex<Option<WorkerLoadGuard>>>);
+    impl std::fmt::Debug for ReleaseGuardFilter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ReleaseGuardFilter")
+        }
+    }
+    impl Filter for ReleaseGuardFilter {
+        fn name(&self) -> &'static str {
+            "release-guard"
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            drop(self.0.lock().take());
+            true
+        }
+    }
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy", "release-guard"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    }))
+    .expect("valid spec");
+
+    for with_fourth in [false, true] {
+        let release_guard: Arc<Mutex<Option<WorkerLoadGuard>>> = Arc::new(Mutex::new(None));
+        let release_for_filter = Arc::clone(&release_guard);
+        let mut catalog = StageRegistry::builtin()
+            .holding_requests()
+            .counting_worker_load();
+        catalog
+            .filter("release-guard", move || {
+                Box::new(ReleaseGuardFilter(Arc::clone(&release_for_filter)))
+            })
+            .expect("free filter name");
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let raw = pool(2);
+        let custom0 = without_runtime_state(Arc::clone(&raw[0]));
+        let custom1 = without_runtime_state(Arc::clone(&raw[1]));
+        let members = PublishedList::new(Arc::from([Arc::clone(&custom0), Arc::clone(&custom1)]));
+        let place = |ticket: Option<Ticket>| {
+            engine.place(&request(
+                -100,
+                0,
+                ticket,
+                WorkerLists::Single(members.lent()),
+            ))
+        };
+        let gw = GatewayId(7);
+        let ask_remote = || {
+            let mut asks = Asks::of(stated(), Some(&members));
+            asks.request.facts.priority = -100;
+            let asker = Asker {
+                ticket: None,
+                wait_left: None,
+                minted_under: LeaseId::OWN,
+                holds: true,
+                gateway: gw,
+                body_tokens: 0,
+            };
+            let doc = engine.in_force();
+            let own = engine.under(&doc).for_ticket(None, gw);
+            own.decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None)
+                .expect("remote decision")
+                .0
+        };
+
+        drop(place(None).expect("staffs 2-worker unobservable pool"));
+        let g0 = Placed::from(Arc::clone(&custom0)).guard(None);
+        let g1 = Placed::from(Arc::clone(&custom1)).guard(None);
+
+        let Err(Unplaced::Held(t2)) = place(None) else {
+            panic!("t2 must queue at 2/2");
+        };
+        let Decision::Queue(q3) = ask_remote() else {
+            panic!("remote t3 must queue at 2/2");
+        };
+        let t3_id = q3.ticket;
+        let t4 = with_fourth.then(|| match place(None) {
+            Err(Unplaced::Held(t)) => t,
+            other => panic!("t4 must queue behind t3, got {other:?}"),
+        });
+
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        let mut turn2 = pin!(engine.turn(t2));
+        let mut turn4 = t4.map(|t| Box::pin(engine.turn(t)));
+        assert!(turn2.as_mut().poll(&mut noop_cx).is_pending());
+        if let Some(turn4) = turn4.as_mut() {
+            assert!(turn4.as_mut().poll(&mut noop_cx).is_pending());
+        }
+
+        drop(g0);
+        engine.sweep(Instant::now());
+        assert_eq!(turn2.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+
+        let turns = engine.tickets.turned_of(gw);
+        let mut told = pin!(turns.told());
+        let bad_waker = Waker::from(Arc::new(PanickingWake));
+        let mut bad_cx = Context::from_waker(&bad_waker);
+        assert!(told.as_mut().poll(&mut bad_cx).is_pending());
+
+        *release_guard.lock() = Some(g1);
+        assert_eq!(
+            place(Some(t2)).err(),
+            Some(Unplaced::Refused(DecisionRefused::Faulted)),
+            "gateway waker panic in end_turn must fault placement"
+        );
+        assert!(
+            release_guard.lock().is_none(),
+            "release-guard filter must have dropped g1 before Booking::end_turn"
+        );
+        assert_eq!(engine.faults(), 1);
+        assert_eq!(engine.unheard(), 0);
+        assert_eq!(
+            turns.take_unless(|| false).expect("listed"),
+            vec![t3_id],
+            "t3 must be listed once for its gateway"
+        );
+        assert_eq!(
+            engine
+                .tickets
+                .waiting()
+                .iter()
+                .map(|(_, n)| *n)
+                .sum::<u32>(),
+            0,
+            "with_fourth={with_fourth}: waiting order must be empty after spare-capacity retry"
+        );
+        assert_eq!(
+            held(engine).1,
+            0,
+            "with_fourth={with_fourth}: p2 booking rolled back"
+        );
+        let expected_stood = if with_fourth { 2 } else { 1 };
+        assert_eq!(
+            stood(engine).1,
+            expected_stood,
+            "with_fourth={with_fourth}: recovery retry must not double-book t3"
+        );
+        if let Some(turn4) = turn4.as_mut() {
+            assert_eq!(
+                turn4.as_mut().poll(&mut noop_cx),
+                Poll::Ready(Turn::Now),
+                "t4 must receive the rolled-back spare slot"
+            );
+        }
+
+        assert!(engine
+            .tickets
+            .give_up(t3_id, &*engine.in_force(), Instant::now()));
+        if let Some(t4) = t4 {
+            drop(place(Some(t4)).expect("t4 places cleanly"));
+        }
+        assert_eq!(
+            stood(engine).1,
+            0,
+            "with_fourth={with_fourth}: releasing granted turns must leave zero leaked bookings"
+        );
+        let p_a = place(None).expect("slot 1/2 free");
+        let p_b = place(None).expect("slot 2/2 free");
+        drop((p_a, p_b));
+    }
+}
+
+#[tokio::test]
+async fn panicking_waker_during_spec_apply_does_not_leave_turned_ticket_in_order() {
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let queues1 = json!([
+        { "priority": -100, "size": 4, "timeout_ms": 1000 },
+        { "priority": -1, "size": 4, "timeout_ms": 1000 }
+    ]);
+    let queues2 = json!([
+        { "priority": -100, "size": 4, "timeout_ms": 1000 }
+    ]);
+
+    for remote_dropped in [false, true] {
+        let spec1 = queued(
+            holding(stock("round_robin"), 1, load_limits.clone(), 4),
+            queues1.clone(),
+        );
+        let spec2 = queued(
+            holding(stock("round_robin"), 2, load_limits.clone(), 4),
+            queues2.clone(),
+        );
+        let engine = hosted(&spec1);
+        let members = PublishedList::new(pool(1));
+        let place = |priority: i32, ticket: Option<Ticket>| {
+            engine.place(&request(
+                priority,
+                0,
+                ticket,
+                WorkerLists::Single(members.lent()),
+            ))
+        };
+
+        let mut p1 = place(-100, None).expect("p1 takes 1/1 slot");
+        p1.sent(Side::Single);
+
+        let gw = GatewayId(9);
+        let (local_dropped, remote_dropped_id) = if remote_dropped {
+            let mut asks = Asks::of(stated(), Some(&members));
+            asks.request.facts.priority = -10;
+            let asker = Asker {
+                ticket: None,
+                wait_left: None,
+                minted_under: LeaseId::OWN,
+                holds: true,
+                gateway: gw,
+                body_tokens: 0,
+            };
+            let doc = engine.in_force();
+            let own = engine.under(&doc).for_ticket(None, gw);
+            let Decision::Queue(q) = own
+                .decide_without_lease_beside(&asks, Some(&asker), Instant::now(), None)
+                .expect("remote decision")
+                .0
+            else {
+                panic!("remote dropped ticket must queue");
+            };
+            (None, Some(q.ticket))
+        } else {
+            let Err(Unplaced::Held(t)) = place(-10, None) else {
+                panic!("local dropped ticket must queue");
+            };
+            (Some(t), None)
+        };
+        let Err(Unplaced::Held(t_kept)) = place(-100, None) else {
+            panic!("kept ticket must queue behind dropped band");
+        };
+
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        let bad_waker = Waker::from(Arc::new(PanickingWake));
+        let mut bad_cx = Context::from_waker(&bad_waker);
+        let mut turn_dropped = local_dropped.map(|t| Box::pin(engine.turn(t)));
+        let turns = remote_dropped.then(|| engine.tickets.turned_of(gw));
+        let mut told = turns.as_ref().map(|t| Box::pin(t.told()));
+        if let Some(turn_dropped) = turn_dropped.as_mut() {
+            assert!(turn_dropped.as_mut().poll(&mut bad_cx).is_pending());
+        }
+        if let Some(told) = told.as_mut() {
+            assert!(told.as_mut().poll(&mut bad_cx).is_pending());
+        }
+        let mut turn_kept = pin!(engine.turn(t_kept));
+        assert!(turn_kept.as_mut().poll(&mut noop_cx).is_pending());
+
+        let applied2 = validated(&spec2);
+        let res = catch_unwind(AssertUnwindSafe(|| engine.apply(applied2)));
+        assert!(res.is_err(), "panicking waker must unwind spec apply");
+
+        assert_eq!(
+            engine.tickets.waiting().iter().map(|(_, n)| *n).sum::<u32>(),
+            1,
+            "remote_dropped={remote_dropped}: turned ticket must be unlinked before waker notification"
+        );
+        if let Some(turn_dropped) = turn_dropped.as_mut() {
+            assert_eq!(
+                turn_dropped.as_mut().poll(&mut noop_cx),
+                Poll::Ready(Turn::Now)
+            );
+        }
+        if let Some(id) = remote_dropped_id {
+            assert_eq!(
+                turns
+                    .as_ref()
+                    .expect("turns")
+                    .take_unless(|| false)
+                    .expect("listed"),
+                vec![id]
+            );
+            assert!(engine
+                .tickets
+                .give_up(id, &*engine.in_force(), Instant::now()));
+        } else if let Some(t) = local_dropped {
+            assert!(engine
+                .tickets
+                .give_up(t.id, &*engine.in_force(), Instant::now()));
+        }
+
+        p1.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        drop(p1);
+        engine.sweep(Instant::now());
+        assert_eq!(
+            turn_kept.as_mut().poll(&mut noop_cx),
+            Poll::Ready(Turn::Now),
+            "remote_dropped={remote_dropped}: kept waiter must wake without stale head skipping the order"
+        );
+        drop(place(-100, Some(t_kept)).expect("kept ticket places cleanly"));
+    }
 }
