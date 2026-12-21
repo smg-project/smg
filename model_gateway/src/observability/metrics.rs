@@ -1368,8 +1368,9 @@ impl Metrics {
             streaming,
         );
     }
-    /// Records a terminal router duration. Inside a preemption watch the duration waits for the
-    /// watch to pick the answer, and a put-out discards it.
+    /// Records a terminal router duration. Inside a preemption watch it waits for the watch to
+    /// pick the answer, in one slot with the request's error and under the labels that
+    /// `record_router_request` noted: the last outcome recorded counts, and a put-out replaces it.
     pub fn record_router_duration(
         router_type: &'static str,
         backend_type: &'static str,
@@ -1390,8 +1391,9 @@ impl Metrics {
             duration,
         );
     }
-    /// Records a terminal router error. Inside a preemption watch the error waits for the watch to
-    /// pick the answer, and a put-out replaces it: only a request's last error is counted.
+    /// Records a terminal router error. Inside a preemption watch it waits for the watch to
+    /// pick the answer, in one slot with the request's duration and under the labels that
+    /// `record_router_request` noted: the last outcome recorded counts, and a put-out replaces it.
     pub fn record_router_error(
         router_type: &'static str,
         backend_type: &'static str,

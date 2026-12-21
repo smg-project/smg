@@ -1404,6 +1404,10 @@ impl AppContextBuilder {
         let orchestrator = McpOrchestrator::new(config)
             .await
             .map_err(|e| format!("Failed to initialize MCP orchestrator: {e}"))?;
+        if let Some(mcp_config) = router_config.mcp_config.as_ref() {
+            orchestrator
+                .note_configured_static_servers(mcp_config.servers.iter().map(|s| s.name.clone()));
+        }
 
         mcp_orchestrator_lock
             .set(Arc::new(orchestrator))

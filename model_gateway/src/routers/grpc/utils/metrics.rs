@@ -17,7 +17,10 @@ use crate::{
             },
         },
         error::{extract_error_code_from_response, is_admission_refusal, is_client_fault},
-        grpc::common::stages::SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
+        grpc::common::{
+            responses::{history, utils},
+            stages::SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
+        },
         PD_PREFILL_QUEUE_FULL, PD_PREFILL_QUEUE_TIMEOUT,
     },
 };
@@ -84,7 +87,9 @@ pub(crate) fn error_type_for_response(response: &Response) -> &'static str {
         || is_client_fault(response)
         || matches!(
             code,
-            "previous_response_not_found" | "conversation_not_found" | "item_not_found"
+            utils::PREVIOUS_RESPONSE_NOT_FOUND_CODE
+                | history::CONVERSATION_NOT_FOUND_CODE
+                | history::ITEM_NOT_FOUND_CODE
         )
     {
         return metrics_labels::ERROR_VALIDATION;

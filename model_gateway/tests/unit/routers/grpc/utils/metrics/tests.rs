@@ -376,16 +376,24 @@ fn a_policy_preempted_response_counts_as_unavailable_and_overload_shed() {
 async fn responses_client_faults_classify_as_validation_error_while_preserving_infra_failures() {
     use std::sync::Arc;
 
-    use openai_protocol::responses::ResponseTool;
+    use openai_protocol::responses::{ResponseTool, ResponsesRequest};
     use serde_json::json;
-    use smg_data_connector::{MemoryResponseStorage, ResponseStorage};
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+        ResponseStorage,
+    };
     use smg_mcp::{McpConfig, McpOrchestrator};
     use tokio::net::TcpListener;
 
     use crate::routers::{
         common::openai_bridge::FormatRegistry,
         error,
-        grpc::common::responses::{ensure_mcp_connection, previous_response_chain},
+        grpc::common::responses::{
+            ensure_mcp_connection,
+            history::{HistoryStores, CONVERSATION_NOT_FOUND_CODE, ITEM_NOT_FOUND_CODE},
+            load_history, previous_response_chain,
+            utils::PREVIOUS_RESPONSE_NOT_FOUND_CODE,
+        },
     };
 
     let storage: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
@@ -393,6 +401,10 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
         .await
         .expect_err("missing previous response returns 404");
     assert_eq!(missing_prev.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        extract_error_code_from_response(&missing_prev),
+        PREVIOUS_RESPONSE_NOT_FOUND_CODE
+    );
     assert_eq!(
         error_type_for_response(&missing_prev),
         metrics_labels::ERROR_VALIDATION
@@ -402,20 +414,42 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
         metrics_labels::REASON_INVALID_REQUEST
     );
 
-    for (code, msg) in [
-        ("conversation_not_found", "Conversation 'c1' not found."),
-        ("item_not_found", "Item with id 'item_1' not found."),
+    let conversations = MemoryConversationStorage::new();
+    let conversation_items = MemoryConversationItemStorage::new();
+    let stores = HistoryStores {
+        responses: &storage,
+        conversations: &conversations,
+        conversation_items: &conversation_items,
+    };
+    let missing_conv_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": "hi",
+        "conversation": "conv_missing"
+    }))
+    .expect("request naming missing conversation");
+    let missing_item_req: ResponsesRequest = serde_json::from_value(json!({
+        "model": "m",
+        "input": [{"type": "item_reference", "id": "item_missing"}]
+    }))
+    .expect("request naming missing item_reference");
+    for (req, expected_code) in [
+        (&missing_conv_req, CONVERSATION_NOT_FOUND_CODE),
+        (&missing_item_req, ITEM_NOT_FOUND_CODE),
     ] {
-        let resp = error::not_found(code, msg);
+        let resp = load_history(stores, req, None)
+            .await
+            .expect_err("missing history resource returns 404");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{expected_code}");
+        assert_eq!(extract_error_code_from_response(&resp), expected_code);
         assert_eq!(
             error_type_for_response(&resp),
             metrics_labels::ERROR_VALIDATION,
-            "{code}"
+            "{expected_code}"
         );
         assert_eq!(
             error_reason_for_response(&resp),
             metrics_labels::REASON_INVALID_REQUEST,
-            "{code}"
+            "{expected_code}"
         );
     }
 
@@ -455,20 +489,26 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
         metrics_labels::REASON_INVALID_REQUEST
     );
 
-    let bad_scheme: ResponseTool = serde_json::from_value(json!({
-        "type": "mcp",
-        "server_label": "ws",
-        "server_url": "wss://example.com/sse"
-    }))
-    .expect("mcp tool with unsupported scheme");
-    let scheme_resp = ensure_mcp_connection(&orchestrator, &format_registry, Some(&[bad_scheme]))
-        .await
-        .expect_err("unsupported server_url scheme returns 424");
-    assert_eq!(scheme_resp.status(), StatusCode::FAILED_DEPENDENCY);
-    assert_eq!(
-        error_type_for_response(&scheme_resp),
-        metrics_labels::ERROR_VALIDATION
-    );
+    for (label, url) in [
+        ("ws", "wss://example.com/sse"),
+        ("sse", "https://example.com/sse"),
+    ] {
+        let bad_url: ResponseTool = serde_json::from_value(json!({
+            "type": "mcp",
+            "server_label": label,
+            "server_url": url
+        }))
+        .expect("mcp tool with undialed server_url");
+        let url_resp = ensure_mcp_connection(&orchestrator, &format_registry, Some(&[bad_url]))
+            .await
+            .expect_err("undialed server_url returns 424");
+        assert_eq!(url_resp.status(), StatusCode::FAILED_DEPENDENCY, "{url}");
+        assert_eq!(
+            error_type_for_response(&url_resp),
+            metrics_labels::ERROR_VALIDATION,
+            "{url}"
+        );
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -501,6 +541,75 @@ async fn responses_client_faults_classify_as_validation_error_while_preserving_i
         error_type_for_response(&dep_resp),
         metrics_labels::ERROR_INTERNAL
     );
+
+    let optional_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind optional mcp listener");
+    let optional_port = optional_listener
+        .local_addr()
+        .expect("optional listener addr")
+        .port();
+    let optional_cfg = McpConfig {
+        servers: vec![smg_mcp::McpServerConfig {
+            name: "optional-down".to_string(),
+            transport: smg_mcp::McpTransport::Streamable {
+                url: format!("http://127.0.0.1:{optional_port}/mcp"),
+                token: None,
+                headers: Default::default(),
+            },
+            proxy: None,
+            required: false,
+            tools: None,
+            builtin_type: None,
+            builtin_tool_name: None,
+            internal: false,
+        }],
+        pool: Default::default(),
+        proxy: None,
+        warmup: Vec::new(),
+        inventory: Default::default(),
+        policy: Default::default(),
+    };
+    let optional_accept = async {
+        while let Ok((stream, _)) = optional_listener.accept().await {
+            drop(stream);
+        }
+        std::future::pending().await
+    };
+    let optional_orchestrator = Arc::new(
+        tokio::select! {
+            res = McpOrchestrator::new(optional_cfg) => res,
+            res = optional_accept => res,
+        }
+        .expect("orchestrator with failed optional server"),
+    );
+    optional_orchestrator.note_configured_static_servers(["retrying-static".to_string()]);
+    for label in ["optional-down", "retrying-static"] {
+        let configured_label: ResponseTool =
+            serde_json::from_value(json!({"type": "mcp", "server_label": label}))
+                .expect("mcp tool naming configured unconnected server");
+        let configured_resp = ensure_mcp_connection(
+            &optional_orchestrator,
+            &format_registry,
+            Some(&[configured_label]),
+        )
+        .await
+        .expect_err("unconnected configured server returns 424");
+        assert_eq!(
+            configured_resp.status(),
+            StatusCode::FAILED_DEPENDENCY,
+            "{label}"
+        );
+        assert_eq!(
+            extract_error_code_from_response(&configured_resp),
+            "connect_mcp_server_failed"
+        );
+        assert_eq!(
+            error_type_for_response(&configured_resp),
+            metrics_labels::ERROR_INTERNAL,
+            "{label}"
+        );
+    }
 
     let model_miss = error::model_not_found("missing-model");
     assert_eq!(model_miss.status(), StatusCode::NOT_FOUND);

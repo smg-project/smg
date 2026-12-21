@@ -47,6 +47,11 @@ fn is_http_server_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
+/// A `server_url` that `connect_mcp_servers` dials: HTTP(S), and not the removed SSE transport.
+fn dials_server_url(url: &str) -> bool {
+    is_http_server_url(url) && !url.contains("/sse")
+}
+
 /// Connect each input's HTTP(S) URL, or bind a connected server by label when the URL is absent,
 /// and return the bindings that succeeded.
 pub async fn connect_mcp_servers(
@@ -345,10 +350,18 @@ pub async fn ensure_request_mcp_routing(
                 "Failed to connect to MCP servers. Check server_url and authorization, or that \
                  a server_label without server_url names a configured server.",
             );
-            let attempted = tools.iter().any(|t| {
-                matches!(t, ResponseTool::Mcp(m) if m.server_url.as_deref().map(str::trim).is_some_and(is_http_server_url))
+            let dependency_failure = tools.iter().any(|t| {
+                matches!(t, ResponseTool::Mcp(m) if m
+                .server_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || mcp_orchestrator.has_configured_static_server(&m.server_label),
+                    dials_server_url,
+                ))
             });
-            if !attempted {
+            if !dependency_failure {
                 error::mark_client_fault(&mut resp);
             }
             Err(resp)

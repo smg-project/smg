@@ -1141,6 +1141,107 @@ async fn an_mcp_tool_that_binds_nothing_is_refused_before_the_forward() {
     assert_eq!(bindings[0].server_key, "conf-static");
 }
 
+#[tokio::test]
+async fn failed_optional_static_server_is_not_client_fault_while_unknown_label_is() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let config = McpConfig {
+        servers: vec![McpServerConfig {
+            name: "optional-down".to_string(),
+            transport: McpTransport::Streamable {
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                token: None,
+                headers: HashMap::new(),
+            },
+            proxy: None,
+            required: false,
+            tools: None,
+            builtin_type: None,
+            builtin_tool_name: None,
+            internal: false,
+        }],
+        pool: Default::default(),
+        proxy: None,
+        warmup: Vec::new(),
+        inventory: Default::default(),
+        policy: Default::default(),
+    };
+    let accept = async {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+        std::future::pending().await
+    };
+    let orchestrator = Arc::new(
+        tokio::select! {
+            res = McpOrchestrator::new(config) => res,
+            res = accept => res,
+        }
+        .expect("optional static server failure still initializes orchestrator"),
+    );
+    assert!(!orchestrator.has_static_server("optional-down"));
+    let format_registry = FormatRegistry::new();
+
+    let optional_tool: ResponseTool =
+        serde_json::from_value(json!({"type": "mcp", "server_label": "optional-down"}))
+            .expect("label-only mcp tool");
+    let optional_resp =
+        ensure_request_mcp_routing(&orchestrator, &format_registry, &[optional_tool])
+            .await
+            .expect_err("unconnected optional server returns 424");
+    assert_eq!(optional_resp.status(), StatusCode::FAILED_DEPENDENCY);
+    assert!(
+        !error::is_client_fault(&optional_resp),
+        "configured but unconnected static server must stay a dependency failure"
+    );
+
+    orchestrator.note_configured_static_servers(["retrying-static".to_string()]);
+    let retrying_tool: ResponseTool =
+        serde_json::from_value(json!({"type": "mcp", "server_label": "retrying-static"}))
+            .expect("label-only retrying mcp tool");
+    let retrying_resp =
+        ensure_request_mcp_routing(&orchestrator, &format_registry, &[retrying_tool])
+            .await
+            .expect_err("retrying static server returns 424");
+    assert_eq!(retrying_resp.status(), StatusCode::FAILED_DEPENDENCY);
+    assert!(
+        !error::is_client_fault(&retrying_resp),
+        "retrying configured static server must stay a dependency failure"
+    );
+
+    let unknown_tool: ResponseTool =
+        serde_json::from_value(json!({"type": "mcp", "server_label": "typo"}))
+            .expect("unknown label-only mcp tool");
+    let unknown_resp = ensure_request_mcp_routing(&orchestrator, &format_registry, &[unknown_tool])
+        .await
+        .expect_err("unknown label returns 424");
+    assert_eq!(unknown_resp.status(), StatusCode::FAILED_DEPENDENCY);
+    assert!(error::is_client_fault(&unknown_resp));
+}
+
+#[tokio::test]
+async fn removed_sse_server_url_is_marked_client_fault() {
+    let (orchestrator, format_registry) = orchestrator_holding_conf_static().await;
+    for label in ["deepwiki", "conf-static"] {
+        let sse_tool: ResponseTool = serde_json::from_value(json!({
+            "type": "mcp",
+            "server_label": label,
+            "server_url": "https://example.com/sse"
+        }))
+        .expect("sse mcp tool");
+        let sse_resp = ensure_request_mcp_routing(&orchestrator, &format_registry, &[sse_tool])
+            .await
+            .expect_err("removed SSE server_url returns 424");
+        assert_eq!(sse_resp.status(), StatusCode::FAILED_DEPENDENCY);
+        assert!(
+            error::is_client_fault(&sse_resp),
+            "undialed https /sse URL must be marked client fault (label={label})"
+        );
+    }
+}
+
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_refused_server_url_is_named_masked() {
