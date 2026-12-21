@@ -872,6 +872,14 @@ pub(super) fn paired<const SHADOW: bool>(
     if both_open {
         let classes = scratch.pool_partners::<SHADOW>(table, &decode);
         if standing.any(|row| classed(classes, row.pair_class)) {
+            if !SHADOW && steers {
+                scratch.overload_pair = has_overload_pair(
+                    [prefill, decode],
+                    table,
+                    &mut scratch.decode.before_soft,
+                    &mut scratch.marks,
+                );
+            }
             return None;
         }
     }
@@ -919,6 +927,29 @@ pub(super) fn paired<const SHADOW: bool>(
         scratch.pool_partners::<false>(table, &decode);
     }
     None
+}
+
+#[cold]
+#[inline(never)]
+fn has_overload_pair(
+    [prefill, decode]: [Half<'_>; 2],
+    table: &PairTable<'_>,
+    classes: &mut Vec<u32>,
+    marks: &mut ClassBits,
+) -> bool {
+    let prefill_cx = lifted_cx(prefill.cx, true, false);
+    let decode_cx = lifted_cx(decode.cx, true, false);
+    let open = decode
+        .places()
+        .filter(|row| row.pair_class != 0 && decode.stands(row, &decode_cx))
+        .map(|row| row.pair_class);
+    table.partnered(open, classes, marks);
+    !classes.is_empty()
+        && prefill.places().any(|row| {
+            row.pair_class != 0
+                && classed(classes, row.pair_class)
+                && prefill.stands(row, &prefill_cx)
+        })
 }
 
 impl Scratch {

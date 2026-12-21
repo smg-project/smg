@@ -712,3 +712,140 @@ fn full_stalled_prefill_falls_back_to_overloaded_encoder_while_full_healthy_pref
         "overloaded full prefill keeps waiting instead of lifting encoder overload"
     );
 }
+
+#[test]
+fn missed_target_worker_behind_open_encoder_does_not_retry_overloaded_encoder() {
+    let steering = engine();
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 5), row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    bed.decodes = vec![
+        row(0, Role::Decode, 1, 0),
+        row(1, Role::Decode, 2, 0),
+        row(2, Role::Decode, 2, 0),
+    ];
+    let (facts, _) = bed.asked();
+    let open = Constraints::default();
+    let named = Constraints {
+        places: Some(&[0, 1, 2]),
+        target_worker: Some(1),
+        ..Constraints::default()
+    };
+    let (decision, placed) =
+        decide_under(&bed, &steering, &facts, bed.pools(), [&open, &named, &open]);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "target-worker"),
+        "missed decode target behind prefill 0 must not retry across overloaded encoder"
+    );
+    assert!(placed.encoders().is_empty());
+}
+
+#[test]
+fn open_encoder_with_overload_only_pair_does_not_widen_to_overloaded_encoder() {
+    let steering = engine();
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        overloaded(row(1, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(2)];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    bed.decodes = vec![
+        overloaded(row(0, Role::Decode, 1, 0)),
+        row(1, Role::Decode, 2, 0),
+    ];
+    let (decision, placed) = bed.decide_with(&steering);
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "partnered"),
+        "runtime A has an overload-only pair behind an open encoder; do not widen to runtime B"
+    );
+    assert!(placed.encoders().is_empty());
+
+    let (facts, _) = bed.asked();
+    let open = Constraints::default();
+    let only_a = Constraints {
+        places: Some(&[0]),
+        ..Constraints::default()
+    };
+    let (decision, placed) = decide_under(
+        &bed,
+        &steering,
+        &facts,
+        bed.pools(),
+        [&open, &only_a, &open],
+    );
+    let pick = decision
+        .pick()
+        .expect("narrowing decodes to runtime A lifts A's decode behind open encoder 0");
+    assert_eq!(pair_of(&decision), (0, 0));
+    assert_eq!(placed.encoders()[0].position, 0);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+
+    bed.decodes[0] = row(0, Role::Decode, 1, 0);
+    bed.decodes[0].health.stalled = true;
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision
+        .pick()
+        .expect("stalled decode in runtime A falls back to runtime B's overloaded encoder");
+    assert_eq!(pair_of(&decision), (1, 1));
+    assert_eq!(placed.encoders()[0].position, 1);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+}
+
+#[test]
+fn overloaded_encoder_fallback_evaluates_encoder_filters_without_rescanning_pool() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let mut steering = engine();
+    let encode = encode_profile(&steering).expect("encode profile") as usize;
+    own(&mut steering.profiles[encode])
+        .filters
+        .push(Box::new(CountsItsAsks(Arc::clone(&asked))));
+    refold(&mut steering);
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![
+        row(0, Role::Encode, 0, 0),
+        row(1, Role::Encode, 0, 0),
+        row(2, Role::Encode, 0, 0),
+        row(3, Role::Encode, 0, 0),
+        overloaded(row(4, Role::Encode, 0, 0)),
+    ];
+    bed.facts = vec![pushing(1), pushing(1), pushing(1), pushing(1), pushing(2)];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0)];
+    bed.prefill_classes = vec![2];
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision.pick().expect("overloaded encoder places class 2");
+    assert_eq!(placed.encoders()[0].position, 4);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        6,
+        "4 open + 1 overloaded in read, plus 1 in run_profile; no pool rescan"
+    );
+
+    asked.store(0, Ordering::Relaxed);
+    let mut stalled_open = row(1, Role::Prefill, 1, 0);
+    stalled_open.health.stalled = true;
+    bed.prefills[0].health.stalled = true;
+    bed.prefills[0].in_flight = 5;
+    bed.prefills.push(stalled_open);
+    bed.prefill_classes.push(1);
+    let (decision, placed) = bed.decide_with(&steering);
+    let pick = decision.pick().expect("least-loaded stalled pair picked");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
+    assert!(placed.encoders()[0].position < 4);
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        9,
+        "4 open + 1 overloaded in read, plus 4 open in run_profile; no retain rescan"
+    );
+}

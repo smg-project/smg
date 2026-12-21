@@ -9279,44 +9279,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_the_engine_places_nobody_for_is_placed_by_no_classic_policy() {
-        use smg_grand_central::{
-            document::{AppliedSpec, PolicySpec},
-            engine::{Candidate, Constraints, Filter, RequestFacts},
-            stages::StageRegistry,
-        };
-
         use crate::{
-            config::types::RoutingKeyOverrideConfig, routers::common::placement::tests::engine_on,
+            config::types::RoutingKeyOverrideConfig,
+            routers::common::placement::tests::hearing_encode_refused_on,
         };
 
-        #[derive(Debug)]
-        struct KeepsNone;
-
-        impl Filter for KeepsNone {
-            fn name(&self) -> &'static str {
-                "keeps-none"
-            }
-
-            fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
-                false
-            }
-        }
-
-        let mut stages = StageRegistry::builtin();
-        let added = stages.filter("keeps-none", || Box::new(KeepsNone));
-        assert!(added.is_ok(), "the name is free");
-        let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
-        let mut document = document.expect("the three sides' presets");
-        document.generation = 1;
-        let encode = document.profiles.get_mut("encode");
-        let encode = encode.expect("the encode side's profile");
-        encode.filter.push("keeps-none".into());
-        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         let policies = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,
             RoutingKeyOverrideConfig::default(),
         );
-        engine_on(&policies, spec.expect("the stages hold the filter"));
+        let _heard = hearing_encode_refused_on(&policies);
 
         let model = "epd-shed";
         let registry = ec_registry(
@@ -10093,7 +10065,7 @@ mod tests {
     async fn items_the_engine_places_nobody_for_read_one_503_whatever_their_count() {
         use crate::{
             config::types::RoutingKeyOverrideConfig,
-            routers::common::placement::tests::hearing_encode_on,
+            routers::common::placement::tests::{hearing_encode_on, hearing_encode_refused_on},
         };
 
         let model = "epd-overload-model";
@@ -10165,83 +10137,11 @@ mod tests {
             placed(&stage, items);
         }
         {
-            use smg_grand_central::{
-                document::{AppliedSpec, PolicySpec},
-                engine::{Candidate, Constraints, Decision, Filter, RequestFacts, Scorer, TieBand},
-                stages::{Lifecycle, StageRegistry},
-                tracking::{EventSet, Lease, ReleaseReason},
-            };
-
-            #[derive(Debug)]
-            struct KeepsNone;
-            impl Filter for KeepsNone {
-                fn name(&self) -> &'static str {
-                    "keeps-none-items"
-                }
-                fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
-                    false
-                }
-            }
-            #[derive(Debug)]
-            struct HearsPair(Arc<std::sync::Mutex<Vec<String>>>);
-            impl Lifecycle for HearsPair {
-                fn hears(&self) -> EventSet {
-                    EventSet::LEASE
-                }
-                fn on_decision_issued(&self, _: &Lease, _: &Decision) {
-                    self.0.lock().expect("heard").push("issued".to_owned());
-                }
-                fn on_released(&self, _: &Lease, reason: ReleaseReason) {
-                    self.0
-                        .lock()
-                        .expect("heard")
-                        .push(format!("released {reason:?}"));
-                }
-            }
-            impl Scorer for HearsPair {
-                fn name(&self) -> &'static str {
-                    "hears-pair"
-                }
-                fn score(
-                    &self,
-                    _: &RequestFacts<'_>,
-                    _: &[Candidate],
-                    _: &[u32],
-                    scores: &mut [f32],
-                ) -> TieBand {
-                    scores.fill(0.0);
-                    TieBand::NORMALIZED
-                }
-            }
-            let refused_heard: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-            let mut stages = StageRegistry::builtin();
-            let sink = Arc::clone(&refused_heard);
-            stages
-                .filter("keeps-none-items", || Box::new(KeepsNone))
-                .expect("free name");
-            stages
-                .scorer("hears-pair", move || Box::new(HearsPair(Arc::clone(&sink))))
-                .expect("free name");
-            let mut doc = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")
-                .expect("presets");
-            doc.generation = 1;
-            doc.profiles
-                .get_mut("encode")
-                .expect("encode")
-                .filter
-                .push("keeps-none-items".into());
-            let decode = doc.profiles.get_mut("decode").expect("decode");
-            decode.score = vec!["hears-pair".into()];
-            decode.pick = "best".into();
-            use crate::routers::common::placement::tests::engine_on;
             let refused_policies = PolicyRegistry::for_engine(
                 PolicyConfig::RoundRobin,
                 RoutingKeyOverrideConfig::default(),
             );
-            engine_on(
-                &refused_policies,
-                AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid"),
-            );
+            let refused_heard = hearing_encode_refused_on(&refused_policies);
             let refused_stage = WorkerSelectionStage::new(
                 Arc::clone(&registry),
                 Arc::new(refused_policies),
@@ -10249,7 +10149,7 @@ mod tests {
                 None,
             );
             for items in [one, two] {
-                refused_heard.lock().expect("heard").clear();
+                refused_heard.lock().expect("the stage heard").clear();
                 let refusal = refused_stage
                     .admit_encode_prefill_decode_workers(
                         model,
@@ -10261,7 +10161,7 @@ mod tests {
                     )
                     .await
                     .err()
-                    .expect("keeps-none places no item");
+                    .expect("nobody places no item");
                 assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(
                     error::extract_error_code_from_response(&refusal),
@@ -10269,7 +10169,7 @@ mod tests {
                 );
                 let released = "released Abandoned";
                 assert_eq!(
-                    refused_heard.lock().expect("heard").as_slice(),
+                    refused_heard.lock().expect("the stage heard").as_slice(),
                     ["issued", "issued", released, released]
                 );
             }
@@ -10765,6 +10665,57 @@ mod tests {
             assert_eq!(
                 (encoders[0].worker.url(), prefill.url(), decode.url()),
                 (url(8940).as_str(), url(8944).as_str(), url(8943).as_str()),
+                "engine {engine}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_encoder_with_overloaded_decode_beats_overloaded_encoder_in_disjoint_runtime() {
+        let model = "epd-disjoint-overload-decode";
+        let connector = "ECCPUConnector";
+        let url = |port: u16| format!("grpc://127.0.0.1:{port}");
+        for engine in [false, true] {
+            let registry = ec_registry(
+                model,
+                &[
+                    (8953, WorkerType::Encode, connector),
+                    (8954, WorkerType::Prefill, connector),
+                    (8955, WorkerType::Decode, connector),
+                ],
+            );
+            for (port, role) in [
+                (8950, WorkerType::Encode),
+                (8951, WorkerType::Prefill),
+                (8952, WorkerType::Decode),
+            ] {
+                let capability = sample_capability(role);
+                let worker = prepared_worker(model, port, role, Some(&capability), None);
+                registry.register(worker).unwrap();
+            }
+            let decode_a = registry.get_by_url(&url(8952)).expect("registered");
+            registry.set_worker_overloaded(&decode_a, true);
+            let encode_b = registry.get_by_url(&url(8953)).expect("registered");
+            registry.set_worker_overloaded(&encode_b, true);
+            let stage = WorkerSelectionStage::new(
+                registry,
+                Arc::new(epd_policies(None, engine, false)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let (encoders, prefill, decode, runtime) = stage
+                .select_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    &[vec![1]],
+                    one_image(false),
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("runtime A placed, engine {engine}"));
+            assert_eq!(runtime, RuntimeType::Sglang, "engine {engine}");
+            assert_eq!(
+                (encoders[0].worker.url(), prefill.url(), decode.url()),
+                (url(8950).as_str(), url(8951).as_str(), url(8952).as_str()),
                 "engine {engine}"
             );
         }

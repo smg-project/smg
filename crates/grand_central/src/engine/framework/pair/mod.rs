@@ -289,6 +289,7 @@ impl Engine {
         // A shed-over word an earlier decision left is cleared here ([`Scratch::shed_over`]).
         scratch.shed_over = None;
         scratch.liveness_full = false;
+        scratch.overload_pair = false;
         #[cfg(feature = "in-process")]
         scratch.set_decode_turn(None);
         scratch.single.reset_exclusions();

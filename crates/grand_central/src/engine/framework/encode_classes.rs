@@ -235,9 +235,12 @@ pub(super) fn number(from: &[u32], mask: &[u32], numbered: &mut Vec<u32>) {
 pub(super) struct EncoderClasses {
     open: ClassBits,
     member: ClassBits,
+    over: ClassBits,
     far_open: Vec<u32>,
     far_member: Vec<u32>,
+    far_over: Vec<u32>,
     opened: Vec<u32>,
+    overloaded: Vec<u32>,
     reached: Vec<u32>,
 }
 
@@ -252,6 +255,7 @@ impl EncoderClasses {
         places: Option<&[u32]>,
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
         open: impl Fn(&Candidate) -> bool,
+        overloaded: impl Fn(&Candidate) -> bool,
     ) -> bool {
         let width = encoders.len() + 1;
         self.open.reset(width);
@@ -260,6 +264,7 @@ impl EncoderClasses {
         self.far_member.clear();
         let mut any_member = false;
         self.opened.clear();
+        self.overloaded.clear();
         for (at, (row, of)) in (0u32..).zip(encoders.iter().zip(facts)) {
             if of.class != 0 && takes(at as usize, row, *of) {
                 any_member = true;
@@ -271,6 +276,8 @@ impl EncoderClasses {
                     if !self.open.insert(of.class) {
                         self.far_open.push(of.class);
                     }
+                } else if row.health.overloaded && overloaded(row) {
+                    self.overloaded.push(at);
                 }
             }
         }
@@ -293,7 +300,7 @@ impl EncoderClasses {
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
         open: impl Fn(&Candidate) -> bool,
     ) -> bool {
-        self.read(encoders, facts, places, takes, open);
+        self.read(encoders, facts, places, takes, open, |_| false);
         self.any_open()
     }
 
@@ -310,6 +317,16 @@ impl EncoderClasses {
             kept += 1;
         }
         self.opened.truncate(kept);
+        if !self.overloaded.is_empty() {
+            self.reached.clear();
+            number(&self.overloaded, places, &mut self.reached);
+            let mut kept = 0;
+            for &from in &self.reached {
+                self.overloaded[kept] = self.overloaded[from as usize];
+                kept += 1;
+            }
+            self.overloaded.truncate(kept);
+        }
         self.open.reset(width);
         self.far_open.clear();
         for &at in &self.opened {
@@ -318,6 +335,41 @@ impl EncoderClasses {
                 self.far_open.push(class);
             }
         }
+    }
+
+    /// Indexes overloaded classes when one lies outside `open()`; leaves `open()` and `opened()`
+    /// intact.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn widen_overloaded(&mut self, facts: &[EncoderFacts]) -> bool {
+        let class_of = |at: u32| facts.get(at as usize).map_or(0, |of| of.class);
+        if !self
+            .overloaded
+            .iter()
+            .any(|&at| !self.open().holds(class_of(at)))
+        {
+            return false;
+        }
+        self.over.reset(facts.len() + 1);
+        self.far_over.clear();
+        for &at in &self.overloaded {
+            let class = class_of(at);
+            if !self.over.insert(class) {
+                self.far_over.push(class);
+            }
+        }
+        self.far_over.sort_unstable();
+        true
+    }
+
+    #[inline(always)]
+    pub(super) fn serves_widened(&self, class: u32) -> bool {
+        self.open().holds(class) || holds(&self.over, &self.far_over, class)
+    }
+
+    #[inline(always)]
+    pub(super) fn every_widened(&self, classes: &[u32]) -> bool {
+        classes.iter().all(|&class| self.serves_widened(class))
     }
 
     #[inline(always)]
@@ -349,8 +401,9 @@ impl EncoderClasses {
         &self.opened
     }
 
-    pub(super) fn retain_opened(&mut self, keep: impl Fn(u32) -> bool) {
-        self.opened.retain(|&at| keep(at));
+    #[inline(always)]
+    pub(super) fn overloaded(&self) -> &[u32] {
+        &self.overloaded
     }
 }
 

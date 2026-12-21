@@ -1010,7 +1010,12 @@ pub struct Scratch {
     /// stands as that decision left it until [`Self::prefill_turn`] reads it.
     #[cfg(feature = "in-process")]
     prefill_key: u32,
+    /// Set by `vetoed::paired` where the pair's `has-capacity` shed came from its liveness tier,
+    /// cleared by `Engine::decide_pair_into`; read by the encode pass right behind that call.
     liveness_full: bool,
+    /// Set by `vetoed::paired` on an early `None` when a pair still stands with overload lifted,
+    /// cleared by `Engine::decide_pair_into`; read by the encode pass right behind that call.
+    overload_pair: bool,
 }
 
 /// The list a decision shed its request over, by the decision's own word

@@ -247,7 +247,7 @@ request ──> route (HTTP or gRPC, any family)
 
   With no shed option, encoders over their overload thresholds take the items under both **[built]**.
   The encode pass lifts the veto where no encoder is open (section 5.6, step 8).
-  It also lifts the veto beside an open encoder when no open encoder serves a non-stalled pair **[built]**, preferring open encoders whenever one serves a pair.
+  It also lifts the veto beside an open encoder when no open encoder serves a non-stalled pair **[built]**; an open encoder still takes the items whenever the chosen pair's class has one.
 
   Four answers are not the classic lines'.
   Prefills all at their admission limit make the route wait for a slot, as a pair's do.
