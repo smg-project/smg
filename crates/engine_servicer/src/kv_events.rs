@@ -670,15 +670,14 @@ impl RankClock {
         heartbeat_backoff: Duration,
     ) -> bool {
         let changed = self.changed_since_sent(record);
-        let trailing = self.trailing_refresh_due(now);
         let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
             .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
-        if !changed && !trailing && silent_for < due_after {
+        if !changed && silent_for < due_after {
             return false;
         }
-        self.idle_heartbeats = if changed || trailing {
+        self.idle_heartbeats = if changed {
             0
         } else {
             self.idle_heartbeats.saturating_add(1)
@@ -717,22 +716,21 @@ impl RankClock {
         self.idle_heartbeats = 0;
     }
 
-    pub(crate) fn schedule_trailing_refresh(&mut self) {
-        if let Some(at) = self.last_sent_at {
-            self.trailing_refresh_at = Some(at + STAMP_MAX_GAP);
-        }
+    pub(crate) fn schedule_trailing_refresh(&mut self, now: tokio::time::Instant) {
+        self.trailing_refresh_at.get_or_insert(now + STAMP_MAX_GAP);
     }
 
     pub(crate) fn trailing_refresh_at(&self) -> Option<tokio::time::Instant> {
         self.trailing_refresh_at
     }
 
-    pub(crate) fn trailing_refresh_due(&self, now: tokio::time::Instant) -> bool {
-        self.trailing_refresh_at.is_some_and(|at| now >= at)
-    }
-
-    pub(crate) fn clear_trailing_refresh(&mut self) {
-        self.trailing_refresh_at = None;
+    pub(crate) fn take_trailing_refresh_if_due(&mut self, now: tokio::time::Instant) -> bool {
+        if self.trailing_refresh_at.is_some_and(|at| now >= at) {
+            self.trailing_refresh_at = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn stamp_gate(&self, now: tokio::time::Instant) -> StampGate {
@@ -1811,7 +1809,7 @@ enum SnapshotPhase {
     None,
     Building(Arc<SnapshotBuild>),
     Serving {
-        _build: Arc<SnapshotBuild>,
+        build: Arc<SnapshotBuild>,
         chunks: Arc<SnapshotChunks>,
         next: u32,
     },
@@ -1882,7 +1880,7 @@ impl Subscriber {
                 clock.published();
                 let gate = clock.stamp_gate(now);
                 if gate == StampGate::Skip {
-                    clock.schedule_trailing_refresh();
+                    clock.schedule_trailing_refresh(now);
                 }
                 gate
             }
@@ -1897,12 +1895,12 @@ impl Subscriber {
         if gate == StampGate::IfChanged {
             if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
                 if !clock.changed_since_sent(&current) {
-                    clock.schedule_trailing_refresh();
+                    clock.schedule_trailing_refresh(now);
                     return batch;
                 }
             }
         }
-        let record = self.record(rank, current, false, now);
+        let record = self.record(rank, current, false, false, now);
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
             clock.sent(&record, now);
         }
@@ -1926,6 +1924,7 @@ impl Subscriber {
         rank: Option<i32>,
         mut record: common::EngineLoad,
         load_only: bool,
+        force_telemetry: bool,
         now: tokio::time::Instant,
     ) -> common::EngineLoad {
         self.sample += 1;
@@ -1933,7 +1932,7 @@ impl Subscriber {
         record.load_only = load_only;
         // Full telemetry also goes once per heartbeat interval during continuous event streams so
         // capacity and fixed counts never starve under sustained load.
-        let send_telemetry = load_only
+        let send_telemetry = force_telemetry
             || self
                 .last_telemetry_at
                 .get(&rank)
@@ -1946,15 +1945,35 @@ impl Subscriber {
         record
     }
 
-    fn queue_due_records(&mut self, now: tokio::time::Instant, on_tick: bool) {
+    fn queue_overdue_refreshes(&mut self, exclude_rank: Option<i32>) -> bool {
+        if self.source.is_none()
+            || !self.clocks.iter().zip(&self.ranks).any(|(clock, &rank)| {
+                Some(rank) != exclude_rank && clock.trailing_refresh_at().is_some()
+            })
+        {
+            return false;
+        }
+        self.queue_due_records(tokio::time::Instant::now(), false, exclude_rank);
+        !self.due.is_empty()
+    }
+
+    fn queue_due_records(
+        &mut self,
+        now: tokio::time::Instant,
+        on_tick: bool,
+        exclude_rank: Option<i32>,
+    ) {
         for index in 0..self.clocks.len() {
             let Some(&rank) = self.ranks.get(index) else {
                 continue;
             };
+            if Some(rank) == exclude_rank {
+                continue;
+            }
             let trailing_due = self
                 .clocks
-                .get(index)
-                .is_some_and(|clock| clock.trailing_refresh_due(now));
+                .get_mut(index)
+                .is_some_and(|clock| clock.take_trailing_refresh_if_due(now));
             if !on_tick && !trailing_due {
                 continue;
             }
@@ -1963,33 +1982,23 @@ impl Subscriber {
             let sequence_number = match self.sent.get(&Some(rank)).copied() {
                 Some(sequence) => sequence,
                 None if self.records_before_first_batch => 0,
-                None => {
-                    if trailing_due {
-                        if let Some(clock) = self.clocks.get_mut(index) {
-                            clock.clear_trailing_refresh();
-                        }
-                    }
-                    continue;
-                }
+                None => continue,
             };
             let Some(current) = self.current(Some(rank)) else {
-                if trailing_due {
-                    if let Some(clock) = self.clocks.get_mut(index) {
-                        clock.clear_trailing_refresh();
-                    }
-                }
                 continue;
             };
             let (interval, backoff) = (self.heartbeat_interval, self.heartbeat_backoff);
-            let due = self
-                .clocks
-                .get_mut(index)
-                .is_some_and(|clock| clock.due(&current, now, interval, backoff));
-            if !due {
+            let tick_due = on_tick
+                && !trailing_due
+                && self
+                    .clocks
+                    .get_mut(index)
+                    .is_some_and(|clock| clock.due(&current, now, interval, backoff));
+            if !tick_due && !trailing_due {
                 continue;
             }
             // The record read for the change check is the one sent: one build per rank and tick.
-            let record = self.record(Some(rank), current, true, now);
+            let record = self.record(Some(rank), current, true, tick_due, now);
             if let Some(clock) = self.clocks.get_mut(index) {
                 clock.sent(&record, now);
             }
@@ -2012,7 +2021,7 @@ impl Subscriber {
             if let Some(batch) = self.due.pop_front() {
                 return Some(Ok(batch));
             }
-            match &mut self.snapshot {
+            match &self.snapshot {
                 SnapshotPhase::Building(build) => {
                     let build = Arc::clone(build);
                     let mut built = build.built.clone();
@@ -2040,10 +2049,8 @@ impl Subscriber {
                         blocks = chunks.blocks(),
                         "SubscribeKvEvents: snapshot ordered"
                     );
-                    self.sent
-                        .extend(build.cuts.iter().map(|(rank, cut)| (*rank, cut.through)));
                     self.snapshot = SnapshotPhase::Serving {
-                        _build: build,
+                        build,
                         chunks,
                         next: 0,
                     };
@@ -2051,10 +2058,21 @@ impl Subscriber {
                 }
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
-                        *next += 1;
+                        if self.queue_overdue_refreshes(chunk.dp_rank) {
+                            continue;
+                        }
+                        if let SnapshotPhase::Serving { next, .. } = &mut self.snapshot {
+                            *next += 1;
+                        }
+                        self.sent.insert(chunk.dp_rank, chunk.sequence_number);
                         return Some(Ok(self.stamped(chunk)));
                     }
-                    self.snapshot = SnapshotPhase::None;
+                    if let SnapshotPhase::Serving { build, .. } =
+                        std::mem::replace(&mut self.snapshot, SnapshotPhase::None)
+                    {
+                        self.sent
+                            .extend(build.cuts.iter().map(|(rank, cut)| (*rank, cut.through)));
+                    }
                 }
                 SnapshotPhase::None => {}
             }
@@ -2062,6 +2080,10 @@ impl Subscriber {
                 let Some(batch) = encoded.decode() else {
                     continue;
                 };
+                if self.queue_overdue_refreshes(batch.dp_rank) {
+                    self.replay.push_front(encoded);
+                    continue;
+                }
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 return Some(Ok(self.stamped(batch)));
             }
@@ -2081,7 +2103,7 @@ impl Subscriber {
                         if on_tick {
                             self.next_tick = now + self.load_tick;
                         }
-                        self.queue_due_records(now, on_tick);
+                        self.queue_due_records(now, on_tick, None);
                         let next_wake = self.next_wake();
                         if let Some(sleep) = self.tick_sleep.as_mut() {
                             sleep.as_mut().reset(next_wake);

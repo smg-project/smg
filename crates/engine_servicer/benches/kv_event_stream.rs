@@ -54,6 +54,12 @@ fn frame(seq: u64, body: &[u8]) -> ZmqMessage {
     message
 }
 
+struct BurstCounts {
+    received: u64,
+    stamped: u64,
+    load_only: u64,
+}
+
 struct Bed {
     _dir: tempfile::TempDir,
     _engine: MockEngine,
@@ -112,7 +118,20 @@ impl Bed {
         )
         .await
         .map_err(|err| format!("mock engine handshake failed: {err}"))?;
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !server.engine_ready() {
+            if let Some(err) = server
+                .last_error()
+                .map_err(|err| format!("failed to read servicer error: {err}"))?
+            {
+                return Err(format!("servicer engine initialization failed: {err}"));
+            }
+            if !server.running() {
+                return Err("servicer stopped before engine became ready".to_string());
+            }
+            if tokio::time::Instant::now() >= ready_deadline {
+                return Err("timed out waiting for servicer engine to become ready".to_string());
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let client = VllmEngineClient::connect(&format!("http://{}", server.address()))
@@ -158,13 +177,14 @@ impl Bed {
         })
     }
 
-    async fn run_burst(&mut self, count: u64) -> Result<(u64, u64), String> {
+    async fn run_burst(&mut self, count: u64) -> Result<BurstCounts, String> {
         const CHUNK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
         let start = self.next_seq;
         let end = start + count - 1;
         self.next_seq = end + 1;
         let mut received = 0u64;
         let mut stamped = 0u64;
+        let mut load_only = 0u64;
         let mut seq = start;
         while seq <= end {
             let chunk_end = (seq + 63).min(end);
@@ -200,6 +220,9 @@ impl Bed {
                     ));
                 };
                 if batch.events.is_empty() {
+                    if batch.load.is_some() {
+                        load_only += 1;
+                    }
                     continue;
                 }
                 if batch.sequence_number >= start {
@@ -219,7 +242,11 @@ impl Bed {
             }
             seq = chunk_end + 1;
         }
-        Ok((received, stamped))
+        Ok(BurstCounts {
+            received,
+            stamped,
+            load_only,
+        })
     }
 
     fn stop(self) {
@@ -238,32 +265,41 @@ fn bench_kv_event_stream(c: &mut Criterion) {
         .build()
         .expect("runtime");
     let mut bed = runtime.block_on(Bed::start()).expect("bench bed starts");
-    let (warm_rx, warm_stamped) = runtime
+    let warm = runtime
         .block_on(bed.run_burst(BURST_BATCHES))
         .expect("warmup burst succeeds");
+    let warm_records = warm.stamped + warm.load_only;
     eprintln!(
-        "kv_event_stream burst: received={warm_rx} load_stamps={warm_stamped} ({:.2}%)",
-        (warm_stamped as f64 / warm_rx as f64) * 100.0
+        "kv_event_stream burst: received={} load_stamps={} refreshed={} total_records={} ({:.2}%)",
+        warm.received,
+        warm.stamped,
+        warm.load_only,
+        warm_records,
+        (warm_records as f64 / warm.received as f64) * 100.0
     );
 
     let mut total_rx = 0u64;
     let mut total_stamped = 0u64;
+    let mut total_load_only = 0u64;
     let mut group = c.benchmark_group("kv_event_stream");
     group.throughput(Throughput::Elements(BURST_BATCHES));
     group.sample_size(20);
     group.bench_function("live_burst_1000_batches", |b| {
         b.iter(|| {
-            let (rx, st) = runtime
+            let counts = runtime
                 .block_on(bed.run_burst(BURST_BATCHES))
                 .expect("burst succeeds");
-            total_rx += rx;
-            total_stamped += st;
+            total_rx += counts.received;
+            total_stamped += counts.stamped;
+            total_load_only += counts.load_only;
         });
     });
     group.finish();
+    let total_records = total_stamped + total_load_only;
     eprintln!(
-        "kv_event_stream total: received={total_rx} load_stamps={total_stamped} ({:.2}%)",
-        (total_stamped as f64 / total_rx.max(1) as f64) * 100.0
+        "kv_event_stream total: received={total_rx} load_stamps={total_stamped} \
+         refreshed={total_load_only} total_records={total_records} ({:.2}%)",
+        (total_records as f64 / total_rx.max(1) as f64) * 100.0
     );
     bed.stop();
 }

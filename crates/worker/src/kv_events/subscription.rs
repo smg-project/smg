@@ -112,17 +112,19 @@ const RECONNECT_FLOOR: Duration = Duration::from_millis(INITIAL_RECONNECT_DELAY_
 /// sink, since the servicers resume after the cursor and never resend them.
 const MAX_RECONNECT_DELAY_MS: u64 = 5_000;
 
+const MIN_CONCURRENT_SINK_REMOVALS: usize = 4;
+
 /// Upper bound on concurrent CPU-bound worker removals off Tokio workers during fleet-wide drains;
-/// runtime concurrency is further capped at `available_parallelism()`.
+/// runtime concurrency scales with `available_parallelism()` in `[4, MAX_CONCURRENT_SINK_REMOVALS]`.
 pub const MAX_CONCURRENT_SINK_REMOVALS: usize = 32;
 pub static SINK_REMOVAL_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
 
 fn sink_removal_concurrency(available_parallelism: usize) -> usize {
-    available_parallelism.clamp(1, MAX_CONCURRENT_SINK_REMOVALS)
+    available_parallelism.clamp(MIN_CONCURRENT_SINK_REMOVALS, MAX_CONCURRENT_SINK_REMOVALS)
 }
 
 static HOST_SINK_REMOVAL_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| {
-    let cpus = available_parallelism().map_or(4, NonZeroUsize::get);
+    let cpus = available_parallelism().map_or(MIN_CONCURRENT_SINK_REMOVALS, NonZeroUsize::get);
     Semaphore::new(sink_removal_concurrency(cpus))
 });
 
@@ -2994,8 +2996,9 @@ mod tests {
             Condvar, PoisonError,
         };
 
-        assert_eq!(sink_removal_concurrency(0), 1);
-        assert_eq!(sink_removal_concurrency(1), 1);
+        assert_eq!(sink_removal_concurrency(0), MIN_CONCURRENT_SINK_REMOVALS);
+        assert_eq!(sink_removal_concurrency(1), MIN_CONCURRENT_SINK_REMOVALS);
+        assert_eq!(sink_removal_concurrency(2), MIN_CONCURRENT_SINK_REMOVALS);
         assert_eq!(sink_removal_concurrency(4), 4);
         assert_eq!(sink_removal_concurrency(16), 16);
         assert_eq!(sink_removal_concurrency(64), MAX_CONCURRENT_SINK_REMOVALS);
