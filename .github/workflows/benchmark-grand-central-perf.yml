@@ -40,9 +40,10 @@ name: Benchmark - Grand Central perf
 # cells, excluded in `gates.toml`), the anonymous resident set and the time. They
 # are reported and never fail the run.
 #
-# A run that did not measure fails, and its last lines say that it is no verdict.
-# A mirror or a timeout fails the measuring job. A failed build fails its own job
-# and skips the measuring job, which GitHub then counts as passed.
+# A run that did not measure fails, and its last lines say that it is no verdict,
+# or that the layout check confirmed a layout violation. A mirror or a timeout
+# fails the measuring job. A failed build fails its own job and skips the
+# measuring job, which GitHub then counts as passed.
 
 on:
   pull_request:
@@ -202,8 +203,15 @@ jobs:
         run: |
           head="$RUNNER_TEMP/sides/head"
           build=$(cat "$head/current.build")
-          IN_PROCESS="$head/$build/in_process" JOBS=4 \
-            python3 crates/grand_central_perf/tests/test_layout.py
+          violations="$RUNNER_TEMP/layout-violations.txt"
+          rm -f "$violations"
+          rc=0
+          IN_PROCESS="$head/$build/in_process" JOBS=4 LAYOUT_VIOLATIONS="$violations" \
+            python3 crates/grand_central_perf/tests/test_layout.py || rc=$?
+          if [ "$rc" -eq 1 ] && [ -s "$violations" ]; then
+            echo "verdict=violation" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
 
       # Every cell at every pool size, three interleaved plain repeats a side. The
       # verdict, the run's 1, fails the job in the last step, after the comment.
@@ -252,8 +260,8 @@ jobs:
               : `Read the failed step's log in the [Run](${run}).`;
             const title = `${marker}\n## Grand Central perf\n\n`;
             let body;
-            if ('${{ steps.layout.outcome }}' === 'failure') {
-              body = `${title}The layout check on ${sha} failed the gate, so nothing was measured. ${log}\n`;
+            if ('${{ steps.layout.outcome }}' === 'failure' && '${{ steps.layout.outputs.verdict }}' === 'violation') {
+              body = `${title}The layout check on ${sha} failed, so nothing was measured. ${log}\n`;
             } else if ('${{ steps.measure.outcome }}' !== 'success' || read('summary.md') === '') {
               body = `${title}The run on ${sha} failed (exit ${rc || 'none'}): no numbers for this commit, and no verdict. ${log}\n`;
             } else {
@@ -309,13 +317,13 @@ jobs:
             grand-central-perf/failures.md
           retention-days: 30
 
-      # The job's last lines: the ids over a gate that fails the run, or that nothing was
-      # measured to a verdict.
+      # The job's last lines: a confirmed layout violation, the ids over a gate that
+      # fails the run, or that nothing was measured to a verdict.
       - name: Judge the head
         if: ${{ !cancelled() }}
         run: |
-          if [ "${{ steps.layout.outcome }}" = failure ]; then
-            echo "::error::the layout check failed and nothing was measured: read that step's log for the cells whose counts moved"
+          if [ "${{ steps.layout.outcome }}" = failure ] && [ "${{ steps.layout.outputs.verdict }}" = violation ]; then
+            echo "::error::the layout check failed and nothing was measured: read that step's log for the missing short compare or cells whose counts moved"
             exit 1
           fi
           if [ "${{ steps.measure.outcome }}" != success ]; then

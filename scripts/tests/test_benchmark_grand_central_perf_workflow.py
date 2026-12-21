@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -62,6 +63,90 @@ def load_layout_module():
     return module
 
 
+def parse_github_output(path: Path) -> dict[str, str]:
+    outputs: dict[str, str] = {}
+    if not path.is_file():
+        return outputs
+    for line in path.read_text().splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            outputs[key] = value
+    return outputs
+
+
+def run_judge_step(
+    judge_run: str,
+    out_dir: Path,
+    *,
+    layout_outcome: str,
+    layout_verdict: str,
+    measure_outcome: str,
+    gate_rc: str = "",
+) -> subprocess.CompletedProcess:
+    rendered = (
+        judge_run.replace("${{ steps.layout.outcome }}", layout_outcome)
+        .replace("${{ steps.layout.outputs.verdict }}", layout_verdict)
+        .replace("${{ steps.measure.outcome }}", measure_outcome)
+        .replace("${{ steps.measure.outputs.gate_rc }}", gate_rc)
+    )
+    return subprocess.run(
+        ["bash", "-e", "-c", rendered],
+        cwd=ROOT,
+        env={**os.environ, "OUT": str(out_dir)},
+        capture_output=True,
+        text=True,
+    )
+
+
+def eval_js_condition(expr: str, *, summary_present: bool) -> bool:
+    def eval_atom(atom: str) -> bool:
+        atom = atom.strip()
+        if atom == "read('summary.md') === ''":
+            return not summary_present
+        m = re.fullmatch(r"'([^']*)'\s*(===|!==)\s*'([^']*)'", atom)
+        assert m is not None, f"unexpected comment condition atom: {atom!r}"
+        left, op, right = m.groups()
+        return (left == right) if op == "===" else (left != right)
+
+    return any(all(eval_atom(atom) for atom in clause.split("&&")) for clause in expr.split("||"))
+
+
+def evaluate_comment_branch(
+    comment_script: str,
+    *,
+    layout_outcome: str,
+    layout_verdict: str,
+    measure_outcome: str,
+    summary_present: bool = False,
+) -> tuple[str, str]:
+    match = re.search(
+        r"let body;\n\s*if\s*\(([^\n]+)\)\s*\{\n(.*?)\n\s*\}\s*else\s+if\s*\(([^\n]+)\)\s*\{\n(.*?)\n\s*\}\s*else\s*\{",
+        comment_script,
+        re.DOTALL,
+    )
+    assert match is not None, "could not parse comment script if/else-if/else structure"
+    first_cond, first_body, second_cond, second_body = match.groups()
+
+    def substitute(text: str) -> str:
+        return (
+            text.replace("${{ steps.layout.outcome }}", layout_outcome)
+            .replace("${{ steps.layout.outputs.verdict }}", layout_verdict)
+            .replace("${{ steps.measure.outcome }}", measure_outcome)
+        )
+
+    if eval_js_condition(substitute(first_cond), summary_present=summary_present):
+        return "layout", first_body
+    if eval_js_condition(substitute(second_cond), summary_present=summary_present):
+        return "no_verdict", second_body
+    return "summary", ""
+
+
+def write_executable(path: Path, content: str) -> Path:
+    path.write_text(content)
+    path.chmod(0o755)
+    return path
+
+
 def test_measure_job_runs_layout_check_before_measuring_base_against_head() -> None:
     workflow = load_workflow()
     measure = workflow["jobs"]["measure"]
@@ -81,6 +166,7 @@ def test_measure_job_runs_layout_check_before_measuring_base_against_head() -> N
     assert "$RUNNER_TEMP/sides/head" in run
     assert "current.build" in run
     assert "IN_PROCESS=" in run
+    assert "LAYOUT_VIOLATIONS=" in run
     assert re.search(r"\bJOBS=[1-9]\d*\b", run)
     assert f"python3 {LAYOUT_TEST}" in run
 
@@ -132,10 +218,11 @@ def test_layout_step_passes_head_executable_and_propagates_failure(tmp_path: Pat
     (head / "current.build").write_text(".builds/1\n")
 
     record = tmp_path / "invocation.json"
+    gh_output = tmp_path / "github_output.txt"
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
-    stub_python = stub_bin / "python3"
-    stub_python.write_text(
+    write_executable(
+        stub_bin / "python3",
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
         "from pathlib import Path\n"
@@ -144,23 +231,27 @@ def test_layout_step_passes_head_executable_and_propagates_failure(tmp_path: Pat
         "    'IN_PROCESS': os.environ.get('IN_PROCESS'),\n"
         "    'JOBS': os.environ.get('JOBS'),\n"
         "    'CELLS': os.environ.get('CELLS'),\n"
+        "    'LAYOUT_VIOLATIONS': os.environ.get('LAYOUT_VIOLATIONS'),\n"
         "}))\n"
-        "sys.exit(int(os.environ['STUB_EXIT']))\n"
+        "if os.environ.get('WRITE_VIOLATION') == '1' and os.environ.get('LAYOUT_VIOLATIONS'):\n"
+        "    Path(os.environ['LAYOUT_VIOLATIONS']).write_text('round-robin: [500.0, 510.0]\\n')\n"
+        "sys.exit(int(os.environ['STUB_EXIT']))\n",
     )
-    stub_python.chmod(0o755)
 
     base_env = {
         **os.environ,
         **{k: str(v) for k, v in step.get("env", {}).items()},
         "PATH": f"{stub_bin}:{os.environ['PATH']}",
         "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_OUTPUT": str(gh_output),
         "RECORD_FILE": str(record),
     }
 
+    gh_output.write_text("")
     ok = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        ["bash", "-e", "-c", step["run"]],
         cwd=ROOT,
-        env={**base_env, "STUB_EXIT": "0"},
+        env={**base_env, "STUB_EXIT": "0", "WRITE_VIOLATION": "0"},
         capture_output=True,
         text=True,
     )
@@ -170,17 +261,49 @@ def test_layout_step_passes_head_executable_and_propagates_failure(tmp_path: Pat
     assert recorded["IN_PROCESS"] == str(in_process)
     assert recorded["JOBS"] is not None and re.fullmatch(r"[1-9]\d*", recorded["JOBS"])
     assert recorded["CELLS"] == step["env"]["CELLS"]
+    assert recorded["LAYOUT_VIOLATIONS"] is not None and recorded["LAYOUT_VIOLATIONS"].startswith(
+        str(runner_temp)
+    )
+    assert parse_github_output(gh_output) == {}
 
     record.unlink()
-    failed = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+    gh_output.write_text("")
+    violation = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
         cwd=ROOT,
-        env={**base_env, "STUB_EXIT": "1"},
+        env={**base_env, "STUB_EXIT": "1", "WRITE_VIOLATION": "1"},
         capture_output=True,
         text=True,
     )
-    assert failed.returncode == 1
+    assert violation.returncode == 1
     assert json.loads(record.read_text())["IN_PROCESS"] == str(in_process)
+    assert parse_github_output(gh_output).get("verdict") == "violation"
+
+    record.unlink()
+    gh_output.write_text("")
+    exec_error = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=ROOT,
+        env={**base_env, "STUB_EXIT": "1", "WRITE_VIOLATION": "0"},
+        capture_output=True,
+        text=True,
+    )
+    assert exec_error.returncode == 1
+    assert parse_github_output(gh_output) == {}
+
+    record.unlink()
+    gh_output.write_text("")
+    (head / "current.build").unlink()
+    missing_build = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=ROOT,
+        env={**base_env, "STUB_EXIT": "0", "WRITE_VIOLATION": "0"},
+        capture_output=True,
+        text=True,
+    )
+    assert missing_build.returncode != 0
+    assert not record.exists()
+    assert parse_github_output(gh_output) == {}
 
 
 def test_layout_failure_is_reported_as_a_verdict_not_no_verdict(tmp_path: Path) -> None:
@@ -190,42 +313,228 @@ def test_layout_failure_is_reported_as_a_verdict_not_no_verdict(tmp_path: Path) 
 
     by_name = {s.get("name"): s for s in steps if s.get("name")}
     judge_run = by_name["Judge the head"]["run"]
-
-    def run_judge(
-        layout_outcome: str, measure_outcome: str, gate_rc: str = ""
-    ) -> subprocess.CompletedProcess:
-        rendered = (
-            judge_run.replace("${{ steps.layout.outcome }}", layout_outcome)
-            .replace("${{ steps.measure.outcome }}", measure_outcome)
-            .replace("${{ steps.measure.outputs.gate_rc }}", gate_rc)
-        )
-        return subprocess.run(
-            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", rendered],
-            cwd=ROOT,
-            env={**os.environ, "OUT": str(tmp_path)},
-            capture_output=True,
-            text=True,
-        )
-
-    layout_failed = run_judge("failure", "skipped")
-    assert layout_failed.returncode == 1, layout_failed.stdout + layout_failed.stderr
-    assert "::error::" in layout_failed.stdout
-    assert "layout check failed" in layout_failed.stdout
-    assert "no verdict" not in layout_failed.stdout.lower()
-
-    earlier_failed = run_judge("skipped", "skipped")
-    assert earlier_failed.returncode == 2
-    assert "no verdict" in earlier_failed.stdout.lower()
-
     comment_script = by_name["Comment the summary on the pull request"]["with"]["script"]
-    match = re.search(
-        r"if\s*\(\s*'\$\{\{\s*steps\.layout\.outcome\s*\}\}'\s*===\s*'failure'\s*\)\s*\{(.*?)\n\s*\}\s*else\s+if\s*\(\s*'\$\{\{\s*steps\.measure\.outcome\s*\}\}'\s*!==\s*'success'",
+
+    confirmed = run_judge_step(
+        judge_run,
+        tmp_path,
+        layout_outcome="failure",
+        layout_verdict="violation",
+        measure_outcome="skipped",
+    )
+    assert confirmed.returncode == 1, confirmed.stdout + confirmed.stderr
+    assert "::error::" in confirmed.stdout
+    assert "layout check failed" in confirmed.stdout
+    assert "no verdict" not in confirmed.stdout.lower()
+
+    branch, body = evaluate_comment_branch(
         comment_script,
-        re.DOTALL,
+        layout_outcome="failure",
+        layout_verdict="violation",
+        measure_outcome="skipped",
     )
-    assert match is not None, (
-        "comment script must check steps.layout.outcome === 'failure' before the no-verdict branch"
+    assert branch == "layout"
+    assert "layout" in body.lower()
+    assert "no verdict" not in body.lower()
+    assert "failed the gate" not in body.lower()
+
+    for layout_outcome in ("failure", "skipped"):
+        unconfirmed = run_judge_step(
+            judge_run,
+            tmp_path,
+            layout_outcome=layout_outcome,
+            layout_verdict="",
+            measure_outcome="skipped",
+        )
+        assert unconfirmed.returncode == 2, unconfirmed.stdout + unconfirmed.stderr
+        assert "no verdict" in unconfirmed.stdout.lower()
+
+        branch, body = evaluate_comment_branch(
+            comment_script,
+            layout_outcome=layout_outcome,
+            layout_verdict="",
+            measure_outcome="skipped",
+        )
+        assert branch == "no_verdict"
+        assert "no verdict" in body.lower()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expect_step_rc", "expect_verdict", "expect_judge_rc", "expect_comment_branch"),
+    [
+        ("clean_pass", 0, "", None, None),
+        ("confirmed_moved_counts", 1, "violation", 1, "layout"),
+        ("confirmed_missing_short_compare", 1, "violation", 1, "layout"),
+        ("missing_current_build", 1, "", 2, "no_verdict"),
+        ("nm_error", 1, "", 2, "no_verdict"),
+        ("valgrind_error", 1, "", 2, "no_verdict"),
+        ("valgrind_no_irefs", 1, "", 2, "no_verdict"),
+        ("too_few_steady_cells", 1, "", 2, "no_verdict"),
+        ("stale_violations_with_valgrind_error", 1, "", 2, "no_verdict"),
+    ],
+)
+def test_layout_check_signals_only_confirmed_violations_end_to_end(
+    tmp_path: Path,
+    scenario: str,
+    expect_step_rc: int,
+    expect_verdict: str,
+    expect_judge_rc: int | None,
+    expect_comment_branch: str | None,
+) -> None:
+    workflow = load_workflow()
+    steps, _, step = layout_step(workflow)
+    by_name = {s.get("name"): s for s in steps if s.get("name")}
+    judge_run = by_name["Judge the head"]["run"]
+    comment_script = by_name["Comment the summary on the pull request"]["with"]["script"]
+
+    runner_temp = tmp_path / "runner-temp"
+    head = runner_temp / "sides" / "head"
+    build_dir = head / ".builds" / "1"
+    build_dir.mkdir(parents=True)
+    in_process = write_executable(build_dir / "in_process", "#!/bin/sh\nexit 0\n")
+    if scenario != "missing_current_build":
+        (head / "current.build").write_text(".builds/1\n")
+    if scenario == "stale_violations_with_valgrind_error":
+        (runner_temp / "layout-violations.txt").write_text("stale\n")
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "python3").symlink_to(sys.executable)
+
+    nm_mode = {
+        "confirmed_missing_short_compare": "missing",
+        "nm_error": "error",
+    }.get(scenario, "ok")
+    write_executable(
+        stub_bin / "nm",
+        "#!/bin/sh\n"
+        'case "$NM_MODE" in\n'
+        "  ok)\n"
+        "    printf '0000000000001000 T memcmp\\n0000000000001020 T bcmp\\n'\n"
+        "    exit 0 ;;\n"
+        "  missing)\n"
+        "    printf '0000000000001000 T main\\n'\n"
+        "    exit 0 ;;\n"
+        "  *)\n"
+        "    echo 'nm: bad binary' >&2\n"
+        "    exit 1 ;;\n"
+        "esac\n",
     )
-    layout_body = match.group(1)
-    assert "layout" in layout_body.lower()
-    assert "no verdict" not in layout_body.lower()
+
+    valgrind_mode = {
+        "confirmed_moved_counts": "moved",
+        "valgrind_error": "error",
+        "stale_violations_with_valgrind_error": "error",
+        "valgrind_no_irefs": "no_irefs",
+        "too_few_steady_cells": "unsteady",
+    }.get(scenario, "steady")
+    state_dir = tmp_path / "vg-state"
+    state_dir.mkdir()
+    write_executable(
+        stub_bin / "valgrind",
+        "#!/bin/sh\n"
+        "log=''\n"
+        "cell=''\n"
+        "decisions=0\n"
+        "planted=0\n"
+        'while [ "$#" -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    --log-file=*) log="${1#--log-file=}" ;;\n'
+        '    --cell) shift; cell="$1" ;;\n'
+        '    --decisions) shift; decisions="$1" ;;\n'
+        '    --planted) shift; planted="$1" ;;\n'
+        "  esac\n"
+        "  shift\n"
+        "done\n"
+        'case "$VALGRIND_MODE" in\n'
+        "  error)\n"
+        "    echo 'valgrind failed' >&2\n"
+        "    exit 1 ;;\n"
+        "  no_irefs)\n"
+        '    printf "==1== no instruction refs\\n" > "$log"\n'
+        "    exit 0 ;;\n"
+        "  steady)\n"
+        '    printf "==1== I   refs:      %d\\n" "$((decisions * 500))" > "$log"\n'
+        "    exit 0 ;;\n"
+        "  moved)\n"
+        "    per=500\n"
+        '    if [ "$planted" -eq 64 ]; then per=510; fi\n'
+        '    printf "==1== I   refs:      %d\\n" "$((decisions * per))" > "$log"\n'
+        "    exit 0 ;;\n"
+        "  unsteady)\n"
+        "    per=500\n"
+        '    if [ "$decisions" -eq 60000 ] && ! mkdir "$VG_STATE/${cell}-${planted}-seen" 2>/dev/null; then\n'
+        "      per=510\n"
+        "    fi\n"
+        '    printf "==1== I   refs:      %d\\n" "$((decisions * per))" > "$log"\n'
+        "    exit 0 ;;\n"
+        "esac\n",
+    )
+
+    gh_output = tmp_path / "github_output.txt"
+    gh_output.write_text("")
+    step_env = {
+        **os.environ,
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_OUTPUT": str(gh_output),
+        "CELLS": "round-robin,plain",
+        "NM_MODE": nm_mode,
+        "VALGRIND_MODE": valgrind_mode,
+        "VG_STATE": str(state_dir),
+    }
+
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=ROOT,
+        env=step_env,
+        capture_output=True,
+        text=True,
+    )
+    assert in_process.is_file()
+    assert result.returncode == expect_step_rc, result.stdout + result.stderr
+    verdict = parse_github_output(gh_output).get("verdict", "")
+    assert verdict == expect_verdict, (
+        f"scenario={scenario}: got verdict={verdict!r}, stdout={result.stdout}, stderr={result.stderr}"
+    )
+
+    if expect_judge_rc is not None:
+        judge = run_judge_step(
+            judge_run,
+            tmp_path,
+            layout_outcome="failure",
+            layout_verdict=verdict,
+            measure_outcome="skipped",
+        )
+        assert judge.returncode == expect_judge_rc, judge.stdout + judge.stderr
+        branch, body = evaluate_comment_branch(
+            comment_script,
+            layout_outcome="failure",
+            layout_verdict=verdict,
+            measure_outcome="skipped",
+        )
+        assert branch == expect_comment_branch
+        if expect_comment_branch == "layout":
+            assert "layout check failed" in judge.stdout
+            assert "no verdict" not in judge.stdout.lower()
+            assert "no verdict" not in body.lower()
+            assert "failed the gate" not in body.lower()
+        else:
+            assert "no verdict" in judge.stdout.lower()
+            assert "no verdict" in body.lower()
+
+
+def test_layout_script_clears_stale_violations_file_on_entry(tmp_path: Path) -> None:
+    stale = tmp_path / "violations.txt"
+    stale.write_text("stale violation\n")
+    env = {k: v for k, v in os.environ.items() if k != "IN_PROCESS"}
+    env["LAYOUT_VIOLATIONS"] = str(stale)
+    run = subprocess.run(
+        [sys.executable, LAYOUT_TEST],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert not stale.exists()
