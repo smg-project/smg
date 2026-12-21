@@ -53,8 +53,8 @@
 //! no read into the index per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
-//! worker holding the chain, each rounded up to a size class (`array_class`) behind two header
-//! words, with about 12% slack: 16 bytes per distinct block when a run fills its class, about
+//! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
+//! one two-word header if the pair fits a chunk, else two: 16 bytes/block full, about
 //! 23 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
 //! table per branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
 //! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
@@ -94,6 +94,7 @@ use crate::{
 };
 
 mod arena;
+mod pair;
 mod slab;
 #[cfg(test)]
 #[path = "../tests/unit/chain_index/tests.rs"]
@@ -842,8 +843,7 @@ impl ChainIndex {
         run.partials.store(NONE, Ordering::Relaxed);
         writer.forwards.store(NONE, Ordering::Relaxed);
         run.end_update();
-        self.arena.array_release(block);
-        self.arena.array_release(engine);
+        self.arena.pair_release(block, engine);
         self.arena.free_partials(partials);
         self.arena.free_table(forwards);
         meta.dead = true;
@@ -1091,7 +1091,6 @@ impl ChainIndex {
                 return Err(AtCap);
             };
             self.arena.array_retain(block);
-            self.arena.array_retain(engine);
             let (suffix, suffix_coverage) = self.slab.run_and_coverage(suffix_id);
             coverage.copy_into(suffix_coverage, words);
             for &(_, child, _) in &moved {
@@ -1371,19 +1370,13 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     }
                     let head = remaining[0].content_hash.0;
-                    // Nothing is published before all three are taken: at the end of the arena
+                    // Nothing is published until pair and run are taken: at the end of the arena
                     // or the slab the store is declined as at a cap, with what it took given back.
-                    let Some(block) = self.arena.alloc_array(
+                    let Some((block, engine)) = self.arena.alloc_pair(
                         remaining.iter().map(|stored| stored.content_hash.0),
+                        remaining.iter().map(|stored| stored.seq_hash.0),
                         capacity_for(remaining.len()),
                     ) else {
-                        return Walk::AtCap(0);
-                    };
-                    let Some(engine) = self.arena.alloc_array(
-                        remaining.iter().map(|stored| stored.seq_hash.0),
-                        self.arena.array_capacity(block),
-                    ) else {
-                        self.arena.array_release(block);
                         return Walk::AtCap(0);
                     };
                     let Some(new_id) = self.slab.alloc(
@@ -1399,8 +1392,7 @@ impl ChainIndex {
                             forwards: NONE,
                         },
                     ) else {
-                        self.arena.array_release(block);
-                        self.arena.array_release(engine);
+                        self.arena.pair_release(block, engine);
                         return Walk::AtCap(0);
                     };
                     set(self.slab.coverage(new_id), worker);
@@ -1685,20 +1677,14 @@ impl ChainIndex {
             if !self.arena.array_fits(capacity_for(remaining.len())) {
                 return Err(AtCap);
             }
-            let block = self
+            let (block, engine) = self
                 .arena
-                .alloc_array(
+                .alloc_pair(
                     remaining.iter().map(|stored| stored.content_hash.0),
+                    remaining.iter().map(|stored| stored.seq_hash.0),
                     capacity_for(remaining.len()),
                 )
                 .ok_or(AtCap)?;
-            let Some(engine) = self.arena.alloc_array(
-                remaining.iter().map(|stored| stored.seq_hash.0),
-                self.arena.array_capacity(block),
-            ) else {
-                self.arena.array_release(block);
-                return Err(AtCap);
-            };
             let Some(new_id) = self.slab.alloc(
                 run.start() + offset,
                 run_id,
@@ -1712,8 +1698,7 @@ impl ChainIndex {
                     forwards: NONE,
                 },
             ) else {
-                self.arena.array_release(block);
-                self.arena.array_release(engine);
+                self.arena.pair_release(block, engine);
                 return Err(AtCap);
             };
             set(self.slab.coverage(new_id), worker);
@@ -1780,37 +1765,28 @@ impl ChainIndex {
         }
         let grown = len + blocks.len();
         let standing = self.arena.words(block + base as u32, len);
-        let new_block = self
+        let standing_engines = self.arena.words(engine + base as u32, len);
+        let (new_block, new_engine) = self
             .arena
-            .alloc_array(
+            .alloc_pair(
                 (0..grown).map(|at| match standing.get(at) {
                     Some(slot) => slot.load(Ordering::Relaxed),
                     None => blocks[at - len].content_hash.0,
                 }),
+                (0..grown).map(|at| match standing_engines.get(at) {
+                    Some(slot) => slot.load(Ordering::Relaxed),
+                    None => blocks[at - len].seq_hash.0,
+                }),
                 capacity_for(grown),
             )
             .ok_or(AtCap)?;
-        // The engine array must hold at least what the content array can: an in-place append
-        // claims room from the content array's header and writes both.
-        let standing = self.arena.words(engine + base as u32, len);
-        let Some(new_engine) = self.arena.alloc_array(
-            (0..grown).map(|at| match standing.get(at) {
-                Some(slot) => slot.load(Ordering::Relaxed),
-                None => blocks[at - len].seq_hash.0,
-            }),
-            self.arena.array_capacity(new_block),
-        ) else {
-            self.arena.array_release(new_block);
-            return Err(AtCap);
-        };
         run.begin_update();
         run.block.store(new_block, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
         writer.engine.store(new_engine, Ordering::Relaxed);
         run.len.store(grown as u32, Ordering::Release);
         run.end_update();
-        self.arena.array_release(block);
-        self.arena.array_release(engine);
+        self.arena.pair_release(block, engine);
         Ok(())
     }
 
