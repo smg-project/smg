@@ -500,7 +500,7 @@ One `sent.` name is a load limit's own: [`sent.uncached_tokens`](admission.md#a-
 It counts never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
 
 A load limit of the `single` role takes it, in a gateway's own process or at a controller.
-So does a load limit under `prefill` or `decode` in a gateway's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
+So does a load limit under `prefill` or `decode` in a gateway's own process or at a controller, where bindings of the plans `pd-pair` and `epd` alone name its admission.
 For the `decode` role it counts whole tokens: a decode worker prefills nothing.
 One test of the gateway runs it under a controller: a generation over gRPC, under `count-only`.
 Four tests of the gateway run it on a pair's `prefill` pool, over gRPC: [What works where](what-works-where.md) lists where each feature runs.
@@ -778,7 +778,6 @@ It writes one warning for each worker that states no running window under `limit
 
 - A `sent.` value in a load limit of the `encode` role: no program counts what it sends to an encode worker, and a spec that uses one is refused.
 - `sent.uncached_tokens` in a load limit of the `prefill` or `decode` role, unless `pd-pair` and `epd` bindings alone name its admission: a spec that uses it there is refused.
-  A controller refuses it on those two roles, whatever names the admission.
 - [Admissions](policy-spec.md#admissions) lists the other specs that this build refuses, such as two admissions with load limits for one model's requests under one plan.
 
 [Admissions](policy-spec.md#admissions) has every field and rule, and [the admission step](admission.md) is the design.
