@@ -35,18 +35,6 @@ pub struct MlxEngineClient {
 crate::impl_abort_for_drop_with_reason!(MlxEngineClient);
 
 impl MlxEngineClient {
-    fn from_connected(
-        client: proto::mlx_engine_client::MlxEngineClient<Channel>,
-        trace_injector: BoxedTraceInjector,
-        channel: Channel,
-    ) -> Self {
-        Self {
-            client,
-            trace_injector,
-            channel,
-        }
-    }
-
     crate::impl_engine_client_basics!(
         proto,
         proto::mlx_engine_client::MlxEngineClient<Channel>,

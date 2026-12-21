@@ -1682,6 +1682,25 @@ fn unpolled_cancelled_dial_task_does_not_wedge_surviving_channel() {
     rt2.block_on(peer.stop());
 }
 
+async fn subscribe_rpc(
+    primary: &Channel,
+    path: &'static str,
+) -> Result<http::Response<RecvBody>, tonic::Status> {
+    primary
+        .subscribe_kv_with_fallback(|mut ch| async move {
+            let resp = call(&mut ch, request(path, tonic::body::Body::empty()))
+                .await
+                .map_err(tonic::Status::from_error)?;
+            if let Some(status) = tonic::Status::from_header_map(resp.headers()) {
+                if status.code() != tonic::Code::Ok {
+                    return Err(status);
+                }
+            }
+            Ok(resp)
+        })
+        .await
+}
+
 #[tokio::test]
 async fn kv_event_sibling_falls_back_to_primary_when_new_sockets_are_refused() {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -1714,15 +1733,12 @@ async fn kv_event_sibling_falls_back_to_primary_when_new_sockets_are_refused() {
         .expect("primary connects");
     accepted_rx.await.expect("listener closed after primary");
 
-    let mut kv = main.kv_event_sibling();
+    let kv = main.kv_event_sibling();
     assert!(!Arc::ptr_eq(&main.shared, &kv.shared));
 
-    let response = call(
-        &mut kv,
-        request("/kv/Subscribe", tonic::body::Body::empty()),
-    )
-    .await
-    .expect("sibling falls back to healthy primary when new sockets are refused");
+    let response = subscribe_rpc(&main, "/kv/Subscribe")
+        .await
+        .expect("sibling falls back to healthy primary when new sockets are refused");
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
     assert!(kv.shared.live.lock().unwrap().is_none());
@@ -1738,13 +1754,9 @@ async fn kv_event_sibling_falls_back_to_primary_when_new_sockets_are_refused() {
     .await
     .expect("primary driver observed EOF");
 
-    let err = call(
-        &mut kv,
-        request("/kv/Subscribe", tonic::body::Body::empty()),
-    )
-    .await
-    .expect_err("real endpoint death still fails when primary is also dead");
-    let status = tonic::Status::from_error(err);
+    let status = subscribe_rpc(&main, "/kv/Subscribe")
+        .await
+        .expect_err("real endpoint death still fails when primary is also dead");
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert!(!is_transport_failure(&status));
 }
@@ -1817,12 +1829,29 @@ fn parked_runtime_dial_expires_and_never_clobbers_replacement() {
 
 #[tokio::test(start_paused = true)]
 async fn kv_event_sibling_falls_back_to_primary_when_sibling_dial_stalls() {
-    let make_primary = |connect_timeout: Duration, requests: Arc<AtomicUsize>| async move {
+    let make_primary = |connect_timeout: Duration,
+                        primary_delay: Duration,
+                        requests: Arc<AtomicUsize>| async move {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         #[expect(clippy::disallowed_methods, reason = "test-only peer")]
-        tokio::spawn(serve_grpc_ok(server_io, move |_| {
-            requests.fetch_add(1, Ordering::SeqCst);
-        }));
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io)
+                .await
+                .expect("h2 handshake");
+            while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                requests.fetch_add(1, Ordering::SeqCst);
+                if !primary_delay.is_zero() {
+                    tokio::time::sleep(primary_delay).await;
+                }
+                let response = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(())
+                    .expect("response");
+                let _ = respond.send_response(response, true);
+            }
+        });
         let (h2_requests, mut driver) = open(client_io, STREAM_WINDOW, CONNECTION_WINDOW)
             .await
             .expect("h2 handshake");
@@ -1842,48 +1871,285 @@ async fn kv_event_sibling_falls_back_to_primary_when_sibling_dial_stalls() {
         primary
     };
 
+    let primary_delay = Duration::from_millis(100);
+    let contact_grace = Duration::from_millis(500);
     let primary_requests = Arc::new(AtomicUsize::new(0));
-    let primary = make_primary(DEFAULT_CONNECT_TIMEOUT, Arc::clone(&primary_requests)).await;
-    let mut kv = primary.kv_event_sibling();
+    let primary = make_primary(
+        DEFAULT_CONNECT_TIMEOUT,
+        primary_delay,
+        Arc::clone(&primary_requests),
+    )
+    .await;
+    let kv = primary.kv_event_sibling();
     assert!(!Arc::ptr_eq(&primary.shared, &kv.shared));
+    assert!(super::SIBLING_FALLBACK_WAIT < contact_grace);
 
+    let wake = tokio::sync::Notify::new();
+    wake.notify_one();
     let held = Arc::clone(&kv.shared.dial).lock_owned().await;
     let started = tokio::time::Instant::now();
-    let response = tokio::time::timeout(
-        Duration::from_secs(2),
-        call(
-            &mut kv,
-            request("/kv/Subscribe", tonic::body::Body::empty()),
-        ),
-    )
-    .await
-    .expect("stalled sibling dial must fall back before 2s subscribe deadline")
-    .expect("sibling falls back to healthy primary");
+    let response = tokio::select! {
+        res = subscribe_rpc(&primary, "/kv/Subscribe") => res.expect("primary fallback succeeds"),
+        () = async {
+            wake.notified().await;
+            tokio::time::sleep(contact_grace).await;
+        } => panic!("pending contact notification cancelled subscribe before primary fallback finished"),
+    };
     let elapsed = started.elapsed();
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
-    assert_eq!(elapsed, super::SIBLING_FALLBACK_WAIT);
+    assert_eq!(elapsed, super::SIBLING_FALLBACK_WAIT + primary_delay);
+    assert!(elapsed < contact_grace);
     assert!(kv.shared.live.lock().unwrap().is_none());
     drop(kv);
+    drop(primary);
     drop(held);
 
     let short_timeout = Duration::from_millis(10);
     let short_requests = Arc::new(AtomicUsize::new(0));
-    let primary_short = make_primary(short_timeout, Arc::clone(&short_requests)).await;
-    let mut kv_short = primary_short.kv_event_sibling();
+    let primary_short =
+        make_primary(short_timeout, Duration::ZERO, Arc::clone(&short_requests)).await;
+    let kv_short = primary_short.kv_event_sibling();
     let held_short = Arc::clone(&kv_short.shared.dial).lock_owned().await;
     let started_short = tokio::time::Instant::now();
-    let response_short = call(
-        &mut kv_short,
-        request("/kv/Subscribe", tonic::body::Body::empty()),
-    )
-    .await
-    .expect("short connect_timeout falls back to primary");
+    let response_short = subscribe_rpc(&primary_short, "/kv/Subscribe")
+        .await
+        .expect("short connect_timeout falls back to primary");
     assert_eq!(response_short.status(), http::StatusCode::OK);
     assert_eq!(short_requests.load(Ordering::SeqCst), 1);
     assert_eq!(started_short.elapsed(), short_timeout);
     drop(kv_short);
+    drop(primary_short);
     drop(held_short);
+}
+
+#[tokio::test]
+async fn kv_event_sibling_fallback_handles_refused_stream_stalled_headers_and_preserves_refusals() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let primary_requests = Arc::new(AtomicUsize::new(0));
+    let sibling_streams = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+    #[expect(clippy::disallowed_methods, reason = "test-only peer, joined below")]
+    let server = tokio::spawn({
+        let primary_requests = Arc::clone(&primary_requests);
+        let sibling_streams = Arc::clone(&sibling_streams);
+        async move {
+            let (primary_io, _) = listener.accept().await.expect("accept primary");
+            #[expect(clippy::disallowed_methods, reason = "test-only primary conn")]
+            let primary_task = tokio::spawn(serve_grpc_ok(primary_io, move |_| {
+                primary_requests.fetch_add(1, Ordering::SeqCst);
+            }));
+
+            let (sibling_io, _) = listener.accept().await.expect("accept sibling");
+            let mut conn = h2::server::handshake(sibling_io)
+                .await
+                .expect("sibling h2 handshake");
+            let mut held_responders = Vec::new();
+            let mut stop_rx = stop_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    next = conn.accept() => {
+                        let Some(Ok((req, mut respond))) = next else { break; };
+                        sibling_streams.fetch_add(1, Ordering::SeqCst);
+                        match req.uri().path() {
+                            "/kv/RefusedStream" => {
+                                respond.send_reset(h2::Reason::REFUSED_STREAM);
+                            }
+                            "/kv/StallHeaders" => {
+                                held_responders.push(respond);
+                            }
+                            "/kv/Unimplemented" => {
+                                let resp = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "12")
+                                    .header("grpc-message", "not supported")
+                                    .body(())
+                                    .expect("response");
+                                let _ = respond.send_response(resp, true);
+                            }
+                            "/kv/EngineUnavailable" => {
+                                let resp = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "14")
+                                    .header("grpc-message", "engine busy")
+                                    .body(())
+                                    .expect("response");
+                                let _ = respond.send_response(resp, true);
+                            }
+                            other => panic!("unexpected path: {other}"),
+                        }
+                    }
+                }
+            }
+            drop(held_responders);
+            primary_task.abort();
+        }
+    });
+
+    let main = super::connect_channel(&url)
+        .await
+        .expect("primary connects");
+
+    let resp = subscribe_rpc(&main, "/kv/RefusedStream")
+        .await
+        .expect("REFUSED_STREAM on sibling falls back to primary");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(sibling_streams.load(Ordering::SeqCst), 1);
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 1);
+
+    let resp = subscribe_rpc(&main, "/kv/StallHeaders")
+        .await
+        .expect("sibling that accepts TCP/h2 but never sends headers falls back to primary");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(sibling_streams.load(Ordering::SeqCst), 2);
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 2);
+
+    let unimpl = subscribe_rpc(&main, "/kv/Unimplemented")
+        .await
+        .expect_err("genuine Unimplemented from engine must not retry on primary");
+    assert_eq!(unimpl.code(), tonic::Code::Unimplemented);
+    assert_eq!(unimpl.message(), "not supported");
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 2);
+
+    let busy = subscribe_rpc(&main, "/kv/EngineUnavailable")
+        .await
+        .expect_err("genuine engine Unavailable must not retry on primary");
+    assert_eq!(busy.code(), tonic::Code::Unavailable);
+    assert_eq!(busy.message(), "engine busy");
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 2);
+
+    struct Deny;
+    impl smg_worker::worker::GrpcSendPolicy for Deny {
+        fn check(&self) -> Result<(), &'static str> {
+            Err("policy denied")
+        }
+    }
+    let denied = Channel::from_shared(
+        Arc::clone(&main.shared),
+        &EngineDial::default().with_policy_guard(Some(Deny)),
+    );
+    let policy_err = subscribe_rpc(&denied, "/kv/RefusedStream")
+        .await
+        .expect_err("local policy refusal must not retry on primary");
+    assert_eq!(super::policy_refusal(&policy_err), Some("policy denied"));
+    assert_eq!(primary_requests.load(Ordering::SeqCst), 2);
+
+    let _ = stop_tx.send(());
+    server.await.expect("server stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_callers_share_pre_spawn_deadline_and_bound_total_wait() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let tls = super::GrpcTlsConfig::from_pem(&[ca_pem.into_bytes()], None)
+        .expect("tls config")
+        .with_sni_hostname("engine.internal")
+        .expect("sni");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind silent listener");
+    let addr = listener.local_addr().expect("local addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only silent TLS peer")]
+    let peer = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            let mut held_sockets = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = listener.accept() => {
+                        let Ok((sock, _)) = res else { break; };
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        held_sockets.push(sock);
+                    }
+                }
+            }
+        }
+    });
+
+    let connect_timeout = Duration::from_millis(300);
+    let channel = Channel::unconnected_with_tls(
+        &format!("grpcs://{addr}"),
+        connect_timeout,
+        &EngineDial::default(),
+        Some(tls),
+    )
+    .expect("grpcs channel");
+
+    let held = channel.shared.dial.lock().await;
+    let started = tokio::time::Instant::now();
+    let mut ch_a = channel.clone();
+    let mut ch_b = channel.clone();
+    let mut caller_a = Box::pin(call(
+        &mut ch_a,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    let mut caller_b = Box::pin(call(
+        &mut ch_b,
+        request("/health", tonic::body::Body::empty()),
+    ));
+    assert!(futures::poll!(&mut caller_a).is_pending());
+    assert!(futures::poll!(&mut caller_b).is_pending());
+
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    drop(held);
+
+    let (res_a, res_b) = tokio::join!(caller_a, caller_b);
+    let elapsed = started.elapsed();
+    assert_eq!(elapsed, connect_timeout);
+    assert_eq!(channel.shared.dialing.lock().unwrap().0, 1);
+    assert!(accepted.load(Ordering::SeqCst) <= 1);
+    for res in [res_a, res_b] {
+        let status = tonic::Status::from_error(res.expect_err("connect timeout"));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("no connection within 300ms")
+        );
+    }
+    let _ = stop_tx.send(());
+    peer.await.expect("silent peer stopped");
+
+    let stalled = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
+    let held_forever = Arc::clone(&stalled.shared.dial).lock_owned().await;
+    let started_stalled = tokio::time::Instant::now();
+    let mut s_a = stalled.clone();
+    let mut s_b = stalled.clone();
+    let (err_a, err_b) = tokio::join!(
+        call(&mut s_a, request("/health", tonic::body::Body::empty())),
+        call(&mut s_b, request("/health", tonic::body::Body::empty())),
+    );
+    assert_eq!(
+        started_stalled.elapsed(),
+        connect_timeout * 2 + super::DIAL_SLOT_GRACE
+    );
+    for res in [err_a, err_b] {
+        let status = tonic::Status::from_error(res.expect_err("bounded resolution wait"));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            dial_failure_without_peer(&status),
+            Some("no connection within 300ms")
+        );
+    }
+    drop(stalled);
+    drop(s_a);
+    drop(s_b);
+    drop(held_forever);
 }
 
 #[tokio::test]
@@ -1939,7 +2205,8 @@ async fn superseded_started_dial_observes_replacement_connection() {
     assert_eq!(resp_b.status(), http::StatusCode::OK);
     assert_eq!(peer.connections(), 1);
 
-    let ch_evicted = Channel::unconnected(&peer.url, Duration::from_secs(10)).expect("evicted ch");
+    let mut ch_evicted =
+        Channel::unconnected(&peer.url, Duration::from_secs(10)).expect("evicted ch");
     let held_evicted = ch_evicted.shared.dial.lock().await;
     let mut evicted_fut = Box::pin(ch_evicted.shared.resolve_dial());
     assert!(futures::poll!(&mut evicted_fut).is_pending());
@@ -1959,6 +2226,13 @@ async fn superseded_started_dial_observes_replacement_connection() {
         .await
         .expect("evicted Started caller retries promptly")
         .expect("evicted Started caller connects on retry");
+    let resp_evicted = call(
+        &mut ch_evicted,
+        request("/health", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("health RPC orders peer accept before connection count assertion");
+    assert_eq!(resp_evicted.status(), http::StatusCode::OK);
     assert_eq!(peer.connections(), 2);
 
     let ch_aborted =

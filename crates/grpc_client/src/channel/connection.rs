@@ -180,7 +180,7 @@ impl DialFailure {
         )
     }
 
-    fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
+    pub(super) fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
             Self {
@@ -226,7 +226,7 @@ impl std::error::Error for DialFailure {}
 /// connect, the handshake, the connection's task started.
 pub(super) async fn connect(
     origin: &Uri,
-    connect_timeout: Duration,
+    dial_deadline: crate::RequestDeadline,
     tls: Option<&TlsDial>,
     stream_window: u32,
     connection_window: u32,
@@ -241,7 +241,10 @@ pub(super) async fn connect(
         .trim_end_matches(']');
     let port = super::port_of(origin);
     let peer = super::peer_of(origin);
-    let deadline = crate::RequestDeadline::after(connect_timeout).at();
+    let (deadline, connect_timeout) = (dial_deadline.at(), dial_deadline.timeout());
+    if Instant::now() >= deadline {
+        return Err(DialFailure::timed_out(&peer, connect_timeout).into());
+    }
     let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;

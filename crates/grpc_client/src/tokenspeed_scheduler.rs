@@ -39,7 +39,6 @@ pub struct TokenSpeedSchedulerClient {
     client: tokenspeed_proto::token_speed_scheduler_client::TokenSpeedSchedulerClient<Channel>,
     trace_injector: BoxedTraceInjector,
     channel: Channel,
-    kv_event_channel: std::sync::Arc<std::sync::OnceLock<Channel>>,
 }
 
 crate::impl_abort_for_drop_with_reason!(TokenSpeedSchedulerClient);

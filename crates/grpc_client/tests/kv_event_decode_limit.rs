@@ -16,7 +16,8 @@ use smg_grpc_client::{
     common_proto::{self as common, kv_cache_event},
     vllm_proto as proto, VllmEngineClient,
 };
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{transport::Server, Request, Response, Status};
 
 const CHUNK_BLOCKS: usize = 2_048;
@@ -327,4 +328,65 @@ async fn subscribe_kv_events_uses_a_dedicated_lazy_tcp_connection() {
     assert_eq!(health[0], health[1]);
     assert!(kv.iter().all(|peer| *peer == kv[0]));
     assert_ne!(health[0], kv[0]);
+}
+
+#[tokio::test]
+async fn subscribe_kv_events_falls_back_to_primary_on_sibling_refused_stream() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (primary_tx, primary_rx) =
+        mpsc::channel::<Result<tokio::net::TcpStream, std::io::Error>>(1);
+    let sibling_refusals = Arc::new(AtomicUsize::new(0));
+    let engine = SnapshotEngine {
+        chunk: Arc::new(common::KvEventBatch {
+            sequence_number: 42,
+            ..Default::default()
+        }),
+        seen: Arc::default(),
+        health_peers: Arc::default(),
+        kv_peers: Arc::default(),
+    };
+    let health_peers = Arc::clone(&engine.health_peers);
+    let kv_peers = Arc::clone(&engine.kv_peers);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "mock server for one test; lives until the test process exits"
+    )]
+    tokio::spawn(
+        Server::builder()
+            .add_service(proto::vllm_engine_server::VllmEngineServer::new(engine))
+            .serve_with_incoming(ReceiverStream::new(primary_rx)),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "mock listener for one test; lives until the test process exits"
+    )]
+    tokio::spawn({
+        let sibling_refusals = Arc::clone(&sibling_refusals);
+        async move {
+            let (primary_io, _) = listener.accept().await.unwrap();
+            let _ = primary_tx.send(Ok(primary_io)).await;
+            let (sibling_io, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(sibling_io).await.unwrap();
+            while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                sibling_refusals.fetch_add(1, Ordering::SeqCst);
+                respond.send_reset(h2::Reason::REFUSED_STREAM);
+            }
+        }
+    });
+
+    let client = VllmEngineClient::connect(&endpoint).await.unwrap();
+    assert!(client.health_check().await.unwrap().healthy);
+
+    let mut stream = client.subscribe_kv_events(7).await.unwrap();
+    let batch = stream.message().await.unwrap().unwrap();
+    assert_eq!(batch.sequence_number, 42);
+    assert_eq!(sibling_refusals.load(Ordering::SeqCst), 1);
+
+    let health = health_peers.lock().unwrap().clone();
+    let kv = kv_peers.lock().unwrap().clone();
+    assert_eq!(health.len(), 1);
+    assert_eq!(kv.len(), 1);
+    assert_eq!(kv[0], health[0]);
 }
