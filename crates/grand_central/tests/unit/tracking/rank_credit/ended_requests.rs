@@ -263,6 +263,26 @@ fn older_generation_advances_newer_publication_under_recorded_delay() {
 }
 
 #[test]
+fn older_generation_picks_its_delay_under_the_lane_locks() {
+    let row = RankCredit::default();
+    row.count_behind(6, || 5_000, (1, 0), 5_100);
+    // Gen 2 stamps pub 7 after gen 1's unlocked check and before gen 1 takes the lane locks.
+    row.count_behind(
+        8,
+        || {
+            row.count_behind(7, || 10_000, (2, 5_000), 10_100);
+            20_000
+        },
+        (1, 0),
+        20_100,
+    );
+    row.completed(18_000, 20_500);
+    assert_eq!(row.release_counting(15_000, 8, 5_000), 0);
+    row.completed(14_000, 20_500);
+    assert_eq!(row.release_counting(15_000, 8, 5_000), 1);
+}
+
+#[test]
 fn lower_oldest_publishes_oldest_micros_before_release_from() {
     let row = Arc::new(RankCredit::default());
     let (entered_tx, entered_rx) = mpsc::channel();
