@@ -834,24 +834,36 @@ impl InProcess {
         self.word_caught(tell);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn wake_owed_caught(&self, document: &InForce) {
+        self.word_caught(|| self.wake_owed(document));
+    }
+
+    #[inline(always)]
+    fn tell_and_wake(&self, document: &InForce, tell: impl FnOnce()) {
+        if self
+            .word_caught(|| {
+                tell();
+                if document.admits {
+                    self.wake_owed(document);
+                }
+            })
+            .is_none()
+            && document.admits
+        {
+            self.wake_owed_caught(document);
+        }
+    }
+
     /// `send` must keep the `ends` it is given for [`Self::sent_ended`]. Zero means no end.
     pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> bool {
         let document = self.in_force();
         let sent = send(document.ends_unleased);
-        let mut reads_in_flight = false;
-        if self
-            .word_caught(|| {
-                lease_events::sent_of_host(document.spec.engine(), sent);
-                reads_in_flight = self.reads_in_flight.load(Ordering::Acquire);
-                if reads_in_flight {
-                    self.wake_owed(&document);
-                }
-            })
-            .is_none()
-        {
-            return self.reads_in_flight.load(Ordering::Acquire);
-        }
-        reads_in_flight
+        self.tell_and_wake(&document, || {
+            lease_events::sent_of_host(document.spec.engine(), sent);
+        });
+        self.reads_in_flight.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -862,8 +874,9 @@ impl InProcess {
     pub(crate) fn sent_ended(&self, sent: RankSend, ends: u32) {
         let document = self.in_force();
         if document.ends_unleased == ends {
-            self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
-            self.wake_owed(&document);
+            self.tell_and_wake(&document, || {
+                lease_events::sent_ended_of_host(document.spec.engine(), sent);
+            });
         }
         if self.reads_in_flight.load(Ordering::Acquire) {
             let ((worker, rank), _) = sent.counted();
