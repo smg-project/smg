@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fmt, ops::RangeInclusive};
 use super::{
     check_bounds, named_as_a_signal, named_term,
     profile::capacity_of,
-    refusal::{check_one_block_an_amount, check_refusal, written_at},
+    refusal::{check_one_block_an_amount, check_refusal, written_at, BLOCK_WITH_NO_ANSWER},
     At, Deferred, Named, SIGNAL_NAME_FORM,
 };
 use crate::{
@@ -22,8 +22,6 @@ use crate::{
 const ADMISSION_ON: &str = "an admission that a binding names";
 
 const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that holds no request";
-
-const BLOCK_WITH_NO_ANSWER: &str = "a `refusal` block, under a host that does not answer by it";
 
 /// A host that counts no worker load would read `sent.in_flight` as zero without load guards.
 const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
@@ -188,7 +186,6 @@ pub(super) struct Host {
     /// The build's flag, not a stage registry's: a build without the engine over worker lists sizes
     /// none.
     pub(super) sizes_by_estimate: bool,
-    pub(super) asks_by_frames: bool,
     pub(super) answers_refusal_blocks: bool,
     pub(super) counts_worker_load: bool,
 }
@@ -215,7 +212,7 @@ pub(super) fn check_admissions(
             });
         }
         let at = At::new(format!("admissions.{name}"));
-        let sides = !host.asks_by_frames && named_by_sided_plans_alone(spec, name);
+        let sides = named_by_sided_plans_alone(spec, name);
         let sizing = match (host.sizes_by_estimate, sides) {
             (false, _) => Sizing::Nowhere,
             (true, false) => Sizing::Single,
