@@ -4748,18 +4748,21 @@ fn explicit_thinking(params: &ChatTemplateParams) -> Option<bool> {
     explicit_thinking_kwarg(params).or(params.thinking)
 }
 
-/// Per DeepSeek's encoding README, preserve all reasoning when a system
-/// message declares `tools`; otherwise drop earlier reasoning. Request-level
-/// tools keep reasoning directly inside `deepseek_v32::render_into` on V3.2,
-/// and via the system message [`inject_tools_and_response_format`] attaches on
-/// V4.
-fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
-    !messages.iter().any(|m| {
-        m.get("role").and_then(|r| r.as_str()) == Some("system")
-            && m.get("tools")
-                .and_then(|t| t.as_array())
-                .is_some_and(|arr| !arr.is_empty())
-    })
+/// Per DeepSeek's encoding README, preserve all reasoning when request-level
+/// `tools` are non-empty or a system message declares `tools`; otherwise drop
+/// earlier reasoning. `deepseek_v32::render_into` enforces the same guard on
+/// borrowed `request_tools`.
+fn resolve_drop_thinking(
+    messages: &[serde_json::Value],
+    request_tools: Option<&[serde_json::Value]>,
+) -> bool {
+    request_tools.is_none_or(<[_]>::is_empty)
+        && !messages.iter().any(|m| {
+            m.get("role").and_then(|r| r.as_str()) == Some("system")
+                && m.get("tools")
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|arr| !arr.is_empty())
+        })
 }
 /// The request's `response_format` (the gateway's `template_kwargs` entry) as
 /// the DeepSeek V4 and V4.1 encoders read one: a JSON schema's own `schema`,
@@ -4824,7 +4827,7 @@ fn apply_deepseek_v32_spans(
     let thinking_mode = derive_thinking_mode(params);
     let encode_params = deepseek_v32::EncodeParams {
         add_default_bos_token: true,
-        drop_thinking: resolve_drop_thinking(messages),
+        drop_thinking: resolve_drop_thinking(messages, request_tools),
     };
     deepseek_v32::render_spans(
         messages,
@@ -4915,7 +4918,7 @@ fn apply_deepseek_v4(
         deepseek_response_format(params, false),
     );
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
-    let drop_thinking = resolve_drop_thinking(msgs);
+    let drop_thinking = resolve_drop_thinking(msgs, None);
     // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
     // `low`, `high` and `max` are levels, and the names it accepts for
     // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`,

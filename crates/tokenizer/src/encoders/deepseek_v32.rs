@@ -234,7 +234,7 @@ fn render_message<S: PromptSink>(
     thinking_mode: ThinkingMode,
 ) -> Result<(), DsEncodingError> {
     let turn = Turn::read(index, messages)?;
-    let tools = override_tools.unwrap_or_else(|| turn.tools.as_deref());
+    let tools = override_tools.unwrap_or(turn.tools.as_deref());
 
     // The thinking token after a user or developer message opens the thinking
     // at the last user turn in thinking mode and closes it everywhere else.
@@ -636,9 +636,6 @@ fn render_into<S: PromptSink>(
     // Read behind the drop, which can move the last user turn.
     let last_user_idx = find_last_user_index(full_messages);
     let mut idx = 0;
-    let clean_tools;
-    let converted;
-    let mut first_tools_override: Option<Option<&[&Value]>> = None;
     let mut synthetic_leading_system = false;
     // Checked only when tools exist and on raw messages so tool-less renders pay
     // zero cost and a marked `"system"` role still gets a synthetic leading turn.
@@ -648,16 +645,27 @@ fn render_into<S: PromptSink>(
             .and_then(|m| m.get("role"))
             .and_then(Value::as_str)
             == Some("system");
-        clean_tools = marks::without_marks(request_tools);
-        converted = tools_from_openai_format(&clean_tools);
+        let clean_tools = marks::without_marks(request_tools);
+        let converted = tools_from_openai_format(&clean_tools);
         let carried = (!converted.is_empty()).then_some(converted.as_slice());
         if !first_is_system {
             synthetic_leading_system = true;
             if let Some(tools) = carried {
                 push_tools_and_response_format(prompt, Some(tools), None);
             }
-        } else {
-            first_tools_override = Some(carried);
+        } else if full_messages
+            .first()
+            .is_some_and(|m| text(m, "role") != "tool")
+        {
+            render_message(
+                prompt,
+                0,
+                full_messages,
+                Some(carried),
+                last_user_idx,
+                thinking_mode,
+            )?;
+            idx = 1;
         }
     }
 
@@ -715,12 +723,11 @@ fn render_into<S: PromptSink>(
             }
             idx = run_end;
         } else {
-            let override_tools = if idx == 0 { first_tools_override } else { None };
             render_message(
                 prompt,
                 idx,
                 full_messages,
-                override_tools,
+                None,
                 last_user_idx,
                 thinking_mode,
             )

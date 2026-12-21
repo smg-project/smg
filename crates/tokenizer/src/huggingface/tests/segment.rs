@@ -1100,7 +1100,7 @@ fn deepseek_v32_direct_spans_seeded_multiturn_tools_parity() {
             mode,
             &deepseek_v32::EncodeParams {
                 add_default_bos_token: true,
-                drop_thinking: resolve_drop_thinking(ref_msgs),
+                drop_thinking: resolve_drop_thinking(ref_msgs, None),
             },
         )
         .unwrap_or_else(|e| panic!("{label}: ref marked failed: {e}"));
@@ -1218,7 +1218,7 @@ fn deepseek_v32_tools_keep_earlier_reasoning_and_isolate_schema_controls() {
         deepseek_v32::ThinkingMode::Thinking,
         &deepseek_v32::EncodeParams {
             add_default_bos_token: true,
-            drop_thinking: resolve_drop_thinking(ref_msgs),
+            drop_thinking: resolve_drop_thinking(ref_msgs, None),
         },
     )
     .expect("ref marked");
