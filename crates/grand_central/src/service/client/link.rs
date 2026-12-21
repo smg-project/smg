@@ -24,7 +24,7 @@ use super::{
 use crate::{
     engine::{
         framework::admission::put_out::Mark,
-        in_process::{DigestInForce, Waiter},
+        in_process::{overlap::ToldBlockSizes, DigestInForce, Waiter},
         view::{Phase, WorkerId},
     },
     service::{
@@ -171,7 +171,7 @@ impl Link {
                 .await
                 .inspect_err(|why| shared.refused(why))?;
         // Kept now: a decide stream that fails to open starts no session.
-        shared.welcomed(session, term, gateways);
+        shared.welcomed(session, term, gateways, &welcome.hashing);
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
@@ -228,6 +228,15 @@ impl Link {
 
     pub(crate) fn gateways(&self) -> watch::Receiver<u32> {
         self.shared.gateways()
+    }
+
+    #[inline]
+    pub(crate) fn hashing_block_size(&self, model: &str) -> Option<u32> {
+        self.shared.hashing_block_size(model)
+    }
+
+    pub(crate) fn hashing(&self) -> Arc<ToldBlockSizes> {
+        self.shared.hashing()
     }
 
     /// Answers the push of `generation`: accepted (every later hello states it) or refused. Sent
