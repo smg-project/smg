@@ -16,8 +16,9 @@ use std::{
 
 use arc_swap::ArcSwapOption;
 use kv_index::{
-    chain_prefix_hash, hash_token_head, live_holders_in, record_in, ChainIndex, ContentHash,
-    GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
+    chain_prefix_hash, hash_token_head, live_holders_in, record_in, salt::content_hash_with_seed,
+    ChainIndex, ContentHash, GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree,
+    Tree as StringTree,
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -31,10 +32,10 @@ use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
-        decision_engine::{DecideOutcome, TextKey, TokenKey},
+        decision_engine::{DecideOutcome, RequestMaker, TextKey, TokenKey},
         framework::{undecided, NamedBy},
         lease_events,
-        prompt_hashes::PromptHashes,
+        prompt_hashes::{HashSeeds, PromptHashes},
         selection::{
             state_holders_slow, state_miss_or_slow, state_tree_slow, NamedDepth, TableMeta,
         },
@@ -1915,10 +1916,50 @@ impl Table {
 
     fn side_walks<'p>(
         &self,
-        entry: &mut Entry<'p, impl FnOnce(usize) -> Option<TokenKey<'p>>>,
+        entry: &mut Entry<'p, impl SideKeys<'p>>,
     ) -> Option<(&Self, &TokenTree)> {
         let sent = self.side_tree()?;
         entry.names(sent.page_size()).then_some((self, sent))
+    }
+
+    fn prefill_key<'p>(
+        &self,
+        facts: &RequestFacts<'_>,
+        keys: &impl SideKeys<'p>,
+    ) -> Option<(TokenKey<'p>, u64)> {
+        if facts.hash_kind != HashKind::Token
+            || self.record.is_none()
+            || !self.recorded(facts.hash_kind, self.side_reader, None)
+        {
+            return None;
+        }
+        let key = keys.prefill_token_key(facts.block_size_or(self.block).max(1) as usize)?;
+        Some((key, keys.event_seed()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prefill_hashes(
+        &self,
+        (key, seed): &(TokenKey<'_>, u64),
+        facts: &RequestFacts<'_>,
+    ) -> Vec<u64> {
+        let tokens = (key.page_tokens == 0).then(|| key.tokens.get(key.marker..));
+        let Some(Some(tokens)) = tokens else {
+            return Vec::new();
+        };
+        let block = facts.block_size_or(self.block) as usize;
+        let end = tokens
+            .len()
+            .min(facts.block_hashes.len().saturating_mul(block));
+        let chunk = block.min(end);
+        if chunk == 0 {
+            return Vec::new();
+        }
+        tokens[..end]
+            .chunks_exact(chunk)
+            .map(|p| content_hash_with_seed(p, *seed).0)
+            .collect()
     }
 
     fn column_tree(&self) -> Option<&TokenTree> {
@@ -1940,11 +1981,13 @@ impl Table {
     fn fill(
         &self,
         facts: &RequestFacts<'_>,
-        reader: Reader,
+        pred: Option<&[u64]>,
+        side: bool,
         buffers: &mut Buffers,
         column: &mut Column,
         rows: usize,
     ) -> Option<PrefixRead> {
+        let reader = if side { self.side_reader } else { self.reader };
         let Buffers {
             kept,
             keys,
@@ -1978,9 +2021,14 @@ impl Table {
                 }
             }
         }
+        if pred.is_some_and(<[u64]>::is_empty) {
+            return None;
+        }
         let speaks = self.recorded(facts.hash_kind, reader, None);
         let record = self.record.as_deref().filter(|_| speaks)?;
-        let (blocks, read) = self.read_written(record, facts, reader, (keys, deepest), waiting);
+        let (blocks, read) = with_hashes(facts, pred, |f| {
+            self.read_written(record, f, reader, (keys, deepest), waiting)
+        });
         for &id in deepest.iter() {
             let Some(row) = self.spoken_row(id, facts.hash_kind, reader) else {
                 continue;
@@ -2790,7 +2838,7 @@ fn column(
     };
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
-            table.fill(facts, table.side_reader, buffers, column, workers.len())
+            table.fill(facts, None, true, buffers, column, workers.len())
         })
     })
 }
@@ -2802,15 +2850,54 @@ pub(super) struct SideList<'a> {
     pub(super) ids: &'a [WorkerId],
 }
 
+pub(super) trait SideKeys<'p>: Sized {
+    fn token_key(self, page: usize) -> Option<TokenKey<'p>>;
+
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'p>> {
+        let _ = page;
+        None
+    }
+
+    fn event_seed(&self) -> u64 {
+        HashSeeds::PLAIN.event
+    }
+}
+
+impl<'p, F: FnOnce(usize) -> Option<TokenKey<'p>>> SideKeys<'p> for F {
+    #[inline(always)]
+    fn token_key(self, page: usize) -> Option<TokenKey<'p>> {
+        self(page)
+    }
+}
+
+pub(super) struct MakerKeys<'m, M: RequestMaker + ?Sized>(pub(super) &'m M);
+
+impl<'m, M: RequestMaker + ?Sized> SideKeys<'m> for MakerKeys<'m, M> {
+    #[inline(always)]
+    fn token_key(self, page: usize) -> Option<TokenKey<'m>> {
+        self.0.token_key(page)
+    }
+
+    #[inline(always)]
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'m>> {
+        self.0.prefill_token_key(page)
+    }
+
+    #[inline(always)]
+    fn event_seed(&self) -> u64 {
+        self.0.event_seed()
+    }
+}
+
 struct Entry<'p, T> {
     ask: Option<T>,
     named: Option<(usize, TokenKey<'p>)>,
 }
 
-impl<'p, T: FnOnce(usize) -> Option<TokenKey<'p>>> Entry<'p, T> {
+impl<'p, T: SideKeys<'p>> Entry<'p, T> {
     fn names(&mut self, page: usize) -> bool {
         if let Some(ask) = self.ask.take() {
-            self.named = ask(page).map(|key| (page, key));
+            self.named = ask.token_key(page).map(|key| (page, key));
         }
         self.named.as_ref().is_some_and(|(of, _)| *of == page)
     }
@@ -2872,7 +2959,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
     scratch: &mut S,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl SideKeys<'p>,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     sends_to: impl Fn(&Target) -> bool,
     mut decide: impl FnMut(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
@@ -2891,9 +2978,26 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     };
     let mut hashed = Some(hashed);
     let mut in_tables = |prefill_table: Option<&Table>, decode_table: Option<&Table>| {
-        let prefill_walks = prefill_table.and_then(|table| table.side_walks(&mut entry));
+        let prefill_own = prefill_table.and_then(|table| {
+            let sent = table.side_tree()?;
+            let key = entry.ask.as_ref()?.prefill_token_key(sent.page_size())?;
+            Some(((table, sent), key))
+        });
+        let prefill_shared = if prefill_own.is_none() {
+            prefill_table.and_then(|table| table.side_walks(&mut entry))
+        } else {
+            None
+        };
+        let prefill_key = prefill_table
+            .filter(|_| prefill_own.is_none() && prefill_shared.is_none())
+            .zip(entry.ask.as_ref())
+            .and_then(|(table, ask)| table.prefill_key(facts, ask));
         let decode_walks = decode_table.and_then(|table| table.side_walks(&mut entry));
         let key = entry.named.as_ref().map(|(_, key)| key);
+        let prefill_walks = match (&prefill_own, prefill_shared.zip(key)) {
+            (Some((side, own)), _) => Some((*side, own)),
+            (None, shared) => shared,
+        };
         let prefill_unwalked = prefill_table.filter(|_| prefill_walks.is_none());
         let decode_unwalked = decode_table.filter(|_| decode_walks.is_none());
         let unlisted = facts.block_hashes.is_empty()
@@ -2904,13 +3008,16 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         } else {
             facts
         };
-        let fill = |table: Option<&Table>, list: Option<SideList<'_>>, column: &mut Column| {
-            let rows = list?.workers.len();
-            let table = table?;
-            with_buffers(|buffers| table.fill(listed, table.side_reader, buffers, column, rows))
+        let prefill_hashes = prefill_unwalked
+            .zip(prefill_key.as_ref())
+            .map(|(table, key)| table.prefill_hashes(key, listed));
+        let prefill_pred = prefill_hashes.as_deref();
+        let fill = |table: Option<&Table>, list: Option<SideList<'_>>, col: &mut Column, pred| {
+            let (rows, table) = (list?.workers.len(), table?);
+            with_buffers(|b| table.fill(listed, pred, true, b, col, rows))
         };
-        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column);
-        let decode_read = fill(decode_unwalked, decode_list, decode_column);
+        let prefill_read = fill(prefill_unwalked, prefill_list, prefill_column, prefill_pred);
+        let decode_read = fill(decode_unwalked, decode_list, decode_column, None);
         let sent = OnceCell::new();
         let sent_for = |decision: &Decision, side| {
             let told = lease_events::stages_hear(decision, side);
@@ -2935,7 +3042,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         };
         let mut decided = None;
         walk_side(
-            prefill_walks.zip(key),
+            prefill_walks,
             prefill_workers,
             facts,
             prefill_column,
@@ -2957,7 +3064,9 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         let decision = decided.unwrap_or_else(|| decide_over(prefills, decodes));
         if let (Some(read), Some(list)) = (prefill_read, prefill_list) {
             if let Some(sent) = sent_for(&decision, Side::Prefill) {
-                record_by_column(list.pool, Phase::Prefill, listed, read, prefills, sent.id);
+                with_hashes(listed, prefill_pred, |f| {
+                    record_by_column(list.pool, Phase::Prefill, f, read, prefills, sent.id);
+                });
             }
         }
         if let (Some(read), Some(list)) = (decode_read, decode_list) {
@@ -3000,7 +3109,7 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
     clippy::too_many_arguments,
     reason = "what is kept, the request's facts, the two lists and their columns, the decision's scratch, the target its caller takes, the decision, what its caller turns in it and its room"
 )]
-pub(super) fn decide_by_columns<'a, S>(
+pub(super) fn decide_by_columns<'a, 'p, S>(
     affinity: &Affinity,
     spec: &AppliedSpec,
     facts: &RequestFacts<'_>,
@@ -3008,6 +3117,7 @@ pub(super) fn decide_by_columns<'a, S>(
     decode: impl Fn() -> SideList<'a>,
     columns: &mut [Column; 2],
     scratch: &mut S,
+    token_key: impl SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     decide: impl FnOnce(&mut S, &[AffinityFacts], &[AffinityFacts], &mut Decision),
     turn: impl FnOnce(&mut S, &mut Decision, &[AffinityFacts], &[AffinityFacts]),
@@ -3021,8 +3131,21 @@ pub(super) fn decide_by_columns<'a, S>(
     let [prefill_column, decode_column] = columns;
     prefill_column.rest();
     decode_column.rest();
+    let mut prefill_hashes = None;
     let prefill_read = match &prefill {
-        Some(list) if reads(Phase::Prefill) => fill(list(), Phase::Prefill, prefill_column),
+        Some(list) if reads(Phase::Prefill) => {
+            let list = list();
+            in_table((affinity, spec, facts), Some(list), Phase::Prefill, |t| {
+                let table = t?;
+                prefill_hashes = table
+                    .prefill_key(facts, &token_key)
+                    .map(|key| table.prefill_hashes(&key, facts));
+                let pred = prefill_hashes.as_deref();
+                with_buffers(|b| {
+                    table.fill(facts, pred, true, b, prefill_column, list.workers.len())
+                })
+            })
+        }
         _ => None,
     };
     let decode_read = if reads(Phase::Decode) {
@@ -3045,7 +3168,9 @@ pub(super) fn decide_by_columns<'a, S>(
     };
     if let (Some(read), Some(list)) = (prefill_read, &prefill) {
         let (pool, id) = (list().pool, sent.id);
-        record_by_column(pool, Phase::Prefill, facts, read, prefill_column, id);
+        with_hashes(facts, prefill_hashes.as_deref(), |f| {
+            record_by_column(pool, Phase::Prefill, f, read, prefill_column, id);
+        });
     }
     if let (Some(read), Some(pair)) = (decode_read, sent.pair) {
         let (pool, id) = (decode().pool, pair.decode_id);
@@ -3126,6 +3251,20 @@ pub(super) fn told_target(decision: &Decision) -> Option<&Target> {
         return None;
     }
     decision.pick()?.targets.first()
+}
+
+fn with_hashes<'a, R>(
+    facts: &RequestFacts<'a>,
+    hashes: Option<&'a [u64]>,
+    f: impl FnOnce(&RequestFacts<'a>) -> R,
+) -> R {
+    match hashes {
+        Some(block_hashes) => f(&RequestFacts {
+            block_hashes,
+            ..*facts
+        }),
+        None => f(facts),
+    }
 }
 
 fn record_by_column(
@@ -3740,7 +3879,7 @@ impl Table {
         decide: impl FnOnce(&mut RequestFacts<'_>) -> Decision,
     ) -> Decision {
         let mut column = mem::take(&mut buffers.column);
-        let read = self.fill(facts, self.reader, buffers, &mut column, self.column.len());
+        let read = self.fill(facts, None, false, buffers, &mut column, self.column.len());
         let mut decision = decide(&mut RequestFacts {
             affinity: column.rows(),
             ..*facts
