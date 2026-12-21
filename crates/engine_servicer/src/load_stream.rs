@@ -46,10 +46,9 @@ impl Default for Cadence {
 pub(crate) trait RankedLoads: Send + Sync {
     fn rank_ids(&self, ranks: &mut Vec<i32>);
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad>;
-    /// `(record, sampled_at, measured_at)`: both instants are `None` for unreported placeholders.
+    /// `sampled_at` and `measured_at` are `None` for unreported placeholders.
     fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
-        self.rank_record(rank)
-            .map(|r| (r, None, Some(Instant::now())))
+        self.rank_record(rank).map(LoadSample::measured_now)
     }
 }
 
@@ -131,17 +130,19 @@ impl LoadRecordStream {
             };
         for &rank in rank_ids {
             let clock = self.ranks.entry(rank).or_insert_with(RankClock::new);
-            let Some((mut record, at, measured)) = self.source.rank_sample(rank) else {
+            let Some(sample) = self.source.rank_sample(rank) else {
                 continue;
             };
+            let (mut record, sampled_at) = (sample.record, sample.sampled_at);
             if let Some(at) = moves_by(&record, now, load_tick) {
                 read_by = read_by.min(at);
             }
-            if clock.due(&record, at, now, heartbeat_interval, heartbeat_backoff) {
+            let (interval, backoff) = (heartbeat_interval, heartbeat_backoff);
+            if clock.due(&record, sampled_at, now, interval, backoff) {
                 self.sample += 1;
                 record.sample = self.sample;
                 record.load_only = true;
-                clock.sent(&record, at, now);
+                clock.sent(&record, sampled_at, now);
                 let batch = common::KvEventBatch {
                     sequence_number: 0,
                     timestamp: unix_seconds(),
@@ -150,7 +151,7 @@ impl LoadRecordStream {
                     snapshot: None,
                     load: Some(record),
                 };
-                self.pending.push_back((batch, measured));
+                self.pending.push_back((batch, sample.measured_at));
             }
             if let Some(at) = clock.heartbeat_at(heartbeat_interval, heartbeat_backoff) {
                 read_by = read_by.min(at);

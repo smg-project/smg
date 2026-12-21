@@ -163,7 +163,7 @@ impl RankLoads for TestState {
         _dp_rank: Option<i32>,
     ) -> Option<(
         smg_grpc_client::common_proto::EngineLoad,
-        crate::load_report::SampleMeta,
+        crate::load_report::Sample,
     )> {
         None
     }

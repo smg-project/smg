@@ -16,7 +16,9 @@ use engine_zmq_client::{
     check_engine_layouts,
     codec::{add_request_capacity, tensor::encode_with_aux_frames, OpaqueValue},
     connect_handshake,
-    connector::{Client, EngineCoreClient, SglangClient, TokenSpeedClient, TrtllmClient},
+    connector::{
+        Client, EngineCoreClient, IdleAging, SglangClient, TokenSpeedClient, TrtllmClient,
+    },
     protocol::{
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
@@ -88,6 +90,7 @@ const SUPPORTED_TASKS_TIMEOUT: Duration = Duration::from_secs(30);
 #[non_exhaustive]
 pub struct RankLoadSample {
     pub snapshot: SchedulerLoadSnapshot,
+    pub waiting_uncached_tokens: Option<u64>,
     pub received_at: std::time::Instant,
     pub age: Duration,
     pub measured_at: Instant,
@@ -2106,37 +2109,36 @@ impl ZmqEngineClient {
     }
 
     fn relay_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        let sample = self.relay_load_sample(engine_index, engine_index)?;
-        let (mut load, received_at) = (sample.snapshot, sample.received_at);
+        let (mut load, received_at) = self.observed_load(engine_index)?;
         load.rebase_prefill_work(received_at, std::time::Instant::now());
         Some(load)
     }
 
-    fn relay_load_sample(&self, engine_index: u32, dp_rank: u32) -> Option<RankLoadSample> {
-        let idle = !self.has_load_heartbeat();
+    /// Reported load of the engine at `dp_rank` (resolved through TokenSpeed's handshake rank table
+    /// on TokenSpeed) paired with its receipt time, sample age, and measurement instant, its
+    /// prefill work left as sampled for the reader to decay; `None` if unknown or cold.
+    pub fn rank_load_sample_by_rank(&self, dp_rank: u32) -> Option<RankLoadSample> {
+        let aging = if self.has_load_heartbeat() {
+            IdleAging::FromLastBatch
+        } else {
+            IdleAging::ZeroWhileIdle
+        };
         let sample = match &self.backend {
-            ZmqBackend::Vllm(client) => client.engine_load_sample(engine_index, idle),
-            ZmqBackend::TokenSpeed(client) => client.engine_load_sample(engine_index, idle),
-            ZmqBackend::Sglang(client) => client.engine_load_sample(engine_index, idle),
-            ZmqBackend::Trtllm(client) => client.engine_load_sample(engine_index, idle),
+            ZmqBackend::TokenSpeed(client) => {
+                client.engine_load_sample(self.engine_index_of_rank(dp_rank)?, aging)
+            }
+            _ if !self.has_engine(dp_rank) => return None,
+            ZmqBackend::Vllm(client) => client.engine_load_sample(dp_rank, aging),
+            ZmqBackend::Sglang(client) => client.engine_load_sample(dp_rank, aging),
+            ZmqBackend::Trtllm(client) => client.engine_load_sample(dp_rank, aging),
         }?;
         Some(RankLoadSample {
             snapshot: Self::snapshot_of(dp_rank, sample.load),
+            waiting_uncached_tokens: sample.load.num_waiting_uncached_tokens,
             received_at: sample.received_at,
             age: sample.age,
             measured_at: sample.measured_at,
         })
-    }
-
-    /// Reported load of the connected engine at `dp_rank` (resolved through TokenSpeed's handshake
-    /// rank table on TokenSpeed) paired with its receipt time, sample age, and measurement instant,
-    /// its prefill work left as sampled for the reader to decay; `None` if disconnected or cold.
-    pub fn rank_load_sample_by_rank(&self, dp_rank: u32) -> Option<RankLoadSample> {
-        let index = match &self.backend {
-            ZmqBackend::TokenSpeed(_) => self.engine_index_of_rank(dp_rank)?,
-            _ => self.has_engine(dp_rank).then_some(dp_rank)?,
-        };
-        self.relay_load_sample(index, dp_rank)
     }
 
     fn engine_index_of_rank(&self, dp_rank: u32) -> Option<u32> {
@@ -5148,6 +5150,7 @@ mod tests {
             .expect("rank 0 load sample");
         assert_eq!(client.meta.engines_compared.load(Ordering::Relaxed), 1);
         assert_eq!(sample.age, Duration::ZERO);
+        assert_eq!(sample.waiting_uncached_tokens, None);
         for snapshot in [
             &loads.loads[0],
             &sample.snapshot,

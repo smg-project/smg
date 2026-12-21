@@ -20,14 +20,15 @@ struct FixedLoads {
 }
 
 impl RankLoads for FixedLoads {
-    fn rank_load_with_status(
-        &self,
-        dp_rank: Option<i32>,
-    ) -> Option<(common::EngineLoad, SampleMeta)> {
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, Sample)> {
         (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| {
             (
                 self.record.clone(),
-                Some((self.sampled_at, Duration::ZERO, tokio::time::Instant::now())),
+                Some(crate::load_report::ReportedSample {
+                    received_at: self.sampled_at,
+                    age: Duration::ZERO,
+                    measured_at: tokio::time::Instant::now(),
+                }),
             )
         })
     }
@@ -4970,8 +4971,11 @@ async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instan
 
         fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
             let at = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            self.load(dp_rank)
-                .map(|record| (record, Some(at), Some(tokio::time::Instant::now())))
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: Some(at),
+                measured_at: Some(tokio::time::Instant::now()),
+            })
         }
     }
 
@@ -5086,8 +5090,11 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
         fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
             let measured_at = tokio::time::Instant::now();
             std::thread::sleep(Duration::from_millis(80));
-            self.load(dp_rank)
-                .map(|record| (record, None, Some(measured_at)))
+            self.load(dp_rank).map(|record| LoadSample {
+                record,
+                sampled_at: None,
+                measured_at: Some(measured_at),
+            })
         }
     }
 

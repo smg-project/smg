@@ -6186,9 +6186,13 @@ async fn engine_load_sample_tracks_idle_break_rollback_and_pending_abort() {
     let (client, mut engines, _ns) = connect_ranks(1, false).await;
     let engine_id = engines_id(&client, 0);
 
-    assert!(client.engine_load_sample(0, true).is_none());
+    assert!(client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .is_none());
     let _ = client.inner.select_engine(Some(0), "cold", PLAIN).unwrap();
-    assert!(client.engine_load_sample(0, true).is_none());
+    assert!(client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .is_none());
     client.inner.release_one(&engine_id, "cold", None);
 
     let mut first = client.submit(request_for("first", 0)).await.unwrap();
@@ -6197,9 +6201,13 @@ async fn engine_load_sample_tracks_idle_break_rollback_and_pending_abort() {
     while first.next().await.is_some() {}
 
     tokio::time::sleep(Duration::from_millis(120)).await;
-    let idle = client.engine_load_sample(0, true).unwrap();
+    let idle = client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .unwrap();
     assert_eq!(idle.age, Duration::ZERO);
-    let hb = client.engine_load_sample(0, false).unwrap();
+    let hb = client
+        .engine_load_sample(0, IdleAging::FromLastBatch)
+        .unwrap();
     assert!(hb.measured_at >= idle.measured_at);
     assert!(hb.age >= Duration::from_millis(100), "{:?}", hb.age);
 
@@ -6210,7 +6218,10 @@ async fn engine_load_sample_tracks_idle_break_rollback_and_pending_abort() {
     tokio::time::sleep(Duration::from_millis(60)).await;
     client.inner.release_one(&engine_id, "rolled-back", None);
     assert_eq!(
-        client.engine_load_sample(0, true).unwrap().age,
+        client
+            .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+            .unwrap()
+            .age,
         Duration::ZERO
     );
 
@@ -6223,7 +6234,9 @@ async fn engine_load_sample_tracks_idle_break_rollback_and_pending_abort() {
         .inner
         .mark_admitted(&engine_id, "second", second_seq, 0);
     tokio::time::sleep(Duration::from_millis(40)).await;
-    let after_break = client.engine_load_sample(0, true).unwrap();
+    let after_break = client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .unwrap();
     let bound = before_break.elapsed() + Duration::from_millis(5);
     assert!(
         after_break.age >= Duration::from_millis(30) && after_break.age <= bound,
@@ -6240,7 +6253,9 @@ async fn engine_load_sample_tracks_idle_break_rollback_and_pending_abort() {
         }),
     );
     tokio::time::sleep(Duration::from_millis(40)).await;
-    let after_abort = client.engine_load_sample(0, true).unwrap();
+    let after_abort = client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .unwrap();
     assert!(
         after_abort.age >= after_break.age + Duration::from_millis(30),
         "pending abort must keep aging: before={:?} after={:?}",
@@ -6260,7 +6275,10 @@ async fn engine_load_sample_idle_until_uses_tokio_clock() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(5)).await;
     assert_eq!(
-        client.engine_load_sample(0, true).unwrap().age,
+        client
+            .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+            .unwrap()
+            .age,
         Duration::ZERO
     );
 
@@ -6269,13 +6287,19 @@ async fn engine_load_sample_idle_until_uses_tokio_clock() {
         .select_engine(Some(0), "second", PLAIN)
         .unwrap();
     assert_eq!(
-        client.engine_load_sample(0, true).unwrap().age,
+        client
+            .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+            .unwrap()
+            .age,
         Duration::ZERO
     );
 
     tokio::time::advance(Duration::from_millis(75)).await;
     assert_eq!(
-        client.engine_load_sample(0, true).unwrap().age,
+        client
+            .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+            .unwrap()
+            .age,
         Duration::from_millis(75)
     );
 }

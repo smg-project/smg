@@ -1,22 +1,35 @@
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Duration};
 
 use engine_zmq_adapter::ZmqEngineClient;
 use engine_zmq_client::ConnectedEngine;
 use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
-use tokio::time::Instant as TokioInstant;
 
-pub(crate) type Reported = (Instant, Duration, TokioInstant);
-pub(crate) type SampleMeta = Option<Reported>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReportedSample {
+    pub(crate) received_at: std::time::Instant,
+    pub(crate) age: Duration,
+    pub(crate) measured_at: tokio::time::Instant,
+}
 
-pub(crate) fn client_sample(
-    c: &ZmqEngineClient,
-    r: u32,
-) -> Option<(SchedulerLoadSnapshot, Reported)> {
-    c.rank_load_sample_by_rank(r)
-        .map(|s| (s.snapshot, (s.received_at, s.age, s.measured_at)))
+pub(crate) type Sample = Option<ReportedSample>;
+
+pub(crate) struct RankSample {
+    pub(crate) snapshot: SchedulerLoadSnapshot,
+    pub(crate) waiting_uncached_tokens: Option<u64>,
+    pub(crate) reported: ReportedSample,
+}
+
+pub(crate) fn client_sample(client: &ZmqEngineClient, rank: u32) -> Option<RankSample> {
+    let sample = client.rank_load_sample_by_rank(rank)?;
+    Some(RankSample {
+        snapshot: sample.snapshot,
+        waiting_uncached_tokens: sample.waiting_uncached_tokens,
+        reported: ReportedSample {
+            received_at: sample.received_at,
+            age: sample.age,
+            measured_at: sample.measured_at,
+        },
+    })
 }
 
 pub(crate) struct RankFigures {
@@ -215,24 +228,24 @@ pub(crate) fn rank_entries_verified<L>(
     (loads, aggregate, verified)
 }
 
-/// `Some((entry, Some(meta)))` when the rank's snapshot came from the engine, `Some((entry, None))`
-/// for a zero-filled managed rank, `None` for any unmanaged rank.
+/// `Some((entry, Some(sample)))` when the rank's snapshot came from the engine,
+/// `Some((entry, None))` for a zero-filled managed rank, `None` for any unmanaged rank.
 pub(crate) fn rank_entry_with_status<L>(
-    load: impl FnOnce(u32) -> Option<(SchedulerLoadSnapshot, Reported)>,
+    load: impl FnOnce(u32) -> Option<RankSample>,
     mut kv_capacity_tokens: impl FnMut(i32) -> i32,
     ranks: &[i32],
     dp_rank: Option<i32>,
-    reported: impl FnOnce(&SchedulerLoadSnapshot, &RankFigures) -> L,
+    reported: impl FnOnce(&RankSample, &RankFigures) -> L,
     unreported: impl FnOnce(i32, i32) -> L,
-) -> Option<(L, SampleMeta)> {
+) -> Option<(L, Sample)> {
     let rank = dp_rank.or_else(|| ranks.first().copied()).unwrap_or(0);
     let index = u32::try_from(rank).ok()?;
     let kv_capacity = kv_capacity_tokens(rank);
     match load(index) {
-        Some((load, m)) => Some((
-            reported(&load, &RankFigures::of(&load, kv_capacity)),
-            Some(m),
-        )),
+        Some(sample) => {
+            let figures = RankFigures::of(&sample.snapshot, kv_capacity);
+            Some((reported(&sample, &figures), Some(sample.reported)))
+        }
         None if ranks.contains(&rank) => Some((unreported(rank, kv_capacity), None)),
         None => None,
     }

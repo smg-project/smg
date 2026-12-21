@@ -5476,6 +5476,46 @@ fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
     assert_eq!(decoded.loads[0].num_waiting_reqs, 0);
 }
 
+#[test]
+fn fleet_loads_rebases_prefill_work_to_now() {
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+
+    let now = std::time::Instant::now();
+    let mut report = load_report(&[(0, 1, 0, 0.2), (1, 1, 0, 0.3)]);
+    report.sampled_at = Some(now - Duration::from_secs(3));
+    report.loads[0].sampled_at = Some(now - Duration::from_secs(2));
+    report.loads[0].estimated_running_prefill_tokens = Some(1_000.0);
+    report.loads[0].estimated_prefill_token_rate = Some(200.0);
+    report.loads[1].sampled_at = None;
+    report.loads[1].estimated_running_prefill_tokens = Some(400.0);
+    report.loads[1].estimated_prefill_token_rate = Some(200.0);
+
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+
+    let json = serde_json::to_string(&body).expect("serialize");
+    let decoded: WorkerLoadResponse = serde_json::from_str(&json).expect("deserialize");
+    let rank0 = decoded.loads[0]
+        .estimated_running_prefill_tokens
+        .expect("rank 0 prefill work");
+    assert!(
+        rank0 <= 600.0 && rank0 > 0.0,
+        "rank 0 prefill work must decay from row.sampled_at to now (got {rank0})"
+    );
+    assert_eq!(
+        decoded.loads[1].estimated_running_prefill_tokens,
+        Some(0.0),
+        "rank 1 prefill work must decay from report.sampled_at to 0"
+    );
+
+    let common_now = body
+        .sampled_at
+        .expect("fleet response stamped at rebase time");
+    assert_eq!(body.loads[0].sampled_at, Some(common_now));
+    assert_eq!(body.loads[1].sampled_at, Some(common_now));
+}
+
 #[tokio::test]
 async fn test_profile_all_over_a_mixed_fleet_counts_the_failed() {
     let url_ok = spawn_admin_stub(StatusCode::OK).await;

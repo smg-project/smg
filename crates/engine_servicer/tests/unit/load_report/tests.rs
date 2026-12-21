@@ -170,9 +170,13 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
         2 => 128_000,
         _ => 0,
     };
-    let received_at = Instant::now();
-    let measured_at = TokioInstant::now();
-    let reported_meta = (received_at, Duration::from_millis(25), measured_at);
+    let received_at = std::time::Instant::now();
+    let measured_at = tokio::time::Instant::now();
+    let reported_meta = ReportedSample {
+        received_at,
+        age: Duration::from_millis(25),
+        measured_at,
+    };
     for dp_rank in [None, Some(0), Some(1), Some(2), Some(3)] {
         let alone = rank_entry_with_status(
             |index| {
@@ -180,12 +184,16 @@ fn a_rank_read_alone_is_its_entry_of_the_full_answer() {
                     .iter()
                     .find(|load| u32::try_from(load.dp_rank) == Ok(index))
                     .cloned()
-                    .map(|row| (row, reported_meta))
+                    .map(|row| RankSample {
+                        snapshot: row,
+                        waiting_uncached_tokens: None,
+                        reported: reported_meta,
+                    })
             },
             capacity,
             &[0, 1, 2],
             dp_rank,
-            reported,
+            |sample, figures| reported(&sample.snapshot, figures),
             unreported,
         );
         let (entries, _) = rank_entries(
@@ -235,16 +243,24 @@ fn rank_entries_verified_rejects_placeholders_including_nonzero_lone_engine() {
         "placeholder rank 0 beside a non-zero lone engine must not be verified"
     );
 
-    let received_at = Instant::now();
-    let measured_at = TokioInstant::now();
-    let sample_meta = (received_at, Duration::from_millis(12), measured_at);
+    let received_at = std::time::Instant::now();
+    let measured_at = tokio::time::Instant::now();
+    let sample_meta = ReportedSample {
+        received_at,
+        age: Duration::from_millis(12),
+        measured_at,
+    };
     let snapshot = [load(1, 2, 0, 0.4)];
     let lookup = |index: u32| {
         snapshot
             .iter()
             .find(|row| u32::try_from(row.dp_rank) == Ok(index))
             .cloned()
-            .map(|row| (row, sample_meta))
+            .map(|row| RankSample {
+                snapshot: row,
+                waiting_uncached_tokens: None,
+                reported: sample_meta,
+            })
     };
     assert_eq!(
         rank_entry_with_status(

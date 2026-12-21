@@ -28,7 +28,7 @@ use crate::{
     engine_link::{EngineLink, TokenizerSlot},
     health_probe,
     kv_events::{record_with_queue, KvEventRelay, RankLoads, TOKENSPEED_DISABLED_MESSAGE},
-    load_report::SampleMeta,
+    load_report::Sample,
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
@@ -224,7 +224,7 @@ impl RankLoads for State {
     fn rank_load_with_status(
         &self,
         dp_rank: Option<i32>,
-    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, SampleMeta)> {
+    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, Sample)> {
         // A connected rank reads its own entry (zero-filled until its first load tail); a rank past
         // the connected ones gets no record, an encode worker none at all.
         let (load, reported) = info::rank_load_with_status(self, dp_rank)?;

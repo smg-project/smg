@@ -4518,3 +4518,96 @@ async fn identical_positive_prefill_work_reemits_on_new_engine_sample() {
 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
+
+#[tokio::test]
+async fn pushed_load_uses_queued_tokens_from_same_sample() {
+    use engine_zmq_client::protocol::tokenspeed::output::{
+        BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
+        NUM_RESIDENT_TOKENS, NUM_WAITING_UNCACHED_TOKENS,
+    };
+
+    let mut ready = default_ready_response();
+    ready.positional_layouts.insert(
+        BATCH_TOKEN_ID_OUT_SLIM_TAG.into(),
+        BASE_COLUMN_NAMES
+            .into_iter()
+            .chain([
+                FINISHED_STATUS_CODES,
+                FINISHED_MESSAGES,
+                NUM_RESIDENT_TOKENS,
+                NUM_WAITING_UNCACHED_TOKENS,
+            ])
+            .map(str::to_string)
+            .collect(),
+    );
+    let mut h = harness_with_ready(model_info(), None, ready).await;
+    let mut running = h
+        .client
+        .generate(generate_request("running", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let _waiting = h
+        .client
+        .generate(generate_request("waiting", true, Vec::new()))
+        .await
+        .unwrap()
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let client = h.server.state.shared.engine().unwrap();
+
+    let mut step_zero = batch("running", vec![10], 1, None, Some((1, 1, 10, 100)));
+    step_zero.num_waiting_uncached_tokens = Some(0);
+    send(&mut h.engine_out, &step_zero).await;
+    running.message().bounded().await.unwrap().unwrap();
+    let sample_zero = crate::load_report::client_sample(client, 0).expect("sample_zero");
+
+    let mut step_omitted = batch("running", vec![11], 2, None, Some((1, 1, 10, 100)));
+    step_omitted.num_waiting_uncached_tokens = None;
+    send(&mut h.engine_out, &step_omitted).await;
+    running.message().bounded().await.unwrap().unwrap();
+    let sample_omitted = crate::load_report::client_sample(client, 0).expect("sample_omitted");
+
+    let mut step_newer = batch("running", vec![12], 3, None, Some((1, 1, 10, 100)));
+    step_newer.num_waiting_uncached_tokens = Some(777);
+    send(&mut h.engine_out, &step_newer).await;
+    running.message().bounded().await.unwrap().unwrap();
+
+    let max_running = h
+        .server
+        .state
+        .shared
+        .running_window(h.server.state.model.max_running_requests);
+    let capacity = h.server.state.shared.kv_capacity_tokens_for_rank(0);
+    assert_eq!(sample_zero.waiting_uncached_tokens, Some(0));
+    let from_zero = info::reported_entry(
+        &h.server.state,
+        &sample_zero.snapshot,
+        &crate::load_report::RankFigures::of(&sample_zero.snapshot, capacity),
+        max_running,
+        sample_zero.waiting_uncached_tokens,
+    );
+    assert_eq!(
+        from_zero.num_waiting_uncached_tokens, 0,
+        "explicit zero queue from older sample must not read newer cache value"
+    );
+
+    assert_eq!(sample_omitted.waiting_uncached_tokens, None);
+    let from_omitted = info::reported_entry(
+        &h.server.state,
+        &sample_omitted.snapshot,
+        &crate::load_report::RankFigures::of(&sample_omitted.snapshot, capacity),
+        max_running,
+        sample_omitted.waiting_uncached_tokens,
+    );
+    assert_eq!(
+        from_omitted.num_waiting_uncached_tokens, 3,
+        "omitted queue from older sample must use servicer estimate, not newer cache value"
+    );
+
+    let (from_live, _) = info::rank_load_with_status(&h.server.state, Some(0)).expect("from_live");
+    assert_eq!(from_live.num_waiting_uncached_tokens, 777);
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}

@@ -546,7 +546,11 @@ async fn record_construction_delay_after_measurement_is_included_in_age_ms() {
 
         fn rank_sample(&self, rank: i32) -> Option<LoadSample> {
             let measured_at = (rank != 2).then(|| Instant::now() - Duration::from_millis(120));
-            self.rank_record(rank).map(|r| (r, None, measured_at))
+            self.rank_record(rank).map(|record| LoadSample {
+                record,
+                sampled_at: None,
+                measured_at,
+            })
         }
     }
 

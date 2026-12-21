@@ -844,6 +844,13 @@ struct ReceivedLoad {
     received_at: std::time::Instant,
 }
 
+/// How [`Client::engine_load_sample`] ages a confirmed-idle rank's cached snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleAging {
+    ZeroWhileIdle,
+    FromLastBatch,
+}
+
 /// Reported load for one rank with its receipt time, sample age, and measurement instant.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -1229,12 +1236,10 @@ impl<P: EngineProtocol> ClientInner<P> {
             }
         }
         if rank.inflight.is_empty() {
-            if progress.is_none() {
-                if rank.idle == Idle::AwaitingReservation {
-                    rank.confirm_idle();
-                } else if rank.idle == Idle::Confirmed {
-                    rank.idle_until = None;
-                }
+            if progress.is_none() && rank.idle == Idle::AwaitingReservation {
+                rank.confirm_idle();
+            } else if progress.is_none() && rank.idle == Idle::Confirmed {
+                rank.idle_until = None;
             }
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
                 zero_queue_counts(load);
@@ -2041,9 +2046,7 @@ impl<P: EngineProtocol> Client<P> {
     }
 
     /// Latest reported load, receipt time, sample age, and measurement instant (`None` if cold).
-    /// With `idle_current`, a confirmed-idle rank with nothing in flight reads zero age, and a
-    /// rank leaving idle ages from when idle ended until its next load batch.
-    pub fn engine_load_sample(&self, index: u32, idle_current: bool) -> Option<EngineLoadSample> {
+    pub fn engine_load_sample(&self, index: u32, aging: IdleAging) -> Option<EngineLoadSample> {
         let routing = self.inner.routing.lock();
         let mut received = *routing.load.get(&index)?;
         let measured_at = Instant::now();
@@ -2053,9 +2056,10 @@ impl<P: EngineProtocol> Client<P> {
         if idle {
             received.load.active_kv_usage = Some(0.0);
         }
-        let age = if idle_current && idle && rank.is_some_and(|r| r.inflight.is_empty()) {
+        let zero_while_idle = aging == IdleAging::ZeroWhileIdle;
+        let age = if zero_while_idle && idle && rank.is_some_and(|r| r.inflight.is_empty()) {
             Duration::ZERO
-        } else if let Some(since) = rank.filter(|_| idle_current).and_then(|r| r.idle_until) {
+        } else if let Some(since) = rank.filter(|_| zero_while_idle).and_then(|r| r.idle_until) {
             now.saturating_duration_since(since.max(received.received_at))
         } else {
             now.saturating_duration_since(received.received_at)
