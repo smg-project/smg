@@ -227,6 +227,12 @@ fn readiness_observer_allocates_nothing_on_transitions_or_overload_toggles() {
     });
     let (_, allocs_recover) =
         calls_of(|| rt.with_publish_lock(|| rt.swap_published_state(AVAILABLE_CODE)));
+    let ((), allocs_multi) = calls_of(|| {
+        rt.with_publish_lock(|| {
+            let _ = rt.swap_published_state(DRAINING_CODE);
+            let _ = rt.swap_published_state(AVAILABLE_CODE);
+        });
+    });
 
     assert_eq!(
         (
@@ -236,10 +242,11 @@ fn readiness_observer_allocates_nothing_on_transitions_or_overload_toggles() {
             allocs_ready,
             allocs_stale,
             allocs_recover,
+            allocs_multi,
         ),
-        (0, 0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0, 0)
     );
-    assert_eq!(counter.0.load(Ordering::Relaxed), 6);
+    assert_eq!(counter.0.load(Ordering::Relaxed), 8);
 }
 
 fn parse_positive_usize(name: &str, raw: Option<&str>, default: usize) -> Result<usize, String> {
