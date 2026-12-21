@@ -1,7 +1,5 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::engine::view::DrawnSpill;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PrefixStageId(u32);
 
@@ -21,7 +19,6 @@ struct PrefixPass {
     stage: u32,
     deepest: u32,
     mean_in_flight: f32,
-    spill: Option<DrawnSpill>,
 }
 
 impl PrefixPass {
@@ -29,43 +26,32 @@ impl PrefixPass {
         stage: 0,
         deepest: 0,
         mean_in_flight: 0.0,
-        spill: None,
     };
 }
 
 thread_local! {
     static LAST_PASS: std::cell::Cell<PrefixPass> = const { std::cell::Cell::new(PrefixPass::NONE) };
-    static DRAWN_SPILL: std::cell::Cell<Option<DrawnSpill>> = const { std::cell::Cell::new(None) };
-}
-
-pub(crate) struct DrawnSpillGuard(Option<Option<DrawnSpill>>);
-
-impl Drop for DrawnSpillGuard {
-    fn drop(&mut self) {
-        if let Some(prev) = self.0 {
-            DRAWN_SPILL.set(prev);
-        }
-    }
-}
-
-pub(crate) fn guard_drawn_spill(spill: DrawnSpill) -> DrawnSpillGuard {
-    DrawnSpillGuard((spill.reported_count > 0).then(|| DRAWN_SPILL.replace(Some(spill))))
-}
-
-pub(crate) fn current_drawn_spill() -> DrawnSpill {
-    DRAWN_SPILL.get().unwrap_or_default()
+    static LAST_MARGIN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[inline]
-pub(crate) fn keep_prefix_pass(stage: PrefixStageId, deepest: u32, mean: f32, spill: DrawnSpill) {
+pub(crate) fn keep_prefix_pass(stage: PrefixStageId, deepest: u32, mean_in_flight: f32) {
     let stands = LAST_PASS.get().stage;
     if stands == 0 || stands == stage.0 {
         LAST_PASS.set(PrefixPass {
             stage: stage.0,
             deepest,
-            mean_in_flight: mean,
-            spill: (spill.reported_count > 0).then_some(spill),
+            mean_in_flight,
         });
+        if mean_in_flight.is_nan() {
+            LAST_MARGIN.with_borrow_mut(Vec::clear);
+        }
+    }
+}
+
+pub(crate) fn note_margin(stage: PrefixStageId, row: u32) {
+    if LAST_PASS.get().stage == stage.0 {
+        LAST_MARGIN.with_borrow_mut(|v| v.push(row));
     }
 }
 
@@ -79,9 +65,11 @@ pub(crate) fn withdraw_prefix_pass(stage: PrefixStageId) {
 /// Empties the slot, whichever stage wrote it, and returns the deepest match and the mean in
 /// flight where a pass of `stage` left them.
 #[inline]
-pub(crate) fn take_prefix_pass(stage: PrefixStageId) -> Option<(u32, f32, Option<DrawnSpill>)> {
-    let pass = LAST_PASS.replace(PrefixPass::NONE);
-    (pass.stage == stage.0).then_some((pass.deepest, pass.mean_in_flight, pass.spill))
+pub(crate) fn take_prefix_pass(stage: PrefixStageId, row: u32) -> Option<(u32, f32, Option<bool>)> {
+    let p = LAST_PASS.replace(PrefixPass::NONE);
+    let held = (p.mean_in_flight.is_nan() || p.mean_in_flight < 0.0)
+        .then(|| LAST_MARGIN.with_borrow(|r| r.contains(&row)));
+    (p.stage == stage.0).then_some((p.deepest, p.mean_in_flight, held))
 }
 
 #[cfg(test)]

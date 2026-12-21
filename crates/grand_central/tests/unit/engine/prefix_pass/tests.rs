@@ -8,27 +8,25 @@ pub(crate) fn forget_prefix_pass() {
 fn a_take_clears_whoever_wrote_and_answers_only_the_writer() {
     let (writer, other) = (PrefixStageId::next(), PrefixStageId::next());
     forget_prefix_pass();
-    let none = DrawnSpill::default();
-    keep_prefix_pass(writer, 3, 1.5, none);
-    assert_eq!(take_prefix_pass(other), None);
-    assert_eq!(take_prefix_pass(writer), None);
-    keep_prefix_pass(writer, 3, 1.5, none);
-    assert_eq!(take_prefix_pass(writer), Some((3, 1.5, None)));
-    assert_eq!(take_prefix_pass(writer), None);
+    keep_prefix_pass(writer, 3, 1.5);
+    assert_eq!(take_prefix_pass(other, 0), None);
+    assert_eq!(take_prefix_pass(writer, 0), None);
+    keep_prefix_pass(writer, 3, 1.5);
+    assert_eq!(take_prefix_pass(writer, 0), Some((3, 1.5, None)));
+    assert_eq!(take_prefix_pass(writer, 0), None);
 }
 
 #[test]
 fn the_first_stage_to_keep_holds_the_slot() {
     let (first, later) = (PrefixStageId::next(), PrefixStageId::next());
     forget_prefix_pass();
-    let none = DrawnSpill::default();
-    keep_prefix_pass(first, 2, 0.5, none);
-    keep_prefix_pass(later, 9, 9.0, none);
+    keep_prefix_pass(first, 2, 0.5);
+    keep_prefix_pass(later, 9, 9.0);
     withdraw_prefix_pass(later);
-    assert_eq!(take_prefix_pass(first), Some((2, 0.5, None)));
-    keep_prefix_pass(first, 2, 0.5, none);
+    assert_eq!(take_prefix_pass(first, 0), Some((2, 0.5, None)));
+    keep_prefix_pass(first, 2, 0.5);
     withdraw_prefix_pass(first);
-    assert_eq!(take_prefix_pass(first), None);
+    assert_eq!(take_prefix_pass(first, 0), None);
 }
 
 #[test]

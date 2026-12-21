@@ -1092,7 +1092,7 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
         warming: &[],
         thin: false,
         mean_in_flight: None,
-        has_drawn_spill: false,
+        drawn_count: 0,
         tree: Some(TreeMatch::head(matched, 256)),
         cap: Cap::Unsaid,
     };

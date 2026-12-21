@@ -158,7 +158,7 @@ A fraction's range includes its ends unless its line says otherwise.
 
 A host can state a rule with a request: which workers the request may be sent to.
 Seven scorers compare a worker with the others they are handed.
-`prefix-affinity` and `consistent-hash` (under `bounded_load`) read the mean requests in flight, and `warmup-slice` reads the fewest requests in flight.
+`prefix-affinity` and `consistent-hash` (under `bounded_load`) read the mean requests in flight, and `warmup-slice` reads the fewest local requests in flight and, where reports exist, effective reported load.
 
 `least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
 `least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
@@ -227,11 +227,14 @@ Queued requests of unknown size, unsized sends, unaccounted in-flight requests a
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
-The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also applies reported backend concurrency and waiting queues to its spill gate.
+The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also applies reported concurrency and waiting queues to its spill gate on cache hits.
 Complete rank reports supply the reported request mean and minimum queued token backlog.
-A complete holder spills past the count gate on effective requests, discounting waits that fit inside the held prefix outside decode.
-It also spills when its queued tokens lead the minimum backlog by more than both the held prefix and 1,024 tokens.
-Partial or missing reports never set the baseline, and other scorer sequences keep the local-only gate.
+Depth-only queues and in-transit or post-sample local requests price at `least-load`'s `mean_prefill_tokens` (1,024 by default) each.
+
+Effective requests are the larger of local in-flight requests and reported running plus queued requests plus post-sample sends.
+Outside decode, waiting requests covered by the held prefix are discounted from effective requests.
+A complete holder spills when local or effective requests pass the count gate, or when queued tokens lead the minimum backlog past the held prefix and `mean_prefill_tokens`.
+Partial or missing reports never set the baseline, and misses or other scorer sequences keep the local-only `prefix-affinity` gate.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 
@@ -397,7 +400,8 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - It can divert shallow hits to refill a thin cache.
 
-- It favors a warming worker on a miss only while no eligible peer has fewer requests in flight.
+- It favors a warming worker on a miss only while no eligible peer has fewer local requests in flight.
+  Where the warming worker reports load, no peer with a complete report may have fewer effective requests (`max(local, running + queued)`).
   The classic policy holds a warming worker to the spill gate instead.
 
 | Parameter | Default | Meaning |

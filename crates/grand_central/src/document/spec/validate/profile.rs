@@ -334,7 +334,7 @@ fn credited_at(p: &ProfileSpec) -> Option<usize> {
 fn scorer_of(
     stage: &ScoreStage,
     gates: Gates,
-    backend_queue: bool,
+    backend_queue: Option<u32>,
     boundaries: &[u32],
     from: StageInputs<'_>,
     sent: impl FnOnce() -> Arc<DispatchCredit>,
@@ -366,12 +366,13 @@ fn scorer_of(
             let timed = p.accounting_time() != 0;
             if above(p.decay) || above(p.temperature) || timed {
                 with_load_report_age_limit(
-                    PrefixAffinity::tempered(p, gates).with_backend_queue(backend_queue),
+                    PrefixAffinity::tempered(p, gates)
+                        .with_sent(backend_queue.map(|m| (m, sent()))),
                     max_age,
                 )
             } else {
                 with_load_report_age_limit(
-                    PrefixAffinity::new(p, gates).with_backend_queue(backend_queue),
+                    PrefixAffinity::new(p, gates).with_sent(backend_queue.map(|m| (m, sent()))),
                     max_age,
                 )
             }
@@ -980,7 +981,7 @@ pub(super) fn check_profile(
         };
         filters.push(filter);
     }
-    let backend_queue = has_backend_queue(&p.score);
+    let backend_queue = has_backend_queue(&p.score).then(|| mean_prefill(p));
     let mut scorers = Vec::with_capacity(p.score.len());
     let mut by_key = false;
     let mut kv_gate = None;

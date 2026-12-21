@@ -969,6 +969,20 @@ fn reported_concurrency_and_waiting_queue_spill_loaded_holder() {
     let mut out = [0.0; 2];
     tight.score(&tree_facts, &tree_rows, &[0, 1], &mut out);
     assert_eq!(out, [0.0, 0.5], "rank_tree must spill on reported load");
+    let mut partial_tree = tree_rows.clone();
+    partial_tree[0].load = Some(LoadRow {
+        running: 30,
+        queued: 10,
+        queue_complete: false,
+        ..LoadRow::default()
+    });
+    partial_tree[1].load = None;
+    tight.score(&tree_facts, &partial_tree, &[0, 1], &mut out);
+    assert_eq!(
+        out,
+        [1.0, 0.5],
+        "undrawn rank_tree with incomplete reports keeps holder"
+    );
 
     let decayed = PrefixAffinity::<true>::tempered(
         &PrefixAffinityParams {
@@ -1190,6 +1204,18 @@ fn sampled_cache_aware_spills_loaded_holder_and_keeps_unsampled_mean() {
         c.load = complete(6, 0, 0);
     }
     cands[39].load = complete(6, 96, 12_288);
+    let mut draw = Draw::new(3);
+    let mut sampled = Vec::with_capacity(16);
+    while sampled.len() < 16 {
+        let row = draw.below(40) as u32;
+        if !sampled.contains(&row) {
+            sampled.push(row);
+        }
+    }
+    assert!(
+        !sampled.contains(&39),
+        "seed 3 precondition: holder 39 must lie outside the 16-row draw ({sampled:?})"
+    );
     let deep_holder = [AffinityHolder {
         row: 39,
         overlap_blocks: 1_024,
@@ -1202,7 +1228,7 @@ fn sampled_cache_aware_spills_loaded_holder_and_keeps_unsampled_mean() {
         block_hashes: &deep_hashes,
         prompt_tokens: 16_384,
         block_size: 16,
-        seed: 1,
+        seed: 3,
         named: Some(AffinityRows {
             holders: &deep_holder,
             ..AffinityRows::default()
@@ -1231,5 +1257,375 @@ fn sampled_cache_aware_spills_loaded_holder_and_keeps_unsampled_mean() {
     assert_eq!(
         picked, 39,
         "unsampled deep holder with 6 running must keep affinity when peers average 6"
+    );
+}
+
+#[test]
+fn missing_peer_report_does_not_flip_local_pressure_veto() {
+    let complete = |running| {
+        Some(LoadRow {
+            running,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let with_load = |pos, in_flight, blocks, load| {
+        let mut h = candidate(pos, in_flight, blocks);
+        h.0.load = load;
+        h
+    };
+    let stock = affinity(None).with_backend_queue(true);
+    let all_reported = [
+        with_load(0, 8, 16, complete(8)),
+        with_load(1, 0, 0, complete(8)),
+        with_load(2, 0, 0, complete(8)),
+    ];
+    let missing_peer = [
+        with_load(0, 8, 16, complete(8)),
+        with_load(1, 0, 0, complete(8)),
+        with_load(2, 0, 0, None),
+    ];
+    let a = scores(&stock, &facts(32), &all_reported);
+    let b = scores(&stock, &facts(32), &missing_peer);
+    assert_eq!(a, b, "dropping a peer report must not add a local veto");
+    assert_eq!(a, vec![0.0, 0.5, 0.5]);
+}
+
+#[test]
+fn waiting_discount_subtracts_integer_sum_before_dividing() {
+    let complete = |running, queued| {
+        Some(LoadRow {
+            running,
+            queued,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let with_load = |pos, blocks, load| {
+        let mut h = candidate(pos, 0, blocks);
+        h.0.load = load;
+        h
+    };
+    let hashes = vec![1u64; 1_024];
+    let f16k = RequestFacts {
+        block_hashes: &hashes,
+        prompt_tokens: 16_384,
+        block_size: 16,
+        phase: Phase::Prefill,
+        ..RequestFacts::default()
+    };
+    let pool = [
+        with_load(0, 1_024, complete(8, 13)),
+        with_load(1, 0, complete(2, 0)),
+        with_load(2, 0, complete(2, 0)),
+    ];
+    let stock = affinity(None).with_backend_queue(true);
+    assert_eq!(
+        scores(&stock, &f16k, &pool),
+        vec![1.0, 0.5, 0.5],
+        "exact discounted mean 12/3=4.0 must keep holder at boundary 8"
+    );
+}
+
+#[test]
+fn post_sample_dispatches_count_in_spill_and_backlog() {
+    use crate::{
+        engine::{Role, Target},
+        tracking::{Lease, Side},
+    };
+
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let engine = PolicySpec::preset("cache_aware")
+        .expect("cache_aware preset")
+        .validate()
+        .expect("cache_aware validates");
+    let mut scratch = Scratch::new();
+
+    let mut cands: Vec<Candidate> = (0..12)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(u64::from(i) + 1), Role::Single);
+            c.in_flight = 10;
+            c.load = complete(10, 0, 0);
+            c.load_sampled_at_micros = 1_000;
+            c
+        })
+        .collect();
+    cands[0].in_flight = 8;
+    let target0 = Target {
+        id: cands[0].id,
+        position: 0,
+        dp_rank: 0,
+        pair: None,
+    };
+    for _ in 0..8 {
+        let lease = Lease {
+            issued_micros: 2_000,
+            tokens: 512,
+            ..Lease::default()
+        };
+        engine.dispatched_held(&lease, &target0, Side::Single, 0, || true, || 0);
+    }
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 32,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 32];
+    let decide = |cands: &[Candidate], engine: &Engine, scratch: &mut Scratch| {
+        let req = RequestFacts {
+            model: "m",
+            phase: Phase::Single,
+            block_hashes: &hashes,
+            prompt_tokens: 512,
+            block_size: 16,
+            now_micros: 3_000,
+            named: Some(AffinityRows {
+                holders: &holders,
+                ..AffinityRows::default()
+            }),
+            ..RequestFacts::default()
+        };
+        engine
+            .decide(
+                &req,
+                &PoolFacts {
+                    pool_size: cands.len() as u32,
+                    generation: 1,
+                    reported: true,
+                    ..PoolFacts::default()
+                },
+                cands,
+                &Constraints::default(),
+                scratch,
+            )
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("a target")
+            .position
+    };
+    assert_ne!(
+        decide(&cands, &engine, &mut scratch),
+        0,
+        "post-sample dispatches must raise holder count from 10 to 18 and spill"
+    );
+
+    // Pre-sample dispatches already reflected in the report must not double-count.
+    cands[0].load_sampled_at_micros = 2_500;
+    assert_eq!(
+        decide(&cands, &engine, &mut scratch),
+        0,
+        "dispatches at or before load_sampled_at_micros must not double-count"
+    );
+
+    // Post-sample dispatches on a peer also count toward min_backlog.
+    let engine2 = PolicySpec::preset("cache_aware")
+        .expect("cache_aware preset")
+        .validate()
+        .expect("cache_aware validates");
+    let mut pair = [
+        Candidate::ready(0, WorkerId(1), Role::Single),
+        Candidate::ready(1, WorkerId(2), Role::Single),
+    ];
+    pair[0].load = complete(1, 1, 2_048);
+    pair[0].load_sampled_at_micros = 1_000;
+    pair[1].in_flight = 4;
+    pair[1].load = complete(10, 0, 0);
+    pair[1].load_sampled_at_micros = 1_000;
+    let target1 = Target {
+        id: pair[1].id,
+        position: 1,
+        dp_rank: 0,
+        pair: None,
+    };
+    for _ in 0..4 {
+        let lease = Lease {
+            issued_micros: 2_000,
+            tokens: 1_024,
+            ..Lease::default()
+        };
+        engine2.dispatched_held(&lease, &target1, Side::Single, 0, || true, || 0);
+    }
+    assert_eq!(
+        decide(&pair, &engine2, &mut scratch),
+        0,
+        "peer post-sample backlog must raise min_backlog and keep holder"
+    );
+}
+
+#[test]
+fn sampled_margin_held_matches_drawn_holder_discount() {
+    use crate::engine::Role;
+
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4, spill: { prefix_margin_tokens: 2048 } }
+      - kv-pressure
+      - least-load: { weight: 1 }
+    pick: { best: { sample: 16 } }
+bindings:
+  - match: { model: '*' }
+    profile: cache_aware
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("spec validates");
+    let mut scratch = Scratch::new();
+
+    let mut cands: Vec<Candidate> = (0..40)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(u64::from(i) + 1), Role::Prefill);
+            c.load = complete(4, 0, 0);
+            c
+        })
+        .collect();
+    cands[39].load = complete(10, 64, 12_288);
+    let holders = [AffinityHolder {
+        row: 39,
+        overlap_blocks: 1_024,
+        predicted_blocks: 0,
+    }];
+    let hashes = vec![1u64; 1_024];
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &hashes,
+        prompt_tokens: 16_384,
+        block_size: 16,
+        seed: 1,
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let decision = engine.decide(
+        &req,
+        &PoolFacts {
+            pool_size: 40,
+            generation: 1,
+            reported: true,
+            ..PoolFacts::default()
+        },
+        &cands,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let pick = decision.pick().expect("a pick");
+    assert_eq!(pick.targets.first().expect("a target").position, 39);
+    let prefix_scorer = engine
+        .profiles()
+        .iter()
+        .flat_map(|p| &p.scorers)
+        .find(|w| w.scorer.name() == "prefix-affinity")
+        .expect("prefix-affinity scorer");
+    assert!(
+        prefix_scorer.scorer.said(&req, &cands, 39).margin_held,
+        "drawn holder kept only by prefix_margin_tokens must report margin_held=true"
+    );
+}
+
+#[test]
+fn backend_queue_spill_uses_profile_mean_prefill_tokens() {
+    use crate::engine::Role;
+
+    let complete = |running, queued| {
+        Some(LoadRow {
+            running,
+            queued,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load: { weight: 1, mean_prefill_tokens: 4096 }
+    pick: best
+bindings:
+  - match: { model: '*' }
+    profile: cache_aware
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("spec validates");
+    let mut scratch = Scratch::new();
+    let mut cands = [
+        Candidate::ready(0, WorkerId(1), Role::Prefill),
+        Candidate::ready(1, WorkerId(2), Role::Prefill),
+    ];
+    cands[0].load = complete(1, 2);
+    cands[1].load = complete(0, 0);
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 128,
+        predicted_blocks: 0,
+    }];
+    let hashes = vec![1u64; 128];
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &hashes,
+        prompt_tokens: 2_048,
+        block_size: 16,
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &PoolFacts {
+                pool_size: 2,
+                generation: 1,
+                reported: true,
+                ..PoolFacts::default()
+            },
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 1,
+        "2 reqs-only waits at mean_prefill_tokens=4096 (8192) must spill over 4096 floor"
     );
 }

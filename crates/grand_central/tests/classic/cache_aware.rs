@@ -1256,7 +1256,7 @@ fn a_request_placed_nowhere_fails_its_row() {
 }
 
 #[test]
-fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
+fn reported_backend_queue_spills_a_prefix_hit() {
     let idle = Report {
         dp_rank_count: None,
         running: 0,

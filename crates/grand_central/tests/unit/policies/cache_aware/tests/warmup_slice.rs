@@ -601,3 +601,55 @@ fn warmup_slice_skips_externally_loaded_thin_worker_and_warms_when_idle() {
         "idle thin worker takes warmup slice once external load clears"
     );
 }
+
+#[test]
+fn warmup_slice_preserves_local_least_loaded_over_partial_and_missing_reports() {
+    let slice = warmup(1.0, 0);
+    let report = |running, queue_complete| {
+        Some(LoadRow {
+            running,
+            queue_complete,
+            ..LoadRow::default()
+        })
+    };
+    let mut partial_busy = [
+        sized(0, 0, 0, 2048),
+        sized(1, 0, 0, 2048),
+        sized(2, 1, 0, 0),
+    ];
+    partial_busy[0].0.load = report(2, true);
+    partial_busy[1].0.load = report(2, true);
+    partial_busy[2].0.load = report(30, false);
+    assert_eq!(
+        scores(&slice, &facts(16), &partial_busy),
+        vec![1.0, 1.0, 1.0],
+        "busy thin worker with partial report must not undercut idle mature peers"
+    );
+
+    partial_busy[2].0.load = None;
+    assert_eq!(
+        scores(&slice, &facts(16), &partial_busy),
+        vec![1.0, 1.0, 1.0],
+        "locally busier unreported thin worker must not undercut locally idle peers"
+    );
+
+    partial_busy[2].0.in_flight = 0;
+    partial_busy[2].0.load = report(30, false);
+    assert_eq!(
+        scores(&slice, &facts(16), &partial_busy),
+        vec![1.0, 1.0, 1.0],
+        "partial report showing 30 running must still skip warmup beside complete peers at 2"
+    );
+
+    let mut deep_divert = [sized(0, 0, 12, 64), sized(1, 0, 0, 64), sized(2, 1, 0, 0)];
+    deep_divert[0].0.load = report(2, true);
+    deep_divert[1].0.load = report(2, true);
+    deep_divert[2].0.load = report(30, false);
+    let mut now = facts(16);
+    now.now_micros = 5_000_000;
+    assert_eq!(
+        scores(&warmup(0.25, 1), &now, &deep_divert),
+        vec![1.0, 1.0, 1.0],
+        "deep hit must not divert to locally busier partial-report thin worker"
+    );
+}
