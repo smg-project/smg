@@ -6,13 +6,19 @@
 //!
 //! Reference: <https://api.typesafe.ai/openapi.json>
 
+use std::fmt;
+
 use indexmap::IndexMap;
-use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
+use serde::{de, ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use validator::{Validate, ValidationErrors};
 
 use crate::{
-    common::{invalid, GenerationRequest},
+    common::{
+        insert_other, invalid, read_direct, read_once, req_field, DirectMap, FastUnion,
+        GenerationRequest, TaggedFields,
+    },
+    kind_read::KEY as Key,
     validated::Normalizable,
 };
 
@@ -29,7 +35,7 @@ pub enum SystemOneContent {
 }
 
 /// A non-streaming request containing shared state and named questions.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct SystemOneRequest {
     /// Required on the HTTP wire, even when a client SDK supplies a default.
     pub model: String,
@@ -41,6 +47,39 @@ pub struct SystemOneRequest {
     pub questions: IndexMap<String, SystemOneQuestion>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for SystemOneRequest {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = SystemOneRequest;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("struct SystemOneRequest")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+                let (mut model, mut state, mut qs, mut other) = (None, None, None, Map::new());
+                while let Some(key) = m.next_key_seed(Key)? {
+                    use SystemOneContent as C;
+                    let st = FastUnion(C::Text, C::Array, Some(C::Object));
+                    let qs_seed = DirectMap::<QFields>::default();
+                    match key.as_ref() {
+                        "model" => read_once(&mut model, "model", &mut m)?,
+                        "state" => read_direct(&mut state, "state", &mut m, st)?,
+                        "questions" => read_direct(&mut qs, "questions", &mut m, qs_seed)?,
+                        _ => insert_other(&mut other, key, &mut m)?,
+                    }
+                }
+                Ok(SystemOneRequest {
+                    model: req_field(model, "model")?,
+                    state: req_field(state, "state")?,
+                    questions: req_field(qs, "questions")?,
+                    other,
+                })
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 impl Normalizable for SystemOneRequest {}
@@ -113,6 +152,63 @@ pub enum SystemOneQuestion {
         #[serde(flatten)]
         other: Map<String, Value>,
     },
+}
+
+#[derive(Default)]
+struct QFields {
+    instructions: Option<Option<SystemOneContent>>,
+    noul: Option<Option<SystemOneNoulCriteria>>,
+    choice: Option<IndexMap<String, Option<SystemOneContent>>>,
+    score: Option<Vec<SystemOneContent>>,
+    other: Map<String, Value>,
+}
+
+impl TaggedFields for QFields {
+    type Output = SystemOneQuestion;
+    const VARIANTS: &'static [&'static str] = &["noul", "choice", "score"];
+
+    fn should_defer(key: &str, deferring: bool) -> bool {
+        key == "criteria" || (deferring && key != "instructions")
+    }
+
+    fn apply<'de, A: de::MapAccess<'de>>(
+        &mut self,
+        kind: Option<usize>,
+        key: std::borrow::Cow<'de, str>,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        match (kind, key.as_ref()) {
+            (_, "instructions") => read_once(&mut self.instructions, "instructions", map)?,
+            (Some(0), "criteria") => read_once(&mut self.noul, "criteria", map)?,
+            (Some(1), "criteria") => read_once(&mut self.choice, "criteria", map)?,
+            (Some(2), "criteria") => read_once(&mut self.score, "criteria", map)?,
+            _ => insert_other(&mut self.other, key, map)?,
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn finish<E: de::Error>(self, kind: usize) -> Result<SystemOneQuestion, E> {
+        use SystemOneQuestion::{Choice, Noul, Score};
+        let (instructions, other) = (self.instructions, self.other);
+        Ok(match kind {
+            0 => Noul {
+                instructions,
+                criteria: self.noul,
+                other,
+            },
+            1 => Choice {
+                instructions,
+                criteria: req_field(self.choice, "criteria")?,
+                other,
+            },
+            _ => Score {
+                instructions,
+                criteria: req_field(self.score, "criteria")?,
+                other,
+            },
+        })
+    }
 }
 
 /// Optional descriptions of the true and false outcomes of a noul question.

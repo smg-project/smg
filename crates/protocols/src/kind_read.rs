@@ -40,10 +40,10 @@ impl Drop for DirectGuard {
 }
 
 /// Enables direct reading for `ChatCompletionRequest`, `ResponsesRequest`,
-/// `CreateMessageRequest`, and `CountMessageTokensRequest` (off for other
-/// types), restoring the prior state on drop without moving `T` across a
-/// closure. On refusal, re-parse outside the guard for full error paths; other
-/// types disable it because nested requests may not retry.
+/// `CreateMessageRequest`, `CountMessageTokensRequest`, `DecisionsRequest`, and
+/// `SystemOneRequest` (off for other types), restoring the prior state on drop
+/// without moving `T` across a closure. On refusal, re-parse outside the guard for
+/// full error paths; other types disable it because nested requests may not retry.
 #[cfg(feature = "axum")]
 #[inline]
 pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
@@ -51,7 +51,9 @@ pub(crate) fn enter_direct<T: 'static>() -> DirectGuard {
     let on = id == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
         || id == std::any::TypeId::of::<crate::responses::ResponsesRequest>()
         || id == std::any::TypeId::of::<crate::messages::CreateMessageRequest>()
-        || id == std::any::TypeId::of::<crate::messages::CountMessageTokensRequest>();
+        || id == std::any::TypeId::of::<crate::messages::CountMessageTokensRequest>()
+        || id == std::any::TypeId::of::<crate::decisions::DecisionsRequest>()
+        || id == std::any::TypeId::of::<crate::systemone::SystemOneRequest>();
     DirectGuard(DIRECT.replace(on), PhantomData)
 }
 

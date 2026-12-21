@@ -414,7 +414,7 @@ fn forty_messages() -> Vec<serde_json::Value> {
         .collect()
 }
 
-const PIN_SEGMENTED_ENCODE_CALLS: usize = 829;
+const PIN_SEGMENTED_ENCODE_CALLS: usize = 828;
 
 #[test]
 fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
@@ -448,10 +448,11 @@ fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
          every piece of a tag's attributes one of them) allocated {calls} times: the direct \
          encoder's encodes make almost all of it (an ids list per piece; the units live inline), the \
          ids buffer sized up front at one id per three bytes makes one and its regrowths on \
-         this one-id-per-byte vocabulary the rest of its share, and nothing is made per \
+         this one-id-per-byte vocabulary the rest of its share, special_tokens() stays unbuilt on \
+         the direct path, and nothing is made per \
          segment by the segmented encode itself; a list per segment (the checkpoint's cut of \
          a segment shorter than its bounds, or a vector around the text) moves this up by the \
-         segment count (about 760), a tighter or looser sizing rule by the regrowths it saves \
+         segment count (about 760), an eager special_tokens() build by 1, a tighter or looser sizing rule by the regrowths it saves \
          or adds, and a change of the encoder by what its encodes make",
         ids.token_ids().len()
     );
