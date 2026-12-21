@@ -2027,7 +2027,7 @@ fn test_remove_tenant_all_purges_tenant_and_keeps_others() {
 
     assert_eq!(tree.root.children.len(), 1);
     let split = Arc::clone(tree.root.children.iter().next().unwrap().value());
-    assert_eq!(split.text.as_str_consistent(), "hello ");
+    assert_eq!(split.text.as_str(), "hello ");
     assert_eq!(split.children.len(), 1);
 
     let r = tree.match_prefix_with_counts("hello there");
@@ -2115,7 +2115,7 @@ fn path_nodes(tree: &Tree, text: &str) -> Vec<NodeRef> {
     let mut remaining = text;
     while let Some(first_char) = remaining.chars().next() {
         let child = Arc::clone(current.children.get(&first_char).expect("edge").value());
-        let node_text = child.text.as_str_consistent().to_string();
+        let node_text = child.text.as_str().to_string();
         assert!(
             remaining.starts_with(&node_text),
             "node {node_text:?} must cover the start of {remaining:?}"
@@ -2274,7 +2274,7 @@ fn hashed_nodes(tree: &Tree) -> Vec<(String, NodeRef)> {
     fn walk(node: &NodeRef, path: &mut String, out: &mut Vec<(String, NodeRef)>) {
         for child in &node.children {
             let child = child.value();
-            let edge = child.text.as_str_consistent().to_string();
+            let edge = child.text.as_str().to_string();
             path.push_str(&edge);
             if child.path_hash.load(Ordering::Relaxed) != 0 {
                 out.push((path.clone(), Arc::clone(child)));
@@ -3470,7 +3470,7 @@ fn seqlock_snapshot_fast_path_and_odd_version_retry() {
         let s = text.snapshot(None);
         assert_eq!((s.0, s.1, s.2, s.3), (base, end, chars, 0));
         assert_eq!(SNAPSHOT_RETRIES.get(), 0);
-        assert_eq!(text.as_str_consistent(), expected);
+        assert_eq!(text.as_str(), expected);
     }
     drop(wguard);
 
@@ -3524,25 +3524,25 @@ fn seqlock_plan_split_multi_step_utf8_and_fallback() {
         .plan_split("αβγδx", Some((0, 4, 8)))
         .expect("first split");
     assert_eq!(SPLIT_WALK_CHARS.get(), 0);
-    assert!(Arc::ptr_eq(&first.prefix.buf, &text.buf));
-    assert_eq!(first.prefix.as_str_consistent(), "αβγδ");
-    assert_eq!(first.prefix.char_count(), 4);
-    assert_eq!(first.prefix.end, 8);
-    assert_eq!(first.suffix_base, 8);
-    assert_eq!(first.shared_bytes, 8);
-    assert_eq!(first.suffix_chars, 3);
-    assert_eq!(first.first_char, 'ε');
-    wguard.write_span(first.suffix_base, first.suffix_chars, || {});
-    assert_eq!(text.as_str_consistent(), "εζη");
+    assert!(Arc::ptr_eq(&first.0.buf, &text.buf));
+    assert_eq!(first.0.as_str(), "αβγδ");
+    assert_eq!(first.0.char_count(), 4);
+    assert_eq!(first.0.end, 8);
+    assert_eq!(first.1, 8);
+    assert_eq!(first.2, 8);
+    assert_eq!(first.3, 3);
+    assert_eq!(first.4, 'ε');
+    wguard.write_span(first.1, first.3, || {});
+    assert_eq!(text.as_str(), "εζη");
 
-    let prefix_guard = first.prefix.write_guard();
+    let prefix_guard = first.0.write_guard();
     let copied = prefix_guard
         .plan_split("αβx", None)
         .expect("copy split below half");
-    assert!(!Arc::ptr_eq(&copied.prefix.buf, &first.prefix.buf));
-    assert_eq!(copied.prefix.as_str_consistent(), "αβ");
-    assert_eq!(copied.prefix.buf.len(), 4);
-    assert_eq!(copied.prefix.char_count(), 2);
+    assert!(!Arc::ptr_eq(&copied.0.buf, &first.0.buf));
+    assert_eq!(copied.0.as_str(), "αβ");
+    assert_eq!(copied.0.buf.len(), 4);
+    assert_eq!(copied.0.char_count(), 2);
     drop(prefix_guard);
 
     SPLIT_WALK_CHARS.set(0);
@@ -3550,16 +3550,16 @@ fn seqlock_plan_split_multi_step_utf8_and_fallback() {
         .plan_split("εx", Some((0, 99, 99)))
         .expect("second split with stale known");
     assert_eq!(SPLIT_WALK_CHARS.get(), 1);
-    assert!(Arc::ptr_eq(&second.prefix.buf, &text.buf));
-    assert_eq!(second.prefix.as_str_consistent(), "ε");
-    assert_eq!(second.prefix.char_count(), 1);
-    assert_eq!(second.shared_bytes, 2);
-    assert_eq!(second.prefix.end, 10);
-    assert_eq!(second.suffix_base, 10);
-    assert_eq!(second.suffix_chars, 2);
-    assert_eq!(second.first_char, 'ζ');
-    wguard.write_span(second.suffix_base, second.suffix_chars, || {});
-    assert_eq!(text.as_str_consistent(), "ζη");
+    assert!(Arc::ptr_eq(&second.0.buf, &text.buf));
+    assert_eq!(second.0.as_str(), "ε");
+    assert_eq!(second.0.char_count(), 1);
+    assert_eq!(second.2, 2);
+    assert_eq!(second.0.end, 10);
+    assert_eq!(second.1, 10);
+    assert_eq!(second.3, 2);
+    assert_eq!(second.4, 'ζ');
+    wguard.write_span(second.1, second.3, || {});
+    assert_eq!(text.as_str(), "ζη");
     assert_eq!(text.char_count(), 2);
 }
 
@@ -3580,7 +3580,7 @@ fn seqlock_from_snapshot_non_empty_root_clear_and_iter_fast_path() {
         ],
     };
     let tree = Tree::from_snapshot(&snap);
-    assert_eq!(tree.root.text.as_str_consistent(), "root");
+    assert_eq!(tree.root.text.as_str(), "root");
     assert_eq!(tree.root.text.char_count(), 4);
     assert_eq!(tree.tenant_char_size(&tenant("t1")), 4 + 4 + NODE_WEIGHT);
 
@@ -3594,7 +3594,7 @@ fn seqlock_from_snapshot_non_empty_root_clear_and_iter_fast_path() {
     );
 
     tree.clear();
-    assert_eq!(tree.root.text.as_str_consistent(), "");
+    assert_eq!(tree.root.text.as_str(), "");
     assert_eq!(tree.root.text.char_count(), 0);
 
     let same_char_tree = Tree::new();
@@ -3777,7 +3777,7 @@ fn split_prefix_bounds_retained_text_buffers() {
             .map(|e| Arc::clone(e.value()))
             .collect();
         while let Some(node) = stack.pop() {
-            live_bytes += node.text.as_str_consistent().len();
+            live_bytes += node.text.as_str().len();
             bufs.insert(
                 Arc::as_ptr(&node.text.buf).cast::<u8>(),
                 node.text.buf.len(),
@@ -3796,8 +3796,8 @@ fn split_prefix_bounds_retained_text_buffers() {
     let s_under = Arc::clone(p_under.children.get(&'d').unwrap().value());
     assert!(!Arc::ptr_eq(&p_under.text.buf, &s_under.text.buf));
     assert_eq!(p_under.text.buf.len(), 3);
-    assert_eq!(p_under.text.as_str_consistent(), "abc");
-    assert_eq!(s_under.text.as_str_consistent(), "defgh");
+    assert_eq!(p_under.text.as_str(), "abc");
+    assert_eq!(s_under.text.as_str(), "defgh");
 
     let half_share = Tree::new();
     half_share.insert_text("abcdefgh", "t1");
@@ -3806,8 +3806,8 @@ fn split_prefix_bounds_retained_text_buffers() {
     let s_half = Arc::clone(p_half.children.get(&'e').unwrap().value());
     assert!(Arc::ptr_eq(&p_half.text.buf, &s_half.text.buf));
     assert_eq!(p_half.text.buf.len(), 8);
-    assert_eq!(p_half.text.as_str_consistent(), "abcd");
-    assert_eq!(s_half.text.as_str_consistent(), "efgh");
+    assert_eq!(p_half.text.as_str(), "abcd");
+    assert_eq!(s_half.text.as_str(), "efgh");
 
     let over_half_share = Tree::new();
     over_half_share.insert_text("abcdefgh", "t1");
@@ -3816,8 +3816,8 @@ fn split_prefix_bounds_retained_text_buffers() {
     let s_over = Arc::clone(p_over.children.get(&'f').unwrap().value());
     assert!(Arc::ptr_eq(&p_over.text.buf, &s_over.text.buf));
     assert_eq!(p_over.text.buf.len(), 8);
-    assert_eq!(p_over.text.as_str_consistent(), "abcde");
-    assert_eq!(s_over.text.as_str_consistent(), "fgh");
+    assert_eq!(p_over.text.as_str(), "abcde");
+    assert_eq!(s_over.text.as_str(), "fgh");
 
     let multi = Tree::new();
     multi.insert_text("abcdefghij", "t1");
@@ -3836,10 +3836,10 @@ fn split_prefix_bounds_retained_text_buffers() {
     let m_d = Arc::clone(m_a.children.get(&'d').unwrap().value());
     let m_g = Arc::clone(m_d.children.get(&'g').unwrap().value());
     let m_i = Arc::clone(m_g.children.get(&'i').unwrap().value());
-    assert_eq!(m_a.text.as_str_consistent(), "abc");
-    assert_eq!(m_d.text.as_str_consistent(), "def");
-    assert_eq!(m_g.text.as_str_consistent(), "gh");
-    assert_eq!(m_i.text.as_str_consistent(), "ij");
+    assert_eq!(m_a.text.as_str(), "abc");
+    assert_eq!(m_d.text.as_str(), "def");
+    assert_eq!(m_g.text.as_str(), "gh");
+    assert_eq!(m_i.text.as_str(), "ij");
     assert!(!Arc::ptr_eq(&m_a.text.buf, &m_d.text.buf));
     assert!(Arc::ptr_eq(&m_d.text.buf, &m_g.text.buf));
     assert!(Arc::ptr_eq(&m_g.text.buf, &m_i.text.buf));
@@ -3904,7 +3904,7 @@ fn split_prefix_bounds_retained_text_buffers() {
     evict.remove_tenant_all(&tenant("t_suffix"));
     assert!(large_buf_weak.upgrade().is_none());
     let prefix_node = Arc::clone(evict.root.children.get(&'p').unwrap().value());
-    assert_eq!(prefix_node.text.as_str_consistent(), "p");
+    assert_eq!(prefix_node.text.as_str(), "p");
     assert_eq!(prefix_node.text.buf.len(), 1);
     let (retained_after, live_after, _) = retained_and_live_bytes(&evict);
     assert_eq!(live_after, 2);
@@ -4087,10 +4087,7 @@ fn merge_tree_vacant_entry_ignores_concurrent_remote_split() {
         for entry in &node.children {
             let child = entry.value();
             assert_eq!(child.parent_ptr.load(Ordering::Acquire), expected);
-            assert_eq!(
-                child.text.as_str_consistent().chars().next(),
-                Some(*entry.key())
-            );
+            assert_eq!(child.text.as_str().chars().next(), Some(*entry.key()));
             assert_edges_and_parents(child);
         }
     }
@@ -4150,10 +4147,7 @@ fn merge_tree_vacant_entry_ignores_concurrent_remote_split() {
             panic!("merge_tree returned without locking occupied child");
         }
         remote.insert_text(vacant_split, "t_split");
-        assert_ne!(
-            remote_vacant.text.as_str_consistent().chars().next(),
-            Some(vacant_key)
-        );
+        assert_ne!(remote_vacant.text.as_str().chars().next(), Some(vacant_key));
         drop(guard);
         handle.join().unwrap();
     });
@@ -4185,4 +4179,181 @@ fn merge_tree_vacant_entry_ignores_concurrent_remote_split() {
     }
     assert_eq!(local.total_char_size(), 0);
     assert!(local.root.children.is_empty());
+}
+
+#[test]
+fn merge_tree_split_and_evict_preserves_remote_tenants() {
+    let probe = Tree::new();
+    probe.insert_text("a1", "t_blk");
+    probe.insert_text("zbcd", "t_rem");
+    let order: Vec<char> = probe.root.children.iter().map(|e| *e.key()).collect();
+    assert_eq!(order.len(), 2);
+    let (blk_ch, tgt_ch) = (order[0], order[1]);
+    let blk_key = format!("{blk_ch}1");
+    let tgt_full = format!("{tgt_ch}bcd");
+    let tgt_pfx = format!("{tgt_ch}b");
+
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let local_shapes = [
+        Some(tgt_full.clone()),
+        Some(tgt_ch.to_string()),
+        Some(format!("{tgt_ch}x")),
+        None,
+    ];
+    for local_key in local_shapes {
+        let remote = Tree::new();
+        remote.insert_text(&blk_key, "t_blk");
+        remote.insert_text(&tgt_full, "t_rem");
+        let remote_tgt = Arc::clone(remote.root.children.get(&tgt_ch).unwrap().value());
+
+        let local = Tree::new();
+        local.insert_text(&blk_key, "t_loc");
+        if let Some(ref lk) = local_key {
+            local.insert_text(lk, "t_loc");
+        }
+        let blocker = Arc::clone(local.root.children.get(&blk_ch).unwrap().value());
+
+        let merge_done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let guard = blocker.text.write_lock.lock();
+            let handle = scope.spawn(|| {
+                let _done = SetOnDrop(&merge_done);
+                local.merge_tree(&remote);
+            });
+            while Arc::strong_count(&blocker) < 3 && !merge_done.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            if merge_done.load(Ordering::Acquire) {
+                drop(guard);
+                handle.join().unwrap();
+                panic!("merge_tree returned without locking blocker child");
+            }
+            remote.insert_text(&tgt_pfx, "t_rem");
+            remote.evict_tenant_by_size(NODE_WEIGHT + 2);
+            assert!(remote_tgt.tenant_last_access_time.is_empty());
+            assert_eq!(remote.prefix_match_tenant(&tgt_pfx, "t_rem"), tgt_pfx);
+            drop(guard);
+            handle.join().unwrap();
+        });
+
+        let matched = local.match_prefix_with_counts(&tgt_full);
+        assert_eq!(matched.matched_char_count, 4);
+        assert_ne!(matched.tenant.as_ref(), "empty");
+        assert!(matched
+            .matched_tenants
+            .iter()
+            .any(|t| t.as_ref() == "t_rem"));
+        assert_eq!(local.prefix_match_tenant(&tgt_pfx, "t_rem"), tgt_pfx);
+        assert_eq!(local.prefix_match_tenant(&tgt_full, "t_rem"), tgt_full);
+        if let Some(ref lk) = local_key {
+            assert_eq!(local.prefix_match_tenant(lk, "t_loc"), *lk);
+        }
+        assert_eq!(
+            local.get_tenant_char_count(),
+            local.get_used_size_per_tenant()
+        );
+        for name in ["t_blk", "t_rem", "t_loc"] {
+            let t = tenant(name);
+            local.remove_tenant_all(&t);
+            assert_eq!(local.tenant_char_size(&t), 0);
+        }
+        assert_eq!(local.total_char_size(), 0);
+        assert!(local.root.children.is_empty());
+    }
+}
+
+#[test]
+fn paused_iter_entries_drops_evicted_split_suffix_buffer() {
+    let tree = Tree::new();
+    let big = "a".repeat(1 << 20);
+    tree.insert_text(&big, "t_big");
+    let buf_weak = {
+        let leaf = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+        Arc::downgrade(&leaf.text.buf)
+    };
+
+    let mut iter = tree.iter_entries();
+    assert_eq!(iter.next().expect("root entry").0, "");
+
+    tree.insert_text(&big[..big.len() - 1], "t_big");
+    tree.remove_tenant_all(&tenant("t_big"));
+    assert!(
+        buf_weak.upgrade().is_none(),
+        "paused iterator must not retain evicted split suffix buffer"
+    );
+    assert!(iter.next().is_none());
+
+    let sibling = Tree::new();
+    sibling.insert_text("alpha", "t1");
+    sibling.insert_text("beta", "t2");
+    let mut sib_iter = sibling.iter_entries();
+    assert_eq!(sib_iter.next().expect("root entry").0, "");
+    sibling.remove_tenant_all(&tenant("t1"));
+    let rest: Vec<String> = sib_iter.map(|(p, _)| p).collect();
+    assert_eq!(rest, vec!["beta"]);
+}
+
+#[test]
+fn snapshot_concurrent_split_never_emits_truncated_root_edge() {
+    let tree = Tree::new();
+    tree.insert_text("alpha", "t_a");
+    tree.insert_text("bcde", "t_b");
+    let alpha = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+    let bcde = Arc::clone(tree.root.children.get(&'b').unwrap().value());
+
+    struct SetOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let snap_done = AtomicBool::new(false);
+    let snap = thread::scope(|scope| {
+        let lock = alpha.tenant_last_access_time.entry(intern_tenant("t_a"));
+        let handle = scope.spawn(|| {
+            let _done = SetOnDrop(&snap_done);
+            tree.snapshot()
+        });
+        while Arc::strong_count(&bcde) < 3 && !snap_done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        if snap_done.load(Ordering::Acquire) {
+            drop(lock);
+            let _ = handle.join();
+            panic!("snapshot returned without blocking on first child");
+        }
+        tree.insert_text("bcX", "t_split");
+        assert_eq!(bcde.text.as_str(), "de");
+        drop(lock);
+        handle.join().unwrap()
+    });
+
+    assert!(snap.nodes.iter().any(|n| n.edge == "bcde"));
+    assert!(!snap.nodes.iter().any(|n| n.edge == "de"));
+    let restored = Tree::from_snapshot(&snap);
+    assert_eq!(
+        restored.match_prefix_with_counts("de").matched_char_count,
+        0
+    );
+    assert_eq!(
+        restored.match_prefix_with_counts("bcde").matched_char_count,
+        4
+    );
+    assert_eq!(
+        restored
+            .match_prefix_with_counts("alpha")
+            .matched_char_count,
+        5
+    );
+    assert_eq!(
+        restored.get_tenant_char_count(),
+        restored.get_used_size_per_tenant()
+    );
 }
