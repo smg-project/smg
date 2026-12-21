@@ -958,6 +958,30 @@ impl InProcess {
         self.hosts.store(hosts.get(), Release);
     }
 
+    // Serializes the generation check and `hosts` store with claim and retire.
+    #[cfg(feature = "follower")]
+    pub(crate) fn claim_hosts_writer(&self) -> u64 {
+        let mut generation = self.hosts_generation.lock();
+        *generation += 1;
+        *generation
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn retire_hosts_writer(&self, generation: u64) {
+        let mut current = self.hosts_generation.lock();
+        if *current == generation {
+            *current += 1;
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn set_hosts_for(&self, generation: u64, hosts: NonZeroU32) {
+        let current = self.hosts_generation.lock();
+        if *current == generation {
+            self.hosts.store(hosts.get(), Release);
+        }
+    }
+
     /// The answer turns `false` at the engine's next upkeep after the first count, not at the call.
     #[must_use]
     pub fn awaits_hosts(&self) -> bool {

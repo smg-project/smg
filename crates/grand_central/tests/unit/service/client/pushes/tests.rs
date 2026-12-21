@@ -5,11 +5,12 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc, Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
-use tokio::time::timeout;
+use tokio::{runtime::Builder, time::timeout};
 use tokio_stream::StreamExt as _;
 
 use super::{apply_pushes, PushReader};
@@ -23,7 +24,7 @@ use crate::{
     },
     engine::InProcess,
     service::{
-        client::tests::Peer,
+        client::{tests::Peer, Link},
         proto::{controller_frame, gateway_frame, Hello, ModelHashing, SpecAck, SpecPush},
         protocol::{settings_digest, SpecState},
     },
@@ -680,7 +681,7 @@ async fn a_gateway_whose_controller_left_ahead_of_a_count_is_one_host_a_grace_pe
 
 #[test]
 fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
         .build()
@@ -760,8 +761,8 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
         );
         assert_eq!(
             hosts(engine),
-            1,
-            "the retired reader wrote its own gateway count before shutdown"
+            0,
+            "a delayed retired push reader must not write its gateway count after replacement"
         );
 
         blocker.await.expect("blocker exits");
@@ -778,4 +779,172 @@ fn a_delayed_push_reader_leaves_the_replacement_links_hashing_and_count() {
         );
         new_reader.stop().await;
     });
+}
+
+async fn wait_count(link: &Link, wanted: u32) {
+    let mut counts = link.gateways();
+    timeout(WAIT, async {
+        while *counts.borrow_and_update() != wanted {
+            counts.changed().await.expect("the link stands");
+        }
+    })
+    .await
+    .expect("the link reads its gateway count");
+}
+
+#[test]
+fn a_retired_push_reader_on_another_thread_does_not_overwrite_the_replacement_count() {
+    let runtime = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()
+        .expect("a two-blocking-thread runtime");
+    runtime.block_on(async {
+        let old_peer = Peer::patient(1);
+        let new_peer = Peer::patient(1);
+        old_peer.counting(TERM, 1, Some(member(7, RANDOM.as_bytes(), "yaml")));
+        new_peer.counting(TERM, 4, None);
+
+        let mut old_seen = old_peer.link.spec_pushes();
+        timeout(WAIT, old_seen.next())
+            .await
+            .expect("the first old push arrives in time")
+            .expect("the old link holds the first push");
+        wait_count(&old_peer.link, 1).await;
+        wait_count(&new_peer.link, 4).await;
+
+        let engine: &'static InProcess =
+            Box::leak(Box::new(InProcess::new(validated(LEAST_LOAD, 1))));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        let mut calls = 0usize;
+        let old_reader = PushReader::start(
+            old_peer.link.clone(),
+            engine,
+            StageRegistry::builtin(),
+            Vec::new(),
+            move |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                } else {
+                    let _ = second_tx.send(());
+                }
+                Ok(())
+            },
+        );
+        entered_rx
+            .recv_timeout(WAIT)
+            .expect("the old reader paused inside its first push");
+        assert_eq!(hosts(engine), 1, "the old reader stated its initial count");
+
+        let round_robin = RANDOM.replace("pick: random", "pick: round-robin");
+        old_peer.counting(TERM, 2, Some(member(8, round_robin.as_bytes(), "yaml")));
+        wait_count(&old_peer.link, 2).await;
+        timeout(WAIT, old_seen.next())
+            .await
+            .expect("the second old push arrives in time")
+            .expect("the old link holds the second push");
+
+        // Avoid yielding so the retired reader polls past shutdown after the replacement marks 4 seen.
+        drop(old_reader);
+        let new_reader = PushReader::start(
+            new_peer.link.clone(),
+            engine,
+            StageRegistry::builtin(),
+            Vec::new(),
+            |_, spec| engine.apply(spec),
+        );
+
+        let deadline = Instant::now() + WAIT;
+        while hosts(engine) != 4 {
+            assert!(
+                Instant::now() < deadline,
+                "the replacement reader published its gateway count on the second thread"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let _ = release_tx.send(());
+        second_rx
+            .recv_timeout(WAIT)
+            .expect("the retired reader polled its second push on the first blocking thread");
+        assert_eq!(
+            hosts(engine),
+            4,
+            "a retired push reader must not overwrite the replacement reader's gateway count"
+        );
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            hosts(engine),
+            4,
+            "the replacement reader's gateway count must stand without another push"
+        );
+
+        new_peer.counting(TERM, 6, None);
+        let _ = timeout(WAIT, async {
+            while hosts(engine) != 6 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            hosts(engine),
+            6,
+            "the replacement reader must keep publishing later gateway counts"
+        );
+        new_reader.stop().await;
+    });
+}
+
+#[tokio::test]
+async fn a_superseded_push_reader_ignores_count_changes_and_dropping_it_keeps_the_replacement_active(
+) {
+    let engine = InProcess::new(validated(LEAST_LOAD, 1));
+    let catalog = stock();
+    let old_peer = Peer::patient(1);
+    let new_peer = Peer::patient(1);
+    let old_link = old_peer.link.clone();
+    let new_link = new_peer.link.clone();
+
+    old_peer.counting(TERM, 1, None);
+    new_peer.counting(TERM, 4, None);
+    wait_count(&old_link, 1).await;
+    wait_count(&new_link, 4).await;
+
+    let mut old_reading = Box::pin(apply_pushes(
+        &old_link,
+        &engine,
+        &catalog,
+        &[],
+        |_, spec| engine.apply(spec),
+    ));
+    polled(&mut old_reading).await;
+    assert_eq!(hosts(&engine), 1);
+
+    let mut new_reading = pin!(apply_pushes(
+        &new_link,
+        &engine,
+        &catalog,
+        &[],
+        |_, spec| { engine.apply(spec) }
+    ));
+    polled(&mut new_reading).await;
+    assert_eq!(hosts(&engine), 4);
+
+    old_peer.counting(TERM, 2, None);
+    wait_count(&old_link, 2).await;
+    polled(&mut old_reading).await;
+    assert_eq!(
+        hosts(&engine),
+        4,
+        "a superseded reader must not overwrite the gateway count on a count change"
+    );
+
+    drop(old_reading);
+    new_peer.counting(TERM, 5, None);
+    stated(&engine, 5, &mut new_reading).await;
 }
