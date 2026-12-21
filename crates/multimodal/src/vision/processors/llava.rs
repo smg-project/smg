@@ -3002,6 +3002,65 @@ mod tests {
     }
 
     #[test]
+    fn llava_next_direct_canvas_reuses_resize_band_buffer_for_pillarbox_canvas() {
+        static PILLARBOX_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let img = DynamicImage::ImageRgb8(gradient(400, 1000, 11));
+        buffer_pool::with_pool(&PILLARBOX_POOL, || {
+            let _ = PILLARBOX_POOL.trim_if_quiet() + PILLARBOX_POOL.trim_if_quiet();
+            assert_eq!(PILLARBOX_POOL.held(), 0);
+            let canvas = crate::vision::execution::on_caller(|| {
+                resize_and_pad_canvas(&img, (336, 672), FilterType::CatmullRom)
+            })
+            .unwrap();
+            drop(canvas);
+            assert_eq!(
+                PILLARBOX_POOL.held(),
+                2 * (1 << 20),
+                "taking canvas after resize must reuse the 1 MiB band buffer (2 MiB held, not 3 MiB)"
+            );
+            let _ = PILLARBOX_POOL.trim_if_quiet() + PILLARBOX_POOL.trim_if_quiet();
+            assert_eq!(PILLARBOX_POOL.held(), 0);
+        });
+    }
+
+    #[test]
+    fn llava_next_direct_canvas_planes_panics_on_mismatched_dst_len() {
+        struct CopyPlane;
+        impl StripWriter for CopyPlane {
+            fn element_size(&self) -> usize {
+                4
+            }
+            fn write_run(&self, dst: &mut [u8], _src: &[u8], _channel: usize) {
+                dst.fill(0);
+            }
+        }
+        impl striped_planes::PlaneFormula for CopyPlane {
+            const DTYPE: EncoderDtype = EncoderDtype::Float32;
+            fn write_tail(_: [&mut [u8]; 3], _: &[[u8; 3]], _: &[[f32; 256]; 3]) {}
+        }
+        let raw = vec![7u8; 16 * 16 * 3];
+        let splitter = RgbSplitter::detect();
+        let mut scratch = [[0u8; PLANES_STRIP_PIXELS]; 3];
+        let table = [[0.0f32; 256]; 3];
+        let exact = 3 * 16 * 16 * EncoderDtype::Float32.element_size();
+        for bad_len in [exact - 4, exact + 8] {
+            let mut dst = vec![0xA5u8; bad_len];
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                striped_planes::write_rgb_planes_striped(
+                    &mut dst,
+                    &raw,
+                    splitter,
+                    &mut scratch,
+                    &CopyPlane,
+                    &table,
+                );
+            }))
+            .is_err();
+            assert!(panicked, "plane mismatch len {bad_len} must panic");
+        }
+    }
+
+    #[test]
     fn llava_next_direct_canvas_tile_planes_panics_on_mismatched_dst_len() {
         struct CopyPlane;
         impl StripWriter for CopyPlane {
