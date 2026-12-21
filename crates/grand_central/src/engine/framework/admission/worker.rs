@@ -105,6 +105,7 @@ impl Held {
             )
         });
         self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
+        self.needs_restate = false;
         (self.valid_through, reopened)
     }
 }

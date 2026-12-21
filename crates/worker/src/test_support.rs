@@ -4,7 +4,7 @@ use std::{
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Weak,
     },
     time::Duration,
@@ -23,7 +23,7 @@ use crate::{
     },
     health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::{ConnectionMode, Worker, WorkerMetadata},
+        basic::{ConnectionMode, RoutingState, Worker, WorkerMetadata},
         builder,
         error::WorkerResult,
     },
@@ -674,6 +674,8 @@ struct UnobservableWorker {
     url_reads: Option<Arc<AtomicUsize>>,
     hide_runtime: bool,
     reads: Option<Arc<AtomicUsize>>,
+    panic_routing_state: Option<Arc<AtomicBool>>,
+    panic_status: Option<Arc<AtomicBool>>,
 }
 
 pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
@@ -682,6 +684,8 @@ pub fn without_runtime_state(worker: Arc<dyn Worker>) -> Arc<dyn Worker> {
         url_reads: None,
         hide_runtime: true,
         reads: None,
+        panic_routing_state: None,
+        panic_status: None,
     })
 }
 
@@ -691,6 +695,8 @@ pub fn counting_url_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         url_reads: Some(reads),
         hide_runtime: false,
         reads: None,
+        panic_routing_state: None,
+        panic_status: None,
     })
 }
 
@@ -700,6 +706,23 @@ pub fn count_worker_reads(worker: Arc<dyn Worker>, reads: Arc<AtomicUsize>) -> A
         url_reads: None,
         hide_runtime: false,
         reads: Some(reads),
+        panic_routing_state: None,
+        panic_status: None,
+    })
+}
+
+pub fn panicking_readiness(
+    worker: Arc<dyn Worker>,
+    panic_routing_state: Option<Arc<AtomicBool>>,
+    panic_status: Option<Arc<AtomicBool>>,
+) -> Arc<dyn Worker> {
+    Arc::new(UnobservableWorker {
+        inner: worker,
+        url_reads: None,
+        hide_runtime: false,
+        reads: None,
+        panic_routing_state,
+        panic_status,
     })
 }
 
@@ -728,8 +751,41 @@ impl Worker for UnobservableWorker {
         self.inner.connection_mode()
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "test fault injection for readiness panic recovery"
+    )]
     fn status(&self) -> WorkerStatus {
+        if self
+            .panic_status
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            panic!("custom worker status() panicked");
+        }
         self.inner.status()
+    }
+
+    #[expect(
+        clippy::panic,
+        reason = "test fault injection for readiness panic recovery"
+    )]
+    fn routing_state(&self) -> RoutingState {
+        if self
+            .panic_routing_state
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            panic!("custom worker routing_state() panicked");
+        }
+        RoutingState {
+            healthy: self.is_healthy(),
+            can_execute: self.circuit_breaker_can_execute(),
+            load: self.load(),
+            processed: self.processed_requests(),
+            overloaded: self.is_overloaded(),
+            stalled: self.stall_reason().is_some(),
+        }
     }
 
     fn set_status(&self, status: WorkerStatus) {

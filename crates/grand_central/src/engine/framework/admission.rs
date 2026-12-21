@@ -1559,6 +1559,8 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
+    /// Pending restate after a report update, join, or caught unwind; cleared by `refresh_until`.
+    needs_restate: bool,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
     of: Vec<Member>,
@@ -1579,6 +1581,7 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
+            needs_restate: true,
             usage_panic_state: AtomicU8::new(0),
             of: Vec::new(),
         }
@@ -1588,7 +1591,7 @@ impl Held {
         self.report = None;
         self.samples.clear();
         self.cells = SignalCells::default();
-        self.valid_through = 0;
+        self.needs_restate = true;
     }
 
     fn read(
@@ -1623,6 +1626,7 @@ impl Held {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
         }
+        self.needs_restate = true;
         true
     }
 
@@ -1632,6 +1636,8 @@ impl Held {
     /// Workers unroutable before the overload veto have no room. For missing inputs see
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
     fn restate(&mut self, (id, first): Key, now_micros: u64, wake_sized: bool) -> bool {
+        let was_pending = self.needs_restate;
+        self.needs_restate = true;
         let worker = &self.worker;
         let ready = object_stated(&**worker).0.routable_ignoring_overload();
         let (ranks, report) = ((first, self.ranks), self.report);
@@ -1820,6 +1826,7 @@ impl Held {
                 }
             }
         }
+        self.needs_restate = was_pending;
         reopened_for_waiters
     }
 
@@ -1911,6 +1918,7 @@ impl Held {
                 unobservable,
                 _observer: observer,
             });
+            self.needs_restate = true;
             return true;
         }
         false
@@ -2630,6 +2638,7 @@ impl Admitted {
         expiries.clear();
         for (&key, held) in workers.iter_mut() {
             held.forget_report();
+            held.valid_through = 0;
             expiries.insert((0, key));
         }
         *last_cursor = LoadCursor::default();
@@ -3063,8 +3072,12 @@ impl Admitted {
                         if let Some(held) = workers.get_mut(&key) {
                             let old = held.valid_through;
                             let new = held.read(None, published, clock, &self.columns);
-                            let (until, woke) =
-                                held.refresh_until(key, now_micros, &self.columns, new);
+                            let (until, woke) = held.refresh_until(
+                                key,
+                                now_micros,
+                                &self.columns,
+                                new || held.needs_restate,
+                            );
                             update_expiry(expiries, key, old, until);
                             reopened |= woke;
                         }
@@ -3093,7 +3106,10 @@ impl Admitted {
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
                 let new = held.read(given, published, clock, &self.columns);
-                let changed = new || force_all || (is_sweep && held.readiness_changed());
+                let changed = new
+                    || force_all
+                    || (!refresh && held.needs_restate)
+                    || (is_sweep && held.readiness_changed());
                 let (until, woke) = held.refresh_until(key, now_micros, &self.columns, changed);
                 if whole || published.is_some() {
                     update_expiry(expiries, key, old, until);

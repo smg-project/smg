@@ -1,0 +1,291 @@
+//! Report-only workers stay dirty across a caught readiness panic in `Held::restate` without
+//! leaking a zero deadline onto unrelated models sharing `Admitted::valid_through`.
+
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{
+            AtomicBool,
+            Ordering::{Relaxed, SeqCst},
+        },
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
+    test_support::{panicking_readiness, ready_worker, WorkerMonitor, WorkerRegistry},
+    worker::NamedValue,
+};
+
+use super::{
+    expiring_queued_rule, load_limit, worker_id, Admitted, DecisionClock, IncrementalSink,
+    LoadLimits, QueuedSample, Role, WorkerId, WorkerVerdict, COUNT_ONLY, MAX_AGE, MODEL, QUEUED,
+};
+
+fn overloaded(admitted: &Admitted, limits: &Arc<LoadLimits>, id: WorkerId) -> Option<bool> {
+    admitted
+        .verdicts(limits, None)
+        .overloaded(Role::Single, (id, 0))
+}
+
+fn queued_snapshot(
+    worker: &Arc<dyn Worker>,
+    queued: i32,
+    at: Instant,
+    with_held: bool,
+) -> Arc<LoadSnapshot> {
+    let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+    report.sampled_at = Some(at);
+    report.loads[0].sampled_at = Some(at);
+    if with_held {
+        report.loads[0].values.push(NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        });
+    }
+    LoadSnapshot::from_loads_for_test(vec![(worker.url().to_owned(), report)])
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn report_only_worker_revalidates_on_sweep_after_routing_state_panic_following_signal_expiry()
+{
+    let registry = Arc::new(WorkerRegistry::new());
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let worker = panicking_readiness(
+        ready_worker("http://rp-expiry:8000", MODEL),
+        Some(Arc::clone(&panic_rs)),
+        None,
+    );
+    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("report-only", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let lim = admitted.load_limits(0, MODEL).expect("admission");
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let id = worker_id(&*worker);
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(10), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+    admitted.staffed(&lim, 0, (&list, &[id], None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+    assert_eq!(overloaded(&admitted, &lim, id), Some(true));
+    assert!(admitted.valid_through.load(Relaxed) <= clock.micros(t0 + MAX_AGE));
+
+    let t1 = t0 + MAX_AGE + Duration::from_millis(1);
+    admitted.refresh(&clock, t1);
+    assert_eq!(overloaded(&admitted, &lim, id), Some(true));
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+    let t2 = t1 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(0), t2);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    panic_rs.store(true, SeqCst);
+    let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1, &clock, t2)));
+    assert!(res.is_err(), "routing_state panic must unwind to caller");
+    assert_eq!(overloaded(&admitted, &lim, id), Some(true));
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+    panic_rs.store(false, SeqCst);
+    let t3 = t2 + Duration::from_millis(500);
+    admitted.swept(&clock, t3);
+    assert_eq!(
+        overloaded(&admitted, &lim, id),
+        Some(false),
+        "unchanged-health sweep must revalidate the stored report after a caught readiness panic"
+    );
+    let through = admitted.valid_through.load(Relaxed);
+    assert!(
+        through > clock.micros(t3) && through <= clock.micros(t2 + MAX_AGE),
+        "sweep must publish the refreshed signal deadline: {through}"
+    );
+
+    let t4 = t2 + MAX_AGE + Duration::from_millis(1);
+    admitted.refresh(&clock, t4);
+    assert_eq!(overloaded(&admitted, &lim, id), Some(true));
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Recovery {
+    Sweep,
+    ReplayFullWalk,
+    RepeatSample,
+    ReplayIncremental,
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn report_only_worker_revalidates_on_sweep_and_replay_after_readiness_panic() {
+    let recoveries = [
+        Recovery::Sweep,
+        Recovery::ReplayFullWalk,
+        Recovery::RepeatSample,
+        Recovery::ReplayIncremental,
+    ];
+    for panic_on_status in [false, true] {
+        for recovery in recoveries {
+            let panic_flag = Arc::new(AtomicBool::new(false));
+            let base = ready_worker("http://rp-plain:8000", MODEL);
+            let worker = if panic_on_status {
+                panicking_readiness(base, None, Some(Arc::clone(&panic_flag)))
+            } else {
+                panicking_readiness(base, Some(Arc::clone(&panic_flag)), None)
+            };
+            let mut admitted = Admitted::new(1);
+            let rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+            admitted.admit("report-only", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+            let lim = admitted.load_limits(0, MODEL).expect("admission");
+            let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+            let id = worker_id(&*worker);
+            let clock = DecisionClock::new();
+            let t0 = Instant::now();
+            let t1 = t0 + Duration::from_secs(1);
+            let t2 = t1 + Duration::from_secs(1);
+
+            let fresh = if matches!(recovery, Recovery::ReplayIncremental) {
+                let registry = Arc::new(WorkerRegistry::new());
+                assert!(registry.register(Arc::clone(&worker)).is_some());
+                let monitor = Arc::new(WorkerMonitor::with_sink(
+                    registry,
+                    Arc::new(IncrementalSink),
+                    60,
+                    false,
+                    false,
+                ));
+                monitor.apply_pushed_load(&worker, 0, &QueuedSample(10), t0);
+                monitor.flush_pushed_for_test();
+                let s0 = monitor.load_snapshot();
+                admitted.staffed(&lim, 0, (&list, &[id], None), Some(&s0), &clock, t0);
+                admitted.reported(&s0, &clock, t0);
+                monitor.apply_pushed_load(&worker, 0, &QueuedSample(0), t1);
+                monitor.flush_pushed_for_test();
+                monitor.load_snapshot()
+            } else {
+                let s0 = queued_snapshot(&worker, 10, t0, false);
+                admitted.staffed(&lim, 0, (&list, &[id], None), Some(&s0), &clock, t0);
+                admitted.reported(&s0, &clock, t0);
+                queued_snapshot(&worker, 0, t1, false)
+            };
+            assert_eq!(overloaded(&admitted, &lim, id), Some(true));
+            assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+            panic_flag.store(true, SeqCst);
+            let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&fresh, &clock, t1)));
+            assert!(
+                res.is_err(),
+                "panic_on_status={panic_on_status} {recovery:?}"
+            );
+            assert_eq!(overloaded(&admitted, &lim, id), Some(true));
+            assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+            panic_flag.store(false, SeqCst);
+            match recovery {
+                Recovery::Sweep => {
+                    admitted.swept(&clock, t2);
+                }
+                Recovery::ReplayFullWalk | Recovery::ReplayIncremental => {
+                    admitted.reported(&fresh, &clock, t2);
+                }
+                Recovery::RepeatSample => {
+                    let repeat = queued_snapshot(&worker, 0, t1, false);
+                    admitted.reported(&repeat, &clock, t2);
+                }
+            }
+            assert_eq!(
+                overloaded(&admitted, &lim, id),
+                Some(false),
+                "panic_on_status={panic_on_status} {recovery:?} must revalidate verdict"
+            );
+            assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+        }
+    }
+}
+
+#[test]
+fn readiness_panic_does_not_leak_zero_valid_through_onto_unrelated_model() {
+    let mut admitted = Admitted::new(2);
+    let plain_rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+    let expiring_rule = expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("model-a", (i32::MIN, -1), vec![plain_rule], COUNT_ONLY, [0]);
+    admitted.admit(
+        "model-b",
+        (i32::MIN, -1),
+        vec![expiring_rule],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_a = admitted.load_limits(0, MODEL).expect("model-a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("model-b");
+
+    let panic_a = Arc::new(AtomicBool::new(false));
+    let worker_a = panicking_readiness(
+        ready_worker("http://rp-model-a:8000", MODEL),
+        Some(Arc::clone(&panic_a)),
+        None,
+    );
+    let worker_b = ready_worker("http://rp-model-b:8000", "model-b");
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_b)]);
+    let id_a = worker_id(&*worker_a);
+    let id_b = worker_id(&*worker_b);
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let s0_a = queued_snapshot(&worker_a, 10, t0, false);
+    let s0_b = queued_snapshot(&worker_b, 0, t0, true);
+    admitted.staffed(&lim_a, 0, (&list_a, &[id_a], None), Some(&s0_a), &clock, t0);
+    admitted.staffed(&lim_b, 0, (&list_b, &[id_b], None), Some(&s0_b), &clock, t0);
+    assert_eq!(overloaded(&admitted, &lim_a, id_a), Some(true));
+    assert_eq!(overloaded(&admitted, &lim_b, id_b), Some(false));
+    let deadline_b = admitted.valid_through.load(Relaxed);
+    assert!(deadline_b > clock.micros(t0) && deadline_b <= clock.micros(t0 + MAX_AGE));
+
+    let t1 = t0 + Duration::from_secs(1);
+    let s1_a = queued_snapshot(&worker_a, 0, t1, false);
+    panic_a.store(true, SeqCst);
+    let res = catch_unwind(AssertUnwindSafe(|| admitted.reported(&s1_a, &clock, t1)));
+    assert!(res.is_err());
+
+    // Keep worker_a panicking while checking unrelated model-b refresh behavior.
+    assert_eq!(
+        admitted.valid_through.load(Relaxed),
+        deadline_b,
+        "caught readiness panic must not zero Admitted::valid_through"
+    );
+    let t2 = t1 + Duration::from_secs(1);
+    assert!(
+        !admitted.refresh(&clock, t2),
+        "refresh before model-b's deadline must stay on fast path"
+    );
+
+    let t3 = t0 + MAX_AGE + Duration::from_millis(1);
+    admitted.refresh(&clock, t3);
+    assert_eq!(overloaded(&admitted, &lim_b, id_b), Some(true));
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+    assert!(!admitted.refresh(&clock, t3 + Duration::from_millis(1)));
+
+    panic_a.store(false, SeqCst);
+    admitted.swept(&clock, t3 + Duration::from_secs(1));
+    assert_eq!(
+        overloaded(&admitted, &lim_a, id_a),
+        Some(false),
+        "sweep must revalidate model-a once its readiness panic clears"
+    );
+    assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+}
