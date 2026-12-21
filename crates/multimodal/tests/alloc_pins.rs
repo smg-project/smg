@@ -4399,7 +4399,7 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
     };
 
     const POOL2_CHILD: &str = "SMG_CLIP_SCRATCH_POOL2_CHILD";
-    if std::env::var_os(POOL2_CHILD).is_some() {
+    if let Some(completed) = std::env::var_os(POOL2_CHILD) {
         let qwen =
             Qwen3VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
         assert_eq!(
@@ -4423,6 +4423,7 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
         );
         drop(out);
         let _ = trim_pool();
+        std::fs::write(&completed, b"ok").expect("record child completion");
         return;
     }
 
@@ -4720,13 +4721,15 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
             "clips retained {} B after drop and trim",
             held_after.saturating_sub(held_before)
         );
+        let dir = tempfile::tempdir().expect("completion directory");
+        let completed = dir.path().join("completed");
         let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
             .args([
                 "--exact",
                 "clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families",
                 "--nocapture",
             ])
-            .env(POOL2_CHILD, "1")
+            .env(POOL2_CHILD, &completed)
             .output()
             .expect("run pool2 retention child");
         assert!(
@@ -4735,6 +4738,10 @@ fn clip_resize_scratch_reuses_frame_and_band_buffers_across_video_families() {
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            completed.is_file(),
+            "pool2 retention child did not run the pinned test"
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -4826,8 +4833,7 @@ fn qwen_mixed_resolution_video_drops_unused_scratch_slots_before_fallback() {
         let _ = trim_pool();
     }
 
-    // One-group [A, B] resizing both axes (1025x1025, 1026x1025 -> 1024x1024): dropping `mid`
-    // before fallback keeps peak at main's 1-band level (~15.2 MiB) instead of 2 bands (~16.2 MiB).
+    // One group [A, B] resizing both axes, so the clip's `mid` is live when B falls back.
     let h2 = 1025_u32;
     let raw_a2: Vec<u8> = (0..wa as usize * h2 as usize * 3)
         .map(|i| ((i * 19 + 5) % 251) as u8)
@@ -4856,9 +4862,9 @@ fn qwen_mixed_resolution_video_drops_unused_scratch_slots_before_fallback() {
     let peak_ab2 = peak2.saturating_sub(base2);
     drop(got2);
     let _ = trim_pool();
-    // On x86-64, BandedPasses uses a <=1 MiB band (dropping `mid` keeps peak at ~15.2 MiB vs ~16.2 MiB
-    // with two bands); off x86-64, ClipBicubic returns None and main's per-frame resize allocates a
-    // full `out_w * in_h * 3` intermediate (~17.0 MiB).
+    // The cap allows one resize band besides the two frames; a `mid` kept through B's fallback
+    // would add a second. Off x86-64 there is no clip kernel, and each frame's resize allocates
+    // a full `out_w * in_h * 3` intermediate instead.
     let mid_slack = if cfg!(target_arch = "x86_64") {
         1_600_000
     } else {
