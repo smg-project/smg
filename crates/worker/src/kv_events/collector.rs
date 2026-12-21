@@ -366,7 +366,7 @@ impl WorkerGenerations {
             if e.addr == addr {
                 let ok = exp.is_none_or(|g| g == e.generation);
                 full = (ok && (e.adds_in_flight == 0 || clear)).then_some(e.adds_in_flight == 0);
-                e.retire_pending |= full == Some(false);
+                e.retire_pending |= ok && e.adds_in_flight > 0;
             }
             true
         });
@@ -441,17 +441,35 @@ fn retire_if_unjoined(
     }
 }
 
+fn record_forget(handles: &mut Slots<Slot>, key: &str, url: &str, w: Weak<dyn Worker>) {
+    if let Some(Slot::Removing(res)) = handles.get_mut(key) {
+        let same = |p: &Weak<dyn Worker>| std::ptr::addr_eq(p.as_ptr(), w.as_ptr());
+        if !res.forget_loads.iter().any(|(u, p)| u == url && same(p)) {
+            res.forget_loads.push((url.to_owned(), w));
+        }
+        let slots = handles.forget_slots.entry(url.to_owned()).or_default();
+        slots.insert(key.to_owned());
+    }
+}
+
+fn unindex_forget(handles: &mut Slots<Slot>, url: &str, key: &str) {
+    let empty = |s: &mut HashSet<String>| s.remove(key) && s.is_empty();
+    if handles.forget_slots.get_mut(url).is_some_and(empty) {
+        handles.forget_slots.remove(url);
+    }
+}
+
 fn queue_forget(handles: &mut Slots<Slot>, w: &Arc<dyn Worker>) -> Vec<watch::Receiver<()>> {
-    let (url, mut pending) = (w.url(), Vec::new());
-    let same = |p: &Weak<dyn Worker>| std::ptr::addr_eq(p.as_ptr(), Arc::as_ptr(w));
-    for slot in handles.values_mut() {
+    let (url, mut pending, mut keys) = (w.url(), Vec::new(), Vec::new());
+    for (key, slot) in handles.iter() {
         let Slot::Removing(res) = slot else { continue };
         if res.served.contains(url) && res.done.has_changed().is_ok() {
-            if !res.forget_loads.iter().any(|(u, p)| u == url && same(p)) {
-                res.forget_loads.push((url.to_owned(), Arc::downgrade(w)));
-            }
+            keys.push(key.to_owned());
             pending.push(res.done.clone());
         }
+    }
+    for key in &keys {
+        record_forget(handles, key, url, Arc::downgrade(w));
     }
     pending
 }
@@ -472,6 +490,10 @@ impl<'a, H: KvEventHost> RetireOnDrop<'a, H> {
         self
     }
 
+    fn sync(&mut self, worker: &Arc<dyn Worker>) {
+        self.generation = self.collector.worker_generations.lock().generation(worker);
+    }
+
     fn advance(&mut self, worker: &Arc<dyn Worker>, left_slot: bool) {
         self.generation = self.collector.worker_generations.lock().advance(worker);
         self.left_slot |= left_slot;
@@ -483,7 +505,7 @@ impl<H: KvEventHost> Drop for RetireOnDrop<'_, H> {
         let (tracked, gs) = (self.tracked_add.take(), &self.collector.worker_generations);
         let (rem, pending) = tracked.map_or((0, None), |w| gs.lock().exit_add(w));
         if let Some(generation) = pending {
-            (self.generation, self.worker) = (generation, self.worker.or(tracked));
+            self.generation = generation;
         }
         if let Some(worker) = self.worker.take() {
             let (rt, w) = (self.runtime.as_ref(), std::slice::from_ref(worker));
@@ -709,10 +731,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 retire_on_drop.worker = None;
                 return;
             }
-            // A running add owns the URL's resets; its drop requeues them if it ends unjoined.
-            Self::cancel_forget(&mut handles, &url);
             if let Some((_, mut done)) = handles.leaving.get(&url).cloned() {
                 if done.has_changed().is_ok() {
+                    retire_on_drop.sync(worker);
                     drop(handles);
                     let _ = done.changed().await;
                     continue;
@@ -771,12 +792,18 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 },
                 Some(Slot::Removing(held)) if held.done.has_changed().is_ok() => {
                     let mut done = held.done.clone();
+                    // Claim this slot's reset while waiting: an unjoined drop requeues it, or,
+                    // for a retrying add, the caller's terminal `retire_unstarted_stalls` does.
+                    Self::take_forget(&mut handles, &key, &url);
+                    retire_on_drop.sync(worker);
                     drop(handles);
                     let _ = done.changed().await;
                     continue;
                 }
                 Some(Slot::Removing(held)) => {
                     let id = held.id;
+                    Self::take_forget(&mut handles, &key, &url);
+                    retire_on_drop.sync(worker);
                     Self::lift_reservation(&mut handles, &self.start(), &key, id);
                     continue;
                 }
@@ -785,6 +812,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             if !again {
                 handles.join(&key, worker, model_id, kind);
                 retire_on_drop.advance(worker, false);
+                Self::cancel_forget(&mut handles, &url);
                 // Ahead of the first record a running stream brings the worker.
                 if self.load_sink.get().and_then(Weak::upgrade).is_some() {
                     worker.enable_load_timeline();
@@ -843,8 +871,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let settled = Self::settle_slot(handles, start, key, left_ref, forget.clone());
         if let Some(((url, _), w)) = left.as_ref().zip(forget) {
             if !handles.leaving.contains_key(*url) {
-                if let Some(Slot::Removing(res)) = handles.get_mut(key) {
-                    res.forget_loads.push(((*url).to_owned(), w));
+                if matches!(handles.get(key), Some(Slot::Removing(_))) {
+                    record_forget(handles, key, url, w);
                 } else {
                     Self::forget_loads_if_unfiled(handles, start.registry, url, &w);
                 }
@@ -1384,6 +1412,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             Self::clear_flags(handles, start.avail_lock, &url, gauge, rt);
         }
         for (url, w) in held.forget_loads {
+            unindex_forget(handles, &url, key);
             Self::forget_loads_if_unfiled(handles, start.registry, &url, &w);
         }
     }
@@ -1515,9 +1544,16 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
+    fn take_forget(handles: &mut Slots<Slot>, key: &str, url: &str) {
+        if let Some(Slot::Removing(res)) = handles.get_mut(key) {
+            res.forget_loads.retain(|(u, _)| u != url);
+            unindex_forget(handles, url, key);
+        }
+    }
+
     fn cancel_forget(handles: &mut Slots<Slot>, url: &str) {
-        for slot in handles.values_mut() {
-            if let Slot::Removing(res) = slot {
+        for key in handles.forget_slots.remove(url).into_iter().flatten() {
+            if let Some(Slot::Removing(res)) = handles.get_mut(&key) {
                 res.forget_loads.retain(|(u, _)| u != url);
             }
         }
@@ -5749,6 +5785,345 @@ mod tests {
             "replacement keeps inherited Wedged veto once add_b2 joins"
         );
         assert!(rt.engine_stalled());
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn canceling_loads_add_queued_behind_stop_retires_and_requeues_liveness_reset() {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((entered_tx, release_rx));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+        let url = "grpc://127.0.0.1:93";
+        let worker = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        wait_until("initial events stream opens", || {
+            host.opens.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let rt = worker.runtime_state().expect("runtime");
+        rt.note_load_record();
+        liveness::on_load_report(
+            &worker,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(
+            (
+                worker.stall_reason(),
+                rt.engine_stalled(),
+                rt.pushes_load_records()
+            ),
+            (Some(StallReason::Wedged), true, true)
+        );
+
+        let slot_guard = collector.worker_handles.lock().await;
+        let mut stop = Box::pin(collector.stop_worker_stream(&worker));
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(stop.as_mut(), cx).is_pending(),
+                "stop suspends behind slot lock"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let mut add = Box::pin(collector.on_worker_added(&worker, SubscriptionKind::Loads));
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(add.as_mut(), cx).is_pending(),
+                "add suspends behind slot lock with pre-stop generation"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(slot_guard);
+
+        tokio::select! {
+            biased;
+            () = &mut stop => panic!("stop must wait on gated Events teardown"),
+            () = &mut add => panic!("add must wait on gated Events teardown"),
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("teardown entered GatedRestartSink")
+                    .expect("entered channel");
+            }
+        }
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(add.as_mut(), cx).is_pending(),
+                "add claims stop's reset and waits on gated teardown"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        {
+            let handles = collector.worker_handles.lock().await;
+            assert!(handles.key_of(url).is_none());
+            assert!(
+                matches!(handles.get(url), Some(Slot::Removing(res)) if res.forget_loads.is_empty()),
+                "waiting add claimed stop's queued reset on the draining slot"
+            );
+        }
+
+        drop(add);
+        assert_eq!(
+            (
+                worker.stall_reason(),
+                rt.engine_stalled(),
+                rt.pushes_load_records()
+            ),
+            (None, false, false),
+            "canceling add after claiming stop's reset must retire Wedged and clear both load flags"
+        );
+        {
+            let handles = collector.worker_handles.lock().await;
+            assert!(
+                matches!(handles.get(url), Some(Slot::Removing(res)) if !res.forget_loads.is_empty()),
+                "canceling add must requeue the reset on the still-draining reservation"
+            );
+        }
+        // Simulate a late load record arriving before the draining task lifts.
+        rt.note_load_record();
+        assert!(rt.pushes_load_records());
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), &mut stop)
+            .await
+            .expect("stop completes after gated teardown lifts");
+        assert_eq!(collector.slot_ids(url).await, (None, None));
+        assert_eq!(
+            (
+                worker.stall_reason(),
+                rt.engine_stalled(),
+                rt.pushes_load_records()
+            ),
+            (None, false, false),
+            "requeued reset must clear late load marks on reservation lift"
+        );
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn retrying_add_timeout_keeps_wedged_veto_when_overlapping_add_set_retire_pending() {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        let host = GatedRestartHost::new((entered_tx, release_rx));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+        let url = "grpc://127.0.0.1:94";
+        let worker = unconnected_grpc_worker_at(url);
+        registry.register(Arc::clone(&worker)).expect("register");
+
+        collector
+            .on_worker_added(&worker, SubscriptionKind::Events)
+            .await;
+        wait_until("initial events stream opens", || {
+            host.opens.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let rt = worker.runtime_state().expect("runtime");
+        rt.note_load_record();
+        liveness::on_load_report(
+            &worker,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+        assert!(rt.pushes_load_records());
+
+        let slot_guard = collector.worker_handles.lock().await;
+        let mut add1 = Box::pin(collector.on_worker_added(&worker, SubscriptionKind::Loads));
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(add1.as_mut(), cx).is_pending(),
+                "add1 suspends behind slot lock"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let mut add2 =
+            Box::pin(collector.on_worker_added_retrying(&worker, SubscriptionKind::Loads));
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(add2.as_mut(), cx).is_pending(),
+                "retrying add2 suspends behind slot lock with same captured generation"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(slot_guard);
+
+        tokio::select! {
+            biased;
+            () = &mut add1 => panic!("add1 must wait on gated Events teardown"),
+            () = &mut add2 => panic!("retrying add2 must wait on gated Events teardown"),
+            res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+                res.expect("teardown entered GatedRestartSink")
+                    .expect("entered channel");
+            }
+        }
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(add2.as_mut(), cx).is_pending(),
+                "retrying add2 waits passively on gated teardown"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        drop(add1);
+        assert!(!rt.pushes_load_records());
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        drop(add2);
+        assert_eq!(
+            (worker.stall_reason(), rt.engine_stalled()),
+            (Some(StallReason::Wedged), true),
+            "retryable add timeout must keep Wedged veto until caller's terminal cleanup"
+        );
+
+        let _ = release_tx.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while collector.slot_ids(url).await != (None, None) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for gated teardown to lift"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            (worker.stall_reason(), rt.engine_stalled()),
+            (Some(StallReason::Wedged), true),
+            "Wedged veto must survive teardown lift so a retry can still preserve it"
+        );
+
+        collector
+            .retire_unstarted_stalls_async(std::slice::from_ref(&worker))
+            .await;
+        assert_eq!(
+            (
+                worker.stall_reason(),
+                rt.engine_stalled(),
+                rt.pushes_load_records()
+            ),
+            (None, false, false),
+            "caller's terminal retire_unstarted_stalls_async retires the stall cleanly"
+        );
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn forget_slots_index_is_targeted_and_duplicate_add_skips_it() {
+        let collector = new_collector();
+        let registry = Arc::new(WorkerRegistry::new());
+        collector.set_worker_registry(&registry);
+
+        let url1 = "grpc://127.0.0.1:95";
+        let url2 = "grpc://127.0.0.1:96";
+        let w1 = unconnected_grpc_worker_at(url1);
+        let w2 = unconnected_grpc_worker_at(url2);
+        registry.register(Arc::clone(&w1)).expect("register w1");
+        registry.register(Arc::clone(&w2)).expect("register w2");
+        collector
+            .on_worker_added(&w1, SubscriptionKind::Events)
+            .await;
+
+        let (done_tx_a, done_a) = watch::channel(());
+        let (done_tx_b, done_b) = watch::channel(());
+        let id_a = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let id_b = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let (key_a, key_b) = ("loads grpc://idx-a:9000", "loads grpc://idx-b:9000");
+        {
+            let mut handles = collector.worker_handles.lock().await;
+            for (key, id, done, served) in [
+                (
+                    key_a,
+                    id_a,
+                    done_a,
+                    HashSet::from([url1.to_string(), url2.to_string()]),
+                ),
+                (key_b, id_b, done_b, HashSet::from([url1.to_string()])),
+            ] {
+                handles.insert(
+                    key.to_string(),
+                    Slot::Removing(Reservation {
+                        id,
+                        done,
+                        model_id: "m".to_string(),
+                        kind: SubscriptionKind::Loads,
+                        runtime: None,
+                        worker_url: url1.to_string(),
+                        served,
+                        departing: Vec::new(),
+                        forget_loads: Vec::new(),
+                    }),
+                );
+            }
+            assert_eq!(queue_forget(&mut handles, &w1).len(), 2);
+            assert_eq!(queue_forget(&mut handles, &w2).len(), 1);
+            assert_eq!(handles.forget_slots.get(url1).map(HashSet::len), Some(2));
+            assert_eq!(handles.forget_slots.get(url2).map(HashSet::len), Some(1));
+        }
+
+        // Duplicate active add returns on the fast path without touching forget_slots.
+        collector
+            .on_worker_added(&w1, SubscriptionKind::Events)
+            .await;
+        {
+            let mut handles = collector.worker_handles.lock().await;
+            assert_eq!(
+                handles.forget_slots.get(url1).map(HashSet::len),
+                Some(2),
+                "duplicate active add must skip cancel_forget"
+            );
+
+            KvEventCollector::<RecordingHost>::take_forget(&mut handles, key_a, url1);
+            assert_eq!(
+                handles.forget_slots.get(url1),
+                Some(&HashSet::from([key_b.to_string()])),
+                "take_forget removes only the targeted slot key"
+            );
+            assert_eq!(
+                handles.forget_slots.get(url2),
+                Some(&HashSet::from([key_a.to_string()])),
+                "take_forget leaves unrelated URLs untouched"
+            );
+
+            KvEventCollector::<RecordingHost>::cancel_forget(&mut handles, url1);
+            assert!(!handles.forget_slots.contains_key(url1));
+            assert!(
+                matches!(handles.get(key_b), Some(Slot::Removing(res)) if res.forget_loads.is_empty()),
+                "cancel_forget clears indexed draining reservations for url1"
+            );
+            assert_eq!(
+                handles.forget_slots.get(url2),
+                Some(&HashSet::from([key_a.to_string()])),
+                "cancel_forget leaves unrelated URLs untouched"
+            );
+
+            let start = collector.start();
+            KvEventCollector::<RecordingHost>::lift_reservation(&mut handles, &start, key_a, id_a);
+            KvEventCollector::<RecordingHost>::lift_reservation(&mut handles, &start, key_b, id_b);
+            assert!(
+                handles.forget_slots.is_empty(),
+                "lift_reservation must clear lifted slot keys from forget_slots"
+            );
+        }
+        drop((done_tx_a, done_tx_b));
         collector.stop().await;
     }
 }

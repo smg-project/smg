@@ -4162,3 +4162,146 @@ async fn uncontended_canceled_switch_keeps_fresh_wedged_veto_when_retry_succeeds
     );
     collector.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_on_other_draining_slot_preserves_events_pushed_loads_reset() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://wait-other-slot-keeps-reset:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (events_entered_tx, events_entered_rx) = oneshot::channel();
+    let (events_release_tx, events_release_rx) = sync_mpsc::channel();
+    let host = GatedRestartHost::new((events_entered_tx, events_release_rx));
+    let (loads_entered_tx, loads_entered_rx) = oneshot::channel();
+    let (loads_release_tx, loads_release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (loads_entered_tx, loads_release_rx), |r| {
+        r.running_requests == 2
+    });
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::StreamOpen(vec![Ok(load_of(0, 1))])),
+        loads: Box::new(Script::StreamOpen(vec![Ok(load_of(1, 2))])),
+    });
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank0 = engine.rank_worker(base, 0, 4);
+    let rank1 = engine.rank_worker(base, 1, 4);
+    let url0 = rank0.url().to_string();
+    let loads_key = KvEventCollector::<GatedRestartHost>::slot_key(&rank0, SubscriptionKind::Loads);
+    registry
+        .register(Arc::clone(&rank0))
+        .expect("register rank0");
+    registry
+        .register(Arc::clone(&rank1))
+        .expect("register rank1");
+
+    collector
+        .on_worker_added(&rank0, SubscriptionKind::Events)
+        .await;
+    let rt0 = rank0.runtime_state().expect("rank0 runtime");
+    wait_until("rank0 Events load record arrives", || {
+        rt0.pushes_load_records()
+    })
+    .await;
+
+    collector
+        .on_worker_added(&rank1, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), loads_entered_rx)
+        .await
+        .expect("rank1 Loads push_load entered")
+        .expect("entered channel");
+
+    let mut stop0 = Box::pin(collector.stop_worker_stream(&rank0));
+    poll_fn(|cx| {
+        assert!(
+            stop0.as_mut().poll(cx).is_pending(),
+            "rank0 Events stop waits on GatedRestartSink"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), events_entered_rx)
+        .await
+        .expect("rank0 Events teardown entered")
+        .expect("entered channel");
+    assert!(collector.slot_ids(&url0).await.1.is_some());
+
+    let mut stop1 = Box::pin(collector.stop_worker_stream(&rank1));
+    poll_fn(|cx| {
+        assert!(
+            stop1.as_mut().poll(cx).is_pending(),
+            "rank1 Loads stop waits on GatedLoadSink"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    assert!(collector.slot_ids(&loads_key).await.1.is_some());
+
+    let mut add0 = Box::pin(collector.on_worker_added(&rank0, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            add0.as_mut().poll(cx).is_pending(),
+            "rank0 Loads add waits on rank1 draining Loads slot"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    assert!(collector
+        .worker_handles
+        .lock()
+        .await
+        .key_of(&url0)
+        .is_none());
+
+    let _ = events_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), &mut stop0)
+        .await
+        .expect("rank0 Events stop finishes once Events gate opens");
+    assert_eq!(collector.slot_ids(&url0).await, (None, None));
+    assert!(
+        collector.slot_ids(&loads_key).await.1.is_some(),
+        "rank1 Loads slot stays draining while add0 waits"
+    );
+    let pushed_after_events_lift = rt0.pushes_load_records();
+
+    let stale = Duration::from_millis(1);
+    wait_until("rank0 contact ages past stale threshold", || {
+        rt0.contact_age() >= stale
+    })
+    .await;
+    liveness::sweep_with(
+        &rank0,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        stale,
+    );
+    drop(add0);
+
+    assert_eq!(
+        (
+            pushed_after_events_lift,
+            rank0.stall_reason(),
+            rt0.pushes_load_records(),
+        ),
+        (false, None, false),
+        "waiting on rank1 Loads slot must keep rank0 Events pushed_loads reset and avoid false Unreachable veto"
+    );
+
+    let _ = loads_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), &mut stop1)
+        .await
+        .expect("rank1 Loads stop finishes");
+    collector.stop().await;
+}

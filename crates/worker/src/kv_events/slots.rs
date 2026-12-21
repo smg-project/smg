@@ -57,6 +57,7 @@ pub(super) struct Slots<T> {
     /// Each member's slot, by the member's URL: a URL has one member.
     keys: HashMap<String, String>,
     pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
+    pub(super) forget_slots: HashMap<String, std::collections::HashSet<String>>,
 }
 
 impl<T> Default for Slots<T> {
@@ -65,6 +66,7 @@ impl<T> Default for Slots<T> {
             engines: HashMap::new(),
             keys: HashMap::new(),
             leaving: HashMap::new(),
+            forget_slots: HashMap::new(),
         }
     }
 }
@@ -82,10 +84,10 @@ impl<T> Slots<T> {
         self.engines.values().filter_map(|slot| slot.task.as_ref())
     }
 
-    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &T)> {
         self.engines
-            .values_mut()
-            .filter_map(|slot| slot.task.as_mut())
+            .iter()
+            .filter_map(|(key, slot)| Some((key.as_str(), slot.task.as_ref()?)))
     }
 
     pub(super) fn insert(&mut self, key: String, task: T) {
@@ -101,6 +103,7 @@ impl<T> Slots<T> {
     /// Empty every slot: the members are dropped and the tasks handed out.
     pub(super) fn drain(&mut self) -> Vec<(String, T)> {
         self.keys.clear();
+        self.forget_slots.clear();
         self.engines
             .drain()
             .filter_map(|(key, slot)| Some((key, slot.task?)))
