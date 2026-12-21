@@ -88,8 +88,8 @@ impl Owed {
     }
 
     fn retain_in_scope(&self, objects: &Objects<Members>, only: Option<&str>) {
-        let (wanted, scope) = match only {
-            None => (self.0.lock().owed.keys().cloned().collect(), None),
+        let wanted: HashSet<EndpointKey> = match only {
+            None => self.0.lock().owed.keys().cloned().collect(),
             Some(url) => {
                 let Ok((ep, _)) = Endpoint::parse_with_rank(url) else {
                     return;
@@ -98,7 +98,7 @@ impl Owed {
                 if !self.0.lock().owed.contains_key(&key) {
                     return;
                 }
-                (HashSet::from([key.clone()]), Some(key))
+                HashSet::from([key])
             }
         };
         if wanted.is_empty() {
@@ -107,12 +107,10 @@ impl Owed {
         let visit = |live: &mut HashMap<EndpointKey, Vec<Option<String>>>,
                      key: &EndpointKey,
                      w: &dyn Worker| {
-            if wanted.contains(key) {
-                let id = w.metadata().spec.labels.get(DISCOVERY_ID_LABEL).cloned();
-                live.entry(key.clone()).or_default().push(id);
-            }
+            let id = w.metadata().spec.labels.get(DISCOVERY_ID_LABEL).cloned();
+            live.entry(key.clone()).or_default().push(id);
         };
-        objects.with_discovery_workers(scope.as_ref(), HashMap::new(), visit, |live| {
+        objects.with_discovery_workers(&wanted, HashMap::new(), visit, |live| {
             let mut marks = self.0.lock();
             for key in &wanted {
                 let stale = marks.owed.get(key).is_some_and(|(_, o)| {

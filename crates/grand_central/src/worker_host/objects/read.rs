@@ -1,3 +1,5 @@
+#[cfg(feature = "discovery")]
+use std::collections::HashSet;
 #[cfg(any(test, feature = "controller"))]
 use std::time::Instant;
 
@@ -115,34 +117,22 @@ impl<G: Generation> Objects<G> {
     }
 
     /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows
-    /// (`None`: all; `Some`: those under canonical `endpoint` and its ranks) after dropping `held`.
+    /// (under each canonical key of `endpoints`, ranks included) after dropping `held`.
     /// Neither `visit` nor `after` may call the holder: both run inside its turn.
     #[cfg(feature = "discovery")]
     pub(crate) fn with_discovery_workers<T>(
         &self,
-        endpoint: Option<&EndpointKey>,
+        endpoints: &HashSet<EndpointKey>,
         mut acc: T,
         mut visit: impl FnMut(&mut T, &EndpointKey, &dyn Worker),
         after: impl FnOnce(T),
     ) {
         let _turn = self.turn.lock();
         let held = self.held.read();
-        let mut emit = |key: &EndpointKey, rows: &[WorkerId]| {
-            for r in rows {
-                if let Some((_, l)) = held.objects.get(r) {
-                    visit(&mut acc, key, l.object.as_ref());
-                }
-            }
-        };
-        match endpoint {
-            None => {
-                for (k, rs) in &held.by_endpoint {
-                    emit(k, rs);
-                }
-            }
-            Some(key) => {
-                if let Some(rs) = held.by_endpoint.get(key) {
-                    emit(key, rs);
+        for key in endpoints {
+            for row in held.by_endpoint.get(key).into_iter().flatten() {
+                if let Some((_, laid)) = held.objects.get(row) {
+                    visit(&mut acc, key, laid.object.as_ref());
                 }
             }
         }
