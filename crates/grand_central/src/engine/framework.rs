@@ -7537,6 +7537,16 @@ impl Engine {
         self.sessions = table;
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn share_sent_credits(&mut self, whole: &Self) {
+        self.sent_credits.clone_from(&whole.sent_credits);
+        self.sent_of.clone_from(&whole.sent_of);
+        self.sent_born.clone_from(&whole.sent_born);
+        self.sent_under.clone_from(&whole.sent_under);
+        self.sent_counts_ended.clone_from(&whole.sent_counts_ended);
+        self.count_sends();
+    }
+
     /// A host says it only for a registration that is the same worker: its role, its models and its
     /// wires.
     pub fn pins_follow(&self, old: WorkerId, new: WorkerId) {
@@ -8174,7 +8184,7 @@ impl Engine {
                     needs = own
                         .or(self.shadow_needs(binding, phase))
                         .or(session_needs(binding, phase))
-                        .or(self.asked_needs_at(at));
+                        .or(self.asked_needs_at(at, phase));
                     if entry.override_allowed {
                         needs = needs.or(every);
                     }

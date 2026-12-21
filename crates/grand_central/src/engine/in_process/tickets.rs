@@ -627,6 +627,13 @@ impl Turned {
         self.tickets.lock().remove(&place);
     }
 
+    #[cfg(any(test, feature = "controller"))]
+    fn clear(&self) {
+        self.tickets.lock().clear();
+        #[cfg(feature = "controller")]
+        let _ = self.take_named();
+    }
+
     #[cfg(feature = "controller")]
     pub(crate) fn again(&self) {
         self.wake.notify_one();
@@ -1634,16 +1641,15 @@ impl File {
             held.waiting = 0;
         }
         self.keep_waiting();
-        for (id, mut ticket) in std::mem::take(&mut self.tickets) {
-            if let (Some(place), Some(turned)) =
-                (ticket.place(id), self.turned.get(&ticket.gateway))
-            {
-                turned.left(place);
-            }
+        for mut ticket in std::mem::take(&mut self.tickets).into_values() {
             ticket.counts = Counts::Nothing;
             self.left(&ticket, true, (TicketEnd::Client, now), rooms, now);
             self.spare_waiters.keep(ticket.waiter);
         }
+        for turned in self.turned.values() {
+            turned.clear();
+        }
+        self.turned.clear();
     }
 
     fn each_order<'a, R: Rooms>(
@@ -2792,7 +2798,10 @@ impl Tickets {
         if rooms.number() < file.under {
             return false;
         }
-        file.led = file.led.max(led);
+        if led <= file.led {
+            return true;
+        }
+        file.led = led;
         file.charged_here.keep(&file.tickets, rooms, now);
         file.leave_all(rooms, now);
         true
@@ -3248,6 +3257,16 @@ impl InProcess {
     pub(crate) fn lead_taken(&self, led: u64) {
         let now = Instant::now();
         until_taken(|| self.tickets.lead_taken(&*self.in_force(), led, now));
+    }
+
+    /// Drops held tickets on leadership loss while keeping charges and blocking late
+    /// decisions of that ended term without overflowing `LeaseId::OWN` at `TERM_CEILING - 1`.
+    #[cfg(feature = "controller")]
+    pub(crate) fn lead_left(&self, term: u64) {
+        if term == 0 {
+            return;
+        }
+        self.lead_taken((term << LeaseId::MINTED_UNDER) | 1);
     }
 
     pub(super) fn close_tickets(&self) {
