@@ -73,8 +73,14 @@ use crate::{
     },
 };
 use crate::{
-    engine::{framework::contained, view::WorkerId},
-    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
+    engine::{
+        framework::contained,
+        view::{WireModes, WorkerId},
+        Engine,
+    },
+    store::{
+        GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow, WorkerStatus,
+    },
     tracking::HostCount,
 };
 
@@ -146,10 +152,12 @@ struct Held {
 }
 
 impl Held {
-    fn state(&mut self, row: &WorkerRow) -> Option<u32> {
+    fn state(&mut self, row: &WorkerRow) {
         self.unrank(row.id);
         self.rank(row.id, &row.facts);
-        self.tables.as_ref().and_then(|tables| tables.member(row))
+        if let Some(tables) = &self.tables {
+            tables.member(row);
+        }
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
@@ -241,34 +249,21 @@ pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
 }
 
-/// Whole-engine rows (`url == engine`) are fenced from upper ranks when width-1 or beside a
-/// ranked `@0` row, keeping sole width-capable producers while fencing retiring plain streams.
-fn plain_fenced(h: &Held, laid: &Laid) -> bool {
-    let e = engine_of(laid.object.as_ref());
-    let r0 = |&(r, id): &(u16, WorkerId)| {
-        r == 0
-            && h.objects
-                .get(&id)
-                .is_some_and(|(_, u)| u.object.metadata().spec.url_is_ranked())
-    };
-    laid.object.url() == e
-        && (laid.remainder.dp_size <= 1 || h.ranks.get(e).is_some_and(|rs| rs.iter().any(r0)))
-}
-
-fn rank0_streaming(held: &Held, engine: &str) -> Option<ObjectId> {
-    let mut only = None;
-    for &(r, id) in held.tables.as_ref().and_then(|_| held.ranks.get(engine))? {
-        if let Some((o, _)) = (r == 0)
-            .then(|| held.objects.get(&id))
-            .flatten()
-            .filter(|(_, l)| l.remainder.signals.events && !plain_fenced(held, l))
-        {
-            if only.replace(o).is_some() {
-                return None;
-            }
-        }
+fn discovery_event_signal(laid: &Laid, engine: &Engine) -> Option<bool> {
+    let (rem, w) = (&laid.remainder, laid.object.as_ref());
+    if !matches!(&rem.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
+        || !rem.wire_modes.contains(WireModes::GRPC)
+        || w.status() == ObjectStatus::Draining
+    {
+        return None;
     }
-    only.cloned()
+    let phase = super::membership_writer::phase_of(super::object::role(*w.worker_type()));
+    let mut wanted = false;
+    w.any_model(&mut |card| {
+        wanted = engine.needs_for(&card.id, phase).events;
+        true
+    });
+    Some(wanted)
 }
 
 #[cfg(feature = "controller")]
@@ -558,30 +553,38 @@ impl<G: Generation> Objects<G> {
         std::mem::take(&mut *self.signals_reset.lock())
     }
 
+    fn set_event_signal(&self, h: &mut Held, id: WorkerId, oid: ObjectId, on: bool) -> bool {
+        let Some(mut laid) = h.rows.get(&oid).cloned() else {
+            return false;
+        };
+        if laid.object.status() == ObjectStatus::Draining {
+            return false;
+        }
+        Arc::make_mut(&mut laid.remainder).signals.events = on;
+        let dialed = self.dials_row(laid.remainder.reachable_from);
+        if let Some(e) = h.objects.get_mut(&id) {
+            e.1 = laid.clone();
+        }
+        if let Some(t) = h.tables.as_ref().filter(|_| dialed) {
+            t.member(&laid.remainder.row(laid.object.as_ref()));
+        }
+        h.rows.insert(oid, laid);
+        true
+    }
+
     /// Reconciles discovery gRPC workers' cache-event signal and KV-index lanes in place under the
     /// active spec, without rewriting membership rows or rebuilding registry objects.
     #[cfg(feature = "controller")]
     pub(crate) fn restate_event_signals(&self, store: &MemoryStore) -> usize {
-        use crate::engine::view::WireModes;
         let _turn = self.turn.lock();
         let world = store.snapshot();
+        let engine = world.spec().engine();
         let mut changes = Vec::new();
         for (oid, laid) in &self.held.read().rows {
-            let (rem, w) = (&laid.remainder, laid.object.as_ref());
-            if !matches!(&rem.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
-                || !rem.wire_modes.contains(WireModes::GRPC)
-                || w.status() == ObjectStatus::Draining
+            let r = &laid.remainder;
+            if let Some(w) = discovery_event_signal(laid, engine).filter(|&w| w != r.signals.events)
             {
-                continue;
-            }
-            let phase = super::membership_writer::phase_of(super::object::role(*w.worker_type()));
-            let mut wanted = false;
-            w.any_model(&mut |card| {
-                wanted = world.spec().engine().needs_for(&card.id, phase).events;
-                true
-            });
-            if wanted != rem.signals.events {
-                changes.push((rem.standing.row, oid.clone(), rem.dp_rank, wanted));
+                changes.push((r.standing.row, oid.clone(), r.dp_rank, w));
             }
         }
         if changes.is_empty() {
@@ -594,27 +597,12 @@ impl<G: Generation> Objects<G> {
         let (mut moved, mut reset) = (0, Vec::new());
         let mut held = self.held.write();
         for (row_id, oid, rank, wanted) in changes {
-            let mut laid = match held.rows.get(&oid) {
-                Some(s) if s.object.status() != ObjectStatus::Draining => s.clone(),
-                _ => continue,
-            };
-            Arc::make_mut(&mut laid.remainder).signals.events = wanted;
-            let dialed = self.dials_row(laid.remainder.reachable_from);
-            if let Some(e) = held.objects.get_mut(&row_id) {
-                e.1 = laid.clone();
-            }
-            let engine = engine_of(laid.object.as_ref());
-            if !wanted && rank == 0 {
-                reset.push(oid.clone());
-            }
-            if let Some(t) = held.tables.as_ref().filter(|_| dialed) {
-                let row = laid.remainder.row(laid.object.as_ref());
-                if t.member(&row).is_some() && rank > 0 {
-                    reset.extend(rank0_streaming(&held, engine));
+            if self.set_event_signal(&mut held, row_id, oid.clone(), wanted) {
+                if !wanted && rank == 0 {
+                    reset.push(oid);
                 }
+                moved += 1;
             }
-            held.rows.insert(oid, laid);
-            moved += 1;
         }
         drop(held);
         if !reset.is_empty() {
@@ -622,6 +610,48 @@ impl<G: Generation> Objects<G> {
         }
         if moved > 0 {
             self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        moved
+    }
+
+    pub(super) fn enable_engine_upper_events(&self, store: &MemoryStore, row: &WorkerRow) -> bool {
+        let f = &row.facts;
+        if f.dp_rank != 0
+            || !f.signals.events
+            || row.status == WorkerStatus::Draining
+            || !matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
+        {
+            return false;
+        }
+        let mut uppers = Vec::new();
+        {
+            let held = self.held.read();
+            let Some(rs) = held.ranks.get(dial_address(f)) else {
+                return false;
+            };
+            for &(_, id) in rs.iter().filter(|&&(r, _)| r > 0) {
+                let Some((oid, l)) = held.objects.get(&id) else {
+                    continue;
+                };
+                if !l.remainder.signals.events && l.object.status() != ObjectStatus::Draining {
+                    uppers.push((id, oid.clone()));
+                }
+            }
+        }
+        if uppers.is_empty() {
+            return false;
+        }
+        let world = store.snapshot();
+        let spec = world.spec().engine();
+        let mut held = self.held.write();
+        let mut moved = false;
+        for (id, oid) in uppers {
+            let wants = held.rows.get(&oid).is_some_and(|l| {
+                !l.remainder.signals.events && discovery_event_signal(l, spec) == Some(true)
+            });
+            if wants && self.set_event_signal(&mut held, id, oid, true) {
+                moved = true;
+            }
         }
         moved
     }
@@ -787,8 +817,7 @@ impl<G: Generation> Objects<G> {
     }
 
     /// The row of rank `rank` of the engine whose rank 0 row is `row` (`row` itself for rank 0);
-    /// `None` if `row` is no held rank 0 row, no held row has that rank, or `row` is a plain
-    /// whole-engine row fenced from upper ranks.
+    /// `None` if `row` is no held rank 0 row or no held row has that rank.
     pub fn rank_row(&self, row: WorkerId, rank: u16) -> Option<WorkerId> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
@@ -797,9 +826,6 @@ impl<G: Generation> Objects<G> {
         }
         if rank == 0 {
             return Some(row);
-        }
-        if plain_fenced(&held, laid) {
-            return None;
         }
         held.ranks
             .get(engine_of(laid.object.as_ref()))?
@@ -813,12 +839,8 @@ impl<G: Generation> Objects<G> {
         let lowest = held.objects.get(&row);
         let lowest = lowest.filter(|(_, laid)| laid.remainder.dp_rank == 0);
         let ranks = lowest.and_then(|(_, laid)| held.ranks.get(engine_of(laid.object.as_ref())));
-        let fenced = lowest.is_some_and(|(_, laid)| plain_fenced(&held, laid));
         let ranks = ranks.into_iter().flatten();
-        ranks
-            .filter(|&&(_, id)| !fenced || id == row)
-            .map(|&(_, ranked)| ranked)
-            .collect()
+        ranks.map(|&(_, ranked)| ranked).collect()
     }
 
     #[cfg_attr(
@@ -1095,13 +1117,10 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).as_ref().map(host_count::of)
         };
-        let mut restart_r0 = None;
         let standing = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
-            if entries.state(row).is_some() && row.facts.dp_rank > 0 {
-                restart_r0 = rank0_streaming(&entries, dial_address(&row.facts));
-            }
+            entries.state(row);
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
             let count = entries.rows.get(&id).map(|standing| &standing.count);
@@ -1153,10 +1172,6 @@ impl<G: Generation> Objects<G> {
         self.date_status(&id, object.revision(), Since::follow);
         if standing.is_some() || left.is_some() {
             self.held.write().replace(row.id, Some((id, laid)));
-        }
-        if let Some(r0) = restart_r0 {
-            self.signals_reset.lock().insert(r0);
-            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
 

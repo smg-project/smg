@@ -497,22 +497,14 @@ impl KvAdapter {
         stands: impl Fn() -> bool,
     ) -> Result<(), SkipReason> {
         let mut releases = true;
-        let mut waiting = row;
         loop {
-            let mut waited = false;
-            let begun = self.leave(row, Some(waiting), |rows| {
+            let begun = self.leave(row, Some(row), |rows| {
                 if !stands() {
                     return (Vec::new(), Some(Err(SkipReason::NoRow)));
                 }
                 let reached = self.ranks.as_ref().map(|ranks| ranks.rows_of(row));
                 if reached.as_ref().is_some_and(Vec::is_empty) {
                     return (Vec::new(), Some(Err(SkipReason::UpperRank)));
-                }
-                let reached = reached.unwrap_or_default();
-                let leaving = |id: &&WorkerId| rows.written.get(*id).is_some_and(|w| w.leaving);
-                if let Some(&m) = [row].iter().chain(&reached).find(leaving) {
-                    (waiting, waited) = (m, true);
-                    return (Vec::new(), None);
                 }
                 let own = rows
                     .written
@@ -527,12 +519,11 @@ impl KvAdapter {
                     }
                 }
                 if releases {
-                    let released = Self::unreached(rows, row, &reached);
+                    let released = Self::unreached(rows, row, &reached.unwrap_or_default());
                     if !released.is_empty() {
                         return (released, None);
                     }
                 }
-                claimed |= self.claim_stale(rows, row, &reached);
                 if claimed {
                     self.publish_written(rows);
                 }
@@ -547,30 +538,9 @@ impl KvAdapter {
             });
             match begun {
                 Some(begun) => return begun,
-                None if waited => {}
-                None => (releases, waiting) = (false, row),
+                None => releases = false,
             }
         }
-    }
-
-    fn claim_stale(&self, rows: &mut Rows, row: WorkerId, reached: &[WorkerId]) -> bool {
-        let (mut claimed, ranks) = (false, self.ranks.as_deref());
-        for &id in reached.iter().filter(|&&id| id != row) {
-            let live = |h| {
-                self.feeds.lock().contains_key(&h)
-                    && rows.written.get(&h).is_none_or(|o| o.stream == h)
-                    && ranks.is_some_and(|r| r.rows_of(h).contains(&id))
-            };
-            let cur = rows.written.get(&id);
-            if cur.is_some_and(|w| w.stream != row && !live(w.stream)) {
-                self.unpublish_row(id);
-                if rows.claim(row, id).is_some() {
-                    claimed = true;
-                    self.tables.removed(id);
-                }
-            }
-        }
-        claimed
     }
 
     fn keep(&self, id: WorkerId, applied: Arc<AppliedCell>) {

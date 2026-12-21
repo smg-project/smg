@@ -177,11 +177,15 @@ impl<G: Generation> Objects<G> {
             self.leaving.fetch_add(1, Release);
         }
         let told = store.follow_objects(change, Some(row), seen, before, term);
+        let upper_moved = told && self.enable_engine_upper_events(store, row);
         if told {
             self.put(row, built, old);
         }
         if next_life {
             self.leaving.fetch_sub(1, Release);
+        }
+        if upper_moved {
+            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
         }
         if !told {
             return None;
