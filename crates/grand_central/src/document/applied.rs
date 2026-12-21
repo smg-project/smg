@@ -58,6 +58,8 @@ pub struct AppliedSpec {
     named_alone: bool,
     rings_alone: bool,
     no_block: bool,
+    #[cfg(feature = "controller")]
+    has_plugins: bool,
     max_block_hashes: u32,
     block_size: u32,
     #[cfg(feature = "in-process")]
@@ -169,6 +171,8 @@ impl AppliedSpec {
             named_alone: depth.by_stage == HashDepth::Unread,
             rings_alone,
             no_block,
+            #[cfg(feature = "controller")]
+            has_plugins: !document.plugins.is_empty(),
             signal_columns,
             max_block_hashes: document.view.max_block_hashes,
             block_size: Gates::of(None, None, document.view.block_size).block_size,
@@ -263,6 +267,8 @@ impl AppliedSpec {
             named_alone: true,
             rings_alone: false,
             no_block: true,
+            #[cfg(feature = "controller")]
+            has_plugins: false,
             signal_columns: Arc::default(),
             max_block_hashes: ViewSpec::default().max_block_hashes,
             block_size: Gates::default().block_size,
@@ -411,6 +417,12 @@ impl AppliedSpec {
     #[inline]
     pub(crate) const fn view_block_size(&self) -> Option<u32> {
         self.built_from.view.block_size
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) const fn has_plugins(&self) -> bool {
+        self.has_plugins
     }
 
     /// The most specific matching index settings, or the default.

@@ -32,7 +32,9 @@ use tonic::{
 };
 use tonic_prost::ProstCodec;
 
-use super::{serve, Answers, Streams, CLOSING, MAX_STREAMS, NO_SESSION, WINDOW};
+use super::{
+    serve, Answers, Streams, CLOSING, INLINE_STREAM_THRESHOLD, MAX_STREAMS, NO_SESSION, WINDOW,
+};
 use crate::{
     document::PolicySpec,
     engine::view::{Role, WireModes, WorkerId},
@@ -71,6 +73,7 @@ use crate::{
 };
 
 mod dropped_answers;
+mod inline;
 mod leases;
 mod tickets;
 mod wakes;

@@ -3,10 +3,12 @@
 //! one decider, and decode calls follow their lease's file.
 
 use std::{
-    array, io, mem,
+    array,
+    cell::RefCell,
+    io, mem,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
         Arc, OnceLock,
     },
@@ -51,7 +53,7 @@ use crate::{
     store::{
         AtWork, DecodeIssue, GatewayId, Hand, LeaseRefused, LookOutcome, MemoryStore, StoreSnapshot,
     },
-    tracking::lease::{Lease, LeaseId, ReleaseReason, DISPATCH_TTL},
+    tracking::lease::{Lease, LeaseId, ReleaseReason, Said, DISPATCH_TTL},
     worker_host::{Members, Objects},
     Draw,
 };
@@ -437,11 +439,56 @@ struct Mark {
     said: AtomicU64,
 }
 
+static NEXT_CONTROLLER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct InlineScratch {
+    controller_id: u64,
+    part: usize,
+    frames: FrameBuffers,
+    sample_count: SampleCount,
+    faulted: bool,
+}
+
+thread_local! {
+    static INLINE_SCRATCH: RefCell<InlineScratch> = RefCell::new(InlineScratch::default());
+}
+
+#[repr(align(128))]
+struct InlinePart(Mutex<(FrameLoads, FrameBlockSizes)>);
+
+struct InlineState {
+    id: u64,
+    parts: Box<[InlinePart]>,
+}
+
+impl InlineState {
+    fn of(reads: &Reads) -> Self {
+        let count = thread::available_parallelism()
+            .map_or(PARTS, usize::from)
+            .max(PARTS);
+        let parts = (0..count)
+            .map(|_| {
+                InlinePart(Mutex::new((
+                    FrameLoads::of(reads.loads.clone()),
+                    FrameBlockSizes::of(reads.objects.kv_tables()),
+                )))
+            })
+            .collect();
+        Self {
+            id: NEXT_CONTROLLER_ID.fetch_add(1, Ordering::Relaxed),
+            parts,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     mark: Mark,
     samples: OnceLock<Box<[Mutex<Samples>]>>,
     block_sizes: SharedSaid,
+    next_inline: AtomicUsize,
+    inline: OnceLock<InlineState>,
 }
 
 type Answered = Result<(u64, Decision, Option<wire::Leased>), Reason>;
@@ -609,19 +656,9 @@ impl DecisionSlots {
     }
 
     fn by_reports(&self, request: &Checked) -> bool {
-        self.reads.store.deciding(|world| {
-            let engine = world.spec().engine();
-            let model = request.model();
-            match request.phase() {
-                Phase::Prefill => {
-                    engine.refuses_by_reports(model, Phase::Prefill)
-                        || engine.refuses_by_reports(model, Phase::Decode)
-                        || (request.carries_items()
-                            && engine.refuses_by_reports(model, Phase::Encode))
-                }
-                phase => engine.refuses_by_reports(model, phase),
-            }
-        })
+        self.reads
+            .store
+            .deciding(|world| by_reports_in(world, request))
     }
 
     pub(crate) fn now(&self) -> Instant {
@@ -638,6 +675,82 @@ impl DecisionSlots {
 
     pub(crate) fn counts(&self) -> &Arc<DecideStats> {
         &self.reads.counts
+    }
+
+    #[inline]
+    pub(crate) fn has_plugins(&self) -> bool {
+        self.reads
+            .store
+            .deciding(|world| world.spec().has_plugins())
+    }
+
+    pub(crate) fn try_decide_inline(
+        &self,
+        request: Box<Checked>,
+        gateway: GatewayId,
+        received: Instant,
+    ) -> Result<wire::Decided, Box<Checked>> {
+        if request.decode_of().is_some() || request.again() {
+            return Err(request);
+        }
+        self.reads.store.deciding(|world| {
+            if world.spec().has_plugins() || by_reports_in(world, &request) {
+                return Err(request);
+            }
+            let inline = self
+                .shared
+                .inline
+                .get_or_init(|| InlineState::of(&self.reads));
+            let mut slot_request = Some(request);
+            let answered = INLINE_SCRATCH.try_with(|cell| {
+                let mut scratch = cell.try_borrow_mut().ok()?;
+                let request = slot_request.take()?;
+                if scratch.controller_id != inline.id {
+                    let next = self.shared.next_inline.fetch_add(1, Ordering::Relaxed);
+                    *scratch = InlineScratch {
+                        controller_id: inline.id,
+                        part: next % inline.parts.len(),
+                        ..InlineScratch::default()
+                    };
+                }
+                let scratch = &mut *scratch;
+                let slot = self.shard_of(gateway, request.id());
+                let _acting = u8::try_from(slot)
+                    .ok()
+                    .map(|n| DecisionSlot::new(n).enter());
+                let mut part_state = inline.parts[scratch.part].0.lock();
+                let (loads, block_sizes) = &mut *part_state;
+                let mut run = DecideRun {
+                    reads: &self.reads,
+                    shared: &self.shared,
+                    frames: &mut scratch.frames,
+                    loads: loads.newest(),
+                    block_sizes,
+                    sample_count: &mut scratch.sample_count,
+                    faulted: &mut scratch.faulted,
+                    caught: false,
+                    slot,
+                    part: scratch.part,
+                    working: None,
+                };
+                let (answer, marked) = run.answer(request, gateway, received, Some(world));
+                if let Some(term) = marked {
+                    Deciding::leave_at(&self.shared, term);
+                }
+                Some(answer)
+            });
+            match answered {
+                Ok(Some(answer)) => Ok(answer),
+                _ => slot_request.map_or_else(
+                    || {
+                        Ok(wire::Decided::Frame(
+                            self.reads.busy(Vec::new(), Reason::Unspecified),
+                        ))
+                    },
+                    Err,
+                ),
+            }
+        })
     }
 
     /// A decode call goes to its lease's file, a report-sensitive stage to its model's decider,
@@ -660,6 +773,19 @@ impl DecisionSlots {
             Err(TrySendError::Full(job)) => Some((Refused::Full, job)),
             Err(TrySendError::Disconnected(job)) => Some((Refused::Gone, job)),
         }
+    }
+}
+
+fn by_reports_in(world: &StoreSnapshot, request: &Checked) -> bool {
+    let engine = world.spec().engine();
+    let model = request.model();
+    match request.phase() {
+        Phase::Prefill => {
+            engine.refuses_by_reports(model, Phase::Prefill)
+                || engine.refuses_by_reports(model, Phase::Decode)
+                || (request.carries_items() && engine.refuses_by_reports(model, Phase::Encode))
+        }
+        phase => engine.refuses_by_reports(model, phase),
     }
 }
 
@@ -722,7 +848,7 @@ impl Deciding {
                 self.unsent(gateway, refused.into_inner());
             }
             if let Some(term) = self.marked.take() {
-                self.leave_at(term);
+                Self::leave_at(&self.shared, term);
             }
         }
         self.rest();
@@ -797,10 +923,10 @@ impl Deciding {
     }
 
     #[cold]
-    fn leave_at(&self, term: u64) {
+    fn leave_at(shared: &Shared, term: u64) {
         // A read first: past the mark every answer comes here until the hand-over lands, and a
         // write each time would pass the cache line between deciders.
-        let mark = &self.shared.mark;
+        let mark = &shared.mark;
         if mark.said.load(Ordering::Relaxed) >= term
             || mark.said.fetch_max(term, Ordering::Relaxed) >= term
         {
@@ -833,11 +959,55 @@ impl Deciding {
         gateway: GatewayId,
         received: Instant,
     ) -> wire::Decided {
+        let mut run = DecideRun {
+            reads: &self.reads,
+            shared: &self.shared,
+            frames: &mut self.frames,
+            loads: self.loads.newest(),
+            block_sizes: &mut self.block_sizes,
+            sample_count: &mut self.sample_count,
+            faulted: &mut self.faulted,
+            caught: mem::take(&mut self.caught),
+            slot: self.index,
+            part: self.index,
+            working: self.working.as_ref(),
+        };
+        let (answer, marked) = run.answer(request, gateway, received, None);
+        if marked.is_some() {
+            self.marked = marked;
+        }
+        answer
+    }
+}
+
+struct DecideRun<'a> {
+    reads: &'a Reads,
+    shared: &'a Shared,
+    frames: &'a mut FrameBuffers,
+    loads: &'a Arc<LoadSnapshot>,
+    block_sizes: &'a mut FrameBlockSizes,
+    sample_count: &'a mut SampleCount,
+    faulted: &'a mut bool,
+    caught: bool,
+    slot: usize,
+    part: usize,
+    working: Option<&'a AtWork>,
+}
+
+impl DecideRun<'_> {
+    fn answer(
+        &mut self,
+        request: Box<Checked>,
+        gateway: GatewayId,
+        received: Instant,
+        world: Option<&StoreSnapshot>,
+    ) -> (wire::Decided, Option<u64>) {
         let mut last_read = received;
+        let mut marked = None;
         // `AssertUnwindSafe` holds: a decision writes no fence, its store writes are whole or not
         // at all under a lock no panic poisons, and the engine closes an open scope as it unwinds.
         let decided = catch_unwind(AssertUnwindSafe(|| {
-            self.decide(&request, gateway, received, &mut last_read)
+            self.decide(&request, gateway, received, &mut last_read, world)
         }));
         // Taken behind every frame, so the next frame finds none; for a `Busy` or a panic it ends
         // here.
@@ -851,7 +1021,7 @@ impl Deciding {
                     overlap = pick.overlap();
                 }
                 if lease.is_some_and(|leased| past_mark(leased.lease.id) && leased.minted()) {
-                    self.marked = Some(term);
+                    marked = Some(term);
                 }
                 let minted = wire::minted(&decision, request.ticket());
                 let (id, encode) = if request.carries_items() {
@@ -881,29 +1051,29 @@ impl Deciding {
                 release(payload);
                 // The next decision reads nothing of this one: the lists and places stay where the
                 // fault found them, and are dropped whole.
-                self.frames = FrameBuffers::default();
+                *self.frames = FrameBuffers::default();
                 self.fault_said();
                 wire::Decided::Frame(self.reads.busy(request.into_id(), Reason::Unspecified))
             }
         };
-        self.faulted = faulted;
+        *self.faulted = faulted;
         let outcome = match &answer {
             wire::Decided::Decision { .. } => 0,
             wire::Decided::Frame(_) => 1,
         };
         let took = last_read.saturating_duration_since(received);
-        let part = self.reads.counts.part(self.index);
+        let part = self.reads.counts.part(self.part);
         part.answer_times[outcome].record(took);
         if overlap.of != 0 && overlap.source != OverlapSource::Map {
             part.match_ratios.record(overlap.blocks, overlap.of);
         }
-        answer
+        (answer, marked)
     }
 
     fn fault_said(&self) {
         self.reads.counts.record_fault();
         filing::faulted();
-        if !self.faulted {
+        if !*self.faulted {
             error!(
                 decider = thread::current().name().unwrap_or_default(),
                 "a decision panicked: its request is answered Busy with no reason, and so is each one that panics after it until one does not"
@@ -966,6 +1136,7 @@ impl Deciding {
         gateway: GatewayId,
         received: Instant,
         last_read: &mut Instant,
+        world: Option<&StoreSnapshot>,
     ) -> Answered {
         let Reads {
             store,
@@ -983,7 +1154,7 @@ impl Deciding {
         let judged = self.judged(request, gateway, received, now);
         // Applied whatever was judged, before the counts are read, so a hand at a full ring waits
         // only for this decider's first request that finds the turn free.
-        if let Some(at_work) = &self.working {
+        if let Some(at_work) = self.working {
             at_work.apply();
         }
         let (term, taken) = judged?;
@@ -999,10 +1170,11 @@ impl Deciding {
                 return Err(Reason::Unspecified);
             }
         };
-        let taken = taken.placed(self.working.as_ref());
-        let (frames, own) = (&mut self.frames, counts.part(self.index));
+        let taken = taken.placed(self.working);
+        let (frames, own) = (&mut *self.frames, counts.part(self.part));
         let caught = &mut self.caught;
-        let loads = self.loads.newest();
+        let loads = self.loads;
+        let working = self.working.is_some();
         let mut order = |world: &StoreSnapshot| {
             // The lease is filed and the stages notified before the read that lets the answer
             // leave, so that read judges both.
@@ -1093,13 +1265,21 @@ impl Deciding {
             };
             if let Ok(Some(lease)) = filed {
                 let gateway = taken.gateway;
+                let hand = (!working).then(|| Hand::new(gateway));
                 match beside {
-                    FiledBeside::Alone | FiledBeside::Decode(_) => {
-                        store.give_up(world, gateway, lease.id, ended);
-                    }
-                    FiledBeside::Issue(issue) => {
-                        store.unissue_decode(gateway, lease.id, issue, ended);
-                    }
+                    FiledBeside::Alone | FiledBeside::Decode(_) => match &hand {
+                        Some(h) => store.hand(h, lease.id, Said::Released(None, ended)),
+                        None => store.give_up(world, gateway, lease.id, ended),
+                    },
+                    FiledBeside::Issue(issue) => match &hand {
+                        Some(h) => store.hand_taken_back(h, lease.id, issue, ended),
+                        None => {
+                            store.unissue_decode(gateway, lease.id, issue, ended);
+                        }
+                    },
+                }
+                if let Some(hand) = hand {
+                    store.hand_back(hand);
                 }
             }
             // The gateway never hears the number of a ticket minted here.
@@ -1108,11 +1288,11 @@ impl Deciding {
             }
             Err(busy)
         };
-        let answered = store.deciding(|world| {
+        let mut run_world = |world: &StoreSnapshot| {
             if world.samples_decisions() {
                 self.shared.sampled(
-                    (self.index, store.decision_slots()),
-                    &mut self.sample_count,
+                    (self.slot, store.decision_slots()),
+                    self.sample_count,
                     world.spec().engine(),
                     &taken,
                     || order(world),
@@ -1120,7 +1300,11 @@ impl Deciding {
             } else {
                 order(world)
             }
-        })?;
+        };
+        let answered = match world {
+            Some(world) => run_world(world),
+            None => store.deciding(run_world),
+        }?;
         let stated = request.token_block_size();
         if stated != 0 {
             let (first, second) = self.frames.index_models(request.model());
