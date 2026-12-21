@@ -140,6 +140,7 @@ pub trait RequestMaker {
     fn loads(&self) -> Option<&Arc<LoadSnapshot>>;    // a request's snapshot of the host's own; without one the engine reads its own
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>>; // the prompt's entry in the host's token tree or placement map, where the host lends one
     fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>>; // the prompt's prefill-side token tree entry and prefill predictor override when it differs from `token_key`
+    fn event_seed(&self) -> u64;                      // the token-block event seed used to hash `prefill_token_key` in the prefill predictor (`HashSeeds::PLAIN.event` by default)
     fn text_key(&self) -> Option<TextKey<'_>>;        // the entry of a prompt the host holds as text in its string tree, where the host lends one
     fn sends_to(&self, target: &Target) -> bool;      // whether its caller sends to this target of a pick: the prompt is stored for the first such
     fn sends_to_encoder(&self, position: u32) -> bool; // whether its caller sends to this encoder of an encode request's pick: the prompt is stored for no target behind one it does not

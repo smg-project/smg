@@ -33,7 +33,7 @@ use crate::{
         decision_engine::{DecideOutcome, RequestMaker, TextKey, TokenKey},
         framework::{undecided, NamedBy},
         lease_events,
-        prompt_hashes::PromptHashes,
+        prompt_hashes::{HashSeeds, PromptHashes},
         selection::{
             state_holders_slow, state_miss_or_slow, state_tree_slow, NamedDepth, TableMeta,
         },
@@ -1836,7 +1836,8 @@ impl Table {
         {
             return None;
         }
-        keys.prefill_token_key(facts.block_size_or(self.block).max(1) as usize)
+        let key = keys.prefill_token_key(facts.block_size_or(self.block).max(1) as usize)?;
+        Some((key, keys.event_seed()))
     }
 
     #[cold]
@@ -1845,18 +1846,23 @@ impl Table {
         &self,
         (key, seed): &(TokenKey<'_>, u64),
         facts: &RequestFacts<'_>,
-    ) -> Option<Vec<u64>> {
-        let tokens = (key.page_tokens == 0).then(|| key.tokens.get(key.marker..))??;
+    ) -> Vec<u64> {
+        let tokens = (key.page_tokens == 0).then(|| key.tokens.get(key.marker..));
+        let Some(Some(tokens)) = tokens else {
+            return Vec::new();
+        };
         let block = facts.block_size_or(self.block) as usize;
-        let limit = facts.block_hashes.len().saturating_mul(block);
-        let end = tokens.len().min(limit);
+        let end = tokens
+            .len()
+            .min(facts.block_hashes.len().saturating_mul(block));
         let chunk = block.min(end);
-        (chunk != 0).then(|| {
-            tokens[..end]
-                .chunks_exact(chunk)
-                .map(|p| content_hash_with_seed(p, *seed).0)
-                .collect()
-        })
+        if chunk == 0 {
+            return Vec::new();
+        }
+        tokens[..end]
+            .chunks_exact(chunk)
+            .map(|p| content_hash_with_seed(p, *seed).0)
+            .collect()
     }
 
     fn column_tree(&self) -> Option<&TokenTree> {
@@ -1917,6 +1923,9 @@ impl Table {
                     entry.overlap_blocks = blocks;
                 }
             }
+        }
+        if pred.is_some_and(<[u64]>::is_empty) {
+            return None;
         }
         let speaks = self.recorded(facts.hash_kind, reader, None);
         let record = self.record.as_deref().filter(|_| speaks)?;
@@ -2674,9 +2683,13 @@ pub(super) struct SideList<'a> {
 pub(super) trait SideKeys<'p>: Sized {
     fn token_key(self, page: usize) -> Option<TokenKey<'p>>;
 
-    fn prefill_token_key(&self, page: usize) -> Option<(TokenKey<'p>, u64)> {
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'p>> {
         let _ = page;
         None
+    }
+
+    fn event_seed(&self) -> u64 {
+        HashSeeds::PLAIN.event
     }
 }
 
@@ -2687,7 +2700,7 @@ impl<'p, F: FnOnce(usize) -> Option<TokenKey<'p>>> SideKeys<'p> for F {
     }
 }
 
-pub(super) struct MakerKeys<'m, M: RequestMaker + ?Sized>(pub(super) &'m M, pub(super) u64);
+pub(super) struct MakerKeys<'m, M: RequestMaker + ?Sized>(pub(super) &'m M);
 
 impl<'m, M: RequestMaker + ?Sized> SideKeys<'m> for MakerKeys<'m, M> {
     #[inline(always)]
@@ -2696,8 +2709,13 @@ impl<'m, M: RequestMaker + ?Sized> SideKeys<'m> for MakerKeys<'m, M> {
     }
 
     #[inline(always)]
-    fn prefill_token_key(&self, page: usize) -> Option<(TokenKey<'m>, u64)> {
-        Some((self.0.prefill_token_key(page)?, self.1))
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'m>> {
+        self.0.prefill_token_key(page)
+    }
+
+    #[inline(always)]
+    fn event_seed(&self) -> u64 {
+        self.0.event_seed()
     }
 }
 
@@ -2792,7 +2810,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
     let mut in_tables = |prefill_table: Option<&Table>, decode_table: Option<&Table>| {
         let prefill_own = prefill_table.and_then(|table| {
             let sent = table.side_tree()?;
-            let (key, _) = entry.ask.as_ref()?.prefill_token_key(sent.page_size())?;
+            let key = entry.ask.as_ref()?.prefill_token_key(sent.page_size())?;
             Some(((table, sent), key))
         });
         let prefill_shared = if prefill_own.is_none() {
@@ -2822,7 +2840,7 @@ pub(super) fn decide_in_trees<'a, 'p, 'h, S>(
         };
         let prefill_hashes = prefill_unwalked
             .zip(prefill_key.as_ref())
-            .and_then(|(table, key)| table.prefill_hashes(key, listed));
+            .map(|(table, key)| table.prefill_hashes(key, listed));
         let prefill_pred = prefill_hashes.as_deref();
         let fill = |table: Option<&Table>, list: Option<SideList<'_>>, col: &mut Column, pred| {
             let (rows, table) = (list?.workers.len(), table?);
@@ -2951,7 +2969,7 @@ pub(super) fn decide_by_columns<'a, 'p, S>(
                 let table = t?;
                 prefill_hashes = table
                     .prefill_key(facts, &token_key)
-                    .and_then(|key| table.prefill_hashes(&key, facts));
+                    .map(|key| table.prefill_hashes(&key, facts));
                 let pred = prefill_hashes.as_deref();
                 with_buffers(|b| {
                     table.fill(facts, pred, true, b, prefill_column, list.workers.len())
