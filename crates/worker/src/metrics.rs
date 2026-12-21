@@ -400,20 +400,18 @@ pub mod handles {
             assert_eq!(used, [70, 70, 71, 70, 71]);
         }
 
-        /// Ids of 0 to 40 bytes take every branch of the one-model compare, and each misses an id
-        /// one byte longer or one byte changed. Run: `cargo test -p smg-worker one_model_lookup`.
+        /// Run `cargo test -p smg-worker --features metrics --lib one_model_lookup`.
         #[test]
-        fn one_model_lookup_misses_an_id_one_byte_off_or_one_byte_longer() {
+        fn one_model_lookup_requires_equal_length_and_matching_bytes() {
+            // These lengths cover every branch. A longer id can match both chunks.
             for len in 0..=40 {
                 let id: Vec<u8> = (0..len).map(|i| b"abcdefghij"[i % 10]).collect();
                 let id = String::from_utf8(id).expect("ascii");
                 let map = HashMap::from([(Arc::<str>::from(id.as_str()), len)]);
                 assert_eq!(find_model_handle(&map, &id), Some(&len), "{len} bytes");
-                assert_eq!(
-                    find_model_handle(&map, &format!("{id}a")),
-                    None,
-                    "{len} + 1"
-                );
+                for longer in [format!("{id}a"), format!("{id}a{id}")] {
+                    assert_eq!(find_model_handle(&map, &longer), None, "{id} vs {longer}");
+                }
                 for at in 0..len {
                     let mut off = id.clone().into_bytes();
                     off[at] = b'_';
