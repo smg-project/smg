@@ -5,7 +5,7 @@ use axum::{http::StatusCode, response::IntoResponse};
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
-    identity::basic::{RuntimeType, WorkerType},
+    identity::basic::{RuntimeType, Worker, WorkerType},
 };
 
 use super::*;
@@ -1921,4 +1921,531 @@ async fn a_thread_turn_sends_its_lineage_key_under_the_first_configured_name() {
         "a client header under the second name wins: nothing is added under the first"
     );
     assert_eq!(placed(&seen).as_deref(), Some("mine"));
+}
+
+#[tokio::test]
+async fn the_info_routes_skip_regular_http_when_only_external_workers_are_healthy() {
+    let gateway = info_gateway();
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    gateway
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("https://api.openai.com")
+                .connection_mode(ConnectionMode::Http)
+                .worker_type(WorkerType::Regular)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("gpt-4o"))
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .expect("register external worker");
+    register_worker_in(
+        &gateway,
+        "http://prefill:8000",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        WorkerStatus::Ready,
+    );
+
+    let empty = || Request::new(Body::empty());
+    let pd = (StatusCode::OK, "pd".to_string());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            pd,
+            "server info with external regular + healthy prefill, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            pd,
+            "model info with external regular + healthy prefill, call {call}"
+        );
+    }
+
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://local:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    gateway
+        .worker_registry
+        .register(Arc::clone(&local))
+        .expect("register local worker");
+    local.set_status(WorkerStatus::NotReady);
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            pd,
+            "server info after local regular flips NotReady, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            pd,
+            "model info after local regular flips NotReady, call {call}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_info_routes_skip_provider_marked_prefill_workers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{http::header::AUTHORIZATION, routing::get, Router as AxumRouter};
+    use openai_protocol::worker::WorkerSpec;
+    use tokio::net::TcpListener;
+
+    use crate::{config::RouterConfig, routers::http::pd_router::PDRouter};
+
+    let make_prefill = |url: &str, provider: Option<ProviderType>| {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = ConnectionMode::Http;
+        spec.worker_type = WorkerType::Prefill;
+        spec.runtime_type = RuntimeType::Sglang;
+        spec.provider = provider;
+        Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .model(ModelCard::new("m"))
+                .status(WorkerStatus::Ready)
+                .build(),
+        )
+    };
+
+    let gateway = info_gateway();
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    gateway
+        .worker_registry
+        .register(make_prefill(
+            "http://provider-prefill:8000",
+            Some(ProviderType::OpenAI),
+        ))
+        .expect("register provider-marked prefill");
+    register_worker_in(
+        &gateway,
+        "http://local-regular:8000",
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        WorkerStatus::Ready,
+    );
+
+    let empty = || Request::new(Body::empty());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            http_answer(),
+            "server info must ignore provider-marked prefill, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            http_answer(),
+            "model info must ignore provider-marked prefill, call {call}"
+        );
+    }
+
+    let provider_hits = Arc::new(AtomicUsize::new(0));
+    let count_provider = |hits: Arc<AtomicUsize>| {
+        get(move || {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "provider")
+            }
+        })
+    };
+    let app = AxumRouter::new()
+        .route(
+            "/provider/get_server_info",
+            count_provider(Arc::clone(&provider_hits)),
+        )
+        .route(
+            "/provider/get_model_info",
+            count_provider(Arc::clone(&provider_hits)),
+        )
+        .route(
+            "/local/get_server_info",
+            get(|| async { (StatusCode::OK, "local-prefill") }),
+        )
+        .route(
+            "/local/get_model_info",
+            get(|| async { (StatusCode::OK, "local-prefill") }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owned loopback stub aborted at test end"
+    )]
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let ctx = Arc::new(
+        AppContext::from_config(RouterConfig::default(), 60, None, None)
+            .await
+            .expect("app context"),
+    );
+    let pd = PDRouter::new(&ctx).await.expect("pd router");
+    ctx.worker_registry
+        .register(make_prefill(
+            &format!("http://{addr}/provider"),
+            Some(ProviderType::OpenAI),
+        ))
+        .expect("register provider prefill");
+
+    let req_with_auth = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .header(AUTHORIZATION, "Bearer caller-secret")
+            .body(Body::empty())
+            .expect("request")
+    };
+    assert_eq!(
+        pd.get_server_info(req_with_auth("/get_server_info"))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        pd.get_model_info(req_with_auth("/get_model_info"))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(provider_hits.load(Ordering::SeqCst), 0);
+
+    ctx.worker_registry
+        .register(make_prefill(&format!("http://{addr}/local"), None))
+        .expect("register local prefill");
+    assert_eq!(
+        answered_by(pd.get_server_info(req_with_auth("/get_server_info")).await).await,
+        (StatusCode::OK, "local-prefill".to_string())
+    );
+    assert_eq!(
+        answered_by(pd.get_model_info(req_with_auth("/get_model_info")).await).await,
+        (StatusCode::OK, "local-prefill".to_string())
+    );
+    assert_eq!(provider_hits.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn the_info_routes_track_custom_worker_readiness_transitions() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let gateway = info_gateway();
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    let raw_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://custom-prefill:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let custom_prefill = without_runtime_state(raw_prefill);
+    let prefill_id = gateway
+        .worker_registry
+        .register(Arc::clone(&custom_prefill))
+        .expect("register custom prefill");
+    register_worker_in(
+        &gateway,
+        "http://local-regular:8000",
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        WorkerStatus::Ready,
+    );
+
+    assert_eq!(
+        gateway
+            .worker_registry
+            .transition_status(&prefill_id, WorkerStatus::NotReady),
+        Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+    );
+
+    let empty = || Request::new(Body::empty());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            http_answer(),
+            "server info after custom prefill becomes NotReady, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            http_answer(),
+            "model info after custom prefill becomes NotReady, call {call}"
+        );
+    }
+
+    let raw_regular: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://custom-regular:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::NotReady)
+            .build(),
+    );
+    let custom_regular = without_runtime_state(raw_regular);
+    let gw_pd = info_gateway();
+    gw_pd.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    let reg_id = gw_pd
+        .worker_registry
+        .register(Arc::clone(&custom_regular))
+        .expect("register custom regular");
+    let raw_p2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://custom-prefill-2:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    gw_pd
+        .worker_registry
+        .register(without_runtime_state(raw_p2))
+        .expect("register ready custom prefill");
+    assert_eq!(
+        gw_pd
+            .worker_registry
+            .transition_status(&reg_id, WorkerStatus::Ready),
+        Some((WorkerStatus::NotReady, WorkerStatus::Ready))
+    );
+    assert_eq!(
+        gw_pd
+            .worker_registry
+            .transition_status(&reg_id, WorkerStatus::NotReady),
+        Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+    );
+    let pd = (StatusCode::OK, "pd".to_string());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gw_pd.get_server_info(empty()).await).await,
+            pd,
+            "server info after custom regular flips Ready->NotReady, call {call}"
+        );
+        assert_eq!(
+            answered_by(gw_pd.get_model_info(empty()).await).await,
+            pd,
+            "model info after custom regular flips Ready->NotReady, call {call}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_info_routes_count_a_wrapper_that_forwards_as_any() {
+    use std::any::Any;
+
+    use async_trait::async_trait;
+    use smg_worker::{
+        connection::engine::EngineConnection,
+        health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+        identity::{basic::BasicWorker, error::WorkerResult, metadata::WorkerMetadata},
+    };
+
+    #[derive(Debug)]
+    struct ForwardingAsAnyWorker(BasicWorker);
+
+    #[async_trait]
+    impl Worker for ForwardingAsAnyWorker {
+        fn as_any(&self) -> &dyn Any {
+            self.0.as_any()
+        }
+        fn url(&self) -> &str {
+            self.0.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.0.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.0.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.0.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.0.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.0.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.0.load()
+        }
+        fn increment_load(&self) {
+            self.0.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.0.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.0.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.0.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.0.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.0.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.0.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.0.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.0.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.0.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.0.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.0.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.0.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.0.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.0.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.0.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.0.engine_connection().await
+        }
+    }
+
+    let gateway = info_gateway();
+    let wrapped: Arc<dyn Worker> = Arc::new(ForwardingAsAnyWorker(
+        BasicWorkerBuilder::new("http://wrapped-regular:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Regular)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    ));
+    let wrapped_id = gateway
+        .worker_registry
+        .register(wrapped)
+        .expect("register forwarding wrapper");
+    register_worker_in(
+        &gateway,
+        "grpc://grpc-regular:9000",
+        ConnectionMode::Grpc,
+        WorkerType::Regular,
+        WorkerStatus::Ready,
+    );
+
+    let empty = || Request::new(Body::empty());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            http_answer(),
+            "server info must count forwarding wrapper over gRPC regular, call {call}"
+        );
+        assert_eq!(
+            answered_by(gateway.get_model_info(empty()).await).await,
+            http_answer(),
+            "model info must count forwarding wrapper over gRPC regular, call {call}"
+        );
+    }
+
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    register_worker_in(
+        &gateway,
+        "http://pd-prefill:8000",
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        WorkerStatus::Ready,
+    );
+    gateway
+        .worker_registry
+        .transition_status(&wrapped_id, WorkerStatus::NotReady);
+    let pd = (StatusCode::OK, "pd".to_string());
+    for call in 0..20 {
+        assert_eq!(
+            answered_by(gateway.get_server_info(empty()).await).await,
+            pd,
+            "server info after forwarding wrapper flips NotReady, call {call}"
+        );
+    }
+}
+
+#[test]
+fn the_info_draw_ignores_unpublished_custom_prefill_inside_membership_batch() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let gateway = info_gateway();
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(PdInfoRouter));
+    register_worker_in(
+        &gateway,
+        "http://published-regular:8000",
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        WorkerStatus::Ready,
+    );
+
+    let raw_prefill: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://batched-custom-prefill:8000")
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(WorkerType::Prefill)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let custom_prefill = without_runtime_state(raw_prefill);
+
+    gateway.worker_registry.batch_membership(2, || {
+        gateway
+            .worker_registry
+            .register(Arc::clone(&custom_prefill))
+            .expect("register custom prefill inside batch");
+        assert!(
+            gateway
+                .worker_registry
+                .global_generation()
+                .routing()
+                .self_hosted_http_prefill()
+                .is_empty(),
+            "fleet generation stays unpublished inside batch"
+        );
+        for call in 0..40 {
+            let picked = gateway
+                .select_router_for_fleet_info()
+                .expect("info router picked");
+            assert_eq!(
+                picked.router_type(),
+                "http",
+                "unpublished custom prefill must not receive info draw weight inside batch, call {call}"
+            );
+        }
+    });
+
+    assert_eq!(
+        gateway
+            .worker_registry
+            .global_generation()
+            .routing()
+            .self_hosted_http_prefill()
+            .len(),
+        1
+    );
 }

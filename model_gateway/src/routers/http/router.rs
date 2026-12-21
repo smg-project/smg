@@ -324,11 +324,11 @@ impl Router {
         // Only HTTP-transport workers are eligible: a gRPC or ZMQ worker's URL cannot serve the
         // plain GET.
         self.worker_registry
-            .get_routing_pool(UNKNOWN_MODEL_ID, RoutingPool::HttpRegular)
+            .global_generation()
+            .routing()
+            .self_hosted_http_regular(scope.map(InferencePoolScope::key))
             .iter()
-            .find(|worker| {
-                worker.is_healthy() && scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
-            })
+            .find(|worker| worker.is_healthy())
             .cloned()
             .ok_or_else(|| match scope {
                 Some(pool) => pool_unavailable(format!(
@@ -1401,18 +1401,13 @@ impl Router {
         endpoint: &str,
         method: Method,
     ) -> Response {
-        // A background response lives in the memory of the HTTP worker that answered it, or of a PD
-        // pair's decode worker, so all of them are asked. The provider and PD routers have no
-        // cancel: this one asks their workers.
-        let workers: Vec<_> = {
-            let fleet = self.worker_registry.global_generation();
-            [RoutingPool::HttpRegular, RoutingPool::HttpDecode]
-                .into_iter()
-                .flat_map(|family| fleet.pool(family).iter())
-                .filter(|worker| scope.is_none_or(|pool| pool.accepts(worker.as_ref())))
-                .cloned()
-                .collect()
-        };
+        // Drop the generation before awaiting; snapshot holds self-hosted HTTP regular and decode.
+        let workers = Arc::clone(
+            self.worker_registry
+                .global_generation()
+                .routing()
+                .self_hosted_http_cancel(scope.map(InferencePoolScope::key)),
+        );
         if workers.is_empty() {
             return match scope {
                 Some(pool) => {
@@ -1436,7 +1431,8 @@ impl Router {
 
         let route = format!("/{endpoint}");
         let futures: Vec<_> = workers
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|worker| {
                 let outbound = self
                     .outbound_for(worker.as_ref(), &route, scope)
@@ -1485,6 +1481,7 @@ impl Router {
                 }
             })
             .collect();
+        drop(workers);
 
         let mut stream = stream::iter(futures).buffer_unordered(32);
         let mut last_response: Option<Response> = None;
@@ -4018,6 +4015,10 @@ pub(super) mod body_sizes;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/callers.rs"]
 mod callers;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/cancel_response.rs"]
+mod cancel_response;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/counted_at_send.rs"]

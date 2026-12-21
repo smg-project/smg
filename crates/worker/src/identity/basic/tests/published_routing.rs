@@ -1687,3 +1687,58 @@ fn deferred_attach_across_unlock_and_drain_race_windows_never_strands() {
         1
     );
 }
+
+#[test]
+fn deferred_attachment_reconciles_healthy_count_in_both_directions() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    const HOOK_BEFORE_SET_PENDING_FLAG: u8 = 14;
+    const HOOK_WAIT: Duration = Duration::from_secs(5);
+
+    for (initial, flipped, expected_settled, after_second_flip) in [
+        (WorkerStatus::Ready, WorkerStatus::NotReady, 0usize, 1usize),
+        (WorkerStatus::NotReady, WorkerStatus::Ready, 1usize, 0usize),
+    ] {
+        let w = test_worker("http://deferred-reconcile:8000");
+        w.set_status(initial);
+        let rt = w.runtime_state().expect("basic worker runtime");
+        let guard = rt.lock_routing_summaries_for_test();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let release = Arc::new(Signal::default());
+
+        let summary = thread::scope(|scope| {
+            let _release_drop = FireOnDrop(Arc::clone(&release));
+            let rt_p = Arc::clone(&rt);
+            let release_p = Arc::clone(&release);
+            let producer = scope.spawn(move || {
+                let _hook = set_hook(move |point| {
+                    if point == HOOK_BEFORE_SET_PENDING_FLAG {
+                        let _ = entered_tx.send(());
+                        release_p.wait();
+                    }
+                });
+                PoolRoutingSummary::from_runtimes(&[rt_p])
+            });
+            entered_rx
+                .recv_timeout(HOOK_WAIT)
+                .expect("hook 14 must fire after observing initial readiness");
+            drop(guard);
+            w.set_status(flipped);
+            release.fire();
+            producer.join().expect("producer finished")
+        });
+
+        assert!(summary.try_snapshot().is_some());
+        assert_eq!(
+            summary.healthy_count(),
+            expected_settled,
+            "deferred attach must reconcile {initial:?} -> {flipped:?}"
+        );
+        w.set_status(initial);
+        assert_eq!(
+            summary.healthy_count(),
+            after_second_flip,
+            "subsequent flip back to {initial:?} must stay exact"
+        );
+    }
+}

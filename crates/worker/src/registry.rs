@@ -204,6 +204,11 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
 
     /// The generation's members, as [`Self::of`] took them.
     fn members(&self) -> &Arc<[Arc<dyn Worker>]>;
+
+    /// Routing projection for this generation when one is attached; `None` for test-only stubs.
+    fn routing_snapshot(&self) -> Option<&RoutingSnapshot> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -402,6 +407,9 @@ pub struct WorkerRegistry<G> {
     /// Per-scope external readiness epochs with an in-flight writer count in the low 20 bits.
     external_readiness_generation: Box<[AtomicU64; READINESS_SLOTS]>,
 
+    /// Serializes non-`BasicWorker` self-hosted HTTP status writes against fleet snapshot publish.
+    custom_status_lock: parking_lot::Mutex<()>,
+
     model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
 
     retry_overrides_allowing: AtomicUsize,
@@ -471,6 +479,7 @@ impl<G: Generation> WorkerRegistry<G> {
             overload_transitions: Arc::default(),
             overload_edges: Arc::new(AtomicU64::new(0)),
             external_readiness_generation: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            custom_status_lock: parking_lot::Mutex::new(()),
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
@@ -842,6 +851,20 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
                 ReadinessTransitionGuard(&self.external_readiness_generation, touched, len)
             });
+        if predecessor.is_none() {
+            if let Some(slot) = snapshot::custom_self_hosted_http_slot(worker) {
+                let _custom = self.custom_status_lock.lock();
+                let was_ready = worker.status() == WorkerStatus::Ready;
+                worker.set_status(new_status);
+                let now_ready = worker.status() == WorkerStatus::Ready;
+                if was_ready != now_ready {
+                    if let Some(routing) = self.global_routing_snapshot.load().routing_snapshot() {
+                        routing.adjust_custom_healthy(worker, slot, now_ready);
+                    }
+                }
+                return;
+            }
+        }
         worker.set_status(new_status);
     }
 
@@ -2740,13 +2763,16 @@ impl<G: Generation> WorkerRegistry<G> {
         if update.changed || update.cards_changed {
             return self.publish_global(update);
         }
-        let next = {
-            let current = self.global_routing_snapshot.load();
-            current
-                .again_fleet(|| self.active_aliases(&update))
-                .unwrap_or_else(|| current.again())
-        };
+        let current = self.global_routing_snapshot.load();
+        let _custom = current
+            .routing_snapshot()
+            .is_some_and(RoutingSnapshot::has_custom_self_hosted)
+            .then(|| self.custom_status_lock.lock());
+        let next = current
+            .again_fleet(|| self.active_aliases(&update))
+            .unwrap_or_else(|| current.again());
         let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        drop(_custom);
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;
@@ -2769,11 +2795,16 @@ impl<G: Generation> WorkerRegistry<G> {
         // Raised before the swap and lowered after, so a reader that loads the fleet and then
         // `model_count` is never told fewer models than the fleet shows.
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
+        let _custom = members
+            .iter()
+            .any(|w| snapshot::custom_self_hosted_http_slot(w.as_ref()).is_some())
+            .then(|| self.custom_status_lock.lock());
         let next = match G::of_fleet(&members, || self.active_aliases(&update)) {
             Some(generation) => generation,
             None => G::of(members),
         };
         let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        drop(_custom);
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(&mut update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);

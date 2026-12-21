@@ -376,14 +376,21 @@ impl ProviderType {
     /// Returns `None` for URLs that don't match known providers or can't be parsed.
     pub fn from_url(url: &str) -> Option<Self> {
         let host = url::Url::parse(url).ok()?.host_str()?.to_lowercase();
+        let host = host.trim_end_matches('.');
+        let matches = |d: &str| {
+            host == d
+                || host
+                    .strip_suffix(d)
+                    .is_some_and(|p| p.ends_with('.') && p.len() > 1 && !p.ends_with(".."))
+        };
 
-        if host.ends_with("openai.com") {
+        if matches("openai.com") {
             Some(Self::OpenAI)
-        } else if host.ends_with("x.ai") {
+        } else if matches("x.ai") {
             Some(Self::XAI)
-        } else if host.ends_with("anthropic.com") {
+        } else if matches("anthropic.com") {
             Some(Self::Anthropic)
-        } else if host.ends_with("googleapis.com") {
+        } else if matches("googleapis.com") {
             Some(Self::Gemini)
         } else {
             None
@@ -1055,6 +1062,15 @@ impl WorkerSpec {
             zmq_handshake_address: None,
             overload: OverloadUpdate::default(),
         }
+    }
+
+    /// An `external` runtime or an explicit `provider` always targets a provider; a known
+    /// provider URL does only while the runtime is unspecified.
+    pub fn is_external_provider(&self) -> bool {
+        self.runtime_type == RuntimeType::External
+            || self.provider.is_some()
+            || (self.runtime_type == RuntimeType::Unspecified
+                && ProviderType::from_url(&self.url).is_some())
     }
 
     /// Whether [`Self::url`] carries a rank: it is the spec's base
@@ -3860,5 +3876,68 @@ mod prefill_work_tests {
         assert_eq!(rank.estimated_running_prefill_tokens, Some(16000.));
         rank.rebase_prefill_work(base + Duration::from_secs(2), base + Duration::from_secs(8));
         assert_eq!(rank.estimated_running_prefill_tokens, Some(0.));
+    }
+}
+
+#[cfg(test)]
+mod provider_host_tests {
+    use super::*;
+
+    #[test]
+    fn provider_type_from_url_requires_exact_or_subdomain_host_match() {
+        for (url, expected) in [
+            ("http://worker.box.ai:8000", None),
+            ("https://box.ai", None),
+            ("https://api.minimax.ai", None),
+            ("https://myopenai.com", None),
+            ("https://notanthropic.com", None),
+            ("https://fakegoogleapis.com", None),
+            ("https://.x.ai", None),
+            ("https://..x.ai", None),
+            ("http://127.0.0.1:8000/api.x.ai", None),
+            ("https://api.x.ai", Some(ProviderType::XAI)),
+            ("https://x.ai", Some(ProviderType::XAI)),
+            ("https://api.x.ai.", Some(ProviderType::XAI)),
+            ("https://API.X.AI/v1", Some(ProviderType::XAI)),
+            ("https://api.openai.com/v1", Some(ProviderType::OpenAI)),
+            ("https://openai.com", Some(ProviderType::OpenAI)),
+            ("https://api.anthropic.com", Some(ProviderType::Anthropic)),
+            (
+                "https://generativelanguage.googleapis.com",
+                Some(ProviderType::Gemini),
+            ),
+        ] {
+            assert_eq!(ProviderType::from_url(url), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn worker_spec_is_external_provider_rules() {
+        let spec = |url: &str, runtime: RuntimeType, provider: Option<ProviderType>| {
+            let mut s = WorkerSpec::new(url);
+            s.runtime_type = runtime;
+            s.provider = provider;
+            s
+        };
+        assert!(!spec("http://worker.box.ai:8000", RuntimeType::Vllm, None).is_external_provider());
+        assert!(
+            !spec("http://worker.box.ai:8000", RuntimeType::Unspecified, None)
+                .is_external_provider()
+        );
+        assert!(!spec("https://api.x.ai", RuntimeType::Vllm, None).is_external_provider());
+        assert!(spec("https://api.x.ai", RuntimeType::Unspecified, None).is_external_provider());
+        assert!(spec("http://127.0.0.1:8000", RuntimeType::External, None).is_external_provider());
+        assert!(spec(
+            "http://127.0.0.1:8000",
+            RuntimeType::Unspecified,
+            Some(ProviderType::Anthropic)
+        )
+        .is_external_provider());
+        assert!(spec(
+            "http://127.0.0.1:8000",
+            RuntimeType::Sglang,
+            Some(ProviderType::OpenAI)
+        )
+        .is_external_provider());
     }
 }

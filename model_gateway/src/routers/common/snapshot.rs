@@ -307,6 +307,10 @@ impl Generation for ModelWorkerSnapshot {
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
         self.routing.members()
     }
+
+    fn routing_snapshot(&self) -> Option<&RoutingSnapshot> {
+        Some(self.routing())
+    }
 }
 
 /// The worker registry shared by the gateway and its load monitor.

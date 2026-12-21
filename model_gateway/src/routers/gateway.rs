@@ -523,26 +523,20 @@ impl Gateway {
         .or_else(|| self.select_router_for_request(Some(model_id)))
     }
 
-    /// HTTP routers proxy the info GET to a healthy worker of their pool and answer 503 without
-    /// one; gRPC routers answer not-implemented.
+    /// HTTP routers proxy the info GET to a healthy self-hosted worker of their pool and answer 503
+    /// without one; gRPC routers answer not-implemented.
     fn select_router_for_fleet_info(&self) -> Option<Arc<dyn RouterTrait>> {
         if !self.enable_igw {
             return self.select_router_for_request(None);
         }
         let snapshot = self.worker_registry.get_routing_snapshot(UNKNOWN_MODEL_ID);
-        let healthy = |pool| {
-            snapshot
-                .pool(pool)
-                .iter()
-                .filter(|worker| worker.is_healthy())
-                .count()
-        };
+        let routing = snapshot.routing();
         self.pick_router_by_weights(&[
             0,
             0,
-            healthy(RoutingPool::HttpPrefill),
+            routing.healthy_self_hosted_http_prefill(),
             0,
-            healthy(RoutingPool::HttpRegular),
+            routing.healthy_self_hosted_http_regular(),
         ])
         .or_else(|| self.select_router_for_request(None))
     }
