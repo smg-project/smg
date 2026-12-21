@@ -210,10 +210,10 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
     let ended = a_completed(sent[1].id.0, sent[1].booked);
     completed(store, &hand, &ended).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 1], "the try was lost to a first byte");
-    assert!(turns.take().is_empty(), "the end owes no turn");
-    pass(store);
     assert_eq!(counted_out(store), None, "its first byte went");
     assert_eq!(turns.take(), [ticket], "one worker has room again");
+    pass(store);
+    assert!(turns.take().is_empty());
 }
 
 #[test]
@@ -357,7 +357,145 @@ fn under_a_document_that_states_no_right_nobody_is_named() {
     completed(store, &hand, &ended_with_no_byte(&sent[1])).expect("the frame reads");
     assert_eq!(tries(store), [0, 0, 0]);
     assert_eq!(counted_out(store), None);
-    assert!(turns.take().is_empty(), "no turn at an unnamed lease's end");
-    pass(store);
     assert_eq!(turns.take(), [ticket], "one worker has room again");
+    pass(store);
+    assert!(turns.take().is_empty());
+}
+
+#[test]
+fn a_named_preemption_does_not_land_in_a_detached_list_after_lead_taken() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        task::{Context, Wake, Waker},
+        thread,
+        time::Duration,
+    };
+
+    // 1. Naming runs under Tickets::file so lead_taken/leave_all cannot clear the gateway list
+    //    between the lookup and Turned::name().
+    let bed = bed_of(crossed_at_two(true));
+    let hand = open(&bed.0, GATEWAY);
+    let session = session_of(&bed.0, GATEWAY);
+    let sent = two_sent(&bed, &hand);
+
+    let named_guard = session.lock_named();
+    let bed_seek = (Arc::clone(&bed.0), Arc::clone(&bed.1));
+    let seeker = thread::spawn(move || {
+        let _ = answered(&bed_seek, arrival(3, None), OTHER, false);
+    });
+
+    let evict_until = Instant::now() + Duration::from_secs(2);
+    let mut evicted = false;
+    while Instant::now() < evict_until {
+        if bed.0.with_snapshot(|world| {
+            let admitted = world.spec().engine().admitted().expect("admission is on");
+            sent.iter()
+                .any(|lease| admitted.out_was_put_out(lease.id.0))
+        }) {
+            evicted = true;
+            break;
+        }
+        thread::yield_now();
+    }
+    assert!(
+        evicted,
+        "seeker must evict a listed request before name_out"
+    );
+
+    let lock_until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < lock_until {
+        let locked = bed
+            .0
+            .with_snapshot(|world| world.front().tickets_file_is_locked());
+        if locked {
+            break;
+        }
+        thread::yield_now();
+    }
+
+    let (lead_tx, lead_rx) = mpsc::channel();
+    let store_lead = Arc::clone(&bed.0);
+    let leader = thread::spawn(move || {
+        store_lead.with_snapshot(|world| world.front().lead_taken(3 << LeaseId::MINTED_UNDER));
+        let _ = lead_tx.send(());
+    });
+    let lead_finished_under_named = lead_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+    drop(named_guard);
+    seeker.join().expect("seeker exits cleanly");
+    leader.join().expect("leader exits cleanly");
+
+    assert!(
+        session.take_named().is_empty(),
+        "lead_taken must not leave a stale named lease in the detached Turned"
+    );
+    assert!(
+        !lead_finished_under_named,
+        "lead_taken must wait for name_out to finish under Tickets::file"
+    );
+
+    // 2. A Turned::told() waker notified by name_out observes both Tickets::file and Turned::named
+    //    unlocked.
+    struct CheckUnlockedOnNamed {
+        store: Arc<MemoryStore>,
+        session: Arc<Turned>,
+        woke: AtomicBool,
+        file_unlocked: AtomicBool,
+        taken: Mutex<Vec<u64>>,
+    }
+
+    impl Wake for CheckUnlockedOnNamed {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woke.store(true, Ordering::SeqCst);
+            let unlocked = !self
+                .store
+                .with_snapshot(|world| world.front().tickets_file_is_locked());
+            self.file_unlocked.store(unlocked, Ordering::SeqCst);
+            *self.taken.lock() = self.session.take_named();
+        }
+    }
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        let bed = bed_of(crossed_at_two(true));
+        let hand = open(&bed.0, GATEWAY);
+        let session = session_of(&bed.0, GATEWAY);
+        let sent = two_sent(&bed, &hand);
+        let check = Arc::new(CheckUnlockedOnNamed {
+            store: Arc::clone(&bed.0),
+            session: Arc::clone(&session),
+            woke: AtomicBool::new(false),
+            file_unlocked: AtomicBool::new(false),
+            taken: Mutex::new(Vec::new()),
+        });
+        let waker = Waker::from(Arc::clone(&check));
+        let mut cx = Context::from_waker(&waker);
+        let mut told = pin!(session.told());
+        assert!(told.as_mut().poll(&mut cx).is_pending());
+
+        let _ = answered(&bed, arrival(3, None), OTHER, false);
+        assert!(check.woke.load(Ordering::SeqCst), "told waker ran");
+        assert!(
+            check.file_unlocked.load(Ordering::SeqCst),
+            "Tickets::file must be unlocked when name_out notifies Turned::told()"
+        );
+        assert_eq!(
+            *check.taken.lock(),
+            [sent[1].id.0],
+            "Turned::named must be unlocked when name_out notifies Turned::told()"
+        );
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("name_out notification must not deadlock on Tickets::file or Turned::named");
+    runner.join().expect("runner thread exits cleanly");
 }

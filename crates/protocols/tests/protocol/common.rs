@@ -1,0 +1,674 @@
+use openai_protocol::common::{CompletionTokensDetails, PromptTokenUsageInfo, Usage, UsageInfo};
+use serde::{de, ser, Deserialize, Serialize};
+
+fn expected_object(entries: &[(&str, String)]) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(k);
+        out.push_str("\":");
+        out.push_str(v);
+    }
+    out.push('}');
+    out
+}
+
+fn assert_wire_and_value_parity<T: Serialize>(
+    value: &T,
+    expected_json: &str,
+) -> serde_json::Result<()> {
+    let s = serde_json::to_string(value)?;
+    assert_eq!(s, expected_json);
+    assert_eq!(serde_json::to_vec(value)?, s.as_bytes());
+    let val = serde_json::to_value(value)?;
+    assert_eq!(serde_json::to_string(&val)?, s);
+    let pretty = serde_json::to_string_pretty(value)?;
+    let expected_pretty = serde_json::to_string_pretty(&val)?;
+    assert_eq!(pretty, expected_pretty);
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SerEvent {
+    StructStart(&'static str, usize),
+    Field(&'static str),
+    SkipField(&'static str),
+    Some,
+    U32(u32),
+    StructEnd,
+}
+
+#[derive(Debug)]
+struct EventError(String);
+
+impl std::fmt::Display for EventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EventError {}
+
+impl ser::Error for EventError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+impl de::Error for EventError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+fn unexpected_type<T>() -> Result<T, EventError> {
+    Err(EventError("unexpected serialized type".to_string()))
+}
+
+struct ExactLenSerializer<'a> {
+    events: &'a mut Vec<SerEvent>,
+}
+
+struct ExactLenStruct<'a> {
+    events: &'a mut Vec<SerEvent>,
+    expected: usize,
+    actual: usize,
+}
+
+impl ser::SerializeStruct for ExactLenStruct<'_> {
+    type Ok = ();
+    type Error = EventError;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        self.actual += 1;
+        self.events.push(SerEvent::Field(key));
+        value.serialize(ExactLenSerializer {
+            events: self.events,
+        })
+    }
+
+    fn skip_field(&mut self, key: &'static str) -> Result<(), Self::Error> {
+        self.events.push(SerEvent::SkipField(key));
+        Ok(())
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        assert_eq!(self.actual, self.expected, "SerializeStruct len mismatch");
+        self.events.push(SerEvent::StructEnd);
+        Ok(())
+    }
+}
+
+impl<'a> ser::Serializer for ExactLenSerializer<'a> {
+    type Ok = ();
+    type Error = EventError;
+    type SerializeSeq = ser::Impossible<(), EventError>;
+    type SerializeTuple = ser::Impossible<(), EventError>;
+    type SerializeTupleStruct = ser::Impossible<(), EventError>;
+    type SerializeTupleVariant = ser::Impossible<(), EventError>;
+    type SerializeMap = ser::Impossible<(), EventError>;
+    type SerializeStruct = ExactLenStruct<'a>;
+    type SerializeStructVariant = ser::Impossible<(), EventError>;
+
+    fn serialize_u32(self, v: u32) -> Result<(), Self::Error> {
+        self.events.push(SerEvent::U32(v));
+        Ok(())
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<(), Self::Error> {
+        self.events.push(SerEvent::Some);
+        v.serialize(self)
+    }
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        self.events.push(SerEvent::StructStart(name, len));
+        Ok(ExactLenStruct {
+            events: self.events,
+            expected: len,
+            actual: 0,
+        })
+    }
+
+    fn serialize_bool(self, _v: bool) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_i8(self, _v: i8) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_i16(self, _v: i16) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_i32(self, _v: i32) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_i64(self, _v: i64) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_u8(self, _v: u8) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_u16(self, _v: u16) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_u64(self, _v: u64) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_f32(self, _v: f32) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_f64(self, _v: f64) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_char(self, _v: char) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_str(self, _v: &str) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_bytes(self, _v: &[u8]) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+    ) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _value: &T,
+    ) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+        _value: &T,
+    ) -> Result<(), Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        unexpected_type()
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        unexpected_type()
+    }
+}
+
+fn record_events<T: Serialize>(value: &T) -> Result<Vec<SerEvent>, EventError> {
+    let mut events = Vec::new();
+    value.serialize(ExactLenSerializer {
+        events: &mut events,
+    })?;
+    Ok(events)
+}
+
+fn push_opt_u32(events: &mut Vec<SerEvent>, key: &'static str, value: Option<u32>) {
+    if let Some(v) = value {
+        events.push(SerEvent::Field(key));
+        events.push(SerEvent::Some);
+        events.push(SerEvent::U32(v));
+    } else {
+        events.push(SerEvent::SkipField(key));
+    }
+}
+
+fn push_completion_details_events(events: &mut Vec<SerEvent>, details: &CompletionTokensDetails) {
+    let len = usize::from(details.reasoning_tokens.is_some())
+        + usize::from(details.audio_tokens.is_some())
+        + usize::from(details.accepted_prediction_tokens.is_some())
+        + usize::from(details.rejected_prediction_tokens.is_some())
+        + usize::from(details.text_tokens.is_some());
+    events.push(SerEvent::StructStart("CompletionTokensDetails", len));
+    push_opt_u32(events, "reasoning_tokens", details.reasoning_tokens);
+    push_opt_u32(events, "audio_tokens", details.audio_tokens);
+    push_opt_u32(
+        events,
+        "accepted_prediction_tokens",
+        details.accepted_prediction_tokens,
+    );
+    push_opt_u32(
+        events,
+        "rejected_prediction_tokens",
+        details.rejected_prediction_tokens,
+    );
+    push_opt_u32(events, "text_tokens", details.text_tokens);
+    events.push(SerEvent::StructEnd);
+}
+
+fn push_prompt_details_events(events: &mut Vec<SerEvent>, info: &PromptTokenUsageInfo) {
+    let len = 1
+        + usize::from(info.audio_tokens.is_some())
+        + usize::from(info.text_tokens.is_some())
+        + usize::from(info.image_tokens.is_some())
+        + usize::from(info.cache_write_tokens.is_some());
+    events.push(SerEvent::StructStart("PromptTokenUsageInfo", len));
+    events.push(SerEvent::Field("cached_tokens"));
+    events.push(SerEvent::U32(info.cached_tokens));
+    push_opt_u32(events, "audio_tokens", info.audio_tokens);
+    push_opt_u32(events, "text_tokens", info.text_tokens);
+    push_opt_u32(events, "image_tokens", info.image_tokens);
+    push_opt_u32(events, "cache_write_tokens", info.cache_write_tokens);
+    events.push(SerEvent::StructEnd);
+}
+
+fn expected_usage_info_events(info: &UsageInfo) -> Vec<SerEvent> {
+    let len = 3
+        + usize::from(info.reasoning_tokens.is_some())
+        + usize::from(info.prompt_tokens_details.is_some());
+    let mut events = vec![
+        SerEvent::StructStart("UsageInfo", len),
+        SerEvent::Field("prompt_tokens"),
+        SerEvent::U32(info.prompt_tokens),
+        SerEvent::Field("completion_tokens"),
+        SerEvent::U32(info.completion_tokens),
+        SerEvent::Field("total_tokens"),
+        SerEvent::U32(info.total_tokens),
+    ];
+    push_opt_u32(&mut events, "reasoning_tokens", info.reasoning_tokens);
+    if let Some(ref details) = info.prompt_tokens_details {
+        events.push(SerEvent::Field("prompt_tokens_details"));
+        events.push(SerEvent::Some);
+        push_prompt_details_events(&mut events, details);
+    } else {
+        events.push(SerEvent::SkipField("prompt_tokens_details"));
+    }
+    events.push(SerEvent::StructEnd);
+    events
+}
+
+fn expected_usage_events(usage: &Usage, expected_len: usize) -> Vec<SerEvent> {
+    let mut events = vec![
+        SerEvent::StructStart("Usage", expected_len),
+        SerEvent::Field("prompt_tokens"),
+        SerEvent::U32(usage.prompt_tokens),
+        SerEvent::Field("completion_tokens"),
+        SerEvent::U32(usage.completion_tokens),
+        SerEvent::Field("total_tokens"),
+        SerEvent::U32(usage.total_tokens),
+    ];
+    if let Some(ref details) = usage.prompt_tokens_details {
+        events.push(SerEvent::Field("prompt_tokens_details"));
+        events.push(SerEvent::Some);
+        push_prompt_details_events(&mut events, details);
+    } else {
+        events.push(SerEvent::SkipField("prompt_tokens_details"));
+    }
+    if let Some(ref details) = usage.completion_tokens_details {
+        events.push(SerEvent::Field("completion_tokens_details"));
+        events.push(SerEvent::Some);
+        push_completion_details_events(&mut events, details);
+    } else {
+        events.push(SerEvent::SkipField("completion_tokens_details"));
+    }
+    events.push(SerEvent::StructEnd);
+    events
+}
+
+struct TaggedEventDeserializer<'a> {
+    events: &'a [SerEvent],
+}
+
+impl TaggedEventDeserializer<'_> {
+    fn next_event(&mut self) -> Result<&SerEvent, EventError> {
+        let (first, rest) = self
+            .events
+            .split_first()
+            .ok_or_else(|| EventError("unexpected end of event stream".to_string()))?;
+        self.events = rest;
+        Ok(first)
+    }
+}
+
+struct EventSeqAccess<'a, 'b> {
+    de: &'b mut TaggedEventDeserializer<'a>,
+}
+
+impl<'de> de::SeqAccess<'de> for EventSeqAccess<'_, '_> {
+    type Error = EventError;
+
+    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+    where
+        T: de::DeserializeSeed<'de>,
+    {
+        match self.de.events.first() {
+            Some(SerEvent::StructEnd) => Ok(None),
+            Some(SerEvent::Field(_)) => {
+                self.de.next_event()?;
+                seed.deserialize(&mut *self.de).map(Some)
+            }
+            other => Err(EventError(format!("expected field event, got {other:?}"))),
+        }
+    }
+}
+
+impl<'de> de::Deserializer<'de> for &mut TaggedEventDeserializer<'_> {
+    type Error = EventError;
+
+    fn deserialize_any<V: de::Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+        Err(EventError(
+            "unexpected deserialize_any on tagged stream".to_string(),
+        ))
+    }
+
+    fn deserialize_u32<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.next_event()? {
+            SerEvent::U32(v) => visitor.visit_u32(*v),
+            other => Err(EventError(format!("expected u32, got {other:?}"))),
+        }
+    }
+
+    fn deserialize_option<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.next_event()? {
+            SerEvent::Some => visitor.visit_some(self),
+            other => Err(EventError(format!(
+                "missing Option::Some tag, got {other:?}"
+            ))),
+        }
+    }
+
+    fn deserialize_struct<V: de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.next_event()? {
+            SerEvent::StructStart(actual, _) if *actual == name => {}
+            other => return Err(EventError(format!("expected struct {name}, got {other:?}"))),
+        }
+        let val = visitor.visit_seq(EventSeqAccess { de: self })?;
+        match self.next_event()? {
+            SerEvent::StructEnd => Ok(val),
+            other => Err(EventError(format!("expected StructEnd, got {other:?}"))),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct newtype_struct seq tuple
+        tuple_struct map enum identifier ignored_any
+    }
+}
+
+fn deserialize_tagged<T: for<'de> Deserialize<'de>>(events: &[SerEvent]) -> Result<T, EventError> {
+    let mut de = TaggedEventDeserializer { events };
+    let val = T::deserialize(&mut de)?;
+    if !de.events.is_empty() {
+        return Err(EventError(format!("trailing events: {:?}", de.events)));
+    }
+    Ok(val)
+}
+
+#[test]
+fn usage_and_token_details_direct_serialize_matches_exact_field_order_and_skip_none() {
+    for mask in 0u8..32 {
+        let details = CompletionTokensDetails {
+            reasoning_tokens: (mask & 1 != 0).then_some(1),
+            audio_tokens: (mask & 2 != 0).then_some(2),
+            accepted_prediction_tokens: (mask & 4 != 0).then_some(3),
+            rejected_prediction_tokens: (mask & 8 != 0).then_some(u32::MAX),
+            text_tokens: (mask & 16 != 0).then_some(5),
+        };
+        let mut entries = Vec::new();
+        if let Some(v) = details.reasoning_tokens {
+            entries.push(("reasoning_tokens", v.to_string()));
+        }
+        if let Some(v) = details.audio_tokens {
+            entries.push(("audio_tokens", v.to_string()));
+        }
+        if let Some(v) = details.accepted_prediction_tokens {
+            entries.push(("accepted_prediction_tokens", v.to_string()));
+        }
+        if let Some(v) = details.rejected_prediction_tokens {
+            entries.push(("rejected_prediction_tokens", v.to_string()));
+        }
+        if let Some(v) = details.text_tokens {
+            entries.push(("text_tokens", v.to_string()));
+        }
+        assert_wire_and_value_parity(&details, &expected_object(&entries)).unwrap();
+        let mut expected = Vec::new();
+        push_completion_details_events(&mut expected, &details);
+        assert_eq!(record_events(&details).unwrap(), expected);
+    }
+
+    for mask in 0u8..16 {
+        let info = PromptTokenUsageInfo {
+            cached_tokens: if mask == 0 { 0 } else { 7 },
+            audio_tokens: (mask & 1 != 0).then_some(11),
+            text_tokens: (mask & 2 != 0).then_some(22),
+            image_tokens: (mask & 4 != 0).then_some(33),
+            cache_write_tokens: (mask & 8 != 0).then_some(u32::MAX),
+        };
+        let mut entries = vec![("cached_tokens", info.cached_tokens.to_string())];
+        if let Some(v) = info.audio_tokens {
+            entries.push(("audio_tokens", v.to_string()));
+        }
+        if let Some(v) = info.text_tokens {
+            entries.push(("text_tokens", v.to_string()));
+        }
+        if let Some(v) = info.image_tokens {
+            entries.push(("image_tokens", v.to_string()));
+        }
+        if let Some(v) = info.cache_write_tokens {
+            entries.push(("cache_write_tokens", v.to_string()));
+        }
+        assert_wire_and_value_parity(&info, &expected_object(&entries)).unwrap();
+        let mut expected = Vec::new();
+        push_prompt_details_events(&mut expected, &info);
+        assert_eq!(record_events(&info).unwrap(), expected);
+    }
+
+    for mask in 0u8..4 {
+        let prompt_details = (mask & 2 != 0).then_some(PromptTokenUsageInfo {
+            cached_tokens: 4,
+            audio_tokens: Some(0),
+            text_tokens: Some(9),
+            image_tokens: None,
+            cache_write_tokens: Some(12),
+        });
+        let info = UsageInfo {
+            prompt_tokens: 16,
+            completion_tokens: 8,
+            total_tokens: 24,
+            reasoning_tokens: (mask & 1 != 0).then_some(5),
+            prompt_tokens_details: prompt_details,
+        };
+        let mut entries = vec![
+            ("prompt_tokens", "16".to_string()),
+            ("completion_tokens", "8".to_string()),
+            ("total_tokens", "24".to_string()),
+        ];
+        if let Some(v) = info.reasoning_tokens {
+            entries.push(("reasoning_tokens", v.to_string()));
+        }
+        if let Some(ref d) = info.prompt_tokens_details {
+            entries.push(("prompt_tokens_details", serde_json::to_string(d).unwrap()));
+        }
+        assert_wire_and_value_parity(&info, &expected_object(&entries)).unwrap();
+        assert_eq!(
+            record_events(&info).unwrap(),
+            expected_usage_info_events(&info)
+        );
+    }
+
+    let complete = Usage::from_counts(18, 9).with_complete_details();
+    assert_wire_and_value_parity(
+        &complete,
+        r#"{"prompt_tokens":18,"completion_tokens":9,"total_tokens":27,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        record_events(&complete).unwrap(),
+        expected_usage_events(&complete, 5)
+    );
+
+    let bare = Usage::from_counts(5, 6);
+    assert_wire_and_value_parity(
+        &bare,
+        r#"{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        record_events(&bare).unwrap(),
+        expected_usage_events(&bare, 3)
+    );
+
+    let prompt_only = Usage::from_counts(5, 6).with_cached_tokens(2);
+    assert_wire_and_value_parity(
+        &prompt_only,
+        r#"{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11,"prompt_tokens_details":{"cached_tokens":2}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        record_events(&prompt_only).unwrap(),
+        expected_usage_events(&prompt_only, 4)
+    );
+
+    let completion_only = Usage::from_counts(5, 6).with_reasoning_tokens(3);
+    assert_wire_and_value_parity(
+        &completion_only,
+        r#"{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11,"completion_tokens_details":{"reasoning_tokens":3}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        record_events(&completion_only).unwrap(),
+        expected_usage_events(&completion_only, 4)
+    );
+
+    let full = Usage {
+        prompt_tokens: 64,
+        completion_tokens: 24,
+        total_tokens: 88,
+        prompt_tokens_details: Some(PromptTokenUsageInfo {
+            cached_tokens: 10,
+            audio_tokens: Some(1),
+            text_tokens: Some(2),
+            image_tokens: Some(3),
+            cache_write_tokens: Some(4),
+        }),
+        completion_tokens_details: Some(CompletionTokensDetails {
+            reasoning_tokens: Some(8),
+            audio_tokens: Some(0),
+            accepted_prediction_tokens: Some(3),
+            rejected_prediction_tokens: Some(2),
+            text_tokens: Some(11),
+        }),
+    };
+    assert_wire_and_value_parity(
+        &full,
+        r#"{"prompt_tokens":64,"completion_tokens":24,"total_tokens":88,"prompt_tokens_details":{"cached_tokens":10,"audio_tokens":1,"text_tokens":2,"image_tokens":3,"cache_write_tokens":4},"completion_tokens_details":{"reasoning_tokens":8,"audio_tokens":0,"accepted_prediction_tokens":3,"rejected_prediction_tokens":2,"text_tokens":11}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        record_events(&full).unwrap(),
+        expected_usage_events(&full, 5)
+    );
+}
+
+#[test]
+fn usage_and_token_details_round_trip_option_tagged_serde_format() {
+    let prompt = PromptTokenUsageInfo {
+        cached_tokens: 10,
+        audio_tokens: Some(1),
+        text_tokens: Some(2),
+        image_tokens: Some(3),
+        cache_write_tokens: Some(4),
+    };
+    let completion = CompletionTokensDetails {
+        reasoning_tokens: Some(8),
+        audio_tokens: Some(0),
+        accepted_prediction_tokens: Some(3),
+        rejected_prediction_tokens: Some(2),
+        text_tokens: Some(11),
+    };
+    let usage_info = UsageInfo {
+        prompt_tokens: 16,
+        completion_tokens: 8,
+        total_tokens: 24,
+        reasoning_tokens: Some(5),
+        prompt_tokens_details: Some(prompt.clone()),
+    };
+    let usage = Usage {
+        prompt_tokens: 64,
+        completion_tokens: 24,
+        total_tokens: 88,
+        prompt_tokens_details: Some(prompt.clone()),
+        completion_tokens_details: Some(completion.clone()),
+    };
+
+    let prompt_events = record_events(&prompt).unwrap();
+    let prompt_rt: PromptTokenUsageInfo = deserialize_tagged(&prompt_events).unwrap();
+    assert_eq!(record_events(&prompt_rt).unwrap(), prompt_events);
+
+    let completion_events = record_events(&completion).unwrap();
+    let completion_rt: CompletionTokensDetails = deserialize_tagged(&completion_events).unwrap();
+    assert_eq!(record_events(&completion_rt).unwrap(), completion_events);
+
+    let usage_info_events = record_events(&usage_info).unwrap();
+    let usage_info_rt: UsageInfo = deserialize_tagged(&usage_info_events).unwrap();
+    assert_eq!(record_events(&usage_info_rt).unwrap(), usage_info_events);
+
+    let usage_events = record_events(&usage).unwrap();
+    let usage_rt: Usage = deserialize_tagged(&usage_events).unwrap();
+    assert_eq!(record_events(&usage_rt).unwrap(), usage_events);
+
+    let untagged: Vec<SerEvent> = completion_events
+        .into_iter()
+        .filter(|event| !matches!(event, SerEvent::Some))
+        .collect();
+    assert!(deserialize_tagged::<CompletionTokensDetails>(&untagged).is_err());
+}

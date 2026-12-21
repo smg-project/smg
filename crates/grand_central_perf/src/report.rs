@@ -737,7 +737,7 @@ pub fn pages(
         None => Bars::builtin()?,
     };
     let growth = match growth {
-        Some(path) => Growth::load(path)?,
+        Some(path) => Growth::load_for_report(path, order, results)?,
         None => Growth::builtin()?,
     };
     pages_with(results, order, differing, &gates, &bars, &growth, failing)

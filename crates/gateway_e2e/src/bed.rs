@@ -1,7 +1,7 @@
 mod controller;
 mod gateway;
 mod membership;
-mod ports;
+pub(crate) mod ports;
 mod run_folder;
 mod tokenizer;
 mod topology;
@@ -38,7 +38,7 @@ pub(crate) use self::{
     gateway::{owned_flags as gateway_flags, LOAD_READ_MS},
     ports::{Ports, HANDED},
     run_folder::{clear_stale_pid, own_run_folder},
-    worker::{lists as worker_lists, name_of_url, post_load},
+    worker::{lists as worker_lists, name_of_url, post_load, strip_dp_rank},
 };
 use crate::{
     cell::{self, Loaded, SPEC_FILE},

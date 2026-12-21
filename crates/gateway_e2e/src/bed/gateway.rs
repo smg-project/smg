@@ -65,7 +65,7 @@ impl Bed {
         let urls: Vec<String> = self
             .workers
             .iter()
-            .map(|worker| worker.url.clone())
+            .flat_map(|worker| worker.expected_urls(&cell.gateway.args))
             .collect();
         ensure!(
             !urls.is_empty(),
@@ -227,7 +227,7 @@ impl Bed {
             .workers
             .iter()
             .filter(|w| w.listed && w.alive)
-            .map(|w| w.url.clone())
+            .flat_map(|w| w.expected_urls(&cell.gateway.args))
             .collect();
         let grpc = urls.iter().any(|u| u.starts_with("grpc:"));
         let (dir, client) = (self.dir.clone(), self.client.clone());

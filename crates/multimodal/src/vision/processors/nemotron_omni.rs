@@ -1,6 +1,11 @@
 //! Nemotron VL / Omni (C-RADIO) image and video preprocessing, a port of the serving engine's
 //! dynamic-resolution Nemotron-Omni image path (`DynamicResolutionImageTiler`).
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+use std::sync::OnceLock;
 use std::{borrow::Cow, sync::Arc};
 
 use image::DynamicImage;
@@ -13,7 +18,7 @@ use crate::{
         f32_to_bf16_bits, write_floats, EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm,
     },
     media::video_max_decoded_bytes,
-    pixel_convert::WireWriter,
+    pixel_convert::{StripWriter, WireWriter},
     types::{RgbFrameRef, VideoSamplingInfo},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -28,6 +33,17 @@ use crate::{
             TorchAaScratch, TransformError,
         },
     },
+};
+#[cfg(any(
+    test,
+    all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )
+))]
+use crate::{
+    encoder_inputs::{f16c_kernel_runs, f32_to_f16_bits},
+    pixel_convert::F16Formula,
 };
 
 const PATCH_SIZE: usize = 16;
@@ -420,16 +436,7 @@ impl Resized<'_> {
     }
 }
 
-/// Returns `None` where no [`PixelNorm`] reproduces the reference `bfloat16` words exactly, so the
-/// caller keeps the `f32` normalization walk.
-fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
-    let mean = mean.map(|m| m as f32);
-    let std = std.map(|s| s as f32);
-    let reference: [[u16; 256]; 3] = std::array::from_fn(|channel| {
-        std::array::from_fn(|value| {
-            f32_to_bf16_bits((value as f32 / 255.0 - mean[channel]) / std[channel])
-        })
-    });
+fn kept_norm_candidates(mean: [f32; 3], std: [f32; 3]) -> [PixelNorm; 2] {
     let packed = PixelNorm {
         scale: 1.0,
         offset: mean.map(|m| m * 255.0),
@@ -442,7 +449,20 @@ fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
         divisor: std,
         channel_block: PATCH_SIZE * PATCH_SIZE,
     };
-    for norm in [packed, scaled] {
+    [packed, scaled]
+}
+
+/// Returns `None` where no [`PixelNorm`] reproduces the reference `bfloat16` words exactly, so the
+/// caller keeps the `f32` normalization walk.
+fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
+    let mean = mean.map(|m| m as f32);
+    let std = std.map(|s| s as f32);
+    let reference: [[u16; 256]; 3] = std::array::from_fn(|channel| {
+        std::array::from_fn(|value| {
+            f32_to_bf16_bits((value as f32 / 255.0 - mean[channel]) / std[channel])
+        })
+    });
+    for norm in kept_norm_candidates(mean, std) {
         let matches = norm
             .table_f32()
             .map(|channel| channel.map(f32_to_bf16_bits))
@@ -454,13 +474,126 @@ fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
     None
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+static KEPT_F16_DEFAULT: OnceLock<Option<F16Formula>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static F16_VERDICT_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEPT_F16_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESIZED_F16_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns `None` where no [`F16Formula`] reproduces all 768 reference `float16` words.
+#[cfg(any(
+    test,
+    all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    )
+))]
+fn kept_f16_formula(mean: [f64; 3], std: [f64; 3]) -> Option<F16Formula> {
+    #[cfg(test)]
+    F16_VERDICT_EVALS.set(F16_VERDICT_EVALS.get() + 1);
+    let mean = mean.map(|m| m as f32);
+    let std = std.map(|s| s as f32);
+    let reference: [[u16; 256]; 3] = std::array::from_fn(|channel| {
+        std::array::from_fn(|value| {
+            f32_to_f16_bits((value as f32 / 255.0 - mean[channel]) / std[channel])
+        })
+    });
+    for norm in kept_norm_candidates(mean, std) {
+        let matches = norm.table_f32().map(|channel| channel.map(f32_to_f16_bits)) == reference;
+        if matches {
+            if let Some(formula) = F16Formula::for_norm(&norm) {
+                return Some(formula);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
 #[inline(never)]
-fn write_kept_bf16_patches(
+fn write_resized_f16_patches(
+    raw: &[u8],
+    weights: &TorchAaBicubicWeights,
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    planned_values: usize,
+) -> Result<(), TransformError> {
+    #[cfg(test)]
+    RESIZED_F16_ENTRIES.set(RESIZED_F16_ENTRIES.get() + 1);
+    let mut short = false;
+    weights.resize_strips(raw, PATCH_SIZE, |strip: &[f32]| {
+        if !avx2::write_resized_f16_strip(strip, cols, runs) {
+            short = true;
+        }
+    })?;
+    if short {
+        return Err(TransformError::ShapeError(format!(
+            "more Nemotron-H Omni patch values than the {planned_values} planned"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+fn write_resized_f16_strip_scalar(
+    strip: &[f32],
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+) -> bool {
+    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
+    const ROW_BYTES: usize = PATCH_SIZE * 2;
+    let out_w = cols * PATCH_SIZE;
+    let (pixels, _) = strip.as_chunks::<3>();
+    if pixels.len() < PATCH_SIZE * out_w {
+        return false;
+    }
+    let mean = CLIP_MEAN.map(|m| m as f32);
+    let std = CLIP_STD.map(|s| s as f32);
+    for j in 0..cols {
+        let Some(run) = runs.next() else {
+            return false;
+        };
+        let Some((planes, _)) = run
+            .get_mut(..3 * PLANE_BYTES)
+            .map(|r| r.as_chunks_mut::<PLANE_BYTES>())
+        else {
+            return false;
+        };
+        for c in 0..3 {
+            let (rows, _) = planes[c].as_chunks_mut::<ROW_BYTES>();
+            for dy in 0..PATCH_SIZE {
+                let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
+                let block = normalized_block(row, c, mean[c], std[c]);
+                let (dst_words, _) = rows[dy].as_chunks_mut::<2>();
+                for x in 0..PATCH_SIZE {
+                    dst_words[x] = f32_to_f16_bits(block[x]).to_le_bytes();
+                }
+            }
+        }
+    }
+    true
+}
+
+#[inline(never)]
+fn write_kept_half_patches<W: StripWriter>(
     raw: &[u8],
     (width, height): (usize, usize),
     cols: usize,
     runs: &mut std::slice::ChunksExactMut<'_, u8>,
-    writer: &WireWriter,
+    writer: &W,
     planned_values: usize,
 ) -> Result<(), TransformError> {
     debug_assert_eq!(
@@ -1010,6 +1143,78 @@ mod avx2 {
                     let (d0, d1) = dst.split_at_mut(32);
                     d0.copy_from_slice(&bytemuck::must_cast::<__m256, [u8; 32]>(a));
                     d1.copy_from_slice(&bytemuck::must_cast::<__m256, [u8; 32]>(b));
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[multiversion::multiversion(targets("x86_64+avx2+f16c"))]
+    pub(super) fn write_resized_f16_strip(
+        strip: &[f32],
+        cols: usize,
+        runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    ) -> bool {
+        multiversion::target::match_target! {
+            "x86_64+avx2+f16c" => write_resized_f16_strip_f16c(strip, cols, runs),
+            _ => super::write_resized_f16_strip_scalar(strip, cols, runs),
+        }
+    }
+
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    #[target_feature(enable = "avx2,f16c")]
+    fn write_resized_f16_strip_f16c(
+        strip: &[f32],
+        cols: usize,
+        runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    ) -> bool {
+        use core::arch::x86_64::{
+            _mm256_andnot_si256, _mm256_cmpgt_epi16, _mm256_cvtps_ph, _mm256_set1_epi16,
+            _mm256_set_m128i, _MM_FROUND_TO_NEAREST_INT,
+        };
+        const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
+        const ROW_BYTES: usize = PATCH_SIZE * 2;
+        let out_w = cols * PATCH_SIZE;
+        let (pixels, _) = strip.as_chunks::<3>();
+        let Some(pixels) = pixels.get(..PATCH_SIZE * out_w) else {
+            return false;
+        };
+        let mask_abs = _mm256_set1_epi16(0x7fff);
+        let inf_bits = _mm256_set1_epi16(0x7c00);
+        let mask_payload = _mm256_set1_epi16(0x01ff);
+        for j in 0..cols {
+            let Some(run) = runs.next() else {
+                return false;
+            };
+            let Some([p_r, p_g, p_b]) = run
+                .get_mut(..3 * PLANE_BYTES)
+                .and_then(|r| r.as_chunks_mut::<PLANE_BYTES>().0.first_chunk_mut::<3>())
+            else {
+                return false;
+            };
+            let (r_rows, _) = p_r.as_chunks_mut::<ROW_BYTES>();
+            let (g_rows, _) = p_g.as_chunks_mut::<ROW_BYTES>();
+            let (b_rows, _) = p_b.as_chunks_mut::<ROW_BYTES>();
+            let col_off = j * PATCH_SIZE;
+            for dy in 0..PATCH_SIZE {
+                let row_start = dy * out_w + col_off;
+                let Some([h0, h1]) = pixels
+                    .get(row_start..row_start + PATCH_SIZE)
+                    .and_then(|r| r.as_chunks::<8>().0.first_chunk::<2>())
+                else {
+                    return false;
+                };
+                let lo = norm_to_f32_avx2(deinterleave_8_rgb_avx2(h0));
+                let hi = norm_to_f32_avx2(deinterleave_8_rgb_avx2(h1));
+                let dsts = [&mut r_rows[dy], &mut g_rows[dy], &mut b_rows[dy]];
+                for c in 0..3 {
+                    let h_lo = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(lo[c]);
+                    let h_hi = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(hi[c]);
+                    let h = _mm256_set_m128i(h_hi, h_lo);
+                    let is_nan = _mm256_cmpgt_epi16(_mm256_and_si256(h, mask_abs), inf_bits);
+                    let h = _mm256_andnot_si256(_mm256_and_si256(is_nan, mask_payload), h);
+                    *dsts[c] = bytemuck::must_cast(h);
                 }
             }
         }
@@ -1947,7 +2152,7 @@ impl NemotronOmniProcessor {
             let kept = Self::keeps_grid(size.0, size.1, rows, cols);
             if kept && dtype == EncoderDtype::BFloat16 {
                 if let Some(writer) = self.kept_bf16.as_deref() {
-                    write_kept_bf16_patches(
+                    write_kept_half_patches(
                         &raw,
                         (width, height),
                         cols,
@@ -1994,6 +2199,65 @@ impl NemotronOmniProcessor {
         let encoder_input = EncoderInput::wire(
             wire,
             dtype,
+            vec![patches, PATCH_VALUES],
+            Self::packed_norm(),
+        )
+        .map_err(TransformError::ShapeError)?;
+        Ok(Self::packed_outputs(images, &grids, encoder_input))
+    }
+
+    /// Resolves the one-pass `float16` formula lazily on first `float16` wire request.
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    fn f16_formula() -> Option<F16Formula> {
+        if !f16c_kernel_runs() {
+            return None;
+        }
+        *KEPT_F16_DEFAULT.get_or_init(|| kept_f16_formula(CLIP_MEAN, CLIP_STD))
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    #[inline(never)]
+    fn preprocess_into_f16_wire(
+        &self,
+        images: &[&DynamicImage],
+        formula: F16Formula,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        debug_assert_eq!(self.layout, Layout::Packed);
+        TransformError::if_empty(images)?;
+        let plan = self.packed_plan(images, None)?;
+        let mut wire = plan.wire(EncoderDtype::Float16)?;
+        let PackedPlan {
+            grids,
+            patches,
+            values,
+        } = plan;
+        let mut runs = wire.chunks_exact_mut(PATCH_VALUES * EncoderDtype::Float16.element_size());
+        for (image, &(rows, cols)) in images.iter().zip(&grids) {
+            let (width, height, raw) = Self::rgb_on_white(image);
+            let size = (width as u32, height as u32);
+            if Self::keeps_grid(size.0, size.1, rows, cols) {
+                #[cfg(test)]
+                KEPT_F16_ENTRIES.set(KEPT_F16_ENTRIES.get() + 1);
+                write_kept_half_patches(&raw, (width, height), cols, &mut runs, &formula, values)?;
+            } else {
+                let resize = Self::patch_weights(size.0, size.1, rows, cols)?;
+                write_resized_f16_patches(&raw, &resize, cols, &mut runs, values)?;
+            }
+        }
+        if runs.next().is_some() {
+            return Err(TransformError::ShapeError(format!(
+                "fewer Nemotron-H Omni patch values than the {values} planned"
+            )));
+        }
+        let encoder_input = EncoderInput::wire(
+            wire,
+            EncoderDtype::Float16,
             vec![patches, PATCH_VALUES],
             Self::packed_norm(),
         )
@@ -2061,8 +2325,8 @@ impl VisionPreProcessor for NemotronOmniProcessor {
         Ok(Self::packed_outputs(images, &grids, encoder_input))
     }
 
-    /// `float16` is written from the float tensor: its rounding inside the resize walk costs more
-    /// than the second pass it saves.
+    /// One-pass packed wire for `bfloat16`, `float32`, and `float16` (when AVX2+F16C holds and
+    /// `F16Formula` reproduces the normalization table); declines otherwise to two-pass.
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
@@ -2071,6 +2335,14 @@ impl VisionPreProcessor for NemotronOmniProcessor {
         match (self.layout, dtype) {
             (Layout::Packed, EncoderDtype::BFloat16 | EncoderDtype::Float32) => {
                 Some(self.preprocess_into_wire(images, dtype))
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            (Layout::Packed, EncoderDtype::Float16) => {
+                let formula = Self::f16_formula()?;
+                Some(self.preprocess_into_f16_wire(images, formula))
             }
             _ => None,
         }
@@ -3146,12 +3418,15 @@ mod tests {
             }
         }
         let image = DynamicImage::ImageRgb8(image::RgbImage::new(64, 48));
-        for dtype in [EncoderDtype::Uint8, EncoderDtype::Float16] {
-            assert!(
-                packed.preprocess_wire(&[&image], dtype).is_none(),
-                "{dtype}"
-            );
-        }
+        assert!(packed
+            .preprocess_wire(&[&image], EncoderDtype::Uint8)
+            .is_none());
+        assert_eq!(
+            packed
+                .preprocess_wire(&[&image], EncoderDtype::Float16)
+                .is_some(),
+            f16c_kernel_runs()
+        );
         for dtype in [
             EncoderDtype::BFloat16,
             EncoderDtype::Float16,
@@ -3234,7 +3509,7 @@ mod tests {
             write_floats(&mut expected, &expected_floats, EncoderDtype::BFloat16);
             let mut actual = vec![0xAA_u8; expected.len()];
             let mut runs = actual.chunks_exact_mut(run_bytes);
-            write_kept_bf16_patches(
+            write_kept_half_patches(
                 &raw,
                 (width, height),
                 cols,
@@ -3248,7 +3523,7 @@ mod tests {
         }
         let mut out = vec![0_u8; run_bytes];
         let mut runs = out.chunks_exact_mut(run_bytes);
-        let err = write_kept_bf16_patches(
+        let err = write_kept_half_patches(
             &[0; 16 * 16 * 3 - 3],
             (16, 16),
             1,
@@ -3264,7 +3539,7 @@ mod tests {
         );
         let mut short_out = vec![0_u8; run_bytes];
         let mut short_runs = short_out.chunks_exact_mut(run_bytes);
-        let err = write_kept_bf16_patches(
+        let err = write_kept_half_patches(
             &vec![7; 32 * 16 * 3],
             (32, 16),
             2,
@@ -3853,9 +4128,23 @@ mod tests {
                 before_f32,
                 "float32 stays off resized bf16 road {w}x{h}"
             );
-            assert!(proc
-                .preprocess_wire(&[&img], EncoderDtype::Float16)
-                .is_none());
+            if f16c_kernel_runs() {
+                assert_same_bytes(
+                    &proc
+                        .preprocess_wire(&[&img], EncoderDtype::Float16)
+                        .unwrap()
+                        .unwrap()
+                        .encoder_input
+                        .into_bytes_as(EncoderDtype::Float16)
+                        .unwrap(),
+                    &floats.write_as(EncoderDtype::Float16),
+                    &format!("resized f16 {w}x{h}"),
+                );
+            } else {
+                assert!(proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float16)
+                    .is_none());
+            }
             assert!(proc.preprocess_wire(&[&img], EncoderDtype::Uint8).is_none());
         }
 
@@ -4084,6 +4373,67 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    #[test]
+    fn direct_f16_wire_writers_refuse_bad_source_length_and_short_runs() {
+        if !f16c_kernel_runs() {
+            return;
+        }
+        let formula = kept_f16_formula(CLIP_MEAN, CLIP_STD)
+            .expect("CLIP norm must reproduce F16Formula on AVX2+F16C host");
+        let run_bytes = PATCH_VALUES * EncoderDtype::Float16.element_size();
+        let mut out = vec![0_u8; run_bytes];
+        let mut runs = out.chunks_exact_mut(run_bytes);
+        let err = write_kept_half_patches(
+            &[0; 16 * 16 * 3 - 3],
+            (16, 16),
+            1,
+            &mut runs,
+            &formula,
+            PATCH_VALUES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg == "torch bicubic RGB source has 765 bytes, expected 768 for 16x16"),
+            "{err:?}"
+        );
+        let mut short_out = vec![0_u8; run_bytes];
+        let mut short_runs = short_out.chunks_exact_mut(run_bytes);
+        let err = write_kept_half_patches(
+            &vec![7; 32 * 16 * 3],
+            (32, 16),
+            2,
+            &mut short_runs,
+            &formula,
+            2 * PATCH_VALUES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg == &format!("more Nemotron-H Omni patch values than the {} planned", 2 * PATCH_VALUES)),
+            "{err:?}"
+        );
+        let weights = TorchAaBicubicWeights::new(20, 20, 32, 16).unwrap();
+        let mut out = vec![0_u8; run_bytes];
+        let err = write_resized_f16_patches(
+            &vec![7; 20 * 20 * 3],
+            &weights,
+            2,
+            &mut out.chunks_exact_mut(run_bytes),
+            2 * PATCH_VALUES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg == &format!("more Nemotron-H Omni patch values than the {} planned", 2 * PATCH_VALUES)),
+            "{err:?}"
+        );
     }
 
     fn video_pattern_rgb(width: usize, height: usize, seed: u8) -> Vec<u8> {
@@ -4317,5 +4667,207 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Pins `float16` one-pass kept/resized roads, verdict caching, non-reproducing decline,
+    /// pool-backed `0xA5` dirty buffers, NaN canonicalization, and refusals.
+    #[test]
+    fn float16_one_pass_wire_pins_kept_resized_declines_and_dirty_buffers() {
+        use crate::test_support::{assert_same_bytes, lcg_rgb_image};
+        static F16_DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+
+        let evals_before = F16_VERDICT_EVALS.get();
+        let proc = NemotronOmniProcessor::new();
+        let kept_img = lcg_rgb_image(512, 512, 17);
+        let resized_img = lcg_rgb_image(256, 256, 29);
+        for dt in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float32,
+            EncoderDtype::Uint8,
+        ] {
+            let _ = proc.preprocess_wire(&[&kept_img], dt);
+        }
+        assert_eq!(
+            F16_VERDICT_EVALS.get(),
+            evals_before,
+            "constructor and non-f16 wires must not evaluate kept_f16_formula"
+        );
+
+        assert!(kept_f16_formula([18.0 / 255.0; 3], [0.118; 3]).is_none());
+        assert!(kept_f16_formula(CLIP_MEAN, [0.0; 3]).is_none());
+
+        let ref_proc = NemotronOmniProcessor::reference(
+            NemotronGeometry::from_model_config(&config("omni")).unwrap(),
+        );
+        let (k0, r0) = (KEPT_F16_ENTRIES.get(), RESIZED_F16_ENTRIES.get());
+        assert!(ref_proc
+            .preprocess_wire(&[&kept_img], EncoderDtype::Float16)
+            .is_none());
+        let budget_ctx = VisionPreprocessingContext {
+            token_budget: Some(300),
+        };
+        let _ = proc
+            .preprocess_with_context(&[&kept_img], &budget_ctx)
+            .unwrap();
+        assert_eq!(
+            (KEPT_F16_ENTRIES.get(), RESIZED_F16_ENTRIES.get()),
+            (k0, r0)
+        );
+
+        let want_kept = proc
+            .preprocess(&[&kept_img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float16);
+        let want_resized = proc
+            .preprocess(&[&resized_img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float16);
+        let want_mixed = proc
+            .preprocess(&[&kept_img, &resized_img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float16);
+
+        if f16c_kernel_runs() {
+            assert!(
+                kept_f16_formula(CLIP_MEAN, CLIP_STD).is_some(),
+                "CLIP norm must reproduce F16Formula on AVX2+F16C host"
+            );
+
+            let (kb, rb) = (KEPT_F16_ENTRIES.get(), RESIZED_F16_ENTRIES.get());
+            buffer_pool::with_pool(&F16_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want_kept.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                let dirty_cap = dirty.capacity();
+                buffer_pool::recycle(dirty);
+                assert_eq!(F16_DIRTY_POOL.held(), dirty_cap);
+                let got_kept = proc
+                    .preprocess_wire(&[&kept_img], EncoderDtype::Float16)
+                    .expect("kept f16 one-pass")
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float16)
+                    .unwrap();
+                assert_eq!(F16_DIRTY_POOL.held(), 0);
+                assert_eq!(got_kept.as_ptr(), dirty_ptr);
+                assert_same_bytes(&got_kept, &want_kept, "kept 512x512 f16");
+            });
+            assert_eq!(KEPT_F16_ENTRIES.get() - kb, 1);
+            assert_eq!(RESIZED_F16_ENTRIES.get(), rb);
+
+            let evals_after_first = F16_VERDICT_EVALS.get();
+            buffer_pool::with_pool(&F16_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want_resized.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                let dirty_cap = dirty.capacity();
+                buffer_pool::recycle(dirty);
+                assert_eq!(F16_DIRTY_POOL.held(), dirty_cap);
+                let got_resized = proc
+                    .preprocess_wire(&[&resized_img], EncoderDtype::Float16)
+                    .expect("resized f16 one-pass")
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float16)
+                    .unwrap();
+                assert_eq!(F16_DIRTY_POOL.held(), 0);
+                assert_eq!(got_resized.as_ptr(), dirty_ptr);
+                assert_same_bytes(&got_resized, &want_resized, "resized 256x256 f16");
+            });
+            assert_eq!(F16_VERDICT_EVALS.get(), evals_after_first);
+            assert_eq!(RESIZED_F16_ENTRIES.get() - rb, 1);
+
+            buffer_pool::with_pool(&F16_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want_mixed.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                let dirty_cap = dirty.capacity();
+                buffer_pool::recycle(dirty);
+                assert_eq!(F16_DIRTY_POOL.held(), dirty_cap);
+                let got_mixed = proc
+                    .preprocess_wire(&[&kept_img, &resized_img], EncoderDtype::Float16)
+                    .expect("mixed f16 one-pass")
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float16)
+                    .unwrap();
+                assert_eq!(F16_DIRTY_POOL.held(), 0);
+                assert_eq!(got_mixed.as_ptr(), dirty_ptr);
+                assert_same_bytes(&got_mixed, &want_mixed, "mixed kept+resized f16");
+            });
+
+            let thin = DynamicImage::ImageRgb8(image::RgbImage::new(1, 300_000));
+            let zero = DynamicImage::new_rgb8(0, 16);
+            for (name, batch) in [
+                ("empty", vec![]),
+                ("1x300000", vec![&thin]),
+                ("0x16", vec![&zero]),
+            ] {
+                let want_err = proc.preprocess(&batch).unwrap_err().to_string();
+                let got_err = proc
+                    .preprocess_wire(&batch, EncoderDtype::Float16)
+                    .expect("f16 wire refusal")
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(got_err, want_err, "refusal {name}");
+            }
+
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            {
+                let cols = 2usize;
+                let mut strip = vec![128.0_f32; PATCH_SIZE * cols * PATCH_SIZE * 3];
+                strip[0] = f32::from_bits(0x7fc0_1234);
+                strip[1] = f32::from_bits(0xffc0_5678);
+                strip[2] = f32::INFINITY;
+                strip[3] = f32::NEG_INFINITY;
+                let run_bytes = PATCH_VALUES * 2;
+                let mut dst_vec = vec![0xA5_u8; cols * run_bytes];
+                let mut dst_sc = vec![0xA5_u8; cols * run_bytes];
+                {
+                    let mut rv = dst_vec.chunks_exact_mut(run_bytes);
+                    assert!(avx2::write_resized_f16_strip(&strip, cols, &mut rv));
+                }
+                {
+                    let mut rs = dst_sc.chunks_exact_mut(run_bytes);
+                    assert!(write_resized_f16_strip_scalar(&strip, cols, &mut rs));
+                }
+                assert_same_bytes(&dst_vec, &dst_sc, "resized f16 strip NaN/Inf/dirty");
+            }
+        } else {
+            assert!(proc
+                .preprocess_wire(&[&kept_img], EncoderDtype::Float16)
+                .is_none());
+        }
+    }
+
+    /// Pins `kept_f16_formula`'s 768-word reference check where `F16Formula::for_norm` accepts.
+    #[test]
+    fn float16_formula_reference_table_check_rejects_unmatched_norm() {
+        // `F16Formula::for_norm` accepts `packed` (divisor = 1.0 exact) yet `packed` and `scaled`
+        // both differ from `(v / 255.0 - mean) / std` in `f16` at `v = 7` (0x3c00 vs 0x3bff).
+        let edge_mean = (6.0 + 0.5 / 2048.0) / 255.0;
+        let edge_std = 1.0 / 255.0;
+        if f16c_kernel_runs() {
+            let packed = PixelNorm {
+                scale: 1.0,
+                offset: [(edge_mean as f32) * 255.0; 3],
+                divisor: [(edge_std as f32) * 255.0; 3],
+                channel_block: PATCH_SIZE * PATCH_SIZE,
+            };
+            assert!(
+                F16Formula::for_norm(&packed).is_some(),
+                "edge norm must pass F16Formula::for_norm so only the reference check rejects it"
+            );
+        }
+        assert!(
+            kept_f16_formula([edge_mean; 3], [edge_std; 3]).is_none(),
+            "768-word reference check must decline norm where packed/scaled differ from reference"
+        );
     }
 }

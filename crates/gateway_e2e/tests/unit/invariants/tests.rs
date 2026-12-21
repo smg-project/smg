@@ -59,6 +59,21 @@ fn a_hold_gauge_of_one_at_rest_is_one_finding() {
 }
 
 #[test]
+fn series_matches_dp_rank_suffix_on_worker_label_only() {
+    let page = [
+        sample(BOOKED, &[("worker", "grpc://127.0.0.1:7001@2")], 0.0),
+        sample(HELD, &[("admission", "gate@2")], 0.0),
+    ];
+    let shown = [
+        series(BOOKED, "worker", "grpc://127.0.0.1:7001"),
+        series(HELD, "admission", "gate"),
+    ];
+    let findings = nothing_held(&page, &shown);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("admission `gate`"), "{findings:?}");
+}
+
+#[test]
 fn a_gauge_absent_from_the_page_is_a_finding_and_not_a_pass() {
     let findings = nothing_held(&[], &[series(BOOKED, "worker", "http://127.0.0.1:1")]);
     assert_eq!(findings.len(), 1, "{findings:?}");
@@ -451,7 +466,7 @@ fn pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale() {
     ];
     assert!(credits_at_rest(&credits, &zero_page).is_empty());
 
-    // Zero counted workers (stale reports) intentionally renders use_ratio = 1.
+    // Zero counted workers intentionally renders use_ratio = 1.
     let stale_page = [
         sample(LOAD_LIMIT_USE, &labels, 1.0),
         sample(LOAD_LIMIT_WORKERS, &labels, 0.0),
@@ -3661,6 +3676,141 @@ fn a_restarted_gateway_partitions_gateway_rate_limit_windows_and_counters() {
         &[("g1", &[])],
         Duration::from_secs(1),
         Some(("lead", &[])),
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn all_pre_dispatch_open_send_does_not_require_legacy_rate_limit_allowed_row() {
+    let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
+    let cell = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let fill = |text: &str, _: u32| text.to_string();
+    let seen = Seen {
+        received: BTreeMap::from([("a".to_string(), 0)]),
+        open_admitted: BTreeMap::from([("oversize".to_string(), 0)]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+
+    let multi = rate_cell(
+        "gateways: [g1, g2]\ngateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, via: g1, open: true, count: 2, ends: [{ status: 413 }] }\n\
+         \x20 - send: { as: mixed, via: g2, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, of: g1, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let multi_seen = Seen {
+        received: BTreeMap::from([("a".to_string(), 1)]),
+        open_admitted: BTreeMap::from([("oversize".to_string(), 0), ("mixed".to_string(), 1)]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &multi,
+        &spec,
+        &multi_seen,
+        &[("g1", &[]), ("g2", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].starts_with("`g2`: rate limit:")
+            && findings[0].contains("shows no `smg_http_rate_limit_total`"),
+        "{findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn post_admission_pre_dispatch_open_send_still_requires_legacy_rate_limit_allowed_row() {
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
+    let client = http::client().unwrap();
+    let fill = |text: &str, _: u32| text.to_string();
+
+    let run_open = |cell: &Cell, reply_text: String| {
+        let client = client.clone();
+        let cell = cell.clone();
+        async move {
+            let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+            let admin = serving(|_| {
+                json!({
+                    "workers": [{ "worker": "http:7001", "requests": 0 }],
+                    "records": [],
+                    "next": 0
+                })
+            });
+            with_admin(&mut bed, "a", &admin, "http:7001");
+            *gateway_of(&mut bed) = writing(move |_| reply_text.clone());
+            *metrics_of(&mut bed) = writing(|_| {
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            });
+            script::run(&cell, &mut bed, &client).await.unwrap()
+        }
+    };
+
+    let admitted_refusal = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: bad_profile, open: true, count: 2, ends: [{ status: 400, code: unknown_policy_profile }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"400\" }, is: 2 }",
+    );
+    let body_400 = r#"{"error":{"code":"unknown_policy_profile"}}"#;
+    let reply_400 = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: unknown_policy_profile\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_400}",
+        body_400.len()
+    );
+    let seen_400 = run_open(&admitted_refusal, reply_400).await;
+    let findings = rate_limit::check(
+        &admitted_refusal,
+        &spec,
+        &seen_400,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("shows no `smg_http_rate_limit_total` allowed row"),
+        "{findings:?}"
+    );
+
+    let pre_admission_refusal = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: oversize, open: true, count: 2, ends: [{ status: 413 }] }",
+        "  - metric: { name: smg_http_responses_total, labels: { status_code: \"413\" }, is: 2 }",
+    );
+    let body_413 = r#"{"error":{"code":"request_body_too_large"}}"#;
+    let reply_413 = format!(
+        "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: request_body_too_large\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_413}",
+        body_413.len()
+    );
+    let seen_413 = run_open(&pre_admission_refusal, reply_413).await;
+    let findings = rate_limit::check(
+        &pre_admission_refusal,
+        &spec,
+        &seen_413,
+        &[("gateway", &[])],
+        Duration::from_millis(200),
+        None,
         &fill,
     );
     assert!(findings.is_empty(), "{findings:?}");

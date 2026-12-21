@@ -1802,6 +1802,77 @@ mod tests {
     }
 
     #[test]
+    fn pinned_dp_decode_ranks_publish_comparable_decode_slots() {
+        let (registry, state) = setup();
+        let workers: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|rank| {
+                let worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorkerBuilder::new("grpc://decode:50051")
+                        .worker_type(WorkerType::Decode)
+                        .dp_config(rank, 4)
+                        .build(),
+                );
+                worker.set_status(WorkerStatus::Ready);
+                registry.register(Arc::clone(&worker)).expect("registered");
+                worker
+            })
+            .collect();
+
+        let usages = [0.65, 0.03, 0.25, 0.0];
+        let whole = WorkerLoadResponse {
+            dp_rank_count: 4,
+            loads: usages
+                .iter()
+                .enumerate()
+                .map(|(dp_rank, &active)| SchedulerLoadSnapshot {
+                    dp_rank: dp_rank as i32,
+                    num_running_reqs: if active > 0.0 { 3 } else { 0 },
+                    max_total_num_tokens: 128_000,
+                    token_usage: active,
+                    active_token_usage: Some(active),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let outcomes: Vec<_> = workers
+            .iter()
+            .enumerate()
+            .map(|(rank, worker)| {
+                let projected = whole.clone().for_dp_rank(Some(rank)).unwrap();
+                (Arc::clone(worker), LoadOutcome::report(Arc::new(projected)))
+            })
+            .collect();
+        state.publish(outcomes);
+
+        let snapshot = state.snapshot();
+        assert!(snapshot.all_decodes_measured());
+        let expected = [83_200, 3_840, 32_000, 0];
+        for (worker, tokens) in workers.iter().zip(expected) {
+            let (_, _, slot) = snapshot.decode_report(worker.as_ref()).unwrap();
+            let idx = (slot.expect("pinned decode rank measured").get() - 1) as usize;
+            assert_eq!(snapshot.decode_pages()[idx / 256][idx % 256], tokens);
+        }
+
+        // A grouped DP decode worker in the same snapshot stays unmeasured.
+        let mut grouped_spec = crate::worker::WorkerSpec::new("grpc://grouped:50051");
+        grouped_spec.worker_type = WorkerType::Decode;
+        grouped_spec.dp_size = Some(4);
+        let grouped: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::from_spec(grouped_spec).build());
+        grouped.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&grouped)).expect("registered");
+        state.publish(vec![(
+            Arc::clone(&grouped),
+            LoadOutcome::report(Arc::new(whole)),
+        )]);
+        let mixed = state.snapshot();
+        assert!(!mixed.all_decodes_measured());
+        let (_, _, slot) = mixed.decode_report(grouped.as_ref()).unwrap();
+        assert!(slot.is_none());
+    }
+
+    #[test]
     fn readers_scan_an_old_snapshot_while_a_new_one_publishes() {
         let (registry, state) = setup();
         let worker = ready_worker("http://w1:8080", "m");

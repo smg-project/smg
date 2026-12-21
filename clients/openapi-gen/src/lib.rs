@@ -258,13 +258,251 @@ fn status_response(status: &str, name: &str, desc: &str) -> BTreeMap<String, Res
 }
 
 fn inline_response(desc: &str, schema: Value) -> BTreeMap<String, Response> {
-    BTreeMap::from([(
-        "200".to_string(),
-        Response {
-            description: desc.to_string(),
-            content: Some(inline_content(schema)),
+    BTreeMap::from([("200".to_string(), inline_status_response(desc, schema))])
+}
+
+fn inline_status_response(desc: &str, schema: Value) -> Response {
+    Response {
+        description: desc.to_string(),
+        content: Some(inline_content(schema)),
+    }
+}
+
+fn failed_worker_item(worker_desc: &str, error_desc: &str) -> Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "worker": {"type": "string", "description": worker_desc},
+            "error": {"type": "string", "description": error_desc}
         },
-    )])
+        "required": ["worker", "error"]
+    })
+}
+
+fn flush_cache_schema(status: &str, description: &str, extra: &[(&str, Value)]) -> Value {
+    let mut properties = serde_json::Map::from_iter([
+        (
+            "status".to_string(),
+            serde_json::json!({"type": "string", "enum": [status]}),
+        ),
+        (
+            "message".to_string(),
+            serde_json::json!({"type": "string", "description": "Summary of the cache flush operation"}),
+        ),
+        (
+            "workers_flushed".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of workers whose cache flush succeeded"}),
+        ),
+        (
+            "total_http_workers".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered HTTP workers"}),
+        ),
+        (
+            "total_grpc_workers".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered gRPC workers, plus direct-ZMQ workers with an available flush-capable connection"}),
+        ),
+        (
+            "total_zmq_workers_skipped".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of registered direct-ZMQ workers skipped because no flush-capable connection was available (including transports without cache flush or pending handshakes)"}),
+        ),
+        (
+            "total_workers".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Total number of registered workers"}),
+        ),
+    ]);
+    let mut required = vec![
+        "status",
+        "message",
+        "workers_flushed",
+        "total_http_workers",
+        "total_grpc_workers",
+        "total_zmq_workers_skipped",
+        "total_workers",
+    ];
+    for (name, schema) in extra {
+        properties.insert((*name).to_string(), schema.clone());
+        required.push(name);
+    }
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": description,
+        "properties": properties,
+        "required": required
+    })
+}
+
+fn flush_cache_responses() -> BTreeMap<String, Response> {
+    let successful = serde_json::json!({
+        "type": "array",
+        "description": "Worker addresses whose cache flush succeeded, with credentials and query parameters masked",
+        "items": {"type": "string"}
+    });
+    let failed_item = failed_worker_item(
+        "Worker address with credentials and query parameters masked",
+        "Error reported while flushing the worker's cache",
+    );
+    let partial_failed = serde_json::json!({
+        "type": "array",
+        "description": "Workers whose cache flush failed",
+        "minItems": 1,
+        "items": failed_item.clone()
+    });
+    let error_failed = serde_json::json!({
+        "type": "array",
+        "description": "Workers whose cache flush failed; empty when every worker flush succeeded before gateway cleanup failed",
+        "items": failed_item
+    });
+    let cleanup_error = serde_json::json!({
+        "type": "string",
+        "description": "Error from clearing the gateway's local policy caches after flushing workers"
+    });
+    BTreeMap::from([
+        (
+            "200".to_string(),
+            inline_status_response(
+                "No attempted worker cache flush failed (every attempted worker flushed, or no flush-capable worker connection was available)",
+                flush_cache_schema(
+                    "success",
+                    "Cache flush completed with no failed worker attempts",
+                    &[],
+                ),
+            ),
+        ),
+        (
+            "206".to_string(),
+            inline_status_response(
+                "At least one worker failed to flush its cache; per-worker outcomes are in successful and failed",
+                flush_cache_schema(
+                    "partial_success",
+                    "Cache flush failed on at least one worker",
+                    &[("successful", successful.clone()), ("failed", partial_failed)],
+                ),
+            ),
+        ),
+        (
+            "500".to_string(),
+            inline_status_response(
+                "Workers were flushed, but clearing the gateway's local policy caches failed; per-worker outcomes are preserved",
+                flush_cache_schema(
+                    "error",
+                    "Gateway policy cache cleanup failed after flushing workers",
+                    &[
+                        ("cache_cleanup_error", cleanup_error),
+                        ("successful", successful),
+                        ("failed", error_failed),
+                    ],
+                ),
+            ),
+        ),
+    ])
+}
+
+fn profile_schema(status: &str, description: &str, extra: &[(&str, Value)]) -> Value {
+    let mut properties = serde_json::Map::from_iter([
+        (
+            "status".to_string(),
+            serde_json::json!({"type": "string", "enum": [status]}),
+        ),
+        (
+            "message".to_string(),
+            serde_json::json!({"type": "string", "description": "Summary of the profiling operation"}),
+        ),
+        (
+            "workers_profiled".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of workers on which the profiling operation succeeded"}),
+        ),
+        (
+            "total_workers".to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": "Number of targeted workers"}),
+        ),
+    ]);
+    let mut required = vec!["status", "message", "workers_profiled", "total_workers"];
+    for (name, schema) in extra {
+        properties.insert((*name).to_string(), schema.clone());
+        required.push(name);
+    }
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": description,
+        "properties": properties,
+        "required": required
+    })
+}
+
+fn profile_responses(
+    ok_desc: &str,
+    partial_desc: &str,
+    worker_error_name: &str,
+    error_name: &str,
+) -> BTreeMap<String, Response> {
+    let successful = serde_json::json!({
+        "type": "array",
+        "description": "Worker addresses on which the profiling operation succeeded, with credentials and query parameters masked",
+        "items": {"type": "string"}
+    });
+    let failed = serde_json::json!({
+        "type": "array",
+        "description": "Workers on which the profiling operation failed",
+        "minItems": 1,
+        "items": failed_worker_item(
+            "Worker address with credentials and query parameters masked",
+            "Error reported for this worker",
+        )
+    });
+    BTreeMap::from([
+        (
+            "200".to_string(),
+            inline_status_response(ok_desc, profile_schema("success", ok_desc, &[])),
+        ),
+        (
+            "206".to_string(),
+            inline_status_response(
+                partial_desc,
+                profile_schema(
+                    "partial_success",
+                    partial_desc,
+                    &[("successful", successful), ("failed", failed)],
+                ),
+            ),
+        ),
+        (
+            "400".to_string(),
+            Response {
+                description: "Malformed or invalid JSON request body".to_string(),
+                content: Some(json_content(worker_error_name)),
+            },
+        ),
+        (
+            "404".to_string(),
+            inline_status_response(
+                "No workers are registered, or no registered worker matched the requested url",
+                profile_schema(
+                    "error",
+                    "No matching workers were available for profiling",
+                    &[],
+                ),
+            ),
+        ),
+        (
+            "413".to_string(),
+            inline_status_response(
+                "Request body exceeded the payload limit (streamed overrun returns WorkerErrorResponse; declared Content-Length over the limit returns ErrorResponse)",
+                serde_json::json!({
+                    "oneOf": [schema_ref(worker_error_name), schema_ref(error_name)]
+                }),
+            ),
+        ),
+        (
+            "415".to_string(),
+            Response {
+                description: "Unsupported Content-Encoding on the request body".to_string(),
+                content: Some(json_content(worker_error_name)),
+            },
+        ),
+    ])
 }
 
 fn refused_with(
@@ -740,7 +978,6 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
         },
     );
 
-    let flush_name = collect_schema(schema_for!(FlushCacheResult), &mut schemas)?;
     paths.insert(
         "/flush_cache".to_string(),
         PathItem {
@@ -749,12 +986,11 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Flush the KV cache of every worker",
                 None,
                 None,
-                json_response(&flush_name, "The workers flushed and the ones that failed"),
+                flush_cache_responses(),
             )),
             ..PathItem::default()
         },
     );
-    let profile_name = collect_schema(schema_for!(ProfileResult), &mut schemas)?;
     let start_profile_name = collect_schema(schema_for!(StartProfileRequest), &mut schemas)?;
     let stop_profile_name = collect_schema(schema_for!(StopProfileRequest), &mut schemas)?;
     paths.insert(
@@ -765,9 +1001,11 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Start a profiling run on every worker, or on the one `url` names",
                 None,
                 Some(optional_json_body(&start_profile_name)),
-                json_response(
-                    &profile_name,
-                    "The workers that started and the ones that failed",
+                profile_responses(
+                    "Profiling started on every targeted worker",
+                    "Profiling failed to start on at least one targeted worker; per-worker outcomes are in successful and failed",
+                    &worker_error_name,
+                    &error_name,
                 ),
             )),
             ..PathItem::default()
@@ -781,9 +1019,11 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
                 "Stop the profiling run on every worker, or on the one `url` names",
                 None,
                 Some(optional_json_body(&stop_profile_name)),
-                json_response(
-                    &profile_name,
-                    "The workers that stopped and the ones that failed",
+                profile_responses(
+                    "Profiling stopped on every targeted worker",
+                    "Profiling failed to stop on at least one targeted worker; per-worker outcomes are in successful and failed",
+                    &worker_error_name,
+                    &error_name,
                 ),
             )),
             ..PathItem::default()

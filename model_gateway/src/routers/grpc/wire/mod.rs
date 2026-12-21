@@ -1,9 +1,8 @@
-//! The wire, chosen once per request from the provider profile alone, covers chat stream shape and
-//! rechunking, not error bodies or SSE errors inside a 200 stream.
+//! The chat wire selects stream shape and batching once per request. Errors keep their own format.
 
 use openai_protocol::{common::StreamOptions, profile::ProviderProfile};
 
-use crate::routers::common::sse_rechunk::RechunkPolicy;
+use crate::routers::common::sse_rechunk::{RechunkPolicy, SseRechunker};
 
 pub(crate) mod deepseek;
 pub(crate) mod minimax;
@@ -13,12 +12,17 @@ pub(crate) enum Wire {
     OpenAi,
     DeepSeek,
     Minimax,
+    MinimaxM31Flash,
 }
 
 impl Wire {
-    pub(crate) fn of(profile: ProviderProfile) -> Self {
+    /// Keep the selected profile authoritative when a model name refines its stream contract.
+    pub(crate) fn of(profile: ProviderProfile, model: &str) -> Self {
         match profile {
             ProviderProfile::DeepSeek => Self::DeepSeek,
+            ProviderProfile::Minimax if profile.allows_small_initial_deltas(model) => {
+                Self::MinimaxM31Flash
+            }
             ProviderProfile::Minimax => Self::Minimax,
             ProviderProfile::Generic
             | ProviderProfile::OpenAi
@@ -29,20 +33,29 @@ impl Wire {
 
     /// Pass the model name as requested, including any alias, to match request validation.
     pub(crate) fn for_model(model: &str) -> Self {
-        Self::of(ProviderProfile::for_model(model))
+        Self::of(ProviderProfile::for_model(model), model)
     }
 
     pub(crate) fn stream(self, options: Option<&StreamOptions>) -> StreamShape {
         match self {
-            Self::OpenAi | Self::Minimax => StreamShape::openai(options),
+            Self::OpenAi | Self::Minimax | Self::MinimaxM31Flash => StreamShape::openai(options),
             Self::DeepSeek => deepseek::stream(options),
         }
+    }
+
+    /// Both relays apply the same first-delta rule before normal batching.
+    pub(crate) fn rechunker(self) -> Option<SseRechunker> {
+        let mut rechunker = SseRechunker::new(self.rechunk_policy()?);
+        if self == Self::MinimaxM31Flash {
+            rechunker.start_text_early();
+        }
+        Some(rechunker)
     }
 
     /// `None` preserves the engine's chunk boundaries.
     pub(crate) fn rechunk_policy(self) -> Option<RechunkPolicy> {
         match self {
-            Self::Minimax => Some(minimax::RECHUNK),
+            Self::Minimax | Self::MinimaxM31Flash => Some(minimax::RECHUNK),
             Self::OpenAi | Self::DeepSeek => None,
         }
     }

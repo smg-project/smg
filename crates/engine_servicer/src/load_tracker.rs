@@ -330,13 +330,6 @@ impl LoadTracker {
     }
 }
 
-/// An engine whose identity names no index counts as the first rank.
-pub(crate) fn rank_of(engine_index: Option<u32>) -> i32 {
-    engine_index
-        .and_then(|index| i32::try_from(index).ok())
-        .unwrap_or(0)
-}
-
 /// The interval holds more than the prefill (wire hops, queue, bootstrap, KV transfer), so the
 /// reading is low, never high.
 #[derive(Clone, Copy, Debug, Default)]

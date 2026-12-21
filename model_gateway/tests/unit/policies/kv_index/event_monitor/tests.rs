@@ -644,6 +644,7 @@ fn a_refused_row_warns_that_the_worker_waits_and_counts_each_refusal() {
         indexers: Arc::new(DashMap::new()),
         sink: Arc::new(IndexSink::new(Arc::clone(&block_sizes))),
         block_sizes,
+        shared_engines: false,
     };
     let worker = refusing_grpc_worker_at("grpc://127.0.0.1:8");
     let recorder = PrometheusBuilder::new().build_recorder();

@@ -538,7 +538,7 @@ def _servicer_over(stat_logger, managed=(0,)):
 
     from smg_grpc_proto import vllm_engine_pb2
     from smg_grpc_proto.generated import common_pb2
-    from smg_grpc_servicer.load_record import engine_load_from
+    from smg_grpc_servicer.load_record import dp_rank_mask, engine_load_from, stamp_dp_ranks
     from smg_grpc_servicer.vllm.loads import LoadTracker
     from smg_grpc_servicer.vllm.scheduler_loads import build_loads_response, managed_ranks
 
@@ -551,7 +551,9 @@ def _servicer_over(stat_logger, managed=(0,)):
     namespace = dict(
         common_pb2=common_pb2,
         vllm_engine_pb2=vllm_engine_pb2,
+        dp_rank_mask=dp_rank_mask,
         engine_load_from=engine_load_from,
+        stamp_dp_ranks=stamp_dp_ranks,
         build_loads_response=build_loads_response,
         managed_ranks=managed_ranks,
     )
@@ -582,7 +584,7 @@ def test_pushed_loads_match_polled_loads_for_each_global_rank(shape):
 
     from smg_grpc_proto import vllm_engine_pb2
     from smg_grpc_servicer.load_record import engine_load_from
-    from smg_grpc_servicer.vllm.scheduler_loads import build_loads_response
+    from smg_grpc_servicer.vllm.scheduler_loads import build_loads_response, load_record_lookup
 
     stats = {4: _stats(3, 2, 0.25), 5: _stats(5, 1, 0.5)}
     stats[5].num_skipped_waiting_reqs = 2
@@ -600,15 +602,32 @@ def test_pushed_loads_match_polled_loads_for_each_global_rank(shape):
     response = build_loads_response(
         servicer.engine, vllm_engine_pb2.GetLoadsRequest(), trackers=servicer._loads
     )
+    lookup = load_record_lookup(servicer.engine, trackers=servicer._loads)
     for load in response.loads:
         expected = engine_load_from(load, queued_token_work=True)
         if "dp_rank_count" in expected.DESCRIPTOR.fields_by_name:
             expected.dp_rank_count = response.dp_rank_count
+        if "dp_rank_mask" in expected.DESCRIPTOR.fields_by_name:
+            expected.dp_rank_mask = (1 << 4) | (1 << 5)
         assert servicer._load_record(load.dp_rank) == expected
+        assert lookup(load.dp_rank) == expected
     assert servicer._load_record(4).waiting_uncached_tokens == 100
     assert servicer._load_record(5).waiting_uncached_tokens == 300
     assert servicer._load_record(None) is None
     assert servicer._load_record(0) is None
+
+    # Any managed rank >= 64 omits dp_rank_mask while preserving dp_rank_count.
+    high_servicer = _servicer_over(
+        SimpleNamespace(last_scheduler_stats_dict={0: _stats(1, 0, 0.1), 64: _stats(2, 0, 0.2)}),
+        managed=(0, 64),
+    )
+    high_lookup = load_record_lookup(high_servicer.engine, trackers=high_servicer._loads)
+    for high_rec in (high_servicer._load_record(0), high_lookup(0)):
+        assert high_rec is not None
+        if "dp_rank_count" in high_rec.DESCRIPTOR.fields_by_name:
+            assert high_rec.dp_rank_count == 2
+        if "dp_rank_mask" in high_rec.DESCRIPTOR.fields_by_name:
+            assert not high_rec.HasField("dp_rank_mask")
 
 
 @pytest.mark.parametrize("stats", [None, _stats(1, 0, float("nan"))])
@@ -758,7 +777,9 @@ async def test_load_tick_collects_vllm_stats_once_across_all_ranks(shape):
         "common_pb2": common_pb2,
         "vllm_engine_pb2": vllm_engine_pb2,
         "grpc": grpc,
+        "dp_rank_mask": load_record_mod.dp_rank_mask,
         "engine_load_from": load_record_mod.engine_load_from,
+        "stamp_dp_ranks": load_record_mod.stamp_dp_ranks,
         "build_loads_response": scheduler_loads.build_loads_response,
         "load_record_lookup": scheduler_loads.load_record_lookup,
         "managed_ranks": scheduler_loads.managed_ranks,
@@ -902,7 +923,9 @@ def test_vllm_snapshot_conversion_failure_on_one_rank_preserves_siblings_and_avo
     namespace = {
         "common_pb2": common_pb2,
         "vllm_engine_pb2": vllm_engine_pb2,
+        "dp_rank_mask": load_record_mod.dp_rank_mask,
         "engine_load_from": load_record_mod.engine_load_from,
+        "stamp_dp_ranks": load_record_mod.stamp_dp_ranks,
         "build_loads_response": scheduler_loads.build_loads_response,
         "load_record_lookup": getattr(scheduler_loads, "load_record_lookup", None),
         "managed_ranks": scheduler_loads.managed_ranks,

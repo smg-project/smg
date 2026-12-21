@@ -116,7 +116,6 @@ Every other tenant has the limit's two amounts.
 - A changed amount applies at once, and the tenant keeps what it spent.
   A tenant whose entry is lowered or taken out then waits for the smaller refill: at 2 requests a minute, 900 spent take about 7.5 hours to pay.
 - The limit's series count a named tenant with the others: no row names it.
-- A controller refuses a limit that names tenants, in an admission that a binding names.
 
 The next section gives one tenant a budget apart from the others, with series of its own.
 
@@ -401,7 +400,6 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. An SMG gateway can state tenants. |
 | `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
-| `admissions.NAME.rate_limits[N].tenants` | Any entry in an admission that a binding names, on a controller. |
 | `admissions.NAME.rate_limits[N].tenants.ID` | An entry that sets no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |

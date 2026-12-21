@@ -172,6 +172,15 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
     let mut bed = bed();
     with_admin(&mut bed, "busy", &admin, "http:7002");
     let client = http::client().unwrap();
+    let mut receipts = Receipts::default();
+    let open_echoed = OpenEchoed::default();
+    let listed = Mutex::new(Vec::new());
+    let mut corr = OpenCorrelation {
+        send_name: "backlog",
+        receipts: &mut receipts,
+        open_echoed: &open_echoed,
+        listed: &listed,
+    };
     until_counted(
         &mut bed,
         &client,
@@ -179,6 +188,7 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
         CountTarget::Worker("busy"),
         (0, 0),
         3,
+        &mut corr,
     )
     .await
     .unwrap();
@@ -197,6 +207,15 @@ async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_count
     with_admin(&mut bed, "idle", &counting("http:7001"), "http:7001");
     with_admin(&mut bed, "busy", &counting("http:7002"), "http:7002");
     let client = http::client().unwrap();
+    let mut receipts = Receipts::default();
+    let open_echoed = OpenEchoed::default();
+    let listed = Mutex::new(Vec::new());
+    let mut corr = OpenCorrelation {
+        send_name: "backlog",
+        receipts: &mut receipts,
+        open_echoed: &open_echoed,
+        listed: &listed,
+    };
     until_counted(
         &mut bed,
         &client,
@@ -204,6 +223,7 @@ async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_count
         CountTarget::SingleFleet,
         (0, 0),
         4,
+        &mut corr,
     )
     .await
     .unwrap();
@@ -229,7 +249,28 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    open.spawn(held_open("backlog".to_string(), 1, client.post(&refusing)));
+    open.spawn(async move {
+        held_open(
+            "backlog".to_string(),
+            1,
+            client.post(&refusing),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .map(drop)
+    });
+    let client = http::client().unwrap();
+    let mut receipts = Receipts::default();
+    let open_echoed = OpenEchoed::default();
+    let listed = Mutex::new(Vec::new());
+    let mut corr = OpenCorrelation {
+        send_name: "backlog",
+        receipts: &mut receipts,
+        open_echoed: &open_echoed,
+        listed: &listed,
+    };
     let refused = until_counted(
         &mut bed,
         &client,
@@ -237,6 +278,7 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
         CountTarget::Worker("busy"),
         (0, 0),
         1,
+        &mut corr,
     )
     .await
     .unwrap_err();
@@ -272,13 +314,34 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    let failed = open.spawn(held_open("backlog".to_string(), 0, client.post(&refusing)));
+    let failed = open.spawn(async move {
+        held_open(
+            "backlog".to_string(),
+            0,
+            client.post(&refusing),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .map(drop)
+    });
+    let client = http::client().unwrap();
     let finished = async {
         while !failed.is_finished() {
             sleep(POLL).await;
         }
     };
     timeout(COUNT_TIMEOUT, finished).await.unwrap();
+    let mut receipts = Receipts::default();
+    let open_echoed = OpenEchoed::default();
+    let listed = Mutex::new(Vec::new());
+    let mut corr = OpenCorrelation {
+        send_name: "backlog",
+        receipts: &mut receipts,
+        open_echoed: &open_echoed,
+        listed: &listed,
+    };
     let refused = until_counted(
         &mut bed,
         &client,
@@ -286,6 +349,7 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
         CountTarget::Worker("busy"),
         (0, 0),
         1,
+        &mut corr,
     )
     .await
     .unwrap_err();
@@ -357,6 +421,8 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -381,6 +447,8 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -422,6 +490,8 @@ async fn echoed_shared_request_id_keeps_answer_ids_distinct_and_records_echoed_i
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -707,5 +777,1183 @@ fn configured_request_id_header_trims_ows_and_does_not_assume_sent_id_selected()
     assert!(
         unselected.receipts_of_sent(0).is_empty(),
         "unselected `x-request-id: \" dup\"` must not claim wire base `dup`"
+    );
+}
+
+#[tokio::test]
+async fn open_send_cancel_and_ends_record_open_ended_without_failing() {
+    use std::net::TcpListener;
+
+    use crate::bed::tests::{gateway_of, metrics_of, writing};
+
+    let client = http::client().unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    let mut live_bed = bed();
+    *gateway_of(&mut live_bed) = silent;
+    *metrics_of(&mut live_bed) = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let held_cancel: SendStep = serde_yaml::from_str(
+        "{ as: held_cancel, open: true, held: true, cancel: { after_ms: 60 } }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    run(&held_cancel, &mut live_bed, &client, &mut state)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while let Some(joined) = open.join_next().await {
+            joined.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(open_ended.lock().unwrap()["held_cancel"][0].is_some());
+
+    let mut ends_bed = bed();
+    let preempted = r#"{"error":{"code":"policy_preempted"}}"#;
+    let preempted_reply = format!(
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{preempted}",
+        preempted.len()
+    );
+    *gateway_of(&mut ends_bed) = writing(move |_| preempted_reply.clone());
+    *metrics_of(&mut ends_bed) = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let ends_send: SendStep = serde_yaml::from_str(
+        "{ as: put_out, open: true, held: true, ends: [{ status: 503, code: policy_preempted }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    run(&ends_send, &mut ends_bed, &client, &mut state)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while let Some(joined) = open.join_next().await {
+            joined.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(open_ended.lock().unwrap()["put_out"][0].is_some());
+}
+
+fn request_id_from_http(raw: &[u8]) -> Option<String> {
+    std::str::from_utf8(raw).ok()?.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("x-request-id")
+            .then(|| value.trim().to_string())
+    })
+}
+
+fn mock_worker_admin(
+    listener_name: &'static str,
+    count_of: impl Fn(usize) -> u64 + Send + 'static,
+    received_ids: Arc<Mutex<Vec<String>>>,
+) -> String {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut ops_reads = 0_usize;
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+            let body = if head.starts_with("GET /admin/received/") {
+                let ids = received_ids.lock().unwrap();
+                let records: Vec<Value> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        if let Some(base) = id.strip_prefix("grpc:") {
+                            json!({
+                                "seq": i + 1,
+                                "arrived_unix_ns": 1,
+                                "request_id": format!("{base}-00000000-0000-0000-0000-000000000001"),
+                                "x_request_id": Value::Null,
+                            })
+                        } else {
+                            json!({
+                                "seq": i + 1,
+                                "arrived_unix_ns": 1,
+                                "request_id": id,
+                                "x_request_id": id,
+                            })
+                        }
+                    })
+                    .collect();
+                let next = records.len();
+                json!({ "records": records, "next": next }).to_string()
+            } else {
+                let count = count_of(ops_reads);
+                ops_reads += 1;
+                json!({ "workers": [{ "worker": listener_name, "requests": count }] }).to_string()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn non_held_open_send_counts_pre_dispatch_ends_without_weakening_arrivals() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::bed::tests::{gateway_of, writing};
+
+    let client = http::client().unwrap();
+
+    let mixed_gateway = || {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for index in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf);
+                if index == 0 {
+                    let body = r#"{"error":{"code":"policy_hold_full"}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else {
+                    held.push(stream);
+                }
+            }
+            for mut stream in held {
+                let mut buf = [0_u8; 16];
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+            }
+        });
+        addr
+    };
+
+    let idle_reads = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::clone(&idle_reads);
+    let delayed_idle = mock_worker_admin(
+        "http:7001",
+        move |_| {
+            let n = reads.fetch_add(1, Ordering::SeqCst);
+            u64::from(n >= 3)
+        },
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let mut live_bed = bed();
+    *gateway_of(&mut live_bed) = mixed_gateway();
+    with_admin(&mut live_bed, "idle", &delayed_idle, "http:7001");
+    with_admin(
+        &mut live_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let batch: SendStep = serde_yaml::from_str(
+        "{ as: mixed, count: 2, open: true, ends: [{ status: 429, code: policy_hold_full }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    run(&batch, &mut live_bed, &client, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        idle_reads.load(Ordering::SeqCst) >= 4,
+        "must wait for the remaining dispatched request to arrive"
+    );
+    assert_eq!(seen.open_admitted.get("mixed"), Some(&2));
+    open.abort_all();
+
+    let all_413 = writing(|_| {
+        let body = r#"{"error":{"code":"request_body_too_large"}}"#;
+        format!(
+            "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
+             x-smg-error-code: request_body_too_large\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut refused_bed = bed();
+    *gateway_of(&mut refused_bed) = all_413;
+    with_admin(
+        &mut refused_bed,
+        "idle",
+        &idle_admin("http:7001", 0),
+        "http:7001",
+    );
+    with_admin(
+        &mut refused_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let oversize: SendStep =
+        serde_yaml::from_str("{ as: oversize, count: 2, open: true, ends: [{ status: 413 }] }")
+            .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    run(&oversize, &mut refused_bed, &client, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(seen.open_admitted.get("oversize"), Some(&0));
+    open.abort_all();
+
+    for (status_line, header_line, body, send_yaml, expect_discount, worker_received) in [
+        (
+            "503 Service Unavailable",
+            "x-smg-error-code: no_available_workers\r\n",
+            r#"{"error":{"code":"no_available_workers"}}"#,
+            "{ as: unmarked_503, count: 2, open: true, ends: [{ status: 503 }] }",
+            true,
+            false,
+        ),
+        (
+            "503 Service Unavailable",
+            "x-smg-routed-worker-id: http://127.0.0.1:7001\r\nx-smg-error-code: no_available_workers\r\n",
+            r#"{"error":{"code":"no_available_workers"}}"#,
+            "{ as: routed, count: 2, open: true, ends: [{ status: 503 }] }",
+            false,
+            false,
+        ),
+        (
+            "503 Service Unavailable",
+            "x-smg-preempted: true\r\nx-smg-error-code: no_available_workers\r\n",
+            r#"{"error":{"code":"no_available_workers"}}"#,
+            "{ as: preempted, count: 2, open: true, ends: [{ status: 503 }] }",
+            false,
+            false,
+        ),
+        (
+            "500 Internal Server Error",
+            "",
+            r#"{"error":{"code":"generation_failed"}}"#,
+            "{ as: grpc_err, count: 2, open: true, ends: [{ status: 500 }] }",
+            false,
+            true,
+        ),
+        (
+            "400 Bad Request",
+            "x-smg-error-code: start_generation_failed\r\n",
+            r#"{"error":{"code":"start_generation_failed"}}"#,
+            "{ as: grpc_400, count: 2, open: true, ends: [{ status: 400 }] }",
+            false,
+            true,
+        ),
+    ] {
+        let received_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record_ids = Arc::clone(&received_ids);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for index in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if index == 0 {
+                    if worker_received {
+                        if let Some(id) = request_id_from_http(&buf[..n]) {
+                            record_ids.lock().unwrap().push(id);
+                        }
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\n\
+                         {header_line}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else {
+                    held.push(stream);
+                }
+            }
+            for mut stream in held {
+                let mut buf = [0_u8; 16];
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+            }
+        });
+        let step: SendStep = serde_yaml::from_str(send_yaml).unwrap();
+        let open_ended = OpenEnded::default();
+        let ended_watch = Arc::clone(&open_ended);
+        let polls_after_end = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::clone(&polls_after_end);
+        let send_name = step.name.clone();
+        let counting_idle = mock_worker_admin(
+            "http:7001",
+            move |read| {
+                let ended_any = ended_watch
+                    .lock()
+                    .unwrap()
+                    .get(&send_name)
+                    .is_some_and(|slots| slots.iter().any(Option::is_some));
+                if read == 0 {
+                    0
+                } else if !ended_any || expect_discount || polls.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    1
+                } else {
+                    2
+                }
+            },
+            received_ids,
+        );
+        let mut post_bed = bed();
+        *gateway_of(&mut post_bed) = addr;
+        with_admin(&mut post_bed, "idle", &counting_idle, "http:7001");
+        with_admin(
+            &mut post_bed,
+            "busy",
+            &idle_admin("http:7002", 0),
+            "http:7002",
+        );
+        let mut open = JoinSet::new();
+        let mut own = BTreeMap::new();
+        let mut held = None;
+        let mut seen = Seen::default();
+        let mut state = State {
+            started: Instant::now(),
+            open: &mut open,
+            open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+            own: &mut own,
+            held: &mut held,
+            seen: &mut seen,
+            id_headers: &[],
+            kill: None,
+        };
+        run(&step, &mut post_bed, &client, &mut state)
+            .await
+            .unwrap();
+        let observed = polls_after_end.load(Ordering::SeqCst);
+        if expect_discount {
+            assert!(
+                observed <= 1,
+                "unmarked pre-dispatch refusal should reduce target to 1 ({send_yaml}), observed {observed}"
+            );
+        } else {
+            assert!(
+                observed >= 2,
+                "post-dispatch ending must not reduce expected arrivals ({send_yaml}), observed {observed}"
+            );
+        }
+        open.abort_all();
+    }
+}
+
+#[tokio::test]
+async fn non_held_open_send_does_not_discount_upstream_504_timeout_in_queued_batch() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::bed::tests::gateway_of;
+
+    let client = http::client().unwrap();
+    let received_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let record_ids = Arc::clone(&received_ids);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for index in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if index == 0 {
+                if let Some(id) = request_id_from_http(&buf[..n]) {
+                    record_ids.lock().unwrap().push(id);
+                }
+                let body = r#"{"error":{"code":"call_upstream_timeout"}}"#;
+                let reply = format!(
+                    "HTTP/1.1 504 Gateway Timeout\r\ncontent-type: application/json\r\n\
+                     x-smg-error-code: call_upstream_timeout\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            } else {
+                held.push(stream);
+            }
+        }
+        for mut stream in held {
+            let mut buf = [0_u8; 16];
+            while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+        }
+    });
+    let step: SendStep =
+        serde_yaml::from_str("{ as: queued_504, count: 3, open: true, ends: [{ status: 504 }] }")
+            .unwrap();
+    let open_ended = OpenEnded::default();
+    let ended_watch = Arc::clone(&open_ended);
+    let polls_after_end = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::clone(&polls_after_end);
+    let counting_idle = mock_worker_admin(
+        "http:7001",
+        move |read| {
+            let ended_any = ended_watch
+                .lock()
+                .unwrap()
+                .get("queued_504")
+                .is_some_and(|slots| slots.iter().any(Option::is_some));
+            if read == 0 {
+                0
+            } else if !ended_any || polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                2
+            } else {
+                3
+            }
+        },
+        received_ids,
+    );
+    let mut live_bed = bed();
+    *gateway_of(&mut live_bed) = addr;
+    with_admin(&mut live_bed, "idle", &counting_idle, "http:7001");
+    with_admin(
+        &mut live_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    run(&step, &mut live_bed, &client, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        polls_after_end.load(Ordering::SeqCst) >= 2,
+        "upstream 504 timeout must not discount the queued third request"
+    );
+    assert_eq!(seen.open_admitted.get("queued_504"), Some(&3));
+    open.abort_all();
+}
+
+#[tokio::test]
+async fn non_held_open_send_discounts_messages_header_only_and_tenant_header_refusals() {
+    use crate::bed::tests::{gateway_of, writing};
+
+    let client = http::client().unwrap();
+    for (name, path, header_code, body, expected_admitted) in [
+        (
+            "bad_version",
+            "/v1/messages",
+            "invalid_anthropic_version",
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"invalid version"}}"#,
+            2_u64,
+        ),
+        (
+            "bad_tenant",
+            "/v1/chat/completions",
+            "invalid_tenant_header",
+            r#"{"error":{"code":"invalid_tenant_header","m":"bad"}}"#,
+            0_u64,
+        ),
+    ] {
+        let reply_text = format!(
+            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+             x-smg-error-code: {header_code}\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut live_bed = bed();
+        *gateway_of(&mut live_bed) = writing(move |_| reply_text.clone());
+        with_admin(
+            &mut live_bed,
+            "idle",
+            &idle_admin("http:7001", 0),
+            "http:7001",
+        );
+        with_admin(
+            &mut live_bed,
+            "busy",
+            &idle_admin("http:7002", 0),
+            "http:7002",
+        );
+        let mut open = JoinSet::new();
+        let open_ended = OpenEnded::default();
+        let mut own = BTreeMap::new();
+        let mut held = None;
+        let mut seen = Seen::default();
+        let step: SendStep = serde_yaml::from_str(&format!(
+            "{{ as: {name}, path: {path}, count: 2, open: true, ends: [{{ status: 400 }}] }}"
+        ))
+        .unwrap();
+        let mut state = State {
+            started: Instant::now(),
+            open: &mut open,
+            open_ended: &open_ended,
+            open_echoed: &OpenEchoed::default(),
+            open_listed: &OpenListed::default(),
+            own: &mut own,
+            held: &mut held,
+            seen: &mut seen,
+            id_headers: &[],
+            kill: None,
+        };
+        run(&step, &mut live_bed, &client, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(seen.open_admitted.get(name), Some(&expected_admitted));
+        open.abort_all();
+    }
+}
+
+#[tokio::test]
+async fn non_held_open_send_does_not_discount_grpc_invalid_multimodal_request() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::bed::tests::gateway_of;
+
+    let client = http::client().unwrap();
+    let received_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let record_ids = Arc::clone(&received_ids);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for index in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if index == 0 {
+                if let Some(id) = request_id_from_http(&buf[..n]) {
+                    record_ids.lock().unwrap().push(format!("grpc:{id}"));
+                }
+                let body = r#"{"error":{"code":"invalid_multimodal_request"}}"#;
+                let reply = format!(
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                     x-smg-error-code: invalid_multimodal_request\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            } else {
+                held.push(stream);
+            }
+        }
+        for mut stream in held {
+            let mut buf = [0_u8; 16];
+            while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+        }
+    });
+    let step: SendStep =
+        serde_yaml::from_str("{ as: mm_400, count: 3, open: true, ends: [{ status: 400 }] }")
+            .unwrap();
+    let open_ended = OpenEnded::default();
+    let ended_watch = Arc::clone(&open_ended);
+    let polls_after_end = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::clone(&polls_after_end);
+    let counting_idle = mock_worker_admin(
+        "http:7001",
+        move |read| {
+            let ended_any = ended_watch
+                .lock()
+                .unwrap()
+                .get("mm_400")
+                .is_some_and(|slots| slots.iter().any(Option::is_some));
+            if read == 0 {
+                0
+            } else if !ended_any || polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                2
+            } else {
+                3
+            }
+        },
+        received_ids,
+    );
+    let mut live_bed = bed();
+    *gateway_of(&mut live_bed) = addr;
+    with_admin(&mut live_bed, "idle", &counting_idle, "http:7001");
+    with_admin(
+        &mut live_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    run(&step, &mut live_bed, &client, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        polls_after_end.load(Ordering::SeqCst) >= 2,
+        "gRPC worker invalid_multimodal_request must not discount the queued third request"
+    );
+    open.abort_all();
+}
+
+#[tokio::test]
+async fn non_held_open_send_discounts_policy_refusal_configured_as_408_or_499_and_selection_timeout(
+) {
+    use crate::bed::tests::{gateway_of, writing};
+
+    let client = http::client().unwrap();
+    for (name, status, status_text, code) in [
+        (
+            "hold_408",
+            408_u16,
+            "408 Request Timeout",
+            "policy_hold_full",
+        ),
+        (
+            "rate_499",
+            499_u16,
+            "499 Client Closed Request",
+            "policy_rate_limit_exceeded",
+        ),
+        (
+            "sel_503",
+            503_u16,
+            "503 Service Unavailable",
+            "selection_queue_timeout",
+        ),
+    ] {
+        let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
+        let reply_text = format!(
+            "HTTP/1.1 {status_text}\r\ncontent-type: application/json\r\n\
+             x-smg-error-code: {code}\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut live_bed = bed();
+        *gateway_of(&mut live_bed) = writing(move |_| reply_text.clone());
+        with_admin(
+            &mut live_bed,
+            "idle",
+            &idle_admin("http:7001", 0),
+            "http:7001",
+        );
+        with_admin(
+            &mut live_bed,
+            "busy",
+            &idle_admin("http:7002", 0),
+            "http:7002",
+        );
+        let mut open = JoinSet::new();
+        let open_ended = OpenEnded::default();
+        let mut own = BTreeMap::new();
+        let mut held = None;
+        let mut seen = Seen::default();
+        let step: SendStep = serde_yaml::from_str(&format!(
+            "{{ as: {name}, count: 2, open: true, ends: [{{ status: {status}, code: {code} }}] }}"
+        ))
+        .unwrap();
+        let mut state = State {
+            started: Instant::now(),
+            open: &mut open,
+            open_ended: &open_ended,
+            open_echoed: &OpenEchoed::default(),
+            open_listed: &OpenListed::default(),
+            own: &mut own,
+            held: &mut held,
+            seen: &mut seen,
+            id_headers: &[],
+            kill: None,
+        };
+        run(&step, &mut live_bed, &client, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(seen.open_admitted.get(name), Some(&2));
+        open.abort_all();
+    }
+}
+
+#[tokio::test]
+async fn non_held_open_send_discounts_messages_prefill_trailing_whitespace() {
+    use crate::bed::tests::{gateway_of, writing};
+
+    let client = http::client().unwrap();
+    let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"trailing"}}"#;
+    let reply_text = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: prefill_trailing_whitespace\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut live_bed = bed();
+    *gateway_of(&mut live_bed) = writing(move |_| reply_text.clone());
+    with_admin(
+        &mut live_bed,
+        "idle",
+        &idle_admin("http:7001", 0),
+        "http:7001",
+    );
+    with_admin(
+        &mut live_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let step: SendStep = serde_yaml::from_str(
+        "{ as: ws_400, path: /v1/messages, count: 2, open: true, \
+         ends: [{ status: 400, code: prefill_trailing_whitespace }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    run(&step, &mut live_bed, &client, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(seen.open_admitted.get("ws_400"), Some(&2));
+    open.abort_all();
+}
+
+#[tokio::test]
+async fn non_held_open_send_correlates_ambiguous_invalid_multimodal_request_with_receipts() {
+    use crate::bed::tests::{gateway_of, writing};
+
+    let client = http::client().unwrap();
+    let body = r#"{"error":{"code":"invalid_multimodal_request"}}"#;
+    let reply_text = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: invalid_multimodal_request\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut pre_bed = bed();
+    *gateway_of(&mut pre_bed) = writing(move |_| reply_text.clone());
+    with_admin(
+        &mut pre_bed,
+        "idle",
+        &idle_admin("http:7001", 0),
+        "http:7001",
+    );
+    with_admin(
+        &mut pre_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let step: SendStep = serde_yaml::from_str(
+        "{ as: gw_mm, count: 2, open: true, \
+         ends: [{ status: 400, code: invalid_multimodal_request }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    run(&step, &mut pre_bed, &client, &mut state).await.unwrap();
+    assert_eq!(seen.open_admitted.get("gw_mm"), Some(&2));
+    open.abort_all();
+}
+
+#[tokio::test]
+async fn non_held_open_send_refuses_empty_body_rid_and_ambiguous_ids_at_runtime() {
+    use crate::{
+        bed::tests::{bed_of, gateway_of, on_port, writing},
+        cell::Worker,
+    };
+
+    let client = http::client().unwrap();
+
+    let body_413 = r#"{"error":{"code":"request_body_too_large"}}"#;
+    let reply_413 = format!(
+        "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: request_body_too_large\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_413}",
+        body_413.len()
+    );
+    let mut http_rid_bed = bed();
+    let http_413 = reply_413.clone();
+    *gateway_of(&mut http_rid_bed) = writing(move |_| http_413.clone());
+    with_admin(
+        &mut http_rid_bed,
+        "idle",
+        &idle_admin("http:7001", 0),
+        "http:7001",
+    );
+    with_admin(
+        &mut http_rid_bed,
+        "busy",
+        &idle_admin("http:7002", 0),
+        "http:7002",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let http_empty_rid: SendStep = serde_yaml::from_str(
+        "{ as: http_empty_rid, count: 1, open: true, body: { model: mock-model, rid: \"\" }, \
+         ends: [{ status: 413 }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    timeout(
+        Duration::from_secs(2),
+        run(&http_empty_rid, &mut http_rid_bed, &client, &mut state),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(seen.open_admitted.get("http_empty_rid"), Some(&0));
+    open.abort_all();
+
+    let body_400 = r#"{"error":{"code":"invalid_multimodal_request"}}"#;
+    let reply_400 = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: invalid_multimodal_request\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body_400}",
+        body_400.len()
+    );
+    let mut grpc_rid_bed = bed_of(&[("idle", "grpc://127.0.0.1:7001")]);
+    let grpc_worker: Worker = serde_yaml::from_str("{ name: idle, wire: grpc }").unwrap();
+    on_port(&mut grpc_rid_bed, "idle", 7001, &grpc_worker);
+    *gateway_of(&mut grpc_rid_bed) = writing(move |_| reply_400.clone());
+    with_admin(
+        &mut grpc_rid_bed,
+        "idle",
+        &idle_admin("grpc:7001", 0),
+        "grpc:7001",
+    );
+    let mut open = JoinSet::new();
+    let open_ended = OpenEnded::default();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    seen.receipts.grpc = grpc_worker.speaks_grpc();
+    let empty_rid: SendStep = serde_yaml::from_str(
+        "{ as: empty_rid, count: 1, open: true, \
+         body: { model: mock-model, rid: \"\", messages: [{ role: user, content: hi }] }, \
+         ends: [{ status: 400 }] }",
+    )
+    .unwrap();
+    let mut state = State {
+        started: Instant::now(),
+        open: &mut open,
+        open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+        kill: None,
+    };
+    let err = timeout(
+        Duration::from_secs(2),
+        run(&empty_rid, &mut grpc_rid_bed, &client, &mut state),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("empty `body.rid`"), "{err:#}");
+    open.abort_all();
+
+    let echoed_413 = format!(
+        "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\n\
+         x-smg-error-code: request_body_too_large\r\nx-request-id: shared-echo\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body_413}",
+        body_413.len()
+    );
+    for (send_yaml, reply, want_id) in [
+        (
+            "{ as: shared_413, count: 2, open: true, headers: { x-request-id: same }, \
+             ends: [{ status: 413 }] }",
+            reply_413,
+            "same",
+        ),
+        (
+            "{ as: echoed_413, count: 2, open: true, ends: [{ status: 413 }] }",
+            echoed_413,
+            "shared-echo",
+        ),
+    ] {
+        let mut amb_bed = bed();
+        *gateway_of(&mut amb_bed) = writing(move |_| reply.clone());
+        with_admin(
+            &mut amb_bed,
+            "idle",
+            &idle_admin("http:7001", 0),
+            "http:7001",
+        );
+        with_admin(
+            &mut amb_bed,
+            "busy",
+            &idle_admin("http:7002", 0),
+            "http:7002",
+        );
+        let mut open = JoinSet::new();
+        let open_ended = OpenEnded::default();
+        let mut own = BTreeMap::new();
+        let mut held = None;
+        let mut seen = Seen::default();
+        let step: SendStep = serde_yaml::from_str(send_yaml).unwrap();
+        let mut state = State {
+            started: Instant::now(),
+            open: &mut open,
+            open_ended: &open_ended,
+            open_echoed: &OpenEchoed::default(),
+            open_listed: &OpenListed::default(),
+            own: &mut own,
+            held: &mut held,
+            seen: &mut seen,
+            id_headers: &[],
+            kill: None,
+        };
+        let err = timeout(
+            Duration::from_secs(2),
+            run(&step, &mut amb_bed, &client, &mut state),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("cannot match ended open request") && msg.contains(want_id),
+            "{send_yaml}: {msg}"
+        );
+        open.abort_all();
+    }
+}
+
+#[test]
+fn needed_after_ended_handles_pair_sides_stale_index_and_timeout_targets() {
+    use crate::{
+        bed::tests::{bed_of, on_port},
+        cell::Worker,
+        receipts::Receipt,
+    };
+
+    let mut pd = bed_of(&[
+        ("p", "http://127.0.0.1:7001"),
+        ("d", "http://127.0.0.1:7002"),
+    ]);
+    let prefill: Worker = serde_yaml::from_str("{ name: p, role: prefill }").unwrap();
+    let decode: Worker = serde_yaml::from_str("{ name: d, role: decode }").unwrap();
+    on_port(&mut pd, "p", 7001, &prefill);
+    on_port(&mut pd, "d", 7002, &decode);
+
+    let mut receipts = Receipts::default();
+    let id0 = receipts.issue("pair", 0, None, true, None, None);
+    let _id1 = receipts.issue("pair", 1, None, true, None, None);
+    assert!(
+        receipts.correlation_of("pair", 0).is_err(),
+        "stale index before ingest must fail closed"
+    );
+    receipts.ingest([Receipt {
+        worker: "p".to_string(),
+        role: Some("prefill".to_string()),
+        seq: 1,
+        arrived_unix_ns: 1,
+        request_id: id0.clone(),
+        x_request_id: Some(id0),
+    }]);
+    let ending = |pre_admission| ListedEnding { pre_admission };
+    assert_eq!(
+        needed_after_ended(
+            &pd,
+            "pair",
+            CountTarget::PairFleet,
+            2,
+            &[(0, ending(false))],
+            &receipts,
+        )
+        .unwrap(),
+        (2, 1)
+    );
+    assert_eq!(
+        needed_after_ended(
+            &pd,
+            "pair",
+            CountTarget::PairFleet,
+            2,
+            &[(1, ending(false))],
+            &receipts,
+        )
+        .unwrap(),
+        (1, 1)
+    );
+
+    let mut shared = Receipts::default();
+    let _ = shared.issue("dup", 0, None, true, Some("same"), None);
+    let _ = shared.issue("dup", 1, None, true, Some("same"), None);
+    shared.ingest([]);
+    let err = needed_after_ended(
+        &pd,
+        "dup",
+        CountTarget::PairFleet,
+        2,
+        &[(0, ending(true))],
+        &shared,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot match ended open request 1"),
+        "{err:#}"
+    );
+
+    assert_eq!(
+        timeout_target(CountTarget::SingleFleet, (1, 2)),
+        "the 1 open requests"
+    );
+    assert_eq!(
+        timeout_target(CountTarget::PairFleet, (2, 1)),
+        "2 prefill and 1 decode open requests"
     );
 }

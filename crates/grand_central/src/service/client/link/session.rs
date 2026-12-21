@@ -34,7 +34,10 @@ use super::{
 use crate::{
     engine::{
         framework::admission::put_out::Mark,
-        in_process::{DigestInForce, Waiter},
+        in_process::{
+            overlap::{ModelBlockSizes, ToldBlockSizes},
+            DigestInForce, Waiter,
+        },
         view::WorkerId,
     },
     service::{
@@ -44,8 +47,8 @@ use crate::{
         proto::{
             busy, completed, controller_frame, decide_answer, decision, gateway_frame,
             gateway_veto, released, ControllerFrame, DecideAnswer, DecideRequest, Decision,
-            GatewayFrame, GatewayVeto, HelloPage, Released, Side, SpecAck, SpecPush, VetoAssertion,
-            Welcome,
+            GatewayFrame, GatewayVeto, HashKind, HelloPage, ModelHashing, Released, Side, SpecAck,
+            SpecPush, VetoAssertion, Welcome,
         },
         protocol::{
             frame_ranges::{MAX_FRAME, VETOES_MAX},
@@ -60,11 +63,12 @@ use crate::{
 pub(super) struct Shared {
     state: Mutex<State>,
     dialing: AsyncMutex<()>,
-    spec: watch::Sender<Option<Arc<SpecPush>>>,
+    spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
     // The count of gateways a frame of the controller stated last (`ControllerFrame.gateways`):
     // 0 until one states a count, and 1 where no controller is to state one. Written under
     // the state's lock (`Self::count`).
     gateways: watch::Sender<u32>,
+    hashing: Arc<ToldBlockSizes>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
     says_breaker: AtomicBool,
@@ -163,6 +167,25 @@ fn waited(frame: gateway_frame::Frame, late: bool) -> gateway_frame::Frame {
     }
 }
 
+fn hashing_of(hashing: &[ModelHashing]) -> Option<Arc<ModelBlockSizes>> {
+    #[cfg(test)]
+    super::tests::run_at_the_making();
+    let mut map = FxHashMap::default();
+    for entry in hashing {
+        if entry.model.is_empty() || entry.block_size == 0 {
+            continue;
+        }
+        if !matches!(
+            HashKind::try_from(entry.kind),
+            Ok(HashKind::Unspecified | HashKind::Token)
+        ) {
+            continue;
+        }
+        map.insert(Box::<str>::from(entry.model.as_str()), entry.block_size);
+    }
+    (!map.is_empty()).then(|| Arc::new(map))
+}
+
 impl Shared {
     /// A link's state ahead of its first session.
     pub(super) fn new() -> Arc<Self> {
@@ -201,6 +224,7 @@ impl Shared {
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
             gateways: watch::Sender::new(0),
+            hashing: Arc::default(),
             says_breaker: AtomicBool::new(false),
             keys: Mutex::default(),
         })
@@ -227,12 +251,21 @@ impl Shared {
         self.dialing.lock().await
     }
 
-    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<Arc<SpecPush>>> {
+    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<(u64, Arc<SpecPush>)>> {
         self.spec.subscribe()
     }
 
     pub(super) fn gateways(&self) -> watch::Receiver<u32> {
         self.gateways.subscribe()
+    }
+
+    #[inline]
+    pub(super) fn hashing_block_size(&self, model: &str) -> Option<u32> {
+        self.hashing.get(model)
+    }
+
+    pub(super) fn hashing(&self) -> Arc<ToldBlockSizes> {
+        Arc::clone(&self.hashing)
     }
 
     /// Keeps the count of gateways a frame states (`ControllerFrame.gateways`), and says whether
@@ -358,16 +391,28 @@ impl Shared {
         })
     }
 
-    /// The count is kept ahead of the decide stream's open: a controller that welcomes and then
-    /// refuses that stream stated its count all the same.
-    pub(super) fn welcomed(&self, session: u64, term: u64, gateways: Option<u32>) {
+    /// The count and told block sizes are kept ahead of the decide stream's open: a controller
+    /// that welcomes and then refuses that stream stated both all the same.
+    pub(super) fn welcomed(
+        &self,
+        session: u64,
+        term: u64,
+        gateways: Option<u32>,
+        hashing: &[ModelHashing],
+    ) {
+        let told = hashing_of(hashing);
         let mut state = self.state.lock();
         if state.session != session || term < state.floor {
+            drop(state);
+            drop(told);
             return;
         }
         state.floor = term;
         let alone = self.count(gateways.or(Some(1))) && gateways.is_none();
+        let old_hashing = self.hashing.set(told);
         drop(state);
+        // The replaced block sizes are freed outside the lock.
+        drop(old_hashing);
         if alone {
             warn!(
                 "the controller states no count of gateways: this gateway takes the whole of \
@@ -676,12 +721,20 @@ impl Shared {
         }
     }
 
-    pub(super) fn spec_ack(&self, generation: u64, taken: Result<(), String>) {
+    pub(super) fn spec_ack(
+        &self,
+        session: Option<u64>,
+        generation: u64,
+        taken: Result<(), String>,
+    ) {
         let mut state = self.state.lock();
         if taken.is_ok() {
             state.generation = generation;
         }
         state.refused = taken.is_err();
+        if session.is_some_and(|origin| state.session != origin) {
+            return;
+        }
         let frame = gateway_frame::Frame::SpecAck(SpecAck {
             generation,
             accepted: taken.is_ok(),
@@ -923,6 +976,10 @@ impl Shared {
     }
 
     pub(super) fn read_session(&self, session: u64, frame: ControllerFrame) {
+        let told = match &frame.frame {
+            Some(controller_frame::Frame::Hashing(push)) => hashing_of(&push.models),
+            _ => None,
+        };
         let mut state = self.state.lock();
         // A frame its reader held across its session's end.
         if state.session != session {
@@ -941,8 +998,14 @@ impl Shared {
                 Self::end(state, session, Error::NotLeader(not_leader.leader_address));
             }
             Some(controller_frame::Frame::Spec(push)) => {
-                let before = self.spec.send_replace(Some(Arc::new(push)));
+                let before = self.spec.send_replace(Some((session, Arc::new(push))));
                 drop(state);
+                drop(before);
+            }
+            Some(controller_frame::Frame::Hashing(_)) => {
+                let before = self.hashing.set(told);
+                drop(state);
+                // The replaced block sizes are freed outside the lock.
                 drop(before);
             }
             // A turn of a ticket the link has no room to keep ends the session, as a full report
@@ -1125,7 +1188,7 @@ impl Shared {
 #[derive(Debug)]
 pub(super) struct Pending<S: Deref<Target = Shared>> {
     shared: S,
-    session: u64,
+    pub(super) session: u64,
     id: Id,
     deadline: Option<Instant>,
     pub(super) answer: oneshot::Receiver<Answer>,

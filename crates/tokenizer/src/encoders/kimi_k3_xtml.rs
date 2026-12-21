@@ -35,7 +35,7 @@
 //! literal anchor spelled inside message text stays text, as the checkpoint's
 //! own encoder keeps it.
 
-use std::{cell::Cell, collections::HashMap};
+use std::{borrow::Cow, cell::Cell, collections::HashMap};
 
 use anyhow::{anyhow, Result};
 use serde::{ser::SerializeMap, Serialize, Serializer};
@@ -122,6 +122,41 @@ const SEP_TOKEN: &str = "<|sep|>";
 const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 /// The gateway's per-image anchor (`KimiK3VisionSpec::placeholder_token`).
 const MEDIA_ANCHOR: &str = "<|media_pad|>";
+
+mod static_attr {
+    /// A `'static` XTML attribute value with no `&` or `"`: `static_attr!` checks
+    /// this at compile time, while [`StaticAttr::new`] asserts when called directly.
+    #[derive(Clone, Copy)]
+    pub(super) struct StaticAttr(&'static str);
+
+    impl StaticAttr {
+        pub(super) const fn new(s: &'static str) -> Self {
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                assert!(
+                    bytes[i] != b'&' && bytes[i] != b'"',
+                    "static attr must not contain '&' or '\"'"
+                );
+                i += 1;
+            }
+            Self(s)
+        }
+
+        #[inline]
+        pub(super) const fn as_str(self) -> &'static str {
+            self.0
+        }
+    }
+}
+
+use static_attr::StaticAttr;
+
+macro_rules! static_attr {
+    ($s:expr) => {
+        const { StaticAttr::new($s) }
+    };
+}
 
 /// A rendered prompt and the span of its response-channel opener.
 #[derive(Debug)]
@@ -245,11 +280,10 @@ fn render_xtml(
     // role and would skip it; the same rule here.
     let developer = developer_messages_as_system(messages);
     let messages = developer.as_deref().unwrap_or(messages);
-    // Re-sort tool results by tool_call_id, then normalize each message
-    // (coerce tool-call arguments) — both side-effect free, mirroring the
-    // Python entry point. Tool schemas are written with sorted keys.
-    let reordered = normalize_xtml_tool_result_messages(messages);
-    let normalized: Vec<Value> = reordered.iter().map(normalize_message).collect();
+    // Re-sort tool results by `tool_call_id` only when a run actually changes
+    // order or resolved tool name; tool-call arguments normalize on the fly.
+    let reordered = find_dirty_tool_run(messages).map(|at| normalize_from(messages, at));
+    let messages = reordered.as_deref().unwrap_or(messages);
 
     // Top-level tools declaration, written with sorted keys by `push_tool_declare`.
     let tools: Option<&[Value]> = params.tools.filter(|t| !t.is_empty());
@@ -278,7 +312,7 @@ fn render_xtml(
     // a missing name by position, mirroring the Python module-local state.
     let mut cursor = ToolCallCursor::default();
 
-    for message in &normalized {
+    for message in messages {
         let obj = match message.as_object() {
             Some(o) => o,
             None => continue,
@@ -371,19 +405,37 @@ fn push_effort_directive(
     Ok(())
 }
 
-/// A `message` tag's attributes: the role and, when the message carries a
-/// non-empty `name`, the name.
-fn message_attrs(role: &str, obj: &Map<String, Value>) -> Vec<(&'static str, String)> {
-    let mut attrs = vec![("role", role.to_string())];
+/// Opens a `message` tag with its role and optional non-empty `name` attribute.
+fn push_open_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<String, Value>) {
     if let Some(name) = nonempty_name(obj) {
-        attrs.push(("name", name));
+        push_open_tag(
+            out,
+            "message",
+            &[
+                ("role", AttrVal::Static(role)),
+                ("name", AttrVal::Dynamic(name)),
+            ],
+        );
+    } else {
+        push_open_tag(out, "message", &[("role", AttrVal::Static(role))]);
     }
-    attrs
+}
+
+/// A whole `message` element with its role, optional non-empty `name`, and content.
+fn push_role_message(out: &mut Vec<PromptSegment>, role: StaticAttr, obj: &Map<String, Value>) {
+    push_open_message(out, role, obj);
+    push_content(out, obj.get("content"));
+    push_close_tag(out, "message");
+    push_end_of_msg(out);
 }
 
 /// A whole `message` element: the open tag with `attrs`, the content, the
 /// close tag and the end-of-message marker.
-fn push_message(out: &mut Vec<PromptSegment>, attrs: &[(&str, String)], content: Option<&Value>) {
+fn push_message(
+    out: &mut Vec<PromptSegment>,
+    attrs: &[(&str, AttrVal<'_>)],
+    content: Option<&Value>,
+) {
     push_open_tag(out, "message", attrs);
     push_content(out, content);
     push_close_tag(out, "message");
@@ -392,7 +444,7 @@ fn push_message(out: &mut Vec<PromptSegment>, attrs: &[(&str, String)], content:
 
 /// A user message: a `message` element with its role and name.
 fn push_user_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) {
-    push_message(out, &message_attrs("user", obj), obj.get("content"));
+    push_role_message(out, static_attr!("user"), obj);
 }
 
 /// A system message: a dynamic tool declaration when it carries tools, a
@@ -405,7 +457,7 @@ fn push_system_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) -
     {
         push_tool_declare(out, tools, true)?;
     } else {
-        push_message(out, &message_attrs("system", obj), obj.get("content"));
+        push_role_message(out, static_attr!("system"), obj);
     }
     Ok(())
 }
@@ -435,19 +487,52 @@ impl<'a> ToolCallCursor<'a> {
 
     /// The name of the call the result at `index` answers, by position, when
     /// the current turn made that many calls and the call names a function.
-    fn name_by_position(&self, index: usize) -> Option<String> {
-        let tcs = self.current_tool_calls?;
-        if index <= tcs.len() {
-            let tc = &tcs[index - 1];
-            let fnobj = function_or_self(tc);
-            fnobj
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        } else {
-            None
+    fn name_by_position(&self, index: usize) -> Option<&'a str> {
+        name_by_position(self.current_tool_calls?, index)
+    }
+}
+
+fn name_by_position(tool_calls: &[Value], index: usize) -> Option<&str> {
+    tool_call_name(tool_calls.get(index.checked_sub(1)?)?)
+}
+
+/// Formats `n` in base 10 into a stack buffer with no heap allocation.
+fn format_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return std::str::from_utf8(&buf[pos..]).unwrap_or_default();
         }
     }
+}
+
+/// Static decimal strings for small 1-based tool indices so common turns avoid heap copies.
+const STATIC_INDICES: [StaticAttr; 16] = [
+    static_attr!("1"),
+    static_attr!("2"),
+    static_attr!("3"),
+    static_attr!("4"),
+    static_attr!("5"),
+    static_attr!("6"),
+    static_attr!("7"),
+    static_attr!("8"),
+    static_attr!("9"),
+    static_attr!("10"),
+    static_attr!("11"),
+    static_attr!("12"),
+    static_attr!("13"),
+    static_attr!("14"),
+    static_attr!("15"),
+    static_attr!("16"),
+];
+
+fn attr_index<'a>(n: usize, buf: &'a mut [u8; 20]) -> AttrVal<'a> {
+    n.checked_sub(1)
+        .and_then(|i| STATIC_INDICES.get(i).copied())
+        .map_or_else(|| AttrVal::Dynamic(format_usize(n, buf)), AttrVal::Static)
 }
 
 /// A tool message: a `message` element with the tool's name (its own `tool`
@@ -463,7 +548,6 @@ fn push_tool_message(
         .get("tool")
         .and_then(Value::as_str)
         .or_else(|| obj.get("name").and_then(Value::as_str))
-        .map(str::to_string)
         .or_else(|| cursor.name_by_position(tool_index))
         .ok_or_else(|| {
             anyhow!(
@@ -471,12 +555,14 @@ fn push_tool_message(
                  or match a preceding assistant tool_call by order."
             )
         })?;
+    let mut buf = [0u8; 20];
+    let idx = attr_index(tool_index, &mut buf);
     push_message(
         out,
         &[
-            ("role", "tool".to_string()),
-            ("tool", tool_name),
-            ("index", tool_index.to_string()),
+            ("role", AttrVal::Static(static_attr!("tool"))),
+            ("tool", AttrVal::Dynamic(tool_name)),
+            ("index", idx),
         ],
         obj.get("content"),
     );
@@ -490,7 +576,7 @@ fn push_assistant_message(
     obj: &Map<String, Value>,
     thinking: bool,
 ) -> Result<()> {
-    push_open_tag(out, "message", &message_attrs("assistant", obj));
+    push_open_message(out, static_attr!("assistant"), obj);
     render_assistant_segments(out, obj, thinking)?;
     push_close_tag(out, "message");
     push_end_of_msg(out);
@@ -509,13 +595,13 @@ fn push_tool_choice(
     {
         Some("required") => push_internal_system_message(
             out,
-            "tool-choice",
+            static_attr!("tool-choice"),
             "The system is invoked with `tool_choice=required`.\n\
              You MUST call tools in the next message.",
         ),
         Some("none") => push_internal_system_message(
             out,
-            "tool-choice",
+            static_attr!("tool-choice"),
             "The system is invoked with `tool_choice=none`.\n\
              You MUST NOT call any tools in the next message.",
         ),
@@ -527,7 +613,11 @@ fn push_tool_choice(
 /// the turn starts in (`think` or `response`) opened; the span of that
 /// opener is what the reference bills as pending.
 fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::ops::Range<usize> {
-    push_open_tag(out, "message", &[("role", "assistant".to_string())]);
+    push_open_tag(
+        out,
+        "message",
+        &[("role", AttrVal::Static(static_attr!("assistant")))],
+    );
     let start = out.len();
     push_open_tag(out, if thinking { "think" } else { "response" }, &[]);
     start..out.len()
@@ -537,15 +627,48 @@ fn push_generation_prompt(out: &mut Vec<PromptSegment>, thinking: bool) -> std::
 // Rendering helpers (one segment per reference `_control` / `_text` call)
 // ---------------------------------------------------------------------------
 
+/// Attribute value passed to [`push_open_tag`]: `Static` borrows a `'static`
+/// [`StaticAttr`]; `Dynamic` copies request-derived or formatted strings.
+#[derive(Clone, Copy)]
+enum AttrVal<'a> {
+    Static(StaticAttr),
+    Dynamic(&'a str),
+}
+
 fn push_control(out: &mut Vec<PromptSegment>, text: &str) {
     if !text.is_empty() {
         out.push(PromptSegment::control(text));
     }
 }
 
+fn push_static_control(out: &mut Vec<PromptSegment>, text: &'static str) {
+    if !text.is_empty() {
+        out.push(PromptSegment::static_control(text));
+    }
+}
+
 fn push_text(out: &mut Vec<PromptSegment>, text: &str) {
     if !text.is_empty() {
         out.push(PromptSegment::text(text));
+    }
+}
+
+fn push_static_text(out: &mut Vec<PromptSegment>, text: &'static str) {
+    if !text.is_empty() {
+        out.push(PromptSegment::static_text(text));
+    }
+}
+
+fn push_text_owned(out: &mut Vec<PromptSegment>, text: String) {
+    if !text.is_empty() {
+        out.push(PromptSegment::text(text));
+    }
+}
+
+fn push_text_cow(out: &mut Vec<PromptSegment>, text: Cow<'_, str>) {
+    match text {
+        Cow::Borrowed(s) => push_text(out, s),
+        Cow::Owned(s) => push_text_owned(out, s),
     }
 }
 
@@ -557,48 +680,98 @@ fn push_message_text(out: &mut Vec<PromptSegment>, text: &str) {
     push_text(out, text);
 }
 
-fn escape_attr_value(value: &str) -> String {
-    value.replace('&', "&amp;").replace('"', "&quot;")
-}
-
-fn push_attr(out: &mut Vec<PromptSegment>, key: &str, value: &str) {
-    push_text(out, &format!(" {key}"));
-    push_text(out, "=\"");
-    push_text(out, &escape_attr_value(value));
-    push_text(out, "\"");
-}
-
-fn push_open_tag(out: &mut Vec<PromptSegment>, tag: &str, attrs: &[(&str, String)]) {
-    push_control(out, OPEN_TOKEN);
-    push_text(out, tag);
-    for (key, value) in attrs {
-        push_attr(out, key, value);
+fn escape_attr_value(value: &str) -> Cow<'_, str> {
+    if value.as_bytes().iter().any(|&b| b == b'&' || b == b'"') {
+        Cow::Owned(value.replace('&', "&amp;").replace('"', "&quot;"))
+    } else {
+        Cow::Borrowed(value)
     }
-    push_control(out, SEP_TOKEN);
 }
 
-fn push_close_tag(out: &mut Vec<PromptSegment>, tag: &str) {
-    push_control(out, CLOSE_TOKEN);
-    push_text(out, tag);
-    push_control(out, SEP_TOKEN);
+fn spaced_attr_key(key: &str) -> Cow<'static, str> {
+    match key {
+        "role" => Cow::Borrowed(" role"),
+        "name" => Cow::Borrowed(" name"),
+        "type" => Cow::Borrowed(" type"),
+        "tool" => Cow::Borrowed(" tool"),
+        "index" => Cow::Borrowed(" index"),
+        "key" => Cow::Borrowed(" key"),
+        other => {
+            let mut spaced = String::with_capacity(other.len() + 1);
+            spaced.push(' ');
+            spaced.push_str(other);
+            Cow::Owned(spaced)
+        }
+    }
+}
+
+fn push_attr_val(out: &mut Vec<PromptSegment>, key: &str, value: AttrVal<'_>) {
+    out.push(PromptSegment::cow_text(spaced_attr_key(key)));
+    push_static_text(out, "=\"");
+    match value {
+        AttrVal::Static(s) => push_static_text(out, s.as_str()),
+        AttrVal::Dynamic(s) => push_text_cow(out, escape_attr_value(s)),
+    }
+    push_static_text(out, "\"");
+}
+
+#[cfg(test)]
+fn push_attr(out: &mut Vec<PromptSegment>, key: &str, value: &str) {
+    push_attr_val(out, key, AttrVal::Dynamic(value));
+}
+
+fn push_open_tag(out: &mut Vec<PromptSegment>, tag: &'static str, attrs: &[(&str, AttrVal<'_>)]) {
+    push_static_control(out, OPEN_TOKEN);
+    push_static_text(out, tag);
+    for &(key, value) in attrs {
+        push_attr_val(out, key, value);
+    }
+    push_static_control(out, SEP_TOKEN);
+}
+
+fn push_close_tag(out: &mut Vec<PromptSegment>, tag: &'static str) {
+    push_static_control(out, CLOSE_TOKEN);
+    push_static_text(out, tag);
+    push_static_control(out, SEP_TOKEN);
 }
 
 fn push_end_of_msg(out: &mut Vec<PromptSegment>) {
-    push_control(out, END_OF_MSG_TOKEN);
+    push_static_control(out, END_OF_MSG_TOKEN);
 }
 
 /// Emit an internal `role="system"` message with the given `type` and a
 /// (stripped) body, mirroring the Python `_internal_system_message` helper.
-fn push_internal_system_message(out: &mut Vec<PromptSegment>, message_type: &str, body: &str) {
+fn push_internal_system_message(
+    out: &mut Vec<PromptSegment>,
+    message_type: StaticAttr,
+    body: &'static str,
+) {
     push_open_tag(
         out,
         "message",
         &[
-            ("role", "system".to_string()),
-            ("type", message_type.to_string()),
+            ("role", AttrVal::Static(static_attr!("system"))),
+            ("type", AttrVal::Static(message_type)),
         ],
     );
-    push_text(out, body.trim());
+    push_static_text(out, body.trim());
+    push_close_tag(out, "message");
+    push_end_of_msg(out);
+}
+
+/// Moves a pre-trimmed owned body into an internal system message.
+fn push_internal_system_owned(
+    out: &mut Vec<PromptSegment>,
+    message_type: StaticAttr,
+    body: String,
+) {
+    debug_assert_eq!(body, body.trim(), "owned system body must be pre-trimmed");
+    let attrs = [
+        ("role", AttrVal::Static(static_attr!("system"))),
+        ("type", AttrVal::Static(message_type)),
+    ];
+    push_open_tag(out, "message", &attrs);
+    push_text_owned(out, body);
     push_close_tag(out, "message");
     push_end_of_msg(out);
 }
@@ -614,7 +787,7 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
             for part in parts {
                 let ty = part.get("type").and_then(Value::as_str);
                 if matches!(ty, Some("image") | Some("image_url")) {
-                    push_control(out, MEDIA_ANCHOR);
+                    push_static_control(out, MEDIA_ANCHOR);
                 } else if let Some(text) = part.get("text").and_then(Value::as_str) {
                     push_message_text(out, text);
                 }
@@ -646,17 +819,7 @@ fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: boo
              ```json\n{compact}\n```"
         )
     };
-    push_open_tag(
-        out,
-        "message",
-        &[
-            ("role", "system".to_string()),
-            ("type", "tool-declare".to_string()),
-        ],
-    );
-    push_text(out, &body);
-    push_close_tag(out, "message");
-    push_end_of_msg(out);
+    push_internal_system_owned(out, static_attr!("tool-declare"), body);
     Ok(())
 }
 
@@ -677,7 +840,7 @@ fn push_thinking_effort(out: &mut Vec<PromptSegment>, effort: &str) {
         ),
         effort = effort,
     );
-    push_internal_system_message(out, "thinking-effort", &body);
+    push_internal_system_owned(out, static_attr!("thinking-effort"), body);
 }
 
 /// Emit the `response-format` internal system message for `json_object` /
@@ -697,7 +860,7 @@ fn push_response_format(
     match response_type {
         Some("json_object") => push_internal_system_message(
             out,
-            "response-format",
+            static_attr!("response-format"),
             "The system is invoked with `response_format=json_object`.\n\
              Your response must be raw JSON data without markdown code \
              blocks (```json) or any additional formatting.",
@@ -724,7 +887,7 @@ fn push_response_format(
                  The JSON data must match the following schema:\n\
                  ```json\n{schema}\n```"
             );
-            push_internal_system_message(out, "response-format", &body);
+            push_internal_system_owned(out, static_attr!("response-format"), body);
         }
         _ => {}
     }
@@ -749,10 +912,7 @@ fn render_assistant_segments(
             .or_else(|| msg.get("reasoning"));
         push_open_tag(out, "think", &[]);
         if let Some(rc) = reasoning {
-            let rc_str = plain_string(rc);
-            if !rc_str.is_empty() {
-                push_message_text(out, &rc_str);
-            }
+            push_text_cow(out, plain_string(rc));
         }
         push_close_tag(out, "think");
     }
@@ -768,30 +928,38 @@ fn render_assistant_segments(
     {
         push_open_tag(out, "tools", &[]);
         for (idx, tool_call) in tool_calls.iter().enumerate() {
-            let index = idx + 1;
             let fnobj = function_or_self(tool_call);
             let name = fnobj
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("Kimi K3 tool call is missing a function name"))?;
+            let mut buf = [0u8; 20];
+            let idx = attr_index(idx + 1, &mut buf);
             push_open_tag(
                 out,
                 "call",
-                &[("tool", name.to_string()), ("index", index.to_string())],
+                &[("tool", AttrVal::Dynamic(name)), ("index", idx)],
             );
-            let json_block = fnobj.get("_xtml_json_block").and_then(Value::as_str);
-            if let Some(block) = json_block {
-                push_open_tag(out, "json", &[("type", "object".to_string())]);
+            let resolved = resolve_tool_arguments(fnobj.get("arguments"));
+            if let NormalizedArgs::JsonBlock(block) = resolved {
+                push_open_tag(
+                    out,
+                    "json",
+                    &[("type", AttrVal::Static(static_attr!("object")))],
+                );
                 push_message_text(out, block);
                 push_close_tag(out, "json");
-            } else if let Some(args) = fnobj.get("arguments").and_then(Value::as_object) {
-                for (key, value) in args {
+            } else if let NormalizedArgs::Args(args) = resolved {
+                for (key, value) in args.as_ref() {
                     push_open_tag(
                         out,
                         "argument",
-                        &[("key", key.clone()), ("type", xtml_type(value))],
+                        &[
+                            ("key", AttrVal::Dynamic(key.as_str())),
+                            ("type", AttrVal::Static(xtml_type(value))),
+                        ],
                     );
-                    push_message_text(out, &xtml_value(value));
+                    push_xtml_value(out, value);
                     push_close_tag(out, "argument");
                 }
             }
@@ -813,45 +981,45 @@ fn function_or_self(tool_call: &Value) -> &Value {
     }
 }
 
-fn nonempty_name(obj: &Map<String, Value>) -> Option<String> {
+fn nonempty_name(obj: &Map<String, Value>) -> Option<&str> {
     obj.get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 // ---------------------------------------------------------------------------
 // XTML value typing
 // ---------------------------------------------------------------------------
 
-fn xtml_type(value: &Value) -> String {
+fn xtml_type(value: &Value) -> StaticAttr {
     match value {
-        Value::Bool(_) => "boolean",
-        Value::Null => "null",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Object(_) => "object",
-        Value::Array(_) => "array",
+        Value::Bool(_) => static_attr!("boolean"),
+        Value::Null => static_attr!("null"),
+        Value::Number(_) => static_attr!("number"),
+        Value::String(_) => static_attr!("string"),
+        Value::Object(_) => static_attr!("object"),
+        Value::Array(_) => static_attr!("array"),
     }
-    .to_string()
 }
 
 /// `_xtml_value`: strings pass through verbatim; everything else is written as
-/// the reference's `json.dumps(value, ensure_ascii=False)` writes it, so an
-/// object or array value has `", "` and `": "` between its items and keeps the
-/// key order of the call.
-fn xtml_value(value: &Value) -> String {
+/// the reference's `json.dumps(value, ensure_ascii=False)` writes it (spaced
+/// `", "` / `": "`, key order kept), so `true`, `false` and `null` borrow that spelling.
+fn push_xtml_value(out: &mut Vec<PromptSegment>, value: &Value) {
     match value {
-        Value::String(s) => s.clone(),
-        other => json_dumps::to_string(other),
+        Value::String(s) => push_text(out, s),
+        Value::Bool(true) => push_static_text(out, "true"),
+        Value::Bool(false) => push_static_text(out, "false"),
+        Value::Null => push_static_text(out, "null"),
+        other => push_text_owned(out, json_dumps::to_string(other)),
     }
 }
 
 /// `str(value)` for text emission: strings verbatim, everything else JSON.
-fn plain_string(value: &Value) -> String {
+fn plain_string(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        other => Cow::Owned(serde_json::to_string(other).unwrap_or_default()),
     }
 }
 
@@ -867,13 +1035,13 @@ fn is_truthy(value: &Value) -> bool {
 }
 
 /// `str(scalar)` used for tool-call-id keys.
-fn scalar_str(value: &Value) -> String {
+fn scalar_str(value: &Value) -> Cow<'_, str> {
     match value {
-        Value::String(s) => s.clone(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Null => "None".to_string(),
-        other => other.to_string(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Bool(true) => Cow::Borrowed("True"),
+        Value::Bool(false) => Cow::Borrowed("False"),
+        Value::Null => Cow::Borrowed("None"),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -896,10 +1064,6 @@ fn json_compact(value: &impl Serialize, spelled_apart: &Cell<bool>) -> Result<St
             .map_err(Into::into);
     }
     Ok(text)
-}
-
-fn empty_object() -> Value {
-    Value::Object(Map::new())
 }
 
 /// A value that serializes with the keys of every object in ascending order
@@ -958,129 +1122,157 @@ impl Serialize for SortedKeys<'_> {
 // Message normalization (side-effect free — inputs are never mutated)
 // ---------------------------------------------------------------------------
 
-/// Coerce a tool call's `arguments` into `(object, optional_raw_json_block)`.
+/// Resolved form of one tool call's `arguments` field without cloning messages.
+enum NormalizedArgs<'a> {
+    Empty,
+    Args(Cow<'a, Map<String, Value>>),
+    JsonBlock(&'a str),
+}
+
+/// Coerce a tool call's `arguments` without mutating or cloning the message.
 ///
-/// Mirrors Python's `normalize_tool_arguments`, but is infallible: malformed
-/// argument types that the Python reference would `raise` on instead degrade to
-/// empty arguments (or, for unparsable strings, a raw JSON block), so a single
-/// bad tool call cannot abort the whole render.
-fn normalize_tool_arguments(arguments: Option<&Value>) -> (Value, Option<String>) {
+/// Infallible vs Python's `normalize_tool_arguments`: malformed types degrade
+/// to empty args or a raw JSON block so one bad call cannot abort rendering.
+/// A caller-supplied `_xtml_json_block` is never read.
+fn resolve_tool_arguments(arguments: Option<&Value>) -> NormalizedArgs<'_> {
     match arguments {
-        None | Some(Value::Null) => (empty_object(), None),
-        Some(Value::Object(m)) => (Value::Object(m.clone()), None),
+        None | Some(Value::Null) => NormalizedArgs::Empty,
+        Some(Value::Object(map)) => NormalizedArgs::Args(Cow::Borrowed(map)),
         Some(Value::String(s)) => {
-            // An empty string is no arguments; a blank one is not JSON and is
-            // kept as a raw block below.
+            // Empty string is no args; blank string is non-JSON and stays a block.
             if s.is_empty() {
-                return (empty_object(), None);
+                return NormalizedArgs::Empty;
             }
             match serde_json::from_str::<Value>(s) {
-                Ok(Value::Object(m)) => (Value::Object(m), None),
-                // Non-object JSON (Python raises); keep the raw text as a block.
-                Ok(_) => (empty_object(), Some(s.clone())),
-                // Unparsable (Python's `except: return {}, arguments`).
-                Err(_) => (empty_object(), Some(s.clone())),
+                Ok(Value::Object(map)) => NormalizedArgs::Args(Cow::Owned(map)),
+                // Non-object JSON (Python raises) or unparsable: keep raw text as block.
+                Ok(_) | Err(_) => NormalizedArgs::JsonBlock(s.as_str()),
             }
         }
-        // Non-str/non-dict (Python raises TypeError); drop to empty arguments.
-        Some(_) => (empty_object(), None),
+        // Non-str/non-dict (Python raises TypeError): degrade to empty args.
+        Some(_) => NormalizedArgs::Empty,
     }
 }
 
-/// Normalize any `tool_calls[].arguments` of a message.
-fn normalize_message(message: &Value) -> Value {
-    let obj = match message.as_object() {
-        Some(o) => o,
-        None => return message.clone(),
-    };
-    let mut normalized = obj.clone();
+/// Turn size at which tool-call lookup switches from linear scan to borrowed map.
+const TOOL_INDEX_MAP_MIN: usize = 16;
 
-    let tool_calls = match normalized.get("tool_calls").and_then(Value::as_array) {
-        Some(tc) if !tc.is_empty() => tc.clone(),
-        _ => return Value::Object(normalized),
-    };
-
-    let mut normalized_calls: Vec<Value> = Vec::with_capacity(tool_calls.len());
-    for tool_call in &tool_calls {
-        let tc_obj = match tool_call.as_object() {
-            Some(o) => o,
-            None => {
-                normalized_calls.push(tool_call.clone());
-                continue;
-            }
-        };
-        let mut tc = tc_obj.clone();
-        match tc.get("function").and_then(|f| f.as_object()).cloned() {
-            Some(mut fnmap) => {
-                let (args, json_block) = normalize_tool_arguments(fnmap.get("arguments"));
-                fnmap.insert("arguments".to_string(), args);
-                apply_json_block(&mut fnmap, json_block);
-                tc.insert("function".to_string(), Value::Object(fnmap));
-            }
-            None => {
-                let (args, json_block) = normalize_tool_arguments(tc.get("arguments"));
-                tc.insert("arguments".to_string(), args);
-                apply_json_block(&mut tc, json_block);
-            }
-        }
-        normalized_calls.push(Value::Object(tc));
-    }
-    normalized.insert("tool_calls".to_string(), Value::Array(normalized_calls));
-    Value::Object(normalized)
+/// First-match-wins `tool_calls[].id` -> `(1-based position, function name)`.
+/// Scans in place when the turn has fewer than [`TOOL_INDEX_MAP_MIN`] calls and
+/// every id is a string, a bool or absent, so no lookup allocates. Otherwise it
+/// builds a map, converting each number, array or object id once, at build time.
+enum ToolCallIndex<'a> {
+    Scan(&'a [Value]),
+    Map(HashMap<Cow<'a, str>, (usize, Option<&'a str>)>),
 }
 
-fn apply_json_block(map: &mut Map<String, Value>, json_block: Option<String>) {
-    match json_block {
-        None => {
-            map.remove("_xtml_json_block");
+impl<'a> ToolCallIndex<'a> {
+    fn from_slice(tool_calls: &'a [Value]) -> Self {
+        if tool_calls.len() < TOOL_INDEX_MAP_MIN
+            && tool_calls.iter().all(|tc| {
+                matches!(
+                    raw_call_id(tc),
+                    None | Some(Value::String(_) | Value::Bool(_))
+                )
+            })
+        {
+            return Self::Scan(tool_calls);
         }
-        Some(block) => {
-            map.insert("_xtml_json_block".to_string(), Value::String(block));
+        let mut map = HashMap::new();
+        for (pos0, tc) in tool_calls.iter().enumerate() {
+            if let Some(id) = raw_call_id(tc) {
+                map.entry(scalar_str(id))
+                    .or_insert_with(|| (pos0 + 1, tool_call_name(tc)));
+            }
+        }
+        Self::Map(map)
+    }
+
+    fn match_message(&self, msg: &Value) -> Option<(usize, Option<&'a str>)> {
+        let key = msg
+            .get("tool_call_id")
+            .or_else(|| msg.get("id"))
+            .filter(|v| !v.is_null())
+            .map(scalar_str)?;
+        match self {
+            Self::Scan(tcs) => tcs.iter().enumerate().find_map(|(pos0, tc)| {
+                let id = raw_call_id(tc)?;
+                (scalar_str(id).as_ref() == key.as_ref()).then(|| (pos0 + 1, tool_call_name(tc)))
+            }),
+            Self::Map(map) => map.get(key.as_ref()).copied(),
         }
     }
 }
 
-/// Map assistant `tool_calls[].id` to `(1-based position, function name)`.
-///
-/// Every entry advances the position (even an id-less one); duplicate ids keep
-/// their first occurrence.
-fn tool_call_id_index(tool_calls: &Value) -> Vec<(String, usize, Option<String>)> {
-    let mut index: Vec<(String, usize, Option<String>)> = Vec::new();
-    let arr = match tool_calls.as_array() {
-        Some(a) => a,
-        None => return index,
-    };
-    for (pos0, tool_call) in arr.iter().enumerate() {
-        let position = pos0 + 1;
-        let tc_obj = match tool_call.as_object() {
-            Some(o) => o,
-            None => continue,
-        };
-        let call_id = match tc_obj.get("id") {
-            Some(v) if !v.is_null() => v,
-            _ => continue,
-        };
-        let key = scalar_str(call_id);
-        if index.iter().any(|(k, _, _)| k == &key) {
+fn raw_call_id(tool_call: &Value) -> Option<&Value> {
+    tool_call.as_object()?.get("id").filter(|v| !v.is_null())
+}
+
+fn tool_call_name(tool_call: &Value) -> Option<&str> {
+    function_or_self(tool_call)
+        .get("name")
+        .and_then(Value::as_str)
+}
+
+fn assistant_tool_calls(msg: &Value) -> Option<&[Value]> {
+    msg.get("tool_calls")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(Vec::as_slice)
+}
+
+/// Finds the first `tool` run where normalization would reorder messages or
+/// change a resolved tool name, returning its start offset and the turn's
+/// already-built [`ToolCallIndex`] so the normalizer reuses it without rebuild.
+fn find_dirty_tool_run<'a>(messages: &'a [Value]) -> Option<(usize, ToolCallIndex<'a>)> {
+    if !messages.iter().any(|m| role_of(m) == Some("tool")) {
+        return None;
+    }
+    let mut current_tool_calls: Option<&'a [Value]> = None;
+    let mut current_index: Option<ToolCallIndex<'a>> = None;
+    let mut tool_index = 0usize;
+    let mut i = 0usize;
+    while i < messages.len() {
+        let role = role_of(&messages[i]);
+        if role == Some("assistant") {
+            current_tool_calls = assistant_tool_calls(&messages[i]);
+            current_index = None;
+            tool_index = 0;
+            i += 1;
             continue;
         }
-        let name = match tc_obj.get("function").and_then(|f| f.as_object()) {
-            Some(f) => f.get("name").and_then(Value::as_str).map(str::to_string),
-            None => tc_obj
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+        if role != Some("tool") {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < messages.len() && role_of(&messages[i]) == Some("tool") {
+            i += 1;
+        }
+        let base = tool_index;
+        tool_index += i - start;
+        let Some(calls) = current_tool_calls else {
+            continue;
         };
-        index.push((key, position, name));
+        let index = current_index.get_or_insert_with(|| ToolCallIndex::from_slice(calls));
+        let mut prev = 0;
+        let run = &messages[start..i];
+        if run.iter().enumerate().try_fold(false, |dirty, (off, msg)| {
+            let (pos, name) = index.match_message(msg)?;
+            let cur = msg
+                .get("tool")
+                .and_then(Value::as_str)
+                .or_else(|| msg.get("name").and_then(Value::as_str))
+                .or_else(|| name_by_position(calls, base + off + 1));
+            let changed = dirty || pos < prev || name.is_some_and(|nm| cur != Some(nm));
+            prev = pos;
+            Some(changed)
+        }) == Some(true)
+        {
+            return current_index.map(|idx| (start, idx));
+        }
     }
-    index
-}
-
-fn lookup_index<'a>(
-    index: &'a [(String, usize, Option<String>)],
-    key: &str,
-) -> Option<&'a (String, usize, Option<String>)> {
-    index.iter().find(|(k, _, _)| k == key)
+    None
 }
 
 /// Re-sort each run of consecutive `tool` messages into the most recent
@@ -1089,23 +1281,21 @@ fn lookup_index<'a>(
 /// A fully-matched run is sorted by the matched 1-based position (stable on
 /// original offset) and each matched message's `tool`/`name` is rewritten to the
 /// authoritative call name. A run that cannot be fully matched is left
-/// untouched. Side-effect free: matched messages are shallow-copied; every other
-/// message is cloned through unchanged. Re-running is idempotent.
-fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
+/// untouched. `at` must come from [`find_dirty_tool_run`] on the same `messages`
+/// (earlier runs render the same unnormalized; `at.1` is the latest assistant turn).
+fn normalize_from<'a>(messages: &'a [Value], at: (usize, ToolCallIndex<'a>)) -> Vec<Value> {
     let mut output: Vec<Value> = Vec::with_capacity(messages.len());
-    let mut current_index: Vec<(String, usize, Option<String>)> = Vec::new();
+    let (mut i, mut current_index) = at;
+    output.extend_from_slice(&messages[..i]);
     let n = messages.len();
-    let mut i = 0;
 
     while i < n {
         let message = &messages[i];
         let role = role_of(message);
 
         if role == Some("assistant") {
-            current_index = match message.get("tool_calls") {
-                Some(v) if v.as_array().is_some_and(|a| !a.is_empty()) => tool_call_id_index(v),
-                _ => Vec::new(),
-            };
+            current_index = assistant_tool_calls(message)
+                .map_or(ToolCallIndex::Scan(&[]), ToolCallIndex::from_slice);
             output.push(message.clone());
             i += 1;
             continue;
@@ -1118,24 +1308,18 @@ fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
         }
 
         // Gather a run of consecutive tool messages.
-        let mut run: Vec<(Option<usize>, usize, &Value, Option<String>)> = Vec::new();
+        let mut run: Vec<(Option<usize>, usize, &Value, Option<&str>)> = Vec::new();
         let mut unresolved = false;
         let mut offset = 0;
         while i < n && role_of(&messages[i]) == Some("tool") {
             let tool_message = &messages[i];
-            let call_id = tool_message
-                .get("tool_call_id")
-                .or_else(|| tool_message.get("id"))
-                .filter(|v| !v.is_null());
-            let matched = call_id
-                .map(scalar_str)
-                .and_then(|k| lookup_index(&current_index, &k).cloned());
+            let matched = current_index.match_message(tool_message);
             match matched {
                 None => {
                     unresolved = true;
                     run.push((None, offset, tool_message, None));
                 }
-                Some((_, position, name)) => {
+                Some((position, name)) => {
                     run.push((Some(position), offset, tool_message, name));
                 }
             }
@@ -1154,9 +1338,9 @@ fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
                     None => output.push(tool_message.clone()),
                     Some(nm) => {
                         let mut resolved = tool_message.as_object().cloned().unwrap_or_default();
-                        resolved.insert("tool".to_string(), Value::String(nm.clone()));
+                        resolved.insert("tool".to_string(), Value::String(nm.to_string()));
                         if resolved.contains_key("name") {
-                            resolved.insert("name".to_string(), Value::String(nm));
+                            resolved.insert("name".to_string(), Value::String(nm.to_string()));
                         }
                         output.push(Value::Object(resolved));
                     }
@@ -1182,6 +1366,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn needs_tool_result_normalization(messages: &[Value]) -> bool {
+        find_dirty_tool_run(messages).is_some()
+    }
+
+    fn normalize_xtml_tool_result_messages(messages: &[Value]) -> Vec<Value> {
+        normalize_from(messages, (0, ToolCallIndex::Scan(&[])))
+    }
 
     fn params(thinking: Option<bool>, tools: Option<&[Value]>) -> ChatTemplateParams<'_> {
         ChatTemplateParams {
@@ -1629,7 +1821,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("fixture `{case}` has no segments"))
                 .iter()
                 .map(|s| PromptSegment {
-                    text: s["text"].as_str().unwrap().to_string(),
+                    text: s["text"].as_str().unwrap().to_string().into(),
                     allow_special: s["allow_special"].as_bool().unwrap(),
                 })
                 .collect()
@@ -2314,5 +2506,801 @@ mod tests {
             apply_kimi_k3_xtml(&system, &params(None, None)).unwrap()
         );
         assert!(rendered.contains("Answer in one word."), "{rendered}");
+    }
+
+    // --- No-clone road, normalization shapes, and borrowed attributes --------
+
+    /// Every normalization shape routes through the cloning fallback and renders
+    /// identical segments; unchanged conversations stay on the no-clone road.
+    #[test]
+    fn normalization_shapes_pin_old_road_and_unchanged_inputs_borrow() {
+        // 1. Developer role (including non-leading developer merging with system
+        //    and stripping `tools`) uses `developer_messages_as_system`.
+        let dev_merge = vec![
+            json!({"role": "system", "content": "sys1"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "developer", "content": "dev2", "tools": [{"type": "function"}]}),
+        ];
+        assert!(developer_messages_as_system(&dev_merge).is_some());
+        let dev_segs = render_xtml(KimiXtml::K3, &dev_merge, &params(Some(false), None), None)
+            .unwrap()
+            .segments;
+        let dev_text = join_segments(&dev_segs);
+        assert!(dev_text.contains("sys1\n\ndev2"), "got: {dev_text}");
+        assert!(!dev_text.contains("tool-declare"), "got: {dev_text}");
+
+        // 2. Out-of-order consecutive `tool` run reorders via the old road.
+        let out_of_order = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "alpha", "arguments": {"x": 1}}},
+                    {"id": "c2", "function": {"name": "beta", "arguments": "{\"y\": 2}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "name": "beta", "content": "r2"}),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "alpha", "content": "r1"}),
+        ];
+        assert!(needs_tool_result_normalization(&out_of_order));
+        let ooo_text = apply_kimi_k3_xtml(&out_of_order, &params(Some(false), None)).unwrap();
+        let pos_r1 = ooo_text
+            .find("tool=\"alpha\" index=\"1\"<|sep|>r1")
+            .unwrap();
+        let pos_r2 = ooo_text.find("tool=\"beta\" index=\"2\"<|sep|>r2").unwrap();
+        assert!(pos_r1 < pos_r2, "expected alpha before beta: {ooo_text}");
+
+        // 3. Stale `tool`/`name` on a matched tool message rewrites via the old road.
+        let stale_name = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "real_fn", "arguments": {}}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "wrong_fn", "content": "ok"}),
+        ];
+        assert!(needs_tool_result_normalization(&stale_name));
+        let stale_text = apply_kimi_k3_xtml(&stale_name, &params(Some(false), None)).unwrap();
+        assert!(
+            stale_text.contains("tool=\"real_fn\" index=\"1\"<|sep|>ok"),
+            "got: {stale_text}"
+        );
+
+        // 4. Skipped first call with nameless tool result needs the old road so
+        //    its matched call name overrides positional lookup.
+        let skipped_nameless = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "first_fn", "arguments": {}}},
+                    {"id": "c2", "function": {"name": "second_fn", "arguments": {}}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "only_second"}),
+        ];
+        assert!(needs_tool_result_normalization(&skipped_nameless));
+        let skip_text = apply_kimi_k3_xtml(&skipped_nameless, &params(Some(false), None)).unwrap();
+        assert!(
+            skip_text.contains("tool=\"second_fn\" index=\"1\"<|sep|>only_second"),
+            "got: {skip_text}"
+        );
+
+        // 5. Unchanged conversations (ordinary turns, `name`-only in-order
+        //    tool runs, unresolved out-of-order runs) take the no-clone road and
+        //    match the cloning normalizer segment for segment.
+        let unchanged_cases = [
+            vec![
+                json!({"role": "system", "content": "s"}),
+                json!({"role": "user", "content": "u"}),
+                json!({
+                    "role": "assistant",
+                    "content": "a",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": "{\"k\":\"v\"}",
+                            "_xtml_json_block": "ignored_by_normalizer"
+                        }
+                    }]
+                }),
+                json!({"role": "tool", "tool_call_id": "call_1", "name": "lookup", "content": "r"}),
+            ],
+            vec![
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "f1", "arguments": ""}},
+                        {"id": "c2", "function": {"name": "f2", "arguments": "{bad"}}
+                    ]
+                }),
+                json!({"role": "tool", "tool_call_id": "c2", "name": "f2", "content": "r2"}),
+                json!({"role": "tool", "tool_call_id": "unknown", "name": "f1", "content": "r1"}),
+            ],
+        ];
+        for (case_idx, msgs) in unchanged_cases.iter().enumerate() {
+            assert!(developer_messages_as_system(msgs).is_none());
+            assert!(!needs_tool_result_normalization(msgs));
+            let direct = render_xtml(KimiXtml::K3, msgs, &params(Some(true), None), None).unwrap();
+            let cloned = normalize_xtml_tool_result_messages(msgs);
+            let via_old =
+                render_xtml(KimiXtml::K3, &cloned, &params(Some(true), None), None).unwrap();
+            assert_eq!(direct.segments, via_old.segments);
+            assert_eq!(direct.pending, via_old.pending);
+            if case_idx == 0 {
+                // Pin that caller-supplied `_xtml_json_block` is ignored.
+                let mut without_block = msgs.clone();
+                without_block[2]["tool_calls"][0]["function"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("_xtml_json_block");
+                let baseline = render_xtml(
+                    KimiXtml::K3,
+                    &without_block,
+                    &params(Some(true), None),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(direct.segments, baseline.segments);
+                assert_eq!(direct.pending, baseline.pending);
+                assert!(!join_segments(&direct.segments).contains("ignored_by_normalizer"));
+            }
+        }
+    }
+
+    /// Pins fallback arms of `resolve_tool_arguments`: non-object JSON strings
+    /// become `<json>` blocks; non-string/non-object values and `null` become empty.
+    #[test]
+    fn resolve_tool_arguments_fallback_arms_match_reference() {
+        for raw in ["[1, 2]", "42"] {
+            let msgs = vec![json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "f", "arguments": raw}}]
+            })];
+            let rendered = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+            let want = format!("<|open|>json type=\"object\"<|sep|>{raw}<|close|>json<|sep|>");
+            assert!(rendered.contains(&want), "raw={raw} got={rendered}");
+        }
+        for bad in [json!(3), json!([1]), json!(true), json!(null)] {
+            let msgs = vec![json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "f", "arguments": bad}}]
+            })];
+            let rendered = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+            let want = "<|open|>call tool=\"f\" index=\"1\"<|sep|><|close|>call<|sep|>";
+            assert!(rendered.contains(want), "bad={bad} got={rendered}");
+        }
+    }
+
+    /// Independent naive first-match oracle for `ToolCallIndex::match_message`.
+    fn naive_first_match<'a>(calls: &'a [Value], msg: &Value) -> Option<(usize, Option<&'a str>)> {
+        let to_key = |v: &Value| -> String {
+            match v {
+                Value::String(s) => s.clone(),
+                Value::Bool(true) => "True".to_string(),
+                Value::Bool(false) => "False".to_string(),
+                Value::Null => "None".to_string(),
+                other => other.to_string(),
+            }
+        };
+        let key = msg
+            .get("tool_call_id")
+            .or_else(|| msg.get("id"))
+            .filter(|v| !v.is_null())
+            .map(to_key)?;
+        for (pos0, call) in calls.iter().enumerate() {
+            let Some(cid) = call
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .filter(|v| !v.is_null())
+            else {
+                continue;
+            };
+            if to_key(cid) == key {
+                let name = match call.get("function") {
+                    Some(f) if f.is_object() => f.get("name").and_then(Value::as_str),
+                    _ => call.get("name").and_then(Value::as_str),
+                };
+                return Some((pos0 + 1, name));
+            }
+        }
+        None
+    }
+
+    /// A large turn (map lookup) with a duplicate id resolves to the first call.
+    #[test]
+    fn large_turn_duplicate_id_first_match_wins() {
+        let mut calls: Vec<Value> = (0..16)
+            .map(|i| {
+                json!({"id": format!("c{i}"), "function": {"name": format!("f{i}"), "arguments": {}}})
+            })
+            .collect();
+        calls.push(json!({"id": "c0", "function": {"name": "dup_last", "arguments": {}}}));
+        let msgs = vec![
+            json!({"role": "assistant", "content": "", "tool_calls": calls}),
+            json!({"role": "tool", "tool_call_id": "c0", "content": "r0"}),
+        ];
+        let tool_calls = msgs[0]["tool_calls"].as_array().unwrap();
+        assert!(matches!(
+            ToolCallIndex::from_slice(&tool_calls[..15]),
+            ToolCallIndex::Scan(_)
+        ));
+        assert!(matches!(
+            ToolCallIndex::from_slice(&tool_calls[..16]),
+            ToolCallIndex::Map(_)
+        ));
+        assert!(matches!(
+            ToolCallIndex::from_slice(tool_calls),
+            ToolCallIndex::Map(_)
+        ));
+        let text = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+        assert!(
+            text.contains("tool=\"f0\" index=\"1\"<|sep|>r0"),
+            "got: {text}"
+        );
+    }
+
+    /// Duplicate ids with distinct names reorder `b, a` results to `a, b` using
+    /// the first `a` name identically on both scan (15) and map (16) roads.
+    #[test]
+    fn duplicate_id_reorder_first_match_wins_on_both_roads() {
+        let render_with_count = |n_calls: usize, expect_map: bool| -> String {
+            let mut calls = vec![
+                json!({"id": "a", "function": {"name": "first_a", "arguments": {}}}),
+                json!({"id": "b", "function": {"name": "mid_b", "arguments": {}}}),
+                json!({"id": "a", "function": {"name": "second_a", "arguments": {}}}),
+            ];
+            for i in 3..n_calls {
+                calls.push(json!({
+                    "id": format!("pad_{i}"),
+                    "function": {"name": format!("fpad_{i}"), "arguments": {}}
+                }));
+            }
+            assert_eq!(calls.len(), n_calls);
+            let idx = ToolCallIndex::from_slice(&calls);
+            assert_eq!(matches!(idx, ToolCallIndex::Map(_)), expect_map);
+            let msgs = vec![
+                json!({"role": "assistant", "content": "", "tool_calls": calls}),
+                json!({"role": "tool", "tool_call_id": "b", "content": "rb"}),
+                json!({"role": "tool", "tool_call_id": "a", "content": "ra"}),
+            ];
+            assert!(needs_tool_result_normalization(&msgs));
+            let text = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+            let pos_a = text
+                .find("tool=\"first_a\" index=\"1\"<|sep|>ra")
+                .unwrap_or_else(|| panic!("missing first_a in: {text}"));
+            let pos_b = text
+                .find("tool=\"mid_b\" index=\"2\"<|sep|>rb")
+                .unwrap_or_else(|| panic!("missing mid_b in: {text}"));
+            assert!(pos_a < pos_b, "expected a before b: {text}");
+            assert!(!text[pos_a..].contains("tool=\"second_a\""), "got: {text}");
+            text[pos_a..].to_string()
+        };
+        let scan_tail = render_with_count(15, false);
+        let map_tail = render_with_count(16, true);
+        assert_eq!(scan_tail, map_tail);
+    }
+
+    /// Each non-borrowed call id kind (number, array, object) alone routes a small
+    /// turn to the map arm; string, bool, null, and missing ids stay on the scan arm.
+    #[test]
+    fn non_string_call_ids_take_map_and_match_main_parity() {
+        for borrowed in [json!("s"), json!(true), json!(false), json!(null)] {
+            let one = vec![json!({"id": borrowed, "function": {"name": "f", "arguments": {}}})];
+            assert!(
+                matches!(ToolCallIndex::from_slice(&one), ToolCallIndex::Scan(_)),
+                "expected Scan for id={borrowed}"
+            );
+        }
+        let missing = vec![json!({"function": {"name": "fm", "arguments": {}}})];
+        assert!(matches!(
+            ToolCallIndex::from_slice(&missing),
+            ToolCallIndex::Scan(_)
+        ));
+        for alloc_id in [json!(42), json!(1.5), json!([1, 2]), json!({"k": 1})] {
+            let one = vec![json!({"id": alloc_id, "function": {"name": "f", "arguments": {}}})];
+            assert!(
+                matches!(ToolCallIndex::from_slice(&one), ToolCallIndex::Map(_)),
+                "expected Map for id={alloc_id}"
+            );
+        }
+        let non_str_calls = vec![
+            json!({"id": 42, "function": {"name": "fnum1", "arguments": {}}}),
+            json!({"id": 42, "function": {"name": "fnum2", "arguments": {}}}),
+            json!({"id": [1, 2], "function": {"name": "farr", "arguments": {}}}),
+            json!({"id": {"k": 1}, "function": {"name": "fobj", "arguments": {}}}),
+        ];
+        assert!(matches!(
+            ToolCallIndex::from_slice(&non_str_calls),
+            ToolCallIndex::Map(_)
+        ));
+        let msgs = vec![
+            json!({"role": "assistant", "content": "", "tool_calls": non_str_calls}),
+            json!({"role": "tool", "tool_call_id": "{\"k\":1}", "content": "ro"}),
+            json!({"role": "tool", "tool_call_id": "[1,2]", "content": "ra"}),
+            json!({"role": "tool", "tool_call_id": "42", "content": "rn"}),
+        ];
+        assert!(needs_tool_result_normalization(&msgs));
+        let text = apply_kimi_k3_xtml(&msgs, &params(Some(false), None)).unwrap();
+        let p_n = text.find("tool=\"fnum1\" index=\"1\"<|sep|>rn").unwrap();
+        let p_a = text.find("tool=\"farr\" index=\"2\"<|sep|>ra").unwrap();
+        let p_o = text.find("tool=\"fobj\" index=\"3\"<|sep|>ro").unwrap();
+        assert!(p_n < p_a && p_a < p_o, "got: {text}");
+    }
+
+    /// Rendering directly matches rendering after `normalize_xtml_tool_result_messages`
+    /// on every generated turn, scan or map. A clean turn takes the no-clone road, and
+    /// a dirty one is normalized from `find_dirty_tool_run`'s offset with its index.
+    #[test]
+    fn no_clone_prescan_matches_normalizer_over_generated_turns() {
+        let mut seed = 0x2026_1218_c3b0_0001u64;
+        let mut next = || -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let ids = [
+            json!("a"),
+            json!("b"),
+            json!("c"),
+            json!(1),
+            json!(true),
+            json!(null),
+        ];
+        let names = ["f1", "f2", "f3"];
+        let (mut small_skip, mut large_skip, mut normalized) = (0usize, 0usize, 0usize);
+        let (mut scan_convs, mut map_convs, mut scan_lookups, mut map_lookups) =
+            (0usize, 0usize, 0usize, 0usize);
+        for case in 0..2_100 {
+            let n_calls = if case % 3 == 0 {
+                TOOL_INDEX_MAP_MIN + (next() % 5)
+            } else {
+                1 + (next() % 5)
+            };
+            let mut calls = Vec::with_capacity(n_calls);
+            for c in 0..n_calls {
+                let id = if next() % 6 == 0 {
+                    ids[next() % ids.len()].clone()
+                } else {
+                    json!(format!("id_{}", c % (n_calls.min(4) + 1)))
+                };
+                let fname = names[next() % names.len()];
+                let tc = match next() % 4 {
+                    0 => json!({"id": id, "function": {"name": fname, "arguments": {}}}),
+                    1 => json!({"id": id, "name": fname, "arguments": {}}),
+                    2 => json!({"function": {"name": fname, "arguments": {}}}),
+                    _ => json!({"id": id, "function": {"name": fname, "arguments": "{}"}}),
+                };
+                calls.push(tc);
+            }
+            let n_res = 1 + (next() % 4);
+            let mut msgs = vec![json!({"role": "assistant", "content": "", "tool_calls": calls})];
+            for _ in 0..n_res {
+                let mut m = Map::new();
+                m.insert("role".into(), json!("tool"));
+                m.insert("content".into(), json!("ok"));
+                let pick = next() % (n_calls + 1);
+                let tid = if pick < n_calls {
+                    msgs[0]["tool_calls"][pick]
+                        .get("id")
+                        .cloned()
+                        .unwrap_or_else(|| json!("miss"))
+                } else {
+                    json!("unknown")
+                };
+                match next() % 3 {
+                    0 => {
+                        m.insert("tool_call_id".into(), tid);
+                    }
+                    1 => {
+                        m.insert("id".into(), tid);
+                    }
+                    _ => {}
+                }
+                match next() % 4 {
+                    0 => {
+                        m.insert("tool".into(), json!(names[next() % names.len()]));
+                    }
+                    1 => {
+                        m.insert("name".into(), json!(names[next() % names.len()]));
+                    }
+                    2 => {
+                        m.insert("tool".into(), json!(names[next() % names.len()]));
+                        m.insert("name".into(), json!(names[next() % names.len()]));
+                    }
+                    _ => {}
+                }
+                msgs.push(Value::Object(m));
+            }
+            // Check `ToolCallIndex::match_message` against independent naive oracle on both arms.
+            let tc_slice = msgs[0]["tool_calls"].as_array().unwrap();
+            let has_alloc_id = tc_slice.iter().any(|tc| {
+                raw_call_id(tc).is_some_and(|v| !matches!(v, Value::String(_) | Value::Bool(_)))
+            });
+            let expect_map = n_calls >= TOOL_INDEX_MAP_MIN || has_alloc_id;
+            let idx = ToolCallIndex::from_slice(tc_slice);
+            if expect_map {
+                assert!(matches!(idx, ToolCallIndex::Map(_)));
+                map_convs += 1;
+            } else {
+                assert!(matches!(idx, ToolCallIndex::Scan(_)));
+                scan_convs += 1;
+            }
+            for tm in &msgs[1..] {
+                assert_eq!(
+                    idx.match_message(tm),
+                    naive_first_match(tc_slice, tm),
+                    "oracle mismatch on case {case}: {tm:?}"
+                );
+                let has_key = tm
+                    .get("tool_call_id")
+                    .or_else(|| tm.get("id"))
+                    .is_some_and(|v| !v.is_null());
+                if has_key {
+                    if expect_map {
+                        map_lookups += 1;
+                    } else {
+                        scan_lookups += 1;
+                    }
+                }
+            }
+            let p = params(Some(false), None);
+            if needs_tool_result_normalization(&msgs) {
+                normalized += 1;
+            } else if expect_map {
+                large_skip += 1;
+            } else {
+                small_skip += 1;
+            }
+            let direct =
+                render_xtml(KimiXtml::K3, &msgs, &p, None).map(|r| (r.segments, r.pending));
+            let norm = normalize_xtml_tool_result_messages(&msgs);
+            let via_norm =
+                render_xtml(KimiXtml::K3, &norm, &p, None).map(|r| (r.segments, r.pending));
+            match (direct, via_norm) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "case {case} msgs={msgs:?}"),
+                (Err(_), Err(_)) => {}
+                (a, b) => panic!("result kind mismatch on case {case}: {a:?} vs {b:?}"),
+            }
+        }
+        assert!(small_skip > 100 && large_skip > 100 && normalized > 100);
+        assert!(scan_convs > 1_000 && map_convs > 700);
+        assert!(scan_lookups > 1_500 && map_lookups > 800);
+        // Hostile repeated-ID large turn uses the borrowed map and preserves parity.
+        let mut big_calls: Vec<Value> = (0..1_999)
+            .map(|_| json!({"id": "a", "function": {"name": "fa", "arguments": {}}}))
+            .collect();
+        big_calls.push(json!({"id": "b", "function": {"name": "fb", "arguments": {}}}));
+        let mut big_msgs =
+            vec![json!({"role": "assistant", "content": "", "tool_calls": big_calls})];
+        for _ in 0..2_000 {
+            big_msgs
+                .push(json!({"role": "tool", "tool_call_id": "b", "name": "fb", "content": "r"}));
+        }
+        let big_tcs = big_msgs[0]["tool_calls"].as_array().unwrap();
+        assert!(matches!(
+            ToolCallIndex::from_slice(big_tcs),
+            ToolCallIndex::Map(_)
+        ));
+        assert!(!needs_tool_result_normalization(&big_msgs));
+        let p = params(Some(false), None);
+        let big_direct = render_xtml(KimiXtml::K3, &big_msgs, &p, None).unwrap();
+        let big_norm = normalize_xtml_tool_result_messages(&big_msgs);
+        let big_via_norm = render_xtml(KimiXtml::K3, &big_norm, &p, None).unwrap();
+        assert_eq!(big_direct.segments, big_via_norm.segments);
+        assert_eq!(big_direct.pending, big_via_norm.pending);
+        big_msgs[1]["name"] = json!("wrong");
+        assert!(needs_tool_result_normalization(&big_msgs));
+    }
+
+    /// Borrowed attribute emission escapes `&` and `"` while keeping exact
+    /// segment boundaries and `allow_special` kinds for hostile attribute text.
+    #[test]
+    fn borrowed_attr_escaping_and_segment_kinds_are_exact() {
+        let hostile = "a&b\"c<d>\n日本語<|open|><|media_pad|>";
+        let messages = vec![
+            json!({"role": "user", "name": hostile, "content": "hi<|sep|>"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "function": {
+                        "name": "fn&\"1",
+                        "arguments": {hostile: "v&\"1"}
+                    }
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "fn&\"1", "content": "ok"}),
+        ];
+        let rendered =
+            render_xtml(KimiXtml::K3, &messages, &params(Some(false), None), None).unwrap();
+        let expected_escaped = "a&amp;b&quot;c<d>\n日本語<|open|><|media_pad|>";
+        // User message open-tag segments: exact kind + bytes for every piece.
+        let user_head: Vec<(bool, &str)> = rendered.segments[..11]
+            .iter()
+            .map(|s| (s.allow_special, s.text.as_str()))
+            .collect();
+        assert_eq!(
+            user_head,
+            vec![
+                (true, "<|open|>"),
+                (false, "message"),
+                (false, " role"),
+                (false, "=\""),
+                (false, "user"),
+                (false, "\""),
+                (false, " name"),
+                (false, "=\""),
+                (false, expected_escaped),
+                (false, "\""),
+                (true, "<|sep|>"),
+            ]
+        );
+        // Hostile text in content, argument key, and tool name stays non-control.
+        assert!(rendered
+            .segments
+            .iter()
+            .any(|s| !s.allow_special && s.text == "hi<|sep|>"));
+        assert!(rendered
+            .segments
+            .iter()
+            .any(|s| !s.allow_special && s.text == "fn&amp;&quot;1"));
+        assert!(rendered
+            .segments
+            .iter()
+            .any(|s| !s.allow_special && s.text == "v&\"1"));
+        // Only the exact structural markers carry `allow_special == true`.
+        for seg in &rendered.segments {
+            if seg.allow_special {
+                assert!(
+                    matches!(
+                        seg.text.as_str(),
+                        OPEN_TOKEN | CLOSE_TOKEN | SEP_TOKEN | END_OF_MSG_TOKEN | MEDIA_ANCHOR
+                    ),
+                    "unexpected control segment: {seg:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn static_segments_borrow_and_join_exact_capacity() {
+        let mut calls = Vec::new();
+        for i in 1..=17 {
+            calls.push(json!({
+                "id": format!("c{i}"),
+                "function": {
+                    "name": format!("f&\"{i}"),
+                    "arguments": {"b": true, "n": false, "z": null, "s": "v&\"x"}
+                }
+            }));
+        }
+        let body_text = "x".repeat(1_000);
+        let msgs = vec![
+            json!({
+                "role": "user",
+                "name": "a&\"u",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.invalid/i.png"}},
+                    {"type": "text", "text": body_text}
+                ]
+            }),
+            json!({"role": "assistant", "content": "", "tool_calls": calls}),
+        ];
+        let mut kw = HashMap::new();
+        kw.insert("tool_choice".to_string(), json!("required"));
+        kw.insert(
+            "response_format".to_string(),
+            json!({"type": "json_object"}),
+        );
+        let rendered = render_xtml(
+            KimiXtml::K3,
+            &msgs,
+            &params_kw(Some(false), &kw, true),
+            None,
+        )
+        .expect("render static-segment turn");
+        assert!(rendered.segments[0].allow_special && rendered.segments[0].text.is_borrowed());
+        assert!(!rendered.segments[1].allow_special && rendered.segments[1].text.is_borrowed());
+        assert_eq!(rendered.segments[1].text.as_str(), "message");
+        for key in [" role", " name", " type", " tool", " index", " key"] {
+            assert!(
+                rendered
+                    .segments
+                    .iter()
+                    .filter(|s| s.text == key && !s.allow_special && s.text.is_borrowed())
+                    .count()
+                    >= 1,
+                "missing borrowed attr key {key:?}"
+            );
+        }
+        let index_vals: Vec<(&str, bool)> = rendered
+            .segments
+            .windows(3)
+            .filter(|w| w[0].text == " index" && w[1].text == "=\"")
+            .map(|w| {
+                assert!(!w[2].allow_special, "index {:?}", w[2].text);
+                (w[2].text.as_str(), w[2].text.is_borrowed())
+            })
+            .collect();
+        assert_eq!(index_vals.len(), 17);
+        for (offset, &(text, borrowed)) in index_vals.iter().enumerate() {
+            let idx = offset + 1;
+            assert_eq!(text, idx.to_string(), "index slot {idx}");
+            assert_eq!(borrowed, idx <= 16, "index {idx} borrow boundary");
+        }
+        let joined = join_segments(&rendered.segments);
+        assert_eq!(joined.capacity(), joined.len());
+        assert_eq!(join_segments(&[]).capacity(), 0);
+        assert!(joined
+            .contains("<|open|>message role=\"user\" name=\"a&amp;&quot;u\"<|sep|><|media_pad|>"));
+        assert!(joined.contains(
+            "type=\"tool-choice\"<|sep|>The system is invoked with `tool_choice=required`."
+        ));
+        assert!(joined.contains("type=\"response-format\"<|sep|>The system is invoked with `response_format=json_object`."));
+        for (key, ty, value) in [
+            ("b", "boolean", "true"),
+            ("n", "boolean", "false"),
+            ("z", "null", "null"),
+            ("s", "string", "v&\"x"),
+        ] {
+            let arg = format!("key=\"{key}\" type=\"{ty}\"<|sep|>{value}<|close|>");
+            assert_eq!(joined.matches(arg.as_str()).count(), 17, "{arg}");
+        }
+        for i in 1..=17 {
+            let call = format!("<|open|>call tool=\"f&amp;&quot;{i}\" index=\"{i}\"<|sep|>");
+            assert!(joined.contains(&call), "{call}");
+        }
+        for (key, ty, expected) in [
+            ("b", "boolean", Some("true")),
+            ("n", "boolean", Some("false")),
+            ("z", "null", Some("null")),
+            ("s", "string", None),
+        ] {
+            let matches: Vec<(bool, bool)> = rendered
+                .segments
+                .windows(11)
+                .filter(|w| {
+                    w[0].text == " key"
+                        && w[2].text == key
+                        && w[4].text == " type"
+                        && w[8].allow_special
+                        && w[8].text == SEP_TOKEN
+                        && w[10].allow_special
+                        && w[10].text == CLOSE_TOKEN
+                })
+                .map(|w| {
+                    assert_eq!(w[6].text.as_str(), ty, "key {key}");
+                    assert!(!w[6].allow_special, "key {key}");
+                    if let Some(exp) = expected {
+                        assert_eq!(w[9].text.as_str(), exp, "key {key}");
+                        assert!(!w[9].allow_special, "key {key}");
+                    }
+                    (w[6].text.is_borrowed(), w[9].text.is_borrowed())
+                })
+                .collect();
+            assert_eq!(matches.len(), 17, "windows for {key}");
+            assert!(
+                matches.iter().all(|&(ty_b, _)| ty_b),
+                "type attr must borrow for key {key}"
+            );
+            if expected.is_some() {
+                assert!(
+                    matches.iter().all(|&(_, val_b)| val_b),
+                    "borrowed payloads for {key}"
+                );
+            }
+        }
+        let non_borrowed: Vec<&str> = rendered
+            .segments
+            .iter()
+            .filter(|s| !s.text.is_borrowed())
+            .map(|s| s.text.as_str())
+            .collect();
+        let mut expected_owned = vec!["a&amp;&quot;u", body_text.as_str()];
+        let call_names: Vec<String> = (1..=17).map(|i| format!("f&amp;&quot;{i}")).collect();
+        for (i, name) in call_names.iter().enumerate() {
+            expected_owned.push(name.as_str());
+            if i + 1 == 17 {
+                expected_owned.push("17");
+            }
+            expected_owned.extend(["b", "n", "z", "s", "v&\"x"]);
+        }
+        assert_eq!(non_borrowed, expected_owned);
+        let borrowed_nulls = rendered
+            .segments
+            .iter()
+            .filter(|s| s.text == "null" && !s.allow_special && s.text.is_borrowed())
+            .count();
+        assert_eq!(
+            borrowed_nulls, 34,
+            "17 calls x (type=\"null\" + null value)"
+        );
+        let mut custom = Vec::new();
+        push_attr(&mut custom, "custom", "x&\"y");
+        let custom_pairs: Vec<(bool, &str, bool)> = custom
+            .iter()
+            .map(|s| (s.allow_special, s.text.as_str(), s.text.is_borrowed()))
+            .collect();
+        assert_eq!(
+            custom_pairs,
+            vec![
+                (false, " custom", false),
+                (false, "=\"", true),
+                (false, "x&amp;&quot;y", false),
+                (false, "\"", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn static_attr_rejects_quotes_and_ampersands() {
+        assert_eq!(static_attr!("user").as_str(), "user");
+        assert!(std::panic::catch_unwind(|| StaticAttr::new("a&b")).is_err());
+        assert!(std::panic::catch_unwind(|| StaticAttr::new("a\"b")).is_err());
+    }
+
+    #[test]
+    fn segment_text_display_honors_padding_and_precision() {
+        assert_eq!(
+            format!("{:>6}", PromptSegment::static_text("hi").text),
+            "    hi"
+        );
+        assert_eq!(format!("{:.2}", PromptSegment::text("hello").text), "he");
+    }
+
+    #[test]
+    fn null_only_render_leaves_segments_capacity_zero() {
+        let p = ChatTemplateParams {
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let rendered = render_xtml(KimiXtml::K3, &[Value::Null], &p, None).expect("render [null]");
+        assert!(rendered.segments.is_empty());
+        assert_eq!(rendered.segments.capacity(), 0);
+    }
+
+    #[test]
+    fn dirty_run_reuses_prescan_index_and_matches_full_normalization() {
+        let msgs = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": {"k": 1}, "function": {"name": "f1", "arguments": {}}},
+                    {"id": "c2", "function": {"name": "f2", "arguments": {}}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "name": "f2", "content": "ok"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "b", "function": {"name": "fb", "arguments": {}}},
+                    {"id": {"k": 2}, "function": {"name": "fa", "arguments": {}}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "b", "name": "stale", "content": "r"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": {"k": 3}, "function": {"name": "f3", "arguments": {}}}]
+            }),
+        ];
+        let (start, idx) = find_dirty_tool_run(&msgs).expect("dirty second turn");
+        assert_eq!(start, 3);
+        assert!(matches!(idx, ToolCallIndex::Map(_)));
+        let p = params(Some(false), None);
+        let direct = render_xtml(KimiXtml::K3, &msgs, &p, None).expect("direct render");
+        let full = normalize_xtml_tool_result_messages(&msgs);
+        let via_full = render_xtml(KimiXtml::K3, &full, &p, None).expect("full norm render");
+        assert_eq!(direct.segments, via_full.segments);
+        assert_eq!(direct.pending, via_full.pending);
     }
 }

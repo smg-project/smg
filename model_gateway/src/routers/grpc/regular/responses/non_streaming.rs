@@ -29,8 +29,8 @@ use crate::{
         error,
         grpc::{
             common::responses::{
-                collect_user_function_names, ensure_mcp_connection, load_history,
-                persist_response_if_needed, NotStored, ResponsesContext,
+                collect_user_function_names, ensure_mcp_connection, load_history_mapped,
+                persist_response_if_needed, LoadedHistory, NotStored, ResponsesContext,
             },
             utils,
         },
@@ -46,21 +46,21 @@ pub(super) async fn route_responses_internal(
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
     let tenant = storage_tenant(&params.tenant_request_meta);
-    let modified_request = load_history(ctx.history_stores(), &request, tenant.as_deref()).await?;
+    let loaded = load_history_mapped(ctx.history_stores(), &request, tenant.as_deref()).await?;
 
     let (has_mcp_tools, mcp_servers) = ensure_mcp_connection(
         &ctx.mcp_orchestrator,
         &ctx.mcp_format_registry,
-        modified_request.tools.as_deref(),
+        loaded.request.tools.as_deref(),
     )
     .await?;
 
     let (responses_response, issued) = if has_mcp_tools {
         debug!("MCP tools detected, using tool loop");
 
-        execute_tool_loop(ctx, modified_request, &request, &params, mcp_servers).await?
+        execute_tool_loop(ctx, loaded, &request, &params, mcp_servers).await?
     } else {
-        execute_without_mcp(ctx, &modified_request, &request, params).await?
+        execute_without_mcp(ctx, &loaded, &request, params).await?
     };
 
     persist_response_if_needed(
@@ -80,11 +80,13 @@ pub(super) async fn route_responses_internal(
 
 async fn execute_without_mcp(
     ctx: &ResponsesContext,
-    modified_request: &ResponsesRequest,
+    loaded: &LoadedHistory,
     original_request: &ResponsesRequest,
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
-    let chat_request = conversions::responses_to_chat(modified_request).map_err(|e| {
+    let converted =
+        conversions::responses_to_chat_mapped(&loaded.request, &loaded.input_item_indices);
+    let (chat_request, input_indices) = converted.map_err(|e| {
         warn!(
             function = "execute_without_mcp",
             error = %e,
@@ -97,6 +99,7 @@ async fn execute_without_mcp(
         .pipeline
         .execute_chat_for_responses(
             Arc::new(chat_request),
+            Some(Arc::new(input_indices)),
             params.headers,
             params.model_id,
             ctx.components.clone(),
@@ -107,7 +110,7 @@ async fn execute_without_mcp(
     conversions::chat_to_responses(
         &chat_response,
         original_request,
-        modified_request.tools.as_deref(),
+        loaded.request.tools.as_deref(),
         params.response_id,
     )
     .map(|responses_response| (responses_response, issued))
@@ -128,11 +131,15 @@ async fn execute_without_mcp(
 /// truncated or failed generation or unfinished server call blocks the whole batch.
 pub(super) async fn execute_tool_loop(
     ctx: &ResponsesContext,
-    mut current_request: ResponsesRequest,
+    loaded: LoadedHistory,
     original_request: &ResponsesRequest,
     params: &ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
+    let LoadedHistory {
+        request: mut current_request,
+        input_item_indices,
+    } = loaded;
     let mut state = ToolLoopState::default();
 
     let max_tool_calls = original_request.max_tool_calls.map(|n| n as usize);
@@ -165,10 +172,11 @@ pub(super) async fn execute_tool_loop(
     let mut folded = conversions::FoldedInput::default();
 
     loop {
-        let mut chat_request = conversions::responses_to_chat_in_tool_loop(
+        let (mut chat_request, input_indices) = conversions::responses_to_chat_in_tool_loop_mapped(
             &current_request,
             &mcp_chat_tools,
             &mut folded,
+            &input_item_indices,
         )
         .map_err(|e| {
             warn!(
@@ -185,8 +193,10 @@ pub(super) async fn execute_tool_loop(
         });
 
         let chat_request = Arc::new(chat_request);
+        let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat_for_responses(
             Arc::clone(&chat_request),
+            Some(Arc::clone(&input_indices)),
             params.headers.clone(),
             params.model_id.clone(),
             ctx.components.clone(),
@@ -196,7 +206,7 @@ pub(super) async fn execute_tool_loop(
             Some(entered) => entered.scope(generation).await,
             None => generation.await,
         }?;
-        folded.take_back(chat_request);
+        folded.take_back(chat_request, input_indices);
 
         state.record_usage(chat_response.usage.as_ref());
 

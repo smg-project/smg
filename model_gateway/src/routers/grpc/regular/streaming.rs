@@ -578,7 +578,7 @@ impl StreamingProcessor {
         let guards = body_guards(load_guards, reservation.as_ref());
         use bytes::Bytes;
 
-        let rechunk = chat_request.wire.rechunk_policy();
+        let wire = chat_request.wire;
 
         // Read here: the reading runs outside the request's scope.
         let dispatch_wait = context::dispatch_wait(generation_start(&execution_result));
@@ -680,12 +680,10 @@ impl StreamingProcessor {
             }),
         };
 
-        build_sse_response_driven_with(reading, rx, guards, |stream| match rechunk {
-            Some(policy) => build_sse_response_from_stream(sse_rechunk::rechunk_stream(
-                policy,
-                stream,
-                sse_rechunk::NoopObserver,
-            )),
+        build_sse_response_driven_with(reading, rx, guards, |stream| match wire.rechunker() {
+            Some(rechunker) => {
+                build_sse_response_from_stream(sse_rechunk::rechunk_stream(rechunker, stream))
+            }
             None => build_sse_response_from_stream(stream),
         })
     }

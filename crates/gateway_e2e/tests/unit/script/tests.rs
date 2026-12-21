@@ -428,6 +428,8 @@ async fn run_some(cell: &Cell, steps: std::ops::Range<usize>, bed: &mut Bed) -> 
     let (mut open, mut gw_open) = (JoinSet::new(), GatewayOpen::new());
     let (mut own, mut seen) = (BTreeMap::new(), Seen::default());
     let open_ended: OpenEnded = Arc::default();
+    let open_echoed: OpenEchoed = Arc::default();
+    let open_listed: OpenListed = Arc::default();
     let started = Instant::now();
     run_steps(
         &cell,
@@ -437,6 +439,8 @@ async fn run_some(cell: &Cell, steps: std::ops::Range<usize>, bed: &mut Bed) -> 
         &mut open,
         &mut gw_open,
         &open_ended,
+        &open_echoed,
+        &open_listed,
         &mut own,
         &mut seen,
     )
@@ -683,7 +687,7 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
     let killing = Arc::new(AtomicBool::new(true));
     let (_reaped_tx, reaped_rx) = watch::channel(false);
     let err = send::until_killed(
-        async { Err(anyhow!("`late-err`: open request 1 ended with status 500")) },
+        async { Err::<(), _>(anyhow!("`late-err`: open request 1 ended with status 500")) },
         killing,
         reaped_rx,
     )
@@ -1077,6 +1081,8 @@ async fn gateway_kill_does_not_suppress_cut_before_kill_starts() {
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -1156,6 +1162,8 @@ async fn delayed_open_success_does_not_overwrite_earlier_kill_timestamp() {
         started: Instant::now(),
         open: &mut open,
         open_ended: &open_ended,
+        open_echoed: &OpenEchoed::default(),
+        open_listed: &OpenListed::default(),
         own: &mut own,
         held: &mut held,
         seen: &mut seen,
@@ -1529,5 +1537,168 @@ expect:
     assert_eq!(
         body_id, "e2e-1-body",
         "body.rid must not be trimmed during explicit ID reservation"
+    );
+}
+
+#[tokio::test]
+async fn open_send_echoed_id_after_until_counted_is_rebound_before_final_receipt_ingest() {
+    use std::io::{Read, Write};
+
+    let mut bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let grpc_worker: crate::cell::Worker = serde_yaml::from_str("{ name: a, wire: grpc }").unwrap();
+    on_port(&mut bed, "a", 7001, &grpc_worker);
+    let admin = serving(|read| {
+        if read == 0 {
+            json!({
+                "workers": [{ "worker": "grpc:7001", "requests": 0 }],
+                "records": [],
+                "next": 0
+            })
+        } else {
+            json!({
+                "workers": [{ "worker": "grpc:7001", "requests": 1 }],
+                "records": [{
+                    "seq": 1,
+                    "arrived_unix_ns": 1,
+                    "request_id": "gw-slow-504-00000000-0000-0000-0000-000000000001",
+                    "x_request_id": Value::Null,
+                }],
+                "next": 1
+            })
+        }
+    });
+    with_admin(&mut bed, "a", &admin, "grpc:7001");
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(|_| http_page("")));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut slow, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 4096];
+        let _ = slow.read(&mut buf);
+        let (mut refused, _) = listener.accept().unwrap();
+        let _ = refused.read(&mut buf);
+        let body_504 = r#"{"error":{"code":"call_upstream_timeout"}}"#;
+        let reply_504 = format!(
+            "HTTP/1.1 504 Gateway Timeout\r\ncontent-type: application/json\r\n\
+             x-request-id: gw-slow-504\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body_504}",
+            body_504.len()
+        );
+        let _ = slow.write_all(reply_504.as_bytes());
+        let body_429 = r#"{"error":{"code":"policy_hold_full"}}"#;
+        let reply_429 = format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n\
+             x-request-id: gw-refused\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body_429}",
+            body_429.len()
+        );
+        let _ = refused.write_all(reply_429.as_bytes());
+    });
+    *gateway_of(&mut bed) = gw_addr;
+
+    let cell = crate::cell::parse(
+        "
+shows: Late 504 echoed ID is rebound before final receipt ingest.
+gateway:
+  args: [--request-id-headers, x-alt]
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: slow, open: true, ends: [{ status: 504 }] }
+  - send: { as: refused }
+expect:
+  - answers: { of: refused, status: 429, attempts: 0 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let seen = run(&cell, &mut bed, &client).await.unwrap();
+    assert_eq!(
+        crate::expect::check(&cell, &seen, &str::to_string),
+        Vec::<String>::new()
+    );
+    assert_eq!(seen.receipts.correlation_of("slow", 0).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn late_echoed_id_collision_on_non_held_listed_open_sends_fails_run() {
+    use std::io::{Read, Write};
+
+    let mut bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let grpc_worker: crate::cell::Worker = serde_yaml::from_str("{ name: a, wire: grpc }").unwrap();
+    on_port(&mut bed, "a", 7001, &grpc_worker);
+    let admin = serving(|read| {
+        let count = match read {
+            0 => 0,
+            1 | 2 => 1,
+            _ => 2,
+        };
+        json!({
+            "workers": [{ "worker": "grpc:7001", "requests": count }],
+            "records": [
+                {
+                    "seq": 1,
+                    "arrived_unix_ns": 1,
+                    "request_id": "shared-00000000-0000-0000-0000-000000000001",
+                    "x_request_id": Value::Null,
+                },
+                {
+                    "seq": 2,
+                    "arrived_unix_ns": 2,
+                    "request_id": "shared-00000000-0000-0000-0000-000000000002",
+                    "x_request_id": Value::Null,
+                },
+            ],
+            "next": 2
+        })
+    });
+    with_admin(&mut bed, "a", &admin, "grpc:7001");
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(|_| http_page("")));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 4096];
+        let _ = first.read(&mut buf);
+        let (mut second, _) = listener.accept().unwrap();
+        let _ = second.read(&mut buf);
+        let (mut probe, _) = listener.accept().unwrap();
+        let _ = probe.read(&mut buf);
+        let body_504 = r#"{"error":{"code":"call_upstream_timeout"}}"#;
+        let reply_504 = format!(
+            "HTTP/1.1 504 Gateway Timeout\r\ncontent-type: application/json\r\n\
+             x-request-id: shared\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body_504}",
+            body_504.len()
+        );
+        let _ = first.write_all(reply_504.as_bytes());
+        let _ = second.write_all(reply_504.as_bytes());
+        let body_429 = r#"{"error":{"code":"policy_hold_full"}}"#;
+        let reply_429 = format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\n\
+             x-request-id: gw-probe\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body_429}",
+            body_429.len()
+        );
+        let _ = probe.write_all(reply_429.as_bytes());
+    });
+    *gateway_of(&mut bed) = gw_addr;
+
+    let cell = crate::cell::parse(
+        "
+shows: Late echoed ID collision on listed non-held sends fails correlation.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: s1, open: true, headers: { x-request-id: orig-1 }, ends: [{ status: 504 }] }
+  - send: { as: s2, open: true, headers: { x-request-id: orig-2 }, ends: [{ status: 504 }] }
+  - send: { as: probe }
+expect:
+  - answers: { of: probe, status: 429, attempts: 0 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let err = format!("{:#}", run(&cell, &mut bed, &client).await.unwrap_err());
+    assert!(
+        err.contains("cannot match ended open request")
+            && err.contains("effective request id `shared` is shared by 2 requests"),
+        "{err}"
     );
 }

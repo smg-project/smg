@@ -595,3 +595,75 @@ fn a_wait_that_ran_out_reads_client_where_the_hello_ahead_of_its_release_holds_n
     let counted = ["waited", "client"].map(|end| ended_as(store, end));
     assert_eq!(counted, [0, 1], "(waited, client)");
 }
+
+#[test]
+fn a_ticket_filed_under_an_unbooked_dispatches_late_mark_has_its_turn_behind_that_dispatch() {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 1;
+    let limits = serde_json::json!({
+        "single": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ]
+    });
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(holding_with(document, limits, StageRegistry::builtin()))
+        .expect("above the unbound start");
+    member(&store, &objects, 0);
+    MemoryStore::set_term(&store, 1);
+    let bed: &'static Bed = Box::leak(Box::new((store, objects)));
+    let (store, objects) = (&bed.0, &bed.1);
+    let hand = open(store, GATEWAY);
+
+    let first = filed(bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("first pick");
+    assert!(
+        store.get(GATEWAY, first.id).expect("filed").picked.booked(),
+        "first request is booked"
+    );
+
+    let mut unheld_frame = frame_of(2, None);
+    unheld_frame.facts.as_mut().expect("facts").priority = 0;
+    let unheld_req = Checked::new(unheld_frame).expect("frame");
+    let now = Instant::now();
+    let taken = taken_at(&unheld_req, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let unbooked = store
+        .deciding(|world| {
+            let (decision, booked) =
+                decide(store, world, objects, &taken, &mut frames, &loads, &own).expect("decides");
+            issue(store, world, objects, &taken, 1, &decision, booked)
+        })
+        .expect("files")
+        .expect("pick");
+    assert!(
+        !store
+            .get(GATEWAY, unbooked.id)
+            .expect("filed")
+            .picked
+            .booked(),
+        "unheld band lease booked nothing"
+    );
+
+    let ticket = late_mark(bed, 0, move || {
+        match asked(bed, (3, GATEWAY), None, false) {
+            Decision::Queue(queue) => Some(queue.ticket),
+            _ => None,
+        }
+    });
+    let frame = a_dispatched(unbooked.id.0);
+    lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+
+    let ticket = ticket.take().expect("the mark stood: request 3 was held");
+    assert_eq!(
+        put_out::turned(store, GATEWAY),
+        [ticket],
+        "the ticket has its turn behind the unbooked dispatch"
+    );
+    let placed = asked(bed, (3, GATEWAY), Some(ticket), false);
+    assert!(placed.pick().is_some(), "its turn came: {placed:?}");
+}

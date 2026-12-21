@@ -89,7 +89,7 @@ fn a_requests_facts_take_the_pinned_bytes() {
 }
 
 #[test]
-fn a_candidate_rows_fields_take_111_bytes() {
+fn a_candidate_rows_fields_take_119_bytes() {
     // The row is written once per candidate per decision, so what its
     // fields take is a cost every policy pays. The alignment leaves
     // spare bytes, so the row's size no longer says it, and a field
@@ -122,6 +122,7 @@ fn a_candidate_rows_fields_take_111_bytes() {
         load,
         load_sampled_at_micros,
         decode_slot,
+        load_publication,
         session_hit,
         session_in_flight,
         pair_class,
@@ -136,7 +137,7 @@ fn a_candidate_rows_fields_take_111_bytes() {
         key,
         engine,
     );
-    assert_eq!(ends.into_iter().max(), Some(111));
+    assert_eq!(ends.into_iter().max(), Some(119));
 }
 
 #[test]

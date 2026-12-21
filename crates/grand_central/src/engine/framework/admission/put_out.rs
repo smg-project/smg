@@ -184,20 +184,29 @@ pub(crate) enum Handoff {
 }
 
 #[derive(Debug)]
+struct DecodeState {
+    on: Option<Weak<WorkerLoad>>,
+    tokens: Option<u32>,
+}
+
+#[derive(Debug)]
 pub(crate) struct Listed {
     /// The request's mark. Whoever takes it off a word of a request that
     /// may still be put out lessens the count of the request's class.
     mark: Mark,
     band: i32,
     part: Part,
-    parts: [AtomicU64; 2],
+    parts: AtomicU64,
     pools: u8,
     holding: AtomicU8,
     sent: AtomicU8,
     live_guards: AtomicU32,
     handoff: Mutex<Handoff>,
-    /// A listing must not keep a departed membership alive.
+    /// A listing must not keep a departed membership alive. `on[1]` keeps the first pick's decode
+    /// membership only for `restore_decode`; `gives` reads `decode`.
     on: [Option<Weak<WorkerLoad>>; 2],
+    /// Active decode membership and token credit (`None` when not holding) under one lock.
+    decode: Mutex<DecodeState>,
     class: u8,
     shard: u8,
     always: bool,
@@ -322,11 +331,29 @@ impl Listed {
         (u64::from(part.tokens) << 32) | u64::from(part.uncached)
     }
 
-    fn part_on(&self, pool: usize) -> Part {
-        let word = self.parts[pool].load(Relaxed);
+    fn first_part(&self) -> Part {
+        let word = self.parts.load(Relaxed);
         Part {
             tokens: (word >> 32) as u32,
             uncached: word as u32,
+        }
+    }
+
+    fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+        let decode = self.decode.lock();
+        let Some(tokens) = decode.tokens else {
+            return ([0; 3], None);
+        };
+        (
+            [1, tokens.into(), 0],
+            decode.on.as_ref().and_then(Weak::upgrade),
+        )
+    }
+
+    fn clear_holding(&self) {
+        self.holding.store(0, Relaxed);
+        if self.pools & DECODES != 0 {
+            self.decode.lock().tokens = None;
         }
     }
 
@@ -340,8 +367,32 @@ impl Listed {
         (by != UNNAMED).then_some(by)
     }
 
-    fn stands(&self) -> bool {
+    pub(crate) fn stands(&self) -> bool {
         self.mark.stands()
+    }
+
+    pub(crate) fn set_decode(
+        &self,
+        admitted: Option<&Admitted>,
+        room: &Arc<LoadLimits>,
+        placed: &Target,
+        tokens: u32,
+    ) {
+        if self.pools & DECODES != 0 {
+            let on = admitted.and_then(|admitted| {
+                let [_, on] = admitted.members_of(room, DECODES, placed);
+                on
+            });
+            let tokens = Some(SendSize::stated(tokens).tokens());
+            *self.decode.lock() = DecodeState { on, tokens };
+        }
+    }
+
+    pub(crate) fn restore_decode(&self) {
+        if self.pools & DECODES != 0 {
+            let (on, tokens) = (self.on[1].clone(), Some(self.part.tokens));
+            *self.decode.lock() = DecodeState { on, tokens };
+        }
     }
 
     fn take(&self, to: u8) -> bool {
@@ -462,12 +513,16 @@ impl List {
             mark,
             band,
             part,
-            parts: [part; 2].map(|part| AtomicU64::new(Listed::packed(part))),
+            parts: AtomicU64::new(Listed::packed(part)),
             pools,
-            holding: AtomicU8::new(pools),
+            holding: AtomicU8::new(pools & FIRST),
             sent: AtomicU8::new(pools & DECODES),
             live_guards: AtomicU32::new(0),
             handoff: Mutex::new(Handoff::Pending),
+            decode: Mutex::new(DecodeState {
+                on: on[1].clone(),
+                tokens: (pools & DECODES != 0).then_some(part.tokens),
+            }),
             on,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
@@ -520,7 +575,7 @@ impl List {
     /// so one request put out hands one room on.
     pub(crate) fn ended(&self, listed: &Listed) -> bool {
         let ended = listed.mark.end();
-        listed.holding.store(0, Relaxed);
+        listed.clear_holding();
         if ended {
             self.left(listed);
             return false;
@@ -532,7 +587,7 @@ impl List {
     /// its listing for that end, which hands its room on.
     pub(crate) fn let_go(&self, listed: &Listed) -> bool {
         if listed.mark.end() {
-            listed.holding.store(0, Relaxed);
+            listed.clear_holding();
             self.left(listed);
             return false;
         }
@@ -743,7 +798,11 @@ impl LoadLimits {
         let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
         let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
         let on_if = if pool == 0 && load.live_worker.is_some() {
-            load.in_flight()
+            let live = load.in_flight();
+            if live == i64::MAX {
+                return false;
+            }
+            live
         } else {
             0
         };
@@ -768,7 +827,7 @@ impl LoadLimits {
                 if counts_free { rest.1 } else { 0 },
                 if counts_free { rest.2 } else { 0 },
             ];
-            let (held, credit) = match &stated.before_end {
+            let (mut held, mut credit) = match &stated.before_end {
                 Some(before) if drop != [0, 0, 0] => {
                     before.without(drop, |n| rule.weighed_units(n))
                 }
@@ -776,7 +835,7 @@ impl LoadLimits {
             };
             // Under a finite `sent_ttl_ms` after dispatch, TTL-backed dispatch
             // credits stay until expiry while `sent.in_flight` drops with the guards.
-            let added = if booking_free {
+            let mut added = if booking_free {
                 rule.weighed_units([
                     stays.0 as f64,
                     stays.1 as f64,
@@ -792,6 +851,24 @@ impl LoadLimits {
             } else {
                 rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, on_if as f64])
             };
+            if let Some(live) = counts_free
+                .then(|| rule.live_units(load, turn, whole.1))
+                .flatten()
+            {
+                let rep = stated.reported();
+                let l = [
+                    live[0] - off.0 as f64,
+                    live[1] - off.1 as f64,
+                    live[2] - off.2 as f64,
+                ];
+                let pos = |x: f64| x.max(0.0);
+                let if_f = if frees_in_flight { stays_if } else { on_if } as f64;
+                credit = rule
+                    .weighed_units([pos(-l[0]), pos(-l[1]), pos(-l[2]), 0.0])
+                    .min(rep);
+                added = rule.weighed_units([pos(l[0]), pos(l[1]), pos(l[2]), if_f]);
+                held = (rep, 0.0);
+            }
             let back_credit = credit * self.report_weight(held, added);
             let back = self.is_back(marks, held, added, back_credit);
             let takes = sized.is_none_or(|part| {
@@ -831,36 +908,46 @@ impl LoadLimits {
         if pool == 0 {
             return;
         }
+        if pool == DECODES {
+            listed.decode.lock().tokens = held.map(|(tokens, _)| SendSize::stated(tokens).tokens());
+            return;
+        }
         let Some((tokens, held)) = held else {
             listed.holding.fetch_and(!pool, AcqRel);
             return;
         };
-        let tokens = if pool == DECODES {
-            SendSize::stated(tokens).tokens()
-        } else {
-            tokens
-        };
-        let uncached = if pool == FIRST && self.sized() {
+        let uncached = if self.sized() {
             self.left(tokens, held)
         } else {
             0
         };
         let part = Listed::packed(Part { tokens, uncached });
-        listed.parts[usize::from(pool == DECODES)].store(part, Relaxed);
+        listed.parts.store(part, Relaxed);
         listed.sent.fetch_or(pool, AcqRel);
         listed.holding.fetch_or(pool, AcqRel);
     }
 
+    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+        if pool != 0 {
+            return listed.decode_frees();
+        }
+        if listed.holding.load(Acquire) & FIRST == 0 {
+            return ([0; 3], None);
+        }
+        let on = listed.on[0].as_ref().and_then(Weak::upgrade);
+        let part = listed.first_part();
+        let frees = if self.sized() {
+            let whole = Left(part).whole();
+            [1, whole.tokens.into(), whole.uncached.into()]
+        } else {
+            [1, part.tokens.into(), 0]
+        };
+        (frees, on)
+    }
+
+    #[cfg(test)]
     pub(crate) fn frees(&self, listed: &Listed, pool: usize) -> [i64; 3] {
-        if listed.holding.load(Acquire) & (1 << pool) == 0 {
-            return [0; 3];
-        }
-        let part = listed.part_on(pool);
-        if pool != 0 || !self.sized() {
-            return [1, part.tokens.into(), 0];
-        }
-        let whole = Left(part).whole();
-        [1, whole.tokens.into(), whole.uncached.into()]
+        self.frees_on(listed, pool).0
     }
 
     fn gives(
@@ -870,13 +957,12 @@ impl LoadLimits {
         level: usize,
         arrival: Option<(Part, u8)>,
     ) -> bool {
-        listed.on.iter().enumerate().all(|(pool, on)| {
+        (0..2).all(|pool| {
             let lacks = lacking & (1 << pool) != 0;
             if !lacks && untaken & (1 << pool) == 0 {
                 return true;
             }
-            let [requests, tokens, left] = self.frees(listed, pool);
-            let on = on.as_ref().and_then(Weak::upgrade);
+            let ([requests, tokens, left], on) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
             let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
             let off = (requests, tokens, left);
@@ -1002,11 +1088,11 @@ impl Admitted {
 }
 
 impl LoadLimitRule {
-    fn reads_dispatch_credits(&self) -> bool {
+    pub(super) fn reads_dispatch_credits(&self) -> bool {
         self.terms.sent_requests != 0.0 || self.terms.sent_tokens != 0.0 || self.uncached != 0.0
     }
 
-    fn counts_take_ends(&self) -> bool {
+    pub(super) fn counts_take_ends(&self) -> bool {
         let counts = [&self.sent, &self.untold, &self.left];
         counts.into_iter().flatten().all(|count| count.takes_ends())
     }

@@ -29,6 +29,7 @@ mod leader_terms;
 mod new_leader_full;
 mod order;
 mod pass;
+mod prune;
 mod put_out;
 mod queues;
 mod smallest_first;
@@ -54,6 +55,7 @@ impl Turned {
     #[cfg(feature = "controller")]
     pub(crate) fn tell(&self, id: u64) {
         self.list((Instant::now(), Reverse(0), id));
+        self.wake.notify_one();
     }
 
     pub(crate) fn take(&self) -> Vec<u64> {
@@ -62,7 +64,29 @@ impl Turned {
 
     #[cfg(feature = "controller")]
     pub(crate) fn tell_named(&self, lease: u64) -> bool {
-        self.name(lease)
+        let took = self.name(lease);
+        if took {
+            self.wake.notify_one();
+        }
+        took
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn lock_named(&self) -> MutexGuard<'_, Vec<u64>> {
+        self.named.lock()
+    }
+}
+
+#[cfg(feature = "controller")]
+impl InProcess {
+    pub(crate) fn tickets_file_is_locked(&self) -> bool {
+        self.tickets.file.0.try_lock().is_none()
+    }
+}
+
+impl Tickets {
+    pub(in crate::engine::in_process) fn file_locked(&self) -> bool {
+        self.file.0.is_locked()
     }
 }
 
@@ -80,6 +104,8 @@ thread_local! {
     static AT_THE_LEFT_CLEANUP_UNBOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// Runs once when `Tickets::seek_with` enters `PutOut::Deferred`, before acquiring `self.file`.
     static AT_THE_SEEK_DEFERRED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Runs once on entry to `Tickets::wake_one`, before acquiring `self.file`.
+    static AT_THE_WAKE_ONE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_at_the_file() {
@@ -110,6 +136,16 @@ pub(super) fn run_at_the_seek_deferred() {
 
 pub(in crate::engine::in_process) fn at_the_seek_deferred(step: impl FnOnce() + 'static) {
     AT_THE_SEEK_DEFERRED.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_at_the_wake_one() {
+    if let Some(step) = AT_THE_WAKE_ONE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(in crate::engine::in_process) fn at_the_wake_one(step: impl FnOnce() + 'static) {
+    AT_THE_WAKE_ONE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 static ROOMS: AtomicU64 = AtomicU64::new(0);
@@ -1003,14 +1039,18 @@ fn a_ticket_past_its_longest_wait_leaves_with_a_hint_of_the_range_in_force() {
             ..Pool::with_room(0)
         },
     );
-    assert_eq!(tickets.waited(late, &later, now), Some(30));
-    assert_eq!(tickets.waited(late, &later, now), None, "it left the file");
+    assert_eq!(tickets.waited(late, &later, now), Waited::Hint(30));
+    assert_eq!(
+        tickets.waited(late, &later, now),
+        Waited::Gone,
+        "it left the file"
+    );
 
     later.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, later.pool(), now);
     assert_eq!(
         tickets.waited(turned, &later, now),
-        None,
+        Waited::Gone,
         "its turn came first"
     );
     later.pool().free.set(0);

@@ -112,7 +112,7 @@ smg_policy_admission_wait_seconds_count{admission=\"low\"} 0
 # HELP smg_policy_admission_load_limit_use_ratio The summed load of the workers that a load limit counts, over their summed limits. Each worker is judged by itself, so a value under 1 does not say that every worker has capacity. An encoders' load limit with no list that holds a worker reads 0.
 # TYPE smg_policy_admission_load_limit_use_ratio gauge
 smg_policy_admission_load_limit_use_ratio{admission=\"low\",model=\"sample-model\",role=\"single\",load_limit=\"0\"} 0.25
-# HELP smg_policy_admission_load_limit_workers The workers a load limit counts. Zero says its reports are stale.
+# HELP smg_policy_admission_load_limit_workers The workers a load limit counts. Zero means no worker qualified for counting.
 # TYPE smg_policy_admission_load_limit_workers gauge
 smg_policy_admission_load_limit_workers{admission=\"low\",model=\"sample-model\",role=\"single\",load_limit=\"0\"} 4
 # HELP smg_policy_admission_load_limit_workers_without_window The workers a load limit counts that state no running window. Each always has capacity, and the use ratio leaves it out.

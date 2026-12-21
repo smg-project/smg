@@ -39,7 +39,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from typing import Any
 
 from smg_grpc_proto.generated import common_pb2
@@ -54,9 +54,11 @@ __all__ = [
     "LoadSource",
     "SnapshotLoadSource",
     "core_only",
+    "dp_rank_mask",
     "engine_load_from",
     "load_changed",
     "poll_timeout_for",
+    "stamp_dp_ranks",
     "stream_load_records",
 ]
 
@@ -178,9 +180,38 @@ def _active(record: common_pb2.EngineLoad) -> float:
     return record.token_usage
 
 
+def dp_rank_mask(ranks: Iterable[int]) -> int | None:
+    """Bitmask of managed global DP ranks (0 <= r < 64), or ``None`` if empty or past 63."""
+    mask = 0
+    for rank in ranks:
+        if not 0 <= rank < 64:
+            return None
+        mask |= 1 << rank
+    return mask or None
+
+
+def stamp_dp_ranks(record: common_pb2.EngineLoad, ranks: Sequence[int], mask: int | None) -> None:
+    """Stamp ``dp_rank_count`` and ``dp_rank_mask`` (``mask``, :func:`dp_rank_mask`
+    over ``ranks``) when the proto carries them."""
+    fields = record.DESCRIPTOR.fields_by_name
+    if "dp_rank_count" in fields:
+        record.dp_rank_count = len(ranks)
+    if "dp_rank_mask" in fields:
+        if mask is None:
+            record.ClearField("dp_rank_mask")
+        else:
+            record.dp_rank_mask = mask
+
+
 def _dp_rank_count(record: common_pb2.EngineLoad) -> int | None:
     if "dp_rank_count" in record.DESCRIPTOR.fields_by_name and record.HasField("dp_rank_count"):
         return record.dp_rank_count
+    return None
+
+
+def _dp_rank_mask(record: common_pb2.EngineLoad) -> int | None:
+    if "dp_rank_mask" in record.DESCRIPTOR.fields_by_name and record.HasField("dp_rank_mask"):
+        return record.dp_rank_mask
     return None
 
 
@@ -195,6 +226,7 @@ def load_changed(last: common_pb2.EngineLoad, current: common_pb2.EngineLoad) ->
         or _resident(last) != _resident(current)
         or last.max_running_requests != current.max_running_requests
         or _dp_rank_count(last) != _dp_rank_count(current)
+        or _dp_rank_mask(last) != _dp_rank_mask(current)
         or abs(last.token_usage - current.token_usage) > 0.005
         or abs(_active(last) - _active(current)) > 0.005
     ):

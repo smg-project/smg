@@ -36,6 +36,7 @@ The gateway's `G` holds the model's workers and its lists by role and protocol (
 The controller's `G` holds its lists by role alone, with the workers of every protocol in one list.
 
 The controller's holder lends each role's list with its cell (section 5.2) and with what its rows state of each worker (`Objects::lent`).
+It stages row facts on the writer thread so `Members::of` cuts each model generation before publication; `Objects::lent` is O(1), while stray writes and the fleet generation fall back lazily.
 Each cell carries its role's routing summary, which the worker crate builds with the generation (`PoolRoutingSummary::by_worker_type`): no request builds one.
 A list that leaves a member out is lent with no summary, and the engine asks its workers.
 
@@ -139,7 +140,7 @@ Otherwise it asks for the load records alone, and opens no stream where its load
 A controller asks a worker for its cache events where the worker's registration asks for them, or, for a worker its own discovery found, where the document in force reads cache events for the worker's first model: its record states that at the find, and again behind each document applied later.
 Otherwise it asks for the load records alone, on every replica: its load monitor wants the loads of every worker the replica dials.
 It asks for an engine's cache events on one stream: a data-parallel engine's rank 0 streams every rank's events.
-For each rank above 0 it opens a stream of load records alone, and takes that rank's records from it.
+For the ranks above 0 it opens one stream of load records alone, and each rank takes its own records from it.
 
 The collector hands the load records to the load monitor and the cache events to the index of cache events (section 4.5).
 Only a worker dialed over gRPC has such a stream; the monitor polls the others.
@@ -443,16 +444,17 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   A request given as text reads the hash table for every worker of each side's list.
   So does a side whose own profile reads the hash table alone, whichever profile a request of its phase asked alone resolves to.
   Behind its pick it writes the first target its caller sends to into the hash table, a side at a time, where the index does not speak for that side's worker: it speaks for none on a request given as text, and for none to a side whose profile reads the hash table alone.
-  An encode request's first decision does the same for its pair.
+  When the host returns `RequestMaker::prefill_token_key`, the prefill side hashes that key under `RequestMaker::event_seed` for its hash-table reads and writes (or skips the hash table when `page_tokens` is nonzero) while the event index and the decode side keep the request's original block hashes.
+  An encode request's first decision does the same for its pair, including `RequestMaker::prefill_token_key` on its prefill side.
   It writes neither side where its caller cannot send to an encoder the decision placed (`RequestMaker::sends_to_encoder`).
   Classic keeps trees for each side.
 
 - **[built]** The engine reads a token tree a side.
-  A side of a pair whose own profile reads the hash table is decided inside the token tree its host lends for the side's phase, for a request with token ids whose host names its entry (`RequestMaker::token_key`), where the model's index holds no block.
+  A side of a pair whose own profile reads the hash table is decided inside the token tree its host lends for the side's phase, for a request with token ids whose host names its entry (`RequestMaker::prefill_token_key` for prefill when returned, otherwise `RequestMaker::token_key`, which decode always keeps), where the model's index holds no block.
   The side's match fills its column, in whole blocks, and the same walk stores the request for the side's worker of the first target its caller sends to.
   The hash table is neither read nor written for that side.
-  The sides answer apart: one can walk its tree while the other reads the hash table.
-  The entry is asked for once a decision, by the page of the first side that holds a tree: of two trees of two pages the prefills' is walked, and the decode side reads the hash table.
+  The sides answer apart: one can walk its tree while the other reads the hash table, and when the prefill side falls back to the hash table it still hashes `RequestMaker::prefill_token_key` under `RequestMaker::event_seed` (or skips the hash table when `page_tokens` is nonzero) while the event index and decode keep the original block hashes.
+  When prefill uses `RequestMaker::prefill_token_key`, decode asks `RequestMaker::token_key` at its own page size; otherwise the shared entry is asked for once a decision, by the page of the first side that holds a tree: of two trees of two pages the prefills' is walked, and the decode side reads the hash table.
   The decode asked again walks the decodes' tree alone, and an encode request's pair walks as a pair does.
   A host lends a side its tree from the start.
   Where a list's table was read with none lent, the decision that reads the first table lent one still reads the hash table.

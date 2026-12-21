@@ -729,6 +729,14 @@ impl Cell {
             membership.check_step(step).with_context(at)?;
         }
         membership.finish()?;
+        for (index, step) in self.script.iter().enumerate() {
+            if let Step::Send(send) = step {
+                if send.open && !send.held && send.to.is_none() && send.ends.is_some() {
+                    let at = || format!("step {} of the script", index + 1);
+                    self.check_receipt_ids(&send.name, "send.ends", &at)?;
+                }
+            }
+        }
         let end_gen = membership.controller_generation();
         let end_gw_gen = membership.gateway_generations();
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");

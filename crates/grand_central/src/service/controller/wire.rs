@@ -265,6 +265,13 @@ impl Checked {
         spec.block_hashes_read(self.hash_kind, self.facts.block_size)
     }
 
+    pub(crate) const fn token_block_size(&self) -> u32 {
+        match self.hash_kind {
+            HashKind::Token => self.facts.block_size,
+            HashKind::Text => 0,
+        }
+    }
+
     /// Invariants: a token frame's first page is its partition's seed, and a text frame's is that
     /// seed with every bit turned, so text and token entries share no head in one tree.
     #[inline(always)]

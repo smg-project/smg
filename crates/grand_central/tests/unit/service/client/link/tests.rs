@@ -1,9 +1,11 @@
 mod leases;
 
 use std::{
+    cell::{Cell, RefCell},
     future::Future,
     mem,
     pin::{pin, Pin},
+    rc::Rc,
     task::{Context, Poll, Waker},
 };
 
@@ -23,9 +25,10 @@ use crate::{
         client::{numbered, tests::sized, GrandCentralClient, Principal, MAX_FRAME},
         proto::{
             busy, controller_frame, decide_answer, decision, released, Completed, ControllerFrame,
-            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, Header, HelloPage,
-            Identity, Lease, LeaseAssertion, NotLeader, Phase as FramePhase, Principal as Echoed,
-            Queue, Released, RequestFacts, Side, SpecAck, Target,
+            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, HashKind, HashingPush,
+            Header, HelloPage, Identity, Lease, LeaseAssertion, ModelHashing, NotLeader,
+            Phase as FramePhase, Principal as Echoed, Queue, Released, RequestFacts, Side, SpecAck,
+            Target,
         },
         protocol::frame_ranges::VETOES_MAX,
     },
@@ -63,6 +66,15 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn new(window: u32) -> Self {
         Self::over(window, Endpoint::from_static(NOWHERE))
+    }
+
+    pub(crate) fn hashing(window: u32, hashing: Vec<ModelHashing>) -> Self {
+        let link = Link::idle();
+        let told = Welcome {
+            hashing,
+            ..welcome(window, Duration::ZERO)
+        };
+        Self::session(link, Endpoint::from_static(NOWHERE), told)
     }
 
     /// A peer whose welcome chose the protocol version `protocol`.
@@ -123,7 +135,7 @@ impl Peer {
         let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
-        shared.welcomed(number, WELCOME_TERM.max(floor), gateways);
+        shared.welcomed(number, WELCOME_TERM.max(floor), gateways, &told.hashing);
         let readers = shared
             .start(
                 number,
@@ -1490,4 +1502,136 @@ async fn a_link_bears_the_key_of_the_subject_its_welcome_echoes() {
     assert_eq!(link.gateway(), Some(own));
     drop(peer.redial_as(1, None));
     assert_eq!(link.gateway(), None, "a welcome that echoes no principal");
+}
+
+#[tokio::test]
+async fn a_hashing_push_takes_the_place_of_the_block_sizes_its_welcome_told() {
+    let of = |model: &str, block_size, kind: HashKind| ModelHashing {
+        model: model.to_owned(),
+        block_size,
+        kind: kind.into(),
+        seed_rule: String::new(),
+    };
+    let pushed = |term, models| ControllerFrame {
+        term,
+        frame: Some(controller_frame::Frame::Hashing(HashingPush { models })),
+        ..ControllerFrame::default()
+    };
+    let mut peer = Peer::hashing(
+        1,
+        vec![
+            of("kept", 256, HashKind::Token),
+            of("gone", 16, HashKind::Unspecified),
+            of("text-only", 64, HashKind::Text),
+            of("zero", 0, HashKind::Token),
+            of("", 32, HashKind::Token),
+        ],
+    );
+    let link = peer.link.clone();
+    let told = |model| link.hashing_block_size(model);
+    assert_eq!(
+        (told("kept"), told("gone"), told("text-only"), told("zero")),
+        (Some(256), Some(16), None, None)
+    );
+    let first = link.shared.state().session;
+
+    link.shared.read_session(
+        first,
+        pushed(
+            WELCOME_TERM,
+            vec![
+                of("kept", 64, HashKind::Token),
+                of("new", 32, HashKind::Unspecified),
+            ],
+        ),
+    );
+    assert_eq!(
+        (told("kept"), told("gone"), told("new")),
+        (Some(64), None, Some(32))
+    );
+    link.shared
+        .read_session(first, pushed(WELCOME_TERM + 1, Vec::new()));
+    assert_eq!((told("kept"), told("new")), (None, None));
+
+    // Below-floor push must end the session without overwriting told sizes.
+    link.shared.read_session(
+        first,
+        pushed(WELCOME_TERM + 2, vec![of("kept", 128, HashKind::Token)]),
+    );
+    assert_eq!(told("kept"), Some(128));
+    link.shared.read_session(
+        first,
+        pushed(WELCOME_TERM, vec![of("kept", 16, HashKind::Token)]),
+    );
+    assert_eq!(told("kept"), Some(128));
+    assert!(!link.stands());
+
+    drop(peer.redial(1));
+    assert_eq!(told("kept"), None);
+    link.shared.read_session(
+        first,
+        pushed(WELCOME_TERM + 3, vec![of("kept", 64, HashKind::Token)]),
+    );
+    assert_eq!(told("kept"), None);
+    assert!(link.stands());
+}
+
+thread_local! {
+    static AT_THE_MAKING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_at_the_making() {
+    if let Some(step) = AT_THE_MAKING.with(RefCell::take) {
+        step();
+    }
+}
+
+fn taken_at_the_making(link: &Link) -> Rc<Cell<Option<bool>>> {
+    const TICK: Duration = Duration::from_millis(1);
+    let (taken, lock) = (Rc::new(Cell::new(None)), link.clone());
+    let told = Rc::clone(&taken);
+    let step = move || {
+        let taker = std::thread::spawn(move || drop(lock.shared.state()));
+        let mut waited = Duration::ZERO;
+        while !taker.is_finished() && waited < WAIT {
+            std::thread::sleep(TICK);
+            waited += TICK;
+        }
+        told.set(Some(taker.is_finished()));
+    };
+    AT_THE_MAKING.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+    taken
+}
+
+#[tokio::test]
+async fn a_links_block_sizes_are_made_with_its_lock_free() {
+    let sized = |block_size| {
+        vec![ModelHashing {
+            model: "model".to_owned(),
+            block_size,
+            ..ModelHashing::default()
+        }]
+    };
+    let link = Link::idle();
+    let taken = taken_at_the_making(&link);
+    let told = Welcome {
+        hashing: sized(16),
+        ..welcome(1, Duration::ZERO)
+    };
+    let _peer = Peer::session(link.clone(), Endpoint::from_static(NOWHERE), told);
+    assert_eq!(taken.get(), Some(true), "welcome built outside lock");
+    assert_eq!(link.hashing_block_size("model"), Some(16));
+
+    let taken = taken_at_the_making(&link);
+    let first = link.shared.state().session;
+    let push = ControllerFrame {
+        term: WELCOME_TERM,
+        frame: Some(controller_frame::Frame::Hashing(HashingPush {
+            models: sized(64),
+        })),
+        ..ControllerFrame::default()
+    };
+    link.shared.read_session(first, push);
+    assert_eq!(taken.get(), Some(true), "push built outside lock");
+    assert_eq!(link.hashing_block_size("model"), Some(64));
 }

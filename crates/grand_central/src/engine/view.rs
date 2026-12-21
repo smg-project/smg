@@ -134,6 +134,11 @@ impl Phase {
             Self::Encode => Role::Encode,
         }
     }
+
+    /// Whether this phase reads the KV-event index for `match.uncached_tokens`.
+    pub(crate) const fn takes_estimate(self) -> bool {
+        matches!(self, Self::Single | Self::Prefill)
+    }
 }
 
 /// What the request's block hashes were computed over.
@@ -862,7 +867,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 111 bytes, and the row is
+/// what every decision reads. Its fields take 119 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -938,6 +943,8 @@ pub struct Candidate {
     pub load_sampled_at_micros: u64,
     /// Position in the worker snapshot borrowed by this decision.
     pub(crate) decode_slot: Option<std::num::NonZeroU32>,
+    /// Publication number of `load` in the worker snapshot; zero for none.
+    pub(crate) load_publication: u64,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,
@@ -1102,26 +1109,6 @@ pub(crate) const LOAD_REPORT_CLOCK_HISTORY_MS: u32 = 3_600_000;
 
 /// A sample clipped to the clock's origin must already be past the limit.
 pub(crate) const MAX_LOAD_REPORT_AGE_MS: u32 = LOAD_REPORT_CLOCK_HISTORY_MS - 1;
-
-/// The oldest sample a decision can use under a report age limit.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LoadReportCutoff(u64);
-
-impl LoadReportCutoff {
-    /// The cutoff of a view that sets no limit: no sample is older than
-    /// the clock's origin, so every report is read.
-    pub(crate) const ANY_AGE: Self = Self(0);
-
-    pub(crate) fn new(now_micros: u64, max_age_ms: u64) -> Self {
-        Self(now_micros.saturating_sub(max_age_ms * 1_000))
-    }
-
-    pub(crate) fn load(self, row: &Candidate) -> Option<&LoadRow> {
-        row.load
-            .as_ref()
-            .filter(|_| row.load_sampled_at_micros >= self.0)
-    }
-}
 
 /// Media on the request: counts and bytes, for workers that take media.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
