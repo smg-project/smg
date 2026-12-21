@@ -1016,4 +1016,27 @@ mod tests {
         pool.recycle(peer);
         assert_eq!(pool.held(), 0);
     }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn kept_at_least_fills_past_min_len_with_sentinel_in_debug() {
+        let pool = BufferPool::new();
+        let mut full = pool.try_take_kept_at_least(SMALLEST).unwrap();
+        full.fill(0x11);
+        let ptr = full.as_ptr();
+        pool.recycle(full);
+
+        let min_len = 64;
+        let shorter = pool.try_take_kept_at_least(min_len).unwrap();
+        assert_eq!(shorter.as_ptr(), ptr);
+        assert_eq!(shorter.len(), SMALLEST);
+        assert!(
+            shorter[..min_len].iter().all(|&b| b == SENTINEL),
+            "bytes in 0..min_len must hold SENTINEL in debug"
+        );
+        assert!(
+            shorter[min_len..].iter().all(|&b| b == SENTINEL),
+            "bytes in min_len..len must also hold SENTINEL in debug"
+        );
+    }
 }
