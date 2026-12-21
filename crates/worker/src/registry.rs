@@ -1698,6 +1698,18 @@ impl<G: Generation> WorkerRegistry<G> {
                     }
                 }
             }
+            if !Arc::ptr_eq(&old_worker, &new_worker) {
+                old_worker.abort_background_tasks();
+            }
+            if *new_worker.connection_mode() == ConnectionMode::Http
+                || matches!(status_policy, ReplacementStatus::StartAnew { .. })
+                || new_worker.connection_mode() != old_worker.connection_mode()
+                || new_worker.metadata().spec.runtime_type
+                    != old_worker.metadata().spec.runtime_type
+                || new_worker.metadata().base_url() != old_worker.metadata().base_url()
+            {
+                liveness::retire_engine_stall(&new_worker, "worker replaced");
+            }
         };
         let (left, mut update) =
             self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, prepare);
@@ -1708,18 +1720,6 @@ impl<G: Generation> WorkerRegistry<G> {
             .replaced(old_worker.as_ref(), new_worker.as_ref());
 
         new_worker.publish_series();
-
-        if !Arc::ptr_eq(&old_worker, &new_worker) {
-            old_worker.abort_background_tasks();
-        }
-        if *new_worker.connection_mode() == ConnectionMode::Http
-            || matches!(status_policy, ReplacementStatus::StartAnew { .. })
-            || new_worker.connection_mode() != old_worker.connection_mode()
-            || new_worker.metadata().spec.runtime_type != old_worker.metadata().spec.runtime_type
-            || new_worker.metadata().base_url() != old_worker.metadata().base_url()
-        {
-            liveness::retire_engine_stall(&new_worker, "worker replaced");
-        }
 
         let old_models: HashSet<String> = self.models_left_by(&old_worker).into_iter().collect();
 

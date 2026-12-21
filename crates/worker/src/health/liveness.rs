@@ -637,17 +637,25 @@ fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: D
 
 /// Request-path transport failure: vetoes `worker` at once until its next contact.
 pub fn on_transport_failure(worker: &Arc<dyn Worker>, what: &'static str) {
-    on_transport_failure_at(worker, what, now_ms());
+    on_transport_failure_at(worker, what, None);
 }
 
-fn on_transport_failure_at(worker: &Arc<dyn Worker>, what: &'static str, now: u64) {
+fn on_transport_failure_at(worker: &Arc<dyn Worker>, what: &'static str, now: Option<u64>) {
     let u = Some(StallReason::Unreachable);
     let state = worker.runtime_state();
     let Some(s) = state.as_deref() else {
         return set(worker, None, u, what);
     };
+    let contact_gen = s.contact_gen();
+    let now = now.unwrap_or_else(now_ms);
     let liveness = s.liveness_lock();
-    let prev = s.note_request_transport_failure(now, &liveness);
+    if s.contact_gen() != contact_gen {
+        return;
+    }
+    let prev = s.note_request_transport_failure(now, contact_gen, &liveness);
+    if s.contact_gen() != contact_gen && prev.is_none() {
+        return;
+    }
     publish_liveness(worker, s);
     if let Some(prev) = prev {
         apply_stall(worker, Some(s), (prev, u), what, false);
@@ -3539,7 +3547,7 @@ mod tests {
         assert!(w.published_available());
         let rt = w.runtime_state().expect("runtime");
         assert_eq!(
-            rt.note_request_transport_failure(now_ms(), &rt.liveness_lock()),
+            rt.note_request_transport_failure(now_ms(), rt.contact_gen(), &rt.liveness_lock()),
             Some(None)
         );
         assert!(
@@ -3839,7 +3847,7 @@ mod tests {
             );
             let rt = w.runtime_state().unwrap();
             assert_eq!(
-                rt.note_request_transport_failure(now_ms(), &rt.liveness_lock()),
+                rt.note_request_transport_failure(now_ms(), rt.contact_gen(), &rt.liveness_lock()),
                 Some(None)
             );
             publish_liveness(&w, &rt);
@@ -3882,7 +3890,7 @@ mod tests {
         assert!(rt.engine_stalled());
 
         assert_eq!(
-            rt.note_request_transport_failure(now_ms(), &rt.liveness_lock()),
+            rt.note_request_transport_failure(now_ms(), rt.contact_gen(), &rt.liveness_lock()),
             Some(Some(StallReason::Wedged))
         );
         publish_liveness(&w, &rt);
@@ -3945,7 +3953,8 @@ mod tests {
 
         for _ in 0..rounds {
             rt.note_engine_stall(false);
-            let _ = rt.note_request_transport_failure(now_ms(), &rt.liveness_lock());
+            let _ =
+                rt.note_request_transport_failure(now_ms(), rt.contact_gen(), &rt.liveness_lock());
             go.wait();
             rt.note_contact();
             let _ = rt.clear_stall_for_contact(true);
@@ -4411,11 +4420,11 @@ mod tests {
         );
         let rt = w.runtime_state().expect("runtime");
         assert_eq!(
-            rt.note_request_transport_failure(500, &rt.liveness_lock()),
+            rt.note_request_transport_failure(500, rt.contact_gen(), &rt.liveness_lock()),
             Some(None)
         );
         assert_eq!(
-            rt.note_request_transport_failure(100, &rt.liveness_lock()),
+            rt.note_request_transport_failure(100, rt.contact_gen(), &rt.liveness_lock()),
             None
         );
         assert!(
@@ -4795,7 +4804,11 @@ mod tests {
         rt_det.note_load_record();
         rt_det.note_token_progress_at(t0);
         assert_eq!(
-            rt_det.note_request_transport_failure(t0 + 14_000, &rt_det.liveness_lock()),
+            rt_det.note_request_transport_failure(
+                t0 + 14_000,
+                rt_det.contact_gen(),
+                &rt_det.liveness_lock()
+            ),
             Some(None)
         );
         assert!(
@@ -5028,7 +5041,7 @@ mod tests {
         let ts = t0 + 15_000;
         rt.note_load_record();
         rt.note_token_progress_at(t0);
-        on_transport_failure_at(&w, "grpc request", ts);
+        on_transport_failure_at(&w, "grpc request", Some(ts));
 
         let mut calls = 0usize;
         let mut handle = None;
@@ -5049,7 +5062,7 @@ mod tests {
                 let w_bg = Arc::clone(&w);
                 handle = Some(thread::spawn(move || {
                     entered_bg.store(true, Ordering::Release);
-                    on_transport_failure_at(&w_bg, "grpc request", ts);
+                    on_transport_failure_at(&w_bg, "grpc request", Some(ts));
                 }));
                 while !entered.load(Ordering::Acquire) {
                     thread::yield_now();
@@ -5101,7 +5114,7 @@ mod tests {
             "retire_engine_stall must clear pushed_loads even when engine_stalled is false"
         );
 
-        on_transport_failure_at(&w, "grpc request", t0 + 14_000);
+        on_transport_failure_at(&w, "grpc request", Some(t0 + 14_000));
         assert!(
             rt.try_expire_request_veto(
                 Some(Duration::from_secs(2)),
@@ -5112,5 +5125,139 @@ mod tests {
             "retired stream must not turn a streamless replacement's cooldown permanent at 15s"
         );
         assert_eq!(w.stall_reason(), None);
+    }
+
+    #[test]
+    fn queued_request_failure_cannot_override_newer_contact_on_monitor_veto() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::identity::basic::{ConnectionMode, RuntimeType};
+
+        let make = |url| -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .health_config(no_health_check())
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        timeout_duration: Duration::from_secs(30),
+                        ..CircuitBreakerConfig::DEFAULT
+                    })
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let w = make("grpc://w-queued-req-contact:8000");
+        let rt = w.runtime_state().expect("runtime");
+        w.record_circuit_breaker_outcome(false);
+        assert!(!w.circuit_breaker_can_execute());
+        on_contact_failed_with(&w, "load poll", Duration::ZERO);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.monitor_failure_pending());
+
+        let guard = rt.liveness_lock();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_bg = Arc::clone(&entered);
+        let w_fail = Arc::clone(&w);
+        let fail_handle = thread::spawn(move || {
+            entered_bg.store(true, Ordering::Release);
+            on_transport_failure(&w_fail, "grpc request");
+        });
+        while !entered.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(20));
+
+        // Newer contact clears the pending stamp while the queued request failure waits on
+        // liveness_lock; the failure then wins the lock before contact's clear runs.
+        rt.note_contact();
+        assert!(!rt.transport_failure_pending());
+        drop(guard);
+        fail_handle.join().expect("queued request failure thread");
+
+        {
+            let _liveness = rt.liveness_lock();
+            clear_unreachable(&w, Some(&rt), "contact", true);
+        }
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "newer contact must clear monitor-origin Unreachable instead of being rejected by a queued older request failure"
+        );
+        assert!(
+            w.circuit_breaker_can_execute(),
+            "clearing the monitor-origin veto on newer contact must reset the circuit breaker"
+        );
+
+        // Same race when newer token progress lands in the same millisecond as a prior token.
+        let w_tok = make("grpc://w-queued-req-token:8000");
+        let rt_tok = w_tok.runtime_state().expect("runtime");
+        let ts = now_ms().max(1);
+        rt_tok.note_token_progress_at(ts);
+        w_tok.record_circuit_breaker_outcome(false);
+        on_contact_failed_with(&w_tok, "load poll", Duration::ZERO);
+        let guard = rt_tok.liveness_lock();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_bg = Arc::clone(&entered);
+        let w_fail = Arc::clone(&w_tok);
+        let fail_handle = thread::spawn(move || {
+            entered_bg.store(true, Ordering::Release);
+            on_transport_failure(&w_fail, "grpc request");
+        });
+        while !entered.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(20));
+        rt_tok.note_token_progress_at(ts);
+        drop(guard);
+        fail_handle.join().expect("queued failure vs token thread");
+        {
+            let _liveness = rt_tok.liveness_lock();
+            clear_veto(&w_tok, Some(&rt_tok), false, "progress", true);
+        }
+        assert_eq!(w_tok.stall_reason(), None);
+        assert!(w_tok.circuit_breaker_can_execute());
+
+        // Healthy worker: a queued request failure superseded by contact must not install a veto.
+        let w_ok = make("grpc://w-queued-req-healthy:8000");
+        let rt_ok = w_ok.runtime_state().expect("runtime");
+        let guard = rt_ok.liveness_lock();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_bg = Arc::clone(&entered);
+        let w_fail = Arc::clone(&w_ok);
+        let fail_handle = thread::spawn(move || {
+            entered_bg.store(true, Ordering::Release);
+            on_transport_failure(&w_fail, "grpc request");
+        });
+        while !entered.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(20));
+        rt_ok.note_contact();
+        drop(guard);
+        fail_handle.join().expect("queued healthy failure thread");
+        assert_eq!(
+            w_ok.stall_reason(),
+            None,
+            "queued request failure superseded by newer contact must not veto a healthy worker"
+        );
+
+        // Converse: a fresh request failure after note_contact() must still reject the earlier
+        // paused contact's clear.
+        on_contact_failed_with(&w_ok, "load poll", Duration::ZERO);
+        rt_ok.note_contact();
+        on_transport_failure(&w_ok, "grpc request");
+        {
+            let _liveness = rt_ok.liveness_lock();
+            clear_unreachable(&w_ok, Some(&rt_ok), "contact", true);
+        }
+        assert_eq!(
+            w_ok.stall_reason(),
+            Some(StallReason::Unreachable),
+            "fresh request failure after note_contact must still block the earlier contact from clearing"
+        );
     }
 }

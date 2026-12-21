@@ -5999,3 +5999,109 @@ async fn superseded_pushed_load_cannot_restore_retired_push_marker() {
         "stale retire_engine_stall on superseded worker must not clear successor push marker"
     );
 }
+
+#[tokio::test]
+async fn start_anew_replacement_retires_inherited_push_marker_before_exposing_replacement() {
+    use crate::identity::basic::RuntimeType;
+
+    let (registry, monitor) = build_monitor();
+    let make = || -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-start-anew-push:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(crate::test_support::no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let old = make();
+    registry.register(Arc::clone(&old)).unwrap();
+    monitor.apply_pushed_load(&old, 0, &pushed(1), Instant::now());
+    let old_rt = old.runtime_state().expect("old runtime");
+    assert!(old_rt.pushes_load_records());
+    let rev_before = old_rt.revision();
+
+    let next = make();
+    let liveness_guard = old_rt.liveness_lock();
+    let reg_bg = Arc::clone(&registry);
+    let next_bg = Arc::clone(&next);
+    let replace_handle = std::thread::spawn(move || {
+        reg_bg.register_or_replace_starting_anew(next_bg, false);
+    });
+
+    let prepare_deadline = Instant::now() + Duration::from_secs(5);
+    while old_rt.revision() == rev_before {
+        assert!(
+            Instant::now() < prepare_deadline,
+            "StartAnew replacement never entered prepare"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let expose_deadline = Instant::now() + Duration::from_millis(50);
+    let mut exposed_before_retire = false;
+    while Instant::now() < expose_deadline {
+        if registry
+            .get_by_url(old.url())
+            .is_some_and(|w| Arc::ptr_eq(&w, &next))
+        {
+            exposed_before_retire = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // If `next` was exposed before retirement ran, simulate a concurrent reconciliation
+    // subscribing `next` and delivering a fresh load record before `retire_engine_stall` runs.
+    let push_handle = if exposed_before_retire {
+        let monitor_bg = Arc::clone(&monitor);
+        let next_push = Arc::clone(&next);
+        let handle = std::thread::spawn(move || {
+            monitor_bg.apply_pushed_load(&next_push, 0, &pushed(2), Instant::now());
+        });
+        let push_deadline = Instant::now() + Duration::from_secs(5);
+        while monitor.pushed_reports.try_lock().is_some() {
+            assert!(
+                Instant::now() < push_deadline,
+                "concurrent push never reached liveness_lock"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Some(handle)
+    } else {
+        None
+    };
+
+    drop(liveness_guard);
+    replace_handle
+        .join()
+        .expect("StartAnew replacement completes");
+    if let Some(handle) = push_handle {
+        handle.join().expect("concurrent push completes");
+    }
+
+    let next_rt = next.runtime_state().expect("next runtime");
+    assert!(Arc::ptr_eq(&old_rt, &next_rt));
+    if !exposed_before_retire {
+        assert!(
+            !next_rt.pushes_load_records(),
+            "StartAnew replacement must clear inherited pushed_loads before exposing the handle"
+        );
+        monitor.apply_pushed_load(&old, 0, &pushed(99), Instant::now());
+        assert!(
+            !next_rt.pushes_load_records(),
+            "superseded worker load record must not restore pushed_loads after StartAnew"
+        );
+        monitor.apply_pushed_load(&next, 0, &pushed(2), Instant::now());
+    }
+    assert!(
+        next_rt.pushes_load_records(),
+        "StartAnew retirement must not erase the replacement's own pushed load marker"
+    );
+    assert!(
+        !exposed_before_retire,
+        "StartAnew must retire inherited push markers before exposing the replacement handle"
+    );
+}

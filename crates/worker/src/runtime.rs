@@ -640,9 +640,13 @@ const REQUEST_ONLY_BIT: u64 = 1 << 2;
 const OVERLOADED_BIT: u64 = 1 << 3;
 /// Cleared on `Unreachable`: the transport is gone, so the next record speaks for the engine.
 const ENGINE_STALLED_BIT: u64 = 1 << 4;
-const FAILED_MS_SHIFT: u32 = 5;
-const FLAGS_MASK: u64 = (1 << FAILED_MS_SHIFT) - 1;
-const KEEP_FLAGS: u64 = OVERLOADED_BIT | ENGINE_STALLED_BIT;
+const CONTACT_EPOCH_SHIFT: u32 = 5;
+const FAILED_MS_SHIFT: u32 = 21;
+const FLAGS_MASK: u64 = (1 << CONTACT_EPOCH_SHIFT) - 1;
+const NON_FAILED_MASK: u64 = (1 << FAILED_MS_SHIFT) - 1;
+const CONTACT_EPOCH_MASK: u64 = NON_FAILED_MASK & !FLAGS_MASK;
+const MAX_FAILED_MS: u64 = u64::MAX >> FAILED_MS_SHIFT;
+const KEEP_FLAGS: u64 = OVERLOADED_BIT | ENGINE_STALLED_BIT | CONTACT_EPOCH_MASK;
 const ACTIVE_MASK: u64 = (1 << 20) - 1;
 const VER_STEP: u64 = 1 << 20;
 
@@ -679,8 +683,9 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
-    /// Packed: stall (0..2), request-only (2), overload (3), engine-stalled (4), failed_ms (5..64).
+    /// Packed: stall (0..2), request-only (2), overload (3), engine-stalled (4), contact_epoch (5..21), failed_ms (21..64).
     liveness_word: AtomicU64,
+    contact_gen: AtomicU64,
     /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
     /// outside `publish_lock` and `prefill`.
@@ -1040,6 +1045,7 @@ impl WorkerRuntime {
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
             liveness_word: AtomicU64::new(0),
+            contact_gen: AtomicU64::new(0),
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
@@ -1114,39 +1120,54 @@ impl WorkerRuntime {
     }
 
     pub fn note_transport_failure(&self) {
-        let now = super::health::liveness::now_ms().max(1) << FAILED_MS_SHIFT;
+        let now = super::health::liveness::now_ms().clamp(1, MAX_FAILED_MS) << FAILED_MS_SHIFT;
         let _ = self.update_liveness(|old| {
-            Some((old & (FLAGS_MASK & !REQUEST_ONLY_BIT)) | (old & !FLAGS_MASK).max(now))
+            Some((old & (NON_FAILED_MASK & !REQUEST_ONLY_BIT)) | (old & !NON_FAILED_MASK).max(now))
         });
     }
 
     pub fn transport_failure_pending(&self) -> bool {
-        self.liveness_word.load(Ordering::Relaxed) > FLAGS_MASK
+        self.liveness_word.load(Ordering::Relaxed) > NON_FAILED_MASK
     }
 
     pub(crate) fn monitor_failure_pending(&self) -> bool {
         let w = self.liveness_word.load(Ordering::Acquire);
-        w > FLAGS_MASK && w & REQUEST_ONLY_BIT == 0
+        w > NON_FAILED_MASK && w & REQUEST_ONLY_BIT == 0
     }
 
     pub(crate) fn promote_monitor_failure(&self) -> Option<Option<StallReason>> {
         let clr = STALL_MASK | REQUEST_ONLY_BIT | ENGINE_STALLED_BIT;
-        let ok = |w: u64| w > FLAGS_MASK && w & REQUEST_ONLY_BIT == 0 && w & STALL_MASK != UNREACH;
+        let ok =
+            |w: u64| w > NON_FAILED_MASK && w & REQUEST_ONLY_BIT == 0 && w & STALL_MASK != UNREACH;
         Some(stall_of(self.update_liveness(|w| {
             ok(w).then_some((w & !clr) | UNREACH)
         })?))
     }
 
+    pub(crate) fn contact_gen(&self) -> u64 {
+        self.contact_gen.load(Ordering::Acquire)
+    }
+
     pub(crate) fn note_request_transport_failure(
         &self,
         now: u64,
+        contact_gen: u64,
         _lock: &MutexGuard<'_, ()>,
     ) -> Option<Option<StallReason>> {
-        let now = now.max(1) << FAILED_MS_SHIFT;
+        let now = now.clamp(1, MAX_FAILED_MS) << FAILED_MS_SHIFT;
         let prev = self.update_liveness(|w| {
-            let mon = ((w & STALL_MASK) == UNREACH || w > FLAGS_MASK) && w & REQUEST_ONLY_BIT == 0;
-            let ts = (w & !FLAGS_MASK).max(now);
-            Some((w & OVERLOADED_BIT) | UNREACH | (u64::from(!mon) * REQUEST_ONLY_BIT) | ts)
+            if self.contact_gen.load(Ordering::Acquire) != contact_gen {
+                return None;
+            }
+            let mon =
+                ((w & STALL_MASK) == UNREACH || w > NON_FAILED_MASK) && w & REQUEST_ONLY_BIT == 0;
+            let ts = (w & !NON_FAILED_MASK).max(now);
+            Some(
+                (w & (OVERLOADED_BIT | CONTACT_EPOCH_MASK))
+                    | UNREACH
+                    | (u64::from(!mon) * REQUEST_ONLY_BIT)
+                    | ts,
+            )
         })?;
         (prev & STALL_MASK != UNREACH).then(|| stall_of(prev))
     }
@@ -1158,7 +1179,7 @@ impl WorkerRuntime {
         unreachable_only: bool,
     ) -> Option<(StallReason, bool)> {
         let ok = |w: u64| match stall_of(w) {
-            Some(StallReason::Unreachable) => w <= FLAGS_MASK,
+            Some(StallReason::Unreachable) => w <= NON_FAILED_MASK,
             Some(StallReason::Wedged) => !unreachable_only,
             None => false,
         };
@@ -1174,7 +1195,7 @@ impl WorkerRuntime {
         t: u64,
     ) -> Option<(u64, bool)> {
         let (m, q) = (STALL_MASK | REQUEST_ONLY_BIT, UNREACH | REQUEST_ONLY_BIT);
-        if w & m != q || w <= FLAGS_MASK {
+        if w & m != q || w <= NON_FAILED_MASK {
             return None;
         }
         let age = |ms: u64| Duration::from_millis(t.saturating_sub(ms));
@@ -1198,11 +1219,26 @@ impl WorkerRuntime {
         max: Option<Duration>,
         stale: Duration,
         t: u64,
+        lock: &MutexGuard<'_, ()>,
+    ) -> bool {
+        self.try_expire_request_veto_with(max, stale, t, lock, || {})
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_expire_request_veto_with(
+        &self,
+        max: Option<Duration>,
+        stale: Duration,
+        t: u64,
         _lock: &MutexGuard<'_, ()>,
+        mut on_stale: impl FnMut(),
     ) -> bool {
         let mut expired = false;
         self.update_liveness(|w| {
             let (next, exp) = self.veto_step(w, max, stale, t)?;
+            if !exp {
+                on_stale();
+            }
             expired = exp;
             Some(next)
         })
@@ -1442,10 +1478,21 @@ impl WorkerRuntime {
         self.liveness_lock.try_lock()
     }
 
+    fn bump_contact_and_clear_failure(&self) {
+        self.contact_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self
+            .liveness_word
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |w| {
+                let next_epoch = ((w & CONTACT_EPOCH_MASK).wrapping_add(1 << CONTACT_EPOCH_SHIFT))
+                    & CONTACT_EPOCH_MASK;
+                Some((w & FLAGS_MASK) | next_epoch)
+            });
+    }
+
     pub fn note_contact(&self) {
         self.last_contact_ms
             .store(super::health::liveness::now_ms(), Ordering::Release);
-        self.liveness_word.fetch_and(FLAGS_MASK, Ordering::AcqRel);
+        self.bump_contact_and_clear_failure();
         self.contact_wake.notify_one();
     }
 
@@ -1458,13 +1505,13 @@ impl WorkerRuntime {
         // A token within the stamped millisecond returns after one load; otherwise per-token stores
         // and the notifier would bounce cache lines between cores.
         if self.last_token_ms.load(Ordering::Relaxed) == now
-            && (self.liveness_word.load(Ordering::Relaxed) >> FAILED_MS_SHIFT) == 0
+            && (self.liveness_word.load(Ordering::Relaxed) & (!NON_FAILED_MASK | STALL_MASK)) == 0
         {
             return;
         }
         self.last_token_ms.store(now, Ordering::Relaxed);
         self.last_contact_ms.store(now, Ordering::Release);
-        self.liveness_word.fetch_and(FLAGS_MASK, Ordering::AcqRel);
+        self.bump_contact_and_clear_failure();
         self.contact_wake.notify_one();
     }
 
@@ -2095,30 +2142,6 @@ mod tests {
 
     use super::*;
     use crate::health::liveness::now_ms;
-
-    impl WorkerRuntime {
-        pub(crate) fn try_expire_request_veto_with(
-            &self,
-            max: Option<Duration>,
-            stale: Duration,
-            t: u64,
-            _liveness: &MutexGuard<'_, ()>,
-            mut on_stale: impl FnMut(),
-        ) -> bool {
-            let mut expired = false;
-            self.update_liveness(|w| {
-                expired = false;
-                let (next, exp) = self.veto_step(w, max, stale, t)?;
-                if !exp {
-                    on_stale();
-                }
-                expired = exp;
-                Some(next)
-            })
-            .is_some()
-                && expired
-        }
-    }
 
     #[test]
     fn a_token_within_the_stamped_millisecond_records_nothing_new_and_keeps_the_semantics() {
