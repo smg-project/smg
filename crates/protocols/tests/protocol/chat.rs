@@ -999,3 +999,82 @@ fn chat_completion_request_entry_check_preserves_refusal_paths() {
     assert_eq!(missing_model["error"]["code"], "missing_required_parameter");
     assert_eq!(missing_model["error"]["param"], "model");
 }
+
+#[test]
+fn chat_request_in_place_seed_preserves_escaped_keys_defaults_and_partial_errors() {
+    // Escaped required, optional, and unknown keys decode through `FastChatKeySeed::visit_str`.
+    let escaped = r#"{"\u006dodel":"m","\u006dessages":[{"role":"user","content":"hi"}],"\u0078_custom":7,"\u0074emperature":0.5}"#;
+    let parsed: ChatCompletionRequest =
+        serde_json::from_str(escaped).expect("escaped keys deserialize");
+    assert_eq!(parsed.model, "m");
+    assert_eq!(parsed.messages.len(), 1);
+    assert_eq!(parsed.temperature, Some(0.5));
+    assert_eq!(parsed.other.get("x_custom"), Some(&json!(7)));
+    assert!(parsed.skip_special_tokens && parsed.separate_reasoning && parsed.stream_reasoning);
+    assert!(!parsed.logprobs && !parsed.stream && !parsed.return_hidden_states);
+
+    // Owned `Value` keys exercise `FastChatKeySeed::visit_string` and `lookup_optional_or_store_owned_chat_key`.
+    let from_val: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "x_custom": 7,
+        "temperature": 0.5
+    }))
+    .expect("from_value keys deserialize through visit_string");
+    assert_eq!(from_val.model, "m");
+    assert_eq!(from_val.messages.len(), 1);
+    assert_eq!(from_val.temperature, Some(0.5));
+    assert_eq!(from_val.other.get("x_custom"), Some(&json!(7)));
+    assert!(
+        from_val.skip_special_tokens && from_val.separate_reasoning && from_val.stream_reasoning
+    );
+
+    // Rust `Default::default()` stays distinct from wire defaults.
+    let rust_default = ChatCompletionRequest::default();
+    assert!(!rust_default.skip_special_tokens);
+    assert!(!rust_default.separate_reasoning);
+    assert!(!rust_default.stream_reasoning);
+
+    // Unknown key before required fields and optional field before required fields both work.
+    let reordered = r#"{"ext_before":"v","temperature":0.25,"messages":[{"role":"user","content":"hi"}],"model":"m"}"#;
+    let req: ChatCompletionRequest =
+        serde_json::from_str(reordered).expect("reordered unknown/optional keys deserialize");
+    assert_eq!(req.other.get("ext_before"), Some(&json!("v")));
+    assert_eq!(req.temperature, Some(0.25));
+    assert_eq!(req.model, "m");
+
+    // Partial-parse errors after populating allocated fields return exact serde errors.
+    for (body, expected_substr) in [
+        ("123", "struct ChatCompletionRequest"),
+        ("[]", "struct ChatCompletionRequest"),
+        ("null", "struct ChatCompletionRequest"),
+        (r#"{"model":"m"}"#, "missing field `messages`"),
+        (
+            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            "missing field `model`",
+        ),
+        (
+            r#"{"model":"m","model":"m2","messages":[{"role":"user","content":"hi"}]}"#,
+            "duplicate field `model`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"messages":[]}"#,
+            "duplicate field `messages`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1.0,"temperature":0.5}"#,
+            "duplicate field `temperature`",
+        ),
+        (
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":"hot"}"#,
+            "invalid type",
+        ),
+    ] {
+        let err = serde_json::from_str::<ChatCompletionRequest>(body)
+            .expect_err("invalid input must error");
+        assert!(
+            err.to_string().contains(expected_substr),
+            "expected `{expected_substr}` in `{err}` for `{body}`"
+        );
+    }
+}
