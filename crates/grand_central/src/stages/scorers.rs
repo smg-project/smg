@@ -297,8 +297,10 @@ impl ResidentWork {
         self.credits.held_at(worker, dp_rank)
     }
 
-    fn reported_cost(
-        &self,
+    #[inline(always)]
+    fn reported_cost_of(
+        request_tokens: f32,
+        mean_prefill_tokens: f32,
         in_flight: u32,
         r: &LoadRow,
         credit_tokens: u64,
@@ -311,17 +313,32 @@ impl ResidentWork {
             let mean_context = if reported > 0 {
                 resident / reported as f32
             } else {
-                self.mean_prefill_tokens as f32
+                mean_prefill_tokens
             };
             unaccounted as f32 * mean_context
         } else {
             0.0
         };
         let requests = reported + credit_requests + unaccounted;
-        resident
-            + credit_tokens as f32
-            + unaccounted_work
-            + self.request_tokens as f32 * requests as f32
+        resident + credit_tokens as f32 + unaccounted_work + request_tokens * requests as f32
+    }
+
+    #[cfg(test)]
+    fn reported_cost(
+        &self,
+        in_flight: u32,
+        r: &LoadRow,
+        credit_tokens: u64,
+        credit_requests: u64,
+    ) -> f32 {
+        Self::reported_cost_of(
+            self.request_tokens as f32,
+            self.mean_prefill_tokens as f32,
+            in_flight,
+            r,
+            credit_tokens,
+            credit_requests,
+        )
     }
 }
 
@@ -363,14 +380,13 @@ impl ResidentWork {
     /// counts no resident tokens would hold its credit for good.
     #[inline(always)]
     fn cost_reported(
-        &self,
         ranks: RankRows<'_>,
         row: &Candidate,
-        report: Option<&LoadRow>,
-        in_flight: impl FnOnce() -> u32,
+        request_tokens: f32,
+        mean_prefill_tokens: f32,
         reporting: &mut usize,
     ) -> f32 {
-        let Some(r) = report else {
+        let Some(r) = row.load.as_ref() else {
             return PENDING;
         };
         let credit = ranks.get(&(row.id, row.dp_rank));
@@ -382,7 +398,14 @@ impl ResidentWork {
         });
         if r.resident_counted {
             *reporting += 1;
-            self.reported_cost(in_flight(), r, tokens, requests)
+            Self::reported_cost_of(
+                request_tokens,
+                mean_prefill_tokens,
+                row.in_flight,
+                r,
+                tokens,
+                requests,
+            )
         } else {
             PENDING
         }
@@ -397,19 +420,21 @@ impl ResidentWork {
 
 impl ResidentWork {
     #[inline(never)]
-    fn cost_own(
-        &self,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
-    ) -> usize {
+    fn cost_own(&self, candidates: &[Candidate], kept: &[u32], out: &mut [f32]) -> usize {
         let mut reporting = 0usize;
+        let request_tokens = self.request_tokens as f32;
+        let mean_prefill_tokens = self.mean_prefill_tokens as f32;
         let tally = self.credits.tally.load();
         let ranks = tally.rows();
         for (slot, &i) in out.iter_mut().zip(kept) {
             let c = &candidates[i as usize];
-            *slot = self.cost_reported(ranks, c, load(c), || c.in_flight, &mut reporting);
+            *slot = Self::cost_reported(
+                ranks,
+                c,
+                request_tokens,
+                mean_prefill_tokens,
+                &mut reporting,
+            );
         }
         reporting
     }
@@ -472,7 +497,11 @@ impl Scorer for ResidentWork {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        self.score_with(facts, candidates, kept, out, |c| c.load.as_ref())
+        let reporting = self.cost_own(candidates, kept, out);
+        if reporting < kept.len() {
+            self.cost_pending(facts, candidates, kept, out, reporting > 0);
+        }
+        band_of(normalize_costs(out))
     }
 
     fn needs(&self) -> Needs {
@@ -480,23 +509,6 @@ impl Scorer for ResidentWork {
             loads: true,
             ..Needs::default()
         }
-    }
-}
-
-impl ReadsLoad for ResidentWork {
-    fn score_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
-    ) -> TieBand {
-        let reporting = self.cost_own(candidates, kept, out, load);
-        if reporting < kept.len() {
-            self.cost_pending(facts, candidates, kept, out, reporting > 0);
-        }
-        band_of(normalize_costs(out))
     }
 }
 
@@ -600,14 +612,14 @@ impl LeastCost {
         candidates: &[Candidate],
         kept: &[u32],
         costs: &mut Vec<RowCost>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
         counts: impl Fn(&Candidate) -> u32,
     ) -> (CostBounds, bool) {
         let mut bounds = CostBounds::EMPTY;
         let mut pending = false;
         costs.extend(kept.iter().map(|&i| {
             let row = &candidates[i as usize];
-            let cost = self.cost_of::<RESIDENT, WAITING, KV_OR_RUNNING>(load(row), counts(row));
+            let cost =
+                self.cost_of::<RESIDENT, WAITING, KV_OR_RUNNING>(row.load.as_ref(), counts(row));
             match cost {
                 RowCost::Sum(sum) => bounds.include(sum),
                 RowCost::OverLeast(_) => pending = true,
@@ -623,23 +635,22 @@ impl LeastCost {
         candidates: &[Candidate],
         kept: &[u32],
         costs: &mut Vec<RowCost>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
         counts: impl Fn(&Candidate) -> u32,
     ) -> (CostBounds, bool) {
         let resident = self.terms.resident_tokens != 0.0;
         let waiting = self.terms.waiting_uncached_tokens != 0.0;
         match (resident, waiting) {
             (false, false) => {
-                self.sum_rows::<false, false, KV_OR_RUNNING>(candidates, kept, costs, load, counts)
+                self.sum_rows::<false, false, KV_OR_RUNNING>(candidates, kept, costs, counts)
             }
             (false, true) => {
-                self.sum_rows::<false, true, KV_OR_RUNNING>(candidates, kept, costs, load, counts)
+                self.sum_rows::<false, true, KV_OR_RUNNING>(candidates, kept, costs, counts)
             }
             (true, false) => {
-                self.sum_rows::<true, false, KV_OR_RUNNING>(candidates, kept, costs, load, counts)
+                self.sum_rows::<true, false, KV_OR_RUNNING>(candidates, kept, costs, counts)
             }
             (true, true) => {
-                self.sum_rows::<true, true, KV_OR_RUNNING>(candidates, kept, costs, load, counts)
+                self.sum_rows::<true, true, KV_OR_RUNNING>(candidates, kept, costs, counts)
             }
         }
     }
@@ -650,13 +661,12 @@ impl LeastCost {
         candidates: &[Candidate],
         kept: &[u32],
         costs: &mut Vec<RowCost>,
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
     ) -> (CostBounds, bool) {
         let counts = |row: &Candidate| facts.in_flight(row);
         if self.terms.names_kv_or_running() {
-            self.walk::<true>(candidates, kept, costs, load, counts)
+            self.walk::<true>(candidates, kept, costs, counts)
         } else {
-            self.walk::<false>(candidates, kept, costs, load, counts)
+            self.walk::<false>(candidates, kept, costs, counts)
         }
     }
 }
@@ -694,21 +704,8 @@ impl Scorer for LeastCost {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        self.score_with(facts, candidates, kept, out, |c| c.load.as_ref())
-    }
-}
-
-impl ReadsLoad for LeastCost {
-    fn score_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
-    ) -> TieBand {
         with_costs(|costs| {
-            let (bounds, pending) = self.collect_costs(facts, candidates, kept, costs, load);
+            let (bounds, pending) = self.collect_costs(facts, candidates, kept, costs);
             self.price_and_score(out, costs, bounds, pending)
         })
     }
@@ -761,23 +758,8 @@ impl Scorer for LeastCostWithDispatches {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        self.score_with(facts, candidates, kept, out, |c| c.load.as_ref())
-    }
-}
-
-impl ReadsLoad for LeastCostWithDispatches {
-    fn score_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
-    ) -> TieBand {
         with_costs(|costs| {
-            let (_, pending) = self
-                .cost
-                .collect_costs(facts, candidates, kept, costs, load);
+            let (_, pending) = self.cost.collect_costs(facts, candidates, kept, costs);
             // The sends move the ends of the sums, so the ends are taken here and the walk's are
             // dropped.
             let sends = self.sent.pass(facts);
@@ -850,23 +832,8 @@ impl Scorer for LeastCostSignals {
         kept: &[u32],
         out: &mut [f32],
     ) -> TieBand {
-        self.score_with(facts, candidates, kept, out, |c| c.load.as_ref())
-    }
-}
-
-impl ReadsLoad for LeastCostSignals {
-    fn score_with(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
-    ) -> TieBand {
         with_costs(|costs| {
-            let (_, mut pending) = self
-                .cost
-                .collect_costs(facts, candidates, kept, costs, load);
+            let (_, mut pending) = self.cost.collect_costs(facts, candidates, kept, costs);
             // The sends close the fields' sum and the signals close the sends': `signal.` sorts
             // behind every other name.
             let sends = self.sent.as_ref().map(|sent| sent.pass(facts));

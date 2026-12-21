@@ -181,7 +181,7 @@ fn field_sums_match_the_terms_read_in_name_order() {
             });
             let stage = LeastCost::new(terms.clone(), CostMargin::default(), Some(rule));
             costs.clear();
-            stage.collect_costs(&facts, &rows, &kept, &mut costs, |row| row.load.as_ref());
+            stage.collect_costs(&facts, &rows, &kept, &mut costs);
             assert_eq!(costs.len(), rows.len());
             for (row, &cost) in rows.iter().zip(&costs) {
                 assert_eq!(
@@ -235,7 +235,6 @@ fn a_document_with_one_term_costs_its_field_times_the_coefficient() {
             &[row, zero, candidate(2, 0)],
             &[0, 1, 2],
             &mut costs,
-            |row| row.load.as_ref(),
         );
         assert_eq!(cost_bits(costs[0]), (false, want.to_bits()), "{name}");
         assert_eq!(cost_bits(costs[1]), (false, 0.0f64.to_bits()), "{name}");

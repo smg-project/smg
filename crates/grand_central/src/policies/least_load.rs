@@ -10,7 +10,7 @@ use crate::{
     policies::standard_filters,
     stages::{
         lifecycle::Lifecycle,
-        scorers::{band_of, normalize_costs, ReadsLoad, PENDING},
+        scorers::{band_of, normalize_costs, PENDING},
     },
     tracking::{
         dispatch_credit::{DispatchCredit, ReportedSends, SentSettings},
@@ -264,15 +264,10 @@ impl LeastLoad {
     }
 
     #[inline(never)]
-    fn mean_rate(
-        &self,
-        candidates: &[Candidate],
-        kept: &[u32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow>,
-    ) -> f32 {
+    fn mean_rate(&self, candidates: &[Candidate], kept: &[u32]) -> f32 {
         let rate_of = |i: u32| {
             let c = &candidates[i as usize];
-            load(c).map_or(0, |r| Self::stated_rate(c, r))
+            c.load.as_ref().map_or(0, |r| Self::stated_rate(c, r))
         };
         if !kept.iter().any(|&i| rate_of(i) > 0) {
             return self.default_throughput;
@@ -321,17 +316,12 @@ impl LeastLoad {
     }
 
     #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the walk writes what it met in place, and its answer is the one word more"
-    )]
     fn walk<const SUMS: bool, const KV: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         rows: &[u32],
         out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
         sends: &impl ReportedSends,
         walked: &mut Walked,
     ) {
@@ -345,7 +335,7 @@ impl LeastLoad {
         let mut fallback = None;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
-            *slot = match load(c) {
+            *slot = match c.load.as_ref() {
                 Some(report) => {
                     let running_mean = if c.role == Role::Single {
                         single_mean
@@ -468,31 +458,30 @@ impl LeastLoad {
         rows: &[u32],
         kept: &[u32],
         out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         let mut walked = Walked::default();
         if self.sent.limited() {
             let pass = self.sent.pass(facts);
             let sends = pass.rows();
             if facts.decode_kv.is_some() {
-                self.walk::<WHOLE, true>(facts, candidates, rows, out, load, &sends, &mut walked);
+                self.walk::<WHOLE, true>(facts, candidates, rows, out, &sends, &mut walked);
             } else {
-                self.walk::<WHOLE, false>(facts, candidates, rows, out, load, &sends, &mut walked);
+                self.walk::<WHOLE, false>(facts, candidates, rows, out, &sends, &mut walked);
             }
         } else {
             let pass = self.sent.reads_unlimited();
             let sends = pass.rows();
             if facts.decode_kv.is_some() {
-                self.walk::<WHOLE, true>(facts, candidates, rows, out, load, &sends, &mut walked);
+                self.walk::<WHOLE, true>(facts, candidates, rows, out, &sends, &mut walked);
             } else {
-                self.walk::<WHOLE, false>(facts, candidates, rows, out, load, &sends, &mut walked);
+                self.walk::<WHOLE, false>(facts, candidates, rows, out, &sends, &mut walked);
             }
         }
         let mean_of = || {
             if WHOLE {
                 walked.mean(self.default_throughput)
             } else {
-                self.mean_rate(candidates, kept, load)
+                self.mean_rate(candidates, kept)
             }
         };
         let mut mean = None;
@@ -501,7 +490,7 @@ impl LeastLoad {
             mean = Some(drain);
             for &at in &places[..walked.waits.min(LISTED)] {
                 let (slot, i) = (&mut out[at as usize], rows[at as usize]);
-                if let Some(r) = load(&candidates[i as usize]) {
+                if let Some(r) = candidates[i as usize].load.as_ref() {
                     *slot = self.wait_of(r, *slot, drain);
                 }
             }
@@ -510,7 +499,7 @@ impl LeastLoad {
                 for (slot, &i) in out[behind..].iter_mut().zip(&rows[behind..]) {
                     let c = &candidates[i as usize];
                     if !Self::uses_default_rate(c.role) {
-                        if let Some(r) = load(c) {
+                        if let Some(r) = c.load.as_ref() {
                             if r.live_rate == 0 {
                                 *slot = self.wait_of(r, *slot, drain);
                             }
@@ -589,27 +578,6 @@ impl Scorer for LeastLoad {
         true
     }
 
-    fn score(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-    ) -> TieBand {
-        self.score_with(facts, candidates, kept, out, |c| c.load.as_ref())
-    }
-
-    fn score_front(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        asked: &[u32],
-        out: &mut [f32],
-    ) -> (TieBand, ScoreFront) {
-        self.score_front_with(facts, candidates, kept, asked, out, |c| c.load.as_ref())
-    }
-
     fn reads_request(&self) -> bool {
         false
     }
@@ -620,20 +588,17 @@ impl Scorer for LeastLoad {
             ..Needs::default()
         }
     }
-}
 
-impl ReadsLoad for LeastLoad {
-    fn score_with(
+    fn score(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
         if let (&[i0, i1], [o0, o1]) = (kept, &mut *out) {
             let pair = (&candidates[i0 as usize], &candidates[i1 as usize]);
-            match (load(pair.0), load(pair.1)) {
+            match (pair.0.load.as_ref(), pair.1.load.as_ref()) {
                 (None, None) => {
                     return Self::normalize_pair(
                         facts.in_flight(pair.0) as f32,
@@ -656,31 +621,30 @@ impl ReadsLoad for LeastLoad {
                 _ => {}
             }
         }
-        self.costs::<true>(facts, candidates, kept, kept, out, load)
+        self.costs::<true>(facts, candidates, kept, kept, out)
     }
 
-    fn score_front_with(
+    fn score_front(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         kept: &[u32],
         asked: &[u32],
         out: &mut [f32],
-        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
         // The front must preserve the whole ordering. A mixed snapshot
         // cannot certify the reports behind a measured decoder in front.
         let mixed = asked.len() < kept.len() && facts.decode_kv.is_some_and(|v| !v.covered);
         for &i in asked {
             let row = &candidates[i as usize];
-            if load(row).is_none()
+            if row.load.is_none()
                 || (mixed && row.role == Role::Decode && row.decode_slot.is_some())
             {
                 return (TieBand::NORMALIZED, ScoreFront::Whole);
             }
         }
         (
-            self.costs::<false>(facts, candidates, asked, kept, out, load),
+            self.costs::<false>(facts, candidates, asked, kept, out),
             ScoreFront::Unsaid,
         )
     }
