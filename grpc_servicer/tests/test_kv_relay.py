@@ -1219,6 +1219,85 @@ def test_multimodal_extra_key_offset_verifies_original_and_clamps_proto():
     assert _checked(normalizer) == (2, 0, 1)
 
 
+def test_ungrouped_partial_eviction_reconciles_kindless_copy_counts():
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    _store([1], [1, 2, 3, 4], group_idx=2),
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU"},
+                ]
+            ),
+            _batch(
+                [
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                        cache_salt="tenant-a",
+                    ),
+                    _store(
+                        [1],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=2,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": 2},
+                    _store(
+                        [2],
+                        [5, 6, 7, 8],
+                        parent_block_hash=1,
+                        group_idx=0,
+                        kv_cache_spec_kind="full_attention",
+                    ),
+                ]
+            ),
+        ]
+    )
+    assert [e.WhichOneof("data") for e in batches[2].events] == ["removed", "stored"]
+    assert list(batches[2].events[0].removed.block_hashes) == [1]
+    assert _optional(batches[2].events[1].stored, "cache_salt") == "tenant-a"
+    assert counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
+
+    cleared, cleared_counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([5], [1, 2, 3, 4], group_idx=2),
+                    _store([5], [1, 2, 3, 4], group_idx=3),
+                    {"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU", "group_idx": 2},
+                    {"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU"},
+                ]
+            ),
+            _batch(
+                [
+                    _store([5], [1, 2, 3, 4], group_idx=0, kv_cache_spec_kind="full_attention"),
+                    _store(
+                        [5],
+                        [1, 2, 3, 4],
+                        parent_block_hash="bad",
+                        group_idx=3,
+                        kv_cache_spec_kind="sliding_window",
+                    ),
+                ]
+            ),
+            _batch(
+                [{"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU", "group_idx": 3}]
+            ),
+        ]
+    )
+    assert list(cleared[2].events) == []
+    assert cleared_counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

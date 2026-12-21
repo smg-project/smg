@@ -443,7 +443,7 @@ fn wire_stored(stored: &KvBlocksStored) -> WireEvent {
                                 kv_block_extra_key::Key::Blob(blob) => ExtraKey::Blob(blob),
                                 kv_block_extra_key::Key::Multimodal(mm) => ExtraKey::Multimodal {
                                     identifier: mm.identifier,
-                                    offset: mm.offset,
+                                    offset: i128::from(mm.offset),
                                 },
                             })
                             .collect()

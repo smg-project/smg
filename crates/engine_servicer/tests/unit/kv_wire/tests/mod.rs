@@ -2009,3 +2009,330 @@ fn remote_non_main_stores_do_not_suppress_local_removals() {
     assert_eq!(window_only_norm.counts().window_only_stores, 1);
     assert_eq!(window_only_norm.counts().group_stores, 0);
 }
+
+#[test]
+fn later_kinded_window_store_in_batch_propagates_kind_to_earlier_kindless_parent() {
+    use crate::kv_state::LiveState;
+
+    let kindless_g2 = |hashes: &[i64], parent: Option<i64>, tokens: &[u32]| {
+        with(
+            with(store(hashes, parent, tokens), "group_idx", json!(2)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let window_g2 = |hashes: &[i64], parent: Option<i64>, tokens: &[u32]| {
+        with(window(hashes, parent, tokens), "group_idx", json!(2))
+    };
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![
+            kindless_g2(&[1], None, &[1, 2, 3, 4]),
+            window_g2(&[2], Some(1), &[5, 6, 7, 8]),
+        ]),
+        one(vec![remove_in(&[1, 2], 2)]),
+    ]);
+    assert_eq!(batches[0].events.len(), 2, "{:?}", batches[0].events);
+    let first = stored(&batches[0].events[0]);
+    let second = stored(&batches[0].events[1]);
+    assert_eq!(first.blocks[0].block_hash, 1);
+    assert_eq!(first.blocks[0].token_ids, vec![1, 2, 3, 4]);
+    assert_eq!(first.kv_cache_spec_kind.as_deref(), Some("sliding_window"));
+    assert_eq!(first.kv_cache_spec_sliding_window, Some(128));
+    assert_eq!(second.blocks[0].block_hash, 2);
+    assert_eq!(second.parent_block_hash, Some(1));
+    assert_eq!(normalizer.counts().window_only_stores, 2);
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        0
+    );
+    let mut state = LiveState::new();
+    for batch in &batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.entries(), 0);
+    assert_eq!(state.blocks(), 0);
+
+    let (hybrid, hybrid_norm) = normalize_all(vec![
+        one(vec![
+            kindless_g2(&[1], None, &[1, 2, 3, 4]),
+            window_g2(&[2], Some(1), &[5, 6, 7, 8]),
+            store(&[10], None, &[9, 10, 11, 12]),
+        ]),
+        one(vec![remove_in(&[1, 2], 2)]),
+    ]);
+    assert_eq!(hybrid[0].events.len(), 3, "{:?}", hybrid[0].events);
+    let promoted = stored(&hybrid[0].events[0]);
+    assert_eq!(promoted.blocks[0].block_hash, 1);
+    assert!(promoted.blocks[0].token_ids.is_empty());
+    assert_eq!(
+        promoted.kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert_eq!(hybrid_norm.counts().group_stores, 2);
+    assert_eq!(
+        hybrid_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        0
+    );
+    let mut hybrid_state = LiveState::new();
+    for batch in &hybrid {
+        hybrid_state.apply(batch);
+    }
+    assert_eq!(hybrid_state.entries(), 1);
+    assert_eq!(hybrid_state.copies(Some(0), KvCacheTier::Device, 10), 1);
+
+    let (rejected, rejected_norm) = normalize_all(vec![one(vec![
+        kindless_g2(&[1], None, &[1, 2, 3, 4]),
+        window_g2(&[2], Some(1), &[5, 6, 7]),
+    ])]);
+    assert!(rejected[0].events.is_empty(), "{:?}", rejected[0].events);
+    assert_eq!(
+        rejected_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+    assert_eq!(
+        rejected_norm.counts().dropped(DropReason::UnalignedBlocks),
+        1
+    );
+}
+
+#[test]
+fn ungrouped_partial_eviction_reconciles_kindless_copy_counts() {
+    use crate::kv_state::LiveState;
+
+    let kindless = |hashes: &[i64], group: u32| {
+        with(
+            with(
+                store(hashes, None, &[1, 2, 3, 4]),
+                "group_idx",
+                json!(group),
+            ),
+            "kv_cache_spec_kind",
+            Value::Null,
+        )
+    };
+    let bad_window = |hashes: &[i64], group: u32| {
+        with(
+            with(
+                window(hashes, None, &[1, 2, 3, 4]),
+                "group_idx",
+                json!(group),
+            ),
+            "parent_block_hash",
+            json!("bad"),
+        )
+    };
+    let ungrouped_remove = |hashes: &[i64]| with(remove(hashes), "group_idx", Value::Null);
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![
+            kindless(&[1], 2),
+            kindless(&[1], 2),
+            ungrouped_remove(&[1]),
+        ]),
+        one(vec![
+            with(
+                store(&[1], None, &[1, 2, 3, 4]),
+                "cache_salt",
+                json!("tenant-a"),
+            ),
+            bad_window(&[1], 2),
+        ]),
+        one(vec![
+            remove_in(&[1], 2),
+            remove_in(&[1], 2),
+            store(&[2], Some(1), &[5, 6, 7, 8]),
+        ]),
+    ]);
+    assert_eq!(batches[2].events.len(), 2, "{:?}", batches[2].events);
+    assert_eq!(removed(&batches[2].events[0]).block_hashes, vec![1]);
+    assert_eq!(
+        stored(&batches[2].events[1]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+    let mut state = LiveState::new();
+    for batch in &batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 1), 1);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 2), 1);
+    assert_eq!(
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+
+    let (cleared, cleared_norm) = normalize_all(vec![
+        one(vec![
+            kindless(&[5], 2),
+            kindless(&[5], 3),
+            remove_in(&[5], 2),
+            ungrouped_remove(&[5]),
+        ]),
+        one(vec![store(&[5], None, &[1, 2, 3, 4]), bad_window(&[5], 3)]),
+        one(vec![remove_in(&[5], 3)]),
+    ]);
+    assert!(cleared[2].events.is_empty(), "{:?}", cleared[2].events);
+    let mut cleared_state = LiveState::new();
+    for batch in &cleared {
+        cleared_state.apply(batch);
+    }
+    assert_eq!(cleared_state.copies(Some(0), KvCacheTier::Device, 5), 1);
+    assert_eq!(
+        cleared_norm
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        1
+    );
+}
+
+#[test]
+fn advertised_window_eviction_preserves_live_main_namespace() {
+    use crate::kv_state::LiveState;
+
+    let kindless_g2 = with(
+        with(
+            with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(2)),
+            "kv_cache_spec_kind",
+            Value::Null,
+        ),
+        "cache_salt",
+        json!("tenant-a"),
+    );
+    let window_g2 = with(window(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(2));
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![store(&[100], None, &[1, 2, 3, 4])]),
+        one(vec![kindless_g2]),
+        one(vec![window_g2]),
+        one(vec![remove_in(&[1], 2)]),
+        one(vec![store(&[2], Some(1), &[5, 6, 7, 8])]),
+    ]);
+    assert_eq!(batches[4].events.len(), 1, "{:?}", batches[4].events);
+    assert_eq!(
+        stored(&batches[4].events[0]).cache_salt.as_deref(),
+        Some("tenant-a")
+    );
+    let mut state = LiveState::new();
+    for batch in &batches {
+        state.apply(batch);
+    }
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 1), 1);
+    assert_eq!(state.copies(Some(0), KvCacheTier::Device, 2), 1);
+    assert_eq!(state.entries(), 3);
+    assert!(normalizer.counts().dropped.is_empty());
+}
+
+#[test]
+fn multimodal_extra_key_offset_verifies_original_and_clamps_proto() {
+    let i64_overflow = (i64::MAX as u64) + 1;
+    let parent_digest = engine_hash::vllm_block(
+        None,
+        &[1, 2, 3, 4],
+        Some(&[VllmExtraKey::Mm {
+            identifier: "img".into(),
+            offset: i128::from(i64_overflow),
+        }]),
+    );
+    let child_digest = engine_hash::vllm_block(Some(&parent_digest), &[5, 6, 7, 8], None);
+    let parent_hash = engine_hash::vllm_event_int(&parent_digest);
+    let child_hash = engine_hash::vllm_event_int(&child_digest);
+    assert_eq!(parent_hash, -3_101_812_610_507_742_924_i64);
+    assert_eq!(child_hash, -1_400_135_306_003_814_039_i64);
+
+    let mut normalizer = Normalizer::with_hash_check(EngineHash::VllmSha256Cbor);
+    let mut event_id = 0;
+    let batch = normalize(
+        &mut normalizer,
+        one(vec![
+            with(
+                store(&[parent_hash], None, &[1, 2, 3, 4]),
+                "extra_keys",
+                json!([[["img", i64_overflow]]]),
+            ),
+            store(&[child_hash], Some(parent_hash), &[5, 6, 7, 8]),
+        ]),
+        1,
+        &mut event_id,
+    );
+    assert_eq!(batch.events.len(), 2);
+    assert_eq!(
+        stored(&batch.events[0]).blocks[0].extra_keys[0].key,
+        Some(kv_block_extra_key::Key::Multimodal(
+            common::KvMultimodalKey {
+                identifier: "img".into(),
+                offset: i64::MAX,
+            }
+        ))
+    );
+    assert_eq!(
+        (
+            normalizer.counts().hash_checked,
+            normalizer.counts().hash_mismatch,
+            normalizer.counts().hash_unverifiable,
+        ),
+        (2, 0, 0)
+    );
+
+    let direct_store = |hash: i64, offset: i128| {
+        WireEvent::BlockStored(WireStored {
+            block_hashes: vec![BlockHash(hash)],
+            parent_block_hash: None,
+            token_ids: WireTokens::Ids(vec![1, 2, 3, 4]),
+            block_size: 4,
+            lora_id: None,
+            lora_name: None,
+            cache_salt: None,
+            extra_keys: Some(vec![Some(vec![ExtraKey::Multimodal {
+                identifier: "img".into(),
+                offset,
+            }])]),
+            tail: EventTail {
+                medium: Some("GPU".into()),
+                group_idx: Some(0),
+                kv_cache_spec_kind: Some("full_attention".into()),
+                ..EventTail::default()
+            },
+        })
+    };
+    let overflow = normalizer
+        .normalize(direct_store(99, 1i128 << 64), Some(0), 3)
+        .expect("forwarded");
+    assert_eq!(
+        stored(&overflow).blocks[0].extra_keys[0].key,
+        Some(kv_block_extra_key::Key::Multimodal(
+            common::KvMultimodalKey {
+                identifier: "img".into(),
+                offset: i64::MAX,
+            }
+        ))
+    );
+    assert_eq!(
+        (
+            normalizer.counts().hash_checked,
+            normalizer.counts().hash_mismatch,
+            normalizer.counts().hash_unverifiable,
+        ),
+        (2, 0, 1)
+    );
+
+    let underflow = normalizer
+        .normalize(direct_store(100, i128::from(i64::MIN) - 1), Some(0), 4)
+        .expect("forwarded");
+    assert_eq!(
+        stored(&underflow).blocks[0].extra_keys[0].key,
+        Some(kv_block_extra_key::Key::Multimodal(
+            common::KvMultimodalKey {
+                identifier: "img".into(),
+                offset: i64::MIN,
+            }
+        ))
+    );
+}

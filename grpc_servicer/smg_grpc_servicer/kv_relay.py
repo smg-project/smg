@@ -514,6 +514,20 @@ class _RankState:
                 del self.kindless_copies[(tier, block_hash)]
         return True
 
+    def cap_kindless(self, tier: int, block_hash: int, remaining: int) -> None:
+        by_group = self.kindless_copies.get((tier, block_hash))
+        if not by_group:
+            return
+        excess = sum(by_group.values()) - remaining
+        for group in list(by_group) if excess > 0 else ():
+            drop = min(by_group[group], excess)
+            by_group[group] -= drop
+            excess -= drop
+            if not by_group[group]:
+                del by_group[group]
+            if excess <= 0:
+                break
+
 
 class Normalizer:
     """Per-stream normalization: the drop rules, the namespace inheritance and
@@ -672,7 +686,8 @@ class Normalizer:
             kindless = self.ranks[rank].kindless_copies
             for block_hash in event.block_hashes:
                 by_group = kindless.setdefault((tier, block_hash), {})
-                by_group[event.group_idx] = min(by_group.get(event.group_idx, 0) + 1, COPIES_CAP)
+                if sum(by_group.values()) < blocks_state[block_hash][2]:
+                    by_group[event.group_idx] = by_group.get(event.group_idx, 0) + 1
         if event.bigrams:
             self.counts.bigram_stores += 1
         if self.hash_check is not None:
@@ -746,6 +761,8 @@ class Normalizer:
                         state.kindless_copies.pop((tier, block_hash), None)
                     else:
                         blocks_state[block_hash] = (record[0], record[1], record[2] - 1)
+                        if state.kindless_copies:
+                            state.cap_kindless(tier, block_hash, record[2] - 1)
         removed = common_pb2.KvBlocksRemoved(
             block_hashes=block_hashes, tier=tier, locality=locality
         )

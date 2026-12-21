@@ -99,7 +99,7 @@ pub enum ExtraKey {
     Blob(Vec<u8>),
     Multimodal {
         identifier: String,
-        offset: i64,
+        offset: i128,
     },
     /// Keep an unmodeled item as a marker to preserve the per-block key count.
     Opaque,
@@ -322,11 +322,11 @@ impl Loose {
             Loose::Seq(items) => match items.as_slice() {
                 [Loose::Text(identifier), Loose::Unsigned(offset)] => ExtraKey::Multimodal {
                     identifier: identifier.clone(),
-                    offset: i64::try_from(*offset).unwrap_or(i64::MAX),
+                    offset: i128::from(*offset),
                 },
                 [Loose::Text(identifier), Loose::Signed(offset)] => ExtraKey::Multimodal {
                     identifier: identifier.clone(),
-                    offset: *offset,
+                    offset: i128::from(*offset),
                 },
                 _ => ExtraKey::Opaque,
             },
@@ -424,12 +424,11 @@ impl Fields {
                 if bad_group {
                     return bad_store("group_idx", tail);
                 }
-                let parent_block_hash = match self.parent_block_hash {
-                    None | Some(Loose::Nil) => None,
-                    Some(hash) => match hash.block_hash() {
-                        Some(hash) => Some(hash),
-                        None => return bad_store("parent_block_hash", tail),
-                    },
+                let Some(parent_block_hash) = (match self.parent_block_hash {
+                    None | Some(Loose::Nil) => Some(None),
+                    Some(hash) => hash.block_hash().map(Some),
+                }) else {
+                    return bad_store("parent_block_hash", tail);
                 };
                 WireEvent::BlockStored(WireStored {
                     block_hashes,
@@ -694,19 +693,54 @@ struct TierState {
     copies: HashMap<i64, u8>,
     namespaces: HashMap<i64, Arc<Namespace>>,
     digests: HashMap<i64, Digest32>,
-    kindless_copies: HashMap<(u32, i64), u8>,
+    kindless_copies: HashMap<i64, Vec<(u32, u8)>>,
 }
 
 impl TierState {
+    fn add_kindless(&mut self, group: u32, hash: i64, max_copies: u8) {
+        let groups = self.kindless_copies.entry(hash).or_default();
+        if groups.iter().map(|&(_, n)| n).sum::<u8>() < max_copies {
+            match groups.iter_mut().find(|(g, _)| *g == group) {
+                Some((_, n)) => *n += 1,
+                None => groups.push((group, 1)),
+            }
+        }
+    }
+
     fn take_kindless(&mut self, group: u32, hash: i64) -> bool {
-        let Entry::Occupied(mut entry) = self.kindless_copies.entry((group, hash)) else {
+        if self.kindless_copies.is_empty() {
+            return false;
+        }
+        let Some(groups) = self.kindless_copies.get_mut(&hash) else {
             return false;
         };
-        *entry.get_mut() -= 1;
-        if *entry.get() == 0 {
-            entry.remove();
+        let Some(pos) = groups.iter().position(|(g, _)| *g == group) else {
+            return false;
+        };
+        groups[pos].1 -= 1;
+        if groups[pos].1 == 0 {
+            groups.swap_remove(pos);
+            if groups.is_empty() {
+                self.kindless_copies.remove(&hash);
+            }
         }
         true
+    }
+
+    fn cap_kindless(&mut self, hash: i64, remaining: u8) {
+        let Some(groups) = self.kindless_copies.get_mut(&hash) else {
+            return;
+        };
+        let total: u8 = groups.iter().map(|&(_, n)| n).sum();
+        let mut excess = total.saturating_sub(remaining);
+        while let Some((_, n)) = (excess > 0).then(|| groups.last_mut()).flatten() {
+            let drop = (*n).min(excess);
+            *n -= drop;
+            excess -= drop;
+            if *n == 0 {
+                groups.pop();
+            }
+        }
     }
 }
 
@@ -827,6 +861,7 @@ fn extra_key_proto(key: ExtraKey) -> Option<common::KvBlockExtraKey> {
         ExtraKey::Number(number) => kv_block_extra_key::Key::Number(number),
         ExtraKey::Blob(blob) => kv_block_extra_key::Key::Blob(blob),
         ExtraKey::Multimodal { identifier, offset } => {
+            let offset = offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
             kv_block_extra_key::Key::Multimodal(common::KvMultimodalKey { identifier, offset })
         }
         ExtraKey::Opaque => return None,
@@ -845,6 +880,38 @@ fn salt_from_extra_keys(
         }
         _ => None,
     })
+}
+
+fn valid_non_main_store(s: &WireStored, main_seen: bool) -> Option<(u32, &str, Option<u32>)> {
+    let (group, kind) = (s.tail.group_idx?, s.tail.kv_cache_spec_kind.as_deref()?);
+    if MAIN_ATTENTION_KINDS.contains(&kind)
+        || is_residency_agent(s.tail.ownership.as_deref())
+        || locality_of(s.tail.locality.as_deref()).is_err()
+        || tier_of(s.tail.medium.as_deref()).is_none()
+        || s.block_hashes.is_empty()
+    {
+        return None;
+    }
+    if !main_seen {
+        let span = match &s.token_ids {
+            WireTokens::Ids(ids) => ids.len(),
+            WireTokens::Bigrams(pairs) => pairs.len(),
+        };
+        let aligned = usize::try_from(s.block_size)
+            .ok()
+            .filter(|&w| w > 0 && i32::try_from(w).is_ok())
+            .and_then(|w| s.block_hashes.len().checked_mul(w).map(|n| (w, n)))
+            .is_some_and(|(w, n)| n == span || (n < span && span.is_multiple_of(w)));
+        if !aligned {
+            return None;
+        }
+    }
+    let mut seen = HashSet::<i64>::from_iter(s.parent_block_hash.map(|p| p.0));
+    s.block_hashes.iter().all(|h| seen.insert(h.0)).then_some((
+        group,
+        kind,
+        s.tail.kv_cache_spec_sliding_window,
+    ))
 }
 
 impl Normalizer {
@@ -897,13 +964,11 @@ impl Normalizer {
         let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_deref()) else {
             return;
         };
-        if is_residency_agent(tail.ownership.as_deref())
+        let main = MAIN_ATTENTION_KINDS.contains(&kind);
+        if (main && !allow_main)
+            || is_residency_agent(tail.ownership.as_deref())
             || locality_of(tail.locality.as_deref()).is_err()
         {
-            return;
-        }
-        let main = MAIN_ATTENTION_KINDS.contains(&kind);
-        if main && !allow_main {
             return;
         }
         let state = self.ranks.entry(rank).or_default();
@@ -927,7 +992,7 @@ impl Normalizer {
     /// `event_id` advances once per event whether or not it is forwarded, so ids stay monotonic.
     pub fn normalize_batch(
         &mut self,
-        batch: WireBatch,
+        mut batch: WireBatch,
         sequence_number: u64,
         event_id: &mut u64,
     ) -> common::KvEventBatch {
@@ -939,6 +1004,30 @@ impl Normalizer {
                 WireEvent::BlockStored(stored) => self.record_group(rank, &stored.tail, true),
                 WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, false),
                 _ => {}
+            }
+        }
+        if let Some(state) = self
+            .ranks
+            .get(&rank)
+            .filter(|s| !s.suppressed_groups.is_empty())
+        {
+            let main_seen = state.main_seen();
+            let mut kinds: HashMap<u32, (String, Option<u32>)> = HashMap::new();
+            for event in batch.events.iter_mut().rev() {
+                let WireEvent::BlockStored(s) = event else {
+                    continue;
+                };
+                if let Some((g, kind, win)) = valid_non_main_store(s, main_seen) {
+                    if state.suppressed_groups.contains(&g) {
+                        kinds.insert(g, (kind.to_owned(), win));
+                    }
+                } else if s.tail.kv_cache_spec_kind.is_none() {
+                    if let Some((kind, win)) = s.tail.group_idx.and_then(|g| kinds.get(&g)) {
+                        s.tail.kv_cache_spec_kind = Some(kind.clone());
+                        s.tail.kv_cache_spec_sliding_window =
+                            s.tail.kv_cache_spec_sliding_window.or(*win);
+                    }
+                }
             }
         }
         let mut events = Vec::with_capacity(batch.events.len());
@@ -975,12 +1064,12 @@ impl Normalizer {
         let rank = dp_rank.unwrap_or(-1);
         let data = match event {
             WireEvent::Unknown => return Err(self.drop(DropReason::UnknownType, event_id)),
-            WireEvent::Malformed(field) | WireEvent::MalformedRemoved { field, .. } => {
-                debug!(event_id, field, "KV event field unreadable");
-                return Err(self.drop(DropReason::Malformed, event_id));
-            }
-            WireEvent::MalformedStored { field, tail } => {
-                self.record_group(rank, &tail, false);
+            WireEvent::Malformed(field)
+            | WireEvent::MalformedStored { field, .. }
+            | WireEvent::MalformedRemoved { field, .. } => {
+                if let WireEvent::MalformedStored { tail, .. } = event {
+                    self.record_group(rank, &tail, false);
+                }
                 debug!(event_id, field, "KV event field unreadable");
                 return Err(self.drop(DropReason::Malformed, event_id));
             }
@@ -1262,11 +1351,7 @@ impl Normalizer {
                 }
             }
             if let Some(group) = kindless_group {
-                let n = blocks_state
-                    .kindless_copies
-                    .entry((group, hash.0))
-                    .or_insert(0);
-                *n = n.saturating_add(1).min(COPIES_CAP_U8);
+                blocks_state.add_kindless(group, hash.0, blocks_state.copies[&hash.0]);
             }
         }
         if all_seen {
@@ -1349,15 +1434,14 @@ impl Normalizer {
         let mut block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
         let group = removed.tail.group_idx;
         if lane == Lane::Suppressed {
-            let kindless = group.filter(|_| removed.tail.kv_cache_spec_kind.is_none());
-            let blocks = self
-                .ranks
-                .get_mut(&rank)
-                .and_then(|s| s.tiers.get_mut(&(tier as i32)));
-            if let (Some(g), Some(b)) = (kindless, blocks) {
-                block_hashes.retain(|&h| b.take_kindless(g, h));
-            } else {
-                block_hashes.clear();
+            match (
+                group.filter(|_| removed.tail.kv_cache_spec_kind.is_none()),
+                self.ranks
+                    .get_mut(&rank)
+                    .and_then(|s| s.tiers.get_mut(&(tier as i32))),
+            ) {
+                (Some(g), Some(b)) => block_hashes.retain(|&h| b.take_kindless(g, h)),
+                _ => block_hashes.clear(),
             }
             if block_hashes.is_empty() {
                 return Err(self.drop(DropReason::NonMainAttentionGroup, event_id));
@@ -1366,8 +1450,9 @@ impl Normalizer {
         if let Some(state) = self.ranks.get_mut(&rank) {
             let take_group = group.filter(|_| matches!(lane, Lane::Main | Lane::WindowOnly));
             let drop_copy = |blocks_state: &mut TierState, hash: i64| {
-                let took = lane == Lane::Suppressed
-                    || take_group.is_some_and(|g| blocks_state.take_kindless(g, hash));
+                if let Some(g) = take_group {
+                    blocks_state.take_kindless(g, hash);
+                }
                 if let Some(copies) = blocks_state.copies.get_mut(&hash) {
                     *copies = copies.saturating_sub(1);
                     if *copies == 0 {
@@ -1378,9 +1463,12 @@ impl Normalizer {
                         if !blocks_state.digests.is_empty() {
                             blocks_state.digests.remove(&hash);
                         }
-                        if !took && !blocks_state.kindless_copies.is_empty() {
-                            blocks_state.kindless_copies.retain(|&(_, h), _| h != hash);
+                        if !blocks_state.kindless_copies.is_empty() {
+                            blocks_state.kindless_copies.remove(&hash);
                         }
+                    } else if !blocks_state.kindless_copies.is_empty() {
+                        let remaining = *copies;
+                        blocks_state.cap_kindless(hash, remaining);
                     }
                 }
             };
@@ -1406,9 +1494,7 @@ impl Normalizer {
                     let blocks_state = state.tiers.get_mut(&(tier as i32));
                     if let Some(blocks_state) = blocks_state {
                         for &hash in &block_hashes {
-                            if state.window_forwarded.remove(&hash)
-                                || group.is_some_and(|g| blocks_state.take_kindless(g, hash))
-                            {
+                            if state.window_forwarded.remove(&hash) {
                                 drop_copy(blocks_state, hash);
                             }
                         }
@@ -1525,10 +1611,13 @@ fn vllm_keys(keys: Option<&[ExtraKey]>, index: usize) -> Result<Option<Vec<VllmE
     keys.iter()
         .map(|key| match key {
             ExtraKey::Text(text) if index == 0 => Ok(VllmExtraKey::CacheSalt(text.clone())),
-            ExtraKey::Multimodal { identifier, offset } => Ok(VllmExtraKey::Mm {
-                identifier: identifier.clone(),
-                offset: *offset,
-            }),
+            ExtraKey::Multimodal { identifier, offset } => (-(1i128 << 64)..(1i128 << 64))
+                .contains(offset)
+                .then(|| VllmExtraKey::Mm {
+                    identifier: identifier.clone(),
+                    offset: *offset,
+                })
+                .ok_or(()),
             ExtraKey::Blob(blob) => Ok(VllmExtraKey::PromptEmbeds(blob.clone())),
             ExtraKey::Text(_) | ExtraKey::Number(_) | ExtraKey::Opaque => Err(()),
         })
