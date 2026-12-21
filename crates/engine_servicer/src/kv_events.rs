@@ -9,8 +9,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::poll_fn,
     ops::RangeInclusive,
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -632,6 +634,22 @@ pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::
     if let (Some(load), Some(at)) = (batch.load.as_mut(), at) {
         load.age_ms = load.age_ms.saturating_add(ceil_millis(at.elapsed()));
     }
+}
+
+/// Returns `Poll::Pending` once so tonic flushes the previous load-bearing frame before polling
+/// and stamping the next queued batch under HTTP/2 backpressure.
+pub(crate) async fn yield_for_flush() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 fn ceil_millis(duration: Duration) -> u32 {
@@ -1621,6 +1639,7 @@ impl KvEventRelay {
             due: VecDeque::new(),
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
+            yield_before_next: false,
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -1862,6 +1881,7 @@ struct Subscriber {
     due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
+    yield_before_next: bool,
 }
 
 enum Waited {
@@ -1975,14 +1995,23 @@ impl Subscriber {
         }
     }
 
+    fn emit(&mut self, batch: common::KvEventBatch) -> common::KvEventBatch {
+        self.yield_before_next = batch.load.is_some();
+        batch
+    }
+
     async fn next(&mut self) -> Option<Item> {
         if self.done {
             return None;
         }
+        if self.yield_before_next {
+            self.yield_before_next = false;
+            yield_for_flush().await;
+        }
         loop {
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
-                return Some(Ok(batch));
+                return Some(Ok(self.emit(batch)));
             }
             match &mut self.snapshot {
                 SnapshotPhase::Building(build) => {
@@ -2024,7 +2053,8 @@ impl Subscriber {
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
                         *next += 1;
-                        return Some(Ok(self.stamped(chunk)));
+                        let batch = self.stamped(chunk);
+                        return Some(Ok(self.emit(batch)));
                     }
                     self.snapshot = SnapshotPhase::None;
                 }
@@ -2035,7 +2065,8 @@ impl Subscriber {
                     continue;
                 };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
-                return Some(Ok(self.stamped(batch)));
+                let batch = self.stamped(batch);
+                return Some(Ok(self.emit(batch)));
             }
             let waited = if self.source.is_some() {
                 let next_tick = self.next_tick;
@@ -2075,7 +2106,8 @@ impl Subscriber {
                         continue;
                     };
                     self.sent.insert(live.rank, live.sequence);
-                    return Some(Ok(self.stamped(batch)));
+                    let batch = self.stamped(batch);
+                    return Some(Ok(self.emit(batch)));
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),

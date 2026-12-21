@@ -5143,3 +5143,142 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
         "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
     );
 }
+
+#[tokio::test]
+async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
+    use std::{future::poll_fn, pin::Pin};
+
+    use bytes::{Buf as _, Bytes};
+    use prost::Message as _;
+    use tonic::{
+        codec::{EncodeBody, EncodeBuf, Encoder, SingleMessageCompressionOverride},
+        codegen::Body as _,
+    };
+
+    struct BatchEncoder;
+    impl Encoder for BatchEncoder {
+        type Item = common::KvEventBatch;
+        type Error = Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            item.encode(dst)
+                .map_err(|err| Status::internal(err.to_string()))
+        }
+    }
+
+    fn decode_frame(mut frame: Bytes) -> Vec<common::KvEventBatch> {
+        let mut batches = Vec::new();
+        while frame.has_remaining() {
+            assert_eq!(frame.get_u8(), 0);
+            let len = usize::try_from(frame.get_u32()).expect("len fits usize");
+            batches.push(common::KvEventBatch::decode(frame.split_to(len)).expect("valid batch"));
+        }
+        batches
+    }
+
+    struct AgedRanks;
+    impl LoadSource for AgedRanks {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(dp_rank?).ok()? + 1,
+                age_ms: 25,
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(AgedRanks));
+    lab.relay.start();
+
+    let stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+        })
+        .expect("two-rank stream");
+    let mut body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
+        Box::pin(EncodeBody::new_server(
+            BatchEncoder,
+            stream,
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        ));
+
+    let first_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("first frame")
+        .into_data()
+        .expect("data frame");
+    let first = decode_frame(first_frame);
+    assert_eq!(
+        first.len(),
+        1,
+        "tonic must flush rank 0 before polling rank 1 under backpressure"
+    );
+    assert_eq!(first[0].dp_rank, Some(0));
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let second_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
+        .await
+        .expect("stream open")
+        .expect("second frame")
+        .into_data()
+        .expect("data frame");
+    let second = decode_frame(second_frame);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].dp_rank, Some(1));
+    assert!(
+        record_of(&second[0]).age_ms >= 150,
+        "queued rank 1 must include the 150ms backpressure wait (got {})",
+        record_of(&second[0]).age_ms
+    );
+
+    // Streams without a LoadSource carry no EngineLoad and still coalesce ready batches in tonic.
+    let no_load = start_rank_lab(1, 8).await;
+    no_load.relay.preload([
+        common::KvEventBatch {
+            sequence_number: 0,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+        common::KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+    ]);
+    let raw_stream = no_load.subscribe(0).expect("load-free stream");
+    let mut raw_body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
+        Box::pin(EncodeBody::new_server(
+            BatchEncoder,
+            raw_stream,
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        ));
+    let coalesced = poll_fn(|cx| raw_body.as_mut().poll_frame(cx))
+        .await
+        .expect("raw stream open")
+        .expect("coalesced frame")
+        .into_data()
+        .expect("data frame");
+    assert_eq!(
+        decode_frame(coalesced).len(),
+        2,
+        "load-free KV event batches should keep coalescing in tonic without extra yields"
+    );
+}

@@ -3,11 +3,12 @@
 
 use std::{
     sync::{Arc, Weak},
+    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
-use futures::FutureExt as _;
+use futures::{FutureExt as _, Stream};
 use tokio::{
     sync::{oneshot, Semaphore},
     task::coop::cooperative,
@@ -283,6 +284,110 @@ async fn subscribe_with_deadline(
             tokio::time::sleep(SUBSCRIBE_RETRY_GRACE).await;
         } => Subscribed::Contacted,
         _ = &mut *shutdown_rx => Subscribed::Shutdown,
+    }
+}
+
+/// Bounds a gRPC batch's receipt instant against reader stalls and buffered bursts. Only
+/// `Poll::Pending` proves the client receive buffer was drained; immediately ready batches stay
+/// anchored to when the current burst began.
+#[derive(Clone, Copy, Debug)]
+struct ReceiptClock {
+    track: bool,
+    since: Instant,
+}
+
+impl ReceiptClock {
+    fn new(track: bool, opened_at: Instant) -> Self {
+        Self {
+            track,
+            since: opened_at,
+        }
+    }
+
+    fn receipt(&mut self, waited: bool, woken: Option<Instant>, now: Instant) -> Instant {
+        if !self.track {
+            return now;
+        }
+        if waited {
+            self.since = woken.map_or(now, |at| at.min(now)).max(self.since);
+        }
+        self.since
+    }
+}
+
+struct WakeTracker(parking_lot::Mutex<(Option<Waker>, Option<Instant>)>);
+
+impl Wake for WakeTracker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let waker = {
+            let mut state = self.0.lock();
+            state.1.get_or_insert_with(Instant::now);
+            state.0.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct TrackedStream<S> {
+    stream: S,
+    clock: ReceiptClock,
+    tracker: Arc<WakeTracker>,
+    waker: Waker,
+}
+
+impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStream<S> {
+    fn new(stream: S, track: bool) -> Self {
+        let tracker = Arc::new(WakeTracker(parking_lot::Mutex::new((None, None))));
+        let waker = Waker::from(Arc::clone(&tracker));
+        Self {
+            stream,
+            clock: ReceiptClock::new(track, Instant::now()),
+            tracker,
+            waker,
+        }
+    }
+
+    async fn next_batch(&mut self) -> Option<(Result<KvEventBatch, tonic::Status>, Instant)> {
+        use std::{future::poll_fn, pin::Pin};
+
+        if !self.clock.track {
+            let item = poll_fn(|cx| Pin::new(&mut self.stream).poll_next(cx)).await?;
+            return Some((item, Instant::now()));
+        }
+        let mut waited = false;
+        poll_fn(|cx| {
+            let prior = {
+                let mut state = self.tracker.0.lock();
+                if !state.0.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                    state.0 = Some(cx.waker().clone());
+                }
+                state.1.take().filter(|_| waited)
+            };
+            let mut tracked = Context::from_waker(&self.waker);
+            match Pin::new(&mut self.stream).poll_next(&mut tracked) {
+                Poll::Pending => {
+                    waited = true;
+                    Poll::Pending
+                }
+                Poll::Ready(item) => {
+                    let now = Instant::now();
+                    let during = {
+                        let mut state = self.tracker.0.lock();
+                        state.0 = None;
+                        state.1.take()
+                    };
+                    let at = self.clock.receipt(waited, prior.or(during), now);
+                    Poll::Ready(item.map(|batch| (batch, at)))
+                }
+            }
+        })
+        .await
     }
 }
 
@@ -771,33 +876,35 @@ impl Rounds {
         sub: &WorkerSubscription<'_, S>,
         batch: &KvEventBatch,
         load: &EngineLoad,
+        received_at: Instant,
     ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
         let roster = sub.roster.load();
-        let mut resolved: Option<Option<(Arc<dyn PushedLoadSink>, Instant)>> = None;
+        let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
         roster.for_rank(dp_rank, |worker| {
             liveness::on_contact(worker);
-            let sink_and_at = resolved.get_or_insert_with(|| {
-                sub.load_sink
-                    .and_then(Weak::upgrade)
-                    .map(|sink| (sink, Instant::now()))
-            });
-            if let Some((sink, received_at)) = sink_and_at {
-                Arc::clone(sink).push_load(worker, dp_rank, load, *received_at);
+            let sink = resolved.get_or_insert_with(|| sub.load_sink.and_then(Weak::upgrade));
+            if let Some(sink) = sink {
+                Arc::clone(sink).push_load(worker, dp_rank, load, received_at);
             }
         });
     }
 
     async fn drain_stream<S: KvEventSink<Batch = KvEventBatch>>(
         sub: &WorkerSubscription<'_, S>,
-        stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+        stream: impl Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
         snapshot: &mut Option<SnapshotProgress>,
         shutdown_rx: &mut oneshot::Receiver<()>,
     ) -> Drained {
         let mut applied = false;
         let runtime = sub.worker.runtime_state();
-        let on_load =
-            |batch: &KvEventBatch, load: &EngineLoad| Self::forward_record(sub, batch, load);
+        // Direct ZMQ streams stamp age_ms lazily on poll in this process; only remote gRPC
+        // streams buffer already-encoded frames ahead of this reader.
+        let tracked =
+            TrackedStream::new(stream, *sub.worker.connection_mode() != ConnectionMode::Zmq);
+        let on_load = |batch: &KvEventBatch, load: &EngineLoad, received_at: Instant| {
+            Self::forward_record(sub, batch, load, received_at);
+        };
         let result = match sub.role {
             Role::Index { sink, id } => {
                 let on_batch = |rank: u16| {
@@ -809,7 +916,7 @@ impl Rounds {
                 };
                 tokio::select! {
                     result = Self::process_stream(
-                        stream, runtime.as_deref(), sub.worker_url, sink, id, snapshot, on_batch, on_load,
+                        tracked, runtime.as_deref(), sub.worker_url, sink, id, snapshot, on_batch, on_load,
                     ) => result,
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
                 }
@@ -818,7 +925,7 @@ impl Rounds {
                 let on_batch = |_: &KvEventBatch| applied = true;
                 tokio::select! {
                     result = Self::process_records(
-                        stream, runtime.as_deref(), sub.worker_url, on_batch, on_load,
+                        tracked, runtime.as_deref(), sub.worker_url, on_batch, on_load,
                     ) => result,
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
                 }
@@ -828,24 +935,22 @@ impl Rounds {
     }
 
     async fn process_records(
-        mut stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+        mut stream: TrackedStream<impl Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin>,
         runtime: Option<&WorkerRuntime>,
         worker_url: &str,
         mut on_batch: impl FnMut(&KvEventBatch),
-        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad),
+        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Instant),
     ) -> StreamResult {
-        use futures::StreamExt;
-
         // Each read takes one unit of the task's coop budget, so a stream whose batches stand ready
         // gives its thread back.
-        while let Some(result) = cooperative(stream.next()).await {
+        while let Some((result, received_at)) = cooperative(stream.next_batch()).await {
             let batch = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
             };
             on_batch(&batch);
             if let Some(load) = &batch.load {
-                on_load(&batch, load);
+                on_load(&batch, load, received_at);
             }
             let disposition = if Self::is_load_only(&batch) {
                 KvBatchDisposition::LoadOnly
@@ -866,25 +971,23 @@ impl Rounds {
         reason = "stream loop passes runtime stats handle alongside sink and callbacks"
     )]
     async fn process_stream<S: KvEventSink<Batch = KvEventBatch>>(
-        mut stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+        mut stream: TrackedStream<impl Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin>,
         runtime: Option<&WorkerRuntime>,
         worker_url: &str,
         sink: &S,
         id: S::Id,
         snapshot: &mut Option<SnapshotProgress>,
         mut on_batch: impl FnMut(u16),
-        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad),
+        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Instant),
     ) -> StreamResult {
-        use futures::StreamExt;
-
         let mut misfit_rank_said = false;
-        while let Some(result) = cooperative(stream.next()).await {
+        while let Some((result, received_at)) = cooperative(stream.next_batch()).await {
             let batch = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
             };
             if let Some(load) = &batch.load {
-                on_load(&batch, load);
+                on_load(&batch, load, received_at);
                 if Self::is_load_only(&batch) {
                     Metrics::record_kv_event_batch(
                         worker_url,
@@ -2275,8 +2378,17 @@ mod tests {
                 reason = "the case awaits the task to its end"
             )]
             let drain = tokio::spawn(async move {
-                Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {})
-                    .await
+                Rounds::process_stream(
+                    TrackedStream::new(stream, true),
+                    None,
+                    URL,
+                    &sink,
+                    7,
+                    &mut None,
+                    |_| {},
+                    |_, _, _| {},
+                )
+                .await
             });
             assert!(
                 matches!(drain.await, Ok(StreamResult::Ended)),
@@ -2296,8 +2408,17 @@ mod tests {
         let (_worker, client) = connected(Script::Stream(vec![Ok(batch)]));
         let stream = event_stream(&client).await;
         let sink = Said::default();
-        let ended =
-            Rounds::process_stream(stream, None, URL, &sink, 7, &mut None, |_| {}, |_, _| {}).await;
+        let ended = Rounds::process_stream(
+            TrackedStream::new(stream, true),
+            None,
+            URL,
+            &sink,
+            7,
+            &mut None,
+            |_| {},
+            |_, _, _| {},
+        )
+        .await;
         assert!(matches!(ended, StreamResult::Ended), "the stream ends");
         assert_eq!(sink.calls(), ["admit 7 rank 0 seq 1"]);
     }
@@ -2455,24 +2576,24 @@ mod tests {
                     SubscriptionKind::Events => {
                         let (sink, mut snapshot) = (Said::default(), None);
                         let drain = Rounds::process_stream(
-                            stream,
+                            TrackedStream::new(stream, true),
                             None,
                             URL,
                             &sink,
                             7,
                             &mut snapshot,
                             |_| taken.set(taken.get() + 1),
-                            |_, _| {},
+                            |_, _, _| {},
                         );
                         most_in_a_poll(drain, &taken).await
                     }
                     SubscriptionKind::Loads => {
                         let drain = Rounds::process_records(
-                            stream,
+                            TrackedStream::new(stream, true),
                             None,
                             URL,
                             |_| taken.set(taken.get() + 1),
-                            |_, _| {},
+                            |_, _, _| {},
                         );
                         most_in_a_poll(drain, &taken).await
                     }
@@ -2840,7 +2961,7 @@ mod tests {
                 load: Some(load.clone()),
                 ..Default::default()
             };
-            Rounds::forward_record(&sub, &batch, &load);
+            Rounds::forward_record(&sub, &batch, &load, Instant::now());
         }
 
         monitor.flush_pushed_for_test();
@@ -2911,14 +3032,15 @@ mod tests {
             load: Some(load.clone()),
             ..Default::default()
         };
-        Rounds::forward_record(&mixed_sub, &batch, &load);
+        let shared_at = Instant::now();
+        Rounds::forward_record(&mixed_sub, &batch, &load, shared_at);
         let negative = KvEventBatch {
             sequence_number: 3,
             dp_rank: Some(-1),
             load: Some(load.clone()),
             ..Default::default()
         };
-        Rounds::forward_record(&mixed_sub, &negative, &load);
+        Rounds::forward_record(&mixed_sub, &negative, &load, shared_at);
         let pushed = shared.0.lock().expect("timestamp lock");
         assert_eq!(pushed.len(), 2);
         assert_eq!(pushed[0].0, workers[1].url());
@@ -3007,5 +3129,363 @@ mod tests {
         );
         assert_eq!(workers[2].stall_reason(), Some(StallReason::Unreachable));
         assert_eq!(workers[3].stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_kv_event_reader_bounds_buffered_load_sampled_at_and_preserves_dispatch_credit()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use tokio::sync::mpsc;
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://stalled-events:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("register");
+        worker.enable_load_timeline();
+        // Give the timeline a baseline earlier than PUSHED_ONE_WAY_MARGIN so load_at_window finds it.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let (tx, rx) = mpsc::unbounded_channel::<Result<KvEventBatch, Status>>();
+        let stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+
+        let sample_time = Arc::new(Mutex::new(None::<Instant>));
+        let dispatch_time = Arc::new(Mutex::new(None::<Instant>));
+        let sink = Said {
+            in_admit: Some(Box::new({
+                let tx = Mutex::new(Some(tx.clone()));
+                let worker = Arc::clone(&worker);
+                let sample_time = Arc::clone(&sample_time);
+                let dispatch_time = Arc::clone(&dispatch_time);
+                let stalled = Arc::new(AtomicBool::new(false));
+                move || {
+                    if stalled.swap(true, Ordering::Relaxed) {
+                        return;
+                    }
+                    // Enqueue a load record right as the 200ms stall begins, before dispatch.
+                    *sample_time.lock().expect("sample lock") = Some(Instant::now());
+                    let sender = tx.lock().expect("tx lock").take().expect("buffered sender");
+                    sender
+                        .send(Ok(KvEventBatch {
+                            sequence_number: 1,
+                            dp_rank: Some(0),
+                            load: Some(EngineLoad {
+                                running_requests: 0,
+                                age_ms: 0,
+                                load_only: true,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }))
+                        .expect("send buffered load");
+                    drop(sender);
+                    std::thread::sleep(Duration::from_millis(50));
+                    worker.increment_load();
+                    *dispatch_time.lock().expect("dispatch lock") = Some(Instant::now());
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            })),
+            ..Said::default()
+        };
+
+        let sink_weak: Weak<dyn PushedLoadSink> =
+            Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index { sink: &sink, id: 7 },
+            model_id: "m",
+            load_sink: Some(&sink_weak),
+            wake: None,
+            avail: &parking_lot::Mutex::new(()),
+        };
+
+        let feeder = {
+            let tx = tx.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test awaits this feeder task before returning"
+            )]
+            tokio::spawn(async move {
+                // Wait briefly so drain_stream observes Poll::Pending before batch 1 arrives.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let mut event = stored_batch(&[(7, 16)]);
+                event.dp_rank = Some(0);
+                tx.send(Ok(event)).expect("send event batch");
+                // Drop feeder's sender; the sink closure drops the last sender once admit runs.
+            })
+        };
+        drop(tx);
+
+        let mut snapshot = None;
+        let (_keep, mut shutdown_rx) = oneshot::channel();
+        let drained = tokio::time::timeout(
+            Duration::from_secs(5),
+            Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx),
+        )
+        .await
+        .expect("drain finishes");
+        feeder.await.expect("feeder");
+        assert!(matches!(
+            drained,
+            Drained::Ended {
+                result: StreamResult::Ended,
+                applied: true,
+            }
+        ));
+
+        monitor.flush_pushed_for_test();
+        let snap = monitor.load_snapshot();
+        let (report, sampled_at, local_at_sample) = snap
+            .report_for_worker(&worker)
+            .expect("published pushed report");
+        let produced_at = sample_time
+            .lock()
+            .expect("sample lock")
+            .expect("sample recorded");
+        let dispatched_at = dispatch_time
+            .lock()
+            .expect("dispatch lock")
+            .expect("dispatch recorded");
+        assert_eq!(report.loads[0].num_running_reqs, 0);
+        assert!(
+            sampled_at <= produced_at,
+            "buffered load sampled_at jumped ahead of production under 200ms reader stall: \
+             sampled_at={sampled_at:?}, produced_at={produced_at:?}"
+        );
+        assert!(
+            sampled_at < dispatched_at,
+            "buffered load sampled_at must stay before the post-sample dispatch"
+        );
+        assert_eq!(
+            local_at_sample,
+            Some(0),
+            "dispatch credit for the post-sample request must not be prematurely cleared"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_loads_only_reader_bounds_buffered_lag_and_preserves_unbuffered_steady_state() {
+        use tokio::sync::mpsc;
+
+        struct SlowFirstSink {
+            inner: Arc<WorkerMonitor>,
+            stalled: Mutex<bool>,
+            on_stall: Box<dyn Fn() + Send + Sync>,
+            delivered: mpsc::UnboundedSender<u64>,
+        }
+
+        impl PushedLoadSink for SlowFirstSink {
+            fn push_load(
+                self: Arc<Self>,
+                worker: &Arc<dyn Worker>,
+                dp_rank: i32,
+                record: &EngineLoad,
+                received_at: Instant,
+            ) {
+                Arc::clone(&self.inner).push_load(worker, dp_rank, record, received_at);
+                if record.sample == 2 {
+                    let mut done = self.stalled.lock().expect("stall lock");
+                    if !*done {
+                        *done = true;
+                        (self.on_stall)();
+                    }
+                }
+                let _ = self.delivered.send(record.sample);
+            }
+
+            fn stream_connected(&self, worker: &Arc<dyn Worker>) {
+                self.inner.stream_connected(worker);
+            }
+        }
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://stalled-loads:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("register");
+        worker.enable_load_timeline();
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let (tx, rx) = mpsc::unbounded_channel::<Result<KvEventBatch, Status>>();
+        let stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+
+        let sample3_at = Arc::new(Mutex::new(None::<Instant>));
+        let (delivered_tx, mut delivered_rx) = mpsc::unbounded_channel();
+        let load_batch = |sample: u64, running: u32, age_ms: u32| KvEventBatch {
+            dp_rank: Some(0),
+            load: Some(EngineLoad {
+                running_requests: running,
+                age_ms,
+                sample,
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let sink = Arc::new(SlowFirstSink {
+            inner: Arc::clone(&monitor),
+            stalled: Mutex::new(false),
+            on_stall: Box::new({
+                let tx = Mutex::new(Some(tx.clone()));
+                let worker = Arc::clone(&worker);
+                let sample3_at = Arc::clone(&sample3_at);
+                move || {
+                    *sample3_at.lock().expect("sample3 lock") = Some(Instant::now());
+                    let sender = tx.lock().expect("tx lock").take().expect("sample 3 sender");
+                    sender.send(Ok(load_batch(3, 0, 0))).expect("send sample 3");
+                    drop(sender);
+                    std::thread::sleep(Duration::from_millis(50));
+                    worker.increment_load();
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }),
+            delivered: delivered_tx,
+        });
+        let sink_weak: Weak<dyn PushedLoadSink> = Arc::downgrade(&sink) as Weak<dyn PushedLoadSink>;
+        let (_keep, mut shutdown_rx) = oneshot::channel();
+        let drain_task = {
+            let worker = Arc::clone(&worker);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test closes the stream and awaits this drain task"
+            )]
+            tokio::spawn(async move {
+                let sub = WorkerSubscription {
+                    worker: &worker,
+                    worker_url: worker.url(),
+                    roster: EngineRoster::single_cell(&worker),
+                    role: Role::<Said>::Loads,
+                    model_id: "m",
+                    load_sink: Some(&sink_weak),
+                    wake: None,
+                    avail: &parking_lot::Mutex::new(()),
+                };
+                let mut snapshot = None;
+                Rounds::drain_stream(&sub, stream, &mut snapshot, &mut shutdown_rx).await
+            })
+        };
+
+        // Phase 1: normal unbuffered steady state.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let sent1 = Instant::now();
+        tx.send(Ok(load_batch(1, 2, 10))).expect("send sample 1");
+        assert_eq!(delivered_rx.recv().await, Some(1));
+        monitor.flush_pushed_for_test();
+        let (_, sampled1, _) = monitor
+            .load_snapshot()
+            .report_for_worker(&worker)
+            .expect("sample 1 published");
+        let lag1 = sent1.saturating_duration_since(sampled1);
+        assert!(
+            (Duration::from_millis(25)..=Duration::from_millis(45)).contains(&lag1),
+            "unbuffered steady-state sampled_at should remain near age(10ms)+margin(20ms), got {lag1:?}"
+        );
+
+        // Phase 2: reader stalls 200ms after sample 2 while sample 3 sits buffered.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(Ok(load_batch(2, 0, 0))).expect("send sample 2");
+        assert_eq!(delivered_rx.recv().await, Some(2));
+        assert_eq!(delivered_rx.recv().await, Some(3));
+        monitor.flush_pushed_for_test();
+        let (_, sampled3, local3) = monitor
+            .load_snapshot()
+            .report_for_worker(&worker)
+            .expect("sample 3 published");
+        let produced3 = sample3_at
+            .lock()
+            .expect("sample3 lock")
+            .expect("sample 3 sent");
+        assert!(
+            sampled3 <= produced3,
+            "buffered sample 3 jumped ahead under 200ms stall: sampled3={sampled3:?}, produced3={produced3:?}"
+        );
+        assert_eq!(
+            local3,
+            Some(0),
+            "post-sample dispatch credit must remain intact under loads-only stall"
+        );
+
+        // Phase 3: after draining to Poll::Pending, unbuffered streaming recovers immediately.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let sent4 = Instant::now();
+        tx.send(Ok(load_batch(4, 1, 10))).expect("send sample 4");
+        assert_eq!(delivered_rx.recv().await, Some(4));
+        monitor.flush_pushed_for_test();
+        let (_, sampled4, local4) = monitor
+            .load_snapshot()
+            .report_for_worker(&worker)
+            .expect("sample 4 published");
+        let lag4 = sent4.saturating_duration_since(sampled4);
+        assert!(
+            (Duration::from_millis(25)..=Duration::from_millis(45)).contains(&lag4),
+            "post-stall unbuffered streaming must recover to normal age+margin, got {lag4:?}"
+        );
+        assert_eq!(local4, Some(1), "fresh post-stall sample sees the dispatch");
+
+        drop(tx);
+        let drained = tokio::time::timeout(Duration::from_secs(5), drain_task)
+            .await
+            .expect("drain task finishes")
+            .expect("drain task ok");
+        assert!(matches!(
+            drained,
+            Drained::Ended {
+                result: StreamResult::Ended,
+                applied: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn receipt_clock_bounds_buffered_bursts_and_wake_delays_without_shifting_unbuffered_or_zmq() {
+        let origin = Instant::now();
+        let at = |ms: u64| origin + Duration::from_millis(ms);
+
+        let mut grpc = ReceiptClock::new(true, at(0));
+        // Normal unbuffered arrival after Poll::Pending uses the wake instant directly.
+        assert_eq!(grpc.receipt(true, Some(at(100)), at(100)), at(100));
+        // Reader stalls 200ms while a burst of already-buffered frames accumulates (waited=false).
+        assert_eq!(grpc.receipt(false, None, at(300)), at(100));
+        assert_eq!(grpc.receipt(false, None, at(301)), at(100));
+        // Draining to Poll::Pending resets; run-queue delay after wake stays bounded at woken_at.
+        assert_eq!(grpc.receipt(true, Some(at(400)), at(600)), at(400));
+        // A second frame already queued behind the wake-delayed frame inherits woken_at, not ready_at.
+        assert_eq!(grpc.receipt(false, None, at(601)), at(400));
+        // Next unbuffered frame recovers cleanly and stays monotonic even if a wake clock lags.
+        assert_eq!(grpc.receipt(true, Some(at(350)), at(700)), at(400));
+        assert_eq!(grpc.receipt(true, Some(at(750)), at(750)), at(750));
+
+        // Direct ZMQ streams compute age_ms lazily on poll and must never be backdated again.
+        let mut zmq = ReceiptClock::new(false, at(0));
+        assert_eq!(zmq.receipt(false, None, at(300)), at(300));
+        assert_eq!(zmq.receipt(true, Some(at(400)), at(600)), at(600));
     }
 }
