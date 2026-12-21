@@ -422,8 +422,8 @@ mod issued {
     #[test]
     fn a_rule_that_issues_an_id_reads_it_behind_its_own_headers() {
         let sources = issuing(
-            r#"{"sticky_header":"x-smg-routing-key","issue_session_id":true}"#,
-            "",
+            r#"{"issue_session_id":true}"#,
+            r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#,
         );
         assert_eq!(sources.issues(), Some("x-smg-routing-key"));
         assert_eq!(sources.headers().collect::<Vec<_>>(), ["x-smg-routing-key"]);
@@ -499,17 +499,13 @@ mod issued {
 
     #[test]
     fn a_rule_that_issues_none_leaves_the_sources_as_they_are() {
-        let rule = |issues: &str| {
-            issuing(
-                &format!(r#"{{"sticky_header":"x-smg-routing-key"{issues}}}"#),
-                "",
-            )
-        };
-        let (silent, unset) = (rule(""), rule(r#","issue_session_id":false"#));
+        let key = r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#;
+        let rule = |issues: &str| issuing(&format!("{{{issues}}}"), key);
+        let (silent, unset) = (rule(""), rule(r#""issue_session_id":false"#));
         assert_eq!(silent, unset);
         assert_eq!(silent.issues(), None);
         assert_eq!(sources(ORDERED).issues(), None);
-        let issues = rule(r#","issue_session_id":true"#);
+        let issues = rule(r#""issue_session_id":true"#);
         assert_ne!(silent, issues);
         assert_eq!(
             silent.headers().collect::<Vec<_>>(),
@@ -519,11 +515,11 @@ mod issued {
 }
 
 #[test]
-fn the_bindings_of_one_rule_share_the_rules_sources() {
+fn the_bindings_of_one_rule_share_the_views_sources() {
     let document: PolicySpec = serde_json::from_str(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"},
-                        "other":{"sticky_header":"x-talk","ttl_s":600}},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},"profiles":{"p":{"pick":"best"}},
+            "sessions":{"sticky":{},
+                        "other":{"ttl_s":600}},
             "bindings":[{"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                         {"match":{"model":"chat/*"},"profile":"p","sessions":"sticky"},
                         {"match":{"model":"*"},"profile":"p","sessions":"other"}]}"#,
@@ -534,7 +530,7 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
         panic!("three bindings with sources: {built:?}");
     };
     assert!(Arc::ptr_eq(&code.sources, &chat.sources));
-    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+    assert!(Arc::ptr_eq(&code.sources, &rest.sources));
     let mut each = BindingSources::of(&document);
     let asked = document.bindings.iter().take(2);
     let asked: Vec<_> = asked.map(|binding| each.of_binding(binding)).collect();
@@ -549,7 +545,7 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
     };
     let (code, chat, rest) = (of("code/a"), of("chat/a"), of("other"));
     assert!(Arc::ptr_eq(&code.sources, &chat.sources));
-    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+    assert!(Arc::ptr_eq(&code.sources, &rest.sources));
 }
 
 #[test]

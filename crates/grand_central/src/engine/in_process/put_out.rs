@@ -455,10 +455,11 @@ impl Loaded<'_, '_> {
                 let now = Instant::now();
                 let reopened = admitted.restated_of(&went(), &self.object.clock, now);
                 let order = (list.model(), listed.pools());
-                let (taken, deferred) = tickets.handed(&room, order, self.document, now);
+                let (taken, deferred, wakes) = tickets.handed(&room, order, self.document, now);
                 if !taken {
                     list.owe();
                 }
+                drop(wakes);
                 if reopened {
                     tickets.reported(self.document, now);
                 } else {
@@ -822,6 +823,7 @@ impl InProcess {
             (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
             _ => false,
         };
+        let mut wakes = None;
         let (owes, deferred) = {
             let mut state = listed.lock_handoff();
             'hand: {
@@ -841,7 +843,8 @@ impl InProcess {
                     break 'hand (false, None);
                 };
                 let same_room = current.number() == room.number();
-                let (taken, deferred) = self.tickets.handed(&current, order, &*rooms, now);
+                let (taken, deferred, pending) = self.tickets.handed(&current, order, &*rooms, now);
+                wakes = Some(pending);
                 if taken {
                     *state = Handoff::Done;
                     break 'hand (false, deferred);
@@ -858,6 +861,7 @@ impl InProcess {
                 (true, deferred)
             }
         };
+        drop(wakes);
         // Run deferred eviction only after releasing `listed.lock_handoff()` so a victim's
         // synchronous waker dropping another guard cannot deadlock on it.
         if reopened {

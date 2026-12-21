@@ -92,14 +92,16 @@ This spec pins each `x-session-id` to the worker that first took it:
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   chat:
     filter: [healthy, not-overloaded, not-tried]
     score: [least-load]
     pick: best
 sessions:
-  sticky:
-    sticky_header: x-session-id
+  sticky: {}
 bindings:
   - match: { model: "*" }
     profile: chat
@@ -111,8 +113,6 @@ A request goes elsewhere when its worker is at the rule's cap, when a filter ref
 
 | `sessions.<name>` field | Default | What it does |
 |---|---|---|
-| `sticky_header` | Required without `view.routing_key` | The header that has the key; list it in `view.headers`. |
-| `headers` | The sticky header alone | The headers the key is read from, in order. The list must include the sticky header, and each name must appear once and be listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time finds its worker. |
 | `ttl_s` | 14400 | How many seconds an idle key stays pinned; 4294967295 means never expire. |
 | `sweep_s` | 120 | How many seconds pass between sweeps of idle keys. |
@@ -122,8 +122,8 @@ A request goes elsewhere when its worker is at the rule's cap, when a filter ref
 | `sides` | Both sides | On a [prefill-decode pair](policy-spec.md#prefill-and-decode), the side or sides the rule covers. |
 | `issue_session_id` | `false` | Whether a request with no key is given one; see below. |
 
-With `view.routing_key`, a rule pins the key from the view and must leave out both `sticky_header` and `headers`.
-Without that block, each rule names its own headers, and a binding that names no rule gives its requests no key.
+A rule names no key: the spec's `view.routing_key` is the one way to name it.
+A binding that names a sessions rule requires `view.routing_key`.
 
 ### The first request of a key
 
@@ -172,13 +172,15 @@ The `manual` picker places by the binding's sessions rule:
 apiVersion: smg.policy/v1
 view:
   headers: [x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   manual:
     filter: [healthy, not-overloaded, not-tried]
     pick: manual
 sessions:
   manual:
-    sticky_header: x-smg-routing-key
     assignment: random
     ttl_s: 14400
     sweep_s: 60
@@ -202,7 +204,6 @@ A request that brings no key is given one.
 - The id is 32 lowercase hex digits, and it is the request's key from then on.
 - It is derived from the gateway's own id of the request, so it is no secret.
 - The gateway writes the id on its response, under the first of the key's headers that accepts 32 bytes.
-  A sessions rule's own headers accept them.
 - A request that sends the id back follows the pin.
 - A client that never sends it back leaves one pin a request, which expires at `ttl_s`.
 - A request that brings only a client entry's value, such as `x-forwarded-for`, is given an id too, so that value no longer chooses its worker.
