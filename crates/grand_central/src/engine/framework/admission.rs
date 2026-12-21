@@ -1609,8 +1609,7 @@ impl Held {
         };
         self.publication = update.publication();
         let Some(sample) = update.sample() else {
-            (self.report, self.cells) = (None, SignalCells::default());
-            self.samples.clear();
+            self.forget_report();
             return true;
         };
         let (report, sampled_at) = (sample.load, sample.sampled_at);
@@ -1852,15 +1851,20 @@ impl Held {
     fn stand_as(
         &mut self,
         (new, rt): (Self, Rt),
-        key: Key,
+        k: Key,
         wake: Option<&InFlightWake>,
     ) -> Arc<dyn Worker> {
         let old = std::mem::replace(self, new);
         for member in old.of {
             member.since.gone();
             let on = member.pool == 0 && member.load_limits.reads_in_flight();
-            let rt = Some(rt.clone().filter(|_| on));
-            self.join(&member.load_limits, member.pool, key, wake, rt);
+            self.join(
+                &member.load_limits,
+                member.pool,
+                k,
+                wake,
+                Some(rt.clone().filter(|_| on)),
+            );
         }
         old.worker
     }
@@ -2009,6 +2013,7 @@ struct Kept {
     known_by_number: FxHashMap<u64, usize>,
     known_by_model: Vec<FxHashMap<Box<str>, usize>>,
     workers: FxHashMap<Key, Held>,
+    /// Live-list provenance per key; kept in lockstep with `Known::lists`.
     key_lists: FxHashMap<Key, Vec<KeyRef>>,
     next_list_id: u64,
     /// Keys whose senders entries the next pass republishes, with the widest rank span each
@@ -2019,21 +2024,54 @@ struct Kept {
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
+    /// Finite `Held::valid_through` counts; kept in lockstep with `workers` by `track_deadline`.
     live_deadlines: BTreeMap<u64, u32>,
     share_changed: bool,
 }
 
+type Deadlines<'a> = (&'a mut BTreeSet<(u64, Key)>, &'a mut BTreeMap<u64, u32>);
+
+fn mark_due(new: bool, h: &mut Held, k: Key, old: u64, (ex, ld): Deadlines<'_>) -> u64 {
+    if new {
+        h.valid_through = 0;
+        update_expiry(ex, k, old, 0);
+        track_deadline(ld, old, 0);
+        return 0;
+    }
+    old
+}
+
+fn is_named(es: &[KeyRef], obj: *const ()) -> bool {
+    es.iter()
+        .any(|e| e.3.strong_count() != 0 && e.4.as_ptr().cast::<()>() == obj)
+}
+
+fn has_live(es: &[KeyRef], a: usize, p: usize) -> bool {
+    es.iter()
+        .any(|e| e.0 == a && e.1 == p && e.3.strong_count() != 0)
+}
+
+fn newest_live(es: &[KeyRef], skip: Option<&FxHashSet<u64>>) -> Option<Arc<dyn Worker>> {
+    es.iter().rev().find_map(|e| {
+        let ok = skip.is_none_or(|ids| !ids.contains(&e.2)) && e.3.strong_count() != 0;
+        ok.then(|| e.4.upgrade()).flatten()
+    })
+}
+
 fn track_deadline(live: &mut BTreeMap<u64, u32>, old: u64, new: u64) {
-    if old != new {
-        if let Some(c) = (old != u64::MAX).then(|| live.get_mut(&old)).flatten() {
+    if old == new {
+        return;
+    }
+    if old != u64::MAX
+        && live.get_mut(&old).is_some_and(|c| {
             *c -= 1;
-            if *c == 0 {
-                live.remove(&old);
-            }
-        }
-        if new != u64::MAX {
-            *live.entry(new).or_insert(0) += 1;
-        }
+            *c == 0
+        })
+    {
+        live.remove(&old);
+    }
+    if new != u64::MAX {
+        *live.entry(new).or_insert(0) += 1;
     }
 }
 
@@ -2164,7 +2202,7 @@ fn rebind_held(
     key: Key,
     wake: Option<&InFlightWake>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
-    (expiries, live): (&mut BTreeSet<(u64, Key)>, &mut BTreeMap<u64, u32>),
+    (expiries, live): Deadlines<'_>,
 ) -> Arc<dyn Worker> {
     let old_valid = held.valid_through;
     let needs_rt = held
@@ -2186,16 +2224,68 @@ fn rebind_held(
     held.stand_as((incoming, rt), key, wake)
 }
 
+fn retire_empty(kept: &mut Kept, k: Key, def: &mut DeferredDrops) {
+    if let Some(r) = kept.workers.remove(&k) {
+        mark_dirty(&mut kept.dirty, k, r.ranks);
+        unindex_url(&mut kept.by_url, &r.filed, k);
+        track_deadline(&mut kept.live_deadlines, r.valid_through, u64::MAX);
+        def.0.push(r.worker);
+    }
+}
+
+fn reconcile_keys(
+    kept: &mut Kept,
+    keys: &[Key],
+    wake: Option<&InFlightWake>,
+    (def, touched): (&mut DeferredDrops, &mut Vec<usize>),
+) -> bool {
+    let mut rebound = false;
+    for &k in keys {
+        let Some(h) = kept.workers.get_mut(&k) else {
+            continue;
+        };
+        let es = kept.key_lists.get(&k).map_or(&[][..], Vec::as_slice);
+        let stands = (!is_named(es, h.object())).then(|| newest_live(es, None));
+        let (by, none) = (&kept.known_by_number, matches!(stands, Some(None)));
+        let live = |m: &Member| {
+            !none
+                && by
+                    .get(&m.load_limits.number())
+                    .is_some_and(|&a| has_live(es, a, m.pool))
+        };
+        for m in h.leaving(live) {
+            mark_dirty(&mut kept.dirty, k, h.ranks);
+            touched.extend(by.get(&m.load_limits.number()).copied());
+            if m.unobservable {
+                unindex_unobservable(&mut kept.unobservable, m.load_limits.number(), k);
+            }
+            m.since.gone();
+        }
+        if !h.in_a_pool() {
+            retire_empty(kept, k, def);
+        } else if let Some(Some(w)) = stands {
+            def.0.push(Arc::clone(&w));
+            mark_dirty(&mut kept.dirty, k, h.ranks);
+            let ds = (&mut kept.expiries, &mut kept.live_deadlines);
+            def.0
+                .push(rebind_held(h, &w, k, wake, &mut kept.by_url, ds));
+            sync_unobservable(&mut kept.unobservable, k, h);
+            rebound = true;
+        }
+    }
+    rebound
+}
+
 fn prune_pool(
     kept: &mut Kept,
     (ki, pool, lim, wake): (usize, usize, &Arc<LoadLimits>, Option<&InFlightWake>),
-    deferred: &mut DeferredDrops,
+    def: &mut DeferredDrops,
     restate: &mut Vec<Key>,
 ) -> bool {
     let lists = &mut kept.known[ki].lists[pool];
     let (mut dead_ids, mut dead_keys) = (FxHashSet::default(), FxHashSet::default());
     let same = |m: &Member| m.pool == pool && Arc::ptr_eq(&m.load_limits, lim);
-    let (mut s, mut leaving) = (Staged(Vec::new(), deferred), Vec::new());
+    let (mut s, mut leaving) = (Staged(Vec::new(), def), Vec::new());
     'classify: loop {
         s.1 .0.extend(s.0.drain(..).map(|(_, h, _)| h.worker));
         leaving.clear();
@@ -2209,21 +2299,17 @@ fn prune_pool(
                 continue;
             };
             let es = kept.key_lists.get(&k).map_or(&[][..], Vec::as_slice);
-            let (mut stays, mut named, mut here_w) = (false, false, None);
-            for &(eki, ep, lid, ref l, ref w) in es.iter().rev() {
-                if dead_ids.contains(&lid) {
-                    continue;
-                }
+            let (mut stays, mut named) = (false, false);
+            for &(eki, ep, lid, ref l, ref w) in es.iter().filter(|e| !dead_ids.contains(&e.2)) {
                 let here = eki == ki && ep == pool;
-                if l.strong_count() == 0 {
-                    if here {
-                        continue 'classify;
-                    }
-                    continue;
+                if l.strong_count() != 0 {
+                    stays |= here;
+                    named |= w.as_ptr().cast::<()>() == entry.object();
+                } else if here {
+                    // Lockstep with `Known::lists` guarantees rescan adds `lid` to `dead_ids`.
+                    debug_assert!(lists.iter().any(|(id, ..)| *id == lid));
+                    continue 'classify;
                 }
-                stays |= here;
-                named |= w.as_ptr().cast::<()>() == entry.object();
-                here_w = here_w.or_else(|| here.then_some(w));
             }
             if !stays {
                 leaving.push(k);
@@ -2231,17 +2317,10 @@ fn prune_pool(
             if named || (!stays && entry.of.iter().all(same)) {
                 continue;
             }
-            let up = |e: &KeyRef| {
-                (!dead_ids.contains(&e.2) && e.3.strong_count() != 0)
-                    .then(|| e.4.upgrade())
-                    .flatten()
-            };
-            let Some(w) = (match here_w.map(Weak::upgrade) {
-                Some(Some(w)) => Some(w),
-                Some(None) => continue 'classify,
-                None => es.iter().rev().find_map(up),
-            }) else {
-                continue;
+            let w = match newest_live(es, Some(&dead_ids)) {
+                Some(w) => w,
+                None if stays => continue 'classify,
+                None => continue,
             };
             let rt_ok =
                 |m: &Member| (stays || !same(m)) && m.pool == 0 && m.load_limits.reads_in_flight();
@@ -2267,11 +2346,7 @@ fn prune_pool(
                 m.since.gone();
             }
             if !e.in_a_pool() {
-                if let Some(r) = kept.workers.remove(&k) {
-                    unindex_url(&mut kept.by_url, &r.filed, k);
-                    track_deadline(&mut kept.live_deadlines, r.valid_through, u64::MAX);
-                    deferred.0.push(r.worker);
-                }
+                retire_empty(kept, k, def);
             }
         }
     }
@@ -2279,14 +2354,14 @@ fn prune_pool(
     for (k, inc, rt) in commit {
         if let Some(e) = kept.workers.get_mut(&k) {
             mark_dirty(&mut kept.dirty, k, e.ranks);
-            let old_v = e.valid_through;
             if e.filed != inc.filed {
                 unindex_url(&mut kept.by_url, &e.filed, k);
                 index_url(&mut kept.by_url, &inc.filed, k);
             }
+            let old_v = e.valid_through;
             update_expiry(&mut kept.expiries, k, old_v, 0);
             track_deadline(&mut kept.live_deadlines, old_v, 0);
-            deferred.0.push(e.stand_as((inc, rt), k, wake));
+            def.0.push(e.stand_as((inc, rt), k, wake));
             sync_unobservable(&mut kept.unobservable, k, e);
             restate.push(k);
         }
@@ -2950,24 +3025,28 @@ impl Admitted {
         self.list(members.iter().map(|((id, _), _)| *id));
         let listed = Arc::downgrade(workers);
         let standing = &mut known[known_idx].lists[pool];
-        let dup = standing.iter().any(|(_, l, ks)| {
-            l.ptr_eq(&listed) && ks.iter().copied().eq(members.iter().map(|&(k, _)| k))
-        });
-        if !dup {
+        let mut seen = FxHashSet::default();
+        let ukeys: Box<[_]> = members
+            .iter()
+            .filter_map(|&(k, _)| seen.insert(k).then_some(k))
+            .collect();
+        if !standing
+            .iter()
+            .any(|(_, l, ks)| l.ptr_eq(&listed) && *ks == ukeys)
+        {
             let lid = *next_list_id;
             *next_list_id += 1;
-            let mut ukeys = Vec::with_capacity(members.len());
             for &(key, worker) in &members {
                 let (es, w) = (key_lists.entry(key).or_default(), Arc::downgrade(worker));
                 if let Some(last) = es.last_mut().filter(|e| e.2 == lid) {
                     last.4 = w;
                 } else {
-                    ukeys.push(key);
                     es.push((known_idx, pool, lid, Weak::clone(&listed), w));
                 }
             }
-            standing.push((lid, listed, ukeys.into_boxed_slice()));
+            standing.push((lid, listed, ukeys));
         }
+        let (mut reopened, mut touched) = (false, vec![known_idx]);
         if standing.iter().any(|(_, l, _)| l.strong_count() == 0) {
             let scope = (known_idx, pool, load_limits, wake);
             rebound |= prune_pool(&mut kept, scope, deferred, &mut restate_keys);
@@ -2979,26 +3058,28 @@ impl Admitted {
                 load_limits.staff(o, (o == pool && !ls.is_empty()).then_some(any_k), false);
             }
         }
+        restate_keys.sort_unstable();
+        restate_keys.dedup();
+        rebound |= reconcile_keys(kept, &restate_keys, wake, (deferred, &mut touched));
         let (given, published) = if self.hears_no_report.load(Relaxed) {
             (None, None)
         } else {
             (loads, kept.latest.as_deref())
         };
-        if rebound && given.is_none() && published.is_none() {
+        let prev_cursor = kept.last_cursor;
+        if rebound {
             kept.last_cursor = LoadCursor::default();
         }
         if !kept.dirty.is_empty() {
             sync_senders(&mut kept.workers, &self.senders, &kept.dirty);
-            kept.dirty.clear();
         }
-        restate_keys.sort_unstable_by_key(|&(id, r)| (id.0, r));
-        restate_keys.dedup();
-        let (mut reopened, mut touched) = (false, vec![known_idx]);
         let by_num = |m: &Member| kept.known_by_number.get(&m.load_limits.number()).copied();
         for &key in &restate_keys {
             if let Some(h) = kept.workers.get_mut(&key) {
                 let old = h.valid_through;
-                let _ = h.read(given, published, clock, &self.columns);
+                let new = h.read(given, published, clock, &self.columns);
+                let ds = (&mut kept.expiries, &mut kept.live_deadlines);
+                let old = mark_due(new, h, key, old, ds);
                 let (until, woke) = h.refresh_until(key, now_micros, &self.columns, true);
                 update_expiry(&mut kept.expiries, key, old, until);
                 track_deadline(&mut kept.live_deadlines, old, until);
@@ -3006,12 +3087,29 @@ impl Admitted {
                 touched.extend(h.of.iter().filter_map(by_num));
             }
         }
-        touched.sort_unstable();
-        touched.dedup();
-        touched
-            .into_iter()
-            .for_each(|i| self.latched(&mut kept.known[i..=i]));
-        let through = kept.live_deadlines.keys().next().map_or(u64::MAX, |&a| a);
+        let mut through = kept.live_deadlines.keys().next().map_or(u64::MAX, |&a| a);
+        let waits = |&i: &usize| kept.known[i].load_limits.latch.load(Relaxed) & WAITS != 0;
+        let wakes = reopened || self.owes.0.load(Relaxed) || touched.iter().any(waits);
+        if wakes && (through == 0 || now_micros > through) {
+            let (w, e, l) = (
+                &mut kept.workers,
+                &mut kept.expiries,
+                &mut kept.live_deadlines,
+            );
+            reopened |= self.restate_expired(w, e, l, now_micros);
+            self.latched(&mut kept.known);
+            through = kept.live_deadlines.keys().next().map_or(u64::MAX, |&a| a);
+        } else {
+            touched.sort_unstable();
+            touched.dedup();
+            touched
+                .into_iter()
+                .for_each(|i| self.latched(&mut kept.known[i..=i]));
+        }
+        if !(rebound && given.is_none() && published.is_none()) {
+            kept.last_cursor = prev_cursor;
+        }
+        kept.dirty.clear();
         self.valid_through.store(through, Release);
         reopened | self.takes_owed()
     }
@@ -3237,16 +3335,9 @@ impl Admitted {
                     member.since.gone();
                 }
                 let es = held.in_a_pool().then(|| key_lists.get(key)).flatten();
-                let named = |es: &&Vec<KeyRef>| {
-                    es.iter().any(|e| {
-                        e.3.strong_count() != 0 && e.4.as_ptr().cast::<()>() == held.object()
-                    })
-                };
-                if let Some(es) = es.filter(|es| !named(es)) {
+                if let Some(es) = es.filter(|es| !is_named(es, held.object())) {
                     // A surviving list may name another registration at this address.
-                    let up =
-                        |e: &KeyRef| (e.3.strong_count() != 0).then(|| e.4.upgrade()).flatten();
-                    if let Some(stands) = es.iter().find_map(up) {
+                    if let Some(stands) = newest_live(es, None) {
                         deferred.0.push(Arc::clone(&stands));
                         mark_dirty(dirty, *key, held.ranks);
                         deferred.0.push(rebind_held(
@@ -3312,6 +3403,7 @@ impl Admitted {
                         if let Some(held) = workers.get_mut(&key) {
                             let old = held.valid_through;
                             let new = held.read(None, published, clock, &self.columns);
+                            let old = mark_due(new, held, key, old, (expiries, live_deadlines));
                             let (until, woke) =
                                 held.refresh_until(key, now_micros, &self.columns, new);
                             update_expiry(expiries, key, old, until);
@@ -3342,6 +3434,7 @@ impl Admitted {
             for (&key, held) in workers.iter_mut() {
                 let old = held.valid_through;
                 let new = held.read(given, published, clock, &self.columns);
+                let old = mark_due(new, held, key, old, (expiries, live_deadlines));
                 let changed = new || force_all || (is_sweep && held.readiness_changed());
                 let (until, woke) = held.refresh_until(key, now_micros, &self.columns, changed);
                 track_deadline(live_deadlines, old, until);
