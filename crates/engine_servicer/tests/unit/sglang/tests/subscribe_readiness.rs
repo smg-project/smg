@@ -447,6 +447,7 @@ async fn open_subscribe_kv_events_streams_survive_drain_and_kv_publisher_rebind(
         .is_some_and(|l| l.load_only));
     rebound.close().await;
 
+    drop((loads_stream, events_stream));
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
