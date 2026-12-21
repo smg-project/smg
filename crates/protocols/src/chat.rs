@@ -32,16 +32,14 @@ use crate::{
     validated::Normalizable,
 };
 
-crate::kind_read::by_kind! {
 /// One message of a chat conversation, tagged by its `role` (system, user,
 /// assistant, tool, function, developer or root), carrying the content and
 /// fields that role has.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "role")]
 pub enum ChatMessage {
     #[serde(rename = "system")]
-    #[kind_read(via = read_system_message)]
     System {
         /// Defaults to empty text: K3 tools-only system messages omit content entirely
         #[serde(default)]
@@ -51,7 +49,6 @@ pub enum ChatMessage {
         ext: KimiSystemExt,
     },
     #[serde(rename = "user")]
-    #[kind_read(via = read_user_message)]
     User {
         content: MessageContent,
         name: Option<String>,
@@ -69,7 +66,6 @@ pub enum ChatMessage {
     /// pointer each, which keeps a turn under 192 bytes (a history of four
     /// turns in the allocator's 768-byte class, of eight in the 1,536 one).
     #[serde(rename = "assistant")]
-    #[kind_read(via = read_assistant_message)]
     Assistant {
         content: Option<MessageContent>,
         refusal: Option<String>,
@@ -100,7 +96,6 @@ pub enum ChatMessage {
         name: String,
     },
     #[serde(rename = "developer")]
-    #[kind_read(via = read_developer_message)]
     Developer {
         content: MessageContent,
         name: Option<String>,
@@ -130,7 +125,6 @@ pub enum ChatMessage {
         #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
         current_location: Option<String>,
     },
-}
 }
 
 /// The audio answer of an earlier assistant turn, referred to by its id: the
@@ -186,46 +180,324 @@ impl AssistantReasoning {
     }
 }
 
-// Flat `ByKind::push_of_kind` readers for `ChatMessage` variants carrying flattened
-// extensions (`Kimi*Ext`, `AssistantReasoning`), avoiding serde's `FlatMap`
-// buffering while keeping public fields, `Serialize`, schema, and derive intact.
-#[inline]
+// Direct `ByKind` readers for `ChatMessage`: one shared `User`/`System` reader
+// with outlined rare fields and non-inlined cold variants keeps `push_of_kind`
+// compact while preserving exact derived `Deserialize` parity.
+pub(crate) enum ChatMessageKind {
+    System,
+    User,
+    Assistant,
+    Tool,
+    Function,
+    Developer,
+    Root,
+}
+
+impl<'de> Deserialize<'de> for ChatMessageKind {
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KindVisitor;
+
+        impl de::Visitor<'_> for KindVisitor {
+            type Value = ChatMessageKind;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("variant identifier")
+            }
+
+            #[inline(always)]
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "user" => Ok(ChatMessageKind::User),
+                    "system" => Ok(ChatMessageKind::System),
+                    "assistant" => Ok(ChatMessageKind::Assistant),
+                    "tool" => Ok(ChatMessageKind::Tool),
+                    other => parse_cold_chat_role(other),
+                }
+            }
+        }
+
+        deserializer.deserialize_identifier(KindVisitor)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_cold_chat_role<E: de::Error>(value: &str) -> Result<ChatMessageKind, E> {
+    const VARIANTS: &[&str] = &[
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "function",
+        "developer",
+        "root",
+    ];
+    match value {
+        "developer" => Ok(ChatMessageKind::Developer),
+        "function" => Ok(ChatMessageKind::Function),
+        "root" => Ok(ChatMessageKind::Root),
+        _ => Err(de::Error::unknown_variant(value, VARIANTS)),
+    }
+}
+
+impl crate::kind_read::ByKind for ChatMessage {
+    const KEY: &'static str = "role";
+    const EXPECTING: &'static str = "internally tagged enum ChatMessage";
+    type Kind = ChatMessageKind;
+
+    #[inline]
+    fn push_of_kind<'de, D: Deserializer<'de>, S: crate::kind_read::Sink<Self>>(
+        kind: ChatMessageKind,
+        rest: D,
+        out: &mut S,
+        fit: bool,
+    ) -> Result<(), D::Error> {
+        use crate::kind_read::MapOnly;
+
+        let msg = match kind {
+            ChatMessageKind::User => read_user_message(MapOnly(rest))?,
+            ChatMessageKind::System => read_system_message(MapOnly(rest))?,
+            ChatMessageKind::Assistant => read_assistant_message(MapOnly(rest))?,
+            ChatMessageKind::Tool => read_tool_message(rest)?,
+            ChatMessageKind::Function => read_function_message(rest)?,
+            ChatMessageKind::Developer => read_developer_message(MapOnly(rest))?,
+            ChatMessageKind::Root => read_root_message(rest)?,
+        };
+        out.push(msg, fit);
+        Ok(())
+    }
+}
+
+const _: fn(&ChatMessage) = |msg| match msg {
+    ChatMessage::System {
+        content: _,
+        name: _,
+        ext: KimiSystemExt { tools: _ },
+    }
+    | ChatMessage::User {
+        content: _,
+        name: _,
+        ext: KimiUserExt { tools: _ },
+    }
+    | ChatMessage::Assistant {
+        content: _,
+        refusal: _,
+        name: _,
+        audio: _,
+        tool_calls: _,
+        function_call: _,
+        reasoning: AssistantReasoning { text: _ },
+        ext: KimiAssistantExt { tools: _ },
+    }
+    | ChatMessage::Tool {
+        content: _,
+        tool_call_id: _,
+    }
+    | ChatMessage::Function {
+        content: _,
+        name: _,
+    }
+    | ChatMessage::Developer {
+        content: _,
+        name: _,
+        ext: KimiDeveloperExt { tools: _ },
+    }
+    | ChatMessage::Root {
+        content: _,
+        name: _,
+        current_date: _,
+        current_location: _,
+    } => {}
+};
+
+enum ContentNameToolsField {
+    Content,
+    Name,
+    Tools,
+    Other,
+}
+
+// Parameterized by `A` so `kind_read::hand_key` and `Rest::next_key_seed` each
+// get a single-caller monomorphization per deserializer and inline cleanly.
+struct UserSystemKeySeed<A>(std::marker::PhantomData<fn() -> A>);
+
+impl<'de, A> de::DeserializeSeed<'de> for UserSystemKeySeed<A> {
+    type Value = ContentNameToolsField;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl<'de, A> de::Visitor<'de> for UserSystemKeySeed<A> {
+    type Value = ContentNameToolsField;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(match value {
+            "content" => ContentNameToolsField::Content,
+            "name" => ContentNameToolsField::Name,
+            "tools" => ContentNameToolsField::Tools,
+            _ => ContentNameToolsField::Other,
+        })
+    }
+}
+
+enum ColdMessageTools {
+    None,
+    User(Option<Value>),
+    System(Option<DeclaredTools>),
+}
+
+#[cold]
+#[inline(never)]
+fn read_cold_user_or_system_tools<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    seen: &mut u8,
+    is_user: bool,
+    tools: &mut ColdMessageTools,
+) -> Result<(), A::Error> {
+    if *seen & 2 != 0 {
+        return Err(de::Error::duplicate_field("tools"));
+    }
+    *seen |= 2;
+    *tools = if is_user {
+        ColdMessageTools::User(map.next_value()?)
+    } else {
+        ColdMessageTools::System(map.next_value()?)
+    };
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn skip_unknown_message_field<'de, A: de::MapAccess<'de>>(map: &mut A) -> Result<(), A::Error> {
+    map.next_value::<de::IgnoredAny>()?;
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn build_message_with_cold_tools(
+    content: MessageContent,
+    name: Option<String>,
+    tools: ColdMessageTools,
+) -> ChatMessage {
+    match tools {
+        ColdMessageTools::User(tools) => ChatMessage::User {
+            content,
+            name,
+            ext: KimiUserExt { tools },
+        },
+        ColdMessageTools::System(tools) => ChatMessage::System {
+            content,
+            name,
+            ext: KimiSystemExt { tools },
+        },
+        ColdMessageTools::None => ChatMessage::System {
+            content,
+            name,
+            ext: KimiSystemExt { tools: None },
+        },
+    }
+}
+
+#[inline(never)]
+fn read_user_or_system_message<'de, D: Deserializer<'de>>(
+    rest: D,
+    is_user: bool,
+) -> Result<ChatMessage, D::Error> {
+    struct UserSystemVisitor(bool);
+
+    impl<'de> de::Visitor<'de> for UserSystemVisitor {
+        type Value = ChatMessage;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(if self.0 {
+                "a user chat message"
+            } else {
+                "a system chat message"
+            })
+        }
+
+        #[inline(always)]
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let is_user = self.0;
+            let mut seen: u8 = 0;
+            let mut content: Option<MessageContent> = None;
+            let mut name: Option<String> = None;
+            let mut tools = ColdMessageTools::None;
+
+            while let Some(key) =
+                map.next_key_seed(UserSystemKeySeed::<A>(std::marker::PhantomData))?
+            {
+                match key {
+                    ContentNameToolsField::Content => {
+                        if content.is_some() {
+                            return Err(de::Error::duplicate_field("content"));
+                        }
+                        content = Some(map.next_value()?);
+                    }
+                    ContentNameToolsField::Name => {
+                        if seen & 1 != 0 {
+                            return Err(de::Error::duplicate_field("name"));
+                        }
+                        seen |= 1;
+                        name = map.next_value()?;
+                    }
+                    ContentNameToolsField::Tools => {
+                        read_cold_user_or_system_tools(&mut map, &mut seen, is_user, &mut tools)?;
+                    }
+                    ContentNameToolsField::Other => {
+                        skip_unknown_message_field(&mut map)?;
+                    }
+                }
+            }
+
+            let content = if is_user {
+                content.ok_or_else(|| de::Error::missing_field("content"))?
+            } else {
+                content.unwrap_or_default()
+            };
+            if !matches!(tools, ColdMessageTools::None) {
+                return Ok(build_message_with_cold_tools(content, name, tools));
+            }
+            Ok(if is_user {
+                ChatMessage::User {
+                    content,
+                    name,
+                    ext: KimiUserExt { tools: None },
+                }
+            } else {
+                ChatMessage::System {
+                    content,
+                    name,
+                    ext: KimiSystemExt { tools: None },
+                }
+            })
+        }
+    }
+
+    rest.deserialize_map(UserSystemVisitor(is_user))
+}
+
+#[inline(always)]
 fn read_system_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
-    #[derive(Deserialize)]
-    struct SystemFields {
-        #[serde(default)]
-        content: MessageContent,
-        name: Option<String>,
-        tools: Option<DeclaredTools>,
-    }
-    let fields = SystemFields::deserialize(rest)?;
-    Ok(ChatMessage::System {
-        content: fields.content,
-        name: fields.name,
-        ext: KimiSystemExt {
-            tools: fields.tools,
-        },
-    })
+    read_user_or_system_message(rest, false)
 }
 
-#[inline]
+#[inline(always)]
 fn read_user_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
-    #[derive(Deserialize)]
-    struct UserFields {
-        content: MessageContent,
-        name: Option<String>,
-        tools: Option<Value>,
-    }
-    let fields = UserFields::deserialize(rest)?;
-    Ok(ChatMessage::User {
-        content: fields.content,
-        name: fields.name,
-        ext: KimiUserExt {
-            tools: fields.tools,
-        },
-    })
+    read_user_or_system_message(rest, true)
 }
 
+#[inline(never)]
 fn read_assistant_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
     #[derive(Deserialize)]
     #[serde(field_identifier, rename_all = "snake_case")]
@@ -354,7 +626,37 @@ fn read_assistant_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMess
     rest.deserialize_map(AssistantVisitor)
 }
 
-#[inline]
+#[inline(never)]
+fn read_tool_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    struct ToolFields {
+        content: MessageContent,
+        tool_call_id: String,
+    }
+    let fields = ToolFields::deserialize(rest)?;
+    Ok(ChatMessage::Tool {
+        content: fields.content,
+        tool_call_id: fields.tool_call_id,
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn read_function_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    struct FunctionFields {
+        content: Option<String>,
+        name: String,
+    }
+    let fields = FunctionFields::deserialize(rest)?;
+    Ok(ChatMessage::Function {
+        content: fields.content,
+        name: fields.name,
+    })
+}
+
+#[cold]
+#[inline(never)]
 fn read_developer_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
     #[derive(Deserialize)]
     struct DeveloperFields {
@@ -369,6 +671,27 @@ fn read_developer_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMess
         ext: KimiDeveloperExt {
             tools: fields.tools,
         },
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn read_root_message<'de, D: Deserializer<'de>>(rest: D) -> Result<ChatMessage, D::Error> {
+    #[derive(Deserialize)]
+    struct RootFields {
+        content: MessageContent,
+        name: Option<String>,
+        #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
+        current_date: Option<String>,
+        #[serde(default, deserialize_with = "crate::chat::deserialize_text_or_none")]
+        current_location: Option<String>,
+    }
+    let fields = RootFields::deserialize(rest)?;
+    Ok(ChatMessage::Root {
+        content: fields.content,
+        name: fields.name,
+        current_date: fields.current_date,
+        current_location: fields.current_location,
     })
 }
 

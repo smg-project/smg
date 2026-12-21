@@ -288,69 +288,61 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> DeserializeSee
     }
 }
 
-/// Stashes a non-kind first key with a temporary `Held::Null` placeholder;
-/// `collect_before` replaces that slot with the key's real value before reading
-/// the next key.
-#[cold]
-#[inline(never)]
-fn push_first_before<'de>(slot: &mut Option<Before<'de>>, key: Cow<'de, str>) {
-    slot.get_or_insert_with(Vec::new).push((key, Held::Null));
-}
-
-#[cold]
-#[inline(never)]
-fn collect_before<'a, 'de, A: MapAccess<'de>, T: ByKind>(
-    has_first: bool,
-    before_slot: &'a mut Option<Before<'de>>,
-    map: &mut A,
-) -> Result<&'a mut [(Cow<'de, str>, Held<'de>)], A::Error> {
-    if !has_first {
-        return Err(de::Error::missing_field(T::KEY));
-    }
-    let before = before_slot.get_or_insert_with(Vec::new);
-    if let Some(hint) = map.size_hint() {
-        let want = cautious_capacity::<(Cow<'de, str>, Held<'de>)>(Some(hint.max(1)));
-        if before.capacity() < want {
-            before.reserve_exact(want.saturating_sub(before.len()));
-        }
-    }
-    // `FirstKey` kept the first key with a temporary `Held::Null` placeholder;
-    // its real value is read here before advancing to the next key.
-    if let Some((_, slot)) = before.last_mut() {
-        *slot = map.next_value_seed(Hold)?;
-    }
-    loop {
-        match map.next_key_seed(KEY)? {
-            None => return Err(de::Error::missing_field(T::KEY)),
-            Some(key) if key == T::KEY => return Ok(before.as_mut_slice()),
-            Some(key) => before.push((key, map.next_value_seed(Hold)?)),
-        }
+fn reserve_spill<'de>(buf: &mut Before<'de>, hint: Option<usize>) {
+    let want = cautious_capacity::<(Cow<'de, str>, Held<'de>)>(hint.map(|h| h.saturating_add(3)));
+    if buf.capacity() < want {
+        buf.reserve_exact(want.saturating_sub(buf.len()));
     }
 }
 
 #[cold]
 #[inline(never)]
 fn visit_late_tag_map<'de, T: ByKind, P: Pass<'de>, S: Sink<T>, A: MapAccess<'de>>(
-    has_first: bool,
+    first: Cow<'de, str>,
     before_slot: &mut Option<Before<'de>>,
     items: &mut S,
     mut map: A,
 ) -> Result<(), A::Error> {
     let out = (|| {
-        let before = collect_before::<A, T>(has_first, before_slot, &mut map)?;
-        let kind = map.next_value_seed(TagSeed::<T::Kind>(PhantomData))?;
-        T::push_of_kind(
-            kind,
-            MapAccessDeserializer::new(Rest::<_, T, P> {
-                before,
-                at: 0,
-                held: false,
-                of: PhantomData,
-                map,
-            }),
-            items,
-            P::FIT,
-        )
+        let mut slots: [(Cow<'de, str>, Held<'de>); 3] =
+            std::array::from_fn(|_| (Cow::Borrowed(""), Held::Null));
+        let (mut key, mut n) = (Some(first), 0usize);
+        while let Some(k) = key {
+            if k == T::KEY {
+                let before = if n > 3 {
+                    before_slot.as_deref_mut().unwrap_or(&mut [])
+                } else {
+                    &mut slots[..n]
+                };
+                let kind = map.next_value_seed(TagSeed::<T::Kind>(PhantomData))?;
+                return T::push_of_kind(
+                    kind,
+                    MapAccessDeserializer::new(Rest::<_, T, P> {
+                        before,
+                        at: 0,
+                        held: false,
+                        of: PhantomData,
+                        map,
+                    }),
+                    items,
+                    P::FIT,
+                );
+            }
+            let entry = (k, map.next_value_seed(Hold)?);
+            if n < 3 {
+                slots[n] = entry;
+            } else {
+                let buf = before_slot.get_or_insert_with(Vec::new);
+                if n == 3 {
+                    reserve_spill(buf, map.size_hint());
+                    buf.extend(slots.iter_mut().map(std::mem::take));
+                }
+                buf.push(entry);
+            }
+            n += 1;
+            key = map.next_key_seed(KEY)?;
+        }
+        Err(de::Error::missing_field(T::KEY))
     })();
     if before_slot
         .as_ref()
@@ -395,19 +387,25 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> Visitor<'de>
 
     #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut first_key: Option<Cow<'de, str>> = None;
         let first = if matches!(T::KEY.as_bytes(), b"role") {
             map.next_key_seed(FirstKey::<true> {
                 key: T::KEY,
-                before: self.before,
+                first: &mut first_key,
             })?
         } else {
             map.next_key_seed(FirstKey::<false> {
                 key: T::KEY,
-                before: self.before,
+                first: &mut first_key,
             })?
         };
         if first != Some(true) {
-            return visit_late_tag_map::<T, P, S, A>(first.is_some(), self.before, self.items, map);
+            return match first_key {
+                Some(first_key) => {
+                    visit_late_tag_map::<T, P, S, A>(first_key, self.before, self.items, map)
+                }
+                None => Err(de::Error::missing_field(T::KEY)),
+            };
         }
         let kind = map.next_value_seed(PhantomData::<T::Kind>)?;
         T::push_of_kind(
@@ -420,10 +418,10 @@ impl<'de, T: ByKind + Deserialize<'de>, P: Pass<'de>, S: Sink<T>> Visitor<'de>
 }
 
 /// Checks whether an item's first key is `key` without returning a `Cow` on
-/// the common kind-first path; any other key is stashed in `before`.
+/// the common kind-first path; any other key is stashed on the stack.
 struct FirstKey<'a, 'de, const ROLE: bool> {
     key: &'static str,
-    before: &'a mut Option<Before<'de>>,
+    first: &'a mut Option<Cow<'de, str>>,
 }
 
 impl<'de, const ROLE: bool> DeserializeSeed<'de> for FirstKey<'_, 'de, ROLE> {
@@ -447,7 +445,7 @@ impl<'de, const ROLE: bool> Visitor<'de> for FirstKey<'_, 'de, ROLE> {
         if (ROLE && v == "role") || (!ROLE && v == self.key) {
             Ok(true)
         } else {
-            push_first_before(self.before, Cow::Borrowed(v));
+            *self.first = Some(Cow::Borrowed(v));
             Ok(false)
         }
     }
@@ -457,7 +455,7 @@ impl<'de, const ROLE: bool> Visitor<'de> for FirstKey<'_, 'de, ROLE> {
         if (ROLE && v == "role") || (!ROLE && v == self.key) {
             Ok(true)
         } else {
-            push_first_before(self.before, Cow::Owned(v.to_owned()));
+            *self.first = Some(Cow::Owned(v.to_owned()));
             Ok(false)
         }
     }
@@ -467,7 +465,7 @@ impl<'de, const ROLE: bool> Visitor<'de> for FirstKey<'_, 'de, ROLE> {
         if (ROLE && v == "role") || (!ROLE && v == self.key) {
             Ok(true)
         } else {
-            push_first_before(self.before, Cow::Owned(v));
+            *self.first = Some(Cow::Owned(v));
             Ok(false)
         }
     }
@@ -2713,8 +2711,17 @@ mod tests {
 
         use serde::de::{
             value::{Error as ValError, StrDeserializer},
-            DeserializeSeed, MapAccess,
+            DeserializeSeed, MapAccess, Visitor,
         };
+
+        let mut buf = Vec::new();
+        super::reserve_spill(&mut buf, Some(usize::MAX));
+        let max_cap = super::cautious_capacity::<(Cow<'_, str>, super::Held<'_>)>(Some(usize::MAX));
+        assert_eq!(
+            buf.capacity(),
+            max_cap,
+            "reserve_spill must cap preallocation at cautious_capacity, not want + 1"
+        );
 
         struct OversizedHintMap {
             step: u8,
@@ -2732,8 +2739,11 @@ mod tests {
                 seed: K,
             ) -> Result<Option<K::Value>, Self::Error> {
                 let key = match self.step {
-                    0 => "value",
-                    1 => "kind",
+                    0 => "k0",
+                    1 => "k1",
+                    2 => "k2",
+                    3 => "value",
+                    4 => "kind",
                     _ => return Ok(None),
                 };
                 self.step += 1;
@@ -2745,31 +2755,33 @@ mod tests {
                 seed: V,
             ) -> Result<V::Value, Self::Error> {
                 let value = match self.step {
-                    1 => "ok",
-                    2 => "snake_case",
+                    1..=3 => "ignored",
+                    4 => "ok",
+                    5 => "snake_case",
                     _ => return Err(serde::de::Error::custom("unexpected value step")),
                 };
                 seed.deserialize(StrDeserializer::new(value))
             }
         }
 
+        let mut items: Vec<Wrapped> = Vec::new();
         let mut before = None;
-        let mut map = OversizedHintMap { step: 0 };
-        let first = map
-            .next_key_seed(super::FirstKey::<false> {
-                key: <Wrapped as super::ByKind>::KEY,
-                before: &mut before,
-            })
-            .expect("first key reads");
-        assert_eq!(first, Some(false));
-        let held = super::collect_before::<_, Wrapped>(true, &mut before, &mut map)
-            .expect("collect_before parses");
-        assert_eq!(held.len(), 1);
-        let cap = before.expect("before buffer allocated").capacity();
-        let max_cap = super::cautious_capacity::<(Cow<'_, str>, super::Held<'_>)>(Some(usize::MAX));
+        super::Item::<_, super::Outer, _> {
+            items: &mut items,
+            before: &mut before,
+            of: std::marker::PhantomData,
+        }
+        .visit_map(OversizedHintMap { step: 0 })
+        .expect("map with oversized hint parses");
         assert_eq!(
-            cap, max_cap,
-            "collect_before must cap preallocation at cautious_capacity, not want + 1"
+            items,
+            vec![Wrapped::SnakeCase {
+                value: "ok".to_string()
+            }]
+        );
+        assert!(
+            before.is_none(),
+            "oversized spilled scratch buffer must be released after item"
         );
     }
 

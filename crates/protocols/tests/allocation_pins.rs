@@ -1328,4 +1328,18 @@ fn nested_tag_last_documents_and_tool_results_allocate_linearly() {
         alt_16.saturating_sub(alt_8) <= 2 * alt_8.saturating_sub(alt_4) + 8,
         "alternating tool_result/document buffering must grow linearly (d4={alt_4}, d8={alt_8}, d16={alt_16})"
     );
+
+    let multi_turn_tag_first = Bytes::from_static(
+        br#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":[{"type":"text","text":"t1"}]},{"role":"assistant","content":[{"type":"text","text":"t2"}]},{"role":"user","content":[{"type":"text","text":"t3"}]},{"role":"assistant","content":[{"type":"text","text":"t4"}]}]}"#,
+    );
+    let multi_turn_tag_last = Bytes::from_static(
+        br#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":[{"text":"t1","type":"text"}]},{"role":"assistant","content":[{"text":"t2","type":"text"}]},{"role":"user","content":[{"text":"t3","type":"text"}]},{"role":"assistant","content":[{"text":"t4","type":"text"}]}]}"#,
+    );
+    let first_calls = count_calls(multi_turn_tag_first);
+    let last_calls = count_calls(multi_turn_tag_last);
+    eprintln!("multi-turn short Messages calls: tag_first={first_calls}, tag_last={last_calls}");
+    assert_eq!(
+        last_calls, first_calls,
+        "short type-last Messages blocks must stay in inline slots without heap scratch allocations"
+    );
 }
