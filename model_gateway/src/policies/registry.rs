@@ -1384,6 +1384,16 @@ impl PolicyRegistry {
             || self.get_decode_policy().needs_request_text()
     }
 
+    pub(crate) fn single_needs_prompt_size(&self) -> bool {
+        self.engine().is_some_and(|engine| {
+            engine
+                .spec()
+                .engine()
+                .needs_for_phase(Phase::Single)
+                .prompt_size
+        })
+    }
+
     /// Whether `worker`'s stream carries its KV events into its model's
     /// index: what the policy that places requests on it reads
     /// ([`Self::policy_for_worker`]). Under Grand Central it is what a
@@ -4197,6 +4207,11 @@ mod tests {
                 wants,
                 "single body {order} / {metric} enforce={enforce}"
             );
+            assert_eq!(
+                reg.single_needs_prompt_size(),
+                wants,
+                "single prompt_size {order} / {metric} enforce={enforce}"
+            );
             assert!(
                 !reg.any_policy_needs_request_body(Some(&hinted)),
                 "hinted tokens stay streamed for {order} / {metric} enforce={enforce}"
@@ -4290,6 +4305,7 @@ mod tests {
         ] {
             let reg = install(pair_admitted(admission));
             assert_eq!(reg.pair_needs_request_text(), wants, "pair {name}");
+            assert!(!reg.single_needs_prompt_size(), "pair single {name}");
         }
 
         let mixed = install(json!({
@@ -4310,6 +4326,7 @@ mod tests {
         }));
         assert!(mixed.any_policy_needs_request_text(None));
         assert!(!mixed.pair_needs_request_text());
+        assert!(mixed.single_needs_prompt_size());
 
         let conditional_pair = install(json!({
             "apiVersion": "smg.policy/v1",
@@ -4337,6 +4354,8 @@ mod tests {
             ]
         }));
         assert!(conditional_pair.pair_needs_request_text());
+        assert!(!conditional_pair.single_needs_prompt_size());
+        assert!(!PolicyRegistry::new(PolicyConfig::RoundRobin).single_needs_prompt_size());
     }
 
     #[test]
