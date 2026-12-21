@@ -33,6 +33,7 @@ mod tests;
 use std::{
     fmt,
     future::{poll_fn, Future},
+    io::{self, ErrorKind},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -52,6 +53,10 @@ use rustls::{
     ClientConfig, RootCertStore,
 };
 use smg_worker::worker::{EngineDial, GrpcPolicyRefusal, GrpcSendPolicy};
+use tokio::{
+    sync::watch,
+    time::{timeout_at, Instant},
+};
 use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
@@ -78,8 +83,8 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const USER_AGENT_VALUE: &str = concat!("smg-grpc-client/", env!("CARGO_PKG_VERSION"));
 
-/// A dead connection is re-dialled under the next call, one dial at a time; callers that find it
-/// dead meanwhile share that dial's connection or failure.
+/// A dead connection is re-dialled by a single-flight dial task that outlives a cancelled caller;
+/// concurrent callers share that dial's connection or failure.
 #[derive(Clone)]
 pub struct Channel {
     shared: Arc<Shared>,
@@ -100,8 +105,8 @@ impl Service<Request<tonic::body::Body>> for Channel {
     type Error = BoxError;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
-    /// Always ready because tonic's generated clients report a readiness error as `Unknown` without
-    /// its source; a dead connection is re-dialled under the call.
+    /// Always ready because tonic's generated clients report readiness errors as `Unknown` without
+    /// source; a dead connection is re-dialled by a single-flight task that outlives dropped calls.
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
@@ -388,6 +393,23 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
     }
 }
 
+/// Grace beyond `connect_timeout` so a live dial delivers its own error before waiters evict it.
+const DIAL_SLOT_GRACE: Duration = Duration::from_millis(50);
+
+type DialOutcome = Result<Connection, (ErrorKind, DialFailure)>;
+
+struct DialSlot {
+    id: u64,
+    deadline: Instant,
+    rx: watch::Receiver<Option<DialOutcome>>,
+    task: tokio::task::JoinHandle<()>,
+    runtime: tokio::runtime::Id,
+}
+
+fn unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(crate) struct Shared {
     /// The `http://` or `https://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -402,13 +424,23 @@ pub(crate) struct Shared {
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
-    /// Held for the length of a dial; the guard carries the failure the last dial ended in (`None`
-    /// after a connection), for callers queued behind it.
-    dial: tokio::sync::Mutex<Option<DialFailure>>,
-    /// Dials finished so far: a caller reads it before queuing for the
-    /// lock and knows, once it holds the lock, whether a dial ended while
-    /// it waited.
+    /// Sync slot for the single-flight dial task; never held across `.await`, so a parked
+    /// runtime cannot block callers on another runtime.
+    dial: Mutex<Option<Arc<DialSlot>>>,
+    /// Dial slot ids, incremented on each spawn. A finishing dial task publishes to `live` only
+    /// while the `dial` slot still holds its id, so an evicted or replaced dial never overwrites
+    /// `live`.
     dials: AtomicU64,
+    #[cfg(test)]
+    dial_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(slot) = unpoison(&self.dial).take() {
+            slot.task.abort();
+        }
+    }
 }
 
 impl Channel {
@@ -546,70 +578,116 @@ impl Shared {
             connect_timeout,
             tls,
             live: Mutex::new(None),
-            dial: tokio::sync::Mutex::new(None),
+            dial: Mutex::default(),
             dials: AtomicU64::new(0),
+            #[cfg(test)]
+            dial_gate: Arc::default(),
         }))
     }
 
     fn live(&self) -> Option<Connection> {
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        unpoison(&self.live).clone()
     }
 
     /// The shared connection, ready to take a stream: the live one once it
     /// has room for a stream (h2 queues the call behind the peer's
-    /// concurrency limit here, no error), else the one a dial under the
-    /// call gives.
-    async fn ready(&self) -> Result<Connection, BoxError> {
+    /// concurrency limit here, no error), else the one the single-flight dial
+    /// task gives; that task outlives a caller that gives up.
+    async fn ready(self: &Arc<Self>) -> Result<Connection, BoxError> {
         if let Some(mut live) = self.live() {
             if poll_fn(|cx| live.requests.poll_ready(cx)).await.is_ok() {
                 return Ok(live);
             }
         }
         let mut connection = self.connected().await?;
-        poll_fn(|cx| connection.requests.poll_ready(cx))
-            .await
-            .map_err(|e| connection.end.failure(e))?;
+        while let Err(e) = poll_fn(|cx| connection.requests.poll_ready(cx)).await {
+            match self.live() {
+                Some(newer) if !Arc::ptr_eq(&newer.end, &connection.end) => connection = newer,
+                _ => return Err(connection.end.failure(e)),
+            }
+        }
         Ok(connection)
     }
 
-    async fn connected(&self) -> Result<Connection, BoxError> {
-        let dials_before = self.dials.load(Ordering::Acquire);
-        let mut last_dial = self.dial.lock().await;
-        if let Some(mut live) = self.live() {
-            // Alive unless h2 says the connection is gone: a connection at
-            // the peer's concurrency limit is alive and queues the call.
-            let mut probe = Context::from_waker(Waker::noop());
-            if !matches!(live.requests.poll_ready(&mut probe), Poll::Ready(Err(_))) {
-                return Ok(live);
+    async fn connected(self: &Arc<Self>) -> Result<Connection, BoxError> {
+        let mut retried = false;
+        let rt = tokio::runtime::Handle::current().id();
+        loop {
+            let slot = {
+                let mut st = unpoison(&self.dial);
+                if let Some(live) = self.live_ready() {
+                    return Ok(live);
+                }
+                let gone =
+                    |c: &mut Arc<DialSlot>| c.task.is_finished() || Instant::now() >= c.deadline;
+                if let Some(old) = st.take_if(gone) {
+                    old.task.abort();
+                }
+                Arc::clone(st.get_or_insert_with(|| Arc::new(self.spawn_dial(rt))))
+            };
+            let mut rx = slot.rx.clone();
+            let _ = timeout_at(slot.deadline, rx.wait_for(Option::is_some)).await;
+            if let Some(res) = rx.borrow().clone().or_else(|| self.live_ready().map(Ok)) {
+                return res.map_err(|(k, f)| ConnectError(io::Error::new(k, f).into()).into());
+            }
+            let mut st = unpoison(&self.dial);
+            if let Some(old) = st.take_if(|c| c.id == slot.id) {
+                old.task.abort();
+            }
+            if (Instant::now() >= slot.deadline && slot.runtime == rt)
+                || std::mem::replace(&mut retried, true)
+            {
+                let err = DialFailure::timed_out(&peer_of(&self.origin), self.connect_timeout);
+                return Err(ConnectError(err.into()).into());
             }
         }
-        // A dial that failed while this caller waited for the lock is its answer too, so queued
-        // callers pay one connect timeout between them.
-        let dialled_meanwhile = self.dials.load(Ordering::Acquire) != dials_before;
-        if let (true, Some(failure)) = (dialled_meanwhile, last_dial.as_ref()) {
-            return Err(ConnectError(std::io::Error::other(failure.clone()).into()).into());
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "bounded dial; aborted on drop")]
+    fn spawn_dial(self: &Arc<Self>, runtime: tokio::runtime::Id) -> DialSlot {
+        let id = self.dials.fetch_add(1, Ordering::AcqRel) + 1;
+        let dl = crate::RequestDeadline::after(self.connect_timeout);
+        let deadline = dl.at() + self.connect_timeout.min(DIAL_SLOT_GRACE);
+        let (tx, rx) = watch::channel(None);
+        let weak = Arc::downgrade(self);
+        let origin = self.origin.clone();
+        let tls = self.tls.clone();
+        #[cfg(test)]
+        let gate = Arc::clone(&self.dial_gate);
+        let task = tokio::spawn(async move {
+            #[cfg(test)]
+            drop(gate.lock().await);
+            let res = connection::connect(&origin, dl, tls.as_ref()).await;
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let mut st = unpoison(&shared.dial);
+            if st.take_if(|c| c.id == id).is_some() {
+                if let Ok(conn) = &res {
+                    if unpoison(&shared.live).replace(conn.clone()).is_some() {
+                        info!("re-dialled {} after its connection ended", peer_of(&origin));
+                    }
+                }
+                let _ = tx.send(Some(res.map_err(|e| {
+                    let kind = e.downcast_ref().map_or(ErrorKind::Other, io::Error::kind);
+                    (kind, DialFailure::replay_of(&*e))
+                })));
+            }
+        });
+        DialSlot {
+            id,
+            deadline,
+            rx,
+            task,
+            runtime,
         }
-        let dialled = self.dial().await;
-        *last_dial = dialled
-            .as_ref()
-            .err()
-            .map(|error| DialFailure::replay_of(error.as_ref()));
-        self.dials.fetch_add(1, Ordering::Release);
-        Ok(dialled.map_err(ConnectError)?)
     }
 
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(&self) -> Result<Connection, BoxError> {
-        let connection =
-            connection::connect(&self.origin, self.connect_timeout, self.tls.as_ref()).await?;
-        let previous = self
-            .live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(connection.clone());
+        let dl = crate::RequestDeadline::after(self.connect_timeout);
+        let connection = connection::connect(&self.origin, dl, self.tls.as_ref()).await?;
+        let previous = unpoison(&self.live).replace(connection.clone());
         if previous.is_some() {
             info!(
                 "re-dialled {} after its connection ended",
@@ -617,6 +695,12 @@ impl Shared {
             );
         }
         Ok(connection)
+    }
+
+    fn live_ready(&self) -> Option<Connection> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut conn = self.live()?;
+        (!matches!(conn.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))).then_some(conn)
     }
 }
 

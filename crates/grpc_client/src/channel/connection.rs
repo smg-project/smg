@@ -36,6 +36,7 @@ use tracing::{debug, info, warn};
 use super::{keep_alive_timeout_status, BoxError};
 
 pub(super) const ALPN_H2: &[u8] = b"h2";
+#[derive(Clone)]
 pub(super) struct TlsDial(pub(super) TlsConnector, pub(super) ServerName<'static>);
 
 /// HTTP/2 keepalive: a ping every 30 seconds, answered within 10. The
@@ -167,7 +168,7 @@ impl DialFailure {
         )
     }
 
-    fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
+    pub(super) fn timed_out(peer: &dyn fmt::Display, within: Duration) -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
             Self {
@@ -219,11 +220,11 @@ impl fmt::Display for DialFailure {
 
 impl std::error::Error for DialFailure {}
 
-/// A connection to `origin`, dialled under `connect_timeout`: the TCP
+/// A connection to `origin`, dialled under `dial_deadline`: the TCP
 /// connect, the handshake, the connection's task started.
 pub(super) async fn connect(
     origin: &Uri,
-    connect_timeout: Duration,
+    dial_deadline: crate::RequestDeadline,
     tls: Option<&TlsDial>,
 ) -> Result<Connection, BoxError> {
     // `Uri::host()` keeps an IPv6 literal's brackets ("[::1]"); the resolver
@@ -236,7 +237,10 @@ pub(super) async fn connect(
         .trim_end_matches(']');
     let port = super::port_of(origin);
     let peer = super::peer_of(origin);
-    let deadline = crate::RequestDeadline::after(connect_timeout).at();
+    let (deadline, connect_timeout) = (dial_deadline.at(), dial_deadline.timeout());
+    if Instant::now() >= deadline {
+        return Err(DialFailure::timed_out(&peer, connect_timeout).into());
+    }
     let socket = timeout_at(deadline, connect_tcp(host, port, connect_timeout))
         .await
         .map_err(|_| DialFailure::timed_out(&peer, connect_timeout))??;
