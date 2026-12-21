@@ -1991,3 +1991,101 @@ fn a_run_refuses_an_explicit_growth_rule_with_unknown_cell_or_out_of_range_size(
         assert!(!out.exists());
     }
 }
+
+#[test]
+fn a_run_refuses_an_explicit_growth_rule_whose_sizes_or_metric_are_not_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [cell("plain", "", ""), cell("admitted", "", "")].concat();
+    let program = stand_in("1.0000");
+    let make_side = |name: &'static str, folder: &Path| {
+        fs::create_dir_all(folder).unwrap();
+        let head = "sizes = [8, 64, 512]\ncounts = [100, 300]\n\
+                    [program.engine]\npackage = \"p\"\nbench = \"b\"\ncounted = \"decisions\"\n\
+                    allocations = \"allocations_per_decision\"\nnanos = \"ns_per_decision\"\n";
+        fs::write(folder.join("cells.toml"), format!("{head}{table_cells}")).unwrap();
+        fs::write(folder.join("engine"), &program).unwrap();
+        fs::set_permissions(folder.join("engine"), Permissions::from_mode(0o755)).unwrap();
+        Side::open(name, folder).unwrap()
+    };
+    let base = make_side("base", &dir.path().join("base"));
+    let head = make_side("pr", &dir.path().join("head"));
+
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let no_counts = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("must not measure") };
+
+    let rule_16 = dir.path().join("rule-16.toml");
+    fs::write(
+        &rule_16,
+        "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 16\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let loaded_16 = Growth::load_for_run(Some(&rule_16), &head.table).unwrap();
+    let out_16 = dir.path().join("out-16");
+    let asked_16 = Settings {
+        repeats: 1,
+        counters: Some(Counter::Valgrind),
+        ..settings(&out_16, base.clone(), head.clone())
+    };
+    let err_16 = format!(
+        "{:#}",
+        run_cells_with(&asked_16, &gates, &bars, &loaded_16, &no_counts).unwrap_err()
+    );
+    assert!(
+        err_16.contains("plain") && err_16.contains("16") && err_16.contains("[8, 64, 512]"),
+        "{err_16}"
+    );
+    assert!(!out_16.exists());
+
+    let rule_8 = dir.path().join("rule-8.toml");
+    fs::write(
+        &rule_8,
+        "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 8\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let loaded_8 = Growth::load_for_run(Some(&rule_8), &head.table).unwrap();
+    let out_subset = dir.path().join("out-subset");
+    let asked_subset = Settings {
+        sizes: vec![64, 512],
+        repeats: 1,
+        counters: Some(Counter::Valgrind),
+        ..settings(&out_subset, base.clone(), head.clone())
+    };
+    let err_subset = format!(
+        "{:#}",
+        run_cells_with(&asked_subset, &gates, &bars, &loaded_8, &no_counts).unwrap_err()
+    );
+    assert!(
+        err_subset.contains("plain")
+            && err_subset.contains("8")
+            && err_subset.contains("[64, 512]"),
+        "{err_subset}"
+    );
+    assert!(!out_subset.exists());
+
+    let out_counter = dir.path().join("out-counter");
+    let asked_counter = Settings {
+        repeats: 1,
+        counters: Some(Counter::Perf),
+        ..settings(&out_counter, base, head)
+    };
+    let err_counter = format!(
+        "{:#}",
+        run_cells_with(&asked_counter, &gates, &bars, &loaded_8, &no_counts).unwrap_err()
+    );
+    assert!(
+        err_counter.contains("valgrind_instructions_per_decision")
+            && err_counter.contains("user_instructions_per_decision"),
+        "{err_counter}"
+    );
+    assert!(!out_counter.exists());
+
+    // Filtering `--cells admitted` leaves the rule for `plain` out of this run.
+    assert!(loaded_16
+        .check_run(
+            &["admitted"],
+            &[8, 64, 512],
+            Some(Counter::Valgrind.metric())
+        )
+        .is_ok());
+}

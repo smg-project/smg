@@ -1256,7 +1256,16 @@ fn growth_rule_512_over_8_fails_report_even_when_512_over_64_is_within() {
         out.scaling
     );
     assert!(
-        out.scaling.contains("| plain | valgrind_instructions_per_decision | 512/8 | flat | 2,300.0 | 2,400.0 | 1.0435 | - | <= 1.02 | FAIL over |"),
+        out.scaling.contains(
+            "| cell | sizes | kind | instructions at from | instructions at to | ratio | spread | bound | verdict |"
+        ),
+        "{}",
+        out.scaling
+    );
+    assert!(
+        out.scaling.contains(
+            "| plain | 512/8 | flat | 2,300.0 | 2,400.0 | 1.0435 | - | <= 1.02 | FAIL over |"
+        ),
         "{}",
         out.scaling
     );
@@ -1284,5 +1293,132 @@ fn growth_rule_512_over_8_fails_report_even_when_512_over_64_is_within() {
     assert!(
         err.contains("growth") && err.contains("unknown-cell"),
         "{err}"
+    );
+}
+
+#[test]
+fn report_diagnoses_missing_explicit_growth_pairs_and_distinguishes_filtered_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let explicit_16 = dir.path().join("explicit-16.toml");
+    fs::write(
+        &explicit_16,
+        "[[growth]]\ncell = \"plain\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 16\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+    let other_cell = dir.path().join("other-cell.toml");
+    fs::write(
+        &other_cell,
+        "[[growth]]\ncell = \"admitted\"\nmetric = \"valgrind_instructions_per_decision\"\nfrom = 16\nto = 512\nunder = 1.02\n",
+    )
+    .unwrap();
+
+    let valgrind_8_64_512 = results(
+        &[],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[2_300.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_310.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let missing = pages(
+        &valgrind_8_64_512,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&explicit_16),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(missing.code, 1, "{}", missing.scaling);
+    assert!(
+        missing.scaling.contains("### Growth gate: FAIL"),
+        "{}",
+        missing.scaling
+    );
+    assert!(
+        missing.scaling.contains("Not judged:")
+            && missing.scaling.contains("not run at 16 workers"),
+        "{}",
+        missing.scaling
+    );
+    assert!(
+        missing.failures.contains("`plain` (512/16, valgrind_instructions_per_decision): not judged (not run at 16 workers)"),
+        "{}",
+        missing.failures
+    );
+
+    let filtered = pages(
+        &valgrind_8_64_512,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        Some(&other_cell),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(filtered.code, 0, "{}", filtered.failures);
+
+    let perf_only = results(
+        &[],
+        &[
+            ("plain/8/user_instructions_per_decision", &[2_300.0]),
+            ("plain/64/user_instructions_per_decision", &[2_310.0]),
+            ("plain/512/user_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let perf_out = pages(
+        &perf_only,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(perf_out.code, 0, "{}", perf_out.failures);
+    assert!(
+        perf_out.scaling.contains("Not judged:")
+            && perf_out
+                .scaling
+                .contains("`plain` (512/8, valgrind_instructions_per_decision):"),
+        "{}",
+        perf_out.scaling
+    );
+
+    let broken_valgrind = results(
+        &[],
+        &[
+            ("plain/8/valgrind_instructions_per_decision", &[0.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[2_310.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[2_320.0]),
+        ],
+    );
+    let broken_out = pages(
+        &broken_valgrind,
+        &["plain"],
+        &[],
+        None,
+        Some(&no_bars),
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(broken_out.code, 1, "{}", broken_out.scaling);
+    assert!(
+        broken_out.scaling.contains("### Growth gate: FAIL"),
+        "{}",
+        broken_out.scaling
+    );
+    assert!(
+        broken_out
+            .failures
+            .contains("`plain` (512/8, valgrind_instructions_per_decision):"),
+        "{}",
+        broken_out.failures
     );
 }

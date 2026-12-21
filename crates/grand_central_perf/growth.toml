@@ -6,7 +6,8 @@
 # A cell fails only where no repeat of the head is within its bound. Every cell not
 # listed under `full_pass` is judged as flat. A `[[bound]]` entry replaces its cell's
 # 512/64 bound of that kind (`per_candidate_under` for a `full_pass` cell, else
-# `flat_under`), `[[growth]]` adds explicit `(cell, metric, from, to, under)` ratio gates,
+# `flat_under`), `[[growth]]` adds explicit `(cell, metric, from, to, under)` ratio gates
+# (replacing the default 512/64 row for that metric when `from = 64` and `to = 512`),
 # and known scaling offenders stand under `[[allow]]` with their tracking issue.
 
 flat_under = 1.02

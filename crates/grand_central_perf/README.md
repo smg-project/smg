@@ -290,7 +290,7 @@ An id regresses only where its change is worse than its threshold and every repe
 A change for the worse beyond the threshold whose repeats overlap is suspect, never a failure.
 A gated id that the base has and the head has not is missing, and fails.
 
-**The growth gate** ([`growth.toml`](growth.toml)) judges each cell's 512-worker instructions against 64 workers, plus explicit `[[growth]]` `(cell, metric, from, to, under)` bounds such as 512/8 on flat cells.
+**The growth gate** ([`growth.toml`](growth.toml)) judges each cell's 512-worker instructions against 64 workers, plus explicit `[[growth]]` `(cell, metric, from, to, under)` bounds such as 512/8 on flat cells (a `64 -> 512` `[[growth]]` entry replaces the cell's default 512/64 row for that metric).
 Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, a `[[bound]]` entry replaces its cell's 512/64 bound of that kind (`per_candidate_under` for a `full_pass` cell, else `flat_under`), and known scaling offenders stand under issue-tagged allowances.
 A cell fails only where no repeat of the head is within its bound.
 

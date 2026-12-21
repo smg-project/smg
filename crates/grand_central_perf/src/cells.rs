@@ -838,6 +838,7 @@ fn run_cells_with(
         );
     }
     let ran: Vec<&str> = cells.iter().map(|cell| cell.name.as_str()).collect();
+    growth.check_run(&ran, &sizes, settings.counters.map(Counter::metric))?;
     let short = bar_counted_short(bars, &ran, settings.counted_repeats, settings.repeats);
     if let Some(bar) = short {
         bail!(
