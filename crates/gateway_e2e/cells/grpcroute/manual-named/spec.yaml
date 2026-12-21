@@ -3,6 +3,9 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   by-rule:
     filter: [not-overloaded]
@@ -14,7 +17,6 @@ admissions:
         - { limit: 8, metrics: [{ name: load.queued }] }
 sessions:
   pinned:
-    sticky_header: x-smg-routing-key
     assignment: random
     inflight_cap: 65535
 bindings:

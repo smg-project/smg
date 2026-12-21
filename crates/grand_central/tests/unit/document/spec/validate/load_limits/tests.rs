@@ -3,7 +3,8 @@ use serde_json::{json, Value};
 use super::SECOND_TALLY;
 use crate::{
     document::spec::{
-        AcrossRanks, Admission, AdmissionMode, AppliedSpec, PolicySpec, SignalSpec, SpecError,
+        AcrossRanks, Admission, AdmissionMode, AppliedSpec, KeySourceSpec, PolicySpec,
+        RoutingKeySpec, SignalSpec, SpecError,
     },
     engine::framework::{limits::Answer, ADMISSIONS},
     stages::registry::StageRegistry,
@@ -281,8 +282,12 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
 
     let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
     let mut kept = limiting(single(), requests, 1.0);
-    let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
+    let rule = json!({ "rule_placed": "untold" });
     kept.view.headers = vec!["x-session-id".to_owned()];
+    kept.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+        header: Some("x-session-id".to_owned()),
+        ..KeySourceSpec::default()
+    }]));
     kept.set_rule(
         0,
         Some(serde_json::from_value(rule).expect("a well-formed rule")),
@@ -351,8 +356,12 @@ fn an_admission_of_load_limits_and_rate_limits_is_turned_on_with_both() {
 #[test]
 fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
     let keeps = |mut document: PolicySpec, binding: usize| {
-        let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
+        let rule = json!({ "rule_placed": "untold" });
         document.view.headers = vec!["x-session-id".to_owned()];
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![KeySourceSpec {
+            header: Some("x-session-id".to_owned()),
+            ..KeySourceSpec::default()
+        }]));
         let rule = serde_json::from_value(rule).expect("a well-formed rule");
         document.set_rule(binding, Some(rule));
         document
