@@ -753,12 +753,8 @@ impl Recorded {
         });
         let state = ServicerState::ALL
             .map(|state| registrar.gauge(names::STATE, &[("state", state.label())]));
-        let kv_events_dropped = DropReason::ALL.map(|reason| {
-            registrar.counter(
-                names::KV_EVENTS_DROPPED_TOTAL,
-                &[("reason", reason.as_str())],
-            )
-        });
+        let kv_events_dropped = DropReason::ALL
+            .map(|r| registrar.counter(names::KV_EVENTS_DROPPED_TOTAL, &[("reason", r.as_str())]));
         let start_time = registrar.gauge(names::START_TIME_SECONDS, &[]);
         start_time.set(
             SystemTime::now()

@@ -1500,3 +1500,235 @@ fn wide_token_continuation_after_narrow_child_of_omitted_parent_drops() {
         );
     }
 }
+
+#[test]
+fn cross_tier_host_device_reattachment_syncs_rootedness_with_per_tier_liveness() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let wide_ints =
+        |tokens: &[u64]| Value::Array(tokens.iter().copied().map(Value::from).collect());
+    for layout in [Layout::Map, Layout::Array] {
+        let h = Hash::Signed;
+        let encoded = [
+            batch(
+                1_700_000_000.0,
+                0,
+                vec![
+                    SglangStored::gpu(vec![h(11)], Some(h(10)), &[5, 6, 7, 8]).wire(layout),
+                    SglangStored {
+                        medium: Some("CPU_PINNED"),
+                        ..SglangStored::gpu(vec![h(10), h(11)], None, &[1, 2, 3, 4, 5, 6, 7, 8])
+                    }
+                    .wire(layout),
+                    SglangStored::gpu(vec![h(10)], None, &[1, 2, 3, 4]).wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[9, 10, 11, 12, pad, 14, 15, 16]),
+                        ..SglangStored::gpu(vec![h(12), h(13)], Some(h(11)), &[])
+                    }
+                    .wire(layout),
+                    SglangStored::gpu(vec![h(20), h(21)], None, &[21, 22, 23, 24, 25, 26, 27, 28])
+                        .wire(layout),
+                    SglangStored {
+                        medium: Some("CPU_PINNED"),
+                        ..SglangStored::gpu(vec![h(21)], Some(h(99)), &[25, 26, 27, 28])
+                    }
+                    .wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[29, 30, 31, 32, pad, 34, 35, 36]),
+                        ..SglangStored::gpu(vec![h(22), h(23)], Some(h(21)), &[])
+                    }
+                    .wire(layout),
+                    SglangStored::gpu(vec![h(30), h(31)], None, &[41, 42, 43, 44, 45, 46, 47, 48])
+                        .wire(layout),
+                    SglangStored {
+                        medium: Some("CPU_PINNED"),
+                        ..SglangStored::gpu(vec![h(31)], Some(h(30)), &[45, 46, 47, 48])
+                    }
+                    .wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[49, 50, 51, 52, pad, 54, 55, 56]),
+                        ..SglangStored::gpu(vec![h(32), h(33)], Some(h(31)), &[])
+                    }
+                    .wire(layout),
+                    SglangStored {
+                        medium: Some("CPU_PINNED"),
+                        tokens: wide_ints(&[57, 58, 59, 60, pad, 62, 63, 64]),
+                        ..SglangStored::gpu(vec![h(34), h(35)], Some(h(31)), &[])
+                    }
+                    .wire(layout),
+                    SglangStored::gpu(vec![h(41)], Some(h(40)), &[75, 76, 77, 78]).wire(layout),
+                    SglangStored {
+                        medium: Some("DISK"),
+                        ..SglangStored::gpu(
+                            vec![h(40), h(41)],
+                            None,
+                            &[71, 72, 73, 74, 75, 76, 77, 78],
+                        )
+                    }
+                    .wire(layout),
+                    SglangStored {
+                        tokens: wide_ints(&[79, 80, 81, 82, pad, 84, 85, 86]),
+                        ..SglangStored::gpu(vec![h(42), h(43)], Some(h(41)), &[])
+                    }
+                    .wire(layout),
+                ],
+            ),
+            batch(
+                1_700_000_001.0,
+                0,
+                vec![
+                    sglang_removed(layout, &[h(11)], "GPU"),
+                    SglangStored {
+                        tokens: wide_ints(&[65, 66, 67, 68, pad, 70, 71, 72]),
+                        ..SglangStored::gpu(vec![h(14), h(15)], Some(h(11)), &[])
+                    }
+                    .wire(layout),
+                ],
+            ),
+        ];
+        let mut normalizer = Normalizer::new();
+        let mut event_id = 0;
+        let batches: Vec<KvEventBatch> = encoded
+            .iter()
+            .enumerate()
+            .map(|(seq, bytes)| {
+                let decoded = rmp_serde::from_slice::<TrailingTolerant<WireBatch>>(bytes)
+                    .expect("decodes")
+                    .0;
+                normalizer.normalize_batch(decoded, seq as u64, &mut event_id)
+            })
+            .collect();
+        let dev = Some(KvCacheTier::Device as i32);
+        let host = Some(KvCacheTier::Host as i32);
+        let disk = Some(KvCacheTier::Disk as i32);
+        let forwarded_0: Vec<(Option<i32>, Option<i64>, Vec<i64>)> = batches[0]
+            .events
+            .iter()
+            .map(|event| match &event.data {
+                Some(kv_cache_event::Data::Stored(s)) => (
+                    s.tier,
+                    s.parent_block_hash,
+                    s.blocks.iter().map(|b| b.block_hash).collect(),
+                ),
+                other => panic!("expected stored event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            forwarded_0,
+            vec![
+                (dev, Some(10), vec![11]),
+                (host, None, vec![10, 11]),
+                (dev, None, vec![10]),
+                (dev, Some(11), vec![12]),
+                (dev, None, vec![20, 21]),
+                (host, Some(99), vec![21]),
+                (dev, None, vec![30, 31]),
+                (host, Some(30), vec![31]),
+                (dev, Some(31), vec![32]),
+                (host, Some(31), vec![34]),
+                (dev, Some(40), vec![41]),
+                (disk, None, vec![40, 41]),
+            ],
+            "{}: host/device rootedness sync and tier isolation must match worker semantics",
+            layout.name()
+        );
+        let mut indexer = ReferenceIndexer::new();
+        for event in &batches[0].events {
+            if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
+                if !matches!(
+                    KvCacheTier::try_from(stored.tier.unwrap_or_default()),
+                    Ok(KvCacheTier::Device | KvCacheTier::Host | KvCacheTier::Unspecified)
+                ) {
+                    continue;
+                }
+                let seed =
+                    namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
+                let converted: Vec<StoredBlock> = stored
+                    .blocks
+                    .iter()
+                    .map(|b| StoredBlock {
+                        seq_hash: SequenceHash::from(b.block_hash),
+                        content_hash: content_hash_with_seed(&b.token_ids, seed),
+                    })
+                    .collect();
+                let parent = stored.parent_block_hash.map(SequenceHash::from);
+                if let Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) =
+                    indexer.apply_stored(0, &converted, parent)
+                {
+                    indexer
+                        .apply_stored(0, &converted, None)
+                        .expect("parentless fallback applies");
+                }
+            }
+        }
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 4)
+            ),
+            3,
+            "{}: host reattachment of [10, 11] must authorize wide GPU child 12",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[25, 26, 27, 28, 29, 30, 31, 32], 4)
+            ),
+            1,
+            "{}: unrooted host re-store of 21 must revoke GPU rootedness for wide child 22",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(
+                    &[41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52],
+                    4
+                )
+            ),
+            3,
+            "{}: CPU offload of 31 with GPU parent 30 keeps GPU 31 rooted for wide GPU child 32",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(
+                    &[41, 42, 43, 44, 45, 46, 47, 48, 57, 58, 59, 60],
+                    4
+                )
+            ),
+            3,
+            "{}: CPU offload of 31 with GPU parent 30 marks CPU 31 rooted for wide CPU child 34",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[75, 76, 77, 78, 79, 80, 81, 82], 4)
+            ),
+            1,
+            "{}: untracked DISK store must not mark GPU 41 rooted",
+            layout.name()
+        );
+        assert_eq!(
+            batches[1].events.len(),
+            1,
+            "{}: removing GPU copy of 11 must still drop wide GPU child 14 while CPU copy remains",
+            layout.name()
+        );
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(super::super::DropReason::WideToken),
+            6,
+            "{}: all six wide stores counted under wide_token",
+            layout.name()
+        );
+    }
+}

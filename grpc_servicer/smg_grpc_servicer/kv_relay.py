@@ -149,6 +149,10 @@ _CACHE_LEVEL = {
     common_pb2.KV_CACHE_TIER_DISK: 2,
     common_pb2.KV_CACHE_TIER_EXTERNAL: 3,
 }
+_SIBLING_TIER = {
+    common_pb2.KV_CACHE_TIER_DEVICE: common_pb2.KV_CACHE_TIER_HOST,
+    common_pb2.KV_CACHE_TIER_HOST: common_pb2.KV_CACHE_TIER_DEVICE,
+}
 
 
 class Engine(Enum):
@@ -478,9 +482,10 @@ class _RankState:
 
     def __init__(self) -> None:
         # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
-        # None, physical copies stored and not yet removed). A record lives
+        # None, physical copies stored and not yet removed, whether the last
+        # store's chain reaches a root the gateway indexed). A record lives
         # until its last copy is removed, so a child stored after one copy
-        # went still finds its parent's namespace and digest.
+        # went still finds its parent's namespace, digest and rootedness.
         self.tiers: dict[
             int, dict[int, tuple[tuple[str | None, str | None], bytes | None, int, bool]]
         ] = {}
@@ -605,12 +610,16 @@ class Normalizer:
             seen.add(block_hash)
 
         parent, state = event.parent_block_hash, self.ranks.get(rank)
-        rec = None if parent is None or state is None else state.tiers.get(tier, {}).get(parent)
-        parent_rooted = parent is None or (rec is not None and rec[3])
+        tiers, sibling = (state.tiers if state else {}), _SIBLING_TIER.get(tier)
+        parent_rooted = parent is None or bool((r := tiers.get(tier, {}).get(parent)) and r[3])
+        placed_rooted = parent_rooted or (
+            sibling is not None and bool((r := tiers.get(sibling, {}).get(parent)) and r[3])
+        )
 
-        words = event.bigram_words if event.bigram_words is not None else event.token_ids
+        bw = event.bigram_words
+        words = bw if bw is not None else event.token_ids
         if max(words) >= 2**32:
-            step = 2 if event.bigram_words is not None else 1
+            step = 2 if bw is not None else 1
             keep = next(i // step for i, w in enumerate(words) if w >= 2**32) // width
             if keep == 0 or not parent_rooted:
                 self._drop("wide_token", event_id)
@@ -620,9 +629,7 @@ class Normalizer:
                 event,
                 block_hashes=event.block_hashes[:keep],
                 token_ids=event.token_ids[: keep * width],
-                bigram_words=event.bigram_words[: keep * 2 * width]
-                if event.bigram_words is not None
-                else None,
+                bigram_words=bw[: keep * 2 * width] if bw is not None else None,
             )
 
         lora_name = event.lora_name or None
@@ -641,11 +648,15 @@ class Normalizer:
             record = blocks_state.get(block_hash)
             if record is None:
                 all_seen = False
-                blocks_state[block_hash] = (namespace, None, 1, parent_rooted)
+                blocks_state[block_hash] = (namespace, None, 1, placed_rooted)
             else:
                 # A second physical copy: the digest stays, one more copy counted.
                 copies = min(record[2] + 1, COPIES_CAP)
-                blocks_state[block_hash] = (namespace, record[1], copies, parent_rooted)
+                blocks_state[block_hash] = (namespace, record[1], copies, placed_rooted)
+        if sibling is not None and (other_state := self.ranks[rank].tiers.get(sibling)):
+            for block_hash in event.block_hashes:
+                if (other := other_state.get(block_hash)) is not None:
+                    other_state[block_hash] = (*other[:3], placed_rooted)
         if all_seen:
             self.counts.duplicate_stores += 1
         if event.bigrams:

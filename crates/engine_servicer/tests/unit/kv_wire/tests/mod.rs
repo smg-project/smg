@@ -1584,3 +1584,176 @@ fn provisional_window_only_copies_do_not_authorize_main_wide_continuations() {
     assert!(groupless_batches[1].events.is_empty());
     assert_eq!(groupless_norm.counts().dropped(DropReason::WideToken), 1);
 }
+
+#[test]
+fn rejected_main_stores_preserve_window_provisional_parents_and_namespaces() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let wide_window = |hashes: &[i64], parent: Option<i64>, tokens: Value| {
+        with(window(hashes, parent, &[]), "token_ids", tokens)
+    };
+    let groupless_cpu_placeholder = json!({
+        "type": "BlockStored",
+        "block_hashes": [90],
+        "parent_block_hash": null,
+        "token_ids": [],
+        "block_size": 0,
+        "lora_id": null,
+        "medium": "CPU",
+    });
+    let grouped_cpu_placeholder = with(
+        with(store(&[91], None, &[]), "block_size", json!(0)),
+        "medium",
+        json!("CPU"),
+    );
+    let grouped_kvcr = with(
+        store(&[92], None, &[1, 2, 3, 4]),
+        "ownership",
+        json!("kvcr"),
+    );
+    let grouped_remote = with(
+        store(&[93], None, &[1, 2, 3, 4]),
+        "locality",
+        json!("REMOTE"),
+    );
+    let grouped_unknown_medium = with(store(&[94], None, &[1, 2, 3, 4]), "medium", json!("TAPE"));
+    let dropped_wide_main = with(
+        store(&[95, 96], Some(7), &[]),
+        "token_ids",
+        json!([5, 6, 7, 8, pad, 10, 11, 12]),
+    );
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![with(
+            window(&[7], None, &[1, 2, 3, 4]),
+            "cache_salt",
+            json!("tenant-w"),
+        )]),
+        one(vec![
+            groupless_cpu_placeholder.clone(),
+            grouped_cpu_placeholder,
+            grouped_kvcr,
+            grouped_remote,
+            grouped_unknown_medium,
+            dropped_wide_main,
+        ]),
+        one(vec![wide_window(
+            &[8, 9],
+            Some(7),
+            json!([5, 6, 7, 8, pad, 10, 11, 12]),
+        )]),
+    ]);
+    assert!(batches[1].events.is_empty(), "{:?}", batches[1].events);
+    assert_eq!(
+        batches[2].events.len(),
+        1,
+        "wide window child of live provisional parent 7 must forward after rejected main stores"
+    );
+    let child = stored(&batches[2].events[0]);
+    assert_eq!(child.parent_block_hash, Some(7));
+    assert_eq!(child.blocks.len(), 1);
+    assert_eq!(child.blocks[0].block_hash, 8);
+    assert_eq!(child.blocks[0].token_ids, vec![5, 6, 7, 8]);
+    assert_eq!(child.cache_salt.as_deref(), Some("tenant-w"));
+    assert_eq!(normalizer.counts().window_only_stores, 2);
+    assert_eq!(normalizer.counts().group_stores, 0);
+
+    let mut direct = Normalizer::new();
+    let direct_batch = batch_from(one(vec![
+        window(&[7], None, &[1, 2, 3, 4]),
+        groupless_cpu_placeholder.clone(),
+        wide_window(&[8, 9], Some(7), json!([5, 6, 7, 8, pad, 10, 11, 12])),
+    ]));
+    let mut events = direct_batch.events.into_iter();
+    assert!(direct.normalize(events.next().unwrap(), Some(0), 1).is_ok());
+    assert_eq!(
+        direct.normalize(events.next().unwrap(), Some(0), 2),
+        Err(DropReason::Placeholder)
+    );
+    let forwarded = direct
+        .normalize(events.next().unwrap(), Some(0), 3)
+        .expect("direct normalize keeps provisional parent 7 after rejected placeholder");
+    assert_eq!(stored(&forwarded).blocks[0].block_hash, 8);
+    assert_eq!(stored(&forwarded).blocks[0].token_ids, vec![5, 6, 7, 8]);
+
+    let (solo, solo_norm) = normalize_all(vec![
+        one(vec![window(&[7], None, &[1, 2, 3, 4])]),
+        one(vec![
+            groupless_cpu_placeholder,
+            wide_window(&[8, 9], Some(7), json!([5, 6, 7, 8, pad, 10, 11, 12])),
+            with(store(&[99], None, &[]), "token_ids", json!([pad, 2, 3, 4])),
+        ]),
+    ]);
+    assert_eq!(solo[1].events.len(), 1);
+    assert_eq!(stored(&solo[1].events[0]).blocks[0].block_hash, 8);
+    assert_eq!(
+        stored(&solo[1].events[0]).blocks[0].token_ids,
+        vec![5, 6, 7, 8]
+    );
+    assert_eq!(solo_norm.counts().window_only_stores, 2);
+    assert_eq!(solo_norm.counts().group_stores, 0);
+}
+
+#[test]
+fn groupless_main_store_permanently_establishes_main_attention() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let groupless = |hashes: &[i64], parent: Option<i64>, tokens: Value| {
+        json!({
+            "type": "BlockStored",
+            "block_hashes": hashes,
+            "parent_block_hash": parent,
+            "token_ids": tokens,
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        })
+    };
+
+    let (batches, normalizer) = normalize_all(vec![
+        one(vec![groupless(&[10], None, json!([1, 2, 3, 4]))]),
+        one(vec![window(&[20], None, &[5, 6, 7, 8])]),
+        one(vec![groupless(
+            &[11, 12],
+            Some(10),
+            json!([9, 10, 11, 12, pad, 14, 15, 16]),
+        )]),
+        one(vec![
+            json!({"type": "AllBlocksCleared"}),
+            window(&[21], None, &[17, 18, 19, 20]),
+        ]),
+    ]);
+    assert_eq!(batches[1].events.len(), 1);
+    assert!(
+        stored(&batches[1].events[0]).blocks[0].token_ids.is_empty(),
+        "window store after groupless main root must route through Lane::Group"
+    );
+    assert_eq!(
+        batches[2].events.len(),
+        1,
+        "groupless wide child of live root 10 must forward its prefix"
+    );
+    assert_eq!(stored(&batches[2].events[0]).parent_block_hash, Some(10));
+    assert_eq!(stored(&batches[2].events[0]).blocks[0].block_hash, 11);
+    assert_eq!(
+        stored(&batches[2].events[0]).blocks[0].token_ids,
+        vec![9, 10, 11, 12]
+    );
+    assert!(
+        stored(&batches[3].events[1]).blocks[0].token_ids.is_empty(),
+        "groupless main attention must persist across AllBlocksCleared"
+    );
+    assert_eq!(normalizer.counts().window_only_stores, 0);
+    assert_eq!(normalizer.counts().group_stores, 2);
+
+    let (same_batch, same_norm) = normalize_all(vec![one(vec![
+        window(&[20], None, &[5, 6, 7, 8]),
+        groupless(&[10], None, json!([1, 2, 3, 4])),
+        groupless(&[11, 12], Some(10), json!([9, 10, 11, 12, pad, 14, 15, 16])),
+    ])]);
+    assert_eq!(same_batch[0].events.len(), 3);
+    assert!(stored(&same_batch[0].events[0]).blocks[0]
+        .token_ids
+        .is_empty());
+    assert_eq!(stored(&same_batch[0].events[2]).blocks[0].block_hash, 11);
+    assert_eq!(same_norm.counts().window_only_stores, 0);
+    assert_eq!(same_norm.counts().group_stores, 1);
+}

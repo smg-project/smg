@@ -106,32 +106,25 @@ impl WireTokens {
 
     fn take_tokens(self, start: usize, width: usize) -> (Vec<u32>, Option<Vec<u32>>, bool) {
         let cap = u64::from(u32::MAX);
+        let end = |w: Option<usize>, len| w.map_or(len, |p| (p / width) * width);
         match self {
-            Self::Ids(mut ids) => (
-                if start > 0 { ids.split_off(start) } else { ids },
-                None,
-                false,
-            ),
-            Self::Bigrams(pairs) => {
-                let s = &pairs[start..];
-                let ids = s.iter().map(|&(t, _)| t).collect();
-                let words = s.iter().flat_map(|&(t, n)| [t, n]).collect();
-                (ids, Some(words), false)
+            Self::Ids(mut v) => (if start > 0 { v.split_off(start) } else { v }, None, false),
+            Self::Bigrams(v) => {
+                let s = &v[start..];
+                let b = s.iter().flat_map(|&(t, n)| [t, n]).collect();
+                (s.iter().map(|&(t, _)| t).collect(), Some(b), false)
             }
-            Self::WideIds(ids) => {
-                let s = &ids[start..];
-                let wide = s.iter().position(|&v| v > cap);
-                let keep = wide.map_or(s.len(), |pos| (pos / width) * width);
-                let ids = s[..keep].iter().map(|&v| v as u32).collect();
-                (ids, None, wide.is_some())
+            Self::WideIds(v) => {
+                let w = v[start..].iter().position(|&x| x > cap);
+                let s = &v[start..start + end(w, v.len() - start)];
+                (s.iter().map(|&x| x as u32).collect(), None, w.is_some())
             }
-            Self::WideBigrams(pairs) => {
-                let s = &pairs[start..];
-                let wide = s.iter().position(|&(a, b)| a > cap || b > cap);
-                let keep = wide.map_or(s.len(), |pos| (pos / width) * width);
-                let ids = s[..keep].iter().map(|&(a, _)| a as u32).collect();
-                let words = s[..keep].iter().flat_map(|&(a, b)| [a as u32, b as u32]);
-                (ids, Some(words.collect()), wide.is_some())
+            Self::WideBigrams(v) => {
+                let w = v[start..].iter().position(|&(a, b)| (a | b) > cap);
+                let s = &v[start..start + end(w, v.len() - start)];
+                let ids = s.iter().map(|&(a, _)| a as u32).collect();
+                let b = s.iter().flat_map(|&(a, b)| [a as u32, b as u32]).collect();
+                (ids, Some(b), w.is_some())
             }
         }
     }
@@ -324,8 +317,9 @@ impl Loose {
         let Loose::Seq(items) = self else {
             return None;
         };
-        let (mut ids, mut wide_ids) = (Vec::with_capacity(items.len()), Vec::new());
-        let (mut pairs, mut wide_pairs) = (Vec::new(), Vec::new());
+        let mut ids = Vec::with_capacity(items.len());
+        let mut pairs = Vec::new();
+        let (mut wide_ids, mut wide_pairs) = (Vec::new(), Vec::new());
         for item in items {
             match item {
                 Loose::Unsigned(v) if wide_ids.is_empty() => match u32::try_from(v) {
@@ -334,33 +328,27 @@ impl Loose {
                 },
                 Loose::Unsigned(v) => wide_ids.push(v),
                 Loose::Seq(pair) => match pair.as_slice() {
-                    [Loose::Unsigned(a), Loose::Unsigned(b)] if wide_pairs.is_empty() => {
-                        match (u32::try_from(*a), u32::try_from(*b)) {
-                            (Ok(a), Ok(b)) => pairs.push((a, b)),
+                    [Loose::Unsigned(first), Loose::Unsigned(second)] => {
+                        match (u32::try_from(*first), u32::try_from(*second)) {
+                            (Ok(a), Ok(b)) if wide_pairs.is_empty() => pairs.push((a, b)),
                             _ => {
-                                wide_pairs = pairs
-                                    .drain(..)
-                                    .map(|(x, y)| (x.into(), y.into()))
-                                    .chain([(*a, *b)])
-                                    .collect();
+                                wide_pairs
+                                    .extend(pairs.drain(..).map(|(x, y)| (x.into(), y.into())));
+                                wide_pairs.push((*first, *second));
                             }
                         }
                     }
-                    [Loose::Unsigned(a), Loose::Unsigned(b)] => wide_pairs.push((*a, *b)),
                     _ => return None,
                 },
                 _ => return None,
             }
         }
-        match (
-            ids.is_empty() && wide_ids.is_empty(),
-            pairs.is_empty() && wide_pairs.is_empty(),
-        ) {
-            (_, true) if wide_ids.is_empty() => Some(WireTokens::Ids(ids)),
-            (_, true) => Some(WireTokens::WideIds(wide_ids)),
-            (true, false) if wide_pairs.is_empty() => Some(WireTokens::Bigrams(pairs)),
-            (true, false) => Some(WireTokens::WideBigrams(wide_pairs)),
-            (false, false) => None,
+        match (ids.len() + wide_ids.len(), pairs.len() + wide_pairs.len()) {
+            (_, 0) if wide_ids.is_empty() => Some(WireTokens::Ids(ids)),
+            (_, 0) => Some(WireTokens::WideIds(wide_ids)),
+            (0, _) if wide_pairs.is_empty() => Some(WireTokens::Bigrams(pairs)),
+            (0, _) => Some(WireTokens::WideBigrams(wide_pairs)),
+            _ => None,
         }
     }
 
@@ -759,6 +747,7 @@ impl Namespace {
 
 #[derive(Default)]
 struct TierState {
+    /// Lower 7 bits count live copies (`COPIES_CAP`); bit 7 (`ROOTED_BIT`) marks a rooted chain.
     copies: HashMap<i64, u8>,
     namespaces: HashMap<i64, Arc<Namespace>>,
     digests: HashMap<i64, Digest32>,
@@ -769,23 +758,24 @@ const COPIES_MASK: u8 = 0x7f;
 const _: () = assert!(COPIES_CAP <= COPIES_MASK as u32);
 const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 
+fn establishes_main(t: &EventTail) -> bool {
+    let (no_group, kind) = (t.group_idx.is_none(), t.kv_cache_spec_kind.as_deref());
+    kind.map_or(no_group, |k| MAIN_ATTENTION_KINDS.contains(&k))
+}
+
 #[derive(Default)]
 struct RankState {
     tiers: HashMap<i32, TierState>,
     groups: HashMap<u32, bool>,
+    /// Set once a forwarded main or groupless store establishes main attention.
+    main_seen: bool,
+    /// Provisional window-only tiers; cleared whole on forwarded main (`main_group_shown`).
     window_provisional: bool,
 }
 
 impl RankState {
     fn main_seen(&self) -> bool {
-        self.groups.values().any(|&main| main)
-    }
-
-    fn clear_window_provisional(&mut self) {
-        if self.window_provisional {
-            self.tiers.clear();
-            self.window_provisional = false;
-        }
+        self.main_seen
     }
 }
 
@@ -955,12 +945,12 @@ impl Normalizer {
             metrics.kv_events_dropped(reason, 1);
         }
         if *count <= 3 {
-            let msg = if truncated {
-                "KV event prefix-truncated"
+            let action = if truncated {
+                "prefix-truncated"
             } else {
-                "KV event not forwarded"
+                "not forwarded"
             };
-            debug!(event_id, reason = reason.as_str(), "{msg}");
+            debug!(event_id, reason = reason.as_str(), "KV event {action}");
         }
         reason
     }
@@ -975,28 +965,39 @@ impl Normalizer {
         // Learn the batch's group kinds first. A window store can precede the rank's first
         // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
+        let mut has_non_main = false;
         for event in &batch.events {
             if let WireEvent::BlockStored(stored) = event {
-                let tail = &stored.tail;
-                let kind = tail.kv_cache_spec_kind.as_deref();
-                let main = kind.is_none_or(|k| MAIN_ATTENTION_KINDS.contains(&k));
-                if let (Some(group), Some(_)) = (tail.group_idx, kind) {
-                    let state = self.ranks.entry(rank).or_default();
-                    state.groups.insert(group, main);
-                    if main {
-                        state.clear_window_provisional();
-                    }
-                } else if tail.group_idx.is_none()
-                    && main
-                    && !is_residency_agent(tail.ownership.as_deref())
-                    && locality_of(tail.locality.as_deref()).is_ok()
-                    && tier_of(tail.medium.as_deref()).is_some()
-                {
-                    if let Some(state) = self.ranks.get_mut(&rank) {
-                        state.clear_window_provisional();
-                    }
+                if let (Some(group), Some(kind)) = (
+                    stored.tail.group_idx,
+                    stored.tail.kv_cache_spec_kind.as_deref(),
+                ) {
+                    let main = MAIN_ATTENTION_KINDS.contains(&kind);
+                    has_non_main |= !main;
+                    self.ranks
+                        .entry(rank)
+                        .or_default()
+                        .groups
+                        .insert(group, main);
                 }
             }
+        }
+        if has_non_main
+            && !self.ranks.get(&rank).is_some_and(RankState::main_seen)
+            && batch.events.iter().any(|e| {
+                matches!(e, WireEvent::BlockStored(s)
+                    if establishes_main(&s.tail) && !is_residency_agent(s.tail.ownership.as_deref())
+                        && !s.block_hashes.is_empty()
+                        && matches!(s.token_ids, WireTokens::Ids(_) | WireTokens::Bigrams(_))
+                        && usize::try_from(s.block_size).ok().is_some_and(|w| {
+                            w > 0 && i32::try_from(w).is_ok()
+                                && s.block_hashes.len().checked_mul(w) == Some(s.token_ids.len())
+                        })
+                        && locality_of(s.tail.locality.as_deref()).is_ok()
+                        && tier_of(s.tail.medium.as_deref()).is_some())
+            })
+        {
+            self.ranks.entry(rank).or_default().main_seen = true;
         }
         let mut events = Vec::with_capacity(batch.events.len());
         for event in batch.events {
@@ -1019,6 +1020,7 @@ impl Normalizer {
         let rank = dp_rank.unwrap_or(-1);
         if let Some(state) = self.ranks.get_mut(&rank) {
             state.tiers.clear();
+            state.window_provisional = false;
         }
     }
 
@@ -1076,9 +1078,6 @@ impl Normalizer {
                     let main = MAIN_ATTENTION_KINDS.contains(&kind);
                     if learn_group {
                         state.groups.insert(group, main);
-                        if main {
-                            state.clear_window_provisional();
-                        }
                     }
                     main
                 }
@@ -1091,15 +1090,6 @@ impl Normalizer {
                 } else {
                     Lane::WindowOnly
                 };
-            }
-        } else if learn_group
-            && tail
-                .kv_cache_spec_kind
-                .as_deref()
-                .is_none_or(|kind| MAIN_ATTENTION_KINDS.contains(&kind))
-        {
-            if let Some(state) = self.ranks.get_mut(&rank) {
-                state.clear_window_provisional();
             }
         }
         Ok(Admitted {
@@ -1237,13 +1227,22 @@ impl Normalizer {
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
         }
-        let parent_rooted = stored.parent_block_hash.is_none_or(|p| {
+        let main_store = !window_only && establishes_main(&stored.tail);
+        let sibling = match tier {
+            KvCacheTier::Device => Some(KvCacheTier::Host as i32),
+            KvCacheTier::Host => Some(KvCacheTier::Device as i32),
+            _ => None,
+        };
+        let rooted = |t: i32, p: i64| {
             self.ranks
                 .get(&rank)
-                .and_then(|s| s.tiers.get(&(tier as i32)))
-                .and_then(|b| b.copies.get(&p.0))
+                .filter(|s| !(main_store && s.window_provisional))
+                .and_then(|s| s.tiers.get(&t)?.copies.get(&p))
                 .is_some_and(|&e| e & ROOTED_BIT != 0)
-        });
+        };
+        let p = stored.parent_block_hash;
+        let parent_rooted = p.is_none_or(|p| rooted(tier as i32, p.0));
+        let placed_rooted = parent_rooted || sibling.zip(p).is_some_and(|(t, p)| rooted(t, p.0));
         let (token_ids, bigram_words, wide_dropped) = stored.token_ids.take_tokens(start, width);
         if wide_dropped {
             if token_ids.is_empty() || !parent_rooted {
@@ -1263,6 +1262,13 @@ impl Normalizer {
             lora_name,
             cache_salt,
         };
+        if main_store {
+            let state = self.ranks.entry(rank).or_default();
+            state.main_seen = true;
+            if std::mem::take(&mut state.window_provisional) {
+                state.tiers.clear();
+            }
+        }
         let blocks_state = self
             .ranks
             .entry(rank)
@@ -1288,7 +1294,7 @@ impl Normalizer {
             }
         }
         let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
-        let rooted_bit = if parent_rooted { ROOTED_BIT } else { 0 };
+        let rooted_bit = if placed_rooted { ROOTED_BIT } else { 0 };
         let mut all_seen = true;
         for hash in &stored.block_hashes {
             match blocks_state.copies.get_mut(&hash.0) {
@@ -1335,6 +1341,13 @@ impl Normalizer {
                     cache_salt: namespace.cache_salt.as_deref(),
                 },
             );
+        }
+        if let Some(other) = sibling.and_then(|t| self.ranks.get_mut(&rank)?.tiers.get_mut(&t)) {
+            for hash in &stored.block_hashes {
+                if let Some(entry) = other.copies.get_mut(&hash.0) {
+                    *entry = (*entry & COPIES_MASK) | rooted_bit;
+                }
+            }
         }
 
         if window_only {

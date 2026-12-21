@@ -973,6 +973,72 @@ def test_wide_token_continuation_after_narrow_child_of_omitted_parent_drops():
     assert counts.dropped == {"wide_token": 5}
 
 
+def test_cross_tier_host_device_reattachment_syncs_rootedness_with_per_tier_liveness():
+    pad = 750_437_259_385_834_976
+    batches, counts = _normalize(
+        [
+            _batch(
+                [
+                    _store([11], [5, 6, 7, 8], parent_block_hash=10),
+                    _store([10, 11], [1, 2, 3, 4, 5, 6, 7, 8], medium="CPU_PINNED"),
+                    _store([10], [1, 2, 3, 4]),
+                    _store([12, 13], [9, 10, 11, 12, pad, 14, 15, 16], parent_block_hash=11),
+                    _store([20, 21], [21, 22, 23, 24, 25, 26, 27, 28]),
+                    _store([21], [25, 26, 27, 28], parent_block_hash=99, medium="CPU_PINNED"),
+                    _store([22, 23], [29, 30, 31, 32, pad, 34, 35, 36], parent_block_hash=21),
+                    _store([30, 31], [41, 42, 43, 44, 45, 46, 47, 48]),
+                    _store([31], [45, 46, 47, 48], parent_block_hash=30, medium="CPU_PINNED"),
+                    _store([32, 33], [49, 50, 51, 52, pad, 54, 55, 56], parent_block_hash=31),
+                    _store(
+                        [34, 35],
+                        [57, 58, 59, 60, pad, 62, 63, 64],
+                        parent_block_hash=31,
+                        medium="CPU_PINNED",
+                    ),
+                    _store([41], [75, 76, 77, 78], parent_block_hash=40),
+                    _store([40, 41], [71, 72, 73, 74, 75, 76, 77, 78], medium="DISK"),
+                    _store([42, 43], [79, 80, 81, 82, pad, 84, 85, 86], parent_block_hash=41),
+                ],
+                rank=0,
+            ),
+            _batch(
+                [
+                    {"type": "BlockRemoved", "block_hashes": [11], "medium": "GPU"},
+                    _store([14, 15], [65, 66, 67, 68, pad, 70, 71, 72], parent_block_hash=11),
+                ],
+                rank=0,
+            ),
+        ]
+    )
+    forwarded_0 = [
+        (
+            e.stored.tier,
+            e.stored.parent_block_hash if e.stored.HasField("parent_block_hash") else None,
+            [b.block_hash for b in e.stored.blocks],
+        )
+        for e in batches[0].events
+    ]
+    dev = kv_relay.tier_of("GPU")
+    host = kv_relay.tier_of("CPU_PINNED")
+    disk = kv_relay.tier_of("DISK")
+    assert forwarded_0 == [
+        (dev, 10, [11]),
+        (host, None, [10, 11]),
+        (dev, None, [10]),
+        (dev, 11, [12]),
+        (dev, None, [20, 21]),
+        (host, 99, [21]),
+        (dev, None, [30, 31]),
+        (host, 30, [31]),
+        (dev, 31, [32]),
+        (host, 31, [34]),
+        (dev, 40, [41]),
+        (disk, None, [40, 41]),
+    ]
+    assert [e.WhichOneof("data") for e in batches[1].events] == ["removed"]
+    assert counts.dropped == {"wide_token": 6}
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

@@ -521,3 +521,63 @@ fn a_verified_block_under_the_engine_hash_check_allocates_this_much() {
          every block)"
     );
 }
+
+#[test]
+fn groupless_narrow_batch_prescan_adds_no_allocations() {
+    let _one_at_a_time = ONE_PIN_AT_A_TIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let make_event = |hash: i64| {
+        WireEvent::BlockStored(WireStored {
+            block_hashes: vec![BlockHash(hash)],
+            parent_block_hash: None,
+            token_ids: WireTokens::Ids(vec![1, 2, 3, 4]),
+            block_size: 4,
+            lora_id: None,
+            lora_name: None,
+            cache_salt: None,
+            extra_keys: None,
+            tail: EventTail {
+                medium: Some("GPU".to_string()),
+                locality: Some("LOCAL".to_string()),
+                ..EventTail::default()
+            },
+        })
+    };
+    let mut batched = Normalizer::new();
+    let mut direct = Normalizer::new();
+    let mut eid = 0;
+    batched.normalize_batch(
+        WireBatch {
+            ts: 1.0,
+            dp_rank: Some(0),
+            events: (1..=8).map(make_event).collect(),
+        },
+        0,
+        &mut eid,
+    );
+    for h in 1..=8 {
+        direct.normalize(make_event(h), Some(0), h as u64).unwrap();
+    }
+    let batch = WireBatch {
+        ts: 2.0,
+        dp_rank: Some(0),
+        events: (1..=8).map(make_event).collect(),
+    };
+    let before = counting_alloc::total_calls();
+    let forwarded = batched.normalize_batch(batch, 1, &mut eid);
+    let batch_calls = counting_alloc::total_calls() - before;
+    assert_eq!(forwarded.events.len(), 8);
+
+    let direct_events: Vec<_> = (1..=8).map(make_event).collect();
+    let before = counting_alloc::total_calls();
+    for (i, event) in direct_events.into_iter().enumerate() {
+        direct.normalize(event, Some(0), 100 + i as u64).unwrap();
+    }
+    let direct_calls = counting_alloc::total_calls() - before;
+    assert!(
+        batch_calls <= direct_calls + 1,
+        "normalize_batch pre-scan added allocations on groupless narrow stores: \
+         batch_calls={batch_calls} direct_calls={direct_calls}"
+    );
+}
