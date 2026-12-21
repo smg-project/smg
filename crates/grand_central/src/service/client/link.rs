@@ -204,6 +204,12 @@ impl Link {
         self.shared.stands()
     }
 
+    /// The open session's non-zero sequence number, incremented on each dial; `None` while no
+    /// session stands.
+    pub fn session(&self) -> Option<u64> {
+        self.shared.standing_session().map(|(session, _)| session)
+    }
+
     /// Why the last session ended: the first cause, with its whole status (a clean end is an `OK`
     /// status naming the stream).
     pub fn ended(&self) -> Option<Arc<Error>> {
@@ -287,7 +293,9 @@ impl Link {
         request: DecideRequest,
         budget: Duration,
     ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
-        self.ask_cut(request, 0, budget, &mut false).await
+        self.ask_cut(request, 0, budget, &mut false)
+            .await
+            .map(|(decision, encode, _)| (decision, encode))
     }
 
     pub(crate) async fn ask_cut(
@@ -296,7 +304,7 @@ impl Link {
         left_out: usize,
         budget: Duration,
         queued: &mut bool,
-    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+    ) -> Result<(Decision, Option<EncodePlaced>, u64), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
             Err(_) if !self.stands() => return Err(DecisionUnavailable::Ended),
@@ -304,12 +312,13 @@ impl Link {
         };
         let deadline = Instant::now().checked_add(budget);
         let pending = self.shared.begin(request, deadline, cut + left_out)?;
+        let session = pending.session;
         *queued = true;
         if budget.is_zero() {
             return Err(DecisionUnavailable::Late);
         }
         match pending.wait().await? {
-            Answer::Decision(decision, encode) => Ok((decision, encode)),
+            Answer::Decision(decision, encode) => Ok((decision, encode, session)),
             Answer::Busy(busy) => Err(DecisionUnavailable::Busy(busy)),
         }
     }
@@ -321,7 +330,7 @@ impl Link {
         (budget, keep): (Duration, Duration),
         kept: &mut Option<Kept>,
         queued: &mut bool,
-    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+    ) -> Result<(Decision, Option<EncodePlaced>, u64), DecisionUnavailable> {
         let cut = match fit(&mut request).and_then(|cut| in_range(&request).map(|()| cut)) {
             Ok(cut) => cut,
             Err(_) if !self.stands() => return Err(DecisionUnavailable::Ended),
@@ -330,10 +339,11 @@ impl Link {
         let now = Instant::now();
         let (registered, cut) = (now.checked_add(keep), cut + left_out);
         let mut pending = self.shared.begin_kept(request, registered, cut)?;
+        let session = pending.session;
         *queued = true;
         let answer = pending.answered_by(now.checked_add(budget)).await;
         match answer {
-            Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode)),
+            Ok(Ok(Answer::Decision(decision, encode))) => Ok((decision, encode, session)),
             Ok(Ok(Answer::Busy(busy))) => Err(DecisionUnavailable::Busy(busy)),
             Ok(Err(_)) => Err(DecisionUnavailable::Ended),
             Err(_) => {
@@ -830,9 +840,10 @@ impl Kept {
 
     pub(crate) async fn wait(
         self,
-    ) -> Result<(Decision, Option<EncodePlaced>), DecisionUnavailable> {
+    ) -> Result<(Decision, Option<EncodePlaced>, u64), DecisionUnavailable> {
+        let session = self.0.session;
         match self.0.wait().await? {
-            Answer::Decision(decision, encode) => Ok((decision, encode)),
+            Answer::Decision(decision, encode) => Ok((decision, encode, session)),
             Answer::Busy(busy) => Err(DecisionUnavailable::Busy(busy)),
         }
     }

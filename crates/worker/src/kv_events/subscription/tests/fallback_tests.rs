@@ -685,6 +685,75 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
     });
 }
 
+#[tokio::test]
+async fn disabling_a_load_stream_as_unimplemented_retires_engine_wedge() {
+    use crate::identity::basic::StallReason;
+
+    for (with_events, tracked_in_flight) in [(false, false), (true, false), (false, true)] {
+        let script = if with_events {
+            Script::Split {
+                events: Box::new(Script::Refuse(Status::unimplemented("no events"))),
+                loads: Box::new(Script::Refuse(Status::unimplemented("no loads"))),
+            }
+        } else {
+            Script::Refuse(Status::unimplemented("no loads"))
+        };
+        let engine = Arc::new(ScriptedEngine::new(script));
+        let worker = engine.worker("grpc://unimpl-retire.invalid:9000");
+        let rt = worker.runtime_state().expect("runtime");
+        if tracked_in_flight {
+            worker.increment_load();
+            rt.note_tracked_started();
+        }
+        liveness::on_load_report(
+            &worker,
+            Some(rt.as_ref()),
+            0,
+            Some(Duration::from_secs(5)),
+            true,
+            None,
+        );
+        assert_eq!(worker.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt.engine_stalled());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let load_sink = Arc::new(HeardLoads(tx));
+        let weak_loads: Weak<dyn PushedLoadSink> =
+            Arc::downgrade(&load_sink) as Weak<dyn PushedLoadSink>;
+        let (_leave, mut leaving) = oneshot::channel();
+        let mut backoff = Backoff::new();
+        let feed = with_events.then(|| (Arc::new(Said::default()), 9));
+        let reopen = tokio::time::timeout(
+            Duration::from_secs(5),
+            Rounds::subscription_loop(
+                Arc::clone(&worker),
+                worker.url().to_string(),
+                EngineRoster::single_cell(&worker),
+                feed,
+                "model".to_string(),
+                &mut leaving,
+                Some(weak_loads),
+                &mut backoff,
+                |_| {},
+                &parking_lot::Mutex::new(()),
+            ),
+        )
+        .await
+        .expect("UNIMPLEMENTED stops the loop");
+        assert!(!reopen);
+        assert!(
+            !rt.engine_stalled(),
+            "with_events={with_events}, tracked={tracked_in_flight}: engine_stalled must clear"
+        );
+        let expected = tracked_in_flight.then_some(StallReason::Wedged);
+        assert_eq!(
+            worker.stall_reason(),
+            expected,
+            "with_events={with_events}, tracked={tracked_in_flight}"
+        );
+    }
+}
+
 #[test]
 fn single_cell_roster_writes_unavailable_gauge() {
     use metrics_exporter_prometheus::PrometheusBuilder;

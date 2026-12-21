@@ -1490,7 +1490,16 @@ impl PolicyRegistry {
     }
 
     pub(crate) fn clear_cache_for_workers(&self, worker_urls: &[String]) {
-        if !self.classic || worker_urls.is_empty() {
+        if worker_urls.is_empty() {
+            return;
+        }
+        if !self.classic {
+            if let Some(engine) = self.engine() {
+                engine.forget_prefixes(worker_urls);
+            }
+            if let Some(trees) = self.lent_trees.get() {
+                trees.forget_workers(worker_urls);
+            }
             return;
         }
         let mut policies = Vec::new();

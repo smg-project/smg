@@ -12,7 +12,9 @@ use super::{
 use crate::{
     config::RouterConfig,
     routers::common::placement::{
-        hold::holding_engine, tests::engine_on, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
+        hold::{engine_under, holding_engine, in_flight_spec},
+        tests::engine_on,
+        HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
     },
 };
 
@@ -274,4 +276,61 @@ async fn a_held_request_with_an_item_is_asked_once_ahead_of_its_turn() {
     for [agreed, other, rest] in side_shadows(&stage, 0) {
         assert_eq!((agreed + other, rest), (3, 0), "one decision a request");
     }
+}
+
+fn held_now(stage: &WorkerSelectionStage) -> u64 {
+    let engine = stage.policy_registry.engine().expect("the stage's engine");
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let rows = page.lines();
+    let rows = rows.filter(|row| row.starts_with("smg_policy_admission_held{"));
+    let counts = rows.filter_map(|row| row.rsplit(' ').next()?.parse::<u64>().ok());
+    counts.sum()
+}
+
+async fn a_burst_keeps_its_prefill_worker_at_the_limit(mode: WorkerSelectionMode) {
+    let registry = Arc::new(WorkerRegistry::new());
+    register_pd_workers(&registry, MODEL, 1);
+    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
+    stage.mode = mode;
+    let engine = engine_under(&registry, &in_flight_spec(2, 8));
+    stage.policy_registry.set_engine(engine);
+    let prefill = Arc::clone(&registry.get_prefill_workers()[0]);
+
+    let mut first = accepted_now(&registry);
+    let mut second = accepted_now(&registry);
+    for ctx in [&mut first, &mut second] {
+        let placed = tokio::time::timeout(Duration::from_secs(5), stage.execute(ctx)).await;
+        let placed = placed.expect("a pair counts once: the worker has room for two");
+        assert!(placed.is_ok(), "the load limit has room");
+    }
+    assert_eq!(prefill.load(), 2);
+    let mut third = accepted_now(&registry);
+    let mut fourth = accepted_now(&registry);
+    {
+        let waiting = stage.execute(&mut third);
+        let behind = stage.execute(&mut fourth);
+        tokio::pin!(waiting, behind);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        assert!(futures::poll!(behind.as_mut()).is_pending());
+        assert_eq!(held_now(&stage), 2, "each waits on a ticket");
+        assert_eq!(prefill.load(), 2, "a held pair takes no load");
+        drop(first);
+        assert!(waiting.await.is_ok(), "the next pair takes its place");
+        assert!(futures::poll!(behind.as_mut()).is_pending(), "one place");
+        assert_eq!((prefill.load(), held_now(&stage)), (2, 1));
+        drop(second);
+        assert!(behind.await.is_ok());
+    }
+    assert_eq!((prefill.load(), held_now(&stage)), (2, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_pairs_keeps_its_prefill_worker_at_the_limit() {
+    a_burst_keeps_its_prefill_worker_at_the_limit(WorkerSelectionMode::PrefillDecode).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_pairs_of_the_encode_mode_keeps_its_prefill_worker_at_the_limit() {
+    a_burst_keeps_its_prefill_worker_at_the_limit(WorkerSelectionMode::EncodePrefillDecode).await;
 }
