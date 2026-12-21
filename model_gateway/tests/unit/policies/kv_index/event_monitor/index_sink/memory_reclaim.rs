@@ -1,30 +1,19 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    iter,
-    mem::size_of,
-    sync::Arc,
-    time::Duration,
-};
+use std::{mem::size_of, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use dashmap::DashMap;
 use kv_index::{ChainIndexStats, ContentHash};
 use parking_lot::Mutex;
 use smg_grpc_client::common_proto::{KvCacheEvent, KvEventBatch, KvSnapshotChunk};
 use smg_worker::{
-    connection::engine::{
-        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
-    },
-    identity::basic::{ConnectionMode, Worker},
+    identity::basic::Worker,
     kv_events::{
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
         KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
     },
-    test_support::{no_health_check, Script, ScriptedEngine},
-    worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
+    test_support::{Script, ScriptedEngine},
 };
 use tokio::{sync::Notify, time::Instant as VirtualInstant};
-use tonic::{Status, Streaming};
+use tonic::Status;
 
 use super::{
     admit,
@@ -33,14 +22,12 @@ use super::{
     },
     IndexSink, KvIndex, OpenRow, RowId,
 };
-use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
 const WAVE_BRANCHES: u32 = 6;
 const BRANCH_LEN: u32 = 10;
 const WAVE_RUNS: usize = 1 + WAVE_BRANCHES as usize;
 const WAVE_BLOCKS: usize = 2 + (WAVE_BRANCHES * BRANCH_LEN) as usize;
-const PARTITION_DURATION: Duration = Duration::from_secs(60);
-const VIRTUAL_WAIT_LIMIT: Duration = Duration::from_secs(600);
+const VIRTUAL_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 /// One root anchor run plus `WAVE_BRANCHES` child runs hanging off its non-root child table, so
 /// each wave touches a single root shard regardless of hash-seed placement.
@@ -65,11 +52,15 @@ impl Wave {
         }
     }
 
+    fn anchor_block_id(&self) -> u32 {
+        self.root[0]
+    }
+
     fn first_half_stores(&self) -> Vec<KvCacheEvent> {
         let mut events = Vec::with_capacity(4);
         events.push(stored_event(None, &self.root));
         for branch in &self.branches[..3] {
-            events.push(stored_event(Some(self.root[0]), branch));
+            events.push(stored_event(Some(self.anchor_block_id()), branch));
         }
         events
     }
@@ -77,7 +68,7 @@ impl Wave {
     fn second_half_stores(&self) -> Vec<KvCacheEvent> {
         self.branches[3..]
             .iter()
-            .map(|branch| stored_event(Some(self.root[0]), branch))
+            .map(|branch| stored_event(Some(self.anchor_block_id()), branch))
             .collect()
     }
 
@@ -92,7 +83,7 @@ impl Wave {
 
     fn branch_query(&self, branch: usize) -> Vec<ContentHash> {
         let mut hashes = Vec::with_capacity(1 + BRANCH_LEN as usize);
-        hashes.push(content_hash(self.root[0]));
+        hashes.push(content_hash(self.anchor_block_id()));
         hashes.extend(self.branches[branch].iter().map(|&id| content_hash(id)));
         hashes
     }
@@ -339,10 +330,10 @@ fn gap_replay_evictions_reclaim_runs_and_reuse_arena_memory() {
 }
 
 /// Replaying duplicate store and eviction batches at already-applied sequences leaves every
-/// `ChainIndexStats` counter strictly identical.
+/// `ChainIndexStats` counter and live branch membership strictly identical.
 #[test]
 fn duplicate_batches_leave_arena_and_run_counts_unchanged() {
-    let (index, sink, _row, id, _worker_id) = open_row("grpc://reclaim-dup:9000");
+    let (index, sink, _row, id, worker_id) = open_row("grpc://reclaim-dup:9000");
     let baseline = chain_stats(&index).arena_bytes;
     let wave = Wave::new(0);
 
@@ -351,19 +342,33 @@ fn duplicate_batches_leave_arena_and_run_counts_unchanged() {
     let b11 = event_batch(11, wave.second_half_stores());
     let b12 = event_batch(12, vec![removed_event(&wave.branches[5])]);
     let b13 = event_batch(13, vec![removed_event(&wave.branches[4])]);
+    let b14 = event_batch(
+        14,
+        vec![stored_event(
+            Some(wave.anchor_block_id()),
+            &wave.branches[5],
+        )],
+    );
 
-    for batch in [&b10, &b11, &b12, &b13] {
+    for batch in [&b10, &b11, &b12, &b13, &b14] {
         assert_eq!(admit(&sink, id, batch), BatchOutcome::Applied);
     }
 
     let before = chain_stats(&index);
-    assert_eq!(before.runs_live, WAVE_RUNS - 2);
-    assert_eq!(before.blocks_live, WAVE_BLOCKS - 2 * BRANCH_LEN as usize);
-    assert_eq!(before.child_tombstones, 2);
+    assert_eq!(before.runs_live, WAVE_RUNS - 1);
+    assert_eq!(before.blocks_live, WAVE_BLOCKS - BRANCH_LEN as usize);
+    assert!(before.child_tombstones > 0);
     assert!(before.arena_free_bytes > 0);
     assert!(live_words(&before, baseline) > 0);
+    assert_eq!(
+        index
+            .find_matches(&wave.branch_query(5), false)
+            .scores
+            .get(&worker_id),
+        Some(&(1 + BRANCH_LEN))
+    );
 
-    let duplicates = [&b10, &b11, &b12, &b13];
+    let duplicates = [&b10, &b11, &b12, &b13, &b14];
     for round in 0..50 {
         assert_eq!(
             admit(&sink, id, duplicates[round % duplicates.len()]),
@@ -375,9 +380,16 @@ fn duplicate_batches_leave_arena_and_run_counts_unchanged() {
     assert_eq!(live_words(&after, baseline), live_words(&before, baseline));
     assert_stats_identical(&before, &after);
     assert_eq!(
+        index
+            .find_matches(&wave.branch_query(5), false)
+            .scores
+            .get(&worker_id),
+        Some(&(1 + BRANCH_LEN))
+    );
+    assert_eq!(
         sink.cursor(id, 0),
         Some(KvCursor {
-            applied: 13,
+            applied: 14,
             replay_pending: false,
             degraded: false,
         })
@@ -588,169 +600,7 @@ impl KvEventHost for RecordingHost {
     }
 }
 
-#[derive(Debug)]
-enum EngineStep {
-    Serve(Script),
-    Partition {
-        duration: Duration,
-        started_at: Option<VirtualInstant>,
-        refusals: usize,
-        expired_message: &'static str,
-    },
-}
-
-impl EngineStep {
-    fn partition(duration: Duration, expired_message: &'static str) -> Self {
-        Self::Partition {
-            duration,
-            started_at: None,
-            refusals: 0,
-            expired_message,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct PartitionState {
-    steps: VecDeque<EngineStep>,
-    cursors: Vec<u64>,
-    partitions: Vec<usize>,
-}
-
-#[derive(Clone, Debug)]
-struct PartitionEngine(Arc<Mutex<PartitionState>>);
-
-impl PartitionEngine {
-    fn new(steps: Vec<EngineStep>) -> Self {
-        Self(Arc::new(Mutex::new(PartitionState {
-            steps: steps.into(),
-            cursors: Vec::new(),
-            partitions: Vec::new(),
-        })))
-    }
-
-    fn worker(&self, url: &str) -> Arc<dyn Worker> {
-        Arc::new(
-            BasicWorkerBuilder::new(url)
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Grpc)
-                .health_config(no_health_check())
-                .engine_connector(Arc::new(self.clone()))
-                .build(),
-        )
-    }
-
-    fn cursors(&self) -> Vec<u64> {
-        self.0.lock().cursors.clone()
-    }
-
-    fn partitions(&self) -> Vec<usize> {
-        self.0.lock().partitions.clone()
-    }
-
-    fn next_action(&self, start_seq: u64) -> Result<Script, Status> {
-        let mut state = self.0.lock();
-        state.cursors.push(start_seq);
-        let now = VirtualInstant::now();
-        match state.steps.pop_front() {
-            Some(EngineStep::Serve(script)) => Ok(script),
-            Some(EngineStep::Partition {
-                duration,
-                started_at,
-                mut refusals,
-                expired_message,
-            }) => {
-                let start = started_at.unwrap_or(now);
-                let elapsed = now.saturating_duration_since(start);
-                if elapsed < duration {
-                    refusals += 1;
-                    state.steps.push_front(EngineStep::Partition {
-                        duration,
-                        started_at: Some(start),
-                        refusals,
-                        expired_message,
-                    });
-                    Err(Status::unavailable("partition"))
-                } else {
-                    state.partitions.push(refusals);
-                    Err(Status::out_of_range(expired_message))
-                }
-            }
-            None => Err(Status::internal("unexpected subscribe after script end")),
-        }
-    }
-}
-
-#[async_trait]
-impl EngineConnection for PartitionEngine {
-    fn carries_admin_calls(&self) -> bool {
-        false
-    }
-
-    fn is_alive(&self) -> bool {
-        true
-    }
-
-    async fn health_answer(&self) -> Result<HealthAnswer, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn start_profile(&self, _options: &ProfileOptions) -> Result<AdminAnswer, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn model_labels(&self) -> Result<HashMap<String, String>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
-        let script = self.next_action(start_seq)?;
-        ScriptedEngine::new(script)
-            .subscribe_kv_events(start_seq)
-            .await
-    }
-
-    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-}
-
-#[async_trait]
-impl EngineConnector for PartitionEngine {
-    async fn connect_grpc(
-        &self,
-        _base_url: &str,
-        _runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
-        Ok(Arc::new(self.clone()))
-    }
-
-    async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
-        Ok(Arc::new(self.clone()))
-    }
-
-    async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// Across a transport drop with replay eviction and two 60 s virtual-clock partitions ending in
+/// Across a transport drop with replay eviction and two windows of refused subscribes ending in
 /// `OutOfRange` replacement snapshots, `KvEventCollector` reclaims runs and keeps `arena_bytes`
 /// bounded at steady state.
 #[tokio::test(start_paused = true)]
@@ -763,30 +613,32 @@ async fn transport_reset_and_partition_resync_reclaim_memory_without_leaking() {
     let snap1 = wave2.snapshot_chunks(21, true);
     let snap2 = wave3.snapshot_chunks(31, true);
 
-    let engine = PartitionEngine::new(vec![
-        EngineStep::Serve(Script::Stream(vec![
+    let refused = || Script::Refuse(Status::unavailable("partition"));
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::Stream(vec![
             Ok(event_batch(1, wave0.first_half_stores())),
             Ok(event_batch(2, wave0.second_half_stores())),
             Err(Status::unavailable("transport reset")),
-        ])),
-        EngineStep::Serve(Script::Stream(vec![
+        ]),
+        Script::Stream(vec![
             Ok(event_batch(3, vec![removed_event(&wave0.all_block_ids())])),
             Ok(event_batch(4, wave1.first_half_stores())),
             Ok(event_batch(5, wave1.second_half_stores())),
             Err(Status::unavailable("partition began")),
-        ])),
-        EngineStep::partition(PARTITION_DURATION, "replay cursor expired"),
-        EngineStep::Serve(Script::Stream(vec![
+        ]),
+        refused(),
+        refused(),
+        Script::Refuse(Status::out_of_range("replay cursor expired")),
+        Script::Stream(vec![
             Ok(snap1[0].clone()),
             Ok(snap1[1].clone()),
             Err(Status::unavailable("second partition began")),
-        ])),
-        EngineStep::partition(PARTITION_DURATION, "second replay cursor expired"),
-        EngineStep::Serve(Script::StreamOpen(vec![
-            Ok(snap2[0].clone()),
-            Ok(snap2[1].clone()),
-        ])),
-    ]);
+        ]),
+        refused(),
+        refused(),
+        Script::Refuse(Status::out_of_range("second replay cursor expired")),
+        Script::StreamOpen(vec![Ok(snap2[0].clone()), Ok(snap2[1].clone())]),
+    ]));
     let worker_url = "grpc://reclaim-partition:9000";
     let worker = engine.worker(worker_url);
 
@@ -874,17 +726,23 @@ async fn transport_reset_and_partition_resync_reclaim_memory_without_leaking() {
         Some(&(1 + BRANCH_LEN))
     );
 
-    let partitions = engine.partitions();
-    assert_eq!(partitions.len(), 2);
-
-    let mut expected_cursors = vec![0, 2];
-    expected_cursors.extend(iter::repeat_n(5, partitions[0] + 1));
-    expected_cursors.push(0);
-    expected_cursors.extend(iter::repeat_n(21, partitions[1] + 1));
-    expected_cursors.push(0);
-    assert_eq!(engine.cursors(), expected_cursors);
+    let cursors: Vec<u64> = engine
+        .calls()
+        .into_iter()
+        .map(|(request, _)| request.start_sequence_number)
+        .collect();
+    assert_eq!(cursors, [0, 2, 5, 5, 5, 0, 21, 21, 21, 0]);
 
     collector.on_worker_removed(worker_url).await;
     let removed_stats = chain_stats(&host.index);
     assert_reclaimed(&removed_stats, baseline, steady_arena_bytes);
+    assert_eq!(
+        removed_stats.runs_allocated, final_stats.runs_allocated,
+        "worker removal must not allocate new run headers"
+    );
+    assert_eq!(
+        removed_stats.runs_free,
+        final_stats.runs_free + final_stats.runs_live,
+        "worker removal must return all dead run headers to slab.free"
+    );
 }
