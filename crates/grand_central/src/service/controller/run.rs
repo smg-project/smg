@@ -262,8 +262,8 @@ struct Cli {
     runtime_worker_threads: Option<u16>,
 
     /// Deciding threads, from 1 to 256, each behind a queue of 128
-    /// requests, sharded by gateway and request ID. Default: one a CPU
-    /// available to the process, eight at most
+    /// requests, sharded by gateway and request ID (one per model for
+    /// report-sensitive stages). Default: one a CPU, eight at most
     #[arg(long, default_value_t = default_decide_shards(), value_parser = clap::value_parser!(u16).range(1..=256), help_heading = "Runtime")]
     decide_shards: u16,
 

@@ -39,10 +39,21 @@ async fn idle(deciders: usize) {
 
     let mut out = io::stdout();
     let mut bed = bed(Some(preset("random", 1)), true, (deciders, 8), []);
-    let ids = a_request_each(&bed.deciders, GATEWAY, deciders);
+    let models = a_model_each(&bed.deciders, deciders);
+    let served: Vec<&str> = models.iter().map(String::as_str).collect();
+    for name in ["s0", "s1", "s2"] {
+        serving(
+            &bed.store,
+            &bed.reads.objects,
+            name,
+            &served,
+            Role::Single,
+            WireModes::NONE,
+        );
+    }
     let hand = Hand::new(GATEWAY);
-    for &id in &ids {
-        let answer = bed.ask(frame(id, 1)).await;
+    for model in &models {
+        let answer = bed.ask(frame_for(model, 1, 1)).await;
         let dispatched = a_dispatched(lease_of(&answer).id);
         lifecycle::dispatched(&bed.store, &hand, &dispatched, Instant::now())
             .expect("the frame reads");
@@ -136,7 +147,18 @@ async fn closed_loop<P: Picker + 'static>(
     let mut out = io::stdout();
     let rows = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(seeing(&rows, stage)), true, (2, 8), []);
-    let ids = a_request_each(&bed.deciders, GATEWAY, 2);
+    let models = a_model_each(&bed.deciders, 2);
+    let served: Vec<&str> = models.iter().map(String::as_str).collect();
+    for name in ["s0", "s1", "s2"] {
+        serving(
+            &bed.store,
+            &bed.reads.objects,
+            name,
+            &served,
+            Role::Single,
+            WireModes::NONE,
+        );
+    }
     let hand = Hand::new(GATEWAY);
     let pause = |long: Duration| {
         if !long.is_zero() {
@@ -150,11 +172,11 @@ async fn closed_loop<P: Picker + 'static>(
         (millis(48), millis(0)),
         (millis(48), millis(20)),
     ];
-    for (form, turn) in [("one shard", [0, 0]), ("two shards in turn", [0, 1])] {
+    for (form, turn) in [("one model", [0, 0]), ("two models in turn", [0, 1])] {
         for (served, think) in paces {
             rows.lock().clear();
             for asked in 0..ASKED {
-                let answer = bed.ask(frame(ids[turn[asked % 2]], 1)).await;
+                let answer = bed.ask(frame_for(&models[turn[asked % 2]], 1, 1)).await;
                 let lease = lease_of(&answer).id;
                 lifecycle::dispatched(&bed.store, &hand, &a_dispatched(lease), Instant::now())
                     .expect("the frame reads");

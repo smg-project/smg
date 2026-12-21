@@ -46,7 +46,7 @@ use crate::{
         },
         proto::{self, busy::Reason, grand_central_server::GrandCentral as _},
     },
-    store::{GatewayId, HealthPolicy, Registrant, WorkerFacts, WorkerStatus},
+    store::{HealthPolicy, Registrant, WorkerFacts, WorkerStatus},
 };
 
 #[cfg(feature = "follower")]
@@ -131,8 +131,8 @@ async fn the_controller_starts_the_deciding_threads_its_configuration_counts() {
     config.decide_shards = 3;
     let controller = Controller::bind(config).await.expect("the listeners bind");
     let deciders = &controller.shared.deciders;
-    let highest = (0_u32..64)
-        .map(|index| deciders.of(GatewayId(1), &index.to_be_bytes()))
+    let highest = (0..64)
+        .map(|index| deciders.of(&format!("model-{index}")))
         .max();
     assert_eq!(highest, Some(2));
 }

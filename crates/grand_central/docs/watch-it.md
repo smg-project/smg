@@ -67,7 +67,7 @@ The gateway's 404 for such an id ends with that name.
 The controller serves no reflection, so a client needs the contract file, [`grand_central.proto`](../contracts/grand_central.proto).
 The `request_id` is a `bytes` field: a JSON client sends it in base64.
 
-The controller decides on a number of *shards* (`--decide-shards`), and each model's requests all go to one of them.
+The controller decides on a number of *shards* (`--decide-shards`); requests shard by gateway and request ID (one shard per model for report-sensitive stages), and decode calls follow their lease's file.
 Each shard keeps a ring of 1,024 records of its own.
 At R picks and refusals a second on one shard, a full ring covers about `1024 × N / R` seconds.
 A change of leader makes the old records unreadable.

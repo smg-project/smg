@@ -183,16 +183,8 @@ async fn a_frame_handed_on_a_lull_is_applied_by_its_leases_decider() {
     let kept = Arc::clone(&threads);
     let spec = picking("threads", move || Box::new(Threads(Arc::clone(&kept))));
     let mut bed = bed(Some(spec), true, (2, 8), []);
-    let taker = 0;
-    let mut on_taker = (1..=u8::MAX).filter(|&id| bed.deciders.of(GATEWAY, &[id]) == taker);
-    let (first, second) = (
-        on_taker.next().expect("first id on shard"),
-        on_taker.next().expect("second id on shard"),
-    );
-    let answers = [
-        bed.ask(frame(first, 1)).await,
-        bed.ask(frame(second, 1)).await,
-    ];
+    let taker = bed.deciders.of(MODEL);
+    let answers = [bed.ask(frame(1, 1)).await, bed.ask(frame(2, 1)).await];
     watching(&bed, 1).await;
     let hand = Hand::new(GATEWAY);
     let gone = Said::Released(None, ReleaseReason::ClientGone);
@@ -281,16 +273,27 @@ async fn a_decision_whose_stage_may_refuse_by_reports_applies_what_waits_at_the_
 
     let rows = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(seeing(&rows, Counted)), true, (2, 8), []);
-    let ids = a_request_each(&bed.deciders, GATEWAY, 2);
+    let models = a_model_each(&bed.deciders, 2);
+    let served: Vec<&str> = models.iter().map(String::as_str).collect();
+    for name in ["s0", "s1", "s2"] {
+        serving(
+            &bed.store,
+            &bed.reads.objects,
+            name,
+            &served,
+            Role::Single,
+            WireModes::NONE,
+        );
+    }
     let hand = Hand::new(GATEWAY);
-    let answer = bed.ask(frame(ids[0], 1)).await;
+    let answer = bed.ask(frame_for(&models[0], 1, 1)).await;
     let lease = lease_of(&answer).id;
     watching(&bed, 1).await;
     let at = Instant::now();
     lifecycle::dispatched(&bed.store, &hand, &a_dispatched(lease), at).expect("the frame reads");
     lifecycle::tests::completed(&bed.store, &hand, &a_completed(lease, picked(&answer)))
         .expect("the frame reads");
-    bed.ask(frame(ids[1], 1)).await;
+    bed.ask(frame_for(&models[1], 2, 1)).await;
     let rows = rows.lock();
     let read: u32 = rows[1].iter().map(|(count, _)| count).sum();
     assert_eq!(read, 0, "{rows:?}");

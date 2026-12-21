@@ -1,6 +1,8 @@
 //! Each waiting ticket reserves a turn on its pools; arrivals take none, and a booking puts the
 //! part on the picked workers before any turn is given back.
 
+#[cfg(feature = "controller")]
+use std::cell::Cell;
 use std::{
     collections::hash_map::{Entry, OccupiedEntry},
     sync::{
@@ -682,6 +684,49 @@ impl Ending {
 pub(crate) enum Key {
     Seed(u64),
     Lease(u64),
+    #[cfg(feature = "controller")]
+    Pending(u64),
+}
+
+#[cfg(feature = "controller")]
+pub(crate) struct PendingBooking(Option<u64>);
+
+#[cfg(feature = "controller")]
+impl Drop for PendingBooking {
+    fn drop(&mut self) {
+        PENDING_BOOKING.set(self.0);
+    }
+}
+
+#[cfg(feature = "controller")]
+static NEXT_PENDING: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "controller")]
+thread_local! {
+    static PENDING_BOOKING: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+#[cfg(feature = "controller")]
+pub(crate) fn pending_booking() -> PendingBooking {
+    PendingBooking(PENDING_BOOKING.replace(Some(0)))
+}
+
+#[inline(always)]
+fn booking_key(key: Key, allocate: bool) -> Key {
+    #[cfg(feature = "controller")]
+    if matches!(key, Key::Seed(_)) {
+        return match PENDING_BOOKING.get() {
+            None => key,
+            Some(0) if allocate => {
+                let id = NEXT_PENDING.fetch_add(1, Relaxed);
+                PENDING_BOOKING.set(Some(id));
+                Key::Pending(id)
+            }
+            Some(id) => Key::Pending(id),
+        };
+    }
+    let _ = allocate;
+    key
 }
 
 /// A booking as a word names it apart from its lease: the lease's generation, whose document
@@ -830,7 +875,11 @@ pub(crate) struct Bookings([Mutex<Standing>; SHARDS]);
 impl Bookings {
     fn of(&self, key: Key) -> &Mutex<Standing> {
         // A seed's low bits are drawn, and a lease's number counts up.
-        let (Key::Seed(number) | Key::Lease(number)) = key;
+        let number = match key {
+            Key::Seed(number) | Key::Lease(number) => number,
+            #[cfg(feature = "controller")]
+            Key::Pending(number) => number,
+        };
         let at = usize::try_from(number % SHARDS as u64).unwrap_or(0);
         &self.0[at % SHARDS]
     }
@@ -922,6 +971,7 @@ impl Admitted {
         pools: u8,
         picked: &Target,
     ) -> bool {
+        let key = booking_key(key, true);
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -1021,6 +1071,7 @@ impl Admitted {
     /// takes it at its send, which ends the part ([`Self::unbook`]), as
     /// its release does. Its prefill's end leaves it ([`Bookings::left`]).
     pub(crate) fn books_to_send(&self, key: Key) {
+        let key = booking_key(key, false);
         if let Some(booking) = self.bookings.of(key).lock().booked.get_mut(&key) {
             booking.to_send = true;
         }
@@ -1032,12 +1083,13 @@ impl Admitted {
     /// another document's engine, or a request that booked none. What
     /// the limits charged the request stands until its own end.
     pub(crate) fn unbook(&self, key: Key, pools: u8) {
-        self.bookings().unbook(key, pools);
+        self.bookings().unbook(booking_key(key, false), pools);
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn rekey(&self, seed: u64, lease: u64) {
-        self.bookings().rekey(seed, lease);
+        self.bookings()
+            .rekey(booking_key(Key::Seed(seed), false), lease);
     }
 
     /// Unwind-safe rollback of a newly recorded booking in `Booking::keep` /
@@ -1045,6 +1097,7 @@ impl Admitted {
     /// Releases local tallies and removes the map entry without calling
     /// `Worker::load()`, avoiding double-panics during unwind.
     pub(crate) fn rollback_unbook(&self, key: Key, pools: u8) {
+        let key = booking_key(key, false);
         let mut kept = self.bookings.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return;
@@ -1105,8 +1158,8 @@ impl Bookings {
     /// that lease never reach it. A lease whose own number keeps a booking
     /// already takes no second: the moved one ends at once.
     #[cfg(feature = "controller")]
-    fn rekey(&self, seed: u64, lease: u64) {
-        let (from, to) = (Key::Seed(seed), Key::Lease(lease));
+    fn rekey(&self, from: Key, lease: u64) {
+        let to = Key::Lease(lease);
         let Some(mut booking) = self.of(from).lock().booked.remove(&from) else {
             return;
         };
@@ -1252,6 +1305,7 @@ impl Admitted {
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
     ) -> (bool, bool) {
+        let key = booking_key(key, true);
         let mut kept = self.bookings.of(key).lock();
         let booked = kept.record(key, || self.put_on(load_limits, part, pools, picked));
         let stored = if charged.any() {
@@ -1336,7 +1390,7 @@ impl Admitted {
     #[cold]
     #[inline(never)]
     pub(crate) fn give_up_key(&self, key: Key, now: impl FnOnce() -> u64) {
-        if let Some(charged) = self.given_up_under(key) {
+        if let Some(charged) = self.given_up_under(booking_key(key, false)) {
             self.untrued(charged, now);
         }
     }

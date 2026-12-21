@@ -200,7 +200,7 @@ impl File {
     }
 
     #[inline(always)]
-    fn may_act(&self) -> bool {
+    pub(super) fn may_act(&self) -> bool {
         let worker = self.working.at_work.load(SeqCst);
         worker == 0 || worker == me()
     }

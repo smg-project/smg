@@ -1,5 +1,6 @@
 //! The decision slots: the threads the controller's decisions run on, each behind one bounded
-//! queue; requests shard by gateway and request ID, and decode calls follow their lease's file.
+//! queue; requests shard by gateway and request ID, report-sensitive stages keep one model on
+//! one decider, and decode calls follow their lease's file.
 
 use std::{
     array, io, mem,
@@ -39,7 +40,7 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
-        framework::{release, Engine},
+        framework::{admission::booked::pending_booking, release, Engine},
         in_process::{self, Asker},
         view::{fingerprint, Phase},
     },
@@ -270,6 +271,11 @@ pub(crate) const TERM_MARK: u32 = 3 << 30;
 /// need not all pass through one decider.
 pub(crate) fn past_mark(id: LeaseId) -> bool {
     (id.0 & u64::from(u32::MAX)) >= u64::from(TERM_MARK)
+}
+
+pub(crate) fn decider_of(model: &str, deciders: usize) -> usize {
+    let deciders = u64::try_from(deciders.max(1)).unwrap_or(1);
+    usize::try_from(fingerprint(model.as_bytes()) % deciders).unwrap_or(0)
 }
 
 pub(crate) fn shard_of(gateway: GatewayId, request_id: &[u8], deciders: usize) -> usize {
@@ -594,8 +600,28 @@ impl DecisionSlots {
             .max_by_key(|record| record.at)
     }
 
-    pub(crate) fn of(&self, gateway: GatewayId, request_id: &[u8]) -> usize {
+    pub(crate) fn of(&self, model: &str) -> usize {
+        decider_of(model, self.queues.len())
+    }
+
+    pub(crate) fn shard_of(&self, gateway: GatewayId, request_id: &[u8]) -> usize {
         shard_of(gateway, request_id, self.queues.len())
+    }
+
+    fn by_reports(&self, request: &Checked) -> bool {
+        self.reads.store.deciding(|world| {
+            let engine = world.spec().engine();
+            let model = request.model();
+            match request.phase() {
+                Phase::Prefill => {
+                    engine.refuses_by_reports(model, Phase::Prefill)
+                        || engine.refuses_by_reports(model, Phase::Decode)
+                        || (request.carries_items()
+                            && engine.refuses_by_reports(model, Phase::Encode))
+                }
+                phase => engine.refuses_by_reports(model, phase),
+            }
+        })
     }
 
     pub(crate) fn now(&self) -> Instant {
@@ -614,14 +640,21 @@ impl DecisionSlots {
         &self.reads.counts
     }
 
-    /// A decode call goes to its lease's file, else the `(gateway, request_id)` shard; `Some` is
-    /// the request back with why it took no place, for its submitter to answer.
+    /// A decode call goes to its lease's file, a report-sensitive stage to its model's decider,
+    /// else the `(gateway, request_id)` shard; `Some` is the request back with why it took no place.
     pub(crate) fn submit(&self, job: Job) -> Option<(Refused, Job)> {
         let home = job.request.decode_of().and_then(|lease| {
             let file = self.reads.store.file_of(lease);
             self.queues.get(file)
         });
-        let queue = home.unwrap_or_else(|| &self.queues[self.of(job.gateway, job.request.id())]);
+        let queue = home.unwrap_or_else(|| {
+            let slot = if self.queues.len() > 1 && self.by_reports(&job.request) {
+                self.of(job.request.model())
+            } else {
+                self.shard_of(job.gateway, job.request.id())
+            };
+            &self.queues[slot]
+        });
         match queue.try_send(job) {
             Ok(()) => None,
             Err(TrySendError::Full(job)) => Some((Refused::Full, job)),
@@ -973,27 +1006,32 @@ impl Deciding {
         let mut order = |world: &StoreSnapshot| {
             // The lease is filed and the stages notified before the read that lets the answer
             // leave, so that read judges both.
-            let engine = match entry {
-                Entry::Single => {
-                    let decided =
-                        frame_decision::decide(store, world, objects, &taken, frames, loads, own);
-                    made(decided, caught).map(|(decision, booked)| {
-                        let filed =
-                            filing::issue(store, world, objects, &taken, term, &decision, booked);
-                        (decision, filed, FiledBeside::Alone)
-                    })
-                }
-                Entry::Prefill => {
-                    let theirs = (&mut *frames, loads, own);
-                    prefill(store, world, objects, &taken, term, theirs, caught)
-                }
-                Entry::Decode(lease) => {
-                    let theirs = (&mut *frames, loads, own);
-                    decode_call(store, world, objects, &taken, lease, theirs, caught)
-                }
-                Entry::DecodeAlone => {
-                    let theirs = (&mut *frames, loads, own, counts.as_ref());
-                    decode_alone(store, world, objects, &taken, term, theirs, caught)
+            let engine = {
+                let _pending = pending_booking();
+                match entry {
+                    Entry::Single => {
+                        let decided = frame_decision::decide(
+                            store, world, objects, &taken, frames, loads, own,
+                        );
+                        made(decided, caught).map(|(decision, booked)| {
+                            let filed = filing::issue(
+                                store, world, objects, &taken, term, &decision, booked,
+                            );
+                            (decision, filed, FiledBeside::Alone)
+                        })
+                    }
+                    Entry::Prefill => {
+                        let theirs = (&mut *frames, loads, own);
+                        prefill(store, world, objects, &taken, term, theirs, caught)
+                    }
+                    Entry::Decode(lease) => {
+                        let theirs = (&mut *frames, loads, own);
+                        decode_call(store, world, objects, &taken, lease, theirs, caught)
+                    }
+                    Entry::DecodeAlone => {
+                        let theirs = (&mut *frames, loads, own, counts.as_ref());
+                        decode_alone(store, world, objects, &taken, term, theirs, caught)
+                    }
                 }
             };
             // The answer leaves under the term it was made under, or `Busy` does. Read before
