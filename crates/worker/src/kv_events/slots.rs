@@ -54,7 +54,7 @@ impl<T> EngineSlot<T> {
 
 /// Join and leave generations by object address. The `Weak` pins the allocation, so an address
 /// names one object while its entry stands, and pruning drops only dead objects: a live object's
-/// count never restarts (even on `Slots::drain`), so two equal reads mean no membership change.
+/// count never restarts (even on `Slots::drain`), so two equal reads mean no bump between.
 #[derive(Default)]
 pub(super) struct JoinGens {
     gens: HashMap<usize, (Weak<dyn Worker>, u64)>,
@@ -137,13 +137,15 @@ impl<T> Slots<T> {
     }
 
     /// Empty every slot: the members are dropped and the tasks handed out.
-    pub(super) fn drain(&mut self) -> Vec<(String, T)> {
+    pub(super) fn drain(&mut self, mut active: impl FnMut(&T) -> bool) -> Vec<(String, T)> {
         self.keys.clear();
         self.retire_cancels.clear();
         let mut gens = self.join_gens.lock();
         for slot in self.engines.values() {
-            for worker in slot.members.values().filter_map(|m| m.worker.upgrade()) {
-                gens.bump(&worker);
+            if slot.task.as_ref().is_some_and(&mut active) {
+                for worker in slot.members.values().filter_map(|m| m.worker.upgrade()) {
+                    gens.bump(&worker);
+                }
             }
         }
         gens.prune_dead();
@@ -343,7 +345,7 @@ mod tests {
         assert_eq!(slots.key_of(url), None);
 
         slots.join(ENGINE, &first, "m".to_string(), Loads);
-        assert!(slots.drain().is_empty(), "no task");
+        assert!(slots.drain(|_| true).is_empty(), "no task");
         assert_eq!(slots.key_of(url), None, "a drain forgets the URLs too");
     }
 
@@ -453,7 +455,10 @@ mod tests {
 
         slots.insert("grpc://elsewhere:9000".to_string(), 2);
         assert_eq!(slots.values().copied().collect::<Vec<_>>(), [2]);
-        assert_eq!(slots.drain(), [("grpc://elsewhere:9000".to_string(), 2)]);
+        assert_eq!(
+            slots.drain(|_| true),
+            [("grpc://elsewhere:9000".to_string(), 2)]
+        );
         assert!(slots.engines.is_empty(), "a drain takes the members too");
     }
 
@@ -529,25 +534,56 @@ mod tests {
         }
         let rank3 = rank_worker(3);
         slots.join(ENGINE, &rank3, "m".to_string(), Loads);
+        slots.insert(ENGINE.to_string(), 1);
         assert_eq!(slots.join_gens.lock().gens.len(), 2);
         assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
         assert_eq!(slots.join_gen(&rank3), 1);
+
+        let removing_member: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://removing:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .dp_config(0, 4)
+                .build(),
+        );
+        slots.join(
+            "grpc://removing:9000",
+            &removing_member,
+            "m".to_string(),
+            Loads,
+        );
+        slots.insert("grpc://removing:9000".to_string(), 0);
+        let taskless_member: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://notask:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .dp_config(0, 4)
+                .build(),
+        );
+        slots.join(
+            "grpc://notask:9000",
+            &taskless_member,
+            "m".to_string(),
+            Loads,
+        );
 
         {
             let dead = rank_worker(2);
             slots.join(ENGINE, &dead, "m".to_string(), Loads);
         }
-        assert_eq!(slots.join_gens.lock().gens.len(), 3);
+        assert_eq!(slots.join_gens.lock().gens.len(), 5);
         assert!(slots.retire_cancels.contains_key(rank1.url()));
 
-        slots.drain();
+        slots.drain(|&task| task == 1);
         assert!(slots.retire_cancels.is_empty());
-        assert_eq!(slots.join_gens.lock().gens.len(), 2);
+        assert_eq!(slots.join_gens.lock().gens.len(), 4);
         assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
         assert_eq!(slots.join_gen(&rank3), 2);
+        assert_eq!(slots.join_gen(&removing_member), 1);
+        assert_eq!(slots.join_gen(&taskless_member), 1);
 
-        drop(rank3);
-        slots.drain();
+        drop((rank3, removing_member, taskless_member));
+        slots.drain(|_| true);
         assert_eq!(slots.join_gens.lock().gens.len(), 1);
         assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
     }

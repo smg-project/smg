@@ -209,6 +209,12 @@ enum Slot {
     Removing(Reservation),
 }
 
+impl Slot {
+    fn is_live_active(&self) -> bool {
+        matches!(self, Self::Active(sub) if !sub.ended && sub.roster.strong_count() > 0)
+    }
+}
+
 type PendingRetire = (Weak<dyn Worker>, String, Arc<AtomicBool>, Arc<AtomicBool>);
 
 /// The task lifts it itself, since the registry's removal runs under a timeout and a reservation
@@ -541,7 +547,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     &handles,
                     &self.worker_registry,
                     std::slice::from_ref(worker),
-                    None,
+                    retire_on_drop.join_gen,
                 );
                 return;
             }
@@ -1540,7 +1546,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             self.stopped.store(true, Ordering::Relaxed);
             let mut active = Vec::new();
             let mut leaving: Vec<_> = handles.leaving.drain().map(|(_, (_, done))| done).collect();
-            for (key, slot) in handles.drain() {
+            for (key, slot) in handles.drain(Slot::is_live_active) {
                 match slot {
                     Slot::Active(sub) => active.push((sub.worker_url.clone(), sub)),
                     // The task behind a removal under way lifts its own
@@ -1647,7 +1653,7 @@ impl<H: KvEventHost> Drop for KvEventCollector<H> {
         // Pairs with the fence ahead of a task's read of the flag.
         fence(Ordering::SeqCst);
         if let Ok(mut handles) = self.worker_handles.try_lock() {
-            for (_, slot) in handles.drain() {
+            for (_, slot) in handles.drain(Slot::is_live_active) {
                 if let Slot::Active(sub) = slot {
                     let _ = sub.shutdown_tx.send(());
                     sub.handle.abort(); // Can't await in Drop, abort as fallback
@@ -6254,5 +6260,455 @@ mod tests {
             .await
             .expect("stop() must finish once first subscription teardown unblocks");
         assert_eq!(sink.removed_urls.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn completed_duplicate_reconcile_behind_stop_preserves_still_running_streams_wedged_veto()
+    {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Instant,
+        };
+
+        use crate::{
+            common_proto::EngineLoad, health::liveness, load::monitor::WorkerMonitor,
+            runtime::StallReason, test_support::LoadReaders, worker::WorkerStatus,
+        };
+
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+
+        let (sink, host) = NotifyHost::pair();
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let worker_a = unconnected_grpc_worker_at("grpc://127.0.0.1:66");
+        let worker_b = unconnected_grpc_worker_at("grpc://127.0.0.1:67");
+        let worker_c = unconnected_grpc_worker_at("grpc://127.0.0.1:68");
+        for worker in [&worker_a, &worker_b] {
+            worker.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(worker)).expect("register");
+            let opened = host.opened.notified();
+            tokio::pin!(opened);
+            opened.as_mut().enable();
+            collector
+                .reconcile_worker(worker, |_| Some(SubscriptionKind::Events))
+                .await;
+            opened.await;
+        }
+        worker_c.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker_c)).expect("register");
+        monitor.apply_pushed_load(&worker_c, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt_c = worker_c.runtime_state().expect("runtime c");
+        assert!(rt_c.engine_stalled());
+        assert_eq!(worker_c.stall_reason(), Some(StallReason::Wedged));
+
+        let (release_tx, release_rx) = sync_mpsc::channel();
+        *sink.release.lock() = Some(release_rx);
+
+        let lock_guard = collector.worker_handles.lock().await;
+        let mut stop = Box::pin(collector.stop());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "stop() must queue on the held slot lock"
+        );
+        let want_events = |_: &Arc<dyn Worker>| Some(SubscriptionKind::Events);
+        let mut dup_a = Box::pin(collector.reconcile_worker(&worker_a, want_events));
+        let mut dup_b = Box::pin(collector.reconcile_worker(&worker_b, want_events));
+        let mut add_c = Box::pin(collector.reconcile_worker(&worker_c, want_events));
+        assert!(
+            dup_a.as_mut().poll(&mut cx).is_pending(),
+            "duplicate reconcile for A must queue behind stop()"
+        );
+        assert!(
+            dup_b.as_mut().poll(&mut cx).is_pending(),
+            "duplicate reconcile for B must queue behind stop()"
+        );
+        assert!(
+            add_c.as_mut().poll(&mut cx).is_pending(),
+            "non-member reconcile for C must queue behind stop()"
+        );
+        drop(lock_guard);
+
+        let entered = sink.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            () = &mut stop => {
+                panic!("stop() must block while the first subscription's teardown is held");
+            }
+        }
+
+        let removed = sink.removed_urls.lock().clone();
+        assert_eq!(
+            removed.len(),
+            1,
+            "stop() drains subscriptions sequentially; only one subscription may be tearing down"
+        );
+        let still_running = if removed[0] == worker_a.url() {
+            &worker_b
+        } else {
+            assert_eq!(removed[0], worker_b.url());
+            &worker_a
+        };
+
+        monitor.apply_pushed_load(still_running, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt = still_running.runtime_state().expect("runtime");
+        assert!(rt.engine_stalled());
+        assert_eq!(still_running.stall_reason(), Some(StallReason::Wedged));
+
+        tokio::time::timeout(Duration::from_secs(5), dup_a)
+            .await
+            .expect("dup_a completed behind stop()");
+        tokio::time::timeout(Duration::from_secs(5), dup_b)
+            .await
+            .expect("dup_b completed behind stop()");
+        tokio::time::timeout(Duration::from_secs(5), add_c)
+            .await
+            .expect("add_c completed behind stop()");
+
+        assert_eq!(
+            sink.removed_urls.lock().len(),
+            1,
+            "second subscription must still be running when the duplicate reconcile completes"
+        );
+        assert!(
+            rt.engine_stalled(),
+            "completed duplicate reconcile behind stop() must not clear a still-running stream's engine_stalled"
+        );
+        assert_eq!(
+            still_running.stall_reason(),
+            Some(StallReason::Wedged),
+            "completed duplicate reconcile behind stop() must not clear a still-running stream's Wedged veto"
+        );
+        assert!(
+            !rt_c.engine_stalled(),
+            "non-member worker completing behind stop() must still retire unstarted engine_stalled"
+        );
+        liveness::on_load_poll(&worker_c, Some(&rt_c), 0);
+        liveness::sweep_with(
+            &worker_c,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            worker_c.stall_reason(),
+            None,
+            "non-member worker must not stay Wedged after completing behind stop()"
+        );
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("stop() must finish once first subscription teardown unblocks");
+        assert_eq!(sink.removed_urls.lock().len(), 2);
+
+        let (sink2, host2) = NotifyHost::pair();
+        let registry2 = Arc::new(WorkerRegistry::new());
+        let monitor2 = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry2),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector2 = KvEventCollector::new(Arc::clone(&host2));
+        collector2.set_worker_registry(&registry2);
+        collector2.set_load_sink(&monitor2);
+
+        let worker_d = unconnected_grpc_worker_at("grpc://127.0.0.1:69");
+        worker_d.set_status(WorkerStatus::Ready);
+        registry2.register(Arc::clone(&worker_d)).expect("register");
+        let opened = host2.opened.notified();
+        tokio::pin!(opened);
+        opened.as_mut().enable();
+        collector2
+            .reconcile_worker(&worker_d, |_| Some(SubscriptionKind::Events))
+            .await;
+        opened.await;
+
+        monitor2.apply_pushed_load(&worker_d, 0, &stalled_load, Instant::now());
+        monitor2.flush_pushed_for_test();
+        let rt_d = worker_d.runtime_state().expect("runtime d");
+        assert!(rt_d.engine_stalled());
+        assert_eq!(worker_d.stall_reason(), Some(StallReason::Wedged));
+
+        let (release_tx2, release_rx2) = sync_mpsc::channel();
+        *sink2.release.lock() = Some(release_rx2);
+        let mut switch =
+            Box::pin(collector2.reconcile_worker(&worker_d, |_| Some(SubscriptionKind::Loads)));
+        tokio::select! {
+            biased;
+            () = sink2.entered.notified() => {}
+            () = &mut switch => {
+                panic!("reconcile_worker must block on Events shutdown");
+            }
+        }
+
+        let mut stop2 = Box::pin(collector2.stop());
+        assert!(
+            stop2.as_mut().poll(&mut cx).is_pending(),
+            "stop() must wait for blocked Removing reservation"
+        );
+        assert!(collector2.stopped.load(Ordering::Relaxed));
+
+        let _ = release_tx2.send(());
+        tokio::time::timeout(Duration::from_secs(5), stop2)
+            .await
+            .expect("stop() must finish once Events shutdown unblocks");
+        tokio::time::timeout(Duration::from_secs(5), switch)
+            .await
+            .expect("detached kind-switch reconcile must complete after stop()");
+
+        assert!(
+            !rt_d.engine_stalled(),
+            "detached kind-switch worker completing after stop() drain must retire engine_stalled"
+        );
+        liveness::on_load_poll(&worker_d, Some(&rt_d), 0);
+        liveness::sweep_with(
+            &worker_d,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            worker_d.stall_reason(),
+            None,
+            "detached kind-switch worker must not stay Wedged after completing behind stop()"
+        );
+    }
+
+    #[tokio::test]
+    async fn draining_removing_slot_after_stop_still_retires_stranded_rank_stall() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Instant,
+        };
+
+        use crate::{
+            common_proto::EngineLoad, health::liveness, load::monitor::WorkerMonitor,
+            runtime::StallReason, test_support::LoadReaders, worker::WorkerStatus,
+        };
+
+        let (_, host) = NotifyHost::pair();
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let base_url = "grpc://127.0.0.1:70";
+        let make_rank = |rank: usize| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(base_url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .dp_config(rank, 3)
+                    .build(),
+            )
+        };
+        let (rank0, rank1, rank2) = (make_rank(0), make_rank(1), make_rank(2));
+        for worker in [&rank0, &rank1, &rank2] {
+            worker.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(worker)).expect("register");
+            collector
+                .reconcile_worker(worker, |_| Some(SubscriptionKind::Loads))
+                .await;
+        }
+
+        let shared = KvEventCollector::<NotifyHost>::slot_key(&rank0, SubscriptionKind::Loads);
+        let old_sub = match collector.worker_handles.lock().await.remove(&shared) {
+            Some(Slot::Active(sub)) => sub,
+            _ => panic!("expected active shared Loads slot"),
+        };
+        let _ = old_sub.shutdown_tx.send(());
+        let _ = old_sub.handle.await;
+
+        let (loads_shutdown_tx, loads_shutdown_rx) = oneshot::channel();
+        let (loads_done_tx, loads_done_rx) = watch::channel(());
+        let (loads_entered_tx, mut loads_entered_rx) = oneshot::channel();
+        let (loads_release_tx, loads_release_rx) = oneshot::channel::<()>();
+        let loads_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let loads_roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers([
+            &rank0, &rank1, &rank2,
+        ])));
+        let loads_roster_obs = Arc::clone(&loads_roster);
+        let loads_roster_weak = Arc::downgrade(&loads_roster);
+        let loads_key_task = shared.clone();
+        let collector_task = Arc::clone(&collector);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test subscription task awaited before test exit"
+        )]
+        let loads_handle = tokio::spawn(async move {
+            let _roster = loads_roster;
+            let _ = loads_shutdown_rx.await;
+            let _ = loads_entered_tx.send(());
+            let _ = loads_release_rx.await;
+            drop(_roster);
+            let start = collector_task.start();
+            KvEventCollector::<NotifyHost>::lift_turn(&start, &loads_key_task, loads_id, false)
+                .await;
+            drop(loads_done_tx);
+        });
+        {
+            let mut handles = collector.worker_handles.lock().await;
+            handles.insert(
+                shared.clone(),
+                Slot::Active(WorkerSubscription {
+                    id: loads_id,
+                    handle: loads_handle,
+                    model_id: "m".to_string(),
+                    kind: SubscriptionKind::Loads,
+                    worker_url: rank0.url().to_string(),
+                    roster: loads_roster_weak,
+                    runtime: rank0.runtime_state().as_ref().map(Arc::downgrade),
+                    shutdown_tx: loads_shutdown_tx,
+                    done: loads_done_rx,
+                    join_error: metrics::Counter::noop(),
+                    unavailable: metrics::Gauge::noop(),
+                    ended: false,
+                }),
+            );
+        }
+
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        for (rank, worker) in [(1i32, &rank1), (2i32, &rank2)] {
+            monitor.apply_pushed_load(worker, rank, &stalled_load, Instant::now());
+        }
+        monitor.flush_pushed_for_test();
+        let rt1 = rank1.runtime_state().expect("runtime 1");
+        let rt2 = rank2.runtime_state().expect("runtime 2");
+        assert!(rt1.engine_stalled() && rt2.engine_stalled());
+        assert_eq!(rank1.stall_reason(), Some(StallReason::Wedged));
+        assert_eq!(rank2.stall_reason(), Some(StallReason::Wedged));
+
+        let mut rank0_switch =
+            Box::pin(collector.reconcile_worker(&rank0, |_| Some(SubscriptionKind::Events)));
+        tokio::select! {
+            biased;
+            res = &mut loads_entered_rx => res.expect("shared Loads entered shutdown"),
+            () = &mut rank0_switch => {
+                panic!("rank 0 switch must block on shared Loads shutdown");
+            }
+        }
+        assert!(
+            loads_roster_obs.load().all().is_empty(),
+            "begin_removal must empty the shared Loads roster"
+        );
+        {
+            let handles = collector.worker_handles.lock().await;
+            assert!(matches!(handles.get(&shared), Some(Slot::Removing(_))));
+            assert_eq!(handles.key_of(rank1.url()), Some(shared.as_str()));
+            assert_eq!(handles.key_of(rank2.url()), Some(shared.as_str()));
+        }
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut rank1_waiter =
+            Box::pin(collector.reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads)));
+        let mut rank2_waiter =
+            Box::pin(collector.reconcile_worker(&rank2, |_| Some(SubscriptionKind::Loads)));
+        assert!(
+            rank1_waiter.as_mut().poll(&mut cx).is_pending(),
+            "rank 1 Loads reconcile must park on Removing reservation"
+        );
+        assert!(
+            rank2_waiter.as_mut().poll(&mut cx).is_pending(),
+            "rank 2 Loads reconcile must park on Removing reservation"
+        );
+        assert!(
+            collector.worker_handles.try_lock().is_ok(),
+            "waiters must release slot lock before awaiting Removing reservation"
+        );
+
+        let mut stop = Box::pin(collector.stop());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "stop() must wait for blocked Removing reservation"
+        );
+        assert!(collector.stopped.load(Ordering::Relaxed));
+
+        let _ = loads_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("stop() must finish once shared Loads shutdown unblocks");
+        tokio::time::timeout(Duration::from_secs(5), rank0_switch)
+            .await
+            .expect("rank 0 switch must complete after stop()");
+
+        drop(rank1_waiter);
+        assert!(
+            !rt1.engine_stalled(),
+            "dropping rank 1's Loads waiter after stop() drained a Removing slot must retire engine_stalled"
+        );
+        liveness::on_load_poll(&rank1, Some(&rt1), 0);
+        liveness::sweep_with(
+            &rank1,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            rank1.stall_reason(),
+            None,
+            "fallback polls must not preserve Wedged after stranded rank 1's waiter drops"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), rank2_waiter)
+            .await
+            .expect("rank 2 waiter must complete after stop()");
+        assert!(
+            !rt2.engine_stalled(),
+            "completing rank 2's Loads waiter after stop() drained a Removing slot must retire engine_stalled"
+        );
+        liveness::on_load_poll(&rank2, Some(&rt2), 0);
+        liveness::sweep_with(
+            &rank2,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            rank2.stall_reason(),
+            None,
+            "fallback polls must not preserve Wedged after stranded rank 2's waiter completes"
+        );
     }
 }
