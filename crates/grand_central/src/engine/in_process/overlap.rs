@@ -604,40 +604,30 @@ enum Speaks {
 }
 
 trait Stamp: Copy {
-    fn stated(self) -> Option<u32>;
+    fn stated(self) -> Option<u64>;
 
     #[inline(always)]
-    fn kept(self) -> bool {
-        false
+    fn merge(self, _other: u64) -> Self {
+        self
     }
 }
 
 impl Stamp for () {
     #[inline(always)]
-    fn stated(self) -> Option<u32> {
+    fn stated(self) -> Option<u64> {
         None
     }
 }
 
-impl Stamp for u32 {
+impl Stamp for u64 {
     #[inline(always)]
-    fn stated(self) -> Option<u32> {
+    fn stated(self) -> Option<u64> {
         Some(self)
     }
-}
-
-#[derive(Clone, Copy)]
-struct Kept(u32);
-
-impl Stamp for Kept {
-    #[inline(always)]
-    fn stated(self) -> Option<u32> {
-        Some(self.0)
-    }
 
     #[inline(always)]
-    fn kept(self) -> bool {
-        true
+    fn merge(self, other: u64) -> Self {
+        self.max(other)
     }
 }
 
@@ -654,8 +644,8 @@ struct RecordRead {
 }
 
 /// Writes stamp by it and reads ask by it; a block keeps its low 31 bits, so both wrap alike.
-const fn stamp_of(now_micros: u64) -> u32 {
-    (now_micros / 1_000) as u32
+const fn stamp_of(now_micros: u64) -> u64 {
+    now_micros / 1_000
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -770,7 +760,7 @@ impl PrefixRecord {
         target: WorkerId,
         tick: u16,
         left: u64,
-        stamp: S,
+        (stamp, ends): (S, &mut Vec<(usize, u64)>),
     ) -> Option<usize> {
         if keys.is_empty() {
             return None;
@@ -789,8 +779,11 @@ impl PrefixRecord {
             }
             match stamp.stated() {
                 Some(at) => {
-                    let kept = stamp.kept();
-                    predictor.record_stamped(&keys[..end], done, target, tick, at, kept);
+                    predictor.record_stamped(&keys[..end], done, target, tick, at, ends);
+                    if !ends.is_empty() {
+                        let past = ends.partition_point(|&(depth, _)| depth <= end);
+                        ends.drain(..past);
+                    }
                 }
                 None => predictor.record_behind(&keys[..end], done, target, tick),
             }
@@ -1774,14 +1767,19 @@ impl Table {
         let (_, mut read) = self.read_record(record, facts, reader, keys, deepest);
         let timed = Self::timed(facts.hash_kind, reader);
         for write in waiting.standing(record, read.left) {
-            let behind = timed && !write.stamped_within(stamp_of(facts.now_micros), reader.0);
-            let word = if behind { Reader::EVENTS } else { reader };
-            let spoken = self.spoken_row(write.target, facts.hash_kind, word);
-            if spoken.is_none() {
+            let spoken = |r| self.spoken_row(write.target, facts.hash_kind, r).is_some();
+            if !spoken(reader) {
                 continue;
             }
-            let blocks = shared(&write.keys, keys) as u32;
-            if blocks < read.blocks || (blocks == read.blocks && !read.waits) {
+            let mut blocks = shared(&write.keys, keys) as u32;
+            if timed && blocks > 0 {
+                let now = stamp_of(facts.now_micros);
+                let live = write.live_blocks(blocks as usize, now, reader.0) as u32;
+                if live < blocks && !spoken(Reader::EVENTS) {
+                    blocks = live;
+                }
+            }
+            if blocks == 0 || blocks < read.blocks || (blocks == read.blocks && !read.waits) {
                 continue;
             }
             if blocks > read.blocks {
@@ -2140,6 +2138,7 @@ struct Buffers {
     /// no row.
     column: Column,
     waiting: Waiting,
+    ends: Vec<(usize, u64)>,
     depth: NamedDepth,
 }
 
@@ -2159,6 +2158,7 @@ impl Buffers {
             refused: Vec::new(),
             column: Column::new(),
             waiting: Waiting::new(),
+            ends: Vec::new(),
             depth: NamedDepth::default(),
         }
     }
@@ -2170,13 +2170,24 @@ struct WaitingWrite {
     done: usize,
     target: WorkerId,
     left: u64,
-    stamp: Option<u32>,
+    stamp: Option<u64>,
+    ends: Vec<(usize, u64)>,
 }
 
 impl WaitingWrite {
-    fn stamped_within(&self, now: u32, within: u32) -> bool {
-        self.stamp
+    fn live_blocks(&self, shared: usize, now: u64, within: u32) -> usize {
+        let within = u64::from(within);
+        if self
+            .stamp
             .is_some_and(|stamp| now.wrapping_sub(stamp) <= within)
+        {
+            return shared;
+        }
+        self.ends
+            .iter()
+            .rev()
+            .find(|&&(_, stamp)| now.wrapping_sub(stamp) <= within)
+            .map_or(0, |&(depth, _)| shared.min(depth))
     }
 
     fn leave_out(&self) {
@@ -2184,6 +2195,24 @@ impl WaitingWrite {
             self.record.left_out.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+fn push_end(ends: &mut Vec<(usize, u64)>, depth: usize, stamp: u64) {
+    if let Ok(at) = ends.binary_search_by_key(&depth, |&(d, _)| d) {
+        ends[at].1 = ends[at].1.max(stamp);
+        return;
+    }
+    if ends.len() >= Waiting::MOST {
+        let Some((old, &(_, s))) = ends.iter().enumerate().min_by_key(|(_, e)| e.1) else {
+            return;
+        };
+        if stamp <= s {
+            return;
+        }
+        ends.remove(old);
+    }
+    let at = ends.partition_point(|&(d, _)| d < depth);
+    ends.insert(at, (depth, stamp));
 }
 
 /// The calling thread's writes of a record that met a held lock, so no decision waits for that
@@ -2215,26 +2244,58 @@ impl Waiting {
             .filter(move |write| std::ptr::eq(&*write.record, record) && write.left == left)
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn take_leading(
         &mut self,
         record: &PrefixRecord,
         keys: &[u64],
         target: WorkerId,
         left: u64,
-    ) -> Option<usize> {
-        let found = self.writes.iter().enumerate().find(|(_, write)| {
+        timed: bool,
+        ends: &mut Vec<(usize, u64)>,
+    ) -> (usize, Option<u64>) {
+        ends.clear();
+        let matches = |write: &WaitingWrite| {
             let last = write.keys.last();
             let leads = last.is_some_and(|key| keys.get(write.keys.len() - 1) == Some(key));
             leads && write.target == target && std::ptr::eq(&*write.record, record)
-        });
-        let (at, kept) = found?;
-        if kept.left != left && kept.left == record.left.load(Ordering::Relaxed) {
-            return None;
+        };
+        if self
+            .writes
+            .iter()
+            .any(|w| matches(w) && w.left != left && w.left == record.left.load(Ordering::Relaxed))
+        {
+            return (0, None);
         }
-        let write = self.writes.remove(at);
-        self.spare.push(write.keys);
-        (write.left == left).then_some(write.done)
+        let (mut done, mut merged) = (0usize, None::<u64>);
+        let mut at = 0;
+        while at < self.writes.len() {
+            let w = &self.writes[at];
+            let keep_timed = w.left == left && !timed && (w.stamp.is_some() || !w.ends.is_empty());
+            if !matches(w) || keep_timed {
+                at += 1;
+                continue;
+            }
+            let write = self.writes.remove(at);
+            let len = write.keys.len();
+            self.spare.push(write.keys);
+            if write.left != left {
+                continue;
+            }
+            done = done.max(write.done);
+            if !timed {
+                continue;
+            }
+            for (depth, stamp) in write.ends.into_iter().chain(write.stamp.map(|s| (len, s))) {
+                if depth == keys.len() {
+                    merged = Some(merged.map_or(stamp, |cur| cur.max(stamp)));
+                } else if depth < keys.len() {
+                    push_end(ends, depth, stamp);
+                }
+            }
+        }
+        (done, merged)
     }
 
     fn keep(
@@ -2244,7 +2305,7 @@ impl Waiting {
         done: usize,
         target: WorkerId,
         read: RecordRead,
-        stamp: Option<u32>,
+        (stamp, ends): (Option<u64>, Vec<(usize, u64)>),
     ) {
         if self.writes.len() >= Self::MOST {
             let oldest = self.writes.remove(0);
@@ -2260,6 +2321,7 @@ impl Waiting {
             target,
             left: read.left,
             stamp,
+            ends,
         });
     }
 
@@ -2268,8 +2330,8 @@ impl Waiting {
             let (record, keys) = (&write.record, &write.keys);
             let (from, target, left) = (write.done, write.target, write.left);
             let done = match write.stamp {
-                Some(stamp) => record.write(keys, from, target, tick, left, Kept(stamp)),
-                None => record.write(keys, from, target, tick, left, ()),
+                Some(s) => record.write(keys, from, target, tick, left, (s, &mut write.ends)),
+                None => record.write(keys, from, target, tick, left, ((), &mut write.ends)),
             };
             if let Some(done) = done {
                 write.done = done;
@@ -2321,20 +2383,29 @@ fn write_behind<S: Stamp>(
     read: &RecordRead,
     held: bool,
     target: WorkerId,
-    stamp: S,
+    mut stamp: S,
 ) {
-    let Buffers { keys, waiting, .. } = buffers;
-    let waited = waiting.take_leading(record, keys, target, read.left);
+    let (keys, waiting, ends) = (&mut buffers.keys, &mut buffers.waiting, &mut buffers.ends);
+    let timed = stamp.stated().is_some();
+    let waited = if waiting.writes.is_empty() {
+        0
+    } else {
+        let (done, merged) = waiting.take_leading(record, keys, target, read.left, timed, ends);
+        stamp = merged.map_or(stamp, |m| stamp.merge(m));
+        done
+    };
     let named = if held && !read.waits {
         read.blocks as usize
     } else {
         0
     };
-    let known = named.max(waited.unwrap_or(0));
-    let done = record.write(keys, known, target, read.tick, read.left, stamp);
-    if let Some(done) = done.filter(|&done| done < keys.len()) {
-        waiting.keep(record, keys, done, target, *read, stamp.stated());
+    let known = named.max(waited);
+    let done = record.write(keys, known, target, read.tick, read.left, (stamp, ends));
+    if let Some(done) = done.filter(|&done| done < keys.len() || timed) {
+        let kept = (stamp.stated(), mem::take(ends));
+        waiting.keep(record, keys, done, target, *read, kept);
     } else {
+        ends.clear();
         waiting.write_on(read.tick);
     }
 }

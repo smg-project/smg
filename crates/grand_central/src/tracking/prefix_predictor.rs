@@ -114,6 +114,7 @@ pub struct PrefixPredictor {
     blocks: usize,
     dropped: u64,
     stamps: Vec<Box<[u32]>>,
+    latest_stamp: u64,
 }
 
 /// The bit of a stamp's word that says a write stamped the block; with it clear, the block
@@ -122,6 +123,12 @@ const STAMP_LEFT: u32 = 1 << 31;
 
 /// The low 31 bits of the caller's clock, in milliseconds.
 const STAMP_CLOCK: u32 = STAMP_LEFT - 1;
+
+#[inline(always)]
+fn stamp_at(stamp: u64, ends: &[(usize, u64)], depth: usize) -> u64 {
+    ends.iter()
+        .fold(stamp, |s, &(d, at)| if d >= depth { s.max(at) } else { s })
+}
 
 /// What a read found: the deepest block of the request that a worker of the pool was sent, and the
 /// workers sent it.
@@ -150,13 +157,13 @@ impl<'a> DeepestPrefix<'a> {
         not(any(test, feature = "in-process")),
         expect(dead_code, reason = "the engine over worker lists reads it")
     )]
-    pub(crate) fn stamped_within(&self, now: u32, within: u32) -> bool {
+    pub(crate) fn stamped_within(&self, now: u64, within: u32) -> bool {
         let at = self.at as usize;
         let stamps = self.predictor.stamps.get(at / CHUNK);
         let stamp = stamps.and_then(|stamps| stamps.get(at % CHUNK));
         self.at != NONE
             && stamp.is_some_and(|&stamp| {
-                stamp & STAMP_LEFT != 0 && now.wrapping_sub(stamp) & STAMP_CLOCK <= within
+                stamp & STAMP_LEFT != 0 && (now as u32).wrapping_sub(stamp) & STAMP_CLOCK <= within
             })
     }
 
@@ -203,6 +210,7 @@ impl PrefixPredictor {
             blocks: 0,
             dropped: 0,
             stamps: Vec::new(),
+            latest_stamp: 0,
         }
     }
 
@@ -288,11 +296,10 @@ impl PrefixPredictor {
         worker: WorkerId,
         tick: u16,
     ) {
-        self.write::<false>(keys, known, worker, tick, 0, false);
+        self.write::<false>(keys, known, worker, tick, 0, &[]);
     }
 
-    /// A write the caller kept (`kept`) moves no later stamp back: a block keeps a stamp ahead of
-    /// `stamp` by at most half the clock's range.
+    /// Moves no later stamp back within a 31-bit clock range behind the newest write seen.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
         expect(dead_code, reason = "the engine over worker lists writes by it")
@@ -303,10 +310,10 @@ impl PrefixPredictor {
         known: usize,
         worker: WorkerId,
         tick: u16,
-        stamp: u32,
-        kept: bool,
+        stamp: u64,
+        ends: &[(usize, u64)],
     ) {
-        self.write::<true>(keys, known, worker, tick, stamp, kept);
+        self.write::<true>(keys, known, worker, tick, stamp, ends);
     }
 
     #[inline(always)]
@@ -316,8 +323,8 @@ impl PrefixPredictor {
         known: usize,
         worker: WorkerId,
         tick: u16,
-        stamp: u32,
-        kept: bool,
+        stamp: u64,
+        ends: &[(usize, u64)],
     ) {
         let blocks = keys.len();
         if blocks == 0 {
@@ -345,7 +352,12 @@ impl PrefixPredictor {
         };
         let need = blocks - held;
         if STAMPED {
-            self.stamp(before, stamp, kept);
+            for &(depth, end_stamp) in ends.iter().filter(|&&(d, _)| d > 0 && d < held) {
+                if let Some(at) = self.probe(keys, depth - 1, Ask::Holds(place)) {
+                    self.stamp(at, end_stamp);
+                }
+            }
+            self.stamp(before, stamp_at(stamp, ends, held));
         }
         if need == 0 {
             self.end_at(before, tick);
@@ -395,7 +407,7 @@ impl PrefixPredictor {
                 self.placements += 1;
             }
             if STAMPED {
-                self.stamp(block, stamp, kept);
+                self.stamp(block, stamp_at(stamp, ends, at + 1));
             }
             before = block;
         }
@@ -704,7 +716,7 @@ impl PrefixPredictor {
         self.block_mut(at).touched = tick;
     }
 
-    fn stamp(&mut self, at: u32, stamp: u32, kept: bool) {
+    fn stamp(&mut self, at: u32, stamp: u64) {
         if at == NONE {
             return;
         }
@@ -715,13 +727,21 @@ impl PrefixPredictor {
             self.fit_stamps();
         }
         let place = &mut self.stamps[at as usize / CHUNK][at as usize % CHUNK];
-        if kept && *place & STAMP_LEFT != 0 {
-            let ahead = place.wrapping_sub(stamp) & STAMP_CLOCK;
-            if ahead != 0 && ahead <= STAMP_CLOCK / 2 {
+        if stamp >= self.latest_stamp {
+            self.latest_stamp = stamp;
+        } else {
+            let behind = self.latest_stamp - stamp;
+            if behind >= u64::from(STAMP_LEFT) {
                 return;
             }
+            if *place & STAMP_LEFT != 0 {
+                let existing_age = (self.latest_stamp as u32).wrapping_sub(*place) & STAMP_CLOCK;
+                if behind >= u64::from(existing_age) {
+                    return;
+                }
+            }
         }
-        *place = STAMP_LEFT | (stamp & STAMP_CLOCK);
+        *place = STAMP_LEFT | (stamp as u32 & STAMP_CLOCK);
     }
 
     #[cold]

@@ -243,3 +243,247 @@ fn a_model_whose_index_holds_no_block_reads_no_accounting_time() {
     assert_eq!(table.reader, Reader::EVENTS);
     assert!(!table.named_by_record());
 }
+
+fn paired_accounting_bed(time: Option<u64>) -> Bed {
+    use crate::document::spec::ScoreSpec;
+
+    let spec = paired_as(|mut document| {
+        for profile in document.profiles.values_mut() {
+            for stage in &mut profile.score {
+                if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                    prefix.accounting_ttl_ms = time;
+                }
+            }
+        }
+        document
+    });
+    let (affinity, _, index) = hosted(true);
+    let index = index.expect("the index");
+    let other = hashes_of(&prompt(9_000, 1));
+    store(&index, 0, &other);
+    store(&index, 1, &other);
+    Bed::new(affinity, spec, 3)
+}
+
+#[test]
+fn under_an_accounting_time_an_older_write_preserves_a_newer_queued_stamp() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = paired_accounting_bed(Some(200));
+                let asked = prompt(1_000, 4);
+                let early = request(&asked, 7, NOW);
+                let (early_col, early_read) = bed.column(&early, Phase::Prefill);
+                let early_read = early_read.expect("the record speaks for a prefill");
+                let late = request(&asked, 7, NOW + 100 * MS);
+                let (late_col, late_read) = bed.column(&late, Phase::Prefill);
+                let late_read = late_read.expect("the record speaks for a prefill");
+                bed.affinity.while_held(|| {
+                    record_by_column(
+                        &bed.pool,
+                        Phase::Prefill,
+                        &late,
+                        late_read,
+                        &late_col,
+                        bed.ids[1],
+                    );
+                });
+                record_by_column(
+                    &bed.pool,
+                    Phase::Prefill,
+                    &early,
+                    early_read,
+                    &early_col,
+                    bed.ids[1],
+                );
+                let side = |now: u64| held(&bed.column(&request(&asked, 7, now), Phase::Prefill).0);
+                let sent = [(0, 0), (0, 4), (0, 0)];
+                assert_eq!(side(NOW + 201 * MS), sent);
+                assert_eq!(side(NOW + 300 * MS), sent);
+                assert_eq!(side(NOW + 301 * MS), [(0, 0); 3]);
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn under_an_accounting_time_a_longer_write_preserves_a_shorter_queued_prefix_stamp() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                let three = prompt(1_000, 3);
+                let four = prompt(1_000, 4);
+                bed.decide(&request(&three, 7, NOW), Some(1));
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&two, 7, NOW + 210 * MS), Some(1));
+                });
+                bed.decide(&request(&four, 7, NOW + 220 * MS), Some(1));
+                assert_eq!(bed.holders(&two, NOW + 231 * MS), [(1, 0, 2)]);
+                assert_eq!(bed.holders(&two, NOW + 410 * MS), [(1, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 411 * MS).is_empty());
+                assert_eq!(bed.holders(&four, NOW + 420 * MS), [(1, 0, 4)]);
+                assert!(bed.holders(&four, NOW + 421 * MS).is_empty());
+                assert!(bed.holders(&prompt(1_000, 1), NOW + 231 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn under_an_accounting_time_a_delayed_fresh_write_moves_no_later_stamp_back() {
+    let bed = paired_accounting_bed(Some(200));
+    let asked = prompt(1_000, 4);
+    let early = request(&asked, 7, NOW);
+    let (early_col, early_read) = bed.column(&early, Phase::Prefill);
+    let early_read = early_read.expect("the record speaks for a prefill");
+    let late = request(&asked, 7, NOW + 100 * MS);
+    let (late_col, late_read) = bed.column(&late, Phase::Prefill);
+    let late_read = late_read.expect("the record speaks for a prefill");
+    record_by_column(
+        &bed.pool,
+        Phase::Prefill,
+        &late,
+        late_read,
+        &late_col,
+        bed.ids[1],
+    );
+    record_by_column(
+        &bed.pool,
+        Phase::Prefill,
+        &early,
+        early_read,
+        &early_col,
+        bed.ids[0],
+    );
+    let side = |now: u64| held(&bed.column(&request(&asked, 7, now), Phase::Prefill).0);
+    let both = [(0, 4), (0, 4), (0, 0)];
+    assert_eq!(side(NOW + 201 * MS), both);
+    assert_eq!(side(NOW + 300 * MS), both);
+    assert_eq!(side(NOW + 301 * MS), [(0, 0); 3]);
+    assert_eq!(bed.affinity.left_out(), 0);
+}
+
+#[test]
+fn under_an_accounting_time_chained_held_merges_preserve_prefix_stamps() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                let three = prompt(1_000, 3);
+                let four = prompt(1_000, 4);
+                bed.decide(&request(&three, 7, NOW), Some(1));
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&two, 7, NOW + 210 * MS), Some(1));
+                    bed.decide(&request(&four, 7, NOW + 220 * MS), Some(1));
+                    assert_eq!(bed.holders(&two, NOW + 410 * MS), [(1, 0, 2)]);
+                    assert_eq!(bed.holders(&four, NOW + 420 * MS), [(1, 0, 4)]);
+                });
+                bed.decide(&request(&prompt(5_000, 2), 7, NOW + 225 * MS), Some(3));
+                assert_eq!(bed.holders(&two, NOW + 231 * MS), [(1, 0, 2)]);
+                assert_eq!(bed.holders(&two, NOW + 410 * MS), [(1, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 411 * MS).is_empty());
+                assert_eq!(bed.holders(&four, NOW + 420 * MS), [(1, 0, 4)]);
+                assert!(bed.holders(&four, NOW + 421 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn under_an_accounting_time_a_longer_older_write_keeps_a_shorter_queued_prefix_live() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = paired_accounting_bed(Some(200));
+                let two = prompt(1_000, 2);
+                let four = prompt(1_000, 4);
+                let early = request(&four, 7, NOW);
+                let (early_col, early_read) = bed.column(&early, Phase::Prefill);
+                let early_read = early_read.expect("the record speaks for a prefill");
+                let late = request(&two, 7, NOW + 100 * MS);
+                let (late_col, late_read) = bed.column(&late, Phase::Prefill);
+                let late_read = late_read.expect("the record speaks for a prefill");
+                let side = |asked: &PromptHashes, now: u64| {
+                    held(&bed.column(&request(asked, 7, now), Phase::Prefill).0)
+                };
+                bed.affinity.while_held(|| {
+                    record_by_column(
+                        &bed.pool,
+                        Phase::Prefill,
+                        &late,
+                        late_read,
+                        &late_col,
+                        bed.ids[1],
+                    );
+                    record_by_column(
+                        &bed.pool,
+                        Phase::Prefill,
+                        &early,
+                        early_read,
+                        &early_col,
+                        bed.ids[1],
+                    );
+                    assert_eq!(side(&four, NOW + 250 * MS), [(0, 0), (0, 2), (0, 0)]);
+                    assert_eq!(side(&two, NOW + 300 * MS), [(0, 0), (0, 2), (0, 0)]);
+                    assert_eq!(side(&two, NOW + 301 * MS), [(0, 0); 3]);
+                });
+                let other = prompt(5_000, 2);
+                let flush = request(&other, 7, NOW + 120 * MS);
+                let (flush_col, flush_read) = bed.column(&flush, Phase::Prefill);
+                let flush_read = flush_read.expect("the record speaks for a prefill");
+                record_by_column(
+                    &bed.pool,
+                    Phase::Prefill,
+                    &flush,
+                    flush_read,
+                    &flush_col,
+                    bed.ids[0],
+                );
+                assert_eq!(side(&two, NOW + 300 * MS), [(0, 0), (0, 2), (0, 0)]);
+                assert_eq!(side(&two, NOW + 301 * MS), [(0, 0); 3]);
+                assert_eq!(side(&four, NOW + 200 * MS), [(0, 0), (0, 4), (0, 0)]);
+                assert_eq!(side(&four, NOW + 201 * MS), [(0, 0); 3]);
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
+
+#[test]
+fn under_an_accounting_time_multi_slice_writes_drain_carried_prefix_stamps() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let bed = accounting_bed(Some(200));
+                let twenty_four = prompt(1_000, 24);
+                let twenty_two = prompt(1_000, 22);
+                let twenty_one = prompt(1_000, 21);
+                let two = prompt(1_000, 2);
+                bed.decide(&request(&twenty_two, 7, NOW), Some(1));
+                bed.affinity.while_held(|| {
+                    bed.decide(&request(&two, 7, NOW + 210 * MS), Some(1));
+                    bed.decide(&request(&twenty_one, 7, NOW + 215 * MS), Some(1));
+                });
+                bed.decide(&request(&twenty_four, 7, NOW + 220 * MS), Some(1));
+                assert_eq!(bed.holders(&two, NOW + 410 * MS), [(1, 0, 2)]);
+                assert!(bed.holders(&two, NOW + 411 * MS).is_empty());
+                assert_eq!(bed.holders(&twenty_one, NOW + 415 * MS), [(1, 0, 21)]);
+                assert!(bed.holders(&twenty_one, NOW + 416 * MS).is_empty());
+                assert_eq!(bed.holders(&twenty_four, NOW + 420 * MS), [(1, 0, 24)]);
+                assert!(bed.holders(&twenty_four, NOW + 421 * MS).is_empty());
+                assert_eq!(bed.affinity.left_out(), 0);
+            })
+            .join()
+            .expect("the writer");
+    });
+}
