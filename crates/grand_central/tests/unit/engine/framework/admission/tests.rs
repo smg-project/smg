@@ -44,7 +44,7 @@ mod drift;
 mod follows;
 mod index;
 mod interleaved;
-mod join_scope;
+pub(super) mod join_scope;
 mod limited;
 mod load_gates;
 pub(super) mod load_panics;

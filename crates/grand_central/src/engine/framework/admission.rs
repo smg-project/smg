@@ -1555,6 +1555,8 @@ struct Held {
 
 impl Held {
     fn of(worker: &Arc<dyn Worker>) -> Self {
+        #[cfg(test)]
+        tests::join_scope::run_held_of_step(&**worker);
         let filed = worker.url();
         let spec = &worker.metadata().spec;
         Self {
@@ -2037,7 +2039,7 @@ fn unindex_url(by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>, url: &str, key:
 /// Registrations a whole pass replaced or retired. Declare it before the `kept` guard and drop
 /// it after ticket wakes so destructors run unlocked and cannot skip wakes.
 #[derive(Default)]
-pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>);
+pub(crate) struct DeferredDrops(Vec<Arc<dyn Worker>>, Vec<Workers>);
 
 impl DeferredDrops {
     #[cold]
@@ -2051,6 +2053,13 @@ impl DeferredDrops {
                 first = catch_unwind(AssertUnwindSafe(|| drop(w))).err();
             }
         }
+        for l in self.1.drain(..) {
+            if thread::panicking() || first.is_some() {
+                contained(|| drop(l));
+            } else {
+                first = catch_unwind(AssertUnwindSafe(|| drop(l))).err();
+            }
+        }
         if let Some(panic) = first {
             resume_unwind(panic);
         }
@@ -2060,7 +2069,7 @@ impl DeferredDrops {
 impl Drop for DeferredDrops {
     #[inline]
     fn drop(&mut self) {
-        if !self.0.is_empty() {
+        if !self.0.is_empty() || !self.1.is_empty() {
             self.drain_drop();
         }
     }
@@ -2618,45 +2627,66 @@ impl Admitted {
         if !keys.is_empty() || !standing.iter().any(|(list, _)| list.ptr_eq(&listed)) {
             standing.push((listed, keys));
         }
-        let quiet = self.hears_no_report.load(Relaxed);
-        let (given, published) = if quiet {
+        let (given, published) = if self.hears_no_report.load(Relaxed) {
             (None, None)
         } else {
             (loads, latest.as_deref())
         };
         let lists = &mut known[known_idx].lists[pool];
-        if lists.iter().any(|(l, _)| l.strong_count() == 0) {
-            let (mut dead_keys, mut surviving) = (FxHashSet::default(), FxHashMap::default());
-            lists.retain(|(l, ks)| {
-                let Some(list) = l.upgrade() else {
-                    dead_keys.extend(ks.iter().map(|(_, k)| *k));
-                    return false;
-                };
-                for (key, w) in ks
-                    .iter()
-                    .filter_map(|&(p, k)| Some((k, list.get(p as usize)?)))
-                {
-                    if !surviving.contains_key(&key) || held.get(&key).is_some_and(|h| h.holds(w)) {
-                        surviving.insert(key, Arc::clone(w));
+        let (mut dead_lists, mut dead_keys) = (Vec::new(), FxHashSet::default());
+        for (idx, (l, ks)) in lists.iter().enumerate() {
+            if l.strong_count() == 0 {
+                dead_lists.push(idx);
+                dead_keys.extend(ks.iter().map(|(_, k)| *k));
+            }
+        }
+        if !dead_lists.is_empty() {
+            let same = |m: &Member| m.pool == pool && Arc::ptr_eq(&m.load_limits, load_limits);
+            let (mut surviving, mut rebinds) = (FxHashMap::default(), Vec::new());
+            for (l, ks) in lists.iter().rev().filter(|_| !dead_keys.is_empty()) {
+                if l.strong_count() == 0 || !ks.iter().any(|(_, k)| dead_keys.contains(k)) {
+                    continue;
+                }
+                let Some(list) = l.upgrade() else { continue };
+                let li = deferred.1.len();
+                deferred.1.push(list);
+                for &(p, k) in ks.iter().filter(|(_, k)| dead_keys.contains(k)) {
+                    let w = deferred.1[li].get(p as usize);
+                    if w.is_some_and(|w| {
+                        !surviving.contains_key(&k) || held.get(&k).is_some_and(|h| h.holds(w))
+                    }) {
+                        surviving.insert(k, (li, p as usize));
                     }
                 }
-                true
-            });
-            let stand = (!lists.is_empty()).then_some(surviving.len());
-            load_limits.staff(pool, stand, false);
-            for key in dead_keys {
+            }
+            for (&key, &(li, p)) in &surviving {
+                let w = &deferred.1[li][p];
+                let ok = |e: &Held| !e.holds(w) && !e.of.is_empty() && e.of.iter().all(same);
+                if held.get(&key).is_some_and(ok) {
+                    let mut incoming = Held::of(w);
+                    incoming.valid_through = 0;
+                    rebinds.push((key, incoming));
+                }
+            }
+            for i in dead_lists.into_iter().rev() {
+                lists.remove(i);
+            }
+            for (key, incoming) in rebinds {
                 if let Some(entry) = held.get_mut(&key) {
-                    if let Some(w) = surviving.get(&key) {
-                        if !entry.holds(w) {
-                            let old = rebind_held(entry, w, key, wake, by_url, expiries);
-                            deferred.0.push(old);
-                            restate_keys.push(key);
-                        }
-                        continue;
+                    if entry.filed != incoming.filed {
+                        unindex_url(by_url, &entry.filed, key);
+                        index_url(by_url, &incoming.filed, key);
                     }
-                    let stay =
-                        |m: &Member| !(m.pool == pool && Arc::ptr_eq(&m.load_limits, load_limits));
-                    entry.leaving(stay).into_iter().for_each(|m| m.since.gone());
+                    update_expiry(expiries, key, entry.valid_through, 0);
+                    deferred.0.push(entry.stand_as(incoming, key, wake));
+                    restate_keys.push(key);
+                }
+            }
+            for key in dead_keys.into_iter().filter(|k| !surviving.contains_key(k)) {
+                if let Some(entry) = held.get_mut(&key) {
+                    for m in entry.leaving(|m| !same(m)) {
+                        m.since.gone();
+                    }
                     if entry.in_a_pool() {
                         senders_dirty.push(key);
                     } else if let Some(r) = held.remove(&key) {
@@ -2667,15 +2697,13 @@ impl Admitted {
                     }
                 }
             }
-        } else {
-            let stand = usize::from(lists.iter().any(|(_, k)| !k.is_empty()));
-            load_limits.staff(pool, Some(stand), false);
         }
-        for (other, lists) in known[known_idx].lists.iter().enumerate() {
-            if other != pool
-                && lists.is_empty()
-                && load_limits.members[other].load(Relaxed) == UNLISTED
-            {
+        let stand =
+            (!lists.is_empty()).then(|| usize::from(lists.iter().any(|(_, k)| !k.is_empty())));
+        load_limits.staff(pool, stand, false);
+        let members = &load_limits.members;
+        for (other, ls) in known[known_idx].lists.iter().enumerate() {
+            if other != pool && ls.is_empty() && members[other].load(Relaxed) == UNLISTED {
                 load_limits.staff(other, None, false);
             }
         }
@@ -2684,46 +2712,41 @@ impl Admitted {
         let current_senders = self.senders.load();
         for (&key, entry) in restate_keys.iter().filter_map(|k| Some((k, held.get(k)?))) {
             let (prev, of) = (current_senders.get(&key), &entry.of);
-            let same = |ps: &Arc<[Arc<Since>]>| {
+            if !prev.is_some_and(|ps| {
                 ps.len() == of.len() && ps.iter().zip(of).all(|(a, b)| Arc::ptr_eq(a, &b.since))
-            };
-            if !prev.is_some_and(same) {
-                if let Some(s) = prev
-                    .and_then(|ps| ps.first())
-                    .filter(|s| s.worker.1 == key.1 && s.worker.2 > entry.ranks)
-                {
-                    removed_ranks.push((key, entry.ranks, s.worker.2));
+            }) {
+                if let Some(s) = prev.and_then(|ps| ps.first()) {
+                    if s.worker.1 == key.1 && s.worker.2 > entry.ranks {
+                        removed_ranks.push((key, entry.ranks, s.worker.2));
+                    }
                 }
                 senders_dirty.push(key);
             }
         }
         if !senders_dirty.is_empty() || !removed_ranks.is_empty() {
             let mut next = Senders::clone(&current_senders);
+            let owner =
+                |s: &Senders, k: Key| s.get(&k).and_then(|ps| ps.first()).map(|s| s.worker.1);
             for ((id, first), from, to) in removed_ranks {
                 for rank in first.saturating_add(from)..first.saturating_add(to) {
-                    let cur = next.get(&(id, rank)).and_then(|ps| ps.first());
-                    if cur.map(|s| s.worker.1) != Some(first) {
+                    if owner(&next, (id, rank)) != Some(first) {
                         continue;
                     }
-                    let cover = [(id, rank), (id, 0)].into_iter().find_map(|k| {
-                        held.get(&k)
-                            .filter(|h| k != (id, first) && rank - k.1 < h.ranks)?
-                            .senders(k)
-                            .next()
-                    });
-                    match cover {
-                        Some((_, pools)) => next.insert((id, rank), pools),
+                    let wide = first != 0
+                        && owner(&next, (id, 0)) == Some(0)
+                        && held.get(&(id, 0)).is_some_and(|h| rank < h.ranks);
+                    match wide.then(|| next.get(&(id, 0)).cloned()).flatten() {
+                        Some(pools) => next.insert((id, rank), pools),
                         None => next.remove(&(id, rank)),
                     }
                 }
             }
-            for (key, entry) in senders_dirty
-                .into_iter()
-                .filter_map(|k| Some((k, held.get(&k)?)))
-            {
-                for (rank_key, pools) in entry.senders(key) {
-                    if rank_key == key || !held.contains_key(&rank_key) {
-                        next.insert(rank_key, pools);
+            for key in senders_dirty {
+                if let Some(entry) = held.get(&key) {
+                    for (rank_key, pools) in entry.senders(key) {
+                        if rank_key == key || owner(&next, rank_key) != Some(rank_key.1) {
+                            next.insert(rank_key, pools);
+                        }
                     }
                 }
             }
@@ -2731,6 +2754,7 @@ impl Admitted {
             self.senders.store(Arc::new(next));
         }
         let (mut reopened, mut touched, mut min_until) = (false, vec![known_idx], u64::MAX);
+        let by_num = |m: &Member| known_by_number.get(&m.load_limits.number()).copied();
         for &key in &restate_keys {
             if let Some(entry) = held.get_mut(&key) {
                 let old = entry.valid_through;
@@ -2739,21 +2763,19 @@ impl Admitted {
                 update_expiry(expiries, key, old, until);
                 min_until = min_until.min(until);
                 reopened |= woke;
-                for m in &entry.of {
-                    let i = known_by_number.get(&m.load_limits.number()).copied();
-                    if let Some(i) = i.filter(|i| !touched.contains(i)) {
-                        touched.push(i);
-                    }
-                }
+                touched.extend(entry.of.iter().filter_map(by_num));
             }
         }
+        touched.sort_unstable();
+        touched.dedup();
         for i in touched {
             self.latched(&mut known[i..=i]);
         }
-        let through = if restate_keys.len() == held.len() {
-            min_until
-        } else {
-            self.valid_through.load(Relaxed).min(min_until)
+        let through = match expiries.first() {
+            None => u64::MAX,
+            Some(&(at, key)) if held.get(&key).is_some_and(|h| h.valid_through == at) => at,
+            Some(_) if restate_keys.len() == held.len() => min_until,
+            Some(_) => self.valid_through.load(Relaxed).min(min_until),
         };
         self.valid_through.store(through, Release);
         reopened | self.takes_owed()
@@ -2999,7 +3021,9 @@ impl Admitted {
             }
             let mut senders = Senders::default();
             for (key, held) in workers.iter() {
-                held.senders(*key).for_each(|(k, v)| senders.insert(k, v));
+                held.senders(*key)
+                    .filter(|(k, _)| k == key || !workers.contains_key(k))
+                    .for_each(|(k, v)| senders.insert(k, v));
             }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining
@@ -3324,15 +3348,14 @@ impl Admitted {
                 let stays = |id: &WorkerId| sorted.binary_search(&id.0).is_ok();
                 let _kept = self.kept.lock();
                 let listed = self.listed.load_full();
-                let mut all_stay = true;
-                listed.for_each(&mut |id, &()| all_stay &= stays(id));
-                if !all_stay {
-                    let mut left = ListedSet::default();
-                    listed.for_each(&mut |&id, &()| {
-                        if stays(&id) {
-                            left.insert(id, ());
-                        }
-                    });
+                let (mut left, mut changed) = (ListedSet::clone(&listed), false);
+                listed.for_each(&mut |id, &()| {
+                    if !stays(id) {
+                        left.remove(id);
+                        changed = true;
+                    }
+                });
+                if changed {
                     self.listed.store(Arc::new(left));
                 }
             }
