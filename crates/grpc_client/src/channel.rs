@@ -47,6 +47,7 @@ use http_body::Frame;
 use rustls::{
     crypto::{ring, CryptoProvider},
     pki_types::{pem::PemObject, CertificateDer, DnsName, PrivateKeyDer, ServerName},
+    server::ParsedCertificate,
     version::{TLS12, TLS13},
     ClientConfig, RootCertStore,
 };
@@ -219,12 +220,19 @@ impl GrpcTlsConfig {
         let Some(key) = key.filter(|_| !certs.is_empty() && keys.next().is_none()) else {
             return Err("client identity must hold cert(s) and one private key".into());
         };
+        ParsedCertificate::try_from(&certs[0]).map_err(|_| "malformed client leaf certificate")?;
+        let mut chain = RootCertStore::empty();
+        for (i, cert) in certs.iter().enumerate().skip(1) {
+            chain
+                .add(CertificateDer::from(cert.as_ref()))
+                .map_err(|_| format!("malformed client intermediate cert #{i}"))?;
+        }
         Ok(Self::from_client_config(
             builder.with_client_auth_cert(certs, key)?,
         ))
     }
 
-    /// Wrap a prebuilt `rustls::ClientConfig`, enforcing HTTP/2 ALPN (`h2`).
+    /// Wrap a prebuilt `rustls::ClientConfig`, enforcing HTTP/2 ALPN (`h2`) and SNI (RFC 9113 §9.2).
     pub fn from_client_config(mut config: ClientConfig) -> Self {
         config.enable_sni = true;
         config.alpn_protocols = vec![ALPN_H2.to_vec()];
@@ -282,9 +290,7 @@ pub async fn connect_channel_with_tls(
     dial: &EngineDial,
     tls: Option<GrpcTlsConfig>,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
-    let key = checked_key(dial)?.map(Arc::as_ref);
-    let shared = Shared::unconnected_tls(endpoint, connect_timeout, key, tls)?;
-    let channel = Channel::from_shared(shared, dial);
+    let channel = Channel::unconnected_with_tls(endpoint, connect_timeout, dial, tls)?;
     channel.shared.dial().await?;
     Ok(channel)
 }
@@ -417,8 +423,17 @@ impl Channel {
         connect_timeout: Duration,
         dial: &EngineDial,
     ) -> Result<Self, BoxError> {
+        Self::unconnected_with_tls(endpoint, connect_timeout, dial, None)
+    }
+
+    pub(crate) fn unconnected_with_tls(
+        endpoint: &str,
+        connect_timeout: Duration,
+        dial: &EngineDial,
+        tls: Option<GrpcTlsConfig>,
+    ) -> Result<Self, BoxError> {
         let key = checked_key(dial)?.map(Arc::as_ref);
-        let shared = Shared::unconnected(endpoint, connect_timeout, key)?;
+        let shared = Shared::unconnected_tls(endpoint, connect_timeout, key, tls)?;
         Ok(Self::from_shared(shared, dial))
     }
 

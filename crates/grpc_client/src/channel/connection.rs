@@ -314,7 +314,10 @@ where
             Ok(()) => tokio::select! {
                 r = &mut driver => Err(format!("peer closed before answering: {r:?}")),
                 p = poll_fn(|cx| pings.poll_pong(cx)) => p.map(drop).map_err(|e| e.to_string()),
-                () = sleep_until(deadline) => Err("peer answered no HTTP/2 ping".into()),
+                () = sleep_until(deadline) => {
+                    let err = io::Error::new(io::ErrorKind::TimedOut, "HTTP/2 ping timed out");
+                    return Err(DialFailure::at(&peer, &err).into());
+                }
             },
         };
         if let Err(w) = res {

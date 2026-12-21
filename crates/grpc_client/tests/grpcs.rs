@@ -894,10 +894,13 @@ async fn grpcs_redial_hostname_mismatch_omits_peer_and_san_from_client_message()
         .await
         .expect_err("redial fails on SAN mismatch");
     assert!(
-        status.message().contains("TLS:"),
-        "internal status keeps TLS detail: {status:?}"
+        status.message().contains("TLS:")
+            && status.message().contains("expected-engine.internal")
+            && status.message().contains("secret-other-san.internal"),
+        "internal status keeps expected and mismatched SAN details: {status:?}"
     );
     let client_msg = dial_failure_without_peer(&status).expect("dial failure without peer");
+    assert_eq!(client_msg, "TLS handshake failed");
     for forbidden in [
         "127.0.0.1",
         &addr.port().to_string(),
@@ -909,6 +912,104 @@ async fn grpcs_redial_hostname_mismatch_omits_peer_and_san_from_client_message()
             "peer-free message leaked {forbidden:?}: {client_msg:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn grpcs_http2_ping_timeout_reports_timed_out_without_peer() {
+    let pki = TestPki::new("ping-timeout-ca");
+    let (cert, key) = pki.issue_server(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &[]);
+    let acceptor = build_server_acceptor(&cert, &key, None, vec![b"h2".to_vec()]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test TLS peer stalls after ALPN h2 handshake to trigger HTTP/2 ping timeout"
+    )]
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await {
+            if let Ok(tls) = acceptor.accept(tcp).await {
+                if let Ok(mut conn) = h2::server::handshake(tls).await {
+                    if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                        let mut res = http::Response::new(());
+                        res.headers_mut().insert(
+                            "content-type",
+                            http::HeaderValue::from_static("application/grpc"),
+                        );
+                        if let Ok(mut stream) = respond.send_response(res, false) {
+                            let _ = stream.send_data(bytes::Bytes::from_static(&[0; 5]), false);
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            let _ = stream.send_trailers(trailers);
+                        }
+                    }
+                    conn.graceful_shutdown();
+                    let _ = conn.accept().await;
+                }
+            }
+        }
+        // Hold connections 2 (redial) and 3 (initial dial) open after TLS + ALPN h2 with no HTTP/2 frames.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(tls) = acceptor.accept(tcp).await {
+                    held.push(tls);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(held);
+    });
+
+    let tls = GrpcTlsConfig::from_pem(&[pki.ca_pem], None).expect("tls");
+    let url = format!("grpcs://{addr}");
+    let ch = connect_channel_with_tls(
+        &url,
+        Duration::from_millis(200),
+        &EngineDial::default(),
+        Some(tls.clone()),
+    )
+    .await
+    .expect("initial tls channel");
+    let client = VllmEngineClient::from_channel(ch, Arc::new(NoopTraceInjector));
+    let _ = client.health_check().await.expect("first call over tls");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let status = client
+        .health_check()
+        .await
+        .expect_err("redial fails on HTTP/2 ping timeout");
+    let client_msg = dial_failure_without_peer(&status).expect("dial failure without peer");
+    assert_eq!(client_msg, "HTTP/2 ping timed out");
+    assert!(!client_msg.contains("127.0.0.1"));
+    assert!(!client_msg.contains(&addr.port().to_string()));
+    let has_timed_out = std::iter::successors(std::error::Error::source(&status), |e| e.source())
+        .any(|e| {
+            e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        });
+    assert!(has_timed_out, "expected TimedOut source on {status:?}");
+
+    let initial_err = connect_channel_with_tls(
+        &url,
+        Duration::from_millis(150),
+        &EngineDial::default(),
+        Some(tls),
+    )
+    .await
+    .err()
+    .expect("initial dial fails on HTTP/2 ping timeout");
+    assert_eq!(
+        initial_err
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::TimedOut),
+        "expected TimedOut io::Error, got {initial_err:?}"
+    );
+    assert!(
+        initial_err.to_string().contains("HTTP/2 ping timed out"),
+        "expected HTTP/2 ping timeout detail, got {initial_err}"
+    );
 }
 
 #[tokio::test]
@@ -1029,6 +1130,8 @@ async fn connect_with_tls_logs_connected_peer() {
 
     let logs = Arc::new(Mutex::new(Vec::new()));
     let _guard = tracing::subscriber::set_default(Capture(Arc::clone(&logs)));
+    // A second live dispatcher stops a parallel test's thread (no subscriber) from
+    // caching this callsite's interest as `never` before `Capture` sees the event.
     let _second = tracing::Dispatch::new(NoSubscriber::default());
     let _conn = connect_with_tls(&url, RuntimeType::Vllm, &EngineDial::default(), Some(tls))
         .await

@@ -190,6 +190,10 @@ fn grpc_tls_config_rejects_mixed_valid_and_malformed_pem_bundles() {
             format!("{ca_pem}{begin_cert}\nAAAA\n  {end_cert}\n"),
         ),
         (
+            "both boundaries indented",
+            format!("{ca_pem}  {begin_cert}\n!!!not-base64!!!\n  {end_cert}\n"),
+        ),
+        (
             "nested begin",
             format!("{ca_pem}{begin_cert}\n{begin_cert}\nAAAA\n{end_cert}\n"),
         ),
@@ -211,6 +215,10 @@ fn grpc_tls_config_rejects_mixed_valid_and_malformed_pem_bundles() {
             format!("  {begin_cert}\nAAAA\n{end_cert}\n"),
         ),
         (
+            "both boundaries indented",
+            format!("  {begin_cert}\n!!!not-base64!!!\n  {end_cert}\n"),
+        ),
+        (
             "nested begin",
             format!("{begin_cert}\n{begin_cert}\nAAAA\n{end_cert}\n"),
         ),
@@ -222,6 +230,59 @@ fn grpc_tls_config_rejects_mixed_valid_and_malformed_pem_bundles() {
                 .is_err(),
             "client identity with {name} must be rejected"
         );
+    }
+}
+
+#[test]
+fn grpc_tls_config_validates_client_intermediate_certificates() {
+    use rcgen::{BasicConstraints, CertificateParams, CustomExtension, IsCa, Issuer, KeyPair};
+
+    use super::GrpcTlsConfig;
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let root_issuer = Issuer::new(ca_params, ca_key);
+
+    let mut inter_params = CertificateParams::default();
+    inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    // Critical inhibitAnyPolicy (2.5.29.54 = INTEGER 0) that EndEntityCert rejects.
+    let mut inhibit_any =
+        CustomExtension::from_oid_content(&[2, 5, 29, 54], vec![0x02, 0x01, 0x00]);
+    inhibit_any.set_criticality(true);
+    inter_params.custom_extensions.push(inhibit_any);
+    let inter_key = KeyPair::generate().expect("inter key");
+    let inter_pem = inter_params
+        .signed_by(&inter_key, &root_issuer)
+        .expect("inter cert")
+        .pem();
+    let inter_issuer = Issuer::new(inter_params, inter_key);
+
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf_pem = CertificateParams::default()
+        .signed_by(&leaf_key, &inter_issuer)
+        .expect("leaf cert")
+        .pem();
+    let leaf_id = format!("{leaf_pem}{}", leaf_key.serialize_pem());
+
+    let valid_chain = format!("{leaf_id}{inter_pem}");
+    assert!(
+        GrpcTlsConfig::from_pem(&[ca_pem.as_bytes().to_vec()], Some(valid_chain.as_bytes()))
+            .is_ok(),
+        "valid intermediate CA with critical inhibitAnyPolicy must be accepted"
+    );
+
+    let begin_cert = concat!("-----BEGIN ", "CERTIFICATE-----");
+    let end_cert = concat!("-----END ", "CERTIFICATE-----");
+    for bad_b64 in ["AQIDBA==", "MAIwAA=="] {
+        let bad_chain = format!("{leaf_id}\n{begin_cert}\n{bad_b64}\n{end_cert}\n");
+        let Err(err) =
+            GrpcTlsConfig::from_pem(&[ca_pem.as_bytes().to_vec()], Some(bad_chain.as_bytes()))
+        else {
+            panic!("malformed intermediate ({bad_b64}) must be rejected");
+        };
+        assert!(!err.to_string().contains(bad_b64), "{err}");
     }
 }
 
@@ -679,6 +740,46 @@ fn the_key_is_made_once_a_channel_and_marked_sensitive() {
         let refused = channel(Some(key)).err().expect("invalid header");
         assert!(!refused.to_string().contains("made-up"));
     }
+}
+
+#[tokio::test]
+async fn connect_channel_rejects_malformed_key_before_dialing() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_pem = ca_params.self_signed(&ca_key).expect("ca cert").pem();
+    let tls = super::GrpcTlsConfig::from_pem(&[ca_pem.into_bytes()], None).expect("tls");
+
+    for bad_key in ["made-up-key ", "made-up\nkey"] {
+        let dial = EngineDial::for_key(Some(bad_key));
+        let plain =
+            super::connect_channel_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+                .await
+                .err()
+                .expect("connect_channel_with rejects malformed key");
+        assert!(!plain.to_string().contains("made-up"), "{plain}");
+
+        let secure = super::connect_channel_with_tls(
+            &format!("grpcs://{addr}"),
+            DEFAULT_CONNECT_TIMEOUT,
+            &dial,
+            Some(tls.clone()),
+        )
+        .await
+        .err()
+        .expect("connect_channel_with_tls rejects malformed key");
+        assert!(!secure.to_string().contains("made-up"), "{secure}");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err(),
+        "malformed key must fail before dialing the peer"
+    );
 }
 
 #[test]
