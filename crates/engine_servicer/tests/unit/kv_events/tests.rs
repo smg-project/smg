@@ -12,6 +12,8 @@ use zeromq::{PubSocket, RouterSocket, SocketEvent};
 use super::{golden, *};
 use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing};
 
+mod slow_subscriber;
+
 struct FixedLoads {
     rank: i32,
     record: common::EngineLoad,
@@ -1990,6 +1992,17 @@ async fn start_rank_lab(ranks: i32, history_batches: usize) -> RankLab {
     lab
 }
 
+fn emit_batch(relay: &KvEventRelay, batch: &common::KvEventBatch) {
+    relay.preload([batch.clone()]);
+    let receivers = relay.live.receiver_count();
+    if receivers > 0 {
+        let _ = relay.live.send(Live::Batch(Arc::new(LiveBatch::new(
+            batch.clone(),
+            receivers,
+        ))));
+    }
+}
+
 /// The publishers of `ranks` ranks and a relay over them at the record
 /// intervals `[tick, heartbeat, backoff]`, not started.
 async fn rank_lab(
@@ -3051,12 +3064,7 @@ async fn a_snapshot_subscriber_that_falls_behind_is_refilled_from_its_cut() {
     lab.relay.preload(ranked_batches(2, 100, 4));
     let mut stream = lab.subscribe(0).expect("a snapshot");
     for batch in ranked_batches(2, 110, 1).skip(200) {
-        lab.relay.preload([batch.clone()]);
-        let receivers = lab.relay.live.receiver_count();
-        let _ = lab
-            .relay
-            .live
-            .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
+        emit_batch(&lab.relay, &batch);
     }
     let mut expected: Vec<_> = (101..=110)
         .flat_map(|seq| [(Some(0), seq), (Some(1), seq)])
