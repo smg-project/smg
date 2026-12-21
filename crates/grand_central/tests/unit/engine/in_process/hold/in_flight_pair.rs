@@ -622,6 +622,11 @@ async fn a_keyed_drop_only_prefill_dispatches_and_wakes_without_locking_admitted
     let room = admitted
         .room(document.spec.engine(), "batch", MODEL, Phase::Prefill)
         .expect("room exists");
+    drop(pair(engine, &sides, None).expect("gen2 staffs prefill membership"));
+    assert!(
+        room.open(),
+        "room opens once gen2 staffs its prefill worker"
+    );
 
     let (worker, unsent, _) = pair1.prefill.unsent();
     let mut unsent = unsent.expect("keyed prefill keeps Unsent");
@@ -654,6 +659,7 @@ async fn a_keyed_drop_only_prefill_dispatches_and_wakes_without_locking_admitted
     }
     drop(pair(engine, &sides, Some(ticket1)).expect("ticket1 places at its turn"));
     drop(pair1.decode);
+    assert!(room.open(), "room reopens after ticket1 releases");
 
     let (tx, rx) = mpsc::channel();
     let pair2_prefill = pair2.prefill;
@@ -783,4 +789,61 @@ async fn an_unkeyed_drop_only_prefill_with_follower_count_keeps_no_end_and_count
     assert!(woke2.0.load(Ordering::SeqCst));
     assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
     drop(pair_issued.decode);
+}
+
+#[tokio::test]
+async fn canceling_an_extra_ahead_guard_on_a_sent_unleased_prefill_wakes_ticket_after_reload() {
+    for (via_unsent, after_reload) in [(false, false), (false, true), (true, false), (true, true)] {
+        let gen1 = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let mut gen2 = prefill_limit(1);
+        gen2.generation = 2;
+
+        let engine = counting_hosted(&gen1);
+        let (sides, prefill) = unobservable_sides();
+
+        let placement = engine.place(&sides.request(false)).expect("gen1 room");
+        assert!(!placement.owes_events());
+        let worker = Arc::clone(&placement.worker);
+        let (prefill_side, _decode_side) = placement.kept().sides();
+        let placed = Placed::by_engine(worker, Some(Box::new(prefill_side)), None);
+
+        let primary = placed.guard(None);
+        assert_eq!(prefill.load(), 1);
+
+        if after_reload {
+            engine
+                .apply(counting_validated(&gen2))
+                .expect("gen2 applies");
+        }
+        let extra = if via_unsent {
+            let (worker, unsent, _) = placed.unsent();
+            unsent.expect("sent side keeps Unsent").ahead(worker, None)
+        } else {
+            placed.ahead(None)
+        };
+        assert_eq!(prefill.load(), 2);
+
+        if !after_reload {
+            engine
+                .apply(counting_validated(&gen2))
+                .expect("gen2 applies");
+        }
+        let ticket = held_pair(engine, &sides);
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        drop(primary);
+        assert_eq!(prefill.load(), 1);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        drop(extra);
+        assert_eq!(prefill.load(), 0);
+        assert!(
+            woke.0.load(Ordering::SeqCst),
+            "canceled extra ahead guard wakes gen2 ticket (via_unsent={via_unsent}, after_reload={after_reload})"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    }
 }

@@ -621,6 +621,14 @@ impl SideSlot {
         matches!(self, Self::Unsent(_))
     }
 
+    fn unleased_drop(&self) -> Option<DropTarget> {
+        match *self {
+            Self::DropOnly(target) => Some(target),
+            Self::Sent(Some((door, rank, None))) => Some(DropTarget(door, rank)),
+            Self::Unsent(_) | Self::Sent(_) => None,
+        }
+    }
+
     fn as_unsent(&self) -> Option<&PlacementSide> {
         match self {
             Self::Unsent(side) => Some(side),
@@ -1182,10 +1190,10 @@ impl Unsent {
                 SideSlot::Unsent(s) if s.reads_in_flight() || is_unobservable(worker.as_ref()) => {
                     engine.ahead(worker, key)
                 }
-                SideSlot::DropOnly(target) => {
-                    attach_in_flight(*target, WorkerLoadGuard::with_key(worker, key))
-                }
-                _ => WorkerLoadGuard::with_key(worker, key),
+                slot => match slot.unleased_drop() {
+                    Some(t) => attach_in_flight(t, WorkerLoadGuard::with_key(worker, key)),
+                    None => WorkerLoadGuard::with_key(worker, key),
+                },
             },
             Some(Kept::Drop(t, _)) => attach_in_flight(*t, WorkerLoadGuard::with_key(worker, key)),
             _ => WorkerLoadGuard::with_key(worker, key),
@@ -1288,7 +1296,7 @@ impl ByEngine {
     fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
         let paired = {
             let slot = self.side.lock();
-            if let SideSlot::DropOnly(target) = *slot {
+            if let Some(target) = slot.unleased_drop() {
                 drop(slot);
                 return attach_in_flight(target, WorkerLoadGuard::with_key(worker, key));
             }
