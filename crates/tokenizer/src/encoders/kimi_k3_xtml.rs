@@ -35,7 +35,7 @@
 //! literal anchor spelled inside message text stays text, as the checkpoint's
 //! own encoder keeps it.
 
-use std::{borrow::Cow, cell::Cell, collections::HashMap};
+use std::{borrow::Cow, cell::Cell, collections::HashMap, sync::OnceLock};
 
 use anyhow::{anyhow, Result};
 use serde::{ser::SerializeMap, Serialize, Serializer};
@@ -164,6 +164,116 @@ pub(crate) struct RenderedXtml {
     pub(crate) segments: Vec<PromptSegment>,
     /// The `<|open|>think|response<|sep|>` opener; the reference bills it as pending.
     pub(crate) pending: std::ops::Range<usize>,
+}
+
+const INLINE_STUB_CAP: usize = 3;
+
+const _: () = assert!(size_of::<PendingIds>() == size_of::<Vec<u32>>());
+
+#[cfg(test)]
+thread_local! {
+    static PENDING_STUB_ENCODES: Cell<usize> = const { Cell::new(0) };
+    static PENDING_STUB_CACHE_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn pending_stub_encode_calls() -> usize {
+    PENDING_STUB_ENCODES.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn pending_stub_cache_reads() -> usize {
+    PENDING_STUB_CACHE_READS.with(Cell::get)
+}
+
+/// Encoded IDs for a pending Kimi K3 segment slice: inline by value for the
+/// constant 3-token stubs (matching `Vec<u32>` size so `EncodeJob` does not
+/// grow, while avoiding shared refcount writes), or an owned `Vec` otherwise.
+pub(crate) enum PendingIds {
+    Inline {
+        ids: [u32; INLINE_STUB_CAP],
+        len: u8,
+    },
+    Owned(Vec<u32>),
+}
+
+impl PendingIds {
+    #[inline]
+    fn from_cached(ids: &[u32]) -> Self {
+        if let Ok(len) = u8::try_from(ids.len()) {
+            if usize::from(len) <= INLINE_STUB_CAP {
+                let mut buf = [0u32; INLINE_STUB_CAP];
+                buf[..ids.len()].copy_from_slice(ids);
+                return Self::Inline { ids: buf, len };
+            }
+        }
+        Self::Owned(ids.to_vec())
+    }
+}
+
+impl std::ops::Deref for PendingIds {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        match self {
+            Self::Inline { ids, len } => &ids[..usize::from(*len)],
+            Self::Owned(ids) => ids,
+        }
+    }
+}
+
+/// Per-tokenizer cache of encoded IDs for Kimi K3's two constant 3-segment
+/// generation-prompt stubs. One cache per tokenizer isolates distinct
+/// vocabularies and immutable `native`/`checkpoint_pieces` (`may_cut` never
+/// splits 5–8 B stubs).
+#[derive(Default)]
+pub(crate) struct PendingStubCache {
+    think: OnceLock<Box<[u32]>>,
+    response: OnceLock<Box<[u32]>>,
+}
+
+impl PendingStubCache {
+    fn slot(&self, pending: &[PromptSegment]) -> Option<&OnceLock<Box<[u32]>>> {
+        let [open, chan, sep] = pending else {
+            return None;
+        };
+        if !open.allow_special
+            || open.text != OPEN_TOKEN
+            || chan.allow_special
+            || !sep.allow_special
+            || sep.text != SEP_TOKEN
+        {
+            return None;
+        }
+        match chan.text.as_str() {
+            "think" => Some(&self.think),
+            "response" => Some(&self.response),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get_or_encode(
+        &self,
+        pending: &[PromptSegment],
+        encode: impl FnOnce(&[PromptSegment]) -> Result<Vec<u32>>,
+    ) -> Result<PendingIds> {
+        let Some(slot) = self.slot(pending) else {
+            #[cfg(test)]
+            PENDING_STUB_ENCODES.with(|c| c.set(c.get() + 1));
+            return Ok(PendingIds::Owned(encode(pending)?));
+        };
+        #[cfg(test)]
+        PENDING_STUB_CACHE_READS.with(|c| c.set(c.get() + 1));
+        if let Some(ids) = slot.get() {
+            return Ok(PendingIds::from_cached(ids));
+        }
+        #[cfg(test)]
+        PENDING_STUB_ENCODES.with(|c| c.set(c.get() + 1));
+        let encoded: Box<[u32]> = encode(pending)?.into_boxed_slice();
+        let ids: &[u32] = slot.get_or_init(|| encoded);
+        Ok(PendingIds::from_cached(ids))
+    }
 }
 
 /// The effort the reference applies when a request names none.
@@ -1746,26 +1856,30 @@ mod tests {
         );
     }
 
+    fn k3_stub_segments(channel: &str) -> Vec<PromptSegment> {
+        vec![
+            PromptSegment::control(OPEN_TOKEN),
+            PromptSegment::text(channel),
+            PromptSegment::control(SEP_TOKEN),
+        ]
+    }
+
     #[test]
     fn generation_stub_is_the_pending_span() {
         let messages = vec![json!({"role": "user", "content": "Hi"})];
-        let stub = |channel: &str| {
-            vec![
-                PromptSegment::control(OPEN_TOKEN),
-                PromptSegment::text(channel),
-                PromptSegment::control(SEP_TOKEN),
-            ]
-        };
 
         let think = render_xtml(KimiXtml::K3, &messages, &params(Some(true), None), None).unwrap();
         assert_eq!(think.pending.end, think.segments.len());
-        assert_eq!(think.segments[think.pending].to_vec(), stub("think"));
+        assert_eq!(
+            think.segments[think.pending].to_vec(),
+            k3_stub_segments("think")
+        );
 
         let response =
             render_xtml(KimiXtml::K3, &messages, &params(Some(false), None), None).unwrap();
         assert_eq!(
             response.segments[response.pending].to_vec(),
-            stub("response")
+            k3_stub_segments("response")
         );
 
         let kwargs = HashMap::new();
@@ -1786,12 +1900,238 @@ mod tests {
         assert_eq!(prefilled.pending, base.pending);
         assert_eq!(
             prefilled.segments[prefilled.pending.clone()].to_vec(),
-            stub("think")
+            k3_stub_segments("think")
         );
         assert_eq!(
             prefilled.segments[prefilled.pending.end..].to_vec(),
             vec![PromptSegment::control("Sure")]
         );
+    }
+
+    #[test]
+    fn pending_stub_cache_guards_content_flags_shape_errors_and_concurrency() {
+        let cache = PendingStubCache::default();
+        assert_eq!(
+            size_of::<PendingStubCache>(),
+            2 * size_of::<OnceLock<Box<[u32]>>>()
+        );
+
+        let messages = vec![json!({"role": "user", "content": "Hi"})];
+        for model in [KimiXtml::K3, KimiXtml::K31] {
+            for thinking in [true, false] {
+                let out = render_kimi_k3_xtml_prompt(
+                    model,
+                    &messages,
+                    &params(Some(thinking), None),
+                    None,
+                )
+                .unwrap();
+                assert!(
+                    cache.slot(&out.segments[out.pending]).is_some(),
+                    "renderer stub must match cache guard for {model:?} thinking={thinking}"
+                );
+            }
+        }
+
+        let think = k3_stub_segments("think");
+        let response = k3_stub_segments("response");
+        let e0 = pending_stub_encode_calls();
+        let r0 = pending_stub_cache_reads();
+
+        let t1 = cache
+            .get_or_encode(&think, |segs| {
+                assert_eq!(segs, think.as_slice());
+                Ok(vec![300, 10, 302])
+            })
+            .unwrap();
+        assert!(matches!(t1, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*t1, &[300, 10, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
+        assert_eq!(pending_stub_cache_reads() - r0, 1);
+
+        let t2 = cache
+            .get_or_encode(&think, |_| panic!("think hit must not encode"))
+            .unwrap();
+        assert!(matches!(t2, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*t2, &[300, 10, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 1);
+        assert_eq!(pending_stub_cache_reads() - r0, 2);
+
+        let res1 = cache
+            .get_or_encode(&response, |segs| {
+                assert_eq!(segs, response.as_slice());
+                Ok(vec![300, 20, 302])
+            })
+            .unwrap();
+        assert!(matches!(res1, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*res1, &[300, 20, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 3);
+
+        let res2 = cache
+            .get_or_encode(&response, |_| panic!("response hit must not encode"))
+            .unwrap();
+        assert!(matches!(res2, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*res2, &[300, 20, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 4);
+
+        let t3 = cache
+            .get_or_encode(&think, |_| panic!("think must stay cached after response"))
+            .unwrap();
+        assert!(matches!(t3, PendingIds::Inline { len: 3, .. }));
+        assert_eq!(&*t3, &[300, 10, 302]);
+        assert_eq!(pending_stub_encode_calls() - e0, 2);
+        assert_eq!(pending_stub_cache_reads() - r0, 5);
+
+        let wide_cache = PendingStubCache::default();
+        let wide_ids: Vec<u32> = (0..=INLINE_STUB_CAP as u32).collect();
+        let w1 = wide_cache
+            .get_or_encode(&response, |segs| {
+                assert_eq!(segs, response.as_slice());
+                Ok(wide_ids.clone())
+            })
+            .unwrap();
+        assert!(matches!(w1, PendingIds::Owned(_)));
+        assert_eq!(&*w1, wide_ids.as_slice());
+        let w2 = wide_cache
+            .get_or_encode(&response, |_| panic!("wide response hit must not encode"))
+            .unwrap();
+        assert!(matches!(w2, PendingIds::Owned(_)));
+        assert_eq!(&*w2, wide_ids.as_slice());
+
+        let mut bypassed = vec![
+            vec![],
+            vec![
+                PromptSegment::control(OPEN_TOKEN),
+                PromptSegment::text("think"),
+            ],
+            vec![
+                PromptSegment::control(OPEN_TOKEN),
+                PromptSegment::text("think"),
+                PromptSegment::control(SEP_TOKEN),
+                PromptSegment::text("extra"),
+            ],
+            vec![
+                PromptSegment::control(OPEN_TOKEN),
+                PromptSegment::text("other"),
+                PromptSegment::control(SEP_TOKEN),
+            ],
+        ];
+        for chan in ["think", "response"] {
+            bypassed.extend([
+                vec![
+                    PromptSegment::text(OPEN_TOKEN),
+                    PromptSegment::text(chan),
+                    PromptSegment::control(SEP_TOKEN),
+                ],
+                vec![
+                    PromptSegment::control(OPEN_TOKEN),
+                    PromptSegment::control(chan),
+                    PromptSegment::control(SEP_TOKEN),
+                ],
+                vec![
+                    PromptSegment::control(OPEN_TOKEN),
+                    PromptSegment::text(chan),
+                    PromptSegment::text(SEP_TOKEN),
+                ],
+                vec![
+                    PromptSegment::control(CLOSE_TOKEN),
+                    PromptSegment::text(chan),
+                    PromptSegment::control(SEP_TOKEN),
+                ],
+                vec![
+                    PromptSegment::control(OPEN_TOKEN),
+                    PromptSegment::text(chan),
+                    PromptSegment::control(END_OF_MSG_TOKEN),
+                ],
+            ]);
+        }
+        for (idx, segs) in bypassed.iter().enumerate() {
+            let eb = pending_stub_encode_calls();
+            let rb = pending_stub_cache_reads();
+            let mut raw_ptr = std::ptr::null();
+            let out = cache
+                .get_or_encode(segs, |got| {
+                    assert_eq!(got, segs.as_slice(), "bypassed case {idx}");
+                    let v = vec![700 + idx as u32];
+                    raw_ptr = v.as_ptr();
+                    Ok(v)
+                })
+                .unwrap();
+            assert!(matches!(out, PendingIds::Owned(_)), "bypassed case {idx}");
+            assert_eq!(out.as_ptr(), raw_ptr, "bypassed case {idx} must move Vec");
+            assert_eq!(&*out, &[700 + idx as u32], "bypassed case {idx}");
+            assert_eq!(pending_stub_encode_calls() - eb, 1, "bypassed case {idx}");
+            assert_eq!(pending_stub_cache_reads() - rb, 0, "bypassed case {idx}");
+        }
+
+        let err_cache = PendingStubCache::default();
+        let ee = pending_stub_encode_calls();
+        assert!(err_cache
+            .get_or_encode(&think, |segs| {
+                assert_eq!(segs, think.as_slice());
+                Err(anyhow!("missing control"))
+            })
+            .is_err());
+        assert!(err_cache
+            .get_or_encode(&think, |segs| {
+                assert_eq!(segs, think.as_slice());
+                Err(anyhow!("missing control"))
+            })
+            .is_err());
+        assert_eq!(pending_stub_encode_calls() - ee, 2);
+        assert_eq!(
+            &*err_cache
+                .get_or_encode(&think, |segs| {
+                    assert_eq!(segs, think.as_slice());
+                    Ok(vec![300, 10, 302])
+                })
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(pending_stub_encode_calls() - ee, 3);
+        assert_eq!(
+            &*err_cache
+                .get_or_encode(&think, |_| panic!("post-recovery hit must not encode"))
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(pending_stub_encode_calls() - ee, 3);
+
+        let shared = std::sync::Arc::new(PendingStubCache::default());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let shared = std::sync::Arc::clone(&shared);
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let think = &think;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let got = shared
+                            .get_or_encode(think, |segs| {
+                                assert_eq!(segs, think.as_slice());
+                                Ok(vec![300, 10, 302])
+                            })
+                            .unwrap();
+                        assert!(matches!(got, PendingIds::Inline { len: 3, .. }));
+                        assert_eq!(&*got, &[300, 10, 302]);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let ec = pending_stub_encode_calls();
+        assert_eq!(
+            &*shared
+                .get_or_encode(&think, |_| panic!("warm concurrent cache must hit"))
+                .unwrap(),
+            &[300, 10, 302]
+        );
+        assert_eq!(pending_stub_encode_calls() - ec, 0);
     }
 
     /// The reference `build_chat_segments` lists recorded in
