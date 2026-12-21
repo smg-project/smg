@@ -200,23 +200,45 @@ pub mod handles {
         len < MAX_KEPT_PER_MAP && !is_sentinel(label)
     }
 
-    /// Byte equality; an id of 8 to 32 bytes is compared by its first and last 8 or 16 bytes,
-    /// which a release build does without a call to `memcmp`.
+    /// Byte equality that calls no `memcmp` up to 64 bytes: it compares words from the start and
+    /// from the end, which overlap to cover every byte.
     #[inline(always)]
     fn label_eq(label: &str, model_id: &str) -> bool {
         let (a, b) = (label.as_bytes(), model_id.as_bytes());
-        a.len() == b.len()
-            && match a.len() {
-                8..=16 => {
-                    a.first_chunk::<8>() == b.first_chunk::<8>()
-                        && a.last_chunk::<8>() == b.last_chunk::<8>()
-                }
-                17..=32 => {
-                    a.first_chunk::<16>() == b.first_chunk::<16>()
-                        && a.last_chunk::<16>() == b.last_chunk::<16>()
-                }
-                _ => a == b,
-            }
+        let n = a.len();
+        if n != b.len() {
+            return false;
+        }
+        if n > 64 {
+            return a == b;
+        }
+        let differ = |at: usize| {
+            let word = |s: &[u8]| s[at..].first_chunk().map_or(0, |w| u128::from_ne_bytes(*w));
+            word(a) ^ word(b)
+        };
+        if n >= 32 {
+            return differ(0) | differ(16) | differ(n - 32) | differ(n - 16) == 0;
+        }
+        if n >= 16 {
+            return differ(0) | differ(n - 16) == 0;
+        }
+        if n >= 8 {
+            return ends_eq(a, b, u64::from_ne_bytes);
+        }
+        if n >= 4 {
+            return ends_eq(a, b, u32::from_ne_bytes);
+        }
+        if n >= 2 {
+            return ends_eq(a, b, u16::from_ne_bytes);
+        }
+        n == 0 || a[0] == b[0]
+    }
+
+    /// Whether `a` and `b`, of `N` bytes or more, agree in their first and last `N` bytes.
+    #[inline(always)]
+    fn ends_eq<const N: usize, W: PartialEq>(a: &[u8], b: &[u8], word: fn([u8; N]) -> W) -> bool {
+        let ends = |s: &[u8]| Some((word(*s.first_chunk()?), word(*s.last_chunk()?)));
+        ends(a) == ends(b)
     }
 
     fn find_model_handle<'a, H, S: BuildHasher>(
@@ -400,18 +422,21 @@ pub mod handles {
             assert_eq!(used, [70, 70, 71, 70, 71]);
         }
 
-        /// Run `cargo test -p smg-worker --features metrics --lib one_model_lookup`.
+        /// Ids of 0 to 70 bytes take every branch of the one-model compare, and each misses an id
+        /// one byte longer or one byte changed. Run:
+        /// `cargo test -p smg-worker --features metrics one_model_lookup`.
         #[test]
-        fn one_model_lookup_requires_equal_length_and_matching_bytes() {
-            // These lengths cover every branch. A longer id can match both chunks.
-            for len in 0..=40 {
+        fn one_model_lookup_misses_an_id_one_byte_off_or_one_byte_longer() {
+            for len in 0..=70 {
                 let id: Vec<u8> = (0..len).map(|i| b"abcdefghij"[i % 10]).collect();
                 let id = String::from_utf8(id).expect("ascii");
                 let map = HashMap::from([(Arc::<str>::from(id.as_str()), len)]);
                 assert_eq!(find_model_handle(&map, &id), Some(&len), "{len} bytes");
-                for longer in [format!("{id}a"), format!("{id}a{id}")] {
-                    assert_eq!(find_model_handle(&map, &longer), None, "{id} vs {longer}");
-                }
+                assert_eq!(
+                    find_model_handle(&map, &format!("{id}a")),
+                    None,
+                    "{len} + 1"
+                );
                 for at in 0..len {
                     let mut off = id.clone().into_bytes();
                     off[at] = b'_';
