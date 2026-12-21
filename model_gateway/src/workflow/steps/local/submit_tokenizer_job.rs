@@ -54,13 +54,13 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
             }
         };
 
-        let chat_template = context
+        let card = context
             .data
             .config
             .models
             .primary()
-            .and_then(|m| m.chat_template.clone())
-            .or_else(|| app_context.router_config.chat_template.clone());
+            .and_then(|m| m.chat_template.clone());
+        let chat_template = worker_chat_template(app_context, card, false).await;
 
         for worker in workers {
             submit_tokenizer_job(
@@ -161,6 +161,22 @@ fn tokenizer_source<'a>(
         .or_else(|| router_tokenizer_path.filter(usable))
         .or_else(|| router_model_path.filter(usable))
         .or_else(|| label("model_id"))
+}
+
+/// The chat template a worker's tokenizer job names: its model card's, then the router's
+/// `--chat-template`. An imported worker's card names a path on its owner's node: it is the
+/// model's own where the file stands here too; where not, the router's template is first.
+pub(crate) async fn worker_chat_template(
+    app_context: &AppContext,
+    card: Option<String>,
+    imported: bool,
+) -> Option<String> {
+    match card {
+        Some(path) if !imported || tokio::fs::try_exists(&path).await.unwrap_or(false) => {
+            Some(path)
+        }
+        card => app_context.router_config.chat_template.clone().or(card),
+    }
 }
 
 #[cfg(test)]

@@ -5712,6 +5712,17 @@ impl ChatTemplateLoadError {
     }
 }
 
+/// A loaded template failed to recompile after marking a vocabulary's control tokens.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ChatTemplateMarkingError(String);
+
+impl ChatTemplateMarkingError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
 /// Load chat template from a file (.jinja or .json containing Jinja).
 /// Shared between all tokenizer backends.
 pub fn load_chat_template_from_file(template_path: &str) -> Result<Option<String>> {
@@ -6446,7 +6457,11 @@ impl ChatTemplateState {
             let tmpl = env.get_template("chat")?;
             let source = self.source_of(&tmpl).to_owned();
             if let Cow::Owned(marked) = marks::mark_controls(&source, controls) {
-                self.env = Some(build_environment(marked)?);
+                self.env = Some(build_environment(marked).map_err(|e| {
+                    ChatTemplateMarkingError::new(format!(
+                        "Failed to compile chat template after marking control tokens: {e}"
+                    ))
+                })?);
                 self.original_source = None;
             }
         }

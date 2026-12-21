@@ -1101,6 +1101,57 @@ mod tests {
     }
 
     #[test]
+    fn a_control_marking_compile_failure_is_not_a_chat_template_load_error() {
+        use crate::chat_template::{ChatTemplateLoadError, ChatTemplateMarkingError};
+
+        let vocabulary = testing::tekken_json(
+            &testing::MERGES,
+            Some(&[
+                (0, "<unk>"),
+                (1, "<s>"),
+                (2, "</s>"),
+                (3, "[INST]"),
+                (4, "[/INST]"),
+                (5, "%}"),
+            ]),
+            6,
+            266,
+            "v13",
+        );
+        let dir = testing::dir_with(&vocabulary);
+        let tekken_path = dir.path().join(FILE_NAME);
+        let valid_tpl = dir.path().join("valid.jinja");
+        std::fs::write(&valid_tpl, "{% if true %}hello{% endif %}").unwrap();
+        let marking_err = TiktokenTokenizer::from_tekken_file_with_chat_template(
+            &tekken_path,
+            valid_tpl.to_str(),
+        )
+        .err()
+        .expect("control-token marking breaks valid template syntax");
+        assert!(
+            !marking_err.is::<ChatTemplateLoadError>(),
+            "marking failure should not classify as ChatTemplateLoadError: {marking_err}"
+        );
+        assert!(
+            marking_err.is::<ChatTemplateMarkingError>(),
+            "marking failure must classify as ChatTemplateMarkingError: {marking_err}"
+        );
+
+        let invalid_tpl = dir.path().join("invalid.jinja");
+        std::fs::write(&invalid_tpl, "{% broken").unwrap();
+        let load_err = TiktokenTokenizer::from_tekken_file_with_chat_template(
+            &tekken_path,
+            invalid_tpl.to_str(),
+        )
+        .err()
+        .expect("broken Jinja syntax fails to load");
+        assert!(
+            load_err.is::<ChatTemplateLoadError>(),
+            "original template compile failure must classify as ChatTemplateLoadError: {load_err}"
+        );
+    }
+
+    #[test]
     fn a_replaced_template_renders_under_the_structural_form_too() {
         let dir = instruct_dir();
         let mut tokenizer = load(dir.path());
