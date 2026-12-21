@@ -1834,7 +1834,10 @@ impl WorkerManager {
         for pair in ranks {
             match admin_grpc_result(&pair.1, "flush_cache", outcome.clone()) {
                 Ok(()) => ok.push(pair),
-                Err(e) => err.push((pair.0, e.to_string())),
+                Err(e) => {
+                    let msg = e.display_redacted(&pair.1, &pair.0);
+                    err.push((pair.0, msg));
+                }
             }
         }
         (ok, err)
@@ -1867,7 +1870,7 @@ impl WorkerManager {
                 Ok(c) => c,
                 Err(cause) => {
                     let err = engine_admin::failed(raw, "flush_cache", cause.to_string());
-                    per_rank.push((redacted.clone(), err.to_string()));
+                    per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                     continue;
                 }
             };
@@ -1896,13 +1899,13 @@ impl WorkerManager {
                     return (pairs, Vec::new());
                 }
                 Err(AdminHttpPostError::RankLocal(e)) => {
-                    let msg = e.to_string();
+                    let msg = e.display_redacted(raw, redacted);
                     tried_rank.push((client, api_key, endpoint, msg.clone()));
                     per_rank.push((redacted.clone(), msg));
                 }
                 Err(AdminHttpPostError::Terminal(e)) => {
                     Self::log_dropped_rank_errors(&per_rank);
-                    let msg = e.to_string();
+                    let msg = e.display_redacted(raw, redacted);
                     return (
                         Vec::new(),
                         pairs.into_iter().map(|(r, _)| (r, msg.clone())).collect(),
@@ -1948,7 +1951,7 @@ impl WorkerManager {
                             url: raw.clone(),
                             reason: prior_reason.clone(),
                         };
-                        per_rank.push((redacted.clone(), err.to_string()));
+                        per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                         continue;
                     }
                     if let Some((_, _, prior_status)) = tried_auth_dials
@@ -1957,7 +1960,7 @@ impl WorkerManager {
                     {
                         let err =
                             engine_admin::failed(raw, "flush_cache", prior_status.to_string());
-                        per_rank.push((redacted.clone(), err.to_string()));
+                        per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                         continue;
                     }
                 }
@@ -1979,7 +1982,7 @@ impl WorkerManager {
                             }
                         }
                     }
-                    per_rank.push((redacted.clone(), e.to_string()));
+                    per_rank.push((redacted.clone(), e.display_redacted(raw, redacted)));
                     continue;
                 }
             };
@@ -1989,14 +1992,14 @@ impl WorkerManager {
                 .find(|(c, _)| Arc::ptr_eq(c, &client))
             {
                 let err = engine_admin::failed(raw, "flush_cache", prior_status.to_string());
-                per_rank.push((redacted.clone(), err.to_string()));
+                per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                 continue;
             }
             let outcome = client.flush_cache(0.0).await;
             if let Err(ref status) = outcome {
                 if Self::is_grpc_policy_refusal(status) {
                     let err = engine_admin::failed(raw, "flush_cache", status.to_string());
-                    per_rank.push((redacted.clone(), err.to_string()));
+                    per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                     continue;
                 }
                 if matches!(
@@ -2010,7 +2013,7 @@ impl WorkerManager {
                             tried_auth_dials.push((conn, api_key, status.clone()));
                         }
                     }
-                    per_rank.push((redacted.clone(), err.to_string()));
+                    per_rank.push((redacted.clone(), err.display_redacted(raw, redacted)));
                     continue;
                 }
             }
@@ -2045,10 +2048,17 @@ impl WorkerManager {
                     }
                     Ok(Some(_)) => zmq_skipped += 1,
                     Ok(None) => {
-                        let err = no_backend_client(worker.url(), "flush_cache");
-                        prefailed.push((worker.redacted_url().to_string(), err.to_string()));
+                        let raw = worker.url();
+                        let redacted = worker.redacted_url().to_string();
+                        let err = no_backend_client(raw, "flush_cache");
+                        let msg = err.display_redacted(raw, &redacted);
+                        prefailed.push((redacted, msg));
                     }
-                    Err(e) => prefailed.push((worker.redacted_url().to_string(), e.to_string())),
+                    Err(e) => {
+                        let redacted = worker.redacted_url().to_string();
+                        let msg = e.display_redacted(worker.url(), &redacted);
+                        prefailed.push((redacted, msg));
+                    }
                 },
                 mode @ (ConnectionMode::Http | ConnectionMode::Grpc) => {
                     let ranked = worker.dp_rank().is_some();
