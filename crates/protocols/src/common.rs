@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+use indexmap::IndexMap;
 use serde::{
     de::{
         self,
@@ -16,7 +17,10 @@ use serde::{
 use serde_json::{Map, Value};
 use validator;
 
-use crate::strict_value::StrictValue;
+use crate::{
+    kind_read::{is_direct, Held, Hold, KEY as Key},
+    strict_value::StrictValue,
+};
 
 /// A typed request as a `Value` whose `f32` fields print as the shortest
 /// decimal that round-trips the parsed value. `serde_json::to_value` stores
@@ -3470,6 +3474,206 @@ impl ConversationRef {
     /// `Option<String>` empty values as "unset".
     pub fn is_empty(&self) -> bool {
         self.as_id().is_empty()
+    }
+}
+
+pub(crate) fn read_once<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(
+    slot: &mut Option<T>,
+    field: &'static str,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(de::Error::duplicate_field(field));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
+}
+
+#[cold]
+fn read_stock<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(map: &mut A) -> Result<T, A::Error> {
+    map.next_value()
+}
+
+pub(crate) fn read_direct<'de, S: DeserializeSeed<'de>, A: de::MapAccess<'de>>(
+    slot: &mut Option<S::Value>,
+    field: &'static str,
+    map: &mut A,
+    seed: S,
+) -> Result<(), A::Error>
+where
+    S::Value: Deserialize<'de>,
+{
+    if slot.is_some() {
+        return Err(de::Error::duplicate_field(field));
+    }
+    *slot = Some(if is_direct() {
+        map.next_value_seed(seed)?
+    } else {
+        read_stock(map)?
+    });
+    Ok(())
+}
+
+pub(crate) fn insert_other<'de, A: de::MapAccess<'de>>(
+    other: &mut Map<String, Value>,
+    key: Cow<'de, str>,
+    map: &mut A,
+) -> Result<(), A::Error> {
+    other.insert(key.into_owned(), map.next_value()?);
+    Ok(())
+}
+
+pub(crate) fn req_field<T, E: de::Error>(slot: Option<T>, field: &'static str) -> Result<T, E> {
+    slot.ok_or_else(|| de::Error::missing_field(field))
+}
+
+pub(crate) struct FastUnion<T, E>(
+    pub(crate) fn(String) -> T,
+    pub(crate) fn(Vec<E>) -> T,
+    pub(crate) Option<fn(Map<String, Value>) -> T>,
+);
+
+impl<'de, T, E: Deserialize<'de>> DeserializeSeed<'de> for FastUnion<T, E> {
+    type Value = T;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<T, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, T, E: Deserialize<'de>> Visitor<'de> for FastUnion<T, E> {
+    type Value = T;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string, sequence, or map")
+    }
+    fn visit_str<Err: de::Error>(self, v: &str) -> Result<T, Err> {
+        Ok((self.0)(v.to_owned()))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
+        Vec::deserialize(SeqAccessDeserializer::new(seq)).map(self.1)
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        let f = self.2.ok_or_else(|| de::Error::custom(""))?;
+        Map::deserialize(de::value::MapAccessDeserializer::new(map)).map(f)
+    }
+}
+
+/// Direct reader for internally tagged `"type"` objects with `#[serde(flatten)]`
+/// extra fields; defers variant-specific and trailing extension keys via `kind_read::Held`.
+pub(crate) trait TaggedFields: Default {
+    type Output;
+    const VARIANTS: &'static [&'static str];
+    fn should_defer(key: &str, deferring: bool) -> bool;
+    fn apply<'de, A: de::MapAccess<'de>>(
+        &mut self,
+        kind: Option<usize>,
+        key: Cow<'de, str>,
+        map: &mut A,
+    ) -> Result<(), A::Error>;
+    fn finish<E: de::Error>(self, kind: usize) -> Result<Self::Output, E>;
+}
+
+#[cold]
+fn replay<'de, F: TaggedFields, E: de::Error>(
+    fields: &mut F,
+    kind: usize,
+    first: (Cow<'de, str>, Held<'de>),
+    rest: Vec<(Cow<'de, str>, Held<'de>)>,
+) -> Result<(), E> {
+    let mut map = MapDeserializer::<'de, _, E>::new(std::iter::once(first).chain(rest));
+    while let Some(key) = de::MapAccess::next_key_seed(&mut map, Key)? {
+        fields.apply(Some(kind), key, &mut map)?;
+    }
+    Ok(())
+}
+
+use std::marker::PhantomData as Pd;
+
+struct TaggedSeed<F>(Pd<F>);
+
+impl<'de, F: TaggedFields> DeserializeSeed<'de> for TaggedSeed<F> {
+    type Value = F::Output;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de, F: TaggedFields> Visitor<'de> for TaggedSeed<F> {
+    type Value = F::Output;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a tagged object")
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut kind, mut fields, mut first, mut rest) = (None, F::default(), None, Vec::new());
+        while let Some(key) = map.next_key_seed(Key)? {
+            if key == "type" {
+                if kind.is_some() {
+                    return Err(de::Error::duplicate_field("type"));
+                }
+                let tag = map.next_value_seed(Key)?;
+                let parsed = req_field(F::VARIANTS.iter().position(|&v| v == &*tag), "type")?;
+                kind = Some(parsed);
+                if let Some(entry) = first.take() {
+                    replay(&mut fields, parsed, entry, std::mem::take(&mut rest))?;
+                }
+            } else if kind.is_none() && F::should_defer(&key, first.is_some()) {
+                let entry = (key, map.next_value_seed(Hold)?);
+                match first {
+                    None => first = Some(entry),
+                    Some(_) => rest.push(entry),
+                }
+            } else {
+                fields.apply(kind, key, &mut map)?;
+            }
+        }
+        fields.finish(req_field(kind, "type")?)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DirectSeq<F>(Pd<F>);
+
+impl<'de, F: TaggedFields> DeserializeSeed<'de> for DirectSeq<F> {
+    type Value = Vec<F::Output>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de, F: TaggedFields> Visitor<'de> for DirectSeq<F> {
+    type Value = Vec<F::Output>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a sequence")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(v) = seq.next_element_seed(TaggedSeed::<F>(Pd))? {
+            items.push(v);
+        }
+        Ok(items)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DirectMap<F>(Pd<F>);
+
+impl<'de, F: TaggedFields> DeserializeSeed<'de> for DirectMap<F> {
+    type Value = IndexMap<String, F::Output>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de, F: TaggedFields> Visitor<'de> for DirectMap<F> {
+    type Value = IndexMap<String, F::Output>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a map")
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+        let mut out = IndexMap::new();
+        while let Some((k, v)) = m.next_entry_seed(Pd, TaggedSeed::<F>(Pd))? {
+            out.insert(k, v);
+        }
+        Ok(out)
     }
 }
 
