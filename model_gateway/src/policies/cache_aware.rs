@@ -968,18 +968,6 @@ thread_local! {
 
 struct ScoreBuf(Vec<(u32, u32)>);
 
-impl ScoreBuf {
-    fn take() -> Self {
-        let mut buf = OVERLAP_SCORES.try_with(Cell::take).unwrap_or_default();
-        buf.clear();
-        Self(buf)
-    }
-
-    fn entries(&mut self) -> &mut Vec<(u32, u32)> {
-        &mut self.0
-    }
-}
-
 impl Drop for ScoreBuf {
     fn drop(&mut self) {
         let _ = OVERLAP_SCORES.try_with(|s| s.set(std::mem::take(&mut self.0)));
@@ -2570,15 +2558,16 @@ impl CacheAwarePolicy {
             return Vec::new();
         }
 
-        let mut scores = ScoreBuf::take();
-        let entries = scores.entries();
+        let mut scores = ScoreBuf(OVERLAP_SCORES.try_with(Cell::take).unwrap_or_default());
+        let entries = &mut scores.0;
+        entries.clear();
         let started = Instant::now();
         indexer.score_into(content_hashes, false, |w, s| entries.push((w, s)));
         Metrics::record_kv_index_lookup(indexer.name(), started.elapsed().as_secs_f64());
         if entries.is_empty() {
             return Vec::new();
         }
-        let caps = indexer.cap_scores_by_groups(content_hashes, |c| c, block_size, entries);
+        let caps = indexer.cap_scores_by_groups(content_hashes, block_size, entries);
         // The reuse count is read after both reads of the index by id: an id handed on since the
         // rows were read holds its new worker's blocks.
         if entries.is_empty() || !table.rows().numbered(indexer) {

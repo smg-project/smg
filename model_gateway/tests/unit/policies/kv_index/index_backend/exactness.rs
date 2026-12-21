@@ -940,6 +940,13 @@ fn synthetic_corpus_with_holes_scores_identically_on_every_backend() {
 }
 
 #[test]
+fn synthetic_multi_shard_corpus_scores_identically_on_every_backend() {
+    let (corpus, lookups) = run_corpus(7, 72, 400, 40);
+    assert!(corpus.holes > 5, "{} holes", corpus.holes);
+    assert!(lookups > 1_000, "{lookups} lookups compared");
+}
+
+#[test]
 fn a_hash_stored_again_at_its_true_position_after_a_fallback() {
     let mut pair = Pair::new();
     let worker = "grpc://w0:9000";
