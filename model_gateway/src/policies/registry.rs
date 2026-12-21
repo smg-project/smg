@@ -142,6 +142,8 @@ impl TextNeeds {
     /// No text question reads this bit: a route holding the body reads the id off the request and
     /// renders no text for it.
     const REQUEST_ID: u8 = 1 << 4;
+    /// Single-phase requests placed on prefill workers (`Phase::Single` text or `Phase::Prefill` prompt size).
+    const PREFILL_SINGLE_TEXT: u8 = 1 << 5;
 
     fn of(policy: &dyn LoadBalancingPolicy) -> Self {
         Self::from_answers(
@@ -191,8 +193,20 @@ impl TextNeeds {
     }
 
     fn of_pairs(engine: &Engine) -> Self {
-        let read = |phase| Self::of_document(engine.needs_for_phase(phase));
-        read(Phase::Prefill).join(read(Phase::Decode))
+        let prefill = engine.needs_for_phase(Phase::Prefill);
+        let decode = engine.needs_for_phase(Phase::Decode);
+        let pair = Self::of_document(prefill).join(Self::of_document(decode));
+        let mut single = engine.needs_for_phase(Phase::Single);
+        single.prompt_size |= prefill.prompt_size;
+        if Self::of_document(single).answer(false, false) {
+            Self(pair.0 | Self::PREFILL_SINGLE_TEXT)
+        } else {
+            pair
+        }
+    }
+
+    fn prefill_single_text(self) -> bool {
+        self.0 & Self::PREFILL_SINGLE_TEXT != 0
     }
 
     fn answer(self, with_tokens: bool, keyed_override: bool) -> bool {
@@ -1387,11 +1401,11 @@ impl PolicyRegistry {
             || self.get_decode_policy().needs_request_text()
     }
 
-    pub(crate) fn single_phase_needs_request_text(&self) -> Option<bool> {
-        self.engine().map(|engine| {
-            TextNeeds::of_document(engine.spec().engine().needs_for_phase(Phase::Single))
-                .answer(false, false)
-        })
+    pub(crate) fn prefill_single_needs_request_text(&self) -> bool {
+        if self.engine().is_some() {
+            return TextNeeds(self.pair_text_needs.load(Ordering::Acquire)).prefill_single_text();
+        }
+        self.pair_needs_request_text()
     }
 
     /// Whether `worker`'s stream carries its KV events into its model's
@@ -4225,11 +4239,53 @@ mod tests {
             (
                 reg.pair_needs_request_text(),
                 reg.any_policy_needs_request_text(None),
-                reg.single_phase_needs_request_text(),
+                reg.prefill_single_needs_request_text(),
             )
         };
 
         for (label, json, expected) in [
+            (
+                "prefill sent.tokens pair ahead of plain single",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000}]}}},
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, true),
+            ),
+            (
+                "prefill least-cost sent.tokens pair ahead of plain single",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{
+                        "scored":{"filter":["healthy"],"score":[{"least-cost":{"terms":{"sent.tokens":1.0}}}],"pick":"best"},
+                        "p":{"filter":["healthy"],"pick":"round-robin"}
+                    },
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"scored","decode":"p"}},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, true),
+            ),
+            (
+                "prefill prefix-hash text-only pair ahead of plain single",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{
+                        "ph":{"filter":["healthy"],"score":[{"consistent-hash":{"prefix_tokens":256}}],"pick":"best"},
+                        "p":{"filter":["healthy"],"pick":"round-robin"}
+                    },
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"ph","decode":"p"}},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, false),
+            ),
             (
                 "prefill sent.uncached_tokens",
                 r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -4239,7 +4295,7 @@ mod tests {
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000}]}}},
                     "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
-                (true, true, Some(false)),
+                (true, true, true),
             ),
             (
                 "decode sent.uncached_tokens",
@@ -4250,7 +4306,7 @@ mod tests {
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000}]}}},
                     "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
-                (true, true, Some(false)),
+                (true, true, true),
             ),
             (
                 "smallest-first on sent.requests",
@@ -4261,7 +4317,7 @@ mod tests {
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
                     "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
-                (true, true, Some(false)),
+                (true, true, true),
             ),
             (
                 "first-fit with sent.tokens",
@@ -4272,7 +4328,7 @@ mod tests {
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"first-fit"}]}}},
                     "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
-                (true, true, Some(false)),
+                (true, true, true),
             ),
             (
                 "first-fit request-only stays unsized",
@@ -4283,7 +4339,7 @@ mod tests {
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"first-fit"}]}}},
                     "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
-                (false, false, Some(false)),
+                (false, false, false),
             ),
             (
                 "best-fit request-only stays unsized",
@@ -4294,7 +4350,7 @@ mod tests {
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"best-fit"}]}}},
                     "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
-                (false, false, Some(false)),
+                (false, false, false),
             ),
             (
                 "fifo on sent.requests",
@@ -4305,7 +4361,7 @@ mod tests {
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000,"order":"fifo"}]}}},
                     "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
-                (false, false, Some(false)),
+                (false, false, false),
             ),
             (
                 "quiet pair ahead of sized single",
@@ -4319,7 +4375,7 @@ mod tests {
                         {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
                         {"match":{"model":"*"},"profile":"p","admission":"gate"}
                     ]}"#,
-                (false, true, Some(true)),
+                (false, true, true),
             ),
             (
                 "quiet pair ahead of matched sized single",
@@ -4334,7 +4390,7 @@ mod tests {
                         {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"}},
                         {"match":{"model":"*","header":{"name":"x-tier","values":["vip"]}},"profile":"p","admission":"gate"}
                     ]}"#,
-                (false, true, Some(true)),
+                (false, true, true),
             ),
         ] {
             assert_eq!(check(json), expected, "{label}");

@@ -941,3 +941,58 @@ async fn standalone_http_count_tokens_smallest_first_orders_mixed_hinted_and_unh
         "smallest-first must also dispatch small unhinted count before larger hinted one"
     );
 }
+
+#[tokio::test]
+async fn standalone_http_count_tokens_charges_warmed_pair_prefill_sent_tokens_limit() {
+    let spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "admissions":{"gate":{"load_limits":{"prefill":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
+            "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                "queues":[{"size":4,"timeout_ms":60000}]}}},
+        "bindings":[
+            {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+            {"match":{"model":"*"},"profile":"p"}
+        ]}"#;
+
+    let prefill = GatedChats::start(r#"{"input_tokens":16}"#).await;
+    let decode = GatedChats::start(r#"{"choices":[]}"#).await;
+    let router = engine_pd_router(spec, &[&prefill.url], &[&decode.url]);
+
+    let (warm_prompt, _) = tagged_prompt("warm", 4, false);
+    let warm = send_chat(&router, warm_prompt, None).await;
+    assert_eq!(warm.status(), StatusCode::OK);
+
+    let (count_reached, count_release) = prefill.hold("count");
+    let (count_prompt, _) = tagged_prompt("count", 20, false);
+    let fut_count = send_count_tokens(&router, count_prompt, None);
+    tokio::pin!(fut_count);
+    tokio::select! {
+        biased;
+        waited = tokio::time::timeout(Duration::from_secs(5), count_reached.notified()) => {
+            waited.expect("count reached prefill");
+        }
+        res = &mut fut_count => panic!("count finished before release: {}", res.status()),
+    }
+
+    let (chat_prompt, _) = tagged_prompt("chat", 4, false);
+    let fut_chat = send_chat(&router, chat_prompt, None);
+    tokio::pin!(fut_chat);
+    tokio::select! {
+        biased;
+        () = wait_held(&router, 1) => {}
+        res = &mut fut_count => panic!("count finished early: {}", res.status()),
+        res = &mut fut_chat => panic!(
+            "concurrent chat must wait while unhinted count holds pair prefill sent.tokens, got {}",
+            res.status()
+        ),
+    }
+    assert_eq!(counted(&router, "held", ""), 1);
+    assert_eq!(prefill.seen(), vec!["warm", "count"]);
+
+    count_release.notify_one();
+    let (r_count, r_chat) = tokio::join!(fut_count, fut_chat);
+    assert_eq!(r_count.status(), StatusCode::OK);
+    assert_eq!(r_chat.status(), StatusCode::OK);
+    assert_eq!(prefill.seen(), vec!["warm", "count", "chat"]);
+}

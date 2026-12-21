@@ -2551,9 +2551,7 @@ impl PDRouter {
     }
 
     fn count_tokens_needs_request_text(&self) -> bool {
-        self.policy_registry
-            .single_phase_needs_request_text()
-            .unwrap_or_else(|| self.policies_need_request_text())
+        self.policy_registry.prefill_single_needs_request_text()
     }
 
     fn count_tokens_routing_text(
