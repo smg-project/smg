@@ -1,0 +1,83 @@
+shows: A live decode admission booking held while prefill runs stays counted across a live policy spec reload, holding the next pair until the first finishes.
+
+workers:
+  - name: p1
+    wire: grpc
+    role: prefill
+    args: [--grpc-wire, vllm, --gen-ms, "2400"]
+  - name: d1
+    wire: grpc
+    role: decode
+    args: [--grpc-wire, vllm]
+
+script:
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate, role: prefill }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate, role: decode }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, role: decode }
+        is: 0
+  # Hold `ahead` briefly on p1 so the runner can proceed as soon as it leaves the queue into prefill.
+  - state_load: { worker: p1, load: { num_running_reqs: 2 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, role: prefill }
+        is: 1
+  - send: { as: ahead, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  - state_load: { worker: p1, load: { num_running_reqs: 0 } }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, role: decode }
+        is: 1
+  # Push generation 2 while `ahead` is still in its 2 s prefill with its decode booking unsent on d1.
+  - spec: { file: spec-2.yaml }
+  - until:
+      metric: { name: smg_policy_spec_generation, is: 2 }
+  # Confirm `ahead` has not finished before `behind` arrives under generation 2.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 1
+      within_ms: 500
+  - send: { as: behind }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 2
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 3
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { d1: 1 }, attempts: 2 }
+  - answers: { of: behind, status: 200, worker: { d1: 1 }, ended_after: ahead, attempts: 2 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 0
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 2

@@ -7,7 +7,7 @@ use std::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, SeqCst},
         },
-        Arc,
+        Arc, Weak,
     },
     time::Instant,
 };
@@ -468,6 +468,32 @@ struct RecheckStep {
 }
 
 impl Since {
+    #[inline(always)]
+    pub(super) fn owns_slot(&self) -> bool {
+        self.load.slot.generation.load(Acquire) == self.load_limits.generation
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn owner_slow(&self) -> Option<Arc<Self>> {
+        self.load.slot.owner.lock().as_ref().and_then(Weak::upgrade)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rejudge_owner(&self) {
+        if let Some(owner) = self.owner_slow() {
+            owner.rejudged();
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn recheck_owner(&self) {
+        if self.load.slot.generation.load(SeqCst) != self.load_limits.generation {
+            self.rejudge_owner();
+        }
+    }
+
     pub(super) fn memberships(&self, (worker, rank): (WorkerId, u16)) -> usize {
         let (id, first, ranks) = self.worker;
         if id == worker && rank >= first && rank - first < ranks {
@@ -483,14 +509,40 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn picked(&self, part: Part, left: i64) {
+        if self.owns_slot() {
+            self.picked_as_owner(part, left);
+        } else {
+            let _ = self.picked_slow(part, left);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn picked_slow(&self, part: Part, left: i64) -> Option<Option<Arc<Self>>> {
+        let owner = {
+            let guard = self.load.slot.owner.lock();
+            let weak = guard.as_ref()?;
+            match weak.upgrade() {
+                Some(owner) => owner,
+                None => {
+                    self.load.on.add(part, left);
+                    return Some(None);
+                }
+            }
+        };
+        owner.picked_as_owner(part, left);
+        Some(Some(owner))
+    }
+
+    #[inline(always)]
+    pub(super) fn picked_as_owner(&self, part: Part, left: i64) {
         self.load.on.add(part, left);
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
-        }
-        if self.unobservable {
             self.judged_unobservable(part, left);
         } else {
             self.judged();
+            self.recheck_owner();
         }
     }
 
@@ -518,14 +570,32 @@ impl Since {
             armed: true,
         };
         self.judged();
+        self.recheck_owner();
         rollback.armed = false;
     }
 
     #[inline(always)]
-    pub(super) fn sent(&self, part: Part, left: i64) {
+    pub(super) fn sent(&self, part: Part, held: Option<u32>) {
+        if !self.owns_slot() {
+            return self.sent_slow(part, held);
+        }
+        let left = self.left_of(part, held);
         self.load.on.add(part, left);
         self.load.sent.add(part, left);
         self.judged();
+        self.recheck_owner();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_slow(&self, part: Part, held: Option<u32>) {
+        if let Some(owner) = self.owner_slow() {
+            let left = owner.left_of(part, held);
+            owner.load.on.add(part, left);
+            owner.load.sent.add(part, left);
+            owner.judged();
+            owner.recheck_owner();
+        }
     }
 
     #[inline(always)]
@@ -544,6 +614,7 @@ impl Since {
         self.load.on.shift(tokens, sent.1 - booked.1);
         self.load.sent.add(sent.0, sent.1);
         self.rejudged();
+        self.recheck_owner();
     }
 
     #[inline(always)]
@@ -557,11 +628,17 @@ impl Since {
     }
 
     pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
-        self.load.on.less(one(part, left));
         if release_in_flight && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
         }
-        self.rejudged();
+        self.load.on.less(one(part, left));
+        if self.owns_slot() {
+            self.rejudged();
+            self.recheck_owner();
+        } else if let Some(owner) = self.owner_slow() {
+            owner.rejudged();
+            owner.recheck_owner();
+        }
     }
 
     /// Unwind-safe for non-`load()` rollback: uses only atomics and marks unobservable
@@ -858,6 +935,9 @@ impl Since {
 
     /// A booking can outlive the worker. A retired member never counts again.
     pub(super) fn gone(&self) {
+        if let Some(slots) = self.load.slot.slots.upgrade() {
+            slots.retire(&self.load.slot, self.load_limits.generation);
+        }
         self.memberships.store(0, SeqCst);
         let (id, first, _) = self.worker;
         self.load_limits.size_on(self.pool, (id, first), None);

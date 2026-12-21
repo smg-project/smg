@@ -595,6 +595,9 @@ pub(crate) struct LoadLimits {
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
+    family: Arc<(Box<str>, Box<str>)>,
+    generation: u64,
+    slots: Arc<booked::Slots>,
     /// Process-unique identifier for the limits a ticket booked on.
     number: u64,
     counts: Arc<Counts>,
@@ -616,6 +619,7 @@ impl LoadLimits {
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
         of: (&str, &Weak<Self>),
+        (generation, slots): (u64, &Arc<booked::Slots>),
     ) -> Self {
         let every = hold.entries.every_level();
         let banded = if hold.entries.banded() { BANDED } else { 0 };
@@ -664,6 +668,9 @@ impl LoadLimits {
             hold,
             share: AtomicU64::new(hold.share.to_bits()),
             name: name.into(),
+            family: Arc::new((name.into(), of.0.into())),
+            generation,
+            slots: Arc::clone(slots),
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
             hears_no_report: AtomicBool::new(false),
@@ -1007,15 +1014,32 @@ pub(super) struct Since {
     last_unobservable_in_flight: AtomicI64,
 }
 
+/// Shared tallies for `(admission, model, pool, worker, rank)`; `owner` is a leaf lock.
+#[derive(Debug)]
+struct BookedSlot {
+    on: Tally,
+    sent: Tally,
+    generation: AtomicU64,
+    owner: Mutex<Option<Weak<Since>>>,
+    worker: Weak<dyn Worker>,
+    slots: Weak<booked::Slots>,
+    key: booked::SlotKey,
+}
+
+impl BookedSlot {
+    fn drain_sent(&self, generation: u64) {
+        let _owner = self.owner.lock();
+        if self.generation.load(SeqCst) == generation {
+            self.on.less(self.sent.take());
+        }
+    }
+}
+
 /// One membership's counters. A waiting ticket and a listing may observe
 /// them without keeping the worker or its admission alive.
 #[derive(Debug)]
 struct WorkerLoad {
-    /// Unsent picks plus sends since the last restate.
-    on: Tally,
-    /// Restating removes sends from both tallies. Unsent picks stay because reports
-    /// cannot include them.
-    sent: Tally,
+    slot: Arc<BookedSlot>,
     /// Restates publish all marks and exclusions together. Picks and sends can set marks,
     /// releases may clear them. Only published transitions move the signed free counts.
     over: AtomicU64,
@@ -1023,7 +1047,7 @@ struct WorkerLoad {
     /// Below all thresholds, additions cannot reach the lowest mark (see [`LoadLimitRule::nears`]).
     /// Thresholds start above all counts because the member is uncounted until first restate.
     near: Tally,
-    /// Odd while the worker's restate holds its sends in neither [`Self::on`]
+    /// Odd while the worker's restate holds its sends in neither [`BookedSlot::on`]
     /// nor what it states: a look for a request to put out says no there.
     restating: AtomicU32,
     /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
@@ -1040,6 +1064,15 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
+}
+
+impl std::ops::Deref for WorkerLoad {
+    type Target = BookedSlot;
+
+    #[inline(always)]
+    fn deref(&self) -> &BookedSlot {
+        &self.slot
+    }
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -1668,7 +1701,7 @@ impl Held {
             } else {
                 0
             };
-            load.on.less(load.sent.take());
+            load.drain_sent(load_limits.generation);
             #[cfg(test)]
             tests::look::run_the_look_step();
             let mut is = if ready { 0 } else { NOT_READY };
@@ -1850,9 +1883,11 @@ impl Held {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
+            let claim = load_limits
+                .slots
+                .claim(load_limits, pool, (id, first), &self.worker);
             let load = Arc::new(WorkerLoad {
-                on: Tally::default(),
-                sent: Tally::default(),
+                slot: Arc::clone(&claim.1),
                 over: AtomicU64::new(UNCOUNTED | UNREPORTED),
                 stated: load_limits.unstated(),
                 near: Tally::default(),
@@ -1868,7 +1903,6 @@ impl Held {
                 load_panicked: AtomicBool::new(false),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            load_limits.size_on(pool, (id, first), Some(&load));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
@@ -1881,6 +1915,8 @@ impl Held {
                 unobservable,
                 last_unobservable_in_flight: AtomicI64::new(0),
             });
+            booked::Slots::install(claim, load_limits.generation, &since);
+            load_limits.size_on(pool, (id, first), Some(&since.load));
             let observer = runtime.map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
                     since: Arc::downgrade(&since),
@@ -2532,6 +2568,10 @@ impl Admitted {
                     self.first.get_or_init(FirstPass::default),
                 ),
                 (model, own),
+                (
+                    self.generation,
+                    &self.active.get_or_init(Arc::default).slots,
+                ),
             )
         };
         let load_limits = Arc::new_cyclic(made);
@@ -3066,7 +3106,7 @@ impl Admitted {
         (worker, rank): (WorkerId, u16),
         part: Part,
         held: Option<u32>,
-        booked: &Arc<Since>,
+        booked: &Since,
     ) {
         self.sent_as(worker, rank, part, held, Some(booked));
     }
@@ -3078,7 +3118,7 @@ impl Admitted {
         rank: u16,
         part: Part,
         held: Option<u32>,
-        but: Option<&Arc<Since>>,
+        but: Option<&Since>,
     ) {
         if let Some(pools) = self.senders.load().get(&(worker, rank)) {
             let part = Part {
@@ -3088,10 +3128,10 @@ impl Admitted {
             #[cfg(test)]
             tests::run_the_set_step();
             for since in &**pools {
-                if but.is_some_and(|but| Arc::ptr_eq(but, since)) {
+                if but.is_some_and(|but| std::ptr::eq(but, &**since)) {
                     continue;
                 }
-                since.sent(part, since.left_of(part, held));
+                since.sent(part, held);
             }
         }
     }
@@ -3140,6 +3180,15 @@ impl Admitted {
     fn rejudge_ended(&self, rank: (WorkerId, u16)) {
         if let Some(members) = self.senders.load().get(&rank) {
             for since in &**members {
+                let owner;
+                let since: &Since = if since.owns_slot() {
+                    since
+                } else if let Some(found) = since.owner_slow() {
+                    owner = found;
+                    &owner
+                } else {
+                    continue;
+                };
                 if !since.load_limits.takes_ends {
                     continue;
                 }
@@ -3149,6 +3198,7 @@ impl Admitted {
                     || since.load.load_panicked.load(SeqCst)
                 {
                     since.rejudged();
+                    since.recheck_owner();
                 } else if over & ((UNCOUNTED & since.load_limits.queue_rules) | RETIRED) == 0 {
                     since.load_limits.resized(since.pool);
                 }

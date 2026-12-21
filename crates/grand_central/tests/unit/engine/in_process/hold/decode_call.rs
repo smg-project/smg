@@ -436,7 +436,7 @@ async fn a_decode_call_between_an_applys_two_stores_wakes_a_ticket_in_the_newer_
         if current == 0
             && point == 1
             && walk_rejected_hook.load(Ordering::SeqCst)
-            && decode_on() == 2
+            && decode_on() == 3
         {
             phase_hook.store(1, Ordering::SeqCst);
             if let Some(pair_a) = pair_a_slot.borrow_mut().as_mut() {
