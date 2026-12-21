@@ -227,11 +227,11 @@ Queued requests of unknown size, unsized sends, unaccounted in-flight requests a
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
-The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also lets an eligible idle peer take a hit.
-A holder with no gateway-local requests in flight yields only when its complete backend report shows more waiting uncached tokens than both the retained prefix's token price and 1,024 tokens.
-The peer must have no local requests and no backend running or queued requests, according to its complete report.
-Missing or partial reports do not trigger this rule.
-Other scorer sequences do not opt into this rule by reading load reports for another purpose.
+The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also applies reported backend concurrency and waiting queues to its spill gate.
+Complete rank reports supply the reported request mean and minimum queued token backlog.
+A complete holder spills past the count gate on effective requests, discounting waits that fit inside the held prefix outside decode.
+It also spills when its queued tokens lead the minimum backlog by more than both the held prefix and 1,024 tokens.
+Partial or missing reports never set the baseline, and other scorer sequences keep the local-only gate.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 

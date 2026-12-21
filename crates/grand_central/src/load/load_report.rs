@@ -66,6 +66,7 @@ pub(crate) fn sampled_row(
     // at any rank number; unordered listings outside the bitset stay unknown.
     let (mut queue_ranks, mut last_rank) = (0u64, -1);
     let (mut queue_ordered, mut queue_distinct) = (true, true);
+    let (mut saw_token_wait, mut saw_req_only_wait) = (false, false);
     for rank in report.current_ranks() {
         if queue_complete {
             let id = rank.dp_rank;
@@ -75,8 +76,11 @@ pub(crate) fn sampled_row(
                 && rank.num_running_reqs >= 0
                 && rank.num_waiting_reqs >= 0
                 && rank.num_waiting_uncached_tokens >= 0
-                // A missing count or token measurement can appear as zero.
-                && (rank.num_waiting_uncached_tokens > 0) == (rank.num_waiting_reqs > 0);
+                && !(rank.num_waiting_reqs == 0 && rank.num_waiting_uncached_tokens > 0);
+            if rank.num_waiting_reqs > 0 {
+                saw_token_wait |= rank.num_waiting_uncached_tokens > 0;
+                saw_req_only_wait |= rank.num_waiting_uncached_tokens == 0;
+            }
             queue_ordered &= last_rank < id;
             last_rank = id;
             if (0..64).contains(&id) {
@@ -118,7 +122,9 @@ pub(crate) fn sampled_row(
     let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
-        queue_complete: queue_complete && (queue_ordered || queue_distinct),
+        queue_complete: queue_complete
+            && (queue_ordered || queue_distinct)
+            && !(saw_token_wait && saw_req_only_wait),
         waiting_uncached_tokens: narrow(uncached),
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),

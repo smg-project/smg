@@ -1295,19 +1295,19 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
             0,
         ),
         (
-            "depth without known uncached work",
+            "reqs-only queue depth spills past floor",
             [Some(unmeasured_queue), Some(idle)],
-            0,
+            1,
         ),
         (
-            "existing local-count decision",
+            "local in-flight holder still spills on backend queue",
             [Some(long_queue), Some(idle)],
-            0,
+            1,
         ),
         (
-            "queue-free peer still running",
+            "queue-free running peer still accepts spill",
             [Some(long_queue), Some(queue_free_but_running)],
-            0,
+            1,
         ),
         ("external queue", [Some(long_queue), Some(idle)], 1),
     ] {
@@ -1326,7 +1326,10 @@ fn fresh_backend_queue_spills_a_prefix_hit_without_local_requests() {
                 .into_iter()
                 .enumerate()
                 .map(|(worker, report)| WorkerState {
-                    in_flight: u32::from(worker == 0 && case == "existing local-count decision"),
+                    in_flight: u32::from(
+                        worker == 0
+                            && case == "local in-flight holder still spills on backend queue",
+                    ),
                     state: State::Free,
                     report,
                 })

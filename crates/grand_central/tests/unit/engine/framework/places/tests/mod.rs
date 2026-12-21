@@ -499,7 +499,7 @@ fn a_holder_named_outside_the_places_is_not_handed() {
                 warming: &[],
                 thin: false,
                 mean_in_flight: None,
-                drawn_idle_peer: false,
+                has_drawn_spill: false,
                 tree: None,
                 cap: Cap::Unsaid,
             }),

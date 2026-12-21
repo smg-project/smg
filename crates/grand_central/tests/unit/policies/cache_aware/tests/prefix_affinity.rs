@@ -904,3 +904,332 @@ bindings:
         "expected at least one draw on 128-block depth"
     );
 }
+
+#[test]
+fn reported_concurrency_and_waiting_queue_spill_loaded_holder() {
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let with_load = |pos, in_flight, blocks, load| {
+        let mut h = candidate(pos, in_flight, blocks);
+        h.0.load = load;
+        h
+    };
+    let req_with = |blocks: usize, phase: Phase| {
+        let hashes = vec![1u64; blocks];
+        (
+            hashes,
+            RequestFacts {
+                prompt_tokens: (blocks * 16) as u32,
+                block_size: 16,
+                phase,
+                seed: 7,
+                ..RequestFacts::default()
+            },
+        )
+    };
+
+    // Parity repro: running=30, queued=10 (reqs-only), abs=2, rel=1.2 spills across all passes.
+    let tight = affinity(Some(SpillParams {
+        abs: Some(2),
+        rel: Some(1.2),
+        ..SpillParams::default()
+    }))
+    .with_backend_queue(true);
+    let pair = [
+        with_load(0, 0, 8, complete(30, 10, 0)),
+        with_load(1, 0, 0, complete(0, 0, 0)),
+    ];
+    assert_eq!(scores(&tight, &facts(16), &pair), vec![0.0, 0.5]);
+
+    let tree_rows = rows(&pair);
+    let tree_holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 0,
+        predicted_blocks: 0,
+    }];
+    let tree_facts = RequestFacts {
+        named: Some(AffinityRows {
+            holders: &tree_holders,
+            tree: Some(TreeMatch {
+                matched: 128,
+                of: 256,
+                counted: false,
+            }),
+            ..AffinityRows::default()
+        }),
+        ..facts(16)
+    };
+    let mut out = [0.0; 2];
+    tight.score(&tree_facts, &tree_rows, &[0, 1], &mut out);
+    assert_eq!(out, [0.0, 0.5], "rank_tree must spill on reported load");
+
+    let decayed = PrefixAffinity::<true>::tempered(
+        &PrefixAffinityParams {
+            decay: Some(0.5),
+            spill: Some(SpillParams {
+                abs: Some(2),
+                rel: Some(1.2),
+                ..SpillParams::default()
+            }),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::of(
+            Some(&PrefixAffinityParams {
+                spill: Some(SpillParams {
+                    abs: Some(2),
+                    rel: Some(1.2),
+                    ..SpillParams::default()
+                }),
+                ..PrefixAffinityParams::default()
+            }),
+            None,
+            Some(16),
+        ),
+    )
+    .with_backend_queue(true);
+    assert_eq!(
+        scores(&decayed, &facts(16), &pair),
+        vec![0.0, 0.5],
+        "rank_decayed must spill on reported load"
+    );
+
+    // Multi-replica reported concurrency with no waiting queue spills despite local=1.
+    let stock = affinity(None).with_backend_queue(true);
+    let mut twelve: Vec<Held> = (0..12)
+        .map(|i| with_load(i, 0, 0, complete(0, 0, 0)))
+        .collect();
+    twelve[0] = with_load(0, 1, 16, complete(5, 0, 0));
+    twelve[1] = with_load(1, 0, 0, complete(1, 0, 0));
+    twelve[2] = with_load(2, 0, 0, complete(1, 0, 0));
+    assert_eq!(scores(&stock, &facts(16), &twelve)[0], 0.0);
+
+    // Reqs-only waiting floor: holds at 1 waiting req (1024), spills at 2 (2048).
+    let reqs_only = |waiting| {
+        [
+            with_load(0, 0, 16, complete(1, waiting, 0)),
+            with_load(1, 0, 0, complete(0, 0, 0)),
+            with_load(2, 0, 0, complete(0, 0, 0)),
+            with_load(3, 0, 0, complete(0, 0, 0)),
+        ]
+    };
+    assert_eq!(scores(&stock, &facts(32), &reqs_only(1))[0], 1.0);
+    assert_eq!(scores(&stock, &facts(32), &reqs_only(2))[0], 0.0);
+
+    // Saturation with local > 0 and running peers (no idle peer): queued holder spills.
+    let saturated = [
+        with_load(0, 14, 16, complete(12, 2, 6_000)),
+        with_load(1, 12, 0, complete(12, 0, 0)),
+        with_load(2, 12, 0, complete(12, 0, 0)),
+        with_load(3, 12, 0, complete(12, 0, 0)),
+    ];
+    assert_eq!(
+        scores(&stock, &facts(32), &saturated)[0],
+        0.0,
+        "queued holder must spill with local > 0 and running peers"
+    );
+
+    // Fleet-wide queueing: divergent queue spills, uniform queue keeps affinity.
+    let divergent = [
+        with_load(0, 16, 16, complete(16, 20, 20_000)),
+        with_load(1, 16, 0, complete(16, 5, 5_000)),
+        with_load(2, 16, 0, complete(16, 5, 5_000)),
+        with_load(3, 16, 0, complete(16, 5, 5_000)),
+    ];
+    assert_eq!(scores(&stock, &facts(32), &divergent)[0], 0.0);
+    let uniform = [
+        with_load(0, 16, 16, complete(16, 5, 20_000)),
+        with_load(1, 16, 0, complete(16, 5, 20_000)),
+        with_load(2, 16, 0, complete(16, 5, 20_000)),
+        with_load(3, 16, 0, complete(16, 5, 20_000)),
+    ];
+    assert_eq!(scores(&stock, &facts(32), &uniform)[0], 1.0);
+
+    // Deep 24K prefix resists 5K waiting burst, spills at 32K.
+    let (h24k, mut f24k) = req_with(1_600, Phase::Prefill);
+    f24k.block_hashes = &h24k;
+    let mut agentic: Vec<Held> = (0..12)
+        .map(|i| with_load(i, 0, 0, complete(0, 0, 0)))
+        .collect();
+    agentic[0] = with_load(0, 0, 1_536, complete(1, 5, 5_120));
+    assert_eq!(scores(&stock, &f24k, &agentic)[0], 1.0);
+    agentic[0] = with_load(0, 0, 1_536, complete(1, 3, 32_768));
+    assert_eq!(scores(&stock, &f24k, &agentic)[0], 0.0);
+
+    // Discounted waiting reqs must not inflate reported mean for overloaded running holder.
+    let (h16k, mut f16k) = req_with(1_056, Phase::Prefill);
+    f16k.block_hashes = &h16k;
+    agentic[0] = with_load(0, 0, 1_024, complete(5, 7, 3_584));
+    assert_eq!(scores(&stock, &f16k, &agentic)[0], 0.0);
+
+    // Decode spills on backend queue regardless of deep cached prefix.
+    let (h64k, mut f_dec) = req_with(4_096, Phase::Decode);
+    f_dec.block_hashes = &h64k;
+    let decode_pair = [
+        with_load(0, 0, 4_096, complete(4, 2, 0)),
+        with_load(1, 0, 0, complete(4, 0, 0)),
+    ];
+    assert_eq!(scores(&stock, &f_dec, &decode_pair), vec![0.0, 0.5]);
+
+    // Peer hiding 4 in-transit local requests (4096 tok) blocks spill of 2048-tok holder.
+    let in_transit = [
+        with_load(0, 0, 32, complete(1, 1, 2_048)),
+        with_load(1, 4, 0, complete(0, 0, 0)),
+    ];
+    assert_eq!(scores(&stock, &facts(32), &in_transit)[0], 1.0);
+
+    // Deep-prefix waiting protection keeps holder at price=0, so margin_held stays false;
+    // reported concurrency held only by prefix_margin_tokens sets margin_held true.
+    let priced_stage = affinity(Some(SpillParams {
+        prefix_margin_tokens: Some(4_096),
+        ..SpillParams::default()
+    }))
+    .with_backend_queue(true);
+    agentic[0] = with_load(0, 0, 1_536, complete(1, 5, 5_120));
+    let col_ag = column(&agentic);
+    let rows_ag = rows(&agentic);
+    let f24k_col = RequestFacts {
+        affinity: &col_ag,
+        ..f24k
+    };
+    let mut out_ag = vec![0.0; rows_ag.len()];
+    priced_stage.score(&f24k_col, &rows_ag, &kept(12), &mut out_ag);
+    assert_eq!(out_ag[0], 1.0);
+    assert!(
+        !priced_stage.said(&f24k_col, &rows_ag, 0).margin_held,
+        "deep-prefix waiting protection must not count as margin_held"
+    );
+    agentic[0] = with_load(0, 0, 1_536, complete(6, 0, 0));
+    let rows_ag2 = rows(&agentic);
+    priced_stage.score(&f24k_col, &rows_ag2, &kept(12), &mut out_ag);
+    assert_eq!(out_ag[0], 1.0);
+    assert!(
+        priced_stage.said(&f24k_col, &rows_ag2, 0).margin_held,
+        "reported concurrency kept only by prefix_margin_tokens must set margin_held"
+    );
+}
+
+#[test]
+fn sampled_cache_aware_spills_loaded_holder_and_keeps_unsampled_mean() {
+    use crate::engine::Role;
+
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let engine = PolicySpec::preset("cache_aware")
+        .expect("cache_aware preset")
+        .validate()
+        .expect("cache_aware validates");
+    let mut scratch = Scratch::new();
+
+    // 40-worker sampled pool: holder 0 has running=30, queued=10 (reqs-only); must spill.
+    let mut cands: Vec<Candidate> = (0..40)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(u64::from(i) + 1), Role::Prefill);
+            c.load = complete(0, 0, 0);
+            c
+        })
+        .collect();
+    cands[0].load = complete(30, 10, 0);
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 32,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 32];
+    for seed in 0..8u64 {
+        let req = RequestFacts {
+            model: "m",
+            phase: Phase::Prefill,
+            block_hashes: &hashes,
+            prompt_tokens: 512,
+            block_size: 16,
+            seed,
+            named: Some(AffinityRows {
+                holders: &holders,
+                ..AffinityRows::default()
+            }),
+            ..RequestFacts::default()
+        };
+        let picked = engine
+            .decide(
+                &req,
+                &PoolFacts {
+                    pool_size: 40,
+                    generation: 1,
+                    reported: true,
+                    ..PoolFacts::default()
+                },
+                &cands,
+                &Constraints::default(),
+                &mut scratch,
+            )
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("a target")
+            .position;
+        assert_ne!(picked, 0, "seed {seed}: sampled pool must spill holder 0");
+    }
+
+    // Unsampled holder with discounted waiting reqs must not lower peers' sampled mean.
+    for c in &mut cands {
+        c.load = complete(6, 0, 0);
+    }
+    cands[39].load = complete(6, 96, 12_288);
+    let deep_holder = [AffinityHolder {
+        row: 39,
+        overlap_blocks: 1_024,
+        predicted_blocks: 0,
+    }];
+    let deep_hashes = vec![1u64; 1_024];
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &deep_hashes,
+        prompt_tokens: 16_384,
+        block_size: 16,
+        seed: 1,
+        named: Some(AffinityRows {
+            holders: &deep_holder,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &PoolFacts {
+                pool_size: 40,
+                generation: 1,
+                reported: true,
+                ..PoolFacts::default()
+            },
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 39,
+        "unsampled deep holder with 6 running must keep affinity when peers average 6"
+    );
+}

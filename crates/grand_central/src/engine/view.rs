@@ -12,7 +12,10 @@ use std::sync::atomic::AtomicU64;
 use rustc_hash::FxHashMap;
 
 use super::demands::DemandFacts;
-use crate::{load::signals, policies::consistent_hashing::LentRing};
+use crate::{
+    load::signals, policies::consistent_hashing::LentRing,
+    stages::scorers::DEFAULT_MEAN_PREFILL_TOKENS,
+};
 
 /// The identity of a candidate, as its host states it. A controller's
 /// membership states a hash of the registration key and the incarnation
@@ -401,14 +404,13 @@ impl LoadRow {
     /// Backend queue work only where the report covers the worker, not where a partial
     /// report merely happened to contain an idle rank.
     pub(crate) fn complete_queue_tokens(&self) -> Option<u32> {
-        self.queue_complete.then_some(self.waiting_uncached_tokens)
+        let q = self.waiting_uncached_tokens;
+        let est = self.queued.saturating_mul(DEFAULT_MEAN_PREFILL_TOKENS);
+        self.queue_complete.then_some(if q > 0 { q } else { est })
     }
 
-    pub(crate) fn queue_idle(&self) -> bool {
-        self.queue_complete
-            && self.running == 0
-            && self.queued == 0
-            && self.waiting_uncached_tokens == 0
+    pub(crate) fn reported_requests(&self) -> u32 {
+        self.running.saturating_add(self.queued)
     }
 
     /// KV-cache usage as a ratio, `0.0` to `1.0`.
@@ -626,8 +628,8 @@ pub struct AffinityRows<'a> {
     /// leaves `None`, which reads as the mean of the rows a stage is
     /// handed, and a debug build asserts that it did.
     pub mean_in_flight: Option<f32>,
-    /// Whether the same draw contained a verified idle peer before named rows joined.
-    pub(crate) drawn_idle_peer: bool,
+    /// Whether the draw recorded a reported-load spill baseline before named rows joined.
+    pub(crate) has_drawn_spill: bool,
     /// The match the holders were named from, where a tree or a placement
     /// map a host lends named them ([`TreeMatch`]): every holder holds
     /// that match. `None` from any other naming, whose holders say what
@@ -640,6 +642,51 @@ pub struct AffinityRows<'a> {
     /// nothing for a naming that stands as made, which every naming of a
     /// host outside this crate is. The in-process engine alone says more.
     pub(crate) cap: Cap,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DrawnSpill {
+    pub(crate) avg_reported: f32,
+    pub(crate) reported_count: u32,
+    pub(crate) drawn_count: u32,
+    pub(crate) drawn: bool,
+    pub(crate) min_backlog: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SpillAcc(u64, u32, u64);
+
+impl SpillAcc {
+    #[inline]
+    pub(crate) fn observe(&mut self, local: u32, load: Option<&LoadRow>) {
+        if let Some(load) = load.filter(|l| l.queue_complete) {
+            self.record(local, load);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record(&mut self, local: u32, load: &LoadRow) {
+        let rep = load.reported_requests();
+        let extra = u64::from(local.saturating_sub(rep)) * u64::from(DEFAULT_MEAN_PREFILL_TOKENS);
+        let q = u64::from(load.complete_queue_tokens().unwrap_or(0)).saturating_add(extra);
+        self.2 = if self.1 > 0 { self.2.min(q) } else { q };
+        self.0 += u64::from(local.max(rep));
+        self.1 += 1;
+    }
+
+    pub(crate) fn finish(self, drawn_count: u32, drawn: bool) -> DrawnSpill {
+        if self.1 == 0 {
+            return DrawnSpill::default();
+        }
+        DrawnSpill {
+            avg_reported: self.0 as f32 / self.1 as f32,
+            reported_count: self.1,
+            drawn_count,
+            drawn,
+            min_backlog: self.2,
+        }
+    }
 }
 
 /// What a host says of the cap on the holders it names

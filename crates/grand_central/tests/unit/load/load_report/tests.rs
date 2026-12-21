@@ -770,3 +770,60 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     assert_eq!(full_peer.complete_queue_tokens(), Some(0));
     assert_eq!(full_scores, [0.0, 0.5]);
 }
+
+#[test]
+fn reqs_only_reports_populate_complete_queue_tokens_while_mixed_ranks_stay_none() {
+    use crate::stages::scorers::DEFAULT_MEAN_PREFILL_TOKENS;
+
+    let now = Instant::now();
+    let single_reqs_only = report(vec![SchedulerLoadSnapshot {
+        num_running_reqs: 30,
+        num_waiting_reqs: 10,
+        ..Default::default()
+    }]);
+    let row = load_row(
+        &single_reqs_only,
+        Role::Single,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        row.complete_queue_tokens(),
+        Some(10 * DEFAULT_MEAN_PREFILL_TOKENS)
+    );
+
+    let two_reqs_only = report(vec![
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_waiting_reqs: 1,
+            ..Default::default()
+        },
+        SchedulerLoadSnapshot {
+            dp_rank: 1,
+            num_waiting_reqs: 2,
+            ..Default::default()
+        },
+    ]);
+    let row = load_row(&two_reqs_only, Role::Single, now, now, SignalSource::Poll);
+    assert_eq!(
+        row.complete_queue_tokens(),
+        Some(3 * DEFAULT_MEAN_PREFILL_TOKENS)
+    );
+
+    let mixed = report(vec![
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_waiting_reqs: 1,
+            num_waiting_uncached_tokens: 16,
+            ..Default::default()
+        },
+        SchedulerLoadSnapshot {
+            dp_rank: 1,
+            num_waiting_reqs: 1,
+            ..Default::default()
+        },
+    ]);
+    let row = load_row(&mixed, Role::Single, now, now, SignalSource::Poll);
+    assert_eq!(row.complete_queue_tokens(), None);
+}

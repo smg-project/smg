@@ -568,3 +568,36 @@ fn cache_aware_preset_skips_busy_thin_worker_for_idle_peers_and_warms_when_idle(
         );
     }
 }
+
+#[test]
+fn warmup_slice_skips_externally_loaded_thin_worker_and_warms_when_idle() {
+    let slice = warmup(1.0, 0);
+    let complete = |running, queued| {
+        Some(LoadRow {
+            running,
+            queued,
+            queue_complete: true,
+            ..LoadRow::default()
+        })
+    };
+    let mut busy_thin = [
+        sized(0, 0, 0, 2048),
+        sized(1, 0, 0, 2048),
+        sized(2, 0, 0, 0),
+    ];
+    busy_thin[0].0.load = complete(0, 0);
+    busy_thin[1].0.load = complete(0, 0);
+    busy_thin[2].0.load = complete(10, 0);
+    assert_eq!(
+        scores(&slice, &facts(16), &busy_thin),
+        vec![1.0, 1.0, 1.0],
+        "externally loaded thin worker must not take warmup slice"
+    );
+
+    busy_thin[2].0.load = complete(0, 0);
+    assert_eq!(
+        scores(&slice, &facts(16), &busy_thin),
+        vec![0.0, 0.0, 1.0],
+        "idle thin worker takes warmup slice once external load clears"
+    );
+}
