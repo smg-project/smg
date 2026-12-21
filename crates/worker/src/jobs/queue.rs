@@ -437,8 +437,9 @@ impl<H: JobHost> JobQueue<H> {
     }
 
     /// Submit a job whose URL the caller claimed with [`Self::claim_if_idle`].
-    /// A submission refused or dropped before it holds a slot owns no job, so
-    /// its claim goes with it (`submit_inner`'s hold on the entry).
+    /// The call takes over the claim, so the future refused or dropped before its slot, even
+    /// unpolled, releases it. Until then `claim_if_idle` refuses the key and type, even once the
+    /// key is idle: a claimant that gives up calls this and drops the future.
     #[deprecated(note = "use claim_status_if_idle and submit_with_claim")]
     pub fn submit_claimed(&self, job: H::Job) -> impl Future<Output = Result<(), String>> + '_ {
         let (url, jt) = (job.key().to_string(), job.job_type());
@@ -1011,19 +1012,23 @@ impl<H: JobHost> JobQueue<H> {
         job_type: &'static str,
         claim_id: Option<u64>,
     ) -> u64 {
-        match (claim_id, status_map.entry(url.to_string())) {
-            (None, entry) | (Some(_), entry @ Entry::Vacant(_)) => {
-                Self::stamp(entry, claims, job_type, false)
+        let (id, mut e) = match (claim_id, status_map.entry(url.to_string())) {
+            (Some(id), Entry::Occupied(e)) if is_in_flight(e.get()) => (id, e),
+            (_, entry) => return Self::stamp(entry, claims, job_type, false),
+        };
+        if e.get().job_type == job_type
+            && claims.is_none_or(|c| c.slots.get(url).is_some_and(|s| s.0 == id))
+        {
+            e.insert(JobStatus::pending(job_type, url));
+        } else if id != 0 && e.get().status == "pending" {
+            let slot = claims.and_then(|c| c.slots.get_mut(url));
+            if let Some(mut s) = slot.filter(|s| id < s.0) {
+                if let Err(pos) = s.1.binary_search_by_key(&id, |(p, _)| *p) {
+                    s.1.insert(pos, (id, JobStatus::pending(job_type, url)));
+                }
             }
-            (Some(id), Entry::Occupied(mut e))
-                if e.get().job_type == job_type
-                    && claims.is_none_or(|c| c.slots.get(url).is_some_and(|s| s.0 == id)) =>
-            {
-                e.insert(JobStatus::pending(job_type, url));
-                id
-            }
-            (Some(id), Entry::Occupied(_)) => id,
         }
+        id
     }
 
     /// Leaves the entry alone when it belongs to another claim or type, since the in-flight guards

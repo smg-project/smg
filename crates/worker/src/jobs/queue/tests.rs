@@ -2103,3 +2103,181 @@ async fn displaced_claim_completion_retires_older_prefix_and_preserves_newer_cla
     c_tx.send(()).unwrap();
     wait_status_cleared(&queue, key).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn unsubmitted_claim_handed_off_after_cleanup_reattaches_beneath_pending_owner() {
+    let key = Work::Other("first").key();
+
+    // Case 1: A claimed unsubmitted, B runs, C claimed, B finishes, A submits & starts, C drops.
+    let (a_tx, a_rx) = oneshot::channel();
+    let (b_tx, b_rx) = oneshot::channel();
+    let (host, mut started, mut failed) = RaceHost::new(vec![("first", a_rx), ("cleanup", b_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    let claim_a = queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("A claims");
+    let claim_b = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("B claims");
+    queue
+        .submit_with_claim(Work::Removal("cleanup"), claim_b)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "cleanup");
+
+    let claim_c = queue
+        .claim_status_if_idle(&Work::Other("retry"))
+        .expect("C claims");
+    b_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .status_claims
+            .slots
+            .get(key)
+            .is_none_or(|s| !s.1.is_empty())
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("B completion drains displaced stack");
+
+    queue
+        .submit_with_claim(Work::Other("first"), claim_a)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "first");
+    drop(claim_c);
+
+    let status = queue
+        .get_status(key)
+        .expect("dropping C must restore A's processing status after post-cleanup handoff");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+    assert!(
+        queue.claim_status_if_idle(&Work::Other("second")).is_none(),
+        "second registration claim must be refused while A is still running"
+    );
+
+    a_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "first");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .get_status(key)
+            .is_none_or(|status| status.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("restored A records its terminal failure");
+
+    // Case 2: A dispatched before B finishes is still retired by B's completion.
+    let (a_tx, a_rx) = oneshot::channel();
+    let (b_tx, b_rx) = oneshot::channel();
+    let (host, mut started, mut failed) = RaceHost::new(vec![("first", a_rx), ("cleanup", b_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    let claim_a = queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("A claims");
+    let claim_b = queue
+        .claim_status_if_idle(&Work::Removal("cleanup"))
+        .expect("B claims");
+    queue
+        .submit_with_claim(Work::Removal("cleanup"), claim_b)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "cleanup");
+
+    let claim_c = queue
+        .claim_status_if_idle(&Work::Other("retry"))
+        .expect("C claims");
+    queue
+        .submit_with_claim(Work::Other("first"), claim_a)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "first");
+
+    b_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .status_claims
+            .slots
+            .get(key)
+            .is_none_or(|s| !s.1.is_empty())
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("B completion drains pre-cleanup A and B");
+    drop(claim_c);
+
+    assert!(
+        queue.get_status(key).is_none(),
+        "A dispatched before B finished must not be restored when C drops"
+    );
+    let fresh = queue
+        .claim_status_if_idle(&Work::Other("fresh"))
+        .expect("fresh claim succeeds once pre-cleanup A is retired");
+    drop(fresh);
+
+    a_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "first");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        queue.get_status(key).is_none(),
+        "late failure of pre-cleanup A must not reappear"
+    );
+
+    // Case 3: B fails leaving a terminal entry (no C); A handed off after B tracks processing.
+    let (a_tx, a_rx) = oneshot::channel();
+    let (b_tx, b_rx) = oneshot::channel();
+    let (host, mut started, mut failed) = RaceHost::new(vec![("late", a_rx), ("first", b_rx)]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    let claim_a = queue
+        .claim_status_if_idle(&Work::Other("late"))
+        .expect("A claims");
+    let claim_b = queue
+        .claim_status_if_idle(&Work::Removal("first"))
+        .expect("B claims");
+    queue
+        .submit_with_claim(Work::Removal("first"), claim_b)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "first");
+    b_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "first");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while queue
+            .get_status(key)
+            .is_none_or(|status| status.status != "failed")
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("B records terminal failure");
+
+    queue
+        .submit_with_claim(Work::Other("late"), claim_a)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "late");
+    let status = queue
+        .get_status(key)
+        .expect("A handed off over terminal failure tracks processing");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "processing")
+    );
+    assert!(queue.claim_status_if_idle(&Work::Other("second")).is_none());
+
+    a_tx.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
+}
