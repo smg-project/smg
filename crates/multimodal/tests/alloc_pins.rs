@@ -3360,11 +3360,7 @@ fn llava_next_oversized_pinpoint_refuses_without_large_allocation() {
         .expect("llava_next spec")
         .vision_processor(&model, &bilinear_config, Modality::Image)
         .expect("bilinear llava_next processor");
-    let rgba = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-        64,
-        64,
-        image::Rgba([9, 18, 27, 128]),
-    ));
+    let rgba = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 64, Rgba([9, 18, 27, 128])));
     let (rgba_pre, rgba_count) = counted(|| bilinear.preprocess(&[&rgba]));
     assert!(matches!(rgba_pre, Err(TransformError::ShapeError(_))));
     assert_eq!(

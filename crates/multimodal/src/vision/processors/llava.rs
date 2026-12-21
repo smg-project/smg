@@ -1749,7 +1749,7 @@ fn resize_and_pad_canvas(
     target: (u32, u32),
     filter: FilterType,
 ) -> Result<RgbBuf<'_>, TransformError> {
-    let (target_w, target_h) = target;
+    let target_w = target.0;
     let canvas_bytes = checked_rgb_len(target, RGB_PIXEL_BYTES, "LLaVA-NeXT canvas")?;
     let ((new_w, new_h), (paste_x, paste_y)) = padded_placement(image.dimensions(), target);
     if paste_x == 0 && paste_y == 0 && (new_w, new_h) == target {
@@ -3035,7 +3035,7 @@ mod tests {
         let rgb16 = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
             64,
             64,
-            image::Rgb([100u16, 200, 300]),
+            Rgb([100u16, 200, 300]),
         ));
         // Threshold checks without allocating hundreds of megabytes:
         assert!(checked_rgb_len(
