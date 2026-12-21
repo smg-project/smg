@@ -399,10 +399,21 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
         value: worker.url.clone(),
     };
     let has_booked = |page: &[Sample]| page.iter().any(|s| booked_row.is(s));
-    let stopped_owned = |idx: usize| -> bool {
-        if idx < after {
+    let include_send = |idx: usize, entry: &crate::receipts::Sent| {
+        if entry.to.as_deref().is_some_and(|to| to != worker.name) {
             return false;
         }
+        idx >= after
+            || (entry.open
+                && !seen
+                    .open_ended
+                    .get(&entry.send)
+                    .and_then(|slots| slots.get(entry.number as usize))
+                    .copied()
+                    .flatten()
+                    .is_some_and(|at| at <= replace_at))
+    };
+    let stopped_owned = |idx: usize| -> bool {
         let Some(sent) = seen.receipts.sent.get(idx) else {
             return false;
         };
@@ -430,25 +441,14 @@ fn placed_since_registration(seen: &Seen, worker: &Worker, counted: u64) -> bool
         true
     };
     let mut stopped = 0_u64;
-    for idx in 0..seen.receipts.sent.len() {
-        let owned = idx >= after && stopped_owned(idx);
+    for (idx, entry) in seen.receipts.sent.iter().enumerate() {
+        let owned = include_send(idx, entry) && stopped_owned(idx);
         for r in seen.receipts.receipts_of_sent(idx) {
             if r.worker == worker.name && !take_pre(r) && owned {
                 stopped = stopped.saturating_add(1);
             }
         }
     }
-    let include_send = |idx: usize, entry: &crate::receipts::Sent| {
-        idx >= after
-            || (entry.open
-                && !seen
-                    .open_ended
-                    .get(&entry.send)
-                    .and_then(|slots| slots.get(entry.number as usize))
-                    .copied()
-                    .flatten()
-                    .is_some_and(|at| at <= replace_at))
-    };
     stopped = stopped.saturating_add(seen.receipts.count_unmatched_where(
         &worker.name,
         include_send,

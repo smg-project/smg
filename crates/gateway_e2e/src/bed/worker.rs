@@ -37,6 +37,7 @@ pub struct Worker {
     pub(super) alive: bool,
     pub(super) prior_received: u64,
     pub(super) prior_received_at_replace: u64,
+    pub(super) replaced_at: Option<Instant>,
     pub(super) prior_receipts: Vec<Receipt>,
 }
 
@@ -68,6 +69,10 @@ impl Worker {
 
     pub(crate) fn prior_before_registration(&self) -> u64 {
         self.prior_received_at_replace
+    }
+
+    pub(crate) fn replaced_at(&self) -> Option<Instant> {
+        self.replaced_at
     }
 
     pub(crate) fn prior_receipts_before_registration(&self) -> &[Receipt] {
@@ -115,6 +120,7 @@ impl Bed {
                 alive: true,
                 prior_received: 0,
                 prior_received_at_replace: 0,
+                replaced_at: None,
                 prior_receipts: Vec::new(),
             });
         }

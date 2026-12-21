@@ -1702,3 +1702,189 @@ expect:
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn worker_replace_cutoff_excludes_open_send_finished_during_deregistration() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    use crate::bed::tests::with_standing_worker;
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_addr = serving(|_| json!({}));
+    let worker_port: u16 = worker_addr.rsplit(':').next().unwrap().parse().unwrap();
+    let worker_url = format!("http://127.0.0.1:{worker_port}");
+    let listener_key = format!("http:{worker_port}");
+    let admin_calls = Arc::new(AtomicU64::new(0));
+    let admin_calls_srv = Arc::clone(&admin_calls);
+    let admin_key = listener_key.clone();
+    let admin = serving(move |_| {
+        let n = admin_calls_srv.fetch_add(1, Ordering::SeqCst);
+        let count = u64::from(n > 0);
+        let records = if count > 0 {
+            json!([{
+                "seq": 1,
+                "arrived_unix_ns": 100,
+                "request_id": "",
+                "x_request_id": "dup",
+            }])
+        } else {
+            json!([])
+        };
+        json!({
+            "workers": [{ "worker": admin_key, "requests": count }],
+            "records": records,
+            "next": count,
+        })
+    });
+
+    let open_ended: OpenEnded = Arc::default();
+    let started = Instant::now();
+    let post_at = Arc::new(Mutex::new(None::<Duration>));
+    let (finish_open_tx, finish_open_rx) = mpsc::channel::<()>();
+    let finish_open_rx = Arc::new(Mutex::new(Some(finish_open_rx)));
+    let finish_open_tx = Arc::new(Mutex::new(Some(finish_open_tx)));
+    let phase = Arc::new(AtomicUsize::new(0));
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", gw_listener.local_addr().unwrap());
+    let gw_url = worker_url.clone();
+    let gw_ended = Arc::clone(&open_ended);
+    let gw_post_at = Arc::clone(&post_at);
+    thread::spawn(move || {
+        let ok = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        for stream in gw_listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let gw_url = gw_url.clone();
+            let gw_ended = Arc::clone(&gw_ended);
+            let gw_post_at = Arc::clone(&gw_post_at);
+            let phase = Arc::clone(&phase);
+            let rx_slot = Arc::clone(&finish_open_rx);
+            let tx_slot = Arc::clone(&finish_open_tx);
+            thread::spawn(move || {
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                if first.starts_with("POST /v1/chat/completions ") {
+                    if let Some(rx) = rx_slot.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    let _ = stream.write_all(ok("{}").as_bytes());
+                    return;
+                }
+                let reply = if first.starts_with("DELETE /workers/wid-1 ") {
+                    if let Some(tx) = tx_slot.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let wait_end = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < wait_end {
+                        let done = gw_ended
+                            .lock()
+                            .unwrap()
+                            .get("before")
+                            .and_then(|slots| slots.first())
+                            .copied()
+                            .flatten()
+                            .is_some();
+                        if done {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    phase.store(1, Ordering::SeqCst);
+                    ok("{}")
+                } else if first.starts_with("POST /workers ") {
+                    *gw_post_at.lock().unwrap() = Some(started.elapsed());
+                    phase.store(2, Ordering::SeqCst);
+                    "HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                        .to_string()
+                } else if first.starts_with("GET /workers ") {
+                    match phase.load(Ordering::SeqCst) {
+                        0 => ok(&json!({
+                            "workers": [{ "id": "wid-1", "url": gw_url, "is_healthy": true }]
+                        })
+                        .to_string()),
+                        1 => ok(&json!({ "workers": [] }).to_string()),
+                        _ => ok(&json!({
+                            "workers": [{ "id": "wid-2", "url": gw_url, "is_healthy": true }]
+                        })
+                        .to_string()),
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            });
+        }
+    });
+
+    let mut bed = bed_of(&[("a", &worker_url)]);
+    *gateway_of(&mut bed) = gw_addr;
+    with_standing_worker(&mut bed, root.path(), "a", worker_port, &admin).await;
+
+    let cell = crate::cell::parse(
+        "
+shows: Worker replace cutoff follows deregistration and old process stop.
+workers: [{ name: a }]
+script:
+  - send: { as: before, open: true, headers: { x-request-id: dup } }
+  - replace: a
+expect:
+  - received: { a: 1 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (mut open, mut gw_open) = (JoinSet::new(), GatewayOpen::new());
+    let (mut own, mut seen) = (BTreeMap::new(), Seen::default());
+    let open_echoed: OpenEchoed = Arc::default();
+    let open_listed: OpenListed = Arc::default();
+    run_steps(
+        &cell,
+        &mut bed,
+        &client,
+        started,
+        &mut open,
+        &mut gw_open,
+        &open_ended,
+        &open_echoed,
+        &open_listed,
+        &mut own,
+        &mut seen,
+    )
+    .await
+    .unwrap();
+    open::end_open(&mut open).await.unwrap();
+    bed.stop().await;
+
+    let open_end = open_ended.lock().unwrap()["before"][0]
+        .expect("open send should have recorded its completion time during deregistration");
+    let (after, replace_at) = seen.replaced_at["a"];
+    let registered_at = post_at
+        .lock()
+        .unwrap()
+        .expect("replace_worker should have posted the new registration");
+    assert_eq!(after, 1);
+    assert!(
+        open_end <= replace_at,
+        "replacement cutoff ({replace_at:?}) must be at or after open send completion ({open_end:?}) during deregistration"
+    );
+    assert!(
+        replace_at <= registered_at,
+        "replacement cutoff ({replace_at:?}) must be captured before registering the new worker ({registered_at:?})"
+    );
+}

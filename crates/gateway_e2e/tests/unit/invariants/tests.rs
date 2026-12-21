@@ -5146,3 +5146,184 @@ fn in_flight_pre_replace_open_send_still_blocks_stopped_credit() {
         );
     }
 }
+
+#[test]
+fn retained_pre_replace_open_send_on_same_stopped_gateway_gets_booking_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("b", "http://127.0.0.1:7002"),
+    ]);
+    let mut receipts = Receipts::default();
+    receipts.issue("before", 0, None, true, Some("dup"), None);
+    receipts.set_via("before", 0, Some("g1"));
+    receipts.issue("after", 0, None, false, Some("dup"), None);
+    receipts.set_via("after", 0, Some("g1"));
+    receipts.ingest([
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+    ]);
+    assert_eq!(receipts.unmatched.len(), 2);
+
+    let both_booked = vec![
+        sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0),
+        sample(BOOKED, &[("worker", "http://127.0.0.1:7002")], 0.0),
+    ];
+    for open_end in [None, Some(Duration::from_millis(30))] {
+        let seen = Seen {
+            receipts: receipts.clone(),
+            replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+            open_ended: [("before".to_string(), vec![open_end])].into(),
+            stopped_gateways: vec![script::StoppedGateway {
+                name: "g1".to_string(),
+                step: 3,
+                sent_end: 2,
+                page: both_booked.clone(),
+                ..script::StoppedGateway::default()
+            }],
+            ..Seen::default()
+        };
+        assert!(
+            !placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+            "retained pre-replace open send on the same stopped gateway (ended {open_end:?}) must not block booking credit"
+        );
+    }
+
+    let only_b_booked = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7002")], 0.0)];
+    let without_a_gauge = Seen {
+        receipts,
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        open_ended: [("before".to_string(), vec![None])].into(),
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 3,
+            sent_end: 2,
+            page: only_b_booked,
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&without_a_gauge, bed.worker("a").unwrap(), 1),
+        "stopped gateway lacking worker a's booking gauge must not receive credit"
+    );
+}
+
+#[test]
+fn direct_open_send_to_other_worker_does_not_block_stopped_credit() {
+    use crate::receipts::{Receipt, Receipts};
+
+    let bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("b", "http://127.0.0.1:7002"),
+    ]);
+    let page = vec![sample(BOOKED, &[("worker", "http://127.0.0.1:7001")], 0.0)];
+    let receipt_a = Receipt {
+        worker: "a".to_string(),
+        role: None,
+        seq: 1,
+        arrived_unix_ns: 200,
+        request_id: String::new(),
+        x_request_id: Some("dup".to_string()),
+    };
+
+    // Pending direct open send to worker `b` across `replace: a` cannot reach `a`.
+    let mut receipts = Receipts::default();
+    receipts.issue("direct-b", 0, Some("b"), true, Some("dup"), None);
+    receipts.issue("via-g1", 0, None, false, Some("dup"), None);
+    receipts.set_via("via-g1", 0, Some("g1"));
+    receipts.ingest([
+        Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        receipt_a.clone(),
+    ]);
+    let seen = Seen {
+        receipts,
+        replaced_at: [("a".to_string(), (1, Duration::from_millis(20)))].into(),
+        open_ended: [("direct-b".to_string(), vec![None])].into(),
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 3,
+            sent_end: 2,
+            page: page.clone(),
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        !placed_since_registration(&seen, bed.worker("a").unwrap(), 1),
+        "direct open request to worker b must not veto stopped-gateway credit on worker a"
+    );
+
+    // Converse: a direct send to worker `a` itself must stay a candidate so g1 cannot
+    // double-credit the direct receipt on top of `own` and hide a surviving gateway's booking.
+    let mut same_worker = Receipts::default();
+    same_worker.issue("direct-a", 0, Some("a"), false, Some("dup"), None);
+    same_worker.issue("via-g1", 0, None, false, Some("dup"), None);
+    same_worker.set_via("via-g1", 0, Some("g1"));
+    same_worker.issue("via-g2", 0, None, false, Some("other"), None);
+    same_worker.set_via("via-g2", 0, Some("g2"));
+    same_worker.ingest([
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 3,
+            arrived_unix_ns: 300,
+            request_id: String::new(),
+            x_request_id: Some("other".to_string()),
+        },
+    ]);
+    let seen_same = Seen {
+        receipts: same_worker,
+        own: [("a".to_string(), 1)].into(),
+        stopped_gateways: vec![script::StoppedGateway {
+            name: "g1".to_string(),
+            step: 3,
+            sent_end: 2,
+            page,
+            ..script::StoppedGateway::default()
+        }],
+        ..Seen::default()
+    };
+    assert!(
+        placed_since_registration(&seen_same, bed.worker("a").unwrap(), 3),
+        "direct send to worker a itself must remain a candidate to avoid double-crediting own"
+    );
+}

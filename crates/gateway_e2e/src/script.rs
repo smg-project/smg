@@ -470,14 +470,17 @@ async fn run_steps<'a>(
                 .await
                 .with_context(at)?,
             Step::Replace(worker) => {
-                let started_at = started.elapsed();
                 membership::replace(worker, bed, open)
                     .await
                     .with_context(at)?;
+                let replaced_at = bed.worker(worker)?.replaced_at().map_or_else(
+                    || started.elapsed(),
+                    |t| t.saturating_duration_since(started),
+                );
                 let prior_own = own.get(worker.as_str()).copied().unwrap_or(0);
                 seen.own_before_replace.insert(worker.clone(), prior_own);
                 seen.replaced_at
-                    .insert(worker.clone(), (seen.receipts.sent.len(), started_at));
+                    .insert(worker.clone(), (seen.receipts.sent.len(), replaced_at));
             }
             Step::Kill(Kill::Process(worker)) => {
                 membership::kill(worker, bed, open).await.with_context(at)?;

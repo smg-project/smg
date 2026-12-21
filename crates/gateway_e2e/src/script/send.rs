@@ -421,6 +421,8 @@ fn requests(
         .is_none()
         .then(|| crate::cell::selected_request_id_header(send, id_headers))
         .flatten();
+    let selects_x_request_id =
+        send.to.is_none() && crate::cell::selects_request_id_header(send, id_headers);
     let requests = (0..send.count)
         .map(|number| {
             let body = request_body(send, number, &|text, n| fill(text, Some(n), bed));
@@ -434,6 +436,9 @@ fn requests(
                 filled_id.as_deref(),
                 rid,
             );
+            if !selects_x_request_id {
+                receipts.set_x_request_id_selected(&send.name, number, false);
+            }
             if let Some(via) = via.as_deref() {
                 receipts.set_via(&send.name, number, Some(via));
             }

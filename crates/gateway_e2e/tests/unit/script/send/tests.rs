@@ -1957,3 +1957,114 @@ fn needed_after_ended_handles_pair_sides_stale_index_and_timeout_targets() {
         "2 prefill and 1 decode open requests"
     );
 }
+
+#[test]
+fn custom_selected_request_id_echo_does_not_collide_with_forwarded_http_header() {
+    let bed = bed();
+    let client = http::client().unwrap();
+    let id_headers = vec!["x-correlation-id".to_string(), "x-request-id".to_string()];
+    let mut receipts = Receipts::default();
+
+    let s1: SendStep = serde_yaml::from_str(
+        "{ as: s1, headers: { x-request-id: \" dup\", x-correlation-id: c1 } }",
+    )
+    .unwrap();
+    let s2: SendStep = serde_yaml::from_str(
+        "{ as: s2, headers: { x-request-id: \"bad id\", x-correlation-id: dup } }",
+    )
+    .unwrap();
+    requests(&s1, &id_headers, &bed, &client, &mut receipts).unwrap();
+    requests(&s2, &id_headers, &bed, &client, &mut receipts).unwrap();
+    receipts.ingest([
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("bad id".to_string()),
+        },
+    ]);
+    assert_eq!(
+        receipts.ambiguity(" dup"),
+        None,
+        "custom-header echo `dup` must not make uniquely forwarded HTTP header `dup` ambiguous"
+    );
+    assert_eq!(receipts.attempts(" dup"), 1);
+    assert_eq!(receipts.ambiguity("bad id"), None);
+    assert_eq!(receipts.attempts("bad id"), 1);
+
+    // When neither configured header matches (`--request-id-headers x-alt`), middleware also
+    // leaves `x-request-id` unrewritten and echoes a fresh ID; that echo must not collide either.
+    let alt_only = vec!["x-alt".to_string()];
+    let mut alt_receipts = Receipts::default();
+    let s1_alt: SendStep =
+        serde_yaml::from_str("{ as: s1, headers: { x-request-id: \" dup\" } }").unwrap();
+    let s2_alt: SendStep =
+        serde_yaml::from_str("{ as: s2, headers: { x-request-id: \"bad id\" } }").unwrap();
+    requests(&s1_alt, &alt_only, &bed, &client, &mut alt_receipts).unwrap();
+    requests(&s2_alt, &alt_only, &bed, &client, &mut alt_receipts).unwrap();
+    alt_receipts.rebind("s2", 0, "dup");
+    alt_receipts.ingest([
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("bad id".to_string()),
+        },
+    ]);
+    assert_eq!(
+        alt_receipts.ambiguity(" dup"),
+        None,
+        "echo when no configured header matched must not collide with forwarded `x-request-id`"
+    );
+    assert_eq!(alt_receipts.attempts(" dup"), 1);
+
+    // Converse: when `x-request-id` itself IS selected and rewritten to `dup`, both owners share `dup`.
+    let default_headers = vec!["x-request-id".to_string()];
+    let mut rewritten = Receipts::default();
+    requests(&s1_alt, &default_headers, &bed, &client, &mut rewritten).unwrap();
+    requests(&s2_alt, &default_headers, &bed, &client, &mut rewritten).unwrap();
+    rewritten.rebind("s2", 0, "dup");
+    rewritten.ingest([
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("dup".to_string()),
+        },
+    ]);
+    assert!(
+        rewritten.ambiguity(" dup").is_some(),
+        "rewritten `x-request-id` echo `dup` must still flag ambiguity with trimmed `\" dup\"`"
+    );
+    assert!(rewritten.ambiguity("bad id").is_some());
+}

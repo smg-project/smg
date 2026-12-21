@@ -1239,6 +1239,18 @@ pub(crate) fn selected_request_id_header<'a>(
     None
 }
 
+pub(crate) fn selects_request_id_header(send: &SendStep, id_headers: &[String]) -> bool {
+    match selected_request_id_header(send, id_headers) {
+        Some(SelectedRequestId::Known { name, .. }) => {
+            name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)
+        }
+        Some(SelectedRequestId::Transport(_)) => false,
+        None => id_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER)),
+    }
+}
+
 struct IdTemplate<'a> {
     send: &'a str,
     template: &'a str,

@@ -47,6 +47,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 alive: true,
                 prior_received: 0,
                 prior_received_at_replace: 0,
+                replaced_at: None,
                 prior_receipts: Vec::new(),
             })
             .collect(),
@@ -135,6 +136,30 @@ pub(crate) async fn set_gateway_program(bed: &mut Bed, dir: &Path, program: &Pat
     bed.paths.gateway = program.to_path_buf();
     bed.gateways[0].alive = true;
     bed.spawn("gateway".to_string(), Command::new(program), dir)
+        .await
+        .unwrap();
+}
+
+pub(crate) async fn with_standing_worker(
+    bed: &mut Bed,
+    dir: &Path,
+    name: &str,
+    worker_port: u16,
+    admin: &str,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let program = dir.join("standing-worker");
+    fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    bed.dir = dir.to_path_buf();
+    bed.paths.mock_worker = program.clone();
+    let admin_port = admin.rsplit(':').next().unwrap().parse().unwrap();
+    with_admin(bed, name, admin, &format!("http:{worker_port}"));
+    let worker = bed.worker_mut(name).unwrap();
+    worker.place.ports = (worker_port, admin_port);
+    let prog_name = worker.place.program();
+    bed.spawn(prog_name, Command::new(&program), dir)
         .await
         .unwrap();
 }

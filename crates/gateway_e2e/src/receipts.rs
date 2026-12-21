@@ -31,11 +31,17 @@ pub struct Sent {
     pub open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub x_request_id_unselected: bool,
 }
 
 impl Sent {
     pub fn effective_id(&self) -> &str {
         self.echoed_id.as_deref().unwrap_or(&self.id)
+    }
+
+    fn rewrites_x_request_id(&self) -> bool {
+        self.to.is_none() && !self.x_request_id_unselected
     }
 
     /// The wire key this request owns: `body.rid` (even empty), else a non-empty effective ID.
@@ -176,6 +182,7 @@ impl Receipts {
             via: None,
             open,
             rid: rid.map(str::to_string),
+            x_request_id_unselected: to.is_some(),
         });
         id
     }
@@ -187,6 +194,18 @@ impl Receipts {
             .find(|entry| entry.send == send && entry.number == number)
         {
             entry.via = via.map(str::to_string);
+        }
+    }
+
+    pub fn set_x_request_id_selected(&mut self, send: &str, number: u32, selected: bool) {
+        if let Some(entry) = self
+            .sent
+            .iter_mut()
+            .find(|entry| entry.send == send && entry.number == number)
+        {
+            self.ambiguous_by_sent.clear();
+            self.unowned.clear();
+            entry.x_request_id_unselected = !selected;
         }
     }
 
@@ -474,11 +493,12 @@ struct OwnerMaps<'a> {
 
 fn each_http_key<'a>(entry: &'a Sent, mut f: impl FnMut(&'a str)) {
     f(entry.id.as_str());
-    if !is_acceptable_inbound_id(&entry.id) {
-        let trimmed = entry.id.trim_matches([' ', '\t']);
-        if trimmed != entry.id && is_acceptable_inbound_id(trimmed) {
-            f(trimmed);
-        } else if let Some(echoed) = entry.echoed_id.as_deref() {
+    let trimmed = entry.id.trim_matches([' ', '\t']);
+    if trimmed != entry.id && (!entry.rewrites_x_request_id() || is_acceptable_inbound_id(trimmed))
+    {
+        f(trimmed);
+    } else if entry.rewrites_x_request_id() && !is_acceptable_inbound_id(trimmed) {
+        if let Some(echoed) = entry.echoed_id.as_deref() {
             f(echoed);
         }
     }
