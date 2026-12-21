@@ -197,3 +197,115 @@ fn generate_request_custom_deserialize_handles_all_fields_duplicates_nulls_and_p
         }
     }
 }
+
+#[test]
+fn generate_request_sampling_params_seed_matches_derived_wire_and_errors() {
+    let valid_cases = [
+        r#"{"text":"hello"}"#,
+        r#"{"model":"m","text":"hello","sampling_params":null}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{}}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{"temperature":null,"max_new_tokens":null}}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{"temperature":1.5,"max_new_tokens":4294967295,"unknown_key":[1,2]}}"#,
+        r#"{"model":"m","text":"hello","sampling_params":{"top_p":0.95,"temperature":0.5,"max_new_tokens":64,"top_k":40,"frequency_penalty":0.25,"presence_penalty":-0.25,"repetition_penalty":1.1,"stop":["\n","END"],"ignore_eos":false,"skip_special_tokens":true,"json_schema":"{}","min_p":0.05,"min_new_tokens":4,"stop_token_ids":[1,2],"no_stop_trim":true,"n":2,"sampling_seed":42,"custom_params":{"k":"v"},"ignored":true}}"#,
+        r#"{"stream":true,"sampling_params":{"temperature":0.25,"max_new_tokens":8,"n":1},"text":"hello","model":"m","vendor_ext":7}"#,
+        r#"{"vendor_first":true,"text":"hello","sampling_params":{"max_new_tokens":4,"temperature":0.5}}"#,
+    ];
+
+    for raw in valid_cases {
+        let from_s: GenerateRequest = serde_json::from_str(raw).expect(raw);
+        let from_b: GenerateRequest = serde_json::from_slice(raw.as_bytes()).expect(raw);
+        let val: Value = serde_json::from_str(raw).expect("value");
+        let from_v: GenerateRequest = serde_json::from_value(val).expect(raw);
+        let js_s = serde_json::to_string(&from_s).expect("ser s");
+        assert_eq!(
+            js_s,
+            serde_json::to_string(&from_b).expect("ser b"),
+            "{raw}"
+        );
+        assert_eq!(
+            js_s,
+            serde_json::to_string(&from_v).expect("ser v"),
+            "{raw}"
+        );
+        let rt: GenerateRequest = serde_json::from_str(&js_s).expect("roundtrip");
+        assert_eq!(serde_json::to_string(&rt).expect("ser rt"), js_s, "{raw}");
+        assert!(from_s.validate().is_ok(), "{raw}");
+    }
+
+    let null_sp: GenerateRequest =
+        serde_json::from_str(r#"{"text":"hi","sampling_params":null}"#).unwrap();
+    assert!(null_sp.sampling_params.is_none());
+    let empty_sp: GenerateRequest =
+        serde_json::from_str(r#"{"text":"hi","sampling_params":{}}"#).unwrap();
+    assert!(empty_sp.sampling_params.is_some());
+
+    for bad in [
+        r#"{"text":"hi","sampling_params":{},"sampling_params":{}}"#,
+        r#"{"text":"hi","sampling_params":null,"sampling_params":null}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":0.5,"temperature":0.6}}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":null,"temperature":0.5}}"#,
+        r#"{"text":"hi","sampling_params":{"max_new_tokens":1,"max_new_tokens":2}}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":0.5,"top_p":0.9,"temperature":0.6}}"#,
+        r#"{"text":"hi","sampling_params":{"top_p":0.9,"top_p":0.8}}"#,
+        r#"{"text":"hi","sampling_params":123}"#,
+        r#"{"text":"hi","sampling_params":"bad"}"#,
+        r#"{"text":"hi","sampling_params":[]}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":"hot"}}"#,
+        r#"{"text":"hi","sampling_params":{"temperature":true}}"#,
+        r#"{"text":"hi","sampling_params":{"max_new_tokens":-1}}"#,
+        r#"{"text":"hi","sampling_params":{"max_new_tokens":1.5}}"#,
+        r#"{"text":"hi","sampling_params":{"max_new_tokens":4294967296}}"#,
+        r#"{"text":"hi","sampling_params":{"top_p":"x"}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<GenerateRequest>(bad).is_err(),
+            "{bad}"
+        );
+        assert!(
+            serde_json::from_slice::<GenerateRequest>(bad.as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::{
+            body::{to_bytes, Body},
+            extract::FromRequest,
+            http::{Request, StatusCode},
+        };
+        use openai_protocol::validated::ValidatedJson;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        for (body, expected_param) in [
+            (r#"{"text":"hi","sampling_params":123}"#, "sampling_params"),
+            (
+                r#"{"text":"hi","sampling_params":{"max_new_tokens":-1}}"#,
+                "sampling_params.max_new_tokens",
+            ),
+            (
+                r#"{"text":"hi","sampling_params":{"top_p":"x"}}"#,
+                "sampling_params.top_p",
+            ),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let Err(resp) = rt.block_on(ValidatedJson::<GenerateRequest>::from_request(req, &()))
+            else {
+                panic!("expected refusal for {body}");
+            };
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let bytes = rt
+                .block_on(to_bytes(resp.into_body(), usize::MAX))
+                .expect("body");
+            let env: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(env["error"]["param"], expected_param, "{env}");
+        }
+    }
+}
