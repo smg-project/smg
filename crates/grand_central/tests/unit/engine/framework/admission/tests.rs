@@ -3406,7 +3406,7 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         let key_pin = Key::Seed(11);
         assert!(admitted.record(key_pin, &lim_pin, part, FIRST, &target));
         dispatch(1);
-        assert!(admitted.sent_booked((0, key_pin), (FIRST, false), (id, 2), (part, None)));
+        assert!(admitted.sent_booked((0, key_pin), FIRST, (id, 2), (part, None)));
         assert_eq!(member_pin.load.sent.requests.load(Relaxed), 1);
         assert_eq!(
             member_wide.load.sent.requests.load(Relaxed),
@@ -3418,7 +3418,7 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         let key_wide = Key::Seed(12);
         assert!(admitted.record(key_wide, &lim_wide, part, FIRST, &target));
         dispatch(2);
-        assert!(admitted.sent_booked((0, key_wide), (FIRST, false), (id, 2), (part, None)));
+        assert!(admitted.sent_booked((0, key_wide), FIRST, (id, 2), (part, None)));
         assert_eq!(member_wide.load.sent.requests.load(Relaxed), 2);
         assert_eq!(
             member_pin.load.sent.requests.load(Relaxed),
@@ -3471,7 +3471,7 @@ fn overlapping_wide_and_pinned_ranks_notify_both_admissions_for_unbooked_and_boo
         };
         let key_wide3 = Key::Seed(13);
         assert!(admitted.record(key_wide3, &lim_wide, part, FIRST, &target3));
-        assert!(admitted.sent_booked((0, key_wide3), (FIRST, false), (id, 3), (part, None)));
+        assert!(admitted.sent_booked((0, key_wide3), FIRST, (id, 3), (part, None)));
         assert_eq!(
             member_pin3.load.sent.requests.load(Relaxed),
             1,
@@ -3850,7 +3850,7 @@ fn batched_pinned_rank_removals_update_wide_overlap_in_linear_probes() {
     };
     let key = Key::Seed(99);
     assert!(admitted.record(key, &lim_wide, part, FIRST, &target63));
-    assert!(admitted.sent_booked((0, key), (FIRST, false), (id, 63), (part, None)));
+    assert!(admitted.sent_booked((0, key), FIRST, (id, 63), (part, None)));
     assert_eq!(
         member_pin63.load.sent.requests.load(Relaxed),
         1,
