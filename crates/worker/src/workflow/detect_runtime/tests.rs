@@ -1068,9 +1068,17 @@ async fn http_detection_keeps_nested_smg_gateway_generic_despite_proxied_get_ser
             StatusCode::SERVICE_UNAVAILABLE,
         ),
     ] {
+        let legacy_hits = Arc::new(AtomicUsize::new(0));
+        let legacy_hits_h = Arc::clone(&legacy_hits);
         let router = self_hosted_models().route(
             "/get_server_info",
-            get(move || async move { (legacy_status, Json(json!({"model_path": "m"}))) }),
+            get(move || {
+                let hits = Arc::clone(&legacy_hits_h);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (legacy_status, Json(json!({"model_path": "m"})))
+                }
+            }),
         );
         let (url, server) = serve_router(router).await;
 
@@ -1080,6 +1088,7 @@ async fn http_detection_keeps_nested_smg_gateway_generic_despite_proxied_get_ser
         server.abort();
 
         assert_eq!(runtime, RuntimeType::Generic, "{label}");
+        assert_eq!(legacy_hits.load(Ordering::SeqCst), 0, "{label}");
     }
 }
 
@@ -1221,20 +1230,204 @@ async fn http_detection_ignores_legacy_answer_when_slow_models_reports_unrecogni
     assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("sglang"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn http_detection_detects_legacy_sglang_when_owned_by_missing() {
+    use std::sync::atomic::AtomicUsize;
+
+    use axum::http::{HeaderName, HeaderValue};
+
+    let run_fast = |url: String| async move {
+        let done = Arc::new(AtomicBool::new(false));
+        let (res, ()) = tokio::join!(
+            async {
+                let res = detect_http_runtime(&url, 5, &worker_client(), None, None).await;
+                done.store(true, Ordering::Release);
+                res
+            },
+            async {
+                hold_clock_until(&done, || done.load(Ordering::Acquire)).await;
+            }
+        );
+        res
+    };
+
+    for (label, payload) in [
+        (
+            "missing owned_by",
+            json!({"object": "list", "data": [{"id": "served-b"}]}),
+        ),
+        (
+            "empty owned_by",
+            json!({"object": "list", "data": [{"id": "served-b", "owned_by": ""}]}),
+        ),
+    ] {
+        let router = models_route(payload).route(
+            "/get_server_info",
+            get(|| async { Json(json!({"model_path": "m"})) }),
+        );
+        let (url, server) = serve_router(router).await;
+        let runtime = run_fast(url)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        server.abort();
+        assert_eq!(runtime, RuntimeType::Sglang, "{label}");
+    }
+
+    let router = models_route(json!({"object": "list", "data": [{"id": "served-b"}]})).route(
+        "/get_server_info",
+        get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+    );
+    let (url, server) = serve_router(router).await;
+    let err = run_fast(url)
+        .await
+        .expect_err("503 /get_server_info must fail when owned_by is missing");
+    server.abort();
+    assert!(err.contains("/get_server_info"), "{err}");
+    assert!(err.contains("503"), "{err}");
+
+    let legacy_hits = Arc::new(AtomicUsize::new(0));
+    let legacy_hits_h = Arc::clone(&legacy_hits);
+    let smg_router = models_route(json!({"object": "list", "data": [{"id": "served-b"}]}))
+        .route(
+            "/get_server_info",
+            get(move || {
+                let hits = Arc::clone(&legacy_hits_h);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"model_path": "m"}))
+                }
+            }),
+        )
+        .fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                [(
+                    HeaderName::from_static("x-smg-error-code"),
+                    HeaderValue::from_static("unknown_url"),
+                )],
+            )
+        });
+    let (url, server) = serve_router(smg_router).await;
+    let runtime = run_fast(url)
+        .await
+        .expect("SMG unknown_url 404 keeps ownerless gateway Generic");
+    server.abort();
+    assert_eq!(runtime, RuntimeType::Generic);
+    assert_eq!(legacy_hits.load(Ordering::SeqCst), 0);
+
+    let models_entered = Arc::new(AtomicBool::new(false));
+    let legacy_hit = Arc::new(AtomicBool::new(false));
+    let release_models = Arc::new(tokio::sync::Notify::new());
+    let step_done = Arc::new(AtomicBool::new(false));
+    let models_entered_h = Arc::clone(&models_entered);
+    let release_models_h = Arc::clone(&release_models);
+    let legacy_hit_h = Arc::clone(&legacy_hit);
+    let slow_router = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let entered = Arc::clone(&models_entered_h);
+                let release = Arc::clone(&release_models_h);
+                async move {
+                    entered.store(true, Ordering::Release);
+                    release.notified().await;
+                    Json(json!({"object": "list", "data": [{"id": "served-b"}]}))
+                }
+            }),
+        )
+        .route(
+            "/get_server_info",
+            get(move || {
+                let hit = Arc::clone(&legacy_hit_h);
+                async move {
+                    hit.store(true, Ordering::Release);
+                    Json(json!({"model_path": "m"}))
+                }
+            }),
+        );
+    let (url, server) = serve_router(slow_router).await;
+    let mut ctx = local_context(
+        no_engine_host(),
+        WorkerSpec::new(url),
+        Some(ConnectionMode::Http),
+    );
+    ctx.data.http_client_handle = Some(worker_client());
+
+    let (result, ()) = tokio::join!(
+        async {
+            let res = tokio::time::timeout(
+                Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+                DetectRuntimeStep.execute(&mut ctx),
+            )
+            .await;
+            step_done.store(true, Ordering::Release);
+            res
+        },
+        async {
+            assert!(
+                hold_clock_until(&step_done, || models_entered.load(Ordering::Acquire)).await,
+                "/v1/models never reached server"
+            );
+            tokio::time::sleep(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS / 2)).await;
+            assert!(
+                hold_clock_until(&step_done, || legacy_hit.load(Ordering::Acquire)).await,
+                "/get_server_info did not run at halfway mark"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                !step_done.load(Ordering::Acquire),
+                "legacy-only answer must wait for pending /v1/models"
+            );
+            release_models.notify_one();
+            hold_clock_until(&step_done, || step_done.load(Ordering::Acquire)).await;
+        }
+    );
+    server.abort();
+
+    let result = result
+        .expect("slow ownerless /v1/models must finish within step timeout")
+        .unwrap();
+    assert_eq!(result, StepResult::Success);
+    assert_eq!(ctx.data.detected_runtime_type.as_deref(), Some("sglang"));
+}
+
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn http_detection_preserves_legacy_endpoint_identity_in_errors_and_logs() {
-    let legacy_done = Arc::new(tokio::sync::Notify::new());
-    let legacy_done_v = Arc::clone(&legacy_done);
-    let legacy_done_s = Arc::clone(&legacy_done);
+    struct NotifyOnDrop {
+        notify: Arc<tokio::sync::Notify>,
+        sent_chunk: bool,
+    }
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.notify.notify_one();
+        }
+    }
+    impl futures::Stream for NotifyOnDrop {
+        type Item = Result<&'static [u8], std::convert::Infallible>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            if self.sent_chunk {
+                std::task::Poll::Pending
+            } else {
+                self.sent_chunk = true;
+                std::task::Poll::Ready(Some(Ok(b"{")))
+            }
+        }
+    }
+
+    let legacy_consumed = Arc::new(tokio::sync::Notify::new());
+    let legacy_consumed_v = Arc::clone(&legacy_consumed);
+    let legacy_consumed_s = Arc::clone(&legacy_consumed);
     let router = Router::new()
         .route(
             "/version",
             get(move || {
-                let done = Arc::clone(&legacy_done_v);
+                let consumed = Arc::clone(&legacy_consumed_v);
                 async move {
-                    done.notified().await;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    consumed.notified().await;
                     StatusCode::SERVICE_UNAVAILABLE
                 }
             }),
@@ -1242,10 +1435,12 @@ async fn http_detection_preserves_legacy_endpoint_identity_in_errors_and_logs() 
         .route(
             "/get_server_info",
             get(move || {
-                let done = Arc::clone(&legacy_done_s);
+                let consumed = Arc::clone(&legacy_consumed_s);
                 async move {
-                    done.notify_one();
-                    Json(json!({"model_path": "m"}))
+                    axum::body::Body::from_stream(NotifyOnDrop {
+                        notify: consumed,
+                        sent_chunk: false,
+                    })
                 }
             }),
         );

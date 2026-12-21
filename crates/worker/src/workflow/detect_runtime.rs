@@ -111,6 +111,12 @@ enum ModelsProbe {
     Failed(String),
 }
 
+impl ModelsProbe {
+    fn has_unrecognized_owner(&self) -> bool {
+        matches!(self, Self::UnrecognizedOwnedBy(Some(o)) if !o.trim().is_empty())
+    }
+}
+
 async fn probe_models_endpoint(
     url: &str,
     timeout_secs: u64,
@@ -204,6 +210,8 @@ async fn probe_path(
         return Err(format!("{path} returned {status}"));
     }
 
+    // SMG answers unknown routes with `unknown_url` (`model_gateway/src/server.rs`) yet proxies
+    // `/get_server_info` to a worker, so its 404 must not trigger the legacy probe.
     let smg_unknown = status == StatusCode::NOT_FOUND
         && response
             .headers()
@@ -253,7 +261,10 @@ async fn detect_http_runtime(
     // credentials, over a superseded client or plaintext.
     ensure_policy_current(policy_guard)?;
 
-    let skip_legacy = matches!(models_probe, Some(ModelsProbe::UnrecognizedOwnedBy(_)));
+    // Gateways proxy `/get_server_info`; skip it once `/v1/models` names an unrecognized owner.
+    let skip_legacy = models_probe
+        .as_ref()
+        .is_some_and(ModelsProbe::has_unrecognized_owner);
     // A later row's path may be served by an earlier row's runtime too, so the earliest row whose
     // path answers decides.
     let mut pending = FuturesUnordered::new();
@@ -288,6 +299,7 @@ async fn detect_http_runtime(
         });
     }
     let mut probes = [const { None }; HTTP_RUNTIMES.len()];
+    // Hold a legacy-only answer for a slow `/v1/models` until one tenth of the budget remains.
     let (legacy_deadline, mut legacy_only_winner) = (deadline - budget / 10, false);
     while !pending.is_empty() || models_probe.is_none() {
         tokio::select! {
@@ -305,7 +317,9 @@ async fn detect_http_runtime(
                 break;
             }
         }
-        let ignore_legacy = matches!(models_probe, Some(ModelsProbe::UnrecognizedOwnedBy(_)));
+        let ignore_legacy = models_probe
+            .as_ref()
+            .is_some_and(ModelsProbe::has_unrecognized_owner);
         legacy_only_winner = false;
         match probes
             .iter()
@@ -322,7 +336,9 @@ async fn detect_http_runtime(
             _ => {}
         }
     }
-    let ignore_legacy = matches!(models_probe, Some(ModelsProbe::UnrecognizedOwnedBy(_)));
+    let ignore_legacy = models_probe
+        .as_ref()
+        .is_some_and(ModelsProbe::has_unrecognized_owner);
     let inconclusive = matches!(
         probes
             .iter()
