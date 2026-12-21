@@ -970,15 +970,202 @@ fn panicking_decide_send_waker_keeps_delivered_ticket_across_redial() {
             hello.lease_count, 1,
             "redial before asker repolls must still assert delivered lease"
         );
+        let Frame::HelloPage(page) = report(&mut peer).await else {
+            panic!("second frame after redial must be HelloPage");
+        };
+        assert!(page.last, "single lease fits on one HelloPage");
+        assert_eq!(page.leases.len(), 1);
+        assert_eq!(
+            page.leases[0].lease.as_ref().map(|lease| lease.id),
+            Some(LEASE),
+            "hello page must carry original delivered lease id"
+        );
+        assert_eq!(
+            page.leases[0].worker_id, host.rows[1].0,
+            "hello page lease must name expected controller worker"
+        );
 
         let mut noop = Context::from_waker(Waker::noop());
         let Poll::Ready(asked) = ask.as_mut().poll(&mut noop) else {
             panic!("delivered lease answer must remain readable");
         };
-        let placed = asked.place(&req).expect("delivered lease places cleanly");
+        let (placed, gave_up) = asked.place_saying(&req);
+        assert_eq!(
+            gave_up, None,
+            "delivered controller pick must not fall back"
+        );
+        let placed = placed.expect("delivered lease places cleanly");
+        assert_eq!(placed.profile, "controller");
+        assert!(
+            Arc::ptr_eq(&placed.worker, &host.workers[1]),
+            "placement must use controller-picked worker"
+        );
         drop(placed);
         old_peer
             .join_panicked_decide("decide send lease panic")
             .await;
     });
+}
+
+#[test]
+fn normal_stream_end_resumes_first_pending_ask_panic_after_draining_handles() {
+    block_paused_in_thread("normal stream end resumes first panic", || async {
+        let grace = Peer::grace();
+        let mut peer = Peer::patient(8);
+        drop(peer.redial_speaking(8, 3));
+        peer.read_hello().await;
+        let mut counts = peer.link.gateways();
+        assert_eq!(*counts.borrow_and_update(), 0);
+        let host = Host::of(holding(true), 2, &peer);
+
+        let req1 = PlaceRequest {
+            request_id: Some("\u{2}"),
+            ..host.request()
+        };
+        let req2 = PlaceRequest {
+            request_id: Some("\u{3}"),
+            ..host.request()
+        };
+        let p_ask1 = Arc::new(PanicWaker {
+            msg: "normal end pending ask panic",
+            ran: AtomicBool::new(false),
+        });
+        let check_ask2 = Arc::new(CheckUnlockedWaker {
+            link: host.link.clone(),
+            woke: AtomicBool::new(false),
+            stands: AtomicBool::new(true),
+        });
+        let waker_ask1 = Waker::from(Arc::clone(&p_ask1));
+        let waker_ask2 = Waker::from(Arc::clone(&check_ask2));
+        let mut cx_ask1 = Context::from_waker(&waker_ask1);
+        let mut cx_ask2 = Context::from_waker(&waker_ask2);
+        let mut ask1 = pin!(host
+            .engine
+            .place_asked(&host.link, &host.objects, &req1, PATIENCE));
+        let mut ask2 = pin!(host
+            .engine
+            .place_asked(&host.link, &host.objects, &req2, PATIENCE));
+        assert!(ask1.as_mut().poll(&mut cx_ask1).is_pending());
+        assert!(ask2.as_mut().poll(&mut cx_ask2).is_pending());
+        assert!(peer.requests.next().await.is_some());
+        assert!(peer.requests.next().await.is_some());
+
+        let p_closed = Arc::new(PanicWaker {
+            msg: "normal end closed panic",
+            ran: AtomicBool::new(false),
+        });
+        let waker_closed = Waker::from(Arc::clone(&p_closed));
+        let mut cx_closed = Context::from_waker(&waker_closed);
+        let mut closed = pin!(host.link.closed());
+        assert!(closed.as_mut().poll(&mut cx_closed).is_pending());
+
+        peer.close_controller();
+        for _ in 0..64 {
+            if !host.link.stands() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !host.link.stands(),
+            "normal stream end closes session before resuming first panic"
+        );
+        timeout(Duration::from_millis(10), host.link.closed())
+            .await
+            .expect("closed signal ready after draining all handles");
+        assert!(matches!(
+            host.link.ended().as_deref(),
+            Some(Error::Status(_))
+        ));
+        assert!(p_ask1.ran.load(Ordering::SeqCst));
+        assert!(check_ask2.woke.load(Ordering::SeqCst));
+        assert!(
+            !check_ask2.stands.load(Ordering::SeqCst),
+            "Shared::state unlocked and closed during pending ask drop"
+        );
+        assert!(p_closed.ran.load(Ordering::SeqCst));
+
+        let mut noop = Context::from_waker(Waker::noop());
+        let Poll::Ready(a1) = ask1.as_mut().poll(&mut noop) else {
+            panic!("first pending ask must resolve as ended");
+        };
+        assert!(matches!(a1.unavailable(), Some(Unavailable::Ended)));
+        let Poll::Ready(a2) = ask2.as_mut().poll(&mut noop) else {
+            panic!("second pending ask must resolve as ended");
+        };
+        assert!(matches!(a2.unavailable(), Some(Unavailable::Ended)));
+        assert_eq!(closed.as_mut().poll(&mut noop), Poll::Ready(()));
+        assert!(
+            timeout(Duration::from_millis(10), peer.reports.next())
+                .await
+                .expect("reports stream closes")
+                .is_none(),
+            "reports handle must be drained"
+        );
+        assert!(
+            timeout(Duration::from_millis(10), peer.requests.next())
+                .await
+                .expect("requests stream closes")
+                .is_none(),
+            "requests handle must be drained"
+        );
+
+        sleep(grace - Duration::from_millis(1)).await;
+        assert_eq!(*counts.borrow(), 0);
+        timeout(Duration::from_secs(1), counts.changed())
+            .await
+            .expect("grace fallback fires after normal stream end panic")
+            .expect("watch stays open");
+        assert_eq!(*counts.borrow_and_update(), 1);
+        peer.join_panicked_controller("normal end pending ask panic")
+            .await;
+    });
+
+    block_in_thread(
+        "Shared::end while unwinding contains all panics",
+        || async {
+            let mut peer = Peer::speaking(8, 3);
+            peer.read_hello().await;
+            let host = Host::of(holding(true), 2, &peer);
+            let req = host.request();
+
+            let p_ask = Arc::new(PanicWaker {
+                msg: "unwind pending ask panic",
+                ran: AtomicBool::new(false),
+            });
+            let waker_ask = Waker::from(Arc::clone(&p_ask));
+            let mut cx_ask = Context::from_waker(&waker_ask);
+            let mut ask = pin!(host
+                .engine
+                .place_asked(&host.link, &host.objects, &req, PATIENCE));
+            assert!(ask.as_mut().poll(&mut cx_ask).is_pending());
+            assert!(peer.requests.next().await.is_some());
+
+            let p_closed = Arc::new(PanicWaker {
+                msg: "unwind closed panic",
+                ran: AtomicBool::new(false),
+            });
+            let waker_closed = Waker::from(Arc::clone(&p_closed));
+            let mut cx_closed = Context::from_waker(&waker_closed);
+            let mut closed = pin!(host.link.closed());
+            assert!(closed.as_mut().poll(&mut cx_closed).is_pending());
+
+            let outer = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = DropOnUnwind(Some(|| peer.end_now()));
+                panic!("outer unwind");
+            }))
+            .expect_err("outer panic unwinds cleanly");
+            assert_eq!(outer.downcast_ref::<&str>(), Some(&"outer unwind"));
+            assert!(!host.link.stands());
+            assert!(p_ask.ran.load(Ordering::SeqCst));
+            assert!(p_closed.ran.load(Ordering::SeqCst));
+
+            let mut noop = Context::from_waker(Waker::noop());
+            let Poll::Ready(asked) = ask.as_mut().poll(&mut noop) else {
+                panic!("pending ask must resolve as ended during unwind");
+            };
+            assert!(matches!(asked.unavailable(), Some(Unavailable::Ended)));
+            assert_eq!(closed.as_mut().poll(&mut noop), Poll::Ready(()));
+        },
+    );
 }

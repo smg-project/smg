@@ -866,8 +866,9 @@ struct Open {
 }
 
 impl Open {
-    /// Drops each waking handle under its own catch so one panicking waker cannot abort a sibling
-    /// drop during unwind.
+    /// Drops each waking handle under its own catch, containing secondary or unwinding panics and
+    /// resuming the first. A waker panic still stops Tokio from waking later slots on the same
+    /// `watch`, so containment prevents an abort rather than waking every waiter.
     pub(super) fn drop_contained(self) {
         let Self {
             stub,
@@ -878,14 +879,26 @@ impl Open {
             pending,
             _stop: stop,
         } = self;
-        contained(move || drop(stub));
-        contained(move || drop(reports));
-        contained(move || drop(unread));
-        contained(move || drop(requests));
+        let mut first = None;
+        drop_catching(&mut first, stub);
+        drop_catching(&mut first, reports);
+        drop_catching(&mut first, unread);
+        drop_catching(&mut first, requests);
         for (_, waiting) in pending {
-            contained(move || drop(waiting));
+            drop_catching(&mut first, waiting);
         }
-        contained(move || drop(stop));
+        drop_catching(&mut first, stop);
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
+    }
+}
+
+fn drop_catching<T>(first: &mut Option<Box<dyn Any + Send>>, value: T) {
+    if panicking() || first.is_some() {
+        contained(move || drop(value));
+    } else {
+        *first = catch_unwind(AssertUnwindSafe(move || drop(value))).err();
     }
 }
 

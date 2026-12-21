@@ -230,6 +230,22 @@ impl Peer {
         closes(&link, || drop(self.controller.take())).await;
     }
 
+    pub(crate) fn close_controller(&mut self) {
+        self.controller = None;
+    }
+
+    pub(crate) fn end_now(&self) {
+        let (session, _) = self.link.shared.standing_session().expect("session stands");
+        self.link.shared.read_session(
+            session,
+            ControllerFrame {
+                term: self.link.term_floor(),
+                frame: Some(controller_frame::Frame::NotLeader(NotLeader::default())),
+                ..ControllerFrame::default()
+            },
+        );
+    }
+
     pub(crate) fn controller(&self, term: u64, frame: Option<controller_frame::Frame>) {
         self.counting(term, 0, frame);
     }
@@ -312,16 +328,20 @@ impl Peer {
     }
 
     pub(crate) async fn join_panicked_controller(self, expected: &str) {
-        let [controller, decide] = self.readers;
-        Self::join_panicked_pair(controller, decide, expected).await;
+        self.join_panicked_pair(true, expected).await;
     }
 
     pub(crate) async fn join_panicked_decide(self, expected: &str) {
-        let [controller, decide] = self.readers;
-        Self::join_panicked_pair(decide, controller, expected).await;
+        self.join_panicked_pair(false, expected).await;
     }
 
-    async fn join_panicked_pair(failed: JoinHandle<()>, sibling: JoinHandle<()>, expected: &str) {
+    async fn join_panicked_pair(mut self, controller_failed: bool, expected: &str) {
+        let [controller, decide] = self.readers;
+        let (failed, sibling) = if controller_failed {
+            (controller, decide)
+        } else {
+            (decide, controller)
+        };
         let err = within(failed)
             .await
             .expect_err("failing reader must resume original panic");
@@ -332,6 +352,8 @@ impl Peer {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
         assert_eq!(msg, Some(expected), "failing reader panic payload");
+        self.controller = None;
+        self.decide = None;
         within(sibling)
             .await
             .expect("sibling reader must exit normally");

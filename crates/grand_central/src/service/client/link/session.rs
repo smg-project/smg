@@ -1004,7 +1004,11 @@ impl Shared {
                         Some(Err(status)) => status,
                         None => Status::ok(clean_end),
                     };
-                    Self::end(shared.state.lock(), session, status.into());
+                    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                        Self::end(shared.state.lock(), session, status.into());
+                    })) {
+                        shared.fail_on_panic(session, welcome, panic);
+                    }
                     break;
                 }
             }
