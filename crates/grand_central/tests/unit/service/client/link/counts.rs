@@ -77,6 +77,7 @@ async fn a_frame_that_tells_block_sizes_is_read_by_its_term_and_its_count_alone(
 fn welcomed_under(link: &Link, term: u64, gateways: Option<u32>) -> Ends {
     let seat = seated(link);
     let (controller, session) = mpsc::unbounded_channel();
+    let (request, _) = mpsc::unbounded_channel();
     let (decide, decisions) = mpsc::unbounded_channel();
     link.shared.welcomed(seat.session(), term, gateways, &[]);
     link.shared
@@ -85,7 +86,7 @@ fn welcomed_under(link: &Link, term: u64, gateways: Option<u32>) -> Ends {
             welcome(1, GRACE),
             term,
             UnboundedReceiverStream::new(session),
-            UnboundedReceiverStream::new(decisions),
+            vec![(request, UnboundedReceiverStream::new(decisions))],
         )
         .expect("the seated session starts");
     drop(seat);

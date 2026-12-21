@@ -214,7 +214,7 @@ async fn an_id_kept_in_place_and_one_shared_past_the_bound_serve_alike() {
         let mut unanswered = Unanswered::default();
         unanswered.keep(&kept);
         unanswered.keep(&kept);
-        assert!(unanswered.ids.contains(id.as_slice()));
+        assert!(unanswered.ids.contains_key(id.as_slice()));
         assert_eq!(unanswered.oldest_first.len(), 1);
         unanswered.forget(&id);
         assert!(unanswered.ids.is_empty() && unanswered.oldest_first.is_empty());

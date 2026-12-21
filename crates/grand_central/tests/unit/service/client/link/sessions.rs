@@ -36,6 +36,7 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
 
     let seat = seated(&link);
     let (controller, session) = mpsc::unbounded_channel();
+    let (request, _) = mpsc::unbounded_channel();
     let (decide, decisions) = mpsc::unbounded_channel();
     let readers = link
         .shared
@@ -44,7 +45,7 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
             welcome(1, GRACE),
             WELCOME_TERM,
             UnboundedReceiverStream::new(session),
-            UnboundedReceiverStream::new(decisions),
+            vec![(request, UnboundedReceiverStream::new(decisions))],
         )
         .expect("the seated session starts");
     drop(seat);
@@ -118,15 +119,15 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
         encode: None,
     };
     let shared = &link.shared;
-    shared.read_decide(first, late(decision(7, &[Side::Single])));
+    shared.read_decide(first, 0, late(decision(7, &[Side::Single])));
     let credit = decide_answer::Answer::Credit(Credit { window: 8 });
-    shared.read_decide(first, late(credit));
+    shared.read_decide(first, 0, late(credit));
     let above = ControllerFrame {
         term: WELCOME_TERM + 1,
         ..ControllerFrame::default()
     };
     shared.read_session(first, above);
-    Shared::end(shared.state(), first, Error::LinkEnded);
+    shared.end(shared.state(), first, Error::LinkEnded);
     assert!(link.stands() && link.ended().is_none());
     assert_eq!(link.term_floor(), WELCOME_TERM);
     assert!(poll(asked.as_mut()).is_pending());

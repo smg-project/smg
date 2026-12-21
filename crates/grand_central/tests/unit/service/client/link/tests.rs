@@ -59,7 +59,7 @@ pub(crate) struct Peer {
     pub(crate) requests: Pin<Box<dyn Stream<Item = DecideRequest>>>,
     controller: Option<mpsc::UnboundedSender<Result<ControllerFrame, Status>>>,
     decide: Option<mpsc::UnboundedSender<Result<DecideAnswer, Status>>>,
-    readers: [JoinHandle<()>; 2],
+    readers: Vec<JoinHandle<()>>,
     floor: u64,
 }
 
@@ -130,7 +130,7 @@ impl Peer {
         let (controller, session) = mpsc::unbounded_channel();
         let (decide, decisions) = mpsc::unbounded_channel();
         let shared = &link.shared;
-        let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
+        let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report);
         let number = seat.session();
         let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
@@ -142,7 +142,7 @@ impl Peer {
                 told,
                 WELCOME_TERM.max(floor),
                 UnboundedReceiverStream::new(session),
-                UnboundedReceiverStream::new(decisions),
+                vec![(request, UnboundedReceiverStream::new(decisions))],
             )
             .expect("the seated session starts");
         drop(seat);
@@ -275,7 +275,7 @@ impl Peer {
         assert!(matches!(first.frame, Some(gateway_frame::Frame::Hello(_))));
     }
 
-    async fn readers_end(readers: [JoinHandle<()>; 2]) {
+    async fn readers_end(readers: Vec<JoinHandle<()>>) {
         for reader in readers {
             within(reader).await.expect("the reader ends cleanly");
         }
@@ -324,10 +324,9 @@ fn stub(endpoint: Endpoint) -> Stub {
 
 fn seated(link: &Link) -> SessionPlace<'_> {
     let (report, _) = mpsc::channel(FRAME_QUEUE);
-    let (request, _) = mpsc::unbounded_channel();
     let endpoint = Endpoint::from_static(NOWHERE);
     let shared = &link.shared;
-    let (seat, _) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
+    let (seat, _) = shared.seat(stub(endpoint), LEADER_TERM, report);
     seat
 }
 
@@ -1436,10 +1435,9 @@ fn opening_under(
     offered: u32,
 ) -> (SessionPlace<'_>, Pin<Box<dyn Stream<Item = GatewayFrame>>>) {
     let (report, reports) = mpsc::channel(FRAME_QUEUE);
-    let (request, _) = mpsc::unbounded_channel();
     let endpoint = Endpoint::from_static(NOWHERE);
     let shared = &link.shared;
-    let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report, request);
+    let (seat, floor) = shared.seat(stub(endpoint), LEADER_TERM, report);
     let first = shared.hello(GATEWAY, floor, offered);
     let frames = Box::pin(shared.session_frames(seat.session(), first, reports));
     (seat, frames)
@@ -1634,4 +1632,238 @@ async fn a_links_block_sizes_are_made_with_its_lock_free() {
     link.shared.read_session(first, push);
     assert_eq!(taken.get(), Some(true), "push built outside lock");
     assert_eq!(link.hashing_block_size("model"), Some(64));
+}
+
+#[test]
+fn decide_streams_clamps_advertised_cap() {
+    for (advertised, expected) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 4), (256, 4)] {
+        let mut told = welcome(1, Duration::ZERO);
+        told.max_decide_streams = advertised;
+        assert_eq!(decide_streams(&told), expected, "cap {advertised}");
+    }
+    assert_eq!(lane_of(b"req", 0), 0);
+    assert_eq!(lane_of(b"req", 1), 0);
+}
+
+#[tokio::test]
+async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (controller, session) = mpsc::unbounded_channel();
+    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+    let number = seat.session();
+    let first = shared.hello(GATEWAY, floor, 3);
+    let _reports = Box::pin(shared.session_frames(number, first, reports));
+    let mut told = welcome(16, Duration::ZERO);
+    told.max_decide_streams = 256;
+    shared.welcomed(number, WELCOME_TERM, Some(0), &[]);
+
+    let mut req_streams = Vec::new();
+    let mut answer_txs = Vec::new();
+    let mut decides = Vec::new();
+    for _ in 0..4 {
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
+        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
+        answer_txs.push(ans_tx);
+        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
+    }
+    let readers = shared
+        .start(
+            number,
+            told,
+            WELCOME_TERM,
+            UnboundedReceiverStream::new(session),
+            decides,
+        )
+        .expect("striped session starts");
+    assert_eq!(readers.len(), 5);
+    drop(seat);
+
+    let mut asks = Vec::new();
+    for id in 1..=8u8 {
+        let mut fut = Box::pin(link.ask(request(id), WAIT));
+        assert!(poll(fut.as_mut()).is_pending(), "ask {id} queued");
+        asks.push(fut);
+    }
+
+    let mut seen_per_lane = [0usize; 4];
+    let mut lane_of_id = FxHashMap::default();
+    for (lane, stream) in req_streams.iter_mut().enumerate() {
+        while let Poll::Ready(Some(req)) = poll(pin!(stream.next())) {
+            let id = req.request_id[0];
+            let expected = usize::try_from(fingerprint(&[id]) % 4).expect("lane in range");
+            assert_eq!(lane, lane_of(&[id], 4), "home lane for id {id}");
+            assert_eq!(lane, expected, "fingerprint lane for id {id}");
+            seen_per_lane[lane] += 1;
+            lane_of_id.insert(id, lane);
+        }
+    }
+    assert_eq!(lane_of_id.len(), 8);
+    assert!(
+        seen_per_lane.iter().filter(|&&count| count > 0).count() >= 2,
+        "expected striping across multiple lanes before any spill: {seen_per_lane:?}"
+    );
+
+    for id in 9..=64u8 {
+        let mut fut = Box::pin(link.ask(request(id), WAIT));
+        assert!(poll(fut.as_mut()).is_pending(), "ask {id} queued");
+        asks.push(fut);
+    }
+    assert!(matches!(
+        link.ask(request(65), WAIT).await,
+        Err(DecisionUnavailable::NoCredit)
+    ));
+
+    for (lane, stream) in req_streams.iter_mut().enumerate() {
+        while let Poll::Ready(Some(req)) = poll(pin!(stream.next())) {
+            seen_per_lane[lane] += 1;
+            lane_of_id.insert(req.request_id[0], lane);
+        }
+    }
+    assert_eq!(seen_per_lane, [16, 16, 16, 16]);
+    assert_eq!(lane_of_id.len(), 64);
+
+    answer_txs[2]
+        .send(Ok(DecideAnswer {
+            request_id: Vec::new(),
+            term: WELCOME_TERM + 1,
+            answer: Some(decide_answer::Answer::Credit(Credit { window: 1 })),
+            encode: None,
+        }))
+        .expect("credit grant on lane 2");
+    within(async {
+        while link.term_floor() < WELCOME_TERM + 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let spill_id = (65..=u8::MAX)
+        .find(|&id| lane_of(&[id], 4) == 3)
+        .expect("an id whose home lane wraps onto lane 2");
+    let mut spilled = Box::pin(link.ask(request(spill_id), WAIT));
+    assert!(poll(spilled.as_mut()).is_pending());
+    let routed = within(req_streams[2].next())
+        .await
+        .expect("spilled onto lane 2");
+    assert_eq!(routed.request_id, [spill_id]);
+    answer_txs[2]
+        .send(Ok(DecideAnswer {
+            request_id: vec![spill_id],
+            term: WELCOME_TERM + 1,
+            answer: Some(decision(99, &[Side::Single])),
+            encode: None,
+        }))
+        .expect("answer on lane 2");
+    let (dec, _) = within(spilled).await.expect("spilled ask answered");
+    assert_eq!(dec.leases[0].id, 99);
+
+    let last = answer_txs.pop().expect("lane 3 sender");
+    closes(&link, || drop(last)).await;
+    for fut in asks {
+        assert!(matches!(within(fut).await, Err(DecisionUnavailable::Ended)));
+    }
+    Peer::readers_end(readers).await;
+    drop(controller);
+    drop(answer_txs);
+}
+
+#[tokio::test]
+async fn is_current_session_tracks_seat_start_unseat_and_close() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    assert!(!shared.is_current_session(0));
+    assert!(!shared.is_current_session(1));
+
+    let seat = seated(&link);
+    let first = seat.session();
+    assert!(shared.is_current_session(first));
+    drop(seat);
+    assert!(!shared.is_current_session(first));
+
+    let mut peer = Peer::new(1);
+    let peer_shared = Arc::clone(&peer.link.shared);
+    let active = peer_shared.state().session;
+    assert!(peer_shared.is_current_session(active));
+    assert!(!peer_shared.is_current_session(active + 1));
+    peer.end_session().await;
+    assert!(!peer_shared.is_current_session(active));
+
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let session = peer.link.shared.state().session;
+    assert!(peer.link.shared.is_current_session(session));
+    for _ in 0..FRAME_QUEUE {
+        peer.link.queue_frame(gone(7));
+    }
+    closes(&peer.link, || peer.link.queue_frame(gone(8))).await;
+    assert!(!peer.link.shared.is_current_session(session));
+
+    let mut peer = Peer::patient(1);
+    peer.read_hello().await;
+    let session = peer.link.shared.state().session;
+    assert!(peer.link.shared.is_current_session(session));
+    for _ in 0..FRAME_QUEUE {
+        peer.link.queue_frame(gone(7));
+    }
+    closes(&peer.link, || peer.link.spec_ack(7, Ok(()))).await;
+    assert!(!peer.link.shared.is_current_session(session));
+}
+
+#[test]
+fn unanswered_forgets_lazily_preserves_eviction_order_and_compacts() {
+    let id_of = |n: usize| Id::of(&n.to_be_bytes());
+    let mut unanswered = Unanswered::default();
+    unanswered.keep(&id_of(0));
+    unanswered.keep(&id_of(0));
+    assert_eq!(
+        (unanswered.ids.len(), unanswered.oldest_first.len()),
+        (1, 1)
+    );
+
+    unanswered.keep(&id_of(1));
+    unanswered.forget(id_of(0).as_slice());
+    assert_eq!(
+        (unanswered.ids.len(), unanswered.oldest_first.len()),
+        (1, 2)
+    );
+    unanswered.keep(&id_of(0));
+    for n in 2..UNANSWERED {
+        unanswered.keep(&id_of(n));
+    }
+    assert_eq!(unanswered.ids.len(), UNANSWERED);
+    assert!(unanswered.contains(&id_of(1)) && unanswered.contains(&id_of(0)));
+
+    unanswered.keep(&id_of(UNANSWERED));
+    assert_eq!(unanswered.ids.len(), UNANSWERED);
+    assert!(!unanswered.contains(&id_of(1)));
+    assert!(unanswered.contains(&id_of(0)) && unanswered.contains(&id_of(UNANSWERED)));
+
+    unanswered.keep(&id_of(UNANSWERED + 1));
+    assert!(!unanswered.contains(&id_of(0)));
+    assert!(unanswered.contains(&id_of(2)));
+
+    let mut storm = Unanswered::default();
+    for n in 0..UNANSWERED {
+        storm.keep(&id_of(n));
+    }
+    for n in (0..UNANSWERED).rev() {
+        storm.forget(id_of(n).as_slice());
+    }
+    assert!(storm.ids.is_empty() && storm.oldest_first.is_empty());
+
+    let mut compacted = Unanswered::default();
+    compacted.keep(&id_of(0));
+    for n in 1..2 * UNANSWERED {
+        compacted.keep(&id_of(n));
+        compacted.forget(id_of(n).as_slice());
+    }
+    assert_eq!(compacted.ids.len(), 1);
+    assert_eq!(compacted.oldest_first.len(), 2 * UNANSWERED);
+    compacted.keep(&id_of(2 * UNANSWERED));
+    assert_eq!(compacted.ids.len(), 2);
+    assert_eq!(compacted.oldest_first.len(), 2);
+    assert!(compacted.contains(&id_of(0)) && compacted.contains(&id_of(2 * UNANSWERED)));
 }

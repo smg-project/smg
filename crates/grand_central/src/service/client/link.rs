@@ -25,7 +25,7 @@ use crate::{
     engine::{
         framework::admission::put_out::Mark,
         in_process::{overlap::ToldBlockSizes, DigestInForce, Waiter},
-        view::{Phase, WorkerId},
+        view::{fingerprint, Phase, WorkerId},
     },
     service::{
         proto::{
@@ -51,7 +51,7 @@ const LINE: usize = FRAME_QUEUE / 2;
 
 type Queued = (gateway_frame::Frame, Option<Instant>);
 
-const UNANSWERED: usize = 4_096;
+const UNANSWERED: usize = 16_384;
 
 const ID_KEPT: usize = 48;
 
@@ -82,10 +82,26 @@ const TICKET_KEPT: Duration = Duration::from_secs(3 * DISPATCH_TTL.as_secs());
 
 const KEYS_LEFT: usize = 4_096;
 
+const DECIDE_STREAMS: u32 = 4;
+
 const SESSION_ENDED: &str = "the session ended";
 const DECIDE_ENDED: &str = "the decide stream ended";
 
-/// A host's session and decide stream, shared by its requests through clones.
+fn decide_streams(welcome: &Welcome) -> usize {
+    usize::try_from(welcome.max_decide_streams.clamp(1, DECIDE_STREAMS)).unwrap_or(1)
+}
+
+fn lane_of(request_id: &[u8], count: usize) -> usize {
+    let Ok(lanes) = u64::try_from(count) else {
+        return 0;
+    };
+    if lanes == 0 {
+        return 0;
+    }
+    usize::try_from(fingerprint(request_id) % lanes).unwrap_or(0)
+}
+
+/// A host's session and decide streams, shared by its requests through clones.
 #[derive(Clone, Debug)]
 pub struct Link {
     shared: Arc<Shared>,
@@ -161,8 +177,7 @@ impl Link {
         let (mut stub, floor, offered) =
             dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
-        let (request, requests) = mpsc::unbounded_channel();
-        let (seat, floor) = shared.seat(stub.clone(), floor, report, request);
+        let (seat, floor) = shared.seat(stub.clone(), floor, report);
         let session = seat.session();
         let first = shared.hello(gateway_id, floor, offered);
         let frames = shared.session_frames(session, first, reports);
@@ -172,9 +187,15 @@ impl Link {
                 .inspect_err(|why| shared.refused(why))?;
         // Kept now: a decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways, &welcome.hashing);
-        let requests = shared.decide_requests(session, requests);
-        let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
-        match shared.start(session, welcome, term, controller, decisions) {
+        let count = decide_streams(&welcome);
+        let mut decides = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (request, queued) = mpsc::unbounded_channel();
+            let requests = shared.decide_requests(session, queued);
+            let stream = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
+            decides.push((request, stream));
+        }
+        match shared.start(session, welcome, term, controller, decides) {
             Some(_) => Ok(()),
             None => Err(shared.unstarted(session)),
         }
@@ -191,7 +212,7 @@ impl Link {
         later && self.shared.reads_demands()
     }
 
-    /// Whether a session and its decide stream are open.
+    /// Whether a session and its decide streams are open.
     pub fn stands(&self) -> bool {
         self.shared.stands()
     }
@@ -578,7 +599,7 @@ impl State {
     }
 
     fn has_room(&mut self) {
-        let mut room = self.open.as_ref().map_or(0, |open| open.credit);
+        let mut room = self.open.as_ref().map_or(0, Open::total_credit);
         while room > 0 {
             let Some(id) = self.roomless.pop_first() else {
                 return;
@@ -602,10 +623,6 @@ impl State {
             self.unfiled_until = self.unfiled_until.max(oldest);
         }
         self.unfiled.push_back((id, until));
-    }
-
-    fn is_current(&self, session: u64) -> bool {
-        self.session == session && (self.open.is_some() || self.seated.is_some())
     }
 
     /// Takes the open session's queues and waiters for the caller to drop outside the lock.
@@ -775,18 +792,39 @@ impl State {
 }
 
 #[derive(Debug)]
+struct DecideLane {
+    // Every queued request has spent credit, so the queue needs no bound of its own.
+    requests: mpsc::UnboundedSender<DecideRequest>,
+    credit: u32,
+}
+
+#[derive(Debug)]
 struct Open {
     stub: Stub,
     reports: mpsc::Sender<Queued>,
     // `None` until the stream is made and after it is dropped; declared after `reports` so dropping
     // an `Open` closes the queue first, waking the stream to end.
     unread: Option<mpsc::Receiver<Queued>>,
-    // Every queued request has spent credit, so the queue needs no bound of its own.
-    requests: mpsc::UnboundedSender<DecideRequest>,
-    credit: u32,
+    lanes: Vec<DecideLane>,
     pending: FxHashMap<Id, Waiting>,
-    // Dropped with the queues to wake both stream readers.
+    // Dropped with the queues to wake all stream readers.
     _stop: watch::Sender<()>,
+}
+
+impl Open {
+    fn total_credit(&self) -> u32 {
+        self.lanes
+            .iter()
+            .fold(0u32, |sum, lane| sum.saturating_add(lane.credit))
+    }
+
+    fn pick_lane(&self, request_id: &[u8]) -> Option<usize> {
+        let count = self.lanes.len();
+        let home = lane_of(request_id, count);
+        (0..count)
+            .map(|offset| (home + offset) % count)
+            .find(|&idx| self.lanes[idx].credit > 0)
+    }
 }
 
 #[derive(Debug)]

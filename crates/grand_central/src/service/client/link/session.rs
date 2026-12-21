@@ -6,7 +6,7 @@ use std::{
     ops::Deref,
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
     },
     task::{ready, Context, Poll},
@@ -28,8 +28,8 @@ use tracing::warn;
 
 use super::{
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Open, Queued, State, Waiting, DECIDE_ENDED, ENTRY_MAX,
-    LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
+    states_demand, DecideLane, DecisionUnavailable, Open, Queued, State, Waiting, DECIDE_ENDED,
+    ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
     engine::{
@@ -62,6 +62,7 @@ use crate::{
 #[derive(Debug)]
 pub(super) struct Shared {
     state: Mutex<State>,
+    current_session: AtomicU64,
     dialing: AsyncMutex<()>,
     spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
     // The count of gateways a frame of the controller stated last (`ControllerFrame.gateways`):
@@ -221,6 +222,7 @@ impl Shared {
                 gone: VecDeque::new(),
                 roomless: BTreeSet::new(),
             }),
+            current_session: AtomicU64::new(0),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
             gateways: watch::Sender::new(0),
@@ -315,12 +317,26 @@ impl Shared {
         self.keys.lock().rows(listed);
     }
 
+    #[inline]
+    fn sync_current(&self, state: &State) {
+        let current = if state.open.is_some() || state.seated.is_some() {
+            state.session
+        } else {
+            0
+        };
+        self.current_session.store(current, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn is_current_session(&self, session: u64) -> bool {
+        session != 0 && self.current_session.load(Ordering::Acquire) == session
+    }
+
     pub(super) fn seat(
         &self,
         stub: Stub,
         floor: u64,
         reports: mpsc::Sender<Queued>,
-        requests: mpsc::UnboundedSender<DecideRequest>,
     ) -> (SessionPlace<'_>, u64) {
         let (stop, stopped) = watch::channel(());
         let mut state = self.state.lock();
@@ -336,11 +352,11 @@ impl Shared {
             stub,
             reports,
             unread: None,
-            requests,
-            credit: 0,
+            lanes: Vec::new(),
             pending: FxHashMap::default(),
             _stop: stop,
         });
+        self.sync_current(&state);
         let (session, floor) = (state.session, state.floor);
         drop(state);
         drop(before);
@@ -358,6 +374,7 @@ impl Shared {
         } else {
             None
         };
+        self.sync_current(&state);
         drop(state);
         drop(seated);
     }
@@ -386,7 +403,7 @@ impl Shared {
     ) -> impl Stream<Item = DecideRequest> + use<> {
         let shared = Arc::downgrade(self);
         UnboundedReceiverStream::new(queued).map_while(move |request| {
-            let current = shared.upgrade()?.state.lock().is_current(session);
+            let current = shared.upgrade()?.is_current_session(session);
             current.then_some(request)
         })
     }
@@ -427,8 +444,12 @@ impl Shared {
         welcome: Welcome,
         term: u64,
         controller: impl Stream<Item = Result<ControllerFrame, Status>> + Send + 'static,
-        decisions: impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
-    ) -> Option<[JoinHandle<()>; 2]> {
+        decides: Vec<(
+            mpsc::UnboundedSender<DecideRequest>,
+            impl Stream<Item = Result<DecideAnswer, Status>> + Send + 'static,
+        )>,
+    ) -> Option<Vec<JoinHandle<()>>> {
+        let (senders, decisions): (Vec<_>, Vec<_>) = decides.into_iter().unzip();
         let (stopped, line, welcome) = {
             let mut state = self.state.lock();
             if state.session != session {
@@ -450,10 +471,16 @@ impl Shared {
                 }
                 state.left(lease);
             }
-            if term >= state.floor {
+            let credit = if term >= state.floor {
                 state.floor = term;
-                open.credit = welcome.decide_window;
-            }
+                welcome.decide_window
+            } else {
+                0
+            };
+            open.lanes = senders
+                .into_iter()
+                .map(|requests| DecideLane { requests, credit })
+                .collect();
             let welcome = Arc::new(welcome);
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);
@@ -464,24 +491,26 @@ impl Shared {
         };
         // The line's buffer is freed outside the lock.
         drop(line);
-        Some([
-            self.reader(
+        let mut readers = Vec::with_capacity(1 + decisions.len());
+        readers.push(self.reader(
+            session,
+            stopped.clone(),
+            controller,
+            Self::read_session,
+            SESSION_ENDED,
+            Some(welcome),
+        ));
+        for (lane, stream) in decisions.into_iter().enumerate() {
+            readers.push(self.reader(
                 session,
                 stopped.clone(),
-                controller,
-                Self::read_session,
-                SESSION_ENDED,
-                Some(welcome),
-            ),
-            self.reader(
-                session,
-                stopped,
-                decisions,
-                Self::read_decide,
+                stream,
+                move |shared, session, frame| shared.read_decide(session, lane, frame),
                 DECIDE_ENDED,
                 None,
-            ),
-        ])
+            ));
+        }
+        Some(readers)
     }
 
     pub(super) fn welcome(&self) -> Arc<Welcome> {
@@ -537,12 +566,13 @@ impl Shared {
     }
 
     /// The end that takes the queues writes why: a later end finds none, and its cause is dropped.
-    pub(super) fn end(mut state: MutexGuard<'_, State>, session: u64, why: Error) {
+    pub(super) fn end(&self, mut state: MutexGuard<'_, State>, session: u64, why: Error) {
         let open = if state.session == session {
             state.close(why)
         } else {
             None
         };
+        self.sync_current(&state);
         drop(state);
         drop(open);
     }
@@ -708,6 +738,7 @@ impl Shared {
             return Ok(());
         }
         let gone = (state.close(Error::FrameQueueFull), state.seated.take());
+        self.sync_current(&state);
         drop(state);
         drop(gone);
         Ok(())
@@ -746,16 +777,18 @@ impl Shared {
         };
         if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send((frame, None)) {
             let full = state.close(Error::FrameQueueFull);
+            self.sync_current(&state);
             drop(state);
             drop(full);
         }
     }
 
     pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
-        Self::report_locked(self.state.lock(), frame, single);
+        self.report_locked(self.state.lock(), frame, single);
     }
 
     fn report_locked(
+        &self,
         mut state: MutexGuard<'_, State>,
         mut frame: gateway_frame::Frame,
         single: bool,
@@ -796,6 +829,7 @@ impl Shared {
             Ok(()) => state.left(lease),
             Err(mpsc::error::TrySendError::Full((frame, _))) => {
                 let full = state.close(Error::FrameQueueFull);
+                self.sync_current(&state);
                 state.wait(frame, single);
                 drop(state);
                 drop(full);
@@ -879,9 +913,9 @@ impl Shared {
         if open.pending.contains_key(request.request_id.as_slice()) {
             return Err(DecisionUnavailable::InFlight);
         }
-        if open.credit == 0 {
+        let Some(lane) = open.pick_lane(request.request_id.as_slice()) else {
             return Err(DecisionUnavailable::NoCredit);
-        }
+        };
         let id = Id::of(request.request_id.as_slice());
         let again = state.unanswered.contains(&id);
         if again && !request.again {
@@ -891,7 +925,7 @@ impl Shared {
             cut += fit(&mut request).map_err(DecisionUnavailable::Unsent)?;
         }
         let back = request.decode_of.filter(|_| request.again);
-        if open.requests.send(request).is_err() {
+        if open.lanes[lane].requests.send(request).is_err() {
             return Err(DecisionUnavailable::Ended);
         }
         if again {
@@ -900,7 +934,7 @@ impl Shared {
         if let Some(decode) = back.and_then(|lease| state.decodes.get_mut(&lease)) {
             decode.taken_back();
         }
-        open.credit -= 1;
+        open.lanes[lane].credit -= 1;
         // A reader takes this same lock before it can deliver an answer.
         let (sender, answer) = oneshot::channel();
         open.pending.insert(
@@ -917,19 +951,20 @@ impl Shared {
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "a dropped link wakes both readers, and the one that waits on holds no link"
+        reason = "a dropped link wakes all readers, and the one that waits on holds no link"
     )]
-    fn reader<T>(
+    fn reader<T, F>(
         self: &Arc<Self>,
         session: u64,
         mut stopped: watch::Receiver<()>,
         frames: impl Stream<Item = Result<T, Status>> + Send + 'static,
-        read: fn(&Self, u64, T),
+        read: F,
         clean_end: &'static str,
         welcome: Option<Arc<Welcome>>,
     ) -> JoinHandle<()>
     where
         T: Send + 'static,
+        F: Fn(&Self, u64, T) + Send + 'static,
     {
         let shared = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -954,7 +989,7 @@ impl Shared {
                         Some(Err(status)) => status,
                         None => Status::ok(clean_end),
                     };
-                    Self::end(shared.state.lock(), session, status.into());
+                    shared.end(shared.state.lock(), session, status.into());
                     break;
                 }
             }
@@ -987,7 +1022,7 @@ impl Shared {
         }
         let (term, floor) = (frame.term, state.floor);
         if state.observe(term).is_none() {
-            Self::end(state, session, Error::BelowFloor { term, floor });
+            self.end(state, session, Error::BelowFloor { term, floor });
             return;
         }
         // A controller tells a moved count in any frame; a build that knows no count states none,
@@ -995,7 +1030,7 @@ impl Shared {
         self.count(frame.gateways);
         match frame.frame {
             Some(controller_frame::Frame::NotLeader(not_leader)) => {
-                Self::end(state, session, Error::NotLeader(not_leader.leader_address));
+                self.end(state, session, Error::NotLeader(not_leader.leader_address));
             }
             Some(controller_frame::Frame::Spec(push)) => {
                 let before = self.spec.send_replace(Some((session, Arc::new(push))));
@@ -1015,7 +1050,7 @@ impl Shared {
                 let now = Instant::now();
                 if !turns.tickets.into_iter().all(|id| state.turn(id, now)) {
                     state.turned.clear();
-                    Self::end(state, session, Error::FrameQueueFull);
+                    self.end(state, session, Error::FrameQueueFull);
                 }
             }
             Some(controller_frame::Frame::Preempt(named)) => {
@@ -1033,19 +1068,21 @@ impl Shared {
         self.state.lock().waits(lease)
     }
 
-    pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {
+    pub(super) fn read_decide(&self, session: u64, lane: usize, frame: DecideAnswer) {
         let mut state = self.state.lock();
         if state.session != session {
             return;
         }
         let (term, floor) = (frame.term, state.floor);
         let Some(open) = state.observe(term) else {
-            Self::end(state, session, Error::BelowFloor { term, floor });
+            self.end(state, session, Error::BelowFloor { term, floor });
             return;
         };
         let answer = match frame.answer {
             Some(decide_answer::Answer::Credit(credit)) => {
-                open.credit = open.credit.saturating_add(credit.window);
+                if let Some(stream) = open.lanes.get_mut(lane) {
+                    stream.credit = stream.credit.saturating_add(credit.window);
+                }
                 state.has_room();
                 return;
             }
@@ -1056,12 +1093,12 @@ impl Shared {
                 Answer::Busy(busy)
             }
             Some(decide_answer::Answer::Busy(_)) => {
-                Self::end(state, session, Error::NotLeader(String::new()));
+                self.end(state, session, Error::NotLeader(String::new()));
                 return;
             }
             None => {
                 let nothing = "an answer of the decide stream carries nothing";
-                Self::end(state, session, Error::NoDecision(nothing.to_owned()));
+                self.end(state, session, Error::NoDecision(nothing.to_owned()));
                 return;
             }
         };
@@ -1145,7 +1182,11 @@ impl Shared {
     pub(super) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
         state.files(id, waiter);
-        if state.open.as_ref().is_some_and(|open| open.credit > 0) {
+        if state
+            .open
+            .as_ref()
+            .is_some_and(|open| open.total_credit() > 0)
+        {
             state.roomless.remove(&id);
             waiter.turned();
         } else {
@@ -1176,7 +1217,7 @@ impl Shared {
         state.gone.push_front(id);
         state.gone.truncate(TURNS);
         if let Some(frame) = frame {
-            Self::report_locked(state, frame, false);
+            self.report_locked(state, frame, false);
         } else {
             drop(state);
         }
