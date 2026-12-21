@@ -51,7 +51,7 @@ fn a_pick_states_its_workers_entry_of_the_rows_its_host_named() {
             warming: &[],
             thin: false,
             mean_in_flight: None,
-            drawn_idle_peer: false,
+            drawn_count: 0,
             tree: None,
             cap: Cap::Unsaid,
         }),

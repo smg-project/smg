@@ -510,12 +510,26 @@ impl LoadSnapshot {
     /// number and its decode position in [`Self::decode_pages`].
     #[inline]
     pub fn scored_for(&self, worker: &dyn Worker) -> Option<(LoadSample<'_>, Option<NonZeroU32>)> {
+        self.scored_with_local_for(worker)
+            .map(|(sample, slot, _)| (sample, slot))
+    }
+
+    /// [`Self::scored_for`] with the worker's reconciled local in-flight baseline.
+    #[inline]
+    pub fn scored_with_local_for(
+        &self,
+        worker: &dyn Worker,
+    ) -> Option<(LoadSample<'_>, Option<NonZeroU32>, Option<usize>)> {
         let entry = self
             .entries
             .get(worker.url())
             .filter(|entry| entry.matches_worker(worker))?;
         let scored = entry.sample.as_ref().filter(|s| s.scored())?;
-        Some((entry.update().sample()?, scored.decode_slot))
+        Some((
+            entry.update().sample()?,
+            scored.decode_slot,
+            scored.local_at_sample,
+        ))
     }
 
     /// [`Self::report_for`] with the report's publication number and whether
@@ -1215,24 +1229,18 @@ fn reconcile_local_at_sample(
     load: &WorkerLoadResponse,
     sampled_at: Instant,
 ) -> Option<usize> {
-    let mut busy_window: Option<(Instant, Instant)> = None;
-    let mut all_busy_zero = true;
     if load.ranks_are_dp_ranks() {
+        let mut bound: Option<usize> = None;
         for row in load.loads.iter().filter(|r| row_is_busy(r)) {
             let at = row.sampled_at.unwrap_or(sampled_at);
-            busy_window = Some(match busy_window {
-                Some((lo, hi)) => (lo.min(at), hi.max(at)),
-                None => (at, at),
-            });
-            if all_busy_zero && worker.load_at_window(at, at) != Some(0) {
-                all_busy_zero = false;
-            }
+            let local = worker.load_at_window(at, at)?;
+            bound = Some(bound.map_or(local, |hi| hi.max(local)));
+        }
+        if bound.is_some() {
+            return bound;
         }
     }
-    let (start, end) = busy_window.unwrap_or((sampled_at, sampled_at));
-    worker
-        .load_at_window(start, end)
-        .or_else(|| (busy_window.is_some() && all_busy_zero).then_some(0))
+    worker.load_at_window(sampled_at, sampled_at)
 }
 
 fn resolve_local_at_sample(
@@ -2459,8 +2467,8 @@ mod tests {
                 &w2,
                 dp_report(Some(t2_a), &[(0, 5, Some(t2_a)), (1, 10, Some(t2_b))])
             ),
-            Some(None),
-            "merged busy ranks spanning load change yield unknown baseline"
+            Some(Some(10)),
+            "merged busy ranks spanning load change keep conservative upper bound"
         );
 
         let (_r3, s3, w3) = setup_timeline_worker("http://w3:8080");
@@ -2577,5 +2585,93 @@ mod tests {
         let synthetic = LoadSnapshot::from_loads_for_test(vec![]);
         assert!(synthetic.changed().is_none());
         assert!(synthetic.changed_since(c1).is_none());
+    }
+
+    #[test]
+    fn scored_with_local_for_returns_baseline_for_live_and_kept_samples() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w-local:8080")
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        worker.enable_load_timeline();
+        for _ in 0..3 {
+            worker.increment_load();
+        }
+        registry.register(Arc::clone(&worker)).unwrap();
+        let state = LoadState::new(Arc::clone(&registry));
+        let busy = LoadOutcome::report(Arc::new(one_rank_load(0, 0.2, 100.0)));
+        state.publish(vec![(Arc::clone(&worker), busy)]);
+        let live = state.snapshot();
+        assert_eq!(
+            live.scored_with_local_for(worker.as_ref())
+                .map(|(_, _, b)| b),
+            Some(Some(3))
+        );
+
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let kept = state.snapshot();
+        assert_eq!(
+            kept.scored_with_local_for(worker.as_ref())
+                .map(|(_, _, b)| b),
+            Some(Some(3))
+        );
+    }
+
+    #[test]
+    fn intra_window_local_movement_preserves_conservative_upper_bound() {
+        let (_r1, s1, w1) = setup_timeline_worker("http://w-rise:8080");
+        let t0 = tick();
+        let _ = tick();
+        w1.increment_load();
+        let t1 = tick();
+        assert_eq!(
+            publish_baseline(
+                &s1,
+                &w1,
+                dp_report(Some(t0), &[(0, 5, Some(t0)), (1, 5, Some(t1))])
+            ),
+            Some(Some(1)),
+            "0->1 movement between busy rank samples must keep conservative upper bound 1"
+        );
+
+        let (_r2, s2, w2) = setup_timeline_worker("http://w-drop:8080");
+        adjust_load(&w2, 10);
+        let td0 = tick();
+        let _ = tick();
+        adjust_load(&w2, -9);
+        let td1 = tick();
+        assert_eq!(
+            publish_baseline(
+                &s2,
+                &w2,
+                dp_report(Some(td0), &[(0, 10, Some(td0)), (1, 1, Some(td1))])
+            ),
+            Some(Some(10)),
+            "10->1 drop between busy rank samples must keep conservative upper bound 10"
+        );
+
+        let before_timeline = td0
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap_or(td0);
+        if w2
+            .load_at_window(before_timeline, before_timeline)
+            .is_none()
+        {
+            assert_eq!(
+                publish_baseline(
+                    &s2,
+                    &w2,
+                    dp_report(
+                        Some(before_timeline),
+                        &[(0, 5, Some(before_timeline)), (1, 5, Some(td1))]
+                    )
+                ),
+                Some(None),
+                "busy rank outside retained timeline must still yield None"
+            );
+        }
     }
 }

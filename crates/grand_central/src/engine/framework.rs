@@ -32,6 +32,7 @@ use crate::{
         explain::shadow::SHADOW_FLOOR,
         id_set::{needs_index, Exclusions, IdSets, NOT_TRIED_INDEX_MIN_KEPT},
         masks::AscendingMask,
+        prefix_pass::reserve_prefix_margins,
         sticky_sessions::{self, Claim, SessionPins, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, Phase, PoolFacts, RequestFacts,
@@ -1642,7 +1643,7 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> (f32, bool) {
+    ) -> (f32, u16) {
         join_named(facts, named, candidates, keep, &mut self.kept)
     }
 
@@ -1653,7 +1654,7 @@ impl Buffers {
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
         keep: &mut dyn FnMut(&Candidate) -> bool,
-    ) -> Option<(f32, bool)> {
+    ) -> Option<(f32, u16)> {
         join_or_none(facts, named, candidates, keep, &mut self.kept)
     }
 
@@ -1866,6 +1867,7 @@ impl Buffers {
         room(&mut self.scores, rows);
         room(&mut self.stage, stage_rows);
         room(&mut self.before_soft, rows);
+        reserve_prefix_margins(rows);
         self.room = rows;
     }
 }
@@ -3954,19 +3956,20 @@ fn drawn_spill_load(
     candidates: &[Candidate],
     kept: &[u32],
     has_holders: bool,
-) -> (f32, bool) {
+) -> (f32, u16) {
     if !has_holders {
-        return (mean_in_flight(facts, candidates, kept), false);
+        return (mean_in_flight(facts, candidates, kept), 0);
     }
-    let mut sum = 0u64;
-    let mut idle = false;
+    let (mut sum, mut any) = (0u64, false);
     for &i in kept {
         let row = &candidates[i as usize];
         let local = facts.in_flight(row);
         sum += u64::from(local);
-        idle |= !idle && local == 0 && row.load.as_ref().is_some_and(|load| load.queue_idle());
+        any |= !any && row.load.as_ref().is_some_and(|load| load.queue_complete());
     }
-    (sum as f32 / kept.len().max(1) as f32, idle)
+    let d = kept.len().min(u16::MAX as usize - 1) as u16;
+    let drawn = if any { d } else { u16::MAX };
+    (sum as f32 / kept.len().max(1) as f32, drawn)
 }
 
 fn join_named(
@@ -3975,7 +3978,7 @@ fn join_named(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> (f32, bool) {
+) -> (f32, u16) {
     let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
@@ -3992,7 +3995,7 @@ fn join_or_none(
     candidates: &[Candidate],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
-) -> Option<(f32, bool)> {
+) -> Option<(f32, u16)> {
     let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let drawn = kept.len();
     for holder in named.holders {
@@ -4067,7 +4070,7 @@ fn order_joined<const AGAIN: bool>(
     buf: &mut Buffers,
     out: &mut Targets,
 ) {
-    let (mean, drawn_idle_peer) = if AGAIN {
+    let (mean, drawn_count) = if AGAIN {
         let Some(loads) = buf.join_or_none(after, &named, candidates, keep) else {
             return;
         };
@@ -4078,7 +4081,7 @@ fn order_joined<const AGAIN: bool>(
     let joined = RequestFacts {
         named: Some(AffinityRows {
             mean_in_flight: Some(mean),
-            drawn_idle_peer,
+            drawn_count,
             ..named
         }),
         ..*after

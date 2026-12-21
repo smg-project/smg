@@ -35,7 +35,7 @@ fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
     let scorer = scorer_of(
         &stage,
         Gates::of(None, None, None),
-        false,
+        None,
         &spec.view.boundaries,
         from,
         || panic!("no term reads sends"),
@@ -104,7 +104,7 @@ fn built_in_stages_read_reports_at_any_age() {
     let scorer = scorer_of(
         &stage,
         Gates::of(None, None, None),
-        false,
+        None,
         &spec.view.boundaries,
         from,
         || panic!("resident-work reads no sends"),
@@ -153,7 +153,7 @@ fn a_prefix_ring_is_made_under_the_boundaries_it_is_handed() {
     let scorer = scorer_of(
         &stage,
         Gates::of(None, None, None),
-        false,
+        None,
         &[256, 1_024, 4_096],
         from,
         || panic!("the ring reads no sends"),

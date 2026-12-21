@@ -18,7 +18,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
         WitMirror {
             record: "load",
             crate_record: load_row_record(),
-            host_only: &["resident_counted", "queue_complete"],
+            host_only: &["resident_counted", "queue_state"],
             before: &[],
             beside: &[],
         },
@@ -31,6 +31,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "engine",
                 "decode_slot",
                 "load_publication",
+                "load_local_at_sample",
             ],
             before: &[],
             beside: affinity_record(),

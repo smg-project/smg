@@ -11,7 +11,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     mem,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     ptr,
     rc::Rc,
     sync::{
@@ -485,7 +485,7 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
+    let Some((sample, slot, local_at_sample)) = loads.scored_with_local_for(worker.as_ref()) else {
         return false;
     };
     if row.role == Role::Decode {
@@ -495,6 +495,8 @@ fn report_into(
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     row.load_publication = sample.publication;
+    row.load_local_at_sample =
+        local_at_sample.and_then(|n| NonZeroU32::new(n.min(u32::MAX as usize - 1) as u32 + 1));
     true
 }
 

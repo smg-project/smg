@@ -130,6 +130,10 @@ A holder stops being preferred where its requests in flight pass both spill boun
 At a mean of 16 requests in flight both bounds are 24: 1.5 times 16, and 16 plus a margin of 8.
 Load then decides where the request goes.
 
+In the `cache_aware` scorer sequence, a holder with a complete load report also spills on reported concurrency and waiting queues.
+Effective requests include running, queued, and local growth since the sample, discounting waits covered by the held prefix outside decode.
+It spills when effective requests pass both bounds over reporting peers, or when queued tokens lead the minimum backlog past both the held prefix and `least-load`'s `mean_prefill_tokens`.
+
 `spill.uncached_credit` changes no spill bound: it changes what a sent request adds to [the count of sent tokens](route-by-load.md#requests-sent-since-the-last-report).
 The part that it counts is never less than `least-load`'s `mean_prefill_tokens`, 1024 by default, nor more than the whole prompt.
 So a prompt of 5,000 tokens with 4,500 of them matched counts as 1,024 tokens, not 500.
@@ -165,10 +169,14 @@ A worker is warming while it is young or its cache is thin, and the settings say
 | `blocks` | 1024 | The index growth that ends a worker's youth, in blocks, and the median index size from which the thin-cache rule applies. |
 | `thin_ratio` | 0.5 | A cache is thin while its index is empty or under this share of the median index size; 0 turns the thin-cache rule off. |
 | `share` | 0.25 | The share of the misses a warming worker can take (below) that go to it: one in four at 0.25. |
-| `divert_every` | 8 | At most one hit in this many goes to a thin worker; 0 turns this off. |
+| `divert_every` | 8 | At most one hit in this many diverts to a thin worker (deep hits also check the load gate below); 0 turns this off. |
 | `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
 
-A warming worker gets a miss only while no eligible peer has fewer requests in flight.
+A warming worker gets a miss only while no eligible peer has fewer local requests in flight.
+Where it reports load, no peer with a complete report may have fewer effective requests (`max(local, running + queued + local_growth)`).
+A deep hit diverts to a non-holder thin worker only when it is lighter than the holders.
+That requires fewer local and no more effective requests than the holders' lowest, or a local tie with a complete report below every complete holder.
+
 While the model's index of cache events is empty, nobody warms: not a single request, and not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode).
 A request of text, or one that states no prompt, warms nobody either.
 

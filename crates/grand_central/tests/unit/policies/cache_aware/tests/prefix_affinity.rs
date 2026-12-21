@@ -83,7 +83,7 @@ fn a_local_spill_does_not_mask_a_holders_backend_queue() {
     let stage = affinity(None).with_backend_queue(true);
     let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0), candidate(2, 40, 0)];
     pool[0].0.load = Some(LoadRow {
-        queue_complete: true,
+        queue_state: QueueState::COMPLETE,
         queued: 1,
         waiting_uncached_tokens: DEFAULT_MEAN_PREFILL_TOKENS + 1,
         ..LoadRow::default()
@@ -91,7 +91,7 @@ fn a_local_spill_does_not_mask_a_holders_backend_queue() {
     assert_eq!(scores(&stage, &facts(16), &pool), vec![1.0, 0.5, 0.0]);
 
     pool[1].0.load = Some(LoadRow {
-        queue_complete: true,
+        queue_state: QueueState::COMPLETE,
         ..LoadRow::default()
     });
     assert_eq!(scores(&stage, &facts(16), &pool), vec![0.0, 0.5, 0.0]);
@@ -902,5 +902,1279 @@ bindings:
     assert!(
         saw_128_draw,
         "expected at least one draw on 128-block depth"
+    );
+}
+
+#[test]
+fn reported_concurrency_and_waiting_queue_spill_loaded_holder() {
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let with_load = |pos, in_flight, blocks, load| {
+        let mut h = candidate(pos, in_flight, blocks);
+        h.0.load = load;
+        h
+    };
+    let req_with = |blocks: usize, phase: Phase| {
+        let hashes = vec![1u64; blocks];
+        (
+            hashes,
+            RequestFacts {
+                prompt_tokens: (blocks * 16) as u32,
+                block_size: 16,
+                phase,
+                seed: 7,
+                ..RequestFacts::default()
+            },
+        )
+    };
+
+    // Parity repro: running=30, queued=10 (reqs-only), abs=2, rel=1.2 spills across all passes.
+    let tight = affinity(Some(SpillParams {
+        abs: Some(2),
+        rel: Some(1.2),
+        ..SpillParams::default()
+    }))
+    .with_backend_queue(true);
+    let pair = [
+        with_load(0, 0, 8, complete(30, 10, 0)),
+        with_load(1, 0, 0, complete(0, 0, 0)),
+    ];
+    assert_eq!(scores(&tight, &facts(16), &pair), vec![0.0, 0.5]);
+
+    let tree_rows = rows(&pair);
+    let tree_holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 0,
+        predicted_blocks: 0,
+    }];
+    let tree_facts = RequestFacts {
+        named: Some(AffinityRows {
+            holders: &tree_holders,
+            tree: Some(TreeMatch {
+                matched: 128,
+                of: 256,
+                counted: false,
+            }),
+            ..AffinityRows::default()
+        }),
+        ..facts(16)
+    };
+    let mut out = [0.0; 2];
+    tight.score(&tree_facts, &tree_rows, &[0, 1], &mut out);
+    assert_eq!(out, [0.0, 0.5], "rank_tree must spill on reported load");
+    let mut partial_tree = tree_rows.clone();
+    partial_tree[0].load = Some(LoadRow {
+        running: 30,
+        queued: 10,
+        queue_state: QueueState::default(),
+        ..LoadRow::default()
+    });
+    partial_tree[1].load = None;
+    tight.score(&tree_facts, &partial_tree, &[0, 1], &mut out);
+    assert_eq!(
+        out,
+        [1.0, 0.5],
+        "undrawn rank_tree with incomplete reports keeps holder"
+    );
+
+    let decayed = PrefixAffinity::<true>::tempered(
+        &PrefixAffinityParams {
+            decay: Some(0.5),
+            spill: Some(SpillParams {
+                abs: Some(2),
+                rel: Some(1.2),
+                ..SpillParams::default()
+            }),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::of(
+            Some(&PrefixAffinityParams {
+                spill: Some(SpillParams {
+                    abs: Some(2),
+                    rel: Some(1.2),
+                    ..SpillParams::default()
+                }),
+                ..PrefixAffinityParams::default()
+            }),
+            None,
+            Some(16),
+        ),
+    )
+    .with_backend_queue(true);
+    assert_eq!(
+        scores(&decayed, &facts(16), &pair),
+        vec![0.0, 0.5],
+        "rank_decayed must spill on reported load"
+    );
+
+    // Multi-replica reported concurrency with no waiting queue spills despite local=1.
+    let stock = affinity(None).with_backend_queue(true);
+    let mut twelve: Vec<Held> = (0..12)
+        .map(|i| with_load(i, 0, 0, complete(0, 0, 0)))
+        .collect();
+    twelve[0] = with_load(0, 1, 16, complete(5, 0, 0));
+    twelve[1] = with_load(1, 0, 0, complete(1, 0, 0));
+    twelve[2] = with_load(2, 0, 0, complete(1, 0, 0));
+    assert_eq!(scores(&stock, &facts(16), &twelve)[0], 0.0);
+
+    // Reqs-only waiting floor: holds at 1 waiting req (1024), spills at 2 (2048).
+    let reqs_only = |waiting| {
+        [
+            with_load(0, 0, 16, complete(1, waiting, 0)),
+            with_load(1, 0, 0, complete(0, 0, 0)),
+            with_load(2, 0, 0, complete(0, 0, 0)),
+            with_load(3, 0, 0, complete(0, 0, 0)),
+        ]
+    };
+    assert_eq!(scores(&stock, &facts(32), &reqs_only(1))[0], 1.0);
+    assert_eq!(scores(&stock, &facts(32), &reqs_only(2))[0], 0.0);
+
+    // Saturation with local > 0 and running peers (no idle peer): queued holder spills.
+    let saturated = [
+        with_load(0, 14, 16, complete(12, 2, 6_000)),
+        with_load(1, 12, 0, complete(12, 0, 0)),
+        with_load(2, 12, 0, complete(12, 0, 0)),
+        with_load(3, 12, 0, complete(12, 0, 0)),
+    ];
+    assert_eq!(
+        scores(&stock, &facts(32), &saturated)[0],
+        0.0,
+        "queued holder must spill with local > 0 and running peers"
+    );
+
+    // Fleet-wide queueing: divergent queue spills, uniform queue keeps affinity.
+    let divergent = [
+        with_load(0, 16, 16, complete(16, 20, 20_000)),
+        with_load(1, 16, 0, complete(16, 5, 5_000)),
+        with_load(2, 16, 0, complete(16, 5, 5_000)),
+        with_load(3, 16, 0, complete(16, 5, 5_000)),
+    ];
+    assert_eq!(scores(&stock, &facts(32), &divergent)[0], 0.0);
+    let uniform = [
+        with_load(0, 16, 16, complete(16, 5, 20_000)),
+        with_load(1, 16, 0, complete(16, 5, 20_000)),
+        with_load(2, 16, 0, complete(16, 5, 20_000)),
+        with_load(3, 16, 0, complete(16, 5, 20_000)),
+    ];
+    assert_eq!(scores(&stock, &facts(32), &uniform)[0], 1.0);
+
+    // Deep 24K prefix resists 5K waiting burst, spills at 32K.
+    let (h24k, mut f24k) = req_with(1_600, Phase::Prefill);
+    f24k.block_hashes = &h24k;
+    let mut agentic: Vec<Held> = (0..12)
+        .map(|i| with_load(i, 0, 0, complete(0, 0, 0)))
+        .collect();
+    agentic[0] = with_load(0, 0, 1_536, complete(1, 5, 5_120));
+    assert_eq!(scores(&stock, &f24k, &agentic)[0], 1.0);
+    agentic[0] = with_load(0, 0, 1_536, complete(1, 3, 32_768));
+    assert_eq!(scores(&stock, &f24k, &agentic)[0], 0.0);
+
+    // Discounted waiting reqs must not inflate reported mean for overloaded running holder.
+    let (h16k, mut f16k) = req_with(1_056, Phase::Prefill);
+    f16k.block_hashes = &h16k;
+    agentic[0] = with_load(0, 0, 1_024, complete(5, 7, 3_584));
+    assert_eq!(scores(&stock, &f16k, &agentic)[0], 0.0);
+
+    // Decode spills on backend queue regardless of deep cached prefix.
+    let (h64k, mut f_dec) = req_with(4_096, Phase::Decode);
+    f_dec.block_hashes = &h64k;
+    let decode_pair = [
+        with_load(0, 0, 4_096, complete(4, 2, 0)),
+        with_load(1, 0, 0, complete(4, 0, 0)),
+    ];
+    assert_eq!(scores(&stock, &f_dec, &decode_pair), vec![0.0, 0.5]);
+
+    // Peer hiding 4 in-transit local requests (4096 tok) blocks spill of 2048-tok holder.
+    let in_transit = [
+        with_load(0, 0, 32, complete(1, 1, 2_048)),
+        with_load(1, 4, 0, complete(0, 0, 0)),
+    ];
+    assert_eq!(scores(&stock, &facts(32), &in_transit)[0], 1.0);
+
+    // Deep-prefix waiting protection keeps holder at price=0, so margin_held stays false;
+    // reported concurrency held only by prefix_margin_tokens sets margin_held true.
+    let priced_stage = affinity(Some(SpillParams {
+        prefix_margin_tokens: Some(4_096),
+        ..SpillParams::default()
+    }))
+    .with_backend_queue(true);
+    agentic[0] = with_load(0, 0, 1_536, complete(1, 5, 5_120));
+    let col_ag = column(&agentic);
+    let rows_ag = rows(&agentic);
+    let f24k_col = RequestFacts {
+        affinity: &col_ag,
+        ..f24k
+    };
+    let mut out_ag = vec![0.0; rows_ag.len()];
+    priced_stage.score(&f24k_col, &rows_ag, &kept(12), &mut out_ag);
+    assert_eq!(out_ag[0], 1.0);
+    assert!(
+        !priced_stage.said(&f24k_col, &rows_ag, 0).margin_held,
+        "deep-prefix waiting protection must not count as margin_held"
+    );
+    agentic[0] = with_load(0, 0, 1_536, complete(6, 0, 0));
+    let rows_ag2 = rows(&agentic);
+    priced_stage.score(&f24k_col, &rows_ag2, &kept(12), &mut out_ag);
+    assert_eq!(out_ag[0], 1.0);
+    assert!(
+        priced_stage.said(&f24k_col, &rows_ag2, 0).margin_held,
+        "reported concurrency kept only by prefix_margin_tokens must set margin_held"
+    );
+}
+
+#[test]
+fn sampled_cache_aware_spills_loaded_holder_and_keeps_unsampled_mean() {
+    use crate::engine::Role;
+
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let engine = PolicySpec::preset("cache_aware")
+        .expect("cache_aware preset")
+        .validate()
+        .expect("cache_aware validates");
+    let mut scratch = Scratch::new();
+
+    // 40-worker sampled pool: holder 0 has running=30, queued=10 (reqs-only); must spill.
+    let mut cands: Vec<Candidate> = (0..40)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(u64::from(i) + 1), Role::Prefill);
+            c.load = complete(0, 0, 0);
+            c
+        })
+        .collect();
+    cands[0].load = complete(30, 10, 0);
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 32,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 32];
+    for seed in 0..8u64 {
+        let req = RequestFacts {
+            model: "m",
+            phase: Phase::Prefill,
+            block_hashes: &hashes,
+            prompt_tokens: 512,
+            block_size: 16,
+            seed,
+            named: Some(AffinityRows {
+                holders: &holders,
+                ..AffinityRows::default()
+            }),
+            ..RequestFacts::default()
+        };
+        let picked = engine
+            .decide(
+                &req,
+                &PoolFacts {
+                    pool_size: 40,
+                    generation: 1,
+                    reported: true,
+                    ..PoolFacts::default()
+                },
+                &cands,
+                &Constraints::default(),
+                &mut scratch,
+            )
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("a target")
+            .position;
+        assert_ne!(picked, 0, "seed {seed}: sampled pool must spill holder 0");
+    }
+
+    // Unsampled holder with discounted waiting reqs must not lower peers' sampled mean.
+    for c in &mut cands {
+        c.load = complete(6, 0, 0);
+    }
+    cands[39].load = complete(6, 96, 12_288);
+    let mut draw = Draw::new(3);
+    let mut sampled = Vec::with_capacity(16);
+    while sampled.len() < 16 {
+        let row = draw.below(40) as u32;
+        if !sampled.contains(&row) {
+            sampled.push(row);
+        }
+    }
+    assert!(
+        !sampled.contains(&39),
+        "seed 3 precondition: holder 39 must lie outside the 16-row draw ({sampled:?})"
+    );
+    let deep_holder = [AffinityHolder {
+        row: 39,
+        overlap_blocks: 1_024,
+        predicted_blocks: 0,
+    }];
+    let deep_hashes = vec![1u64; 1_024];
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &deep_hashes,
+        prompt_tokens: 16_384,
+        block_size: 16,
+        seed: 3,
+        named: Some(AffinityRows {
+            holders: &deep_holder,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &PoolFacts {
+                pool_size: 40,
+                generation: 1,
+                reported: true,
+                ..PoolFacts::default()
+            },
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 39,
+        "unsampled deep holder with 6 running must keep affinity when peers average 6"
+    );
+}
+
+#[test]
+fn missing_peer_report_does_not_flip_local_pressure_veto() {
+    let complete = |running| {
+        Some(LoadRow {
+            running,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let with_load = |pos, in_flight, blocks, load| {
+        let mut h = candidate(pos, in_flight, blocks);
+        h.0.load = load;
+        h
+    };
+    let stock = affinity(None).with_backend_queue(true);
+    let all_reported = [
+        with_load(0, 8, 16, complete(8)),
+        with_load(1, 0, 0, complete(8)),
+        with_load(2, 0, 0, complete(8)),
+    ];
+    let missing_peer = [
+        with_load(0, 8, 16, complete(8)),
+        with_load(1, 0, 0, complete(8)),
+        with_load(2, 0, 0, None),
+    ];
+    let a = scores(&stock, &facts(32), &all_reported);
+    let b = scores(&stock, &facts(32), &missing_peer);
+    assert_eq!(a, b, "dropping a peer report must not add a local veto");
+    assert_eq!(a, vec![0.0, 0.5, 0.5]);
+}
+
+#[test]
+fn waiting_discount_subtracts_integer_sum_before_dividing() {
+    let complete = |running, queued| {
+        Some(LoadRow {
+            running,
+            queued,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let with_load = |pos, blocks, load| {
+        let mut h = candidate(pos, 0, blocks);
+        h.0.load = load;
+        h
+    };
+    let hashes = vec![1u64; 1_024];
+    let f16k = RequestFacts {
+        block_hashes: &hashes,
+        prompt_tokens: 16_384,
+        block_size: 16,
+        phase: Phase::Prefill,
+        ..RequestFacts::default()
+    };
+    let pool = [
+        with_load(0, 1_024, complete(8, 13)),
+        with_load(1, 0, complete(2, 0)),
+        with_load(2, 0, complete(2, 0)),
+    ];
+    let stock = affinity(None).with_backend_queue(true);
+    assert_eq!(
+        scores(&stock, &f16k, &pool),
+        vec![1.0, 0.5, 0.5],
+        "exact discounted mean 12/3=4.0 must keep holder at boundary 8"
+    );
+}
+
+#[test]
+fn post_sample_dispatches_count_in_spill_and_backlog() {
+    use std::num::NonZeroU32;
+
+    use crate::{
+        engine::{Role, Target},
+        tracking::{Lease, Side},
+    };
+
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let baseline = |n: u32| NonZeroU32::new(n + 1);
+    let engine = PolicySpec::preset("cache_aware")
+        .expect("cache_aware preset")
+        .validate()
+        .expect("cache_aware validates");
+    let mut scratch = Scratch::new();
+
+    let mut cands: Vec<Candidate> = (0..12)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(u64::from(i) + 1), Role::Single);
+            c.in_flight = 10;
+            c.load = complete(10, 0, 0);
+            c.load_local_at_sample = baseline(10);
+            c
+        })
+        .collect();
+    cands[0].in_flight = 8;
+    cands[0].load_local_at_sample = baseline(0);
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 32,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 32];
+    let decide = |cands: &[Candidate], engine: &Engine, scratch: &mut Scratch| {
+        let req = RequestFacts {
+            model: "m",
+            phase: Phase::Single,
+            block_hashes: &hashes,
+            prompt_tokens: 512,
+            block_size: 16,
+            now_micros: 3_000,
+            named: Some(AffinityRows {
+                holders: &holders,
+                ..AffinityRows::default()
+            }),
+            ..RequestFacts::default()
+        };
+        engine
+            .decide(
+                &req,
+                &PoolFacts {
+                    pool_size: cands.len() as u32,
+                    generation: 1,
+                    reported: true,
+                    ..PoolFacts::default()
+                },
+                cands,
+                &Constraints::default(),
+                scratch,
+            )
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("a target")
+            .position
+    };
+    assert_ne!(
+        decide(&cands, &engine, &mut scratch),
+        0,
+        "local growth since sample must raise holder count from 10 to 18 and spill"
+    );
+
+    cands[0].load_local_at_sample = baseline(8);
+    let target0 = Target {
+        id: cands[0].id,
+        position: 0,
+        dp_rank: 0,
+        pair: None,
+    };
+    for _ in 0..8 {
+        let lease = Lease {
+            issued_micros: 2_000,
+            tokens: 512,
+            ..Lease::default()
+        };
+        engine.dispatched_held(&lease, &target0, Side::Single, 0, || true, || 0);
+    }
+    assert_eq!(
+        decide(&cands, &engine, &mut scratch),
+        0,
+        "reconciled baseline matching local in-flight must not double-count or drift on live credits"
+    );
+
+    let mut pair = [
+        Candidate::ready(0, WorkerId(1), Role::Single),
+        Candidate::ready(1, WorkerId(2), Role::Single),
+    ];
+    pair[0].load = complete(1, 1, 2_048);
+    pair[0].load_local_at_sample = baseline(0);
+    pair[1].in_flight = 4;
+    pair[1].load = complete(10, 0, 0);
+    pair[1].load_local_at_sample = baseline(0);
+    assert_eq!(
+        decide(&pair, &engine, &mut scratch),
+        0,
+        "peer local growth since sample must raise min_backlog and keep holder"
+    );
+}
+
+#[test]
+fn sampled_margin_held_matches_drawn_holder_discount() {
+    use crate::engine::Role;
+
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4, spill: { prefix_margin_tokens: 2048 } }
+      - kv-pressure
+      - least-load: { weight: 1 }
+    pick: { best: { sample: 16 } }
+bindings:
+  - match: { model: '*' }
+    profile: cache_aware
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("spec validates");
+    let mut scratch = Scratch::new();
+
+    let mut cands: Vec<Candidate> = (0..40)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(u64::from(i) + 1), Role::Prefill);
+            c.load = complete(4, 0, 0);
+            c
+        })
+        .collect();
+    cands[39].load = complete(10, 64, 12_288);
+    let holders = [AffinityHolder {
+        row: 39,
+        overlap_blocks: 1_024,
+        predicted_blocks: 0,
+    }];
+    let hashes = vec![1u64; 1_024];
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &hashes,
+        prompt_tokens: 16_384,
+        block_size: 16,
+        seed: 1,
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let decision = engine.decide(
+        &req,
+        &PoolFacts {
+            pool_size: 40,
+            generation: 1,
+            reported: true,
+            ..PoolFacts::default()
+        },
+        &cands,
+        &Constraints::default(),
+        &mut scratch,
+    );
+    let pick = decision.pick().expect("a pick");
+    assert_eq!(pick.targets.first().expect("a target").position, 39);
+    let prefix_scorer = engine
+        .profiles()
+        .iter()
+        .flat_map(|p| &p.scorers)
+        .find(|w| w.scorer.name() == "prefix-affinity")
+        .expect("prefix-affinity scorer");
+    assert!(
+        prefix_scorer.scorer.said(&req, &cands, 39).margin_held,
+        "drawn holder kept only by prefix_margin_tokens must report margin_held=true"
+    );
+}
+
+#[test]
+fn backend_queue_spill_uses_profile_mean_prefill_tokens() {
+    use crate::engine::Role;
+
+    let complete = |running, queued| {
+        Some(LoadRow {
+            running,
+            queued,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load: { weight: 1, mean_prefill_tokens: 4096 }
+    pick: best
+bindings:
+  - match: { model: '*' }
+    profile: cache_aware
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("spec validates");
+    let mut scratch = Scratch::new();
+    let mut cands = [
+        Candidate::ready(0, WorkerId(1), Role::Prefill),
+        Candidate::ready(1, WorkerId(2), Role::Prefill),
+    ];
+    cands[0].load = complete(1, 2);
+    cands[1].load = complete(0, 0);
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 128,
+        predicted_blocks: 0,
+    }];
+    let hashes = vec![1u64; 128];
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &hashes,
+        prompt_tokens: 2_048,
+        block_size: 16,
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &PoolFacts {
+                pool_size: 2,
+                generation: 1,
+                reported: true,
+                ..PoolFacts::default()
+            },
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 1,
+        "2 reqs-only waits at mean_prefill_tokens=4096 (8192) must spill over 4096 floor"
+    );
+}
+
+#[test]
+fn large_mean_prefill_tokens_queue_estimate_does_not_saturate_u32() {
+    use crate::engine::Role;
+
+    let complete = |queued| {
+        Some(LoadRow {
+            running: 1,
+            queued,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load: { weight: 1, mean_prefill_tokens: 1048576 }
+    pick: best
+bindings:
+  - match: { model: '*' }
+    profile: cache_aware
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("spec validates");
+    let mut scratch = Scratch::new();
+    let mut cands = [
+        Candidate::ready(0, WorkerId(1), Role::Prefill),
+        Candidate::ready(1, WorkerId(2), Role::Prefill),
+    ];
+    cands[0].load = complete(4_098);
+    cands[1].load = complete(4_096);
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 16,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 16];
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &hashes,
+        prompt_tokens: 256,
+        block_size: 16,
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &PoolFacts {
+                pool_size: 2,
+                generation: 1,
+                reported: true,
+                ..PoolFacts::default()
+            },
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 1,
+        "2,097,152-token queue lead at mean_prefill_tokens=1,048,576 must not saturate u32"
+    );
+}
+
+#[test]
+fn reported_spill_reads_each_row_at_most_twice_without_extra_base_scan() {
+    use std::cell::Cell;
+
+    use crate::stages::scorers::ReadsLoad;
+
+    let complete = |running| {
+        Some(LoadRow {
+            running,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let with_load = |pos, blocks, load| {
+        let mut h = candidate(pos, 0, blocks);
+        h.0.load = load;
+        h
+    };
+    let pool = [
+        with_load(0, 16, complete(10)),
+        with_load(1, 0, complete(0)),
+        with_load(2, 0, complete(0)),
+        with_load(3, 0, complete(0)),
+    ];
+    let rows_v = rows(&pool);
+    let col = column(&pool);
+    let req = RequestFacts {
+        affinity: &col,
+        ..facts(32)
+    };
+    let kept = [0u32, 1, 2, 3];
+    let stage = affinity(None).with_backend_queue(true);
+    let reads = Cell::new(0usize);
+    let mut out = [0.0f32; 4];
+    stage.score_with(&req, &rows_v, &kept, &mut out, |c| {
+        reads.set(reads.get() + 1);
+        c.load.as_ref()
+    });
+    assert_eq!(out, [0.0, 0.5, 0.5, 0.5]);
+    assert!(
+        reads.get() <= kept.len() * 2,
+        "expected at most {} load reads without extra base scan, got {}",
+        kept.len() * 2,
+        reads.get()
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn dp_rank_oldest_timestamp_does_not_double_count_local_requests() {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::monitor::WorkerMonitor,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    use crate::{
+        document::AppliedSpec,
+        engine::{
+            records::{Live, PoolRecords},
+            DecisionClock, Target,
+        },
+        tracking::{Lease, Side},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let workers: Vec<Arc<dyn Worker>> = (0..12)
+        .map(|i| {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://dp-spill-{i}.invalid:50051"))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&w)).expect("register worker");
+            w
+        })
+        .collect();
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let spec = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    let applied = AppliedSpec::validate(&spec).expect("valid preset");
+    let engine = applied.engine();
+    let pool_records = PoolRecords::new(&workers, &applied, &clock);
+
+    let margin = Duration::from_millis(20);
+    for w in &workers {
+        w.enable_load_timeline();
+    }
+    for w in &workers[1..] {
+        for _ in 0..10 {
+            w.increment_load();
+        }
+    }
+    let t0 = Instant::now();
+    let idle = EngineLoad {
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&workers[0], 0, &idle, t0 + margin);
+    monitor.flush_pushed_for_test();
+
+    std::thread::sleep(Duration::from_millis(5));
+    let t1 = Instant::now();
+    for _ in 0..8 {
+        workers[0].increment_load();
+    }
+    let mut rows = Vec::new();
+    let live0 = Live::at(engine, &clock, t1, None, None);
+    let (base_rows, _) = pool_records.write(&workers, &live0, &mut rows);
+    let target0 = Target {
+        id: base_rows[0].id,
+        position: 0,
+        dp_rank: 0,
+        pair: None,
+    };
+    for _ in 0..8 {
+        let lease = Lease {
+            issued_micros: clock.micros(t1),
+            tokens: 512,
+            ..Lease::default()
+        };
+        engine.dispatched_held(&lease, &target0, Side::Single, 0, || true, || 0);
+    }
+
+    std::thread::sleep(Duration::from_millis(5));
+    let t2 = Instant::now();
+    let busy_holder = EngineLoad {
+        running_requests: 10,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let peer_half = EngineLoad {
+        running_requests: 5,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&workers[0], 1, &busy_holder, t2 + margin);
+    for w in &workers[1..] {
+        monitor.apply_pushed_load(w, 0, &peer_half, t2 + margin);
+        monitor.apply_pushed_load(w, 1, &peer_half, t2 + margin);
+    }
+    monitor.flush_pushed_for_test();
+
+    let snap = monitor.subscribe().borrow().clone();
+    let now = Instant::now();
+    let live = Live::at(engine, &clock, now, Some(&snap), None);
+    let (cands, pool_facts) = pool_records.write(&workers, &live, &mut rows);
+    assert!(
+        cands[0].load_sampled_at_micros < clock.micros(t1),
+        "aggregate timestamp must be dated at oldest idle rank t0 < t1"
+    );
+    assert_eq!(
+        cands[0].load_local_at_sample,
+        std::num::NonZeroU32::new(9),
+        "reconciled local_at_sample at busy rank t2 must be 8"
+    );
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 32,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 32];
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Single,
+        block_hashes: &hashes,
+        prompt_tokens: 512,
+        block_size: 16,
+        now_micros: clock.micros(now),
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &pool_facts,
+            cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 0,
+        "requests already included in busy DP rank at t2 must not double-count behind idle rank at t0"
+    );
+
+    for _ in 0..8 {
+        workers[0].increment_load();
+    }
+    let live_after = Live::at(engine, &clock, Instant::now(), Some(&snap), None);
+    let (cands_after, pool_after) = pool_records.write(&workers, &live_after, &mut rows);
+    let picked_after = engine
+        .decide(
+            &req,
+            &pool_after,
+            cands_after,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_ne!(
+        picked_after, 0,
+        "eight new local requests arriving after t2 must raise effective load to 18 and spill"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn intra_window_dp_rank_movement_preserves_conservative_baseline_and_spills() {
+    use std::{
+        num::NonZeroU32,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::monitor::WorkerMonitor,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    use crate::{
+        document::AppliedSpec,
+        engine::{
+            records::{Live, PoolRecords},
+            DecisionClock,
+        },
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let workers: Vec<Arc<dyn Worker>> = (0..12)
+        .map(|i| {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://dp-window-{i}.invalid:50051"))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&w)).expect("register worker");
+            w
+        })
+        .collect();
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let spec = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    let applied = AppliedSpec::validate(&spec).expect("valid preset");
+    let engine = applied.engine();
+    let pool_records = PoolRecords::new(&workers, &applied, &clock);
+
+    let margin = Duration::from_millis(20);
+    for w in &workers {
+        w.enable_load_timeline();
+    }
+    for w in &workers[1..] {
+        for _ in 0..10 {
+            w.increment_load();
+        }
+    }
+    let half = EngineLoad {
+        running_requests: 5,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&workers[0], 0, &half, t0 + margin);
+    monitor.flush_pushed_for_test();
+
+    std::thread::sleep(Duration::from_millis(5));
+    workers[0].increment_load();
+    std::thread::sleep(Duration::from_millis(5));
+    let t1 = Instant::now();
+    monitor.apply_pushed_load(&workers[0], 1, &half, t1 + margin);
+    for w in &workers[1..] {
+        monitor.apply_pushed_load(w, 0, &half, t1 + margin);
+        monitor.apply_pushed_load(w, 1, &half, t1 + margin);
+    }
+    monitor.flush_pushed_for_test();
+
+    for _ in 0..8 {
+        workers[0].increment_load();
+    }
+    let snap = monitor.subscribe().borrow().clone();
+    let now = Instant::now();
+    let live = Live::at(engine, &clock, now, Some(&snap), None);
+    let mut rows = Vec::new();
+    let (cands, pool_facts) = pool_records.write(&workers, &live, &mut rows);
+    assert_eq!(
+        cands[0].load_local_at_sample,
+        NonZeroU32::new(2),
+        "0->1 intra-window movement must keep conservative baseline 1"
+    );
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 32,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 32];
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Single,
+        block_hashes: &hashes,
+        prompt_tokens: 512,
+        block_size: 16,
+        now_micros: clock.micros(now),
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &pool_facts,
+            cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_ne!(
+        picked, 0,
+        "eight arrivals after 0->1 busy-rank window must raise effective count to 18 and spill"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn measured_queue_tokens_past_u32_max_match_equal_depth_estimate() {
+    use std::time::Instant;
+
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use crate::{
+        engine::{Role, SignalSource},
+        load::load_report::load_row,
+    };
+
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load: { weight: 1, mean_prefill_tokens: 1048576 }
+    pick: best
+bindings:
+  - match: { model: '*' }
+    profile: cache_aware
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("spec validates");
+    let make_report = |measured: bool| WorkerLoadResponse {
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1_025,
+                num_waiting_uncached_tokens: if measured { 1_025 * 1_048_576 } else { 0 },
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: 4,
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let depth_only = load_row(
+        &make_report(false),
+        Role::Prefill,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    let measured = load_row(
+        &make_report(true),
+        Role::Prefill,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        measured.complete_queue_tokens(1_048_576),
+        depth_only.complete_queue_tokens(1_048_576),
+        "measured 4-rank queue past u32::MAX must equal identical depth-only estimate"
+    );
+
+    let mut cands = [
+        Candidate::ready(0, WorkerId(1), Role::Prefill),
+        Candidate::ready(1, WorkerId(2), Role::Prefill),
+    ];
+    cands[0].load = Some(depth_only);
+    cands[1].load = Some(measured);
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 16,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 16];
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &hashes,
+        prompt_tokens: 256,
+        block_size: 16,
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &PoolFacts {
+                pool_size: 2,
+                generation: 1,
+                reported: true,
+                ..PoolFacts::default()
+            },
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 0,
+        "depth-only holder with equal backlog to measured peer must not falsely spill"
     );
 }

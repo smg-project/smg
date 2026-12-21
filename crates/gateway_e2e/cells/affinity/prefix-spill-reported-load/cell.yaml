@@ -1,0 +1,67 @@
+shows: Under the cache_aware scorer sequence, a cached gRPC holder keeps repeated prompts under mild reported load and spills to an idle peer when reported concurrency and waiting queues exceed the spill gate.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic]
+  - name: b
+    wire: grpc
+    args: [--context-length, "49152", --engine, realistic]
+
+script:
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # Prime `a` with 10 blocks (160 tokens) while `b` holds none.
+  - send:
+      as: warm-a
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &walk "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 10 }
+  # Mild reported skew (`a`: running 2, `b`: idle; 2 - 2/128 = 1.984375) stays under
+  # the spill gate, so repeats still go to `a` despite least-load preferring `b`.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.984375
+  - send:
+      as: stay
+      count: 4
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+  # Heavy reported concurrency + reqs-only waiting queue (`a`: running 30, waiting 10;
+  # 2 - 30/128 = 1.765625) exceeds the spill gate, so repeats spill to idle `b`.
+  - state_load: { worker: a, load: { num_running_reqs: 30, num_waiting_reqs: 10, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, running: 30, waiting: 10 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.765625
+  - send:
+      as: spill
+      count: 4
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: warm-a, status: 200, worker: { a: 1 } }
+  - answers: { of: stay, status: 200, worker: { a: 4 } }
+  - answers: { of: spill, status: 200, worker: { b: 4 } }
+  - received: { a: 6, b: 5 }

@@ -31,7 +31,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
         ProtoMirror {
             message: "LoadRow",
             record: load_row_record(),
-            host_only: &["resident_counted", "queue_complete"],
+            host_only: &["resident_counted", "queue_state"],
             wire_only: &[],
             wire: &[
                 ("running", Type::Uint32),
@@ -71,6 +71,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "engine",
                 "decode_slot",
                 "load_publication",
+                "load_local_at_sample",
             ],
             wire_only: affinity_record(),
             wire: &[

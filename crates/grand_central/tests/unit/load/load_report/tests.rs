@@ -583,7 +583,7 @@ fn a_queue_baseline_requires_a_complete_rank_listing() {
         );
         let row = load_row(&report, Role::Single, now, now, SignalSource::Poll);
         assert_eq!(
-            row.complete_queue_tokens(),
+            row.complete_queue_tokens(1024),
             accepted.then_some(0),
             "{ids:?}"
         );
@@ -606,7 +606,7 @@ fn a_partially_measured_queue_is_not_a_baseline() {
         },
     ]);
     let queue = |report: &WorkerLoadResponse| {
-        load_row(report, Role::Single, now, now, SignalSource::Poll).complete_queue_tokens()
+        load_row(report, Role::Single, now, now, SignalSource::Poll).complete_queue_tokens(1024)
     };
     assert_eq!(queue(&report), None);
     report.loads[1].num_waiting_reqs = 0;
@@ -724,8 +724,14 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     monitor.apply_pushed_load(&peer, 0, &idle_rank, now);
     monitor.flush_pushed_for_test();
     let (partial_holder, partial_peer, partial_scores) = score_pushed();
-    assert_eq!(partial_holder.complete_queue_tokens(), None);
-    assert_eq!(partial_peer.complete_queue_tokens(), None);
+    assert_eq!(
+        partial_holder.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
+        None
+    );
+    assert_eq!(
+        partial_peer.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
+        None
+    );
     assert_eq!(partial_scores, [1.0, 0.5]);
 
     // Complete 2-of-2 legacy pushes (dp_rank_count: None) satisfy lists_every_rank(),
@@ -750,8 +756,14 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     assert!(snap.report(holder.url()).unwrap().0.lists_every_rank());
     assert!(snap.report(peer.url()).unwrap().0.lists_every_rank());
     let (legacy_holder, legacy_peer, legacy_scores) = score_pushed();
-    assert_eq!(legacy_holder.complete_queue_tokens(), None);
-    assert_eq!(legacy_peer.complete_queue_tokens(), None);
+    assert_eq!(
+        legacy_holder.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
+        None
+    );
+    assert_eq!(
+        legacy_peer.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
+        None
+    );
     assert_eq!(legacy_scores, [1.0, 0.5]);
 
     for (w, r0, r1) in [
@@ -764,9 +776,91 @@ async fn pushed_grpc_complete_rank_set_satisfies_queue_complete_and_backlog_spil
     monitor.flush_pushed_for_test();
     let (full_holder, full_peer, full_scores) = score_pushed();
     assert_eq!(
-        full_holder.complete_queue_tokens(),
-        Some(DEFAULT_MEAN_PREFILL_TOKENS + 1)
+        full_holder.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
+        Some(u64::from(DEFAULT_MEAN_PREFILL_TOKENS) + 1)
     );
-    assert_eq!(full_peer.complete_queue_tokens(), Some(0));
+    assert_eq!(
+        full_peer.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
+        Some(0)
+    );
     assert_eq!(full_scores, [0.0, 0.5]);
+}
+
+#[test]
+fn reqs_only_reports_populate_complete_queue_tokens_while_mixed_ranks_stay_none() {
+    use crate::stages::scorers::DEFAULT_MEAN_PREFILL_TOKENS;
+
+    let now = Instant::now();
+    let single_reqs_only = report(vec![SchedulerLoadSnapshot {
+        num_running_reqs: 30,
+        num_waiting_reqs: 10,
+        ..Default::default()
+    }]);
+    let row = load_row(
+        &single_reqs_only,
+        Role::Single,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        row.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
+        Some(10 * u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+    );
+
+    let two_reqs_only = report(vec![
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_waiting_reqs: 1,
+            ..Default::default()
+        },
+        SchedulerLoadSnapshot {
+            dp_rank: 1,
+            num_waiting_reqs: 2,
+            ..Default::default()
+        },
+    ]);
+    let row = load_row(&two_reqs_only, Role::Single, now, now, SignalSource::Poll);
+    assert_eq!(
+        row.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS),
+        Some(3 * u64::from(DEFAULT_MEAN_PREFILL_TOKENS))
+    );
+
+    let mixed = report(vec![
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_waiting_reqs: 1,
+            num_waiting_uncached_tokens: 16,
+            ..Default::default()
+        },
+        SchedulerLoadSnapshot {
+            dp_rank: 1,
+            num_waiting_reqs: 1,
+            ..Default::default()
+        },
+    ]);
+    let row = load_row(&mixed, Role::Single, now, now, SignalSource::Poll);
+    assert_eq!(row.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS), None);
+}
+
+#[test]
+fn measured_waiting_tokens_preserve_u64_sum_past_u32_max() {
+    let now = Instant::now();
+    let four_ranks = report(
+        (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1_025,
+                num_waiting_uncached_tokens: 1_025 * 1_048_576,
+                ..Default::default()
+            })
+            .collect(),
+    );
+    let row = load_row(&four_ranks, Role::Prefill, now, now, SignalSource::Poll);
+    assert_eq!(row.waiting_uncached_tokens, u32::MAX);
+    assert_eq!(
+        row.complete_queue_tokens(1_048_576),
+        Some(4 * 1_025 * 1_048_576_u64)
+    );
 }

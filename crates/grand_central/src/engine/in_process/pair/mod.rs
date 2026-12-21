@@ -4,6 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     fmt,
+    num::NonZeroU32,
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
@@ -37,7 +38,9 @@ use crate::{
         in_process::lists::LentList,
         lease_events,
         prompt_hashes::PromptHashes,
-        records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords},
+        records::{
+            vetoes, with_shadow::Lends, DecisionClock, HeldCells, KeptRows, Live, PoolRecords,
+        },
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
@@ -821,8 +824,22 @@ impl<'a> PairLists<'a> {
                 let place = Some(first.decode_position as usize)
                     .filter(|&place| decodes.get(place).is_some_and(is_first))
                     .or_else(|| decodes.iter().position(is_first));
-                if let Some(row) = place.and_then(|place| decodes.get_mut(place)) {
+                if let Some((place, row)) = place.and_then(|p| Some((p, decodes.get_mut(p)?))) {
                     row.in_flight = row.in_flight.saturating_sub(1);
+                    if let Some(n) = row.load_local_at_sample.filter(|n| {
+                        n.get() > 1
+                            && decided.is_none_or(|lent| {
+                                lent.lease.issued_micros == 0
+                                    || decode_baseline_micros(
+                                        loads,
+                                        decode_workers.get(place),
+                                        clock,
+                                        row.load_sampled_at_micros,
+                                    ) >= lent.lease.issued_micros
+                            })
+                    }) {
+                        row.load_local_at_sample = NonZeroU32::new(n.get() - 1);
+                    }
                     // A changed binding or spec may give this call another key.
                     let counted_under =
                         |lent: &HeldDecision<'_>| lent.decode.session == decode_session(facts);
@@ -1512,6 +1529,34 @@ fn decode_records(
     }
     let held = (prefill, first_decode(held), follows);
     engine.decode_again(facts, pool, pools, held, decode_cx, scratch)
+}
+
+fn decode_baseline_micros(
+    loads: Option<&Arc<LoadSnapshot>>,
+    worker: Option<&Arc<dyn Worker>>,
+    clock: &DecisionClock,
+    fallback: u64,
+) -> u64 {
+    let Some((s, _)) = loads
+        .zip(worker)
+        .and_then(|(l, w)| l.scored_for(w.as_ref()))
+    else {
+        return fallback;
+    };
+    let at = s.load.ranks_are_dp_ranks().then(|| {
+        s.load
+            .loads
+            .iter()
+            .filter(|r| {
+                !r.verdict_excluded
+                    && (r.num_running_reqs > 0
+                        || r.num_waiting_reqs > 0
+                        || r.num_waiting_uncached_tokens > 0)
+            })
+            .map(|r| r.sampled_at.unwrap_or(s.sampled_at))
+            .max()
+    });
+    clock.micros(at.flatten().unwrap_or(s.sampled_at))
 }
 
 pub(super) type Held<'a> = &'a Target;

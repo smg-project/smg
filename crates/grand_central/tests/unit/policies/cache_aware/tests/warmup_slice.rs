@@ -568,3 +568,154 @@ fn cache_aware_preset_skips_busy_thin_worker_for_idle_peers_and_warms_when_idle(
         );
     }
 }
+
+#[test]
+fn warmup_slice_skips_externally_loaded_thin_worker_and_warms_when_idle() {
+    let slice = warmup(1.0, 0);
+    let complete = |running, queued| {
+        Some(LoadRow {
+            running,
+            queued,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let mut busy_thin = [
+        sized(0, 0, 0, 2048),
+        sized(1, 0, 0, 2048),
+        sized(2, 0, 0, 0),
+    ];
+    busy_thin[0].0.load = complete(0, 0);
+    busy_thin[1].0.load = complete(0, 0);
+    busy_thin[2].0.load = complete(10, 0);
+    assert_eq!(
+        scores(&slice, &facts(16), &busy_thin),
+        vec![1.0, 1.0, 1.0],
+        "externally loaded thin worker must not take warmup slice"
+    );
+
+    busy_thin[2].0.load = complete(0, 0);
+    assert_eq!(
+        scores(&slice, &facts(16), &busy_thin),
+        vec![0.0, 0.0, 1.0],
+        "idle thin worker takes warmup slice once external load clears"
+    );
+}
+
+#[test]
+fn warmup_slice_preserves_local_least_loaded_over_partial_and_missing_reports() {
+    let slice = warmup(1.0, 0);
+    let report = |running, complete| {
+        Some(LoadRow {
+            running,
+            queue_state: if complete {
+                QueueState::COMPLETE
+            } else {
+                QueueState::default()
+            },
+            ..LoadRow::default()
+        })
+    };
+    let mut partial_busy = [
+        sized(0, 0, 0, 2048),
+        sized(1, 0, 0, 2048),
+        sized(2, 1, 0, 0),
+    ];
+    partial_busy[0].0.load = report(2, true);
+    partial_busy[1].0.load = report(2, true);
+    partial_busy[2].0.load = report(30, false);
+    assert_eq!(
+        scores(&slice, &facts(16), &partial_busy),
+        vec![1.0, 1.0, 1.0],
+        "busy thin worker with partial report must not undercut idle mature peers"
+    );
+
+    partial_busy[2].0.load = None;
+    assert_eq!(
+        scores(&slice, &facts(16), &partial_busy),
+        vec![1.0, 1.0, 1.0],
+        "locally busier unreported thin worker must not undercut locally idle peers"
+    );
+
+    partial_busy[2].0.in_flight = 0;
+    partial_busy[2].0.load = report(30, false);
+    assert_eq!(
+        scores(&slice, &facts(16), &partial_busy),
+        vec![1.0, 1.0, 1.0],
+        "partial report showing 30 running must still skip warmup beside complete peers at 2"
+    );
+
+    let mut deep_divert = [sized(0, 0, 12, 64), sized(1, 0, 0, 64), sized(2, 1, 0, 0)];
+    deep_divert[0].0.load = report(2, true);
+    deep_divert[1].0.load = report(2, true);
+    deep_divert[2].0.load = report(30, false);
+    let mut now = facts(16);
+    now.now_micros = 5_000_000;
+    assert_eq!(
+        scores(&warmup(0.25, 1), &now, &deep_divert),
+        vec![1.0, 1.0, 1.0],
+        "deep hit must not divert to locally busier partial-report thin worker"
+    );
+}
+
+#[test]
+fn deep_hit_does_not_divert_to_busier_thin_worker_when_holder_report_is_partial_or_missing() {
+    let report = |running, complete| {
+        Some(LoadRow {
+            running,
+            queue_state: if complete {
+                QueueState::COMPLETE
+            } else {
+                QueueState::default()
+            },
+            ..LoadRow::default()
+        })
+    };
+    let mut now = facts(16);
+    now.now_micros = 5_000_000;
+
+    for holder_load in [report(1, false), None] {
+        let mut pool = [sized(0, 1, 12, 64), sized(1, 1, 0, 64), sized(2, 0, 0, 0)];
+        pool[0].0.load = holder_load;
+        pool[1].0.load = report(1, true);
+        pool[2].0.load = report(30, true);
+        assert_eq!(
+            scores(&warmup(0.25, 1), &now, &pool),
+            vec![1.0, 1.0, 1.0],
+            "deep hit must not divert to thin worker reporting 30 running when holder report is {holder_load:?}"
+        );
+    }
+
+    let mut idle_thin = [sized(0, 1, 12, 64), sized(1, 1, 0, 64), sized(2, 0, 0, 0)];
+    idle_thin[0].0.load = report(1, false);
+    idle_thin[1].0.load = report(1, true);
+    idle_thin[2].0.load = report(0, true);
+    assert_eq!(
+        scores(&warmup(0.25, 1), &now, &idle_thin),
+        vec![0.0, 0.0, 1.0],
+        "idle thin worker still diverts when holder has higher local load"
+    );
+}
+
+#[test]
+fn warmup_slice_counts_local_growth_in_effective_requests() {
+    use std::num::NonZeroU32;
+
+    let report = |running| {
+        Some(LoadRow {
+            running,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let mut pool = [sized(0, 8, 0, 64), sized(1, 8, 0, 0)];
+    pool[0].0.load = report(10);
+    pool[0].0.load_local_at_sample = NonZeroU32::new(9);
+    pool[1].0.load = report(10);
+    pool[1].0.load_local_at_sample = NonZeroU32::new(1);
+    assert_eq!(
+        scores(&warmup(1.0, 0), &facts(16), &pool),
+        vec![1.0, 1.0],
+        "thin worker with 8 post-sample local arrivals (eff 18) must not beat peer at eff 10"
+    );
+}

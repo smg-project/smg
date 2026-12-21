@@ -5,8 +5,9 @@ use crate::{
         decision::OverlapSource,
         framework::{Engine, Scratch},
         prefix_pass::tests::forget_prefix_pass,
-        view::{AffinityHolder, Cap, Constraints, Health, LoadRow, PoolFacts},
+        view::{AffinityHolder, Cap, Constraints, Health, LoadRow, PoolFacts, QueueState},
     },
+    stages::scorers::DEFAULT_MEAN_PREFILL_TOKENS,
 };
 
 mod accounted;
@@ -435,6 +436,127 @@ fn an_empty_column_scores_as_a_column_of_nothing_held() {
         assert_eq!(empty, zeros, "{}", stage.name());
         assert_eq!(empty, over_zero_fields, "{}", stage.name());
     }
+
+    use crate::engine::Role;
+
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let mut loaded = vec![
+        Candidate::ready(0, WorkerId(1), Role::Single),
+        Candidate::ready(1, WorkerId(2), Role::Single),
+    ];
+    loaded[0].load = complete(0, 1, 1_025);
+    loaded[1].load = complete(8, 0, 0);
+    let zeros2 = [AffinityFacts::default(); 2];
+    let queued_prefix = affinity(None).with_backend_queue(true);
+    let empty = scores_beside(&queued_prefix, &facts(16), &loaded, &[]);
+    let zeros = scores_beside(&queued_prefix, &facts(16), &loaded, &zeros2);
+    assert_eq!(empty, vec![0.5, 0.5]);
+    assert_eq!(
+        zeros, empty,
+        "all-zero column miss must match empty feed under backend_queue"
+    );
+    let mut out = [0.0; 2];
+    let named_empty = RequestFacts {
+        named: Some(AffinityRows::default()),
+        ..facts(16)
+    };
+    queued_prefix.score(&named_empty, &loaded, &[0, 1], &mut out);
+    assert_eq!(out, [0.5, 0.5], "named empty miss must match empty feed");
+    let tree_empty = RequestFacts {
+        named: Some(AffinityRows {
+            tree: Some(TreeMatch {
+                matched: 0,
+                of: 256,
+                counted: false,
+            }),
+            ..AffinityRows::default()
+        }),
+        ..facts(16)
+    };
+    queued_prefix.score(&tree_empty, &loaded, &[0, 1], &mut out);
+    assert_eq!(
+        out,
+        [0.5, 0.5],
+        "zero-match tree miss must match empty feed"
+    );
+    let decayed_prefix = PrefixAffinity::<true>::tempered(
+        &PrefixAffinityParams {
+            decay: Some(0.5),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::of(None, None, Some(16)),
+    )
+    .with_backend_queue(true);
+    assert_eq!(
+        scores_beside(&decayed_prefix, &facts(16), &loaded, &zeros2),
+        vec![0.5, 0.5],
+        "decayed miss must match empty feed"
+    );
+}
+
+#[test]
+fn filtered_out_tree_holder_keeps_miss_parity_with_decayed() {
+    use crate::engine::Role;
+
+    let complete = |running, queued, waiting_uncached_tokens| {
+        Some(LoadRow {
+            running,
+            queued,
+            waiting_uncached_tokens,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let mut cands = [
+        Candidate::ready(0, WorkerId(1), Role::Single),
+        Candidate::ready(1, WorkerId(2), Role::Single),
+        Candidate::ready(2, WorkerId(3), Role::Single),
+    ];
+    cands[0].load = complete(0, 1, 1_025);
+    cands[1].load = complete(8, 0, 0);
+    cands[2].load = complete(0, 0, 0);
+    let excluded_holder = [AffinityHolder {
+        row: 2,
+        overlap_blocks: 0,
+        predicted_blocks: 0,
+    }];
+    let req = RequestFacts {
+        named: Some(AffinityRows {
+            holders: &excluded_holder,
+            tree: Some(TreeMatch {
+                matched: 128,
+                of: 256,
+                counted: false,
+            }),
+            ..AffinityRows::default()
+        }),
+        ..facts(16)
+    };
+    let plain = affinity(None).with_backend_queue(true);
+    let decayed = PrefixAffinity::<true>::tempered(
+        &PrefixAffinityParams {
+            decay: Some(0.5),
+            ..PrefixAffinityParams::default()
+        },
+        Gates::of(None, None, Some(16)),
+    )
+    .with_backend_queue(true);
+    let (mut plain_out, mut decayed_out) = ([0.0; 2], [0.0; 2]);
+    plain.score(&req, &cands, &[0, 1], &mut plain_out);
+    decayed.score(&req, &cands, &[0, 1], &mut decayed_out);
+    assert_eq!(decayed_out, [0.5, 0.5]);
+    assert_eq!(
+        plain_out, decayed_out,
+        "filtered-out tree holder must stay on the local miss rule"
+    );
 }
 
 #[test]
@@ -506,7 +628,7 @@ fn named<'a>(holders: &'a [AffinityHolder], warming: &'a [u32], thin: bool) -> A
         warming,
         thin,
         mean_in_flight: None,
-        drawn_idle_peer: false,
+        drawn_count: 0,
         tree: None,
         cap: Cap::Unsaid,
     }

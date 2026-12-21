@@ -1,0 +1,40 @@
+# Two gRPC workers serve under the cache_aware scorer sequence. A cached holder
+# keeps repeated prompts under mild reported load, and spills to an idle peer
+# once reported backend concurrency and waiting queues exceed the spill gate.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin, x-setup]
+  labels: [max_context_length=65536, max_context_length=49152]
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load
+    pick:
+      best: { sample: 16 }
+  pinned:
+    filter: [healthy]
+    pick: round-robin
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.running }]
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_context_length=65536]
+    profile: pinned
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_context_length=49152]
+    profile: pinned
+  - match: { model: "*" }
+    profile: cache

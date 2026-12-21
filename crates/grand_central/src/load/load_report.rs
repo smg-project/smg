@@ -8,7 +8,7 @@ use smg_worker::worker::{NamedValue, WorkerLoadResponse};
 
 use crate::{
     document::spec::AcrossRanks,
-    engine::view::{permille, LoadRow, Role, SignalSource},
+    engine::view::{permille, LoadRow, QueueState, Role, SignalSource},
     load::signals::SignalColumn,
 };
 
@@ -49,7 +49,7 @@ pub(crate) fn sampled_row(
     let mut oldest = None;
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
-    let mut uncached: i64 = 0;
+    let mut uncached: i128 = 0;
     let mut max_running: i64 = 0;
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
@@ -66,6 +66,7 @@ pub(crate) fn sampled_row(
     // at any rank number; unordered listings outside the bitset stay unknown.
     let (mut queue_ranks, mut last_rank) = (0u64, -1);
     let (mut queue_ordered, mut queue_distinct) = (true, true);
+    let (mut saw_token_wait, mut saw_req_only_wait) = (false, false);
     for rank in report.current_ranks() {
         if queue_complete {
             let id = rank.dp_rank;
@@ -75,8 +76,11 @@ pub(crate) fn sampled_row(
                 && rank.num_running_reqs >= 0
                 && rank.num_waiting_reqs >= 0
                 && rank.num_waiting_uncached_tokens >= 0
-                // A missing count or token measurement can appear as zero.
-                && (rank.num_waiting_uncached_tokens > 0) == (rank.num_waiting_reqs > 0);
+                && !(rank.num_waiting_reqs == 0 && rank.num_waiting_uncached_tokens > 0);
+            if rank.num_waiting_reqs > 0 {
+                saw_token_wait |= rank.num_waiting_uncached_tokens > 0;
+                saw_req_only_wait |= rank.num_waiting_uncached_tokens == 0;
+            }
             queue_ordered &= last_rank < id;
             last_rank = id;
             if (0..64).contains(&id) {
@@ -91,7 +95,7 @@ pub(crate) fn sampled_row(
         oldest = Some(own.min(oldest.unwrap_or(own)));
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
-        uncached += i64::from(rank.num_waiting_uncached_tokens);
+        uncached += i128::from(rank.num_waiting_uncached_tokens);
         max_running += i64::from(rank.max_running_requests);
         kv_usage += rank.token_usage;
         active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
@@ -115,10 +119,20 @@ pub(crate) fn sampled_row(
         live_rate = prefill_rate.unwrap_or(0.0);
     }
     let ranks = counted.max(1) as f64;
+    let excess = (uncached.max(0) - i128::from(u32::MAX)).max(0);
+    let queue_state = if queue_complete
+        && (queue_ordered || queue_distinct)
+        && !(saw_token_wait && saw_req_only_wait)
+        && excess <= i128::from(QueueState::MAX_EXCESS)
+    {
+        QueueState::complete(excess as u64)
+    } else {
+        QueueState::default()
+    };
     let row = LoadRow {
         running: narrow(running),
         queued: narrow(queued),
-        queue_complete: queue_complete && (queue_ordered || queue_distinct),
+        queue_state,
         waiting_uncached_tokens: narrow(uncached),
         kv_usage_permille: permille(kv_usage / ranks),
         active_kv_permille: permille(active_kv / ranks),
