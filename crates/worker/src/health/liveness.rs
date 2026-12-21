@@ -2206,7 +2206,7 @@ mod tests {
             }
         });
         let (w2, p2, d2) = (Arc::clone(&w), Arc::clone(&phase), Arc::clone(&done));
-        let failer = thread::spawn(move || {
+        let failure_thread = thread::spawn(move || {
             for r in 1..=rounds {
                 while p2.load(Ordering::Acquire) != r {
                     std::hint::spin_loop();
@@ -2260,7 +2260,7 @@ mod tests {
             "too few rounds completed within the {trial:?} window ({checked}/{rounds})"
         );
         sweeper.join().unwrap();
-        failer.join().unwrap();
+        failure_thread.join().unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let signalled: Arc<dyn Worker> = Arc::new(

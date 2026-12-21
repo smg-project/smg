@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     collections::VecDeque,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -7,7 +8,7 @@ use std::{
 
 use smg_grpc_client::{
     common_proto as common, engine_load::LOAD_SECTIONS, engine_port, mlx_proto, sglang_proto,
-    tokenspeed_proto, trtllm_proto, vllm_proto,
+    tokenspeed_proto, trtllm_proto, vllm_proto, MlxEngineClient, SglangSchedulerClient,
 };
 use smg_worker::{
     connection::engine::{EngineConnection, EngineConnector, NoConnector, ZmqLink},
@@ -1652,4 +1653,315 @@ async fn partial_health_check_after_subscription_failure_leaves_unreachable_and_
 
     let _ = stop_tx.send(());
     let _ = peer.await;
+}
+
+#[tokio::test]
+async fn partial_generate_after_get_loads_failure_leaves_unreachable_and_breaker_open() {
+    use mlx_proto::generate_response::Response as MlxResponse;
+    use tonic::codegen::{http, Bytes};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (send_partial_tx, send_partial_rx) = oneshot::channel::<()>();
+    let (send_rest_tx, send_rest_rx) = oneshot::channel::<()>();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only partial generate peer")]
+    let peer = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut send_partial_rx = Some(send_partial_rx);
+        let mut send_rest_rx = Some(send_rest_rx);
+        let mut gen_send: Option<h2::SendStream<Bytes>> = None;
+        let mut partial_sent = false;
+        let mut load_calls = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                () = async {
+                    if let Some(rx) = send_partial_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if send_partial_rx.is_some() && gen_send.is_some() => {
+                    send_partial_rx = None;
+                    if let Some(send) = gen_send.as_mut() {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 4, 0x0a]), false)
+                            .expect("partial generate data");
+                        partial_sent = true;
+                    }
+                }
+                () = async {
+                    if let Some(rx) = send_rest_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if send_rest_rx.is_some() && partial_sent => {
+                    send_rest_rx = None;
+                    if let Some(mut send) = gen_send.take() {
+                        send.send_data(Bytes::from_static(&[0x02, b'r', b'1']), false)
+                            .expect("generate remainder");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("generate trailers");
+                    }
+                }
+                next = h2.accept() => {
+                    let Some(Ok((req, mut respond))) = next else { break };
+                    let path = req.uri().path();
+                    if path.ends_with("/GetLoads") {
+                        load_calls += 1;
+                        if load_calls == 1 {
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(reply, false).expect("headers");
+                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                                .expect("loads data");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("loads trailers");
+                        } else {
+                            let reply = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "14")
+                                .body(())
+                                .expect("response");
+                            let _ = respond.send_response(reply, true);
+                        }
+                    } else if path.ends_with("/Generate") {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        let send = respond.send_response(reply, false).expect("headers");
+                        gen_send = Some(send);
+                    } else {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("response");
+                        let mut send = respond.send_response(reply, false).expect("headers");
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                            .expect("rpc data");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("rpc trailers");
+                    }
+                }
+            }
+        }
+    });
+
+    let worker = grpc_worker(&format!("grpc://{addr}"), None);
+    let runtime = worker.runtime_state().expect("runtime");
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    let client = (&*conn as &dyn Any)
+        .downcast_ref::<SglangSchedulerClient>()
+        .expect("sglang client");
+
+    let _ = conn.get_loads().await.expect("initial GetLoads ok");
+    liveness::on_contact(&worker);
+
+    let mut stream = client
+        .generate(sglang_proto::GenerateRequest {
+            request_id: "r1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("in-flight Generate headers");
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(runtime.contact_age());
+    tokio::time::sleep(wait).await;
+
+    let err = conn
+        .get_loads()
+        .await
+        .expect_err("second GetLoads unavailable");
+    assert_eq!(err.code(), Code::Unavailable);
+    liveness::on_contact_failed(&worker, "load poll");
+    worker.record_circuit_breaker_outcome(false);
+    assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
+    assert!(runtime.transport_failure_pending());
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = send_partial_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), stream.next())
+            .await
+            .is_err(),
+        "partial Generate DATA frame must not yield a decoded message"
+    );
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "partial Generate DATA frame after GetLoads failure must not clear Unreachable"
+    );
+    assert!(
+        runtime.transport_failure_pending(),
+        "partial Generate DATA frame must not clear transport_failed"
+    );
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Open,
+        "partial Generate DATA frame must not reset circuit breaker"
+    );
+
+    let _ = send_rest_tx.send(());
+    let decoded = stream
+        .next()
+        .await
+        .expect("decoded item")
+        .expect("decoded GenerateResponse");
+    assert_eq!(decoded.request_id, "r1");
+    stream.mark_completed();
+    assert_eq!(
+        worker.stall_reason(),
+        Some(StallReason::Unreachable),
+        "Generate recovery stays deferred to decoded TrackedStream progress handler"
+    );
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
+
+    liveness::on_token_progress_on(&runtime, &worker, liveness::now_ms());
+    assert_eq!(worker.stall_reason(), None);
+    assert!(!runtime.transport_failure_pending());
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = stop_tx.send(());
+    let _ = peer.await;
+
+    let mlx_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mlx bind");
+    let mlx_addr = mlx_listener.local_addr().expect("mlx addr");
+    let (mlx_partial_tx, mlx_partial_rx) = oneshot::channel::<()>();
+    let (mlx_rest_tx, mlx_rest_rx) = oneshot::channel::<()>();
+    let (mlx_stop_tx, mut mlx_stop_rx) = oneshot::channel::<()>();
+    #[expect(clippy::disallowed_methods, reason = "test-only mlx generate peer")]
+    let mlx_peer = tokio::spawn(async move {
+        let (io, _) = mlx_listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        let mut mlx_partial_rx = Some(mlx_partial_rx);
+        let mut mlx_rest_rx = Some(mlx_rest_rx);
+        let mut gen_send: Option<h2::SendStream<Bytes>> = None;
+        let mut partial_sent = false;
+        loop {
+            tokio::select! {
+                _ = &mut mlx_stop_rx => break,
+                () = async {
+                    if let Some(rx) = mlx_partial_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if mlx_partial_rx.is_some() && gen_send.is_some() => {
+                    mlx_partial_rx = None;
+                    if let Some(send) = gen_send.as_mut() {
+                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 5, 0x0a]), false)
+                            .expect("mlx partial");
+                        partial_sent = true;
+                    }
+                }
+                () = async {
+                    if let Some(rx) = mlx_rest_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if mlx_rest_rx.is_some() && partial_sent => {
+                    mlx_rest_rx = None;
+                    if let Some(mut send) = gen_send.take() {
+                        send.send_data(Bytes::from_static(&[0x03, 0x0a, 0x01, 0x07]), false)
+                            .expect("mlx remainder");
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        send.send_trailers(trailers).expect("mlx trailers");
+                    }
+                }
+                next = h2.accept() => {
+                    let Some(Ok((_req, mut respond))) = next else { break };
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .expect("response");
+                    let send = respond.send_response(reply, false).expect("headers");
+                    gen_send = Some(send);
+                }
+            }
+        }
+    });
+
+    let mlx_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new(format!("grpc://{mlx_addr}"))
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .engine_connector(Arc::new(engine_port::GrpcConnector))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let mlx_rt = mlx_worker.runtime_state().expect("mlx runtime");
+    let mlx_conn = mlx_worker
+        .engine_connection()
+        .await
+        .expect("mlx connect")
+        .expect("mlx conn");
+    let mlx_client = (&*mlx_conn as &dyn Any)
+        .downcast_ref::<MlxEngineClient>()
+        .expect("mlx client");
+
+    let wait = (liveness::budgets().stall + Duration::from_millis(50))
+        .saturating_sub(mlx_rt.contact_age());
+    tokio::time::sleep(wait).await;
+    liveness::on_contact_failed(&mlx_worker, "primary transport");
+    mlx_worker.record_circuit_breaker_outcome(false);
+    assert_eq!(mlx_worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(mlx_worker.circuit_breaker_state(), CircuitState::Open);
+
+    let mut mlx_stream = mlx_client
+        .generate(mlx_proto::GenerateRequest {
+            request_id: "m1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("mlx generate headers");
+    let _ = mlx_partial_tx.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), mlx_stream.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(mlx_worker.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(mlx_worker.circuit_breaker_state(), CircuitState::Open);
+
+    let _ = mlx_rest_tx.send(());
+    let mlx_decoded = mlx_stream
+        .next()
+        .await
+        .expect("mlx decoded item")
+        .expect("mlx decoded GenerateResponse");
+    assert!(matches!(
+        mlx_decoded.response,
+        Some(MlxResponse::Chunk(chunk)) if chunk.token_ids == [7]
+    ));
+    mlx_stream.mark_completed();
+    liveness::on_token_progress_on(&mlx_rt, &mlx_worker, liveness::now_ms());
+    assert_eq!(mlx_worker.stall_reason(), None);
+    assert!(!mlx_rt.transport_failure_pending());
+    assert_eq!(mlx_worker.circuit_breaker_state(), CircuitState::Closed);
+
+    let _ = mlx_stop_tx.send(());
+    let _ = mlx_peer.await;
 }

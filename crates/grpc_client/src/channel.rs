@@ -96,6 +96,7 @@ pub struct RecvBody {
     write: Option<BodyWrite>,
     end: Arc<End>,
     confirm: Option<Weak<Shared>>,
+    saw_data: bool,
 }
 
 impl Service<Request<tonic::body::Body>> for Channel {
@@ -130,7 +131,8 @@ impl Service<Request<tonic::body::Body>> for Channel {
             && !path.ends_with("/SubscribeKvEvents")
             && !path.ends_with("/HealthCheck")
             && !path.starts_with("/grpc.health.v1.Health/")
-            && !path.ends_with("/GetLoads"))
+            && !path.ends_with("/GetLoads")
+            && !path.ends_with("/Generate"))
         .then(|| Arc::downgrade(&self.shared));
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
@@ -711,6 +713,7 @@ async fn exchange(
         write,
         end,
         confirm,
+        saw_data: false,
     };
     Ok(Response::from_parts(parts, body))
 }
@@ -864,14 +867,21 @@ impl http_body::Body for RecvBody {
                 .release_capacity(data.len())
                 .map_err(|e| this.end.failure(e))?;
             if !data.is_empty() {
-                if let Some(shared) = this.confirm.take().and_then(|w| w.upgrade()) {
-                    shared.notify(Some(&this.end), TransportState::Connected);
-                }
+                this.saw_data = true;
             }
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         match ready!(this.stream.poll_trailers(cx)).map_err(|e| this.end.failure(e))? {
             Some(mut trailers) => {
+                if this.saw_data
+                    && trailers
+                        .get(&GRPC_STATUS)
+                        .is_some_and(|s| Code::from_bytes(s.as_bytes()) == Code::Ok)
+                {
+                    if let Some(shared) = this.confirm.take().and_then(|w| w.upgrade()) {
+                        shared.notify(Some(&this.end), TransportState::Connected);
+                    }
+                }
                 redact_grpc_status(&mut trailers);
                 Poll::Ready(Some(Ok(Frame::trailers(trailers))))
             }

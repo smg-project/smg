@@ -2745,21 +2745,30 @@ async fn transport_hook_goaway_refused_redial_invalidates_draining_connection_co
         let mut preface = [0u8; 24];
         reader.read_exact(&mut preface).await.expect("preface");
         write_frame(&mut writer, 0x4, 0, 0, &[]).await;
-        let stream_id = loop {
+        let mut accepted = Vec::new();
+        while accepted.len() < 2 {
             let (kind, flags, id, payload) = read_frame(&mut reader).await.expect("frame");
             match kind {
                 0x4 if flags & 0x1 == 0 => write_frame(&mut writer, 0x4, 0x1, 0, &[]).await,
                 0x6 if flags & 0x1 == 0 => write_frame(&mut writer, 0x6, 0x1, 0, &payload).await,
-                0x1 => break id,
+                0x1 => accepted.push(id),
                 _ => {}
             }
-        };
-        let mut goaway = stream_id.to_be_bytes().to_vec();
+        }
+        let (stream_id, keep_alive_id) =
+            (accepted[0].min(accepted[1]), accepted[0].max(accepted[1]));
+        let mut goaway = keep_alive_id.to_be_bytes().to_vec();
         goaway.extend_from_slice(&0u32.to_be_bytes());
         write_frame(&mut writer, 0x7, 0, 0, &goaway).await;
         write_frame(&mut writer, 0x1, 0x4, stream_id, &[0x88]).await;
+        write_frame(&mut writer, 0x1, 0x4, keep_alive_id, &[0x88]).await;
         let _ = send_data_rx.await;
         write_frame(&mut writer, 0x0, 0x0, stream_id, &[0, 0, 0, 0, 0]).await;
+        let mut trailers = vec![0x00, 11];
+        trailers.extend_from_slice(b"grpc-status");
+        trailers.push(1);
+        trailers.push(b'0');
+        write_frame(&mut writer, 0x1, 0x5, stream_id, &trailers).await;
         let _ = close_rx.await;
     });
 
@@ -2771,9 +2780,13 @@ async fn transport_hook_goaway_refused_redial_invalidates_draining_connection_co
     let mut ch = super::connect_channel_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
         .await
         .expect("initial connect");
-    let resp1 = call(&mut ch, request("/s/m1", tonic::body::Body::empty()))
-        .await
-        .expect("draining stream headers");
+    let mut ch_b = ch.clone();
+    let (resp1, _resp2) = tokio::join!(
+        call(&mut ch, request("/s/m1", tonic::body::Body::empty())),
+        call(&mut ch_b, request("/s/m2", tonic::body::Body::empty())),
+    );
+    let resp1 = resp1.expect("draining stream 1 headers");
+    let _resp2 = _resp2.expect("draining stream 2 headers");
     let mut live = ch.shared.live().expect("draining live connection");
     assert!(
         poll_fn(|cx| live.requests.poll_ready(cx)).await.is_err(),
@@ -2782,7 +2795,7 @@ async fn transport_hook_goaway_refused_redial_invalidates_draining_connection_co
     assert!(events.lock().expect("events").is_empty());
 
     assert!(
-        call(&mut ch, request("/s/m2", tonic::body::Body::empty()))
+        call(&mut ch, request("/s/m3", tonic::body::Body::empty()))
             .await
             .is_err(),
         "redial after GOAWAY is refused once listener dropped"
@@ -2796,14 +2809,20 @@ async fn transport_hook_goaway_refused_redial_invalidates_draining_connection_co
         .expect("data frame")
         .expect("ok frame");
     assert!(frame.data_ref().is_some_and(|d| !d.is_empty()));
+    drain_recv_body(body1).await;
+    assert!(
+        !live.end.closed.load(Ordering::Acquire),
+        "second accepted stream keeps the draining connection alive through stream 1 trailers"
+    );
     assert_eq!(
         *events.lock().expect("events"),
         [TransportState::Failed],
-        "delayed first DATA on draining connection must not emit Connected after failed redial"
+        "delayed reply on draining connection must not emit Connected after failed redial"
     );
 
     let _ = close_tx.send(());
-    drop(body1);
+    drop(_resp2);
+    drop(ch_b);
     drop(ch);
     let _ = server.await;
 }
@@ -2826,6 +2845,11 @@ async fn transport_hook_excludes_health_and_background_telemetry_paths() {
         "/grpc.health.v1.Health/Check",
         "/grpc.health.v1.Health/Watch",
         "/sglang.grpc.scheduler.SglangScheduler/GetLoads",
+        "/sglang.grpc.scheduler.SglangScheduler/Generate",
+        "/vllm.grpc.engine.VllmEngine/Generate",
+        "/trtllm.TrtllmService/Generate",
+        "/tokenspeed.grpc.scheduler.TokenSpeedScheduler/Generate",
+        "/mlx.grpc.engine.MlxEngine/Generate",
     ] {
         let resp = call(&mut ch, request(path, tonic::body::Body::empty()))
             .await
@@ -2833,16 +2857,65 @@ async fn transport_hook_excludes_health_and_background_telemetry_paths() {
         drain_recv_body(resp.into_body()).await;
         assert!(
             events.lock().expect("events").is_empty(),
-            "{path} must not emit raw DATA-frame Connected"
+            "{path} must not emit raw transport Connected"
         );
     }
 
     let resp = call(&mut ch, request("/s/m", tonic::body::Body::empty()))
         .await
         .expect("foreground rpc ok");
-    drain_recv_body(resp.into_body()).await;
+    let mut body = resp.into_body();
+    let first = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+        .await
+        .expect("data frame")
+        .expect("ok frame");
+    assert!(first.data_ref().is_some_and(|d| !d.is_empty()));
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "raw DATA frame alone must not emit Connected before grpc-status: 0 trailers"
+    );
+    drain_recv_body(body).await;
     assert_eq!(*events.lock().expect("events"), [TransportState::Connected]);
 
     drop(ch);
     let _ = peer.stop().await;
+
+    let err_listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let err_url = format!("http://{}", err_listener.local_addr().expect("local addr"));
+    #[expect(clippy::disallowed_methods, reason = "test-only error-trailers peer")]
+    let err_server = tokio::spawn(async move {
+        let (io, _) = err_listener.accept().await.expect("accept");
+        let mut h2 = h2::server::handshake(io).await.expect("h2");
+        if let Some(Ok((_req, mut respond))) = h2.accept().await {
+            let reply = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .body(())
+                .expect("response");
+            let mut send = respond.send_response(reply, false).expect("headers");
+            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                .expect("data");
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("14"));
+            send.send_trailers(trailers).expect("trailers");
+        }
+        let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+    });
+    let err_events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let err_seen = Arc::clone(&err_events);
+    let err_dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        err_seen.lock().expect("events").push(state);
+    })));
+    let mut err_ch =
+        Channel::unconnected_with(&err_url, DEFAULT_CONNECT_TIMEOUT, &err_dial).expect("channel");
+    let resp = call(&mut err_ch, request("/s/m", tonic::body::Body::empty()))
+        .await
+        .expect("head");
+    drain_recv_body(resp.into_body()).await;
+    assert!(
+        err_events.lock().expect("events").is_empty(),
+        "DATA followed by non-OK grpc-status trailers must not emit Connected"
+    );
+    drop(err_ch);
+    let _ = err_server.await;
 }
