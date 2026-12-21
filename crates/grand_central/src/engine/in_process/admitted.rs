@@ -1021,6 +1021,8 @@ impl InProcess {
         }
     }
 
+    /// [`Self::wake_owed`] for a word no `word_caught` encloses, such as a guard's drop: a
+    /// waker's panic counts toward [`Self::unheard`] instead of unwinding.
     #[inline(always)]
     pub(super) fn wake_owed_in_word(&self, document: &InForce) {
         let admitted = document.spec.engine().admitted();

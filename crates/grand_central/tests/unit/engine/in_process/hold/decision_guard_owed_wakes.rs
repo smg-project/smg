@@ -6,12 +6,16 @@ use std::{
     task::{Context, Poll, Wake, Waker},
 };
 
+use smg_worker::identity::basic::WorkerLoadGuard;
+
 use super::{
+    in_flight::counting_hosted,
     put_out::{put_out, putting_out},
     *,
 };
 use crate::{
-    engine::framework::admission::booked::tests::charged as kept_words, tracking::Placement,
+    engine::framework::admission::booked::tests::charged as kept_words,
+    tracking::{Placed, Placement, RequestEnd},
 };
 
 struct PanicWaker;
@@ -32,6 +36,18 @@ fn single_spec(generation: u64) -> PolicySpec {
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     holding(stock("round_robin"), generation, load_limits, 8)
+}
+
+fn in_flight_spec(generation: u64) -> PolicySpec {
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    putting_out(holding(stock("round_robin"), generation, load_limits, 8))
+}
+
+fn placed_guard(placement: Placement<'_>) -> WorkerLoadGuard {
+    let worker = Arc::clone(&placement.worker);
+    let side = Box::new(placement.kept().sides().0);
+    Placed::by_engine(worker, Some(side), None).guard(None)
 }
 
 fn with_token_rate_limit(mut document: PolicySpec) -> PolicySpec {
@@ -304,4 +320,60 @@ async fn told_apart_abandoned_and_released_catch_panicking_wakers() {
     drop(second);
     assert_eq!(engine.unheard(), 2);
     redeem(engine, &members, -100, 0, t2, &mut turn2);
+}
+
+#[tokio::test]
+async fn listed_guard_drop_catches_panicking_wakers() {
+    let engine = counting_hosted(&in_flight_spec(1));
+    let members = PublishedList::new(pool(1));
+
+    let (first, _wait) = engine.preemptible(|| place(engine, &members, -100, 0, None));
+    let guard = placed_guard(first.expect("room"));
+    let end = RequestEnd::of(&guard);
+    assert!(!end.is_empty());
+    let (t1, mut turn1) = hold_panicking(engine, &members, -100, 0);
+    drop(guard);
+    assert_eq!(engine.unheard(), 1);
+    redeem(engine, &members, -100, 0, t1, &mut turn1);
+    drop(end);
+
+    let (victim, wait) = engine.preemptible(|| place(engine, &members, -100, 0, None));
+    let guard = placed_guard(victim.expect("victim places"));
+    let wait = wait.expect("victim is listed");
+    let end = RequestEnd::of(&guard);
+    assert!(!end.is_empty());
+    let (t2, mut turn2) = hold_panicking(engine, &members, -5, 0);
+    assert!(put_out(&wait).is_some());
+    drop(guard);
+    assert_eq!(engine.unheard(), 2);
+    redeem(engine, &members, -5, 0, t2, &mut turn2);
+    drop((end, wait));
+}
+
+#[tokio::test]
+async fn wake_owed_in_word_on_replaced_document_catches_panicking_waker() {
+    let engine = hosted(&single_spec(1));
+    let members = PublishedList::new(pool(1));
+    let replaced = engine.in_force();
+    engine
+        .apply(validated(&single_spec(2)))
+        .expect("applies gen 2");
+
+    let mut first = place(engine, &members, -100, 0, None).expect("fills gen 2");
+    let key = Key::Seed(first.lease_mut().expect("leased").decision().trace().seed);
+    let (ticket, mut turn) = hold_panicking(engine, &members, -100, 0);
+
+    let current = engine.in_force();
+    current
+        .spec
+        .engine()
+        .admitted()
+        .expect("gen 2 admission")
+        .unbook(key, FIRST);
+    assert_eq!(engine.unheard(), 0);
+
+    engine.wake_owed_in_word(&replaced);
+    assert_eq!(engine.unheard(), 1);
+    redeem(engine, &members, -100, 0, ticket, &mut turn);
+    drop(first);
 }
