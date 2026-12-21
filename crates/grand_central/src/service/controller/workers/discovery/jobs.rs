@@ -7,6 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use smg_service_discovery::DISCOVERY_ID_LABEL;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
@@ -344,6 +345,16 @@ impl Jobs {
             })
     }
 
+    fn found_here_matches(&self, url: &str, id: Option<&str>) -> Option<bool> {
+        let mut rows = find_workers_by_url(&self.registry, url)
+            .into_iter()
+            .filter_map(|w| self.objects.row_of(&self.registry.get_id_by_url(w.url())?))
+            .filter(|r| matches!(&r.maker, Registrant::Provider(b) if b.provider() == DISCOVERY))
+            .peekable();
+        rows.peek()?;
+        Some(rows.all(|r| r.facts.labels.get(DISCOVERY_ID_LABEL).map(String::as_str) == id))
+    }
+
     fn registration_wait(&self) -> Duration {
         let start = self
             .settings
@@ -393,6 +404,15 @@ impl JobHost for Jobs {
                 if let Some(why) = self.held_by_another(&spec.url, asker) {
                     return Err(format!("the registration ended ahead of its dial: {why}"));
                 }
+                let discovery_id = spec.labels.get(DISCOVERY_ID_LABEL).map(String::as_str);
+                if behind_a_return
+                    && self.found_here_matches(&spec.url, discovery_id) == Some(false)
+                {
+                    return Err(
+                        "the registration ended ahead of its dial: another discovered instance stands at the address"
+                            .to_owned(),
+                    );
+                }
                 let mut data = Registration::new(
                     (**spec).clone(),
                     mode.clone(),
@@ -414,7 +434,10 @@ impl JobHost for Jobs {
                         Ok(true) => {
                             let ended = eng.wait_for_terminal_state(run, &label, wait).await;
                             let wrote = matches!(&ended, Ok(s) if s.context.data.workers.is_some());
-                            if behind_a_return && !wrote && self.found_here(&spec.url) {
+                            if behind_a_return
+                                && !wrote
+                                && self.found_here_matches(&spec.url, discovery_id) == Some(true)
+                            {
                                 self.owed.owe(&spec.url);
                             }
                             return Err(match ended {

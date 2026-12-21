@@ -1072,7 +1072,12 @@ async fn a_timed_out_registration_cancels_its_workflow_before_releasing_the_url(
         }
     });
 
-    attempt2_entered.notified().await;
+    tokio::select! {
+        () = attempt2_entered.notified() => {}
+        early = submit.join_next() => {
+            panic!("registration ended before attempt 2 entered: {early:?}");
+        }
+    }
     let mut cancelled = false;
     for _ in 0..150 {
         let states = jobs
@@ -1260,7 +1265,12 @@ async fn a_cancelled_recovery_registration_rearms_owed_only_while_discovery_owns
         }
     });
     while fail_budget.load(Ordering::Acquire) == 2 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            early = submit.join_next() => {
+                panic!("recovery registration ended before attempt 1 hit /health: {early:?}");
+            }
+        }
     }
     let standing = jobs
         .objects
@@ -1286,6 +1296,187 @@ async fn a_cancelled_recovery_registration_rearms_owed_only_while_discovery_owns
         jobs.owed.take_free(|_| false).is_empty(),
         "cancelled recovery registration must not re-arm owed once discovery no longer owns the endpoint"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_superseded_discovery_id_is_removed_across_consecutive_recovery_timeouts() {
+    use std::{
+        fs,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+    use serde_json::json;
+    use smg_service_discovery::{start_service_discovery, DISCOVERY_ID_LABEL};
+    use tempfile::TempDir;
+
+    let fail_h1 = Arc::new(AtomicBool::new(false));
+    let h1_hits = Arc::new(AtomicUsize::new(0));
+    let fail = Arc::clone(&fail_h1);
+    let hits = Arc::clone(&h1_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let url = format!("http://{addr}");
+    let bare = addr.to_string();
+    let routes = Router::new().fallback(move |request: Request| {
+        let fail = Arc::clone(&fail);
+        let hits = Arc::clone(&hits);
+        async move {
+            if request.uri().path() == "/health" && request.version() != Version::HTTP_2 {
+                hits.fetch_add(1, Relaxed);
+                if fail.load(Ordering::Acquire) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+            match request.uri().path() {
+                "/health" => StatusCode::OK.into_response(),
+                "/v1/models" => Json(models_of("served")).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let _ = axum::serve(listener, routes).await;
+    });
+
+    let dir = TempDir::new().expect("manifest dir");
+    let manifest_path = dir.path().join("workers.json");
+    let publish = |id: &str| {
+        let incoming = dir.path().join("incoming.json");
+        let body = json!({
+            "version": 1,
+            "workers": [{ "id": id, "url": &bare }]
+        })
+        .to_string();
+        fs::write(&incoming, body).expect("write manifest");
+        fs::rename(&incoming, &manifest_path).expect("rename manifest");
+    };
+    publish("pod-1:8000");
+
+    let timing = StartTiming {
+        timeout_secs: 5,
+        delay_secs: 0,
+        check_interval_secs: 30,
+    };
+    let manifest = DiscoveryConfig::File(FileDiscoveryConfig {
+        path: manifest_path.clone(),
+        check_interval_secs: 1,
+    });
+    let settings = DiscoverySettings::new(manifest, None, None)
+        .expect("settings")
+        .starting_by(timing);
+    let (store, objects, writer) = door(true);
+    let lease = ElectionSettings {
+        duration: Duration::from_secs(60),
+        renew_deadline: Duration::from_secs(30),
+        ..ElectionSettings::default()
+    };
+    let elector = Elector::alone("controller", lease).expect("an elector");
+    let (_entries, entered) = watch::channel(0);
+    let discovery = Discovery::registering(
+        &settings,
+        &objects,
+        writer,
+        elector.fence(),
+        Config::DEFAULT_WORKER_OVERLOAD,
+        (&store, entered),
+    )
+    .expect("discovery");
+    let reconciler = start_service_discovery(settings.runtime().clone(), discovery.host.clone())
+        .await
+        .expect("start file discovery");
+
+    let mut pod1 = None;
+    for _ in 0..200 {
+        if let Some(row) = objects.told_row_under(&store, &url) {
+            pod1 = Some(row);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let pod1 = pod1.expect("pod-1 must register initially");
+    assert_eq!(
+        pod1.facts
+            .labels
+            .get(DISCOVERY_ID_LABEL)
+            .map(String::as_str),
+        Some("pod-1:8000")
+    );
+    assert_eq!(pod1.facts.http_version, HttpVersion::Http2);
+
+    fail_h1.store(true, Ordering::Release);
+    let hits_before = h1_hits.load(Relaxed);
+    assert!(discovery.host.owed().owe(&url));
+    let mut started_retry = false;
+    for _ in 0..200 {
+        if h1_hits.load(Relaxed) > hits_before {
+            started_retry = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(started_retry, "recovery pass must start probing pod-1");
+
+    publish("pod-2:8000");
+
+    let mut removed = false;
+    for _ in 0..1800 {
+        if objects.told_row_under(&store, &url).is_none() {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        removed,
+        "superseded pod-1 row must be removed after UID change across consecutive timeouts"
+    );
+
+    let hits_after_removal = h1_hits.load(Relaxed);
+    let mut pod2_timed_out = false;
+    for _ in 0..800 {
+        if h1_hits.load(Relaxed) >= hits_after_removal + 3 {
+            pod2_timed_out = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        pod2_timed_out,
+        "pod-2 must keep retrying after pod-1 is removed"
+    );
+    assert!(
+        objects.told_row_under(&store, &url).is_none(),
+        "no superseded row may stand while pod-2 times out"
+    );
+
+    fail_h1.store(false, Ordering::Release);
+    let mut pod2 = None;
+    for _ in 0..600 {
+        if let Some(row) = objects.told_row_under(&store, &url) {
+            pod2 = Some(row);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let pod2 = pod2.expect("pod-2 must register once healthy");
+    assert_eq!(
+        pod2.facts
+            .labels
+            .get(DISCOVERY_ID_LABEL)
+            .map(String::as_str),
+        Some("pod-2:8000")
+    );
+    assert_ne!(pod2.id, pod1.id, "replacement pod must get a new row id");
+
+    reconciler.abort();
+    tasks.abort_all();
 }
 
 #[tokio::test]
