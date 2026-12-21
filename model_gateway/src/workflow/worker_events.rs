@@ -2,14 +2,17 @@
 //! events for a worker with no workflow here: one imported from a mesh peer,
 //! or one a controller's worker list told (`--grand-central-address`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use smg_worker::{
     identity::basic::Worker,
     registry::{event::WorkerEvent, worker_model_ids, WorkerId, WorkerOrigin},
     worker::WorkerStatus,
 };
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{
+    broadcast::{self, error::RecvError},
+    mpsc,
+};
 use tracing::{info, warn};
 
 use super::{
@@ -18,7 +21,9 @@ use super::{
         submit_tokenizer_job::{submit_tokenizer_job, tokenizer_source},
         ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
     },
-    tokenizer_registration::{PendingReadyRecovery, TokenizerConfigRequest},
+    tokenizer_registration::{
+        DeferredReadyRecovery, PendingReadyRecovery, TokenizerCandidate, TokenizerConfigRequest,
+    },
 };
 use crate::{app_context::AppContext, routers::common::snapshot::WorkerRegistry};
 
@@ -29,6 +34,39 @@ enum ImportLoadMode {
     ReadyRecovery,
 }
 
+async fn recv_deferred(
+    deferred: &mut Option<mpsc::UnboundedReceiver<DeferredReadyRecovery>>,
+) -> Option<DeferredReadyRecovery> {
+    match deferred.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_event(
+    app_context: &Weak<AppContext>,
+    events: &mut broadcast::Receiver<WorkerEvent>,
+    deferred: &mut Option<mpsc::UnboundedReceiver<DeferredReadyRecovery>>,
+) -> Option<Option<WorkerEvent>> {
+    loop {
+        tokio::select! {
+            biased;
+            res = recv_deferred(deferred) => match res {
+                Some(pending) => {
+                    let context = app_context.upgrade()?;
+                    finish_deferred_recovery(&context, pending).await;
+                }
+                None => *deferred = None,
+            },
+            res = events.recv() => match res {
+                Ok(event) => return Some(Some(event)),
+                Err(RecvError::Lagged(_)) => return Some(None),
+                Err(RecvError::Closed) => return None,
+            },
+        }
+    }
+}
+
 /// Spawns the task that follows the registry's events. With tokenizer
 /// autoload on it also walks the registry at its start and after a lag, when
 /// an event had no reader; with autoload off it walks nothing.
@@ -37,6 +75,11 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
     // follows the removals alone.
     let manages_tokenizers = !app_context.router_config.disable_tokenizer_autoload;
     let mut events = app_context.worker_registry.subscribe_events();
+    let mut deferred = manages_tokenizers.then(|| {
+        app_context
+            .tokenizer_load_failures
+            .attach_deferred_recoveries()
+    });
     let app_context = Arc::downgrade(app_context);
     #[expect(
         clippy::disallowed_methods,
@@ -118,11 +161,10 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 Some(WorkerEvent::StatusChanged { .. }) => {}
             }
             drop(context);
-            event = match events.recv().await {
-                Ok(event) => Some(event),
-                Err(RecvError::Lagged(_)) => None,
-                Err(RecvError::Closed) => break,
+            let Some(next) = next_event(&app_context, &mut events, &mut deferred).await else {
+                break;
             };
+            event = next;
         }
     });
 }
@@ -219,6 +261,26 @@ async fn load_tokenizer_of_import(
     }
 }
 
+fn is_standing_ready_recovery(context: &AppContext, r: &PendingReadyRecovery) -> bool {
+    r.worker
+        .upgrade()
+        .is_some_and(|w| is_standing_ready_import(context, &r.worker_id, &w))
+}
+
+async fn finish_deferred_recovery(context: &AppContext, deferred: DeferredReadyRecovery) {
+    let Some((handoff_id, candidate)) =
+        context.tokenizer_load_failures.finish_deferred_failed_load(
+            &context.tokenizer_registry,
+            &context.worker_registry,
+            &deferred,
+            |r| is_standing_ready_recovery(context, r),
+        )
+    else {
+        return;
+    };
+    submit_recovery_handoff(context, &deferred.model, handoff_id, candidate).await;
+}
+
 pub(crate) async fn finish_tokenizer_load(
     context: &AppContext,
     model: &str,
@@ -234,22 +296,25 @@ pub(crate) async fn finish_tokenizer_load(
         );
         return;
     };
-    let Some((handoff_id, (source, chat_template_path))) =
-        context.tokenizer_load_failures.finish_failed_load(
-            &context.tokenizer_registry,
-            &context.worker_registry,
-            model,
-            Some(job_id),
-            error,
-            |r| {
-                r.worker
-                    .upgrade()
-                    .is_some_and(|w| is_standing_ready_import(context, &r.worker_id, &w))
-            },
-        )
-    else {
+    let Some((handoff_id, candidate)) = context.tokenizer_load_failures.finish_failed_load(
+        &context.tokenizer_registry,
+        &context.worker_registry,
+        model,
+        Some(job_id),
+        error,
+        |r| is_standing_ready_recovery(context, r),
+    ) else {
         return;
     };
+    submit_recovery_handoff(context, model, handoff_id, candidate).await;
+}
+
+async fn submit_recovery_handoff(
+    context: &AppContext,
+    model: &str,
+    handoff_id: String,
+    (source, chat_template_path): TokenizerCandidate,
+) {
     info!("Retrying tokenizer registration job for model {model} from {source}");
     let config = TokenizerConfigRequest {
         id: handoff_id.clone(),

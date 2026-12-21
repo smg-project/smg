@@ -13,18 +13,21 @@ use smg_worker::{
     workflow::RemoveFromWorkerRegistryStep,
 };
 use tokio::sync::Notify;
+use tracing::Level;
 use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
 
 use super::ReleaseTokenizerStep;
 use crate::{
     app_context::{testing::app_context_for_tests, AppContext},
     config::RouterConfig,
+    observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
     routers::{
         common::snapshot::WorkerRegistry,
         grpc::{backend_client::BasicWorkerBuilder, multimodal::MultimodalModelConfig},
     },
     workflow::{
         data::WorkerRemovalWorkflowData,
+        note_tokenizer_removed,
         steps::local::{create_worker_removal_workflow_data, RemoveFromPolicyRegistryStep},
         tokenizer_registration::test_support::{lock_failure_entry, model_on_other_shard},
         TokenizerLoadFailure,
@@ -311,6 +314,164 @@ async fn removing_last_canonical_worker_clears_terminal_failure_and_keeps_in_fli
         app_context.tokenizer_load_failures.get("c"),
         Some(TokenizerLoadFailure::Failed(_))
     ));
+}
+
+#[tokio::test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
+async fn last_worker_cleanup_clears_in_flight_removal_marker_without_dropping_count() {
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    let removed_warns = || {
+        warns
+            .lines()
+            .iter()
+            .filter(|(level, msg)| {
+                *level == Level::WARN && msg.contains("Tokenizer removed for a served model")
+            })
+            .count()
+    };
+
+    let app_context = app_context();
+    let endpoint: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://last-a:8000")
+            .models(vec![ModelCard::new("a"), ModelCard::new("b")])
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    app_context.worker_registry.register(Arc::clone(&endpoint));
+    app_context.tokenizer_load_failures.load_started("a");
+    app_context.tokenizer_load_failures.load_started("a");
+    app_context.tokenizer_load_failures.load_started("b");
+    note_tokenizer_removed(
+        &app_context.tokenizer_load_failures,
+        &app_context.worker_registry,
+        "a",
+    );
+    note_tokenizer_removed(
+        &app_context.tokenizer_load_failures,
+        &app_context.worker_registry,
+        "b",
+    );
+    assert_eq!(removed_warns(), 0);
+
+    let mut context = remove_from_registries(&app_context, endpoint).await;
+    let alias_peer: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://alias-a:8000")
+            .model(ModelCard::new("c").with_alias("a"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    app_context.worker_registry.register(alias_peer);
+    assert_eq!(
+        app_context
+            .worker_registry
+            .resolve_model_alias("a")
+            .as_deref(),
+        Some("c")
+    );
+    assert!(!app_context.worker_registry.contains_canonical_model("a"));
+    ReleaseTokenizerStep.execute(&mut context).await.unwrap();
+
+    assert_eq!(app_context.tokenizer_load_failures.in_flight_count("a"), 2);
+    assert_eq!(app_context.tokenizer_load_failures.in_flight_count("b"), 1);
+    assert!(!app_context.tokenizer_load_failures.load_ended("a"));
+    assert!(app_context.tokenizer_load_failures.load_ended("a"));
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("a"),
+        None,
+        "execute cleanup must clear stale removal marker for alias-only model without promoting Removed"
+    );
+    assert!(!app_context.tokenizer_load_failures.blocks_auto_reload("a"));
+    assert!(app_context.tokenizer_load_failures.load_ended("b"));
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("b"),
+        None,
+        "execute cleanup must clear stale removal marker for unserved model without promoting Removed"
+    );
+    assert_eq!(removed_warns(), 0);
+
+    let u_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://only-u:8000")
+            .model(ModelCard::new("u"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let u_id = app_context.worker_registry.register(u_worker).unwrap();
+    app_context.tokenizer_load_failures.load_started("u");
+    app_context.tokenizer_load_failures.load_started("u");
+    note_tokenizer_removed(
+        &app_context.tokenizer_load_failures,
+        &app_context.worker_registry,
+        "u",
+    );
+    app_context.worker_registry.remove(&u_id);
+    ReleaseTokenizerStep::release_if_unserved(&app_context, "u");
+    assert_eq!(app_context.tokenizer_load_failures.in_flight_count("u"), 2);
+    assert!(!app_context.tokenizer_load_failures.load_ended("u"));
+    assert!(app_context.tokenizer_load_failures.load_ended("u"));
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("u"),
+        None,
+        "release_if_unserved must clear stale removal marker while preserving in_flight count"
+    );
+    assert_eq!(removed_warns(), 0);
+
+    let _still_here = worker(&app_context, "http://kept:8000", "kept", "/tok/kept");
+    app_context.tokenizer_load_failures.load_started("kept");
+    note_tokenizer_removed(
+        &app_context.tokenizer_load_failures,
+        &app_context.worker_registry,
+        "kept",
+    );
+    ReleaseTokenizerStep::release_if_unserved(&app_context, "kept");
+    assert!(!app_context
+        .tokenizer_load_failures
+        .clear_if_idle("kept", || !app_context
+            .worker_registry
+            .contains_canonical_model("kept")));
+    assert_eq!(
+        app_context.tokenizer_load_failures.in_flight_count("kept"),
+        1
+    );
+    assert!(app_context.tokenizer_load_failures.load_ended("kept"));
+    assert_eq!(
+        app_context.tokenizer_load_failures.get("kept"),
+        Some(TokenizerLoadFailure::Removed)
+    );
+    assert_eq!(removed_warns(), 1);
+
+    let lag_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://lag-w:8000")
+            .model(ModelCard::new("lag"))
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    let lag_id = app_context.worker_registry.register(lag_worker).unwrap();
+    app_context.tokenizer_load_failures.load_started("lag");
+    note_tokenizer_removed(
+        &app_context.tokenizer_load_failures,
+        &app_context.worker_registry,
+        "lag",
+    );
+    app_context.worker_registry.remove(&lag_id);
+    let to_reconcile = app_context.tokenizer_load_failures.failed_models();
+    assert!(
+        to_reconcile.iter().any(|m| m == "lag"),
+        "lag reconciliation must see unserved models carrying removed_during_flight"
+    );
+    for model_id in to_reconcile {
+        ReleaseTokenizerStep::release_if_unserved(&app_context, &model_id);
+    }
+    assert_eq!(
+        app_context.tokenizer_load_failures.in_flight_count("lag"),
+        1
+    );
+    assert!(app_context.tokenizer_load_failures.load_ended("lag"));
+    assert_eq!(app_context.tokenizer_load_failures.get("lag"), None);
+    assert_eq!(removed_warns(), 1);
 }
 
 #[tokio::test]

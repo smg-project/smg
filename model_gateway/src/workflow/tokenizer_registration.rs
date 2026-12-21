@@ -8,7 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
     chat_template::ChatTemplateLoadError,
@@ -16,6 +16,7 @@ use llm_tokenizer::{
     registry::{LoadOutcome, TokenizerRegistry},
     traits::Tokenizer,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
@@ -23,6 +24,7 @@ use smg_worker::{
     registry::WorkerId,
     worker::{EngineDial, WorkerStatus},
 };
+use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use wfaas::{
     BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, StepExecutor, StepId, StepResult,
@@ -113,6 +115,19 @@ pub(crate) struct PendingReadyRecovery {
     pub(crate) candidate: TokenizerCandidate,
 }
 
+#[derive(Debug)]
+pub(crate) struct DeferredReadyRecovery {
+    pub(crate) model: String,
+    pub(crate) handoff_id: String,
+    pub(crate) error: String,
+}
+
+enum FailedLoadMode<'a> {
+    PickReady(&'a dyn Fn(&PendingReadyRecovery) -> bool),
+    ResolveDeferred(&'a dyn Fn(&PendingReadyRecovery) -> bool),
+    DeferToEvents,
+}
+
 #[derive(Debug, Default)]
 struct ModelLoadState {
     in_flight: u32,
@@ -149,6 +164,26 @@ impl ModelLoadState {
         self.failure = Some(failure);
         newly
     }
+
+    fn take_ready_handoff(
+        &mut self,
+        is_ready: &dyn Fn(&PendingReadyRecovery) -> bool,
+    ) -> Option<(String, TokenizerCandidate)> {
+        while let Some(r) = self.pending_recoveries.pop_front() {
+            if is_ready(&r) {
+                self.pending_recoveries
+                    .retain(|x| x.candidate != r.candidate);
+                let handoff_id = TokenizerRegistry::generate_id();
+                self.in_flight = 1;
+                self.handoff_job_id = Some(handoff_id.clone());
+                self.active_candidates.clear();
+                self.active_candidates
+                    .insert(handoff_id.clone(), r.candidate.clone());
+                return Some((handoff_id, r.candidate));
+            }
+        }
+        None
+    }
 }
 
 /// A model is pending while any accepted load is in flight, regardless of earlier failures.
@@ -157,11 +192,32 @@ impl ModelLoadState {
 #[derive(Debug, Default)]
 pub struct TokenizerLoadFailures {
     by_model: DashMap<String, ModelLoadState>,
+    deferred_recoveries: Mutex<Option<mpsc::UnboundedSender<DeferredReadyRecovery>>>,
 }
 
 impl TokenizerLoadFailures {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn attach_deferred_recoveries(
+        &self,
+    ) -> mpsc::UnboundedReceiver<DeferredReadyRecovery> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.deferred_recoveries.lock() = Some(tx);
+        rx
+    }
+
+    fn send_deferred_recovery(&self, deferred: DeferredReadyRecovery) -> bool {
+        let mut guard = self.deferred_recoveries.lock();
+        let Some(tx) = guard.as_ref() else {
+            return false;
+        };
+        if tx.send(deferred).is_ok() {
+            return true;
+        }
+        *guard = None;
+        false
     }
 
     /// Count an untracked load and clear any prior failure; pair with
@@ -255,11 +311,24 @@ impl TokenizerLoadFailures {
         had
     }
 
-    /// Remove idle state for `model` only when `should_clear` still holds under the entry lock.
+    /// Remove idle state for `model`, or clear stale deletion state while preserving in-flight
+    /// counts, only when `should_clear` still holds under the entry lock.
     pub(crate) fn clear_if_idle(&self, model: &str, should_clear: impl FnOnce() -> bool) -> bool {
-        self.by_model
-            .remove_if(model, |_, state| state.in_flight == 0 && should_clear())
-            .is_some()
+        let Entry::Occupied(mut entry) = self.by_model.entry(model.to_owned()) else {
+            return false;
+        };
+        if !should_clear() {
+            return false;
+        }
+        if entry.get().in_flight == 0 {
+            entry.remove();
+            return true;
+        }
+        let state = entry.get_mut();
+        state.removed_during_flight = false;
+        state.failure = None;
+        state.pending_recoveries.clear();
+        false
     }
 
     /// The model's recorded failure, unless a load is in flight.
@@ -376,28 +445,110 @@ impl TokenizerLoadFailures {
         error: &str,
         is_ready: impl Fn(&PendingReadyRecovery) -> bool,
     ) -> Option<(String, TokenizerCandidate)> {
+        self.resolve_failed_load(
+            registry,
+            workers,
+            model,
+            job_id,
+            error,
+            FailedLoadMode::PickReady(&is_ready),
+        )
+    }
+
+    /// Revalidate and finish a deferred failure handed off from `note_tokenizer_load_outcome`.
+    pub(crate) fn finish_deferred_failed_load(
+        &self,
+        registry: &TokenizerRegistry,
+        workers: &WorkerRegistry,
+        deferred: &DeferredReadyRecovery,
+        is_ready: impl Fn(&PendingReadyRecovery) -> bool,
+    ) -> Option<(String, TokenizerCandidate)> {
+        self.resolve_failed_load(
+            registry,
+            workers,
+            &deferred.model,
+            Some(&deferred.handoff_id),
+            &deferred.error,
+            FailedLoadMode::ResolveDeferred(&is_ready),
+        )
+    }
+
+    fn finish_untracked_failed_load(
+        &self,
+        registry: &TokenizerRegistry,
+        workers: &WorkerRegistry,
+        model: &str,
+        error: &str,
+    ) {
+        let _ = self.resolve_failed_load(
+            registry,
+            workers,
+            model,
+            None,
+            error,
+            FailedLoadMode::DeferToEvents,
+        );
+    }
+
+    fn try_defer_failed_load(&self, state: &mut ModelLoadState, model: &str, error: &str) -> bool {
+        state
+            .pending_recoveries
+            .retain(|r| r.worker.strong_count() > 0);
+        if state.in_flight != 1 || state.pending_recoveries.is_empty() {
+            return false;
+        }
+        let handoff_id = TokenizerRegistry::generate_id();
+        if !self.send_deferred_recovery(DeferredReadyRecovery {
+            model: model.to_owned(),
+            handoff_id: handoff_id.clone(),
+            error: error.to_owned(),
+        }) {
+            return false;
+        }
+        state.handoff_job_id = Some(handoff_id);
+        true
+    }
+
+    fn resolve_failed_load(
+        &self,
+        registry: &TokenizerRegistry,
+        workers: &WorkerRegistry,
+        model: &str,
+        job_id: Option<&str>,
+        error: &str,
+        mode: FailedLoadMode<'_>,
+    ) -> Option<(String, TokenizerCandidate)> {
         let mut warn_removed = false;
         let mut warn_failed = false;
         let mut debug_unserved = false;
         if let Some(mut s) = self.by_model.get_mut(model) {
+            if matches!(mode, FailedLoadMode::ResolveDeferred(_))
+                && s.handoff_job_id.as_deref() != job_id
+            {
+                return None;
+            }
             s.retire_job(job_id);
             if s.in_flight > 1 {
                 s.in_flight -= 1;
                 return None;
             }
+            if matches!(mode, FailedLoadMode::DeferToEvents) && s.handoff_job_id.is_some() {
+                return None;
+            }
             let published = registry.contains(model);
             let removed = s.is_removed();
             if !published && !removed {
-                while let Some(r) = s.pending_recoveries.pop_front() {
-                    if is_ready(&r) {
-                        s.pending_recoveries.retain(|x| x.candidate != r.candidate);
-                        let handoff_id = TokenizerRegistry::generate_id();
-                        s.in_flight = 1;
-                        s.handoff_job_id = Some(handoff_id.clone());
-                        s.active_candidates.clear();
-                        s.active_candidates
-                            .insert(handoff_id.clone(), r.candidate.clone());
-                        return Some((handoff_id, r.candidate));
+                match mode {
+                    FailedLoadMode::PickReady(is_ready)
+                    | FailedLoadMode::ResolveDeferred(is_ready) => {
+                        if let Some(handoff) = s.take_ready_handoff(is_ready) {
+                            return Some(handoff);
+                        }
+                    }
+                    FailedLoadMode::DeferToEvents => {
+                        if self.try_defer_failed_load(&mut s, model, error) {
+                            return None;
+                        }
                     }
                 }
             }
@@ -420,7 +571,7 @@ impl TokenizerLoadFailures {
             }
             drop(s);
             self.forget_if_blank(model);
-        } else if !registry.contains(model) {
+        } else if !matches!(mode, FailedLoadMode::ResolveDeferred(_)) && !registry.contains(model) {
             if workers.contains_canonical_model(model) {
                 warn_failed = self.record(model, TokenizerLoadFailure::Failed(error.to_owned()));
             } else {
@@ -482,11 +633,14 @@ impl TokenizerLoadFailures {
         }
     }
 
-    /// Models holding a terminal failure with no load in flight.
+    /// Models holding a terminal failure or an in-flight removal marker to reconcile.
     pub(crate) fn failed_models(&self) -> Vec<String> {
         self.by_model
             .iter()
-            .filter(|entry| entry.value().in_flight == 0 && entry.value().failure.is_some())
+            .filter(|entry| {
+                let state = entry.value();
+                (state.in_flight == 0 && state.failure.is_some()) || state.removed_during_flight
+            })
             .map(|entry| entry.key().clone())
             .collect()
     }
@@ -515,8 +669,8 @@ fn warn_tokenizer_removed(model: &str) {
 
 /// Call when an untracked registration job ends. Success clears any recorded failure while
 /// preserving [`TokenizerLoadFailure::Removed`] if the tokenizer was deleted between
-/// publication and completion; failure records on the last load in flight for a canonically
-/// served model without a published tokenizer.
+/// publication and completion; failure hands off queued `Ready` recoveries to the worker-event
+/// task when running, or records on the last load in flight for a canonically served model.
 pub fn note_tokenizer_load_outcome(
     failures: &TokenizerLoadFailures,
     registry: &TokenizerRegistry,
@@ -526,9 +680,7 @@ pub fn note_tokenizer_load_outcome(
 ) {
     match result {
         Ok(_) => failures.finish_successful_load(registry, workers, model, None),
-        Err(error) => {
-            failures.finish_failed_load(registry, workers, model, None, error, |_| false);
-        }
+        Err(error) => failures.finish_untracked_failed_load(registry, workers, model, error),
     }
 }
 

@@ -1788,8 +1788,6 @@ async fn delayed_success_after_delete_and_alias_replacement_does_not_retain_remo
     assert!(workers.contains_model("d"));
     assert!(!workers.contains_canonical_model("d"));
 
-    assert!(!failures.clear_if_idle("d", || !workers.contains_canonical_model("d")));
-
     let warns = LinesAtWarnOrAbove::default();
     let _sub = test_subscriber(warns.clone());
     failures.finish_successful_load(&registry, &workers, "d", Some("j-d"));
@@ -2064,4 +2062,82 @@ async fn public_note_tokenizer_load_outcome_preserves_v1_17_result_signature() {
     );
     assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
     assert_eq!(removed_warning_count(&warns), 1);
+}
+
+#[test]
+fn deferred_untracked_failure_preserves_removal_overlap_and_unattached_fallback() {
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (worker_id, worker) = register_ready_grpc_worker(&workers, "grpc://defer:30000", "m");
+    let rec = PendingReadyRecovery {
+        worker_id,
+        worker: Arc::downgrade(&worker),
+        candidate: ("/src/defer".to_owned(), None),
+    };
+
+    let mut rx = failures.attach_deferred_recoveries();
+
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", &Err("boom".to_owned()));
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.get("m"), None);
+    let deferred = rx.try_recv().expect("deferred recovery queued");
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert_eq!(removed_warning_count(&warns), 0);
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred, |_| true)
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert_eq!(removed_warning_count(&warns), 1);
+
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("overlap".to_owned()),
+    );
+    let deferred2 = rx.try_recv().expect("second deferred recovery queued");
+    failures.load_started_job("m", "j-concurrent", ("/src/other".to_owned(), None));
+    assert_eq!(failures.in_flight_count("m"), 2);
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred2, |_| true)
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 1);
+    let (handoff_id, cand) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-concurrent"),
+            "concurrent failed",
+            |_| true,
+        )
+        .expect("concurrent job failing must still hand off queued Ready recovery");
+    assert_eq!(cand, rec.candidate);
+    failures.abort_handoff(&registry, &workers, "m", &handoff_id, "cancelled");
+    assert_eq!(failures.in_flight_count("m"), 0);
+
+    drop(rx);
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("closed".to_owned()),
+    );
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("closed".to_owned()))
+    );
 }

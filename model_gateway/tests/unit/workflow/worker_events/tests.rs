@@ -69,6 +69,7 @@ use crate::{
     server::health::ProbeState,
     tenant::TenantKey,
     workflow::{
+        note_tokenizer_load_outcome,
         tokenizer_registration::{
             note_tokenizer_removed, test_support::tokenizer_dir, PendingReadyRecovery,
         },
@@ -1137,6 +1138,144 @@ async fn status_changed_to_ready_skips_removed_in_flight_and_deregistered_import
         assert!(!app.tokenizer_registry.contains(&model_id));
         assert!(!app.tokenizer_load_failures.blocks_auto_reload(&model_id));
         assert_eq!(app.tokenizer_load_failures.get(&model_id), None);
+
+        stop.send(()).expect("stop controller");
+    };
+    let (served, ()) = tokio::join!(serve, run);
+    served.expect("controller stops");
+}
+
+#[tokio::test]
+async fn failed_untracked_load_via_note_tokenizer_load_outcome_submits_ready_recovery() {
+    let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
+    let mut leads = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let dir = chat_tokenizer_dir();
+    let model_id = dir.path().to_str().expect("utf-8 path").to_owned();
+
+    let run = async {
+        assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+        let (app, _) = start_followed_gateway(gateway_addr, None).await;
+        wait_for_event_fence(&app, "untracked-start").await;
+
+        let http_peer = Arc::new(
+            BasicWorkerBuilder::new("http://untracked-http-peer:8000")
+                .model(ModelCard::new(&model_id))
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        );
+        app.worker_registry
+            .register(http_peer)
+            .expect("register http peer");
+
+        let grpc_worker = Arc::new(
+            BasicWorkerBuilder::new("grpc://untracked-import:30000")
+                .model(ModelCard::new(&model_id))
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::NotReady)
+                .build(),
+        );
+        let worker_id = app
+            .worker_registry
+            .register(grpc_worker)
+            .expect("register grpc worker");
+        tokio::time::timeout(WAIT, async {
+            while !app.tokenizer_registry.contains(&model_id)
+                || app.tokenizer_load_failures.in_flight_count(&model_id) > 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial load completed");
+        assert!(app.tokenizer_registry.remove(&model_id).is_some());
+
+        app.tokenizer_load_failures.load_started(&model_id);
+        app.worker_registry
+            .transition_status(&worker_id, WorkerStatus::Ready);
+        wait_for_event_fence(&app, "untracked-ready-queued").await;
+        assert!(!app.tokenizer_registry.contains(&model_id));
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(&model_id), 1);
+
+        note_tokenizer_load_outcome(
+            &app.tokenizer_load_failures,
+            &app.tokenizer_registry,
+            &app.worker_registry,
+            &model_id,
+            &Err("untracked load failed".to_owned()),
+        );
+        tokio::time::timeout(WAIT, async {
+            while (!app.tokenizer_registry.contains(&model_id)
+                || app.tokenizer_load_failures.in_flight_count(&model_id) > 0)
+                && app.tokenizer_load_failures.get(&model_id).is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("deferred Ready recovery settled");
+        assert!(
+            app.tokenizer_registry.contains(&model_id),
+            "failed untracked load must hand queued Ready recovery back to worker events (failure={:?})",
+            app.tokenizer_load_failures.get(&model_id),
+        );
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(&model_id), 0);
+        assert_eq!(app.tokenizer_load_failures.get(&model_id), None);
+
+        assert!(app.tokenizer_registry.remove(&model_id).is_some());
+        app.worker_registry
+            .transition_status(&worker_id, WorkerStatus::NotReady);
+        wait_for_event_fence(&app, "untracked-notready-prep").await;
+        app.tokenizer_load_failures.load_started(&model_id);
+        app.worker_registry
+            .transition_status(&worker_id, WorkerStatus::Ready);
+        wait_for_event_fence(&app, "untracked-notready-queued").await;
+        app.worker_registry
+            .transition_status(&worker_id, WorkerStatus::NotReady);
+        wait_for_event_fence(&app, "untracked-notready-flipped").await;
+        note_tokenizer_load_outcome(
+            &app.tokenizer_load_failures,
+            &app.tokenizer_registry,
+            &app.worker_registry,
+            &model_id,
+            &Err("worker no longer ready".to_owned()),
+        );
+        wait_for_event_fence(&app, "untracked-notready-settled").await;
+        assert!(!app.tokenizer_registry.contains(&model_id));
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(&model_id), 0);
+        assert_eq!(
+            app.tokenizer_load_failures.get(&model_id),
+            Some(TokenizerLoadFailure::Failed(
+                "worker no longer ready".to_owned()
+            ))
+        );
+
+        app.tokenizer_load_failures.load_started(&model_id);
+        app.worker_registry
+            .transition_status(&worker_id, WorkerStatus::Ready);
+        wait_for_event_fence(&app, "untracked-removed-queued").await;
+        note_tokenizer_removed(
+            &app.tokenizer_load_failures,
+            &app.worker_registry,
+            &model_id,
+        );
+        note_tokenizer_load_outcome(
+            &app.tokenizer_load_failures,
+            &app.tokenizer_registry,
+            &app.worker_registry,
+            &model_id,
+            &Err("deleted while in flight".to_owned()),
+        );
+        wait_for_event_fence(&app, "untracked-removed-settled").await;
+        assert!(!app.tokenizer_registry.contains(&model_id));
+        assert_eq!(app.tokenizer_load_failures.in_flight_count(&model_id), 0);
+        assert_eq!(
+            app.tokenizer_load_failures.get(&model_id),
+            Some(TokenizerLoadFailure::Removed)
+        );
 
         stop.send(()).expect("stop controller");
     };
