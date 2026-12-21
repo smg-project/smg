@@ -182,3 +182,21 @@ fn the_leaders_sweep_alone_says_the_block_sizes() {
     stores_by(&sizes, "wide", 32);
     assert!(gateways.unlike().is_empty(), "no tables to read");
 }
+
+#[test]
+fn an_unset_view_block_size_says_no_mismatch() {
+    let (_elector, store, sizes, gateways) = reading(true);
+    let mut document = PolicySpec::preset("cache_aware").expect("the preset");
+    document.generation = 1;
+    document.view.block_size = None;
+    let spec = AppliedSpec::validate(&document).expect("the preset validates");
+    store.apply(spec).expect("first generation");
+    stores_by(&sizes, "wide", 256);
+    assert!(
+        gateways.unlike().is_empty(),
+        "unset view.block_size warns nothing"
+    );
+
+    stands(&store, "cache_aware", 2, 16);
+    assert_eq!(gateways.unlike(), [said("wide", 16, 256)]);
+}

@@ -733,7 +733,7 @@ pub(super) fn decide_lent(
     let verdicts = if late.is_some_and(Made::passed) {
         None
     } else {
-        own.worker_verdicts(facts, &[members], loads, now)
+        own.worker_verdicts(facts, &[members], loads, now, true)
     };
     let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
         .judged_by(Role::Single, verdicts.as_ref())

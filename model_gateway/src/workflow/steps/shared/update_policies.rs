@@ -59,16 +59,15 @@ pub(crate) async fn start_kv_stream(
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {
-    fn warn_on_cache_aware_without_kv_events(
+    fn warn_on_zmq_without_kv_events(
         model_id: &str,
         worker: &Arc<dyn Worker>,
-        cache_aware: bool,
+        needs_kv_events: bool,
     ) {
-        if cache_aware && *worker.connection_mode() == ConnectionMode::Zmq {
+        if needs_kv_events && *worker.connection_mode() == ConnectionMode::Zmq {
             warn!(
-                "cache_aware policy for model {model_id} includes ZMQ worker {}: the ZMQ \
-                 transport has no KV-event stream, so cache tracking for it falls back to the \
-                 approximate prefix tree",
+                "Model {model_id} needs KV events, but ZMQ worker {} has no KV-event stream; \
+                 its cache events are not indexed",
                 worker.redacted_url()
             );
         }
@@ -182,7 +181,7 @@ impl UpdatePoliciesStep {
                 .worker_needs_kv_events(worker.as_ref());
             start_kv_stream(app_context, worker, needs_kv_events).await;
 
-            Self::warn_on_cache_aware_without_kv_events(&model_id, worker, needs_kv_events);
+            Self::warn_on_zmq_without_kv_events(&model_id, worker, needs_kv_events);
 
             if !updated_models.contains(&model_id) {
                 updated_models.push(model_id);
@@ -429,6 +428,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn under_the_engine_an_uncached_tokens_match_opens_kv_event_streams() {
+        let cases = [
+            (
+                "single",
+                r#"{ "match": { "model": "*", "uncached_tokens": { "max": 32 } }, "profile": "warm" },
+                   { "match": { "model": "*" }, "profile": "cold" }"#,
+                [
+                    (WorkerType::Regular, true),
+                    (WorkerType::Decode, false),
+                    (WorkerType::Encode, false),
+                ]
+                .as_slice(),
+            ),
+            (
+                "pd-pair",
+                r#"{ "match": { "model": "*", "uncached_tokens": { "max": 32 } },
+                     "plan": "pd-pair", "profile": { "prefill": "warm", "decode": "side" } },
+                   { "match": { "model": "*" },
+                     "plan": "pd-pair", "profile": { "prefill": "cold", "decode": "side" } }"#,
+                &[
+                    (WorkerType::Prefill, true),
+                    (WorkerType::Decode, false),
+                    (WorkerType::Regular, false),
+                ],
+            ),
+            (
+                "epd",
+                r#"{ "match": { "model": "*", "uncached_tokens": { "max": 32 } },
+                     "plan": "epd", "profile": { "encode": "side", "prefill": "warm", "decode": "side" } },
+                   { "match": { "model": "*" },
+                     "plan": "epd", "profile": { "encode": "side", "prefill": "cold", "decode": "side" } }"#,
+                &[
+                    (WorkerType::Prefill, true),
+                    (WorkerType::Decode, false),
+                    (WorkerType::Encode, false),
+                ],
+            ),
+        ];
+        for (plan, bindings, roles) in cases {
+            let text = format!(
+                r#"{{
+                  "apiVersion": "smg.policy/v1",
+                  "profiles": {{
+                    "warm": {{ "filter": ["healthy"], "score": ["least-load"], "pick": "best" }},
+                    "cold": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                    "side": {{ "filter": ["healthy"], "pick": "round-robin" }}
+                  }},
+                  "bindings": [{bindings}]
+                }}"#
+            );
+            let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+            for &(role, streams) in roles {
+                let mut config = RouterConfig::builder()
+                    .policy(PolicyConfig::RoundRobin)
+                    .build_unchecked();
+                config.grand_central = true;
+                let stages = config.stage_table(None);
+                let spec = config
+                    .hosted_policy(&document, &stages)
+                    .expect("the gateway takes the document");
+                let mut context = AppContext::clone(&app_context_for_tests(
+                    config.clone(),
+                    Arc::new(WorkerRegistry::new()),
+                ));
+                let policies = PolicyRegistry::of_config(&config);
+                policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
+                context.policy_registry = Arc::new(policies);
+                let monitor = Arc::new(KvEventMonitor::new());
+                context.kv_event_monitor = Some(Arc::clone(&monitor));
+                monitor.set_worker_registry(&context.worker_registry);
+                let app_context = Arc::new(context);
+
+                register(&app_context, grpc_worker(role), &[]).await;
+
+                assert_eq!(
+                    monitor.get_indexer(MODEL).is_some(),
+                    streams,
+                    "{plan} {role:?}"
+                );
+                monitor.stop().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_prefill_worker_placed_by_cache_aware_streams_its_kv_events() {
         let (app_context, monitor) = context_over(PolicyConfig::RoundRobin);
         app_context
@@ -589,8 +673,8 @@ mod tests {
 
     #[traced_test]
     #[test]
-    fn cache_aware_over_zmq_warns_that_kv_events_are_missing() {
-        UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
+    fn zmq_worker_needing_kv_events_warns_that_kv_events_are_missing() {
+        UpdatePoliciesStep::warn_on_zmq_without_kv_events(
             "glm-5.2",
             &worker("ipc:///tmp/smg-zmq/a.ipc", ConnectionMode::Zmq),
             true,
@@ -599,18 +683,20 @@ mod tests {
         assert!(logs_contain("has no KV-event stream"));
         assert!(logs_contain("glm-5.2"));
         assert!(logs_contain("ipc:///tmp/smg-zmq/a.ipc"));
+        assert!(!logs_contain("cache_aware"));
+        assert!(!logs_contain("approximate prefix tree"));
     }
 
     #[test]
-    fn kv_event_capable_and_non_cache_aware_workers_stay_quiet() {
+    fn grpc_workers_and_zmq_workers_needing_no_kv_events_stay_quiet() {
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
-        UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
+        UpdatePoliciesStep::warn_on_zmq_without_kv_events(
             "glm-5.2",
             &worker("grpc://worker:8080", ConnectionMode::Grpc),
             true,
         );
-        UpdatePoliciesStep::warn_on_cache_aware_without_kv_events(
+        UpdatePoliciesStep::warn_on_zmq_without_kv_events(
             "glm-5.2",
             &worker("ipc:///tmp/smg-zmq/a.ipc", ConnectionMode::Zmq),
             false,
