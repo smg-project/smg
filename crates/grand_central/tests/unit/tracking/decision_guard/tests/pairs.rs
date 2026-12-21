@@ -1122,9 +1122,13 @@ fn a_pair_dispatch_records_its_prefill_target_index_on_the_held_lease() {
             |_| {},
         )
         .expect("rollback returns unplaced decision");
-    assert!(rolled.is_some());
+    assert!(
+        matches!(rolled, Some(Decision::Pick(_))),
+        "expected rolled-back pick, got {rolled:?}"
+    );
     assert_eq!(later.lease().expect("prefill lease").lease.target_index, 1);
     assert!(later.decide_decode(&req, now).is_ok());
+    assert!(!later.decode_chosen());
     assert_eq!(later.lease().expect("prefill lease").lease.target_index, 1);
     drop(later);
 }

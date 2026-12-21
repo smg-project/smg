@@ -2146,15 +2146,12 @@ fn alternate_pair(
     .expect("an alternate-target placement")
 }
 
-#[test]
-fn an_alternate_target_cached_prefill_releases_its_full_charge_without_decode_again() {
+fn warmed() -> (&'static InProcess, Sides, Vec<u32>) {
     let mut document = keyed_by_block(pair_presets());
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let engine = hosted(&holding(document, 1, pair_limits_of(2 * PROMPT), 8));
     let sides = Sides::one_prefill();
-    let whole = f64::from(PROMPT);
     let seen = prompt(0);
-
     let entry = Entry(&seen);
     let mut warm = engine
         .place(&pairing(0, None, sides.lists(), &entry, &()))
@@ -2165,6 +2162,13 @@ fn an_alternate_target_cached_prefill_releases_its_full_charge_without_decode_ag
     drop(warm);
     engine.sweep(Instant::now());
     assert_eq!(loads(engine), [0.0], "warmup drained");
+    (engine, sides, seen)
+}
+
+#[test]
+fn an_alternate_target_cached_prefill_releases_its_full_charge_without_decode_again() {
+    let (engine, sides, seen) = warmed();
+    let whole = f64::from(PROMPT);
 
     for later in [false, true] {
         let mut completed = alternate_pair(engine, &sides, &seen, later);
@@ -2215,23 +2219,9 @@ fn an_alternate_target_cached_prefill_releases_its_full_charge_without_decode_ag
 
 #[test]
 fn an_alternate_target_cached_prefill_releases_its_full_charge_after_failed_decode_again() {
-    let mut document = keyed_by_block(pair_presets());
-    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    let engine = hosted(&holding(document, 1, pair_limits_of(2 * PROMPT), 8));
-    let sides = Sides::one_prefill();
+    let (engine, sides, seen) = warmed();
     let whole = f64::from(PROMPT);
-    let seen = prompt(0);
     let entry = Entry(&seen);
-
-    let mut warm = engine
-        .place(&pairing(0, None, sides.lists(), &entry, &()))
-        .map(Placement::kept)
-        .expect("warmup placement");
-    warm.sent(Side::Prefill);
-    warm.ended(Side::Prefill, Outcome::reported(200, TransportClass::Ok));
-    drop(warm);
-    engine.sweep(Instant::now());
-    assert_eq!(loads(engine), [0.0], "warmup drained");
 
     let again_req = || {
         let mut req = pairing(-100, None, sides.lists(), &entry, &());
@@ -2292,11 +2282,20 @@ fn an_alternate_target_cached_prefill_releases_its_full_charge_after_failed_deco
             "complete={complete}: rolled-back decode_again leaves zero phantom tokens"
         );
     }
+}
+
+#[test]
+fn an_alternate_target_cached_prefill_releases_its_full_charge_after_decode_again_succeeds() {
+    let (engine, sides, seen) = warmed();
+    let whole = f64::from(PROMPT);
+    let entry = Entry(&seen);
+    let mut req = pairing(-100, None, sides.lists(), &entry, &());
+    req.decode_again = true;
 
     let mut succeeded = alternate_pair(engine, &sides, &seen, true);
     succeeded.sent(Side::Prefill);
     assert_eq!(loads(engine), [whole]);
-    assert_eq!(succeeded.decode_again(&again_req()), Ok(()));
+    assert_eq!(succeeded.decode_again(&req), Ok(()));
     assert_eq!(
         succeeded
             .lease_mut()
