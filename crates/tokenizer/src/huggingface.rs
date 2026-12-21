@@ -4182,11 +4182,7 @@ impl HuggingFaceTokenizer {
     ) -> Result<ChatTemplateOutput> {
         // V3.2 writes the header inside user/developer/tool renders before any
         // trailing system text, so the final message's role decides.
-        let last_role = messages.last().and_then(|m| m.get("role")?.as_str());
-        let last_is_assistant = last_role == Some("assistant")
-            || last_role
-                .is_some_and(|r| r.len() > "assistant".len() && marks::strip(r) == "assistant");
-        let mut spans =
+        let (mut spans, last_is_assistant) =
             apply_deepseek_v32_spans(messages, params, assistant_prefix.map_or(0, str::len))?;
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
@@ -4443,7 +4439,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 .map(inkling2::Segment::text)
                 .collect()),
             Renderer::DeepseekV32 => {
-                apply_deepseek_v32_spans(messages, &params, 0).map(marks::SpanPrompt::into_text)
+                apply_deepseek_v32_spans(messages, &params, 0).map(|(spans, _)| spans.into_text())
             }
             _ => self
                 .render_marked(Cow::Borrowed(messages), params)
@@ -4818,7 +4814,7 @@ fn apply_deepseek_v32_spans(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
     prefix_reserve: usize,
-) -> Result<marks::SpanPrompt> {
+) -> Result<(marks::SpanPrompt, bool)> {
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path): the encoder renders it as a user turn under a

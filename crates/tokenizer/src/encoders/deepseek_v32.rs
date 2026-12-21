@@ -720,8 +720,9 @@ pub(crate) fn render_messages(
     Ok(scratch)
 }
 
-/// Direct-span counterpart of [`render_messages`]: emits plain prompt text and
-/// control-token byte ranges in one pass without `marks::flatten`.
+/// Direct-span counterpart of [`render_messages`]: emits plain prompt text,
+/// control-token byte ranges, and whether the rendered final turn was an
+/// assistant message, in one pass without `marks::flatten`.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "the same signature as `encode_messages`"
@@ -731,13 +732,16 @@ pub(crate) fn render_spans(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
     prefix_reserve: usize,
-) -> Result<SpanPrompt, DsEncodingError> {
+) -> Result<(SpanPrompt, bool), DsEncodingError> {
     #[cfg(test)]
     tests::V32_SPAN_CALLS.with(|c| c.set(c.get() + 1));
-    render_into(messages, thinking_mode, *params, |full| {
+    let mut last_is_assistant = false;
+    let spans = render_into(messages, thinking_mode, *params, |full| {
+        last_is_assistant = full.last().is_some_and(|m| text(m, "role") == "assistant");
         let (bytes, ctrls) = base_span_capacity(full, params.add_default_bos_token, prefix_reserve);
         SpanPrompt::with_capacity(bytes, ctrls)
-    })
+    })?;
+    Ok((spans, last_is_assistant))
 }
 
 // ---------------------------------------------------------------------------
@@ -805,7 +809,15 @@ pub(crate) mod tests {
         let v32_before = v32_span_calls();
         let direct_before = marks::DIRECT_SPAN_CALLS.with(std::cell::Cell::get);
         let flatten_before = marks::FLATTEN_CALLS.with(std::cell::Cell::get);
-        let spans = render_spans(msgs, mode, &params, prefix_reserve).expect(label);
+        let (spans, last_is_assistant) =
+            render_spans(msgs, mode, &params, prefix_reserve).expect(label);
+        assert_eq!(
+            last_is_assistant,
+            marks::without_marks(msgs)
+                .last()
+                .is_some_and(|m| text(m, "role") == "assistant"),
+            "{label}: last_is_assistant mismatch"
+        );
         assert_eq!(
             v32_span_calls() - v32_before,
             1,
@@ -967,7 +979,7 @@ pub(crate) mod tests {
     #[test]
     fn render_spans_reserves_prefix_capacity_without_realloc() {
         let msgs = [user("Hello")];
-        let mut spans =
+        let (mut spans, _) =
             render_spans(&msgs, ThinkingMode::Chat, &EncodeParams::default(), 32).unwrap();
         let rendered_len = spans.text().len();
         let ptr_before = spans.text().as_ptr();
@@ -995,7 +1007,7 @@ pub(crate) mod tests {
             + ASSISTANT_SP_TOKEN.len()
             + THINKING_END_TOKEN.len();
         assert_eq!(base_span_capacity(&msgs, true, 0), (expected_len, 4));
-        let spans = render_spans(&msgs, ThinkingMode::Chat, &default_p, 0).unwrap();
+        let (spans, _) = render_spans(&msgs, ThinkingMode::Chat, &default_p, 0).unwrap();
         let text = spans.into_text();
         assert_eq!(text.len(), expected_len);
 
