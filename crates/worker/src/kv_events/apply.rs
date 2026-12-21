@@ -848,13 +848,14 @@ impl GroupsShown {
             return Admission::Remote;
         }
         match (kind, group_idx) {
-            (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
+            (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) && tokenful => {
                 self.main_shown = true;
                 if let Some(group) = group {
                     self.non_main_groups.retain(|&known| known != group);
                 }
                 Admission::Main
             }
+            (Some(kind), _) if MAIN_ATTENTION_KINDS.contains(&kind) => Admission::Main,
             (Some(_), Some(group)) if tokenful && !self.main_shown => {
                 self.main_signal(group);
                 Admission::MainSignal
@@ -934,7 +935,7 @@ impl GroupsShown {
         let mut hybrid = false;
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) || malformed_store(stored).is_some() {
+                if foreign(stored) || !tokenful(stored) {
                     continue;
                 }
                 let main = match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {

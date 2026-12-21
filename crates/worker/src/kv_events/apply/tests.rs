@@ -1861,7 +1861,7 @@ fn mixed_blocks_and_flat_fields_are_rejected_uniformly() {
 }
 
 #[test]
-fn malformed_flat_store_does_not_clear_window_only_prefix_index() {
+fn malformed_or_tokenless_flat_store_does_not_clear_window_only_prefix_index() {
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://w1:8000").unwrap();
     let mut wb = WorkerIndexState::default();
@@ -1883,43 +1883,75 @@ fn malformed_flat_store_does_not_clear_window_only_prefix_index() {
         apply_batch_measured(&batch1, "http://w1:8000", w1, &indexer, &mut wb).stored_blocks,
         1
     );
-    assert_eq!(indexer.current_size(), 1);
 
-    let malformed_ungrouped = flat_store(vec![10, 11], vec![99], 4);
     let mut malformed_group = flat_store(vec![20, 21], vec![88], 4);
     malformed_group.group_idx = Some(1);
     malformed_group.kv_cache_spec_kind = Some("sliding_window".to_string());
     malformed_group.kv_cache_spec_sliding_window = Some(64);
-    let bad_batch = store_batch(2, vec![malformed_ungrouped, malformed_group.clone()]);
+    let bad_batch = store_batch(
+        2,
+        vec![
+            flat_store(vec![10, 11], vec![99], 4),
+            malformed_group.clone(),
+        ],
+    );
     let stats = apply_batch_measured(&bad_batch, "http://w1:8000", w1, &indexer, &mut wb);
     assert_eq!((stats.stored_blocks, indexer.current_size()), (0, 1));
+    apply_group_stored(&malformed_group, 1 << 1, w1, &indexer, &mut wb);
+
+    let mut main_flat_hash_only = flat_store(vec![11], Vec::new(), 4);
+    main_flat_hash_only.group_idx = Some(1);
+    main_flat_hash_only.kv_cache_spec_kind = Some("full_attention".to_string());
+    let legacy_tokenless = KvBlocksStored {
+        blocks: vec![KvBlock {
+            block_hash: 12,
+            block_size: 4,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let tokenless_batch = store_batch(
+        3,
+        vec![
+            flat_store(vec![10], Vec::new(), 4),
+            main_flat_hash_only.clone(),
+            legacy_tokenless,
+            KvBlocksStored::default(),
+        ],
+    );
+    apply_batch_measured(&tokenless_batch, "http://w1:8000", w1, &indexer, &mut wb);
+    apply_event(&store_event(main_flat_hash_only), w1, &indexer, &mut wb);
     assert_eq!(
         (
+            indexer.current_size(),
             wb.counters.main_signal_dropped,
-            wb.counters.mismatched_hash_stores
+            wb.counters.mismatched_hash_stores,
+            wb.counters.tokenless_stores,
         ),
-        (0, 2)
+        (1, 0, 3, 4)
     );
     assert!(!wb.shown.main_shown && !wb.shown.knows_group(1) && wb.groups.is_none());
 
-    apply_group_stored(&malformed_group, 1 << 1, w1, &indexer, &mut wb);
-    assert_eq!(
-        (wb.counters.mismatched_hash_stores, wb.counters.group_stores),
-        (3, 0)
-    );
-
-    let batch3 = store_batch(3, vec![window_store(2, Some(1), &SECOND)]);
-    apply_batch_measured(&batch3, "http://w1:8000", w1, &indexer, &mut wb);
+    let batch4 = store_batch(4, vec![window_store(2, Some(1), &SECOND)]);
+    apply_batch_measured(&batch4, "http://w1:8000", w1, &indexer, &mut wb);
     assert_eq!(
         (
             indexer.current_size(),
             wb.counters.window_only_stores,
-            wb.counters.group_stores
+            wb.counters.group_stores,
         ),
         (2, 2, 0)
     );
     let q = compute_request_content_hashes(&[10, 20, 30, 40, 50, 60, 70, 80], 4);
     assert_eq!(indexer.find_matches(&q, false).scores.get(&w1), Some(&2));
+
+    let mut hash_only_group = flat_store(vec![1, 2], Vec::new(), 8);
+    hash_only_group.group_idx = Some(1);
+    hash_only_group.kv_cache_spec_kind = Some("mamba".to_string());
+    let batch5 = store_batch(5, vec![hash_only_group]);
+    apply_batch_measured(&batch5, "http://w1:8000", w1, &indexer, &mut wb);
+    assert!(!wb.shown.main_shown && wb.shown.knows_group(1) && wb.groups.is_some());
+    assert_eq!((indexer.current_size(), wb.counters.group_stores), (2, 1));
 }
 
 #[test]

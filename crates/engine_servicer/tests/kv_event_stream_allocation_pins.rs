@@ -156,19 +156,19 @@ type Stream =
 
 const UNTIL_DEADLINE: Duration = Duration::from_secs(10);
 
-async fn until(stream: &mut Stream, seq: u64) {
+async fn until(stream: &mut Stream, seq: u64) -> common_proto::KvEventBatch {
     let wait = async {
         loop {
             let batch = stream.next().await.expect("stream open").expect("a batch");
             if batch.sequence_number == seq && !batch.events.is_empty() {
-                return;
+                return batch;
             }
         }
     };
-    assert!(
-        tokio::time::timeout(UNTIL_DEADLINE, wait).await.is_ok(),
-        "the batch of sequence {seq} did not arrive within {UNTIL_DEADLINE:?}"
-    );
+    let Ok(batch) = tokio::time::timeout(UNTIL_DEADLINE, wait).await else {
+        panic!("the batch of sequence {seq} did not arrive within {UNTIL_DEADLINE:?}");
+    };
+    batch
 }
 
 async fn calls_per_window(bed: &mut Bed, streams: &mut [Stream]) -> usize {
@@ -254,12 +254,12 @@ async fn pin_flat_wire() {
                 })
                 .expect("fast"),
         );
-        let _ = legacy.next().await;
-        let _ = fast.next().await;
+        let _ = until(&mut legacy, 0).await;
+        let _ = until(&mut fast, 0).await;
         let body = payload_with_bs(1, block_size);
         bed.publisher.send(frame(1, &body)).await.expect("publish");
-        let legacy_batch = legacy.next().await.expect("open").expect("batch");
-        let fast_batch = fast.next().await.expect("open").expect("batch");
+        let legacy_batch = until(&mut legacy, 1).await;
+        let fast_batch = until(&mut fast, 1).await;
 
         let legacy_wire = legacy_batch.encode_to_vec();
         let fast_wire = fast_batch.encode_to_vec();

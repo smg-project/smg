@@ -5161,10 +5161,11 @@ fn apply_batch_to_chain(
     worker: u32,
     index: &kv_index::ChainIndex,
     held: &mut kv_index::ChainBlockMap,
+    expected_missing_parent: Option<i64>,
 ) {
     use kv_index::{
         salt::{content_hash_with_seed, namespace_seed},
-        ContentHash, SequenceHash, StoredBlock,
+        ApplyError, ContentHash, SequenceHash, StoredBlock,
     };
 
     for event in &batch.events {
@@ -5202,8 +5203,17 @@ fn apply_batch_to_chain(
                         .collect()
                 };
                 let parent = stored.parent_block_hash.map(SequenceHash::from);
-                if index.apply_stored(worker, &blocks, parent, held).is_err() {
-                    let _ = index.apply_stored(worker, &blocks, None, held);
+                match index.apply_stored(worker, &blocks, parent, held) {
+                    Ok(()) => {}
+                    Err(ApplyError::ParentBlockNotFound | ApplyError::WorkerNotTracked)
+                        if expected_missing_parent.is_some()
+                            && stored.parent_block_hash == expected_missing_parent =>
+                    {
+                        index
+                            .apply_stored(worker, &blocks, None, held)
+                            .expect("fallback apply at root succeeds");
+                    }
+                    Err(err) => panic!("apply_stored failed for parent {parent:?}: {err}"),
                 }
             }
             None => {}
@@ -5250,7 +5260,14 @@ async fn content_hashes_only_live_replay_and_snapshot_match_legacy_chain_index()
     let mut fast = lab.relay.subscribe(fast_req(0)).expect("fast sub");
     let _ = read(&mut fast).await;
 
-    let p1 = namespaced_store_payload(1.0, &[10, 11], None, &[1, 2, 3, 4, 5, 6, 7, 8], None, None);
+    let p1 = namespaced_store_payload(
+        1.0,
+        &[10, 11],
+        None,
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
     let p2 = namespaced_store_payload(
         2.0,
         &[12],
@@ -5341,25 +5358,62 @@ async fn content_hashes_only_live_replay_and_snapshot_match_legacy_chain_index()
     )));
 
     let fast_idx = kv_index::ChainIndex::with_max_workers(16);
+    let replay_idx = kv_index::ChainIndex::with_max_workers(16);
     let legacy_idx = kv_index::ChainIndex::with_max_workers(16);
     let snap_idx = kv_index::ChainIndex::with_max_workers(16);
-    let (fw, lw, sw) = (
+    let (fw, rw, lw, sw) = (
         fast_idx.intern_worker("w").unwrap(),
+        replay_idx.intern_worker("w").unwrap(),
         legacy_idx.intern_worker("w").unwrap(),
         snap_idx.intern_worker("w").unwrap(),
     );
-    let (mut fheld, mut lheld, mut sheld) = (
+    let (mut fheld, mut rheld, mut lheld, mut sheld) = (
+        kv_index::ChainBlockMap::default(),
         kv_index::ChainBlockMap::default(),
         kv_index::ChainBlockMap::default(),
         kv_index::ChainBlockMap::default(),
     );
-    for b in [&f1, &f2, &f3, &f4] {
-        apply_batch_to_chain(b, fw, &fast_idx, &mut fheld);
+    for b in [&f1, &f2] {
+        apply_batch_to_chain(b, fw, &fast_idx, &mut fheld, None);
     }
-    for b in [&legacy_snap, &l3, &f4] {
-        apply_batch_to_chain(b, lw, &legacy_idx, &mut lheld);
+    for b in [&f1, &r2] {
+        apply_batch_to_chain(b, rw, &replay_idx, &mut rheld, None);
     }
-    apply_batch_to_chain(&fast_snap, sw, &snap_idx, &mut sheld);
+    apply_batch_to_chain(&legacy_snap, lw, &legacy_idx, &mut lheld, None);
+
+    let q_chain = kv_index::salt::namespaced_request_content_hashes(
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        4,
+        Some("adapter-x"),
+        Some("tenant-y"),
+    );
+    assert_eq!(
+        fast_idx.find_matches(&q_chain, false).scores.get(&fw),
+        Some(&3)
+    );
+    assert_eq!(
+        replay_idx.find_matches(&q_chain, false).scores.get(&rw),
+        Some(&3)
+    );
+    assert_eq!(
+        legacy_idx.find_matches(&q_chain, false).scores.get(&lw),
+        Some(&3)
+    );
+
+    for b in [&f3, &f4] {
+        apply_batch_to_chain(b, fw, &fast_idx, &mut fheld, None);
+    }
+    for b in [&l3, &f4] {
+        apply_batch_to_chain(b, lw, &legacy_idx, &mut lheld, None);
+    }
+    apply_batch_to_chain(&fast_snap, sw, &snap_idx, &mut sheld, Some(10));
+
+    assert_eq!(fast_idx.find_matches(&q_chain, false).scores.get(&fw), None);
+    assert_eq!(
+        legacy_idx.find_matches(&q_chain, false).scores.get(&lw),
+        None
+    );
+    assert_eq!(snap_idx.find_matches(&q_chain, false).scores.get(&sw), None);
 
     let q_ns = kv_index::salt::namespaced_request_content_hashes(
         &[101, 102, 103, 104, 105, 106, 107, 108],
@@ -5525,6 +5579,56 @@ async fn flat_snapshot_splits_runs_when_width_or_token_presence_changes() {
     let snap_stores = stored_summary(&snap);
     assert!(snap_stores.contains(&live_tok[0]));
     assert!(snap_stores.contains(&live_tokless[0]));
+
+    let mut state = LiveState::new();
+    let make_store =
+        |seq: u64, hash: i64, parent: Option<i64>, tokens: Vec<u32>| common::KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(0),
+            events: vec![common::KvCacheEvent {
+                event_id: seq,
+                data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                    blocks: vec![common::KvBlock {
+                        block_hash: hash,
+                        token_ids: tokens,
+                        block_size: 4,
+                        ..Default::default()
+                    }],
+                    parent_block_hash: parent,
+                    tier: Some(KvCacheTier::Device as i32),
+                    medium: Some("GPU".to_string()),
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        };
+    state.apply(&make_store(1, 400, None, vec![1, 2, 3, 4]));
+    state.apply(&make_store(2, 401, Some(400), Vec::new()));
+    let mut direct_chunk = SnapshotChunks::at(state.snapshot(), 2, 1.0, 0)
+        .next_chunk()
+        .expect("snapshot chunk");
+    project_batch_prehashed(&mut direct_chunk);
+    let expected_parent_hash = kv_index::salt::content_hash_with_seed(
+        &[1, 2, 3, 4],
+        kv_index::salt::namespace_seed(None, None),
+    )
+    .0;
+    assert_eq!(
+        stored_summary(&direct_chunk),
+        vec![
+            (4, vec![400], vec![expected_parent_hash]),
+            (4, vec![401], Vec::new()),
+        ]
+    );
+    let direct_parents: Vec<Option<i64>> = direct_chunk
+        .events
+        .iter()
+        .filter_map(|e| match &e.data {
+            Some(kv_cache_event::Data::Stored(s)) => Some(s.parent_block_hash),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(direct_parents, vec![None, Some(400)]);
 }
 
 #[tokio::test]
