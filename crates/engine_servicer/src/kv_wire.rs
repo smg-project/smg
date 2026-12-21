@@ -668,16 +668,63 @@ impl Namespace {
 /// Per-rank, per-tier cap on dropped block hashes tracked so descendants are not re-rooted.
 pub const OMITTED_BLOCKS_CAP: usize = 65_536;
 
+#[derive(Clone, Copy)]
+struct OmittedEntry {
+    generation: u64,
+    omitted: bool,
+    suppressed: u8,
+}
+
 #[derive(Default)]
 struct OmittedBlocks {
-    entries: HashMap<i64, u64>,
+    entries: HashMap<i64, OmittedEntry>,
     order: VecDeque<(i64, u64)>,
     next_gen: u64,
 }
 
 impl OmittedBlocks {
+    fn upsert(&mut self, hash: i64, cap: usize, mark_omitted: bool, add_suppressed: bool) {
+        if cap == 0 {
+            return;
+        }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        let existed = if let Some(entry) = self.entries.get_mut(&hash) {
+            entry.generation = generation;
+            entry.omitted |= mark_omitted;
+            if add_suppressed {
+                entry.suppressed = entry.suppressed.saturating_add(1).min(COPIES_CAP_U8);
+            }
+            true
+        } else {
+            self.entries.insert(
+                hash,
+                OmittedEntry {
+                    generation,
+                    omitted: mark_omitted,
+                    suppressed: u8::from(add_suppressed),
+                },
+            );
+            false
+        };
+        self.order.push_back((hash, generation));
+        if !existed && self.entries.len() > cap {
+            while let Some((oldest_hash, oldest_gen)) = self.order.pop_front() {
+                if self.entries.get(&oldest_hash).map(|e| e.generation) == Some(oldest_gen) {
+                    self.entries.remove(&oldest_hash);
+                    break;
+                }
+            }
+        }
+        if self.order.len() >= cap.saturating_mul(2) {
+            self.order.retain(|&(queued, queued_gen)| {
+                self.entries.get(&queued).map(|e| e.generation) == Some(queued_gen)
+            });
+        }
+    }
+
     fn contains_and_touch(&mut self, hash: i64, cap: usize) -> bool {
-        if !self.entries.contains_key(&hash) {
+        if !self.entries.get(&hash).is_some_and(|entry| entry.omitted) {
             return false;
         }
         self.insert(hash, cap);
@@ -685,34 +732,33 @@ impl OmittedBlocks {
     }
 
     fn insert(&mut self, hash: i64, cap: usize) {
-        if cap == 0 {
-            return;
-        }
-        self.next_gen = self.next_gen.wrapping_add(1);
-        let generation = self.next_gen;
-        let existed = self.entries.insert(hash, generation).is_some();
-        self.order.push_back((hash, generation));
-        if !existed && self.entries.len() > cap {
-            while let Some((oldest_hash, oldest_gen)) = self.order.pop_front() {
-                if self.entries.get(&oldest_hash) == Some(&oldest_gen) {
-                    self.entries.remove(&oldest_hash);
-                    break;
-                }
-            }
-        }
-        if self.order.len() >= cap.saturating_mul(2) {
-            self.order
-                .retain(|&(queued, queued_gen)| self.entries.get(&queued) == Some(&queued_gen));
+        self.upsert(hash, cap, true, false);
+    }
+
+    fn prune(&mut self, hash: i64, drop_entry: bool) {
+        if drop_entry && self.entries.remove(&hash).is_some() && self.entries.is_empty() {
+            self.order.clear();
         }
     }
 
     fn remove(&mut self, hash: i64) {
-        if !self.entries.is_empty()
-            && self.entries.remove(&hash).is_some()
-            && self.entries.is_empty()
-        {
-            self.order.clear();
-        }
+        let drop_entry = self.entries.get_mut(&hash).is_some_and(|entry| {
+            entry.omitted = false;
+            entry.suppressed == 0
+        });
+        self.prune(hash, drop_entry);
+    }
+
+    fn take_suppressed(&mut self, hash: i64) -> bool {
+        let (taken, drop_entry) = match self.entries.get_mut(&hash) {
+            Some(entry) if entry.suppressed > 0 => {
+                entry.suppressed -= 1;
+                (true, !entry.omitted && entry.suppressed == 0)
+            }
+            _ => (false, false),
+        };
+        self.prune(hash, drop_entry);
+        taken
     }
 }
 
@@ -731,6 +777,7 @@ const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 struct RankState {
     tiers: HashMap<i32, TierState>,
     groups: HashMap<u32, bool>,
+    main_seen: bool,
     /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
     /// reach the record once the rank has a main group.
     window_forwarded: HashSet<i64>,
@@ -738,7 +785,17 @@ struct RankState {
 
 impl RankState {
     fn main_seen(&self) -> bool {
-        self.groups.values().any(|&main| main)
+        self.main_seen || self.groups.values().any(|&main| main)
+    }
+
+    fn has_live_indexed_copy(&self, hash: i64) -> bool {
+        [KvCacheTier::Device as i32, KvCacheTier::Host as i32]
+            .iter()
+            .any(|t| {
+                self.tiers
+                    .get(t)
+                    .is_some_and(|b| b.copies.contains_key(&hash))
+            })
     }
 }
 
@@ -917,17 +974,13 @@ impl Normalizer {
         // main store in the same step and would otherwise look like a window-only signal.
         let rank = batch.dp_rank.unwrap_or(-1);
         for event in &batch.events {
-            if let WireEvent::BlockStored(stored) = event {
-                if let (Some(group), Some(kind)) = (
-                    stored.tail.group_idx,
-                    stored.tail.kv_cache_spec_kind.as_deref(),
-                ) {
-                    self.ranks
-                        .entry(rank)
-                        .or_default()
-                        .groups
-                        .insert(group, MAIN_ATTENTION_KINDS.contains(&kind));
-                }
+            let tail = match event {
+                WireEvent::BlockStored(stored) => &stored.tail,
+                WireEvent::MalformedStored(_, _, tail) => tail,
+                _ => continue,
+            };
+            if tail.kv_cache_spec_kind.is_some() {
+                let _ = self.classify(tail, rank, true);
             }
         }
         let mut events = Vec::with_capacity(batch.events.len());
@@ -955,7 +1008,14 @@ impl Normalizer {
         }
     }
 
-    fn record_omitted(&mut self, rank: i32, tier: KvCacheTier, hashes: &[BlockHash]) {
+    fn record_omitted(
+        &mut self,
+        rank: i32,
+        tier: KvCacheTier,
+        hashes: &[BlockHash],
+        add_suppressed: bool,
+        suppress_live: bool,
+    ) {
         let cap = self.omitted_cap();
         if hashes.is_empty() || cap == 0 {
             return;
@@ -968,37 +1028,22 @@ impl Normalizer {
             .entry(tier as i32)
             .or_default();
         for hash in hashes {
-            if !blocks.copies.contains_key(&hash.0) {
-                blocks.omitted.insert(hash.0, cap);
+            let live = blocks.copies.contains_key(&hash.0);
+            if !live {
+                blocks.omitted.upsert(hash.0, cap, true, add_suppressed);
+            } else if suppress_live {
+                blocks.omitted.upsert(hash.0, cap, false, true);
             }
         }
     }
 
     fn record_malformed_omitted(&mut self, rank: i32, tail: &EventTail, hashes: &[BlockHash]) {
-        if hashes.is_empty()
-            || is_residency_agent(tail.ownership.as_deref())
-            || locality_of(tail.locality.as_deref()).is_err()
-        {
-            return;
-        }
-        let Some(tier) = tier_of(tail.medium.as_deref()) else {
+        let Ok(Admitted { tier, lane, .. }) = self.classify(tail, rank, true) else {
             return;
         };
-        if let Some(group) = tail.group_idx {
-            let state = self.ranks.get(&rank);
-            let main = tail.kv_cache_spec_kind.as_deref().map_or_else(
-                || {
-                    state
-                        .and_then(|s| s.groups.get(&group).copied())
-                        .unwrap_or(true)
-                },
-                |kind| MAIN_ATTENTION_KINDS.contains(&kind),
-            );
-            if !main && state.is_some_and(RankState::main_seen) {
-                return;
-            }
+        if lane != Lane::Group {
+            self.record_omitted(rank, tier, hashes, true, false);
         }
-        self.record_omitted(rank, tier, hashes);
     }
 
     pub fn normalize(
@@ -1038,20 +1083,18 @@ impl Normalizer {
         })
     }
 
-    fn admit(
+    fn classify(
         &mut self,
         tail: &EventTail,
         rank: i32,
-        event_id: u64,
         learn_group: bool,
     ) -> Result<Admitted, DropReason> {
         if is_residency_agent(tail.ownership.as_deref()) {
-            return Err(self.drop(DropReason::UnsupportedOwnership, event_id));
+            return Err(DropReason::UnsupportedOwnership);
         }
-        let locality = locality_of(tail.locality.as_deref())
-            .map_err(|()| self.drop(DropReason::NonLocalLocality, event_id))?;
-        let tier = tier_of(tail.medium.as_deref())
-            .ok_or_else(|| self.drop(DropReason::UnknownMedium, event_id))?;
+        let locality =
+            locality_of(tail.locality.as_deref()).map_err(|()| DropReason::NonLocalLocality)?;
+        let tier = tier_of(tail.medium.as_deref()).ok_or(DropReason::UnknownMedium)?;
         let mut lane = Lane::Main;
         if let Some(group) = tail.group_idx {
             let state = self.ranks.entry(rank).or_default();
@@ -1073,12 +1116,31 @@ impl Normalizer {
                     Lane::WindowOnly
                 };
             }
+        } else if let Some(kind) = tail.kv_cache_spec_kind.as_deref() {
+            if MAIN_ATTENTION_KINDS.contains(&kind) {
+                if learn_group {
+                    self.ranks.entry(rank).or_default().main_seen = true;
+                }
+            } else {
+                lane = Lane::Group;
+            }
         }
         Ok(Admitted {
             tier,
             locality,
             lane,
         })
+    }
+
+    fn admit(
+        &mut self,
+        tail: &EventTail,
+        rank: i32,
+        event_id: u64,
+        learn_group: bool,
+    ) -> Result<Admitted, DropReason> {
+        self.classify(tail, rank, learn_group)
+            .map_err(|reason| self.drop(reason, event_id))
     }
 
     fn forward_stored(
@@ -1196,7 +1258,9 @@ impl Normalizer {
         };
         let bigrams = bigram_words.is_some();
         if stored.block_hashes.is_empty() || token_ids.is_empty() {
-            self.record_omitted(rank, tier, &stored.block_hashes);
+            if !(stored.block_size == 0 && stored.parent_block_hash.is_none()) {
+                self.record_omitted(rank, tier, &stored.block_hashes, false, false);
+            }
             return Err(self.drop(DropReason::Placeholder, event_id));
         }
         // A sliding window can name only the newest blocks of a full step. Align fewer hashes
@@ -1205,7 +1269,7 @@ impl Normalizer {
             .ok()
             .filter(|&width| width > 0 && i32::try_from(width).is_ok());
         let Some(width) = width else {
-            self.record_omitted(rank, tier, &stored.block_hashes);
+            self.record_omitted(rank, tier, &stored.block_hashes, true, false);
             return Err(self.drop(DropReason::UnalignedBlocks, event_id));
         };
         let span = token_ids.len();
@@ -1218,7 +1282,7 @@ impl Normalizer {
                 true
             }
             _ => {
-                self.record_omitted(rank, tier, &stored.block_hashes);
+                self.record_omitted(rank, tier, &stored.block_hashes, true, false);
                 return Err(self.drop(DropReason::UnalignedBlocks, event_id));
             }
         };
@@ -1228,20 +1292,24 @@ impl Normalizer {
                 seen.insert(parent.0);
             }
             if stored.block_hashes.iter().any(|hash| !seen.insert(hash.0)) {
-                self.record_omitted(rank, tier, &stored.block_hashes);
+                self.record_omitted(rank, tier, &stored.block_hashes, false, false);
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
         }
         let omitted_cap = self.omitted_cap();
         if let Some(parent) = stored.parent_block_hash {
-            if self
-                .ranks
-                .get_mut(&rank)
-                .and_then(|state| state.tiers.get_mut(&(tier as i32)))
-                .is_some_and(|blocks| blocks.omitted.contains_and_touch(parent.0, omitted_cap))
-            {
-                self.record_omitted(rank, tier, &stored.block_hashes);
-                return Err(self.drop(DropReason::DroppedParent, event_id));
+            if let Some(state) = self.ranks.get_mut(&rank) {
+                let live_indexed = matches!(tier, KvCacheTier::Device | KvCacheTier::Host)
+                    && state.has_live_indexed_copy(parent.0);
+                if !live_indexed
+                    && state
+                        .tiers
+                        .get_mut(&(tier as i32))
+                        .is_some_and(|b| b.omitted.contains_and_touch(parent.0, omitted_cap))
+                {
+                    self.record_omitted(rank, tier, &stored.block_hashes, true, true);
+                    return Err(self.drop(DropReason::DroppedParent, event_id));
+                }
             }
         }
 
@@ -1376,7 +1444,22 @@ impl Normalizer {
             locality,
             lane,
         } = self.admit(&removed.tail, rank, event_id, false)?;
-        let block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
+        let mut block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
+        if lane != Lane::Group {
+            if let Some(blocks_state) = self
+                .ranks
+                .get_mut(&rank)
+                .and_then(|state| state.tiers.get_mut(&(tier as i32)))
+            {
+                block_hashes.retain(|&hash| {
+                    !(blocks_state.omitted.take_suppressed(hash)
+                        && blocks_state.copies.contains_key(&hash))
+                });
+                if block_hashes.is_empty() && !removed.block_hashes.is_empty() {
+                    return Err(self.drop(DropReason::DroppedParent, event_id));
+                }
+            }
+        }
         if let Some(state) = self.ranks.get_mut(&rank) {
             let drop_copy = |blocks_state: &mut TierState, hash: i64| {
                 if let Some(copies) = blocks_state.copies.get_mut(&hash) {

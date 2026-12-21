@@ -9,8 +9,8 @@ use smg_grpc_client::common_proto::KvCacheTier;
 use smg_worker::kv_events::apply::{apply_events, BlockIndex, HeldBlocks, WorkerIndexState};
 
 use super::{
-    batch_from, is_residency_agent_event, normalize, one, store, with, DropReason, Normalizer,
-    OmittedBlocks, OMITTED_BLOCKS_CAP,
+    batch_from, is_residency_agent_event, normalize, one, remove, removed, store, with, DropReason,
+    Normalizer, OmittedBlocks, OMITTED_BLOCKS_CAP,
 };
 
 #[derive(Default)]
@@ -520,4 +520,264 @@ fn normalizer_omitted_state_evicts_past_cap_and_stays_bounded_at_default_cap() {
         b_retained.events.is_empty(),
         "newest hash stays omitted at cap"
     );
+}
+
+#[test]
+fn restoring_suppressed_child_reconciles_first_removal_without_rerooting() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1:8000");
+    let mut wb = WorkerIndexState::default();
+    let mut event_id = 0;
+
+    let b0 = normalize(
+        &mut normalizer,
+        one(vec![
+            wide_store(&[10], None),
+            store(&[11], Some(10), &[5, 6, 7, 8]),
+        ]),
+        0,
+        &mut event_id,
+    );
+    assert!(b0.events.is_empty());
+    apply_events(&b0.events, w1, &indexer, &mut wb);
+
+    let b1 = normalize(
+        &mut normalizer,
+        one(vec![
+            store(&[10, 11], None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            remove(&[11]),
+            store(&[12], Some(11), &[9, 10, 11, 12]),
+        ]),
+        1,
+        &mut event_id,
+    );
+    assert_eq!(b1.events.len(), 2, "first removal of 11 is reconciled");
+    apply_events(&b1.events, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.parentless_stores, 0);
+    assert_eq!(
+        indexer.depth(w1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+        3
+    );
+    assert!(wb.blocks.contains_key(SequenceHash::from(11i64)));
+
+    let b2 = normalize(&mut normalizer, one(vec![remove(&[11])]), 2, &mut event_id);
+    assert_eq!(b2.events.len(), 1, "second removal of 11 forwards");
+    apply_events(&b2.events, w1, &indexer, &mut wb);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(11i64)));
+
+    let b3 = normalize(
+        &mut normalizer,
+        one(vec![
+            wide_store(&[20], None),
+            store(&[21], Some(20), &[25, 26, 27, 28]),
+            store(&[29], None, &[29, 30, 31, 32]),
+            store(&[20, 21], None, &[21, 22, 23, 24, 25, 26, 27, 28]),
+            remove(&[21, 29]),
+        ]),
+        3,
+        &mut event_id,
+    );
+    assert_eq!(b3.events.len(), 3);
+    assert_eq!(removed(&b3.events[2]).block_hashes, vec![29]);
+    apply_events(&b3.events, w1, &indexer, &mut wb);
+    assert!(wb.blocks.contains_key(SequenceHash::from(21i64)));
+    assert!(!wb.blocks.contains_key(SequenceHash::from(29i64)));
+
+    let b4 = normalize(
+        &mut normalizer,
+        one(vec![
+            wide_store(&[30], None),
+            store(&[31], Some(30), &[35, 36, 37, 38]),
+            remove(&[31]),
+            store(&[30, 31], None, &[31, 32, 33, 34, 35, 36, 37, 38]),
+            remove(&[31]),
+        ]),
+        4,
+        &mut event_id,
+    );
+    apply_events(&b4.events, w1, &indexer, &mut wb);
+    assert!(
+        !wb.blocks.contains_key(SequenceHash::from(31i64)),
+        "removal before restore consumed the suppressed copy"
+    );
+}
+
+#[test]
+fn malformed_main_store_teaches_group_in_batch_prescan_before_window_store() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1:8000");
+    let mut wb = WorkerIndexState::default();
+
+    let window_h = with(
+        with(store(&[400], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let forwarded = apply_normalized(
+        &mut normalizer,
+        vec![
+            one(vec![window_h, wide_store(&[400], None)]),
+            one(vec![store(&[401], Some(400), &[5, 6, 7, 8])]),
+        ],
+        &indexer,
+        w1,
+        &mut wb,
+    );
+
+    assert_eq!(forwarded, 1, "window store takes group lane; child drops");
+    assert_eq!(indexer.chain.current_size(), 0);
+    assert_eq!(wb.counters.parentless_stores, 0);
+    assert_eq!(wb.counters.main_signal_dropped, 0);
+    assert_eq!(normalizer.counts().group_stores, 1);
+    assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 1);
+
+    let mut isolated = Normalizer::new();
+    let mut event_id = 0;
+    let b = normalize(
+        &mut isolated,
+        one(vec![
+            with(wide_store(&[410], None), "ownership", json!("kvcr")),
+            with(wide_store(&[411], None), "locality", json!("REMOTE")),
+            with(wide_store(&[412], None), "medium", json!("MARS")),
+            with(
+                with(store(&[413], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+                "kv_cache_spec_kind",
+                json!("sliding_window"),
+            ),
+        ]),
+        0,
+        &mut event_id,
+    );
+    assert_eq!(b.events.len(), 1);
+    assert_eq!(isolated.counts().window_only_stores, 1);
+    assert_eq!(isolated.counts().group_stores, 0);
+}
+
+#[test]
+fn nameless_non_main_store_neither_records_nor_restores_omitted() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1:8000");
+    let mut wb = WorkerIndexState::default();
+
+    let nameless_wide = with(
+        with(wide_store(&[500], None), "group_idx", json!(null)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let nameless_valid = with(
+        with(store(&[510], None, &[1, 2, 3, 4]), "group_idx", json!(null)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    apply_normalized(
+        &mut normalizer,
+        vec![
+            one(vec![nameless_wide, store(&[501], Some(500), &[1, 2, 3, 4])]),
+            one(vec![
+                wide_store(&[510], None),
+                nameless_valid,
+                store(&[511], Some(510), &[9, 10, 11, 12]),
+            ]),
+        ],
+        &indexer,
+        w1,
+        &mut wb,
+    );
+
+    assert_eq!(indexer.depth(w1, &[1, 2, 3, 4]), 1);
+    assert_eq!(indexer.depth(w1, &[9, 10, 11, 12]), 0);
+    assert_eq!(wb.counters.group_nameless, 1);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 1);
+}
+
+#[test]
+fn live_parent_on_other_indexed_tier_overrides_omission_while_disk_does_not() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1:8000");
+    let mut wb = WorkerIndexState::default();
+
+    apply_normalized(
+        &mut normalizer,
+        vec![
+            one(vec![
+                wide_store(&[600], None),
+                with(
+                    store(&[600], None, &[1, 2, 3, 4]),
+                    "medium",
+                    json!("CPU_PINNED"),
+                ),
+                store(&[601], Some(600), &[5, 6, 7, 8]),
+            ]),
+            one(vec![
+                with(wide_store(&[610], None), "medium", json!("CPU_PINNED")),
+                store(&[610], None, &[11, 12, 13, 14]),
+                with(
+                    store(&[611], Some(610), &[15, 16, 17, 18]),
+                    "medium",
+                    json!("CPU_PINNED"),
+                ),
+            ]),
+            one(vec![
+                wide_store(&[620], None),
+                with(
+                    store(&[620], None, &[21, 22, 23, 24]),
+                    "medium",
+                    json!("DISK"),
+                ),
+                store(&[621], Some(620), &[25, 26, 27, 28]),
+            ]),
+        ],
+        &indexer,
+        w1,
+        &mut wb,
+    );
+
+    assert_eq!(indexer.depth(w1, &[1, 2, 3, 4, 5, 6, 7, 8]), 2);
+    assert_eq!(indexer.depth(w1, &[11, 12, 13, 14, 15, 16, 17, 18]), 2);
+    assert_eq!(indexer.depth(w1, &[25, 26, 27, 28]), 0);
+    assert_eq!(wb.counters.parentless_stores, 0);
+    assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 1);
+}
+
+#[test]
+fn cpu_offload_placeholder_leaves_omitted_set_empty() {
+    let mut normalizer = Normalizer::new();
+    let mut event_id = 0;
+
+    let b0 = normalize(
+        &mut normalizer,
+        one(vec![with(
+            with(store(&[700, 701], None, &[]), "block_size", json!(0)),
+            "medium",
+            json!("CPU"),
+        )]),
+        0,
+        &mut event_id,
+    );
+    assert!(b0.events.is_empty());
+    assert_eq!(normalizer.counts().dropped(DropReason::Placeholder), 1);
+    let host_omitted = normalizer
+        .ranks
+        .get(&0)
+        .and_then(|state| state.tiers.get(&(KvCacheTier::Host as i32)))
+        .map_or(0, |tier| tier.omitted.entries.len());
+    assert_eq!(host_omitted, 0);
+
+    let b1 = normalize(
+        &mut normalizer,
+        one(vec![with(
+            store(&[702], Some(700), &[1, 2, 3, 4]),
+            "medium",
+            json!("CPU_PINNED"),
+        )]),
+        1,
+        &mut event_id,
+    );
+    assert_eq!(b1.events.len(), 1);
+    assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 0);
 }
