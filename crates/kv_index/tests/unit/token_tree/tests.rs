@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     sync::{atomic::AtomicBool, Arc},
     thread,
     time::{Duration, Instant},
@@ -3524,6 +3525,7 @@ fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
         next_timestamp(),
         false,
         PAGE_SIZE,
+        |_| {},
     );
     assert_eq!(added, PAGE_SIZE);
 
@@ -3555,6 +3557,7 @@ fn evict_by_size_zero_count_cleanup_restores_root_on_delayed_credit() {
         next_timestamp(),
         false,
         PAGE_SIZE,
+        |_| {},
     );
     tree.add_tenant_tokens(t0.clone(), added);
     assert_eq!(
@@ -3711,6 +3714,7 @@ fn remove_tenant_all_clears_root_row_restored_by_delayed_credit() {
         next_timestamp(),
         false,
         PAGE_SIZE,
+        |_| {},
     );
     assert_eq!(added, PAGE_SIZE);
     let (_, leaf2_node) = root_child_for(&tree, &leaf2);
@@ -3795,6 +3799,7 @@ fn evict_by_size_does_not_exit_early_on_in_flight_credit_under_size_guard() {
         next_timestamp(),
         false,
         PAGE_SIZE,
+        |_| {},
     );
     assert_eq!(added, PAGE_SIZE);
 
@@ -4300,6 +4305,7 @@ fn evict_by_size_does_not_promote_unpublished_split_prefix() {
         );
         root_entry.insert(Arc::clone(&p_node));
         drop(root_entry);
+        drop(p_node);
         evictor.join().unwrap();
     });
 
@@ -4898,44 +4904,38 @@ fn concurrent_leaf_extensions_and_evictions_preserve_tree_invariants() {
 fn remove_tenant_all_queues_parent_snapshot_across_concurrent_splits() {
     let full = make_tokens(345_000, 7);
 
-    let tree = Arc::new(TokenTree::new());
+    let tree = TokenTree::new();
     tree.insert_tokens(&full, "t1");
     tree.insert_tokens(&full, "t2");
 
-    let pass_state = Arc::new(AtomicUsize::new(1));
-    let tree_clone = Arc::clone(&tree);
-    let full_clone = full.clone();
-    let pass_state_clone = Arc::clone(&pass_state);
+    let pass_state = Cell::new(1usize);
 
-    REMOVE_TENANT_LEAF_INTERCEPT.with(|c| {
-        *c.borrow_mut() = Some(Box::new(move || {
-            let pass = pass_state_clone.load(Ordering::Relaxed);
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            pass_state.set(pass);
             let split_page = match pass {
+                1 => Some(5),
+                2 => Some(3),
+                3 => Some(1),
+                _ => None,
+            };
+            if let Some(pages) = split_page {
+                tree.insert_tokens(&full[..pages * PAGE_SIZE], "t2");
+            }
+        },
+        || {
+            let split_page = match pass_state.get() {
                 1 => Some(6),
                 2 => Some(4),
                 3 => Some(2),
                 _ => None,
             };
             if let Some(pages) = split_page {
-                tree_clone.insert_tokens(&full_clone[..pages * PAGE_SIZE], "t2");
+                tree.insert_tokens(&full[..pages * PAGE_SIZE], "t2");
             }
-        }));
-    });
-
-    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
-        pass_state.store(pass, Ordering::Relaxed);
-        let split_page = match pass {
-            1 => Some(5),
-            2 => Some(3),
-            3 => Some(1),
-            _ => None,
-        };
-        if let Some(pages) = split_page {
-            tree.insert_tokens(&full[..pages * PAGE_SIZE], "t2");
-        }
-    });
-
-    REMOVE_TENANT_LEAF_INTERCEPT.with(|c| *c.borrow_mut() = None);
+        },
+    );
 
     assert_eq!(
         tree.tenant_token_size(&tenant("t1")),
@@ -4949,41 +4949,84 @@ fn remove_tenant_all_queues_parent_snapshot_across_concurrent_splits() {
 #[test]
 fn remove_tenant_all_stops_draining_when_balance_exhausted_by_delayed_credit() {
     let full = make_tokens(345_000, 2);
-    let tree = Arc::new(TokenTree::new());
+    let tree = TokenTree::new();
 
     tree.insert_tokens(&full, "t1");
     tree.insert_tokens(&full, "t2");
 
-    let tree_clone = Arc::clone(&tree);
-    let full_clone = full.clone();
+    let delayed_credit = Cell::new(0usize);
 
-    let delayed_credit = Arc::new(AtomicUsize::new(0));
-    let delayed_credit_clone = Arc::clone(&delayed_credit);
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            if pass == 1 {
+                tree.evict_tenant(&tenant("t1"), 0);
 
-    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
-        if pass == 1 {
-            tree_clone.evict_tenant(&tenant("t1"), 0);
+                let (added, _) = TokenTree::insert_from(
+                    ExtendGuard::unlocked(Arc::clone(&tree.root)),
+                    &full[..PAGE_SIZE],
+                    intern_tenant("t1"),
+                    next_timestamp(),
+                    false,
+                    PAGE_SIZE,
+                    |_| {},
+                );
+                delayed_credit.set(added);
+            }
+        },
+        || {},
+    );
 
-            let (added, _) = TokenTree::insert_from(
-                ExtendGuard::unlocked(Arc::clone(&tree_clone.root)),
-                &full_clone[..PAGE_SIZE],
-                intern_tenant("t1"),
-                next_timestamp(),
-                false,
-                PAGE_SIZE,
-            );
-            delayed_credit_clone.store(added, Ordering::Relaxed);
-        }
-    });
-
-    let added = delayed_credit.load(Ordering::Relaxed);
-    tree.add_tenant_tokens(intern_tenant("t1"), added);
+    tree.add_tenant_tokens(intern_tenant("t1"), delayed_credit.get());
 
     assert_eq!(
         tree.tenant_token_size(&tenant("t1")),
         reachable_tokens(&tree, "t1"),
         "t1 balance must match reachable tokens after delayed credit"
     );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_skips_parent_of_stripped_node_before_delayed_credit() {
+    let small = make_tokens(350_000, 2);
+    let big = make_tokens(351_000, 3);
+    let tree = TokenTree::new();
+    tree.insert_tokens(&small, "t1");
+    tree.insert_tokens(&small, "t2");
+    tree.insert_tokens(&big, "t1");
+    tree.insert_tokens(&big, "t2");
+    tree.insert_tokens(&small, "t1");
+
+    let delayed = Cell::new(0usize);
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            if pass == 1 {
+                tree.evict_tenant(&tenant("t1"), 2 * PAGE_SIZE);
+                let (added, _) = TokenTree::insert_from(
+                    ExtendGuard::unlocked(Arc::clone(&tree.root)),
+                    &big[..2 * PAGE_SIZE],
+                    intern_tenant("t1"),
+                    next_timestamp(),
+                    false,
+                    PAGE_SIZE,
+                    |_| {},
+                );
+                delayed.set(added);
+                tree.insert_tokens(&small[..PAGE_SIZE], "t2");
+            }
+        },
+        || {},
+    );
+    tree.add_tenant_tokens(intern_tenant("t1"), delayed.get());
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        reachable_tokens(&tree, "t1"),
+        "stripped suffix must not queue an uncredited split prefix"
+    );
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
 }
 
 #[test]
@@ -4995,12 +5038,16 @@ fn remove_tenant_all_purges_ancestors_across_concurrent_splits() {
         tree.insert_tokens(&full[..pages * PAGE_SIZE], "t1");
     }
     let mut passes = 0usize;
-    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
-        passes = pass;
-        if let Some(&split_pages) = [6usize, 4, 2].get(pass - 1) {
-            tree.insert_tokens(&full[..split_pages * PAGE_SIZE], "t2");
-        }
-    });
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if let Some(&split_pages) = [6usize, 4, 2].get(pass - 1) {
+                tree.insert_tokens(&full[..split_pages * PAGE_SIZE], "t2");
+            }
+        },
+        || {},
+    );
     assert_eq!(
         tree.tenant_token_size(&tenant("t1")),
         0,
@@ -5014,14 +5061,18 @@ fn remove_tenant_all_purges_ancestors_across_concurrent_splits() {
         tree.insert_tokens(&full[..pages * PAGE_SIZE], "t1");
     }
     let mut passes = 0usize;
-    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
-        passes = pass;
-        if pass == 1 {
-            for split_pages in [6, 4, 2] {
-                tree.insert_tokens(&full[..split_pages * PAGE_SIZE], "t2");
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            passes = pass;
+            if pass == 1 {
+                for split_pages in [6, 4, 2] {
+                    tree.insert_tokens(&full[..split_pages * PAGE_SIZE], "t2");
+                }
             }
-        }
-    });
+        },
+        || {},
+    );
     assert_eq!(
         passes, 1,
         "queued parents should purge the whole chain in one pass"
@@ -5074,13 +5125,17 @@ fn remove_tenant_all_full_walk_checks_parent_once_in_linear_time() {
         split_prefixes.push(seq[..2 * PAGE_SIZE].to_vec());
     }
     CHILD_TENANT_CHECKS.with(|n| n.set(0));
-    tree.remove_tenant_all_inner(&tenant("t1"), |pass| {
-        if pass == 1 {
-            for prefix in &split_prefixes {
-                tree.insert_tokens(prefix, "t2");
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            if pass == 1 {
+                for prefix in &split_prefixes {
+                    tree.insert_tokens(prefix, "t2");
+                }
             }
-        }
-    });
+        },
+        || {},
+    );
     let split_checks = CHILD_TENANT_CHECKS.with(|n| n.get());
     assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
     assert_eq!(reachable_tokens(&tree, "t1"), 0);
@@ -5090,4 +5145,137 @@ fn remove_tenant_all_full_walk_checks_parent_once_in_linear_time() {
         2 * split_children + 1
     );
     assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_queues_detached_grandparent_after_concurrent_eviction() {
+    let full = make_tokens(348_000, 1)[..7].to_vec();
+    let tree = TokenTree::with_config(1, EvictionPolicy::Lru);
+    tree.insert_tokens(&full, "t1");
+
+    let pass_state = Cell::new(1usize);
+    let evicted_pass = Cell::new(0usize);
+
+    tree.remove_tenant_all_inner(
+        &tenant("t1"),
+        |pass| {
+            pass_state.set(pass);
+            let n = match pass {
+                1 => 7,
+                2 => 5,
+                3 => 3,
+                _ => return,
+            };
+            tree.insert_tokens(&full[..n - 1], "t2");
+            tree.insert_tokens(&full[..n - 2], "t2");
+            tree.evict_tenant(&tenant("t2"), 0);
+        },
+        || {
+            let pass = pass_state.get();
+            if evicted_pass.get() == pass {
+                return;
+            }
+            evicted_pass.set(pass);
+            let n = match pass {
+                1 => 7,
+                2 => 5,
+                3 => 3,
+                _ => return,
+            };
+            tree.evict_tenant(&tenant("t1"), n - 1);
+        },
+    );
+
+    assert_eq!(
+        tree.tenant_token_size(&tenant("t1")),
+        0,
+        "t1 retained grandparent token after cleanup detached parent"
+    );
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_prefix_ownership_and_counts(&tree, &["t1", "t2"]);
+}
+
+#[test]
+fn remove_tenant_all_does_not_abandon_leaf_when_concurrent_insert_credit_is_delayed() {
+    let seq_a = make_tokens(349_000, 1);
+    let seq_b = (350_000u32..350_200)
+        .map(|seed| make_tokens(seed, 2))
+        .find(|cand| {
+            let probe = TokenTree::new();
+            probe.insert_tokens(&seq_a, "t1");
+            probe.insert_tokens(cand, "t1");
+            let mut nodes = Vec::new();
+            probe.collect_tenant_nodes(&probe.root, &tenant("t1"), &mut nodes);
+            nodes
+                .last()
+                .is_some_and(|n| n.tokens.read().len() == 2 * PAGE_SIZE)
+        })
+        .expect("find B popped before A");
+
+    let tree = TokenTree::new();
+    tree.insert_tokens(&seq_a, "t1");
+    let in_credit = AtomicBool::new(false);
+    let release_credit = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let _release_guard = ReleaseFlag(&release_credit);
+        let inserter = scope.spawn(|| {
+            let t1 = intern_tenant("t1");
+            let (added, _) = TokenTree::insert_from(
+                ExtendGuard::unlocked(Arc::clone(&tree.root)),
+                &seq_b,
+                t1.clone(),
+                next_timestamp(),
+                false,
+                PAGE_SIZE,
+                |added| {
+                    in_credit.store(true, Ordering::Release);
+                    while !release_credit.load(Ordering::Acquire) {
+                        thread::yield_now();
+                    }
+                    tree.add_tenant_tokens(t1.clone(), added);
+                },
+            );
+            assert_eq!(added, 2 * PAGE_SIZE);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !in_credit.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert!(
+            in_credit.load(Ordering::Acquire),
+            "inserter never reached credit under leaf guard"
+        );
+
+        let (_, b_node) = root_child_for(&tree, &seq_b);
+        let purger = scope.spawn(|| tree.remove_tenant_all(&tenant("t1")));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let state = b_node.leaf_state.load(Ordering::Acquire);
+            if state & LEAF_EVICTING != 0 && (state & !LEAF_EVICTING) > 0 {
+                break;
+            }
+            thread::yield_now();
+        }
+        let state = b_node.leaf_state.load(Ordering::Acquire);
+        assert!(
+            state & LEAF_EVICTING != 0 && (state & !LEAF_EVICTING) > 0,
+            "purge never serialized behind B's leaf guard (state={state:#x})"
+        );
+
+        release_credit.store(true, Ordering::Release);
+        inserter.join().unwrap();
+        purger.join().unwrap();
+    });
+
+    assert_eq!(tree.tenant_token_size(&tenant("t1")), 0);
+    assert_eq!(reachable_tokens(&tree, "t1"), 0);
+    assert_eq!(
+        tree.match_prefix_with_counts(&seq_a).matched_token_count,
+        0,
+        "originally collected leaf A must not survive purge"
+    );
+    assert_prefix_ownership_and_counts(&tree, &["t1"]);
 }
