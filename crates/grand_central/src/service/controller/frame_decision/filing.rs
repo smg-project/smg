@@ -133,6 +133,7 @@ pub(crate) fn issue(
     } else {
         filed_side(store, first.id, record.term)
     };
+    let _wake = booked.then(|| WakeOwed(world));
     let filed = listed.and_then(|()| {
         if session.is_none() {
             store.issue_decided(record, told)
