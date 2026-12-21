@@ -290,7 +290,10 @@ pub(crate) mod testing {
             http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
         },
         inference_pool::InferencePoolKey,
-        settings::{RegistrationSettings, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS},
+        settings::{
+            RegistrationSettings, DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+            DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        },
         test_support::{CountingConnector, Members, ScriptedConnector, WorkerRegistry},
         worker::HttpPoolConfig,
     };
@@ -299,7 +302,7 @@ pub(crate) mod testing {
         RegistrationSettings {
             dp_awareness: Default::default(),
             upstream_http2: false,
-            health_check_timeout_secs: 5,
+            health_check_timeout_secs: DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
             startup_timeout_secs: 1,
             startup_delay_secs: 0,
             startup_check_interval_secs: 1,

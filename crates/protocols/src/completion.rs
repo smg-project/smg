@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, marker::PhantomData};
 
 use serde::{
     de::{self, SeqAccess, Visitor},
@@ -198,6 +198,40 @@ impl<'de> de::DeserializeSeed<'de> for NullBoolSeed {
     }
 }
 
+struct OptSeed<const SLOT: u8, T>(PhantomData<T>);
+
+impl<'de, const SLOT: u8, T: Deserialize<'de>> de::DeserializeSeed<'de> for OptSeed<SLOT, T> {
+    type Value = Option<T>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<T>, D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de, const SLOT: u8, T: Deserialize<'de>> Visitor<'de> for OptSeed<SLOT, T> {
+    type Value = Option<T>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("option")
+    }
+
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<Option<T>, E> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<T>, D::Error> {
+        T::deserialize(deserializer).map(Some)
+    }
+}
+
 macro_rules! completion_request_fields {
     (@read plain, $map:expr) => { $map.next_value() };
     (@read null_false, $map:expr) => { $map.next_value_seed(NullBoolSeed(false)) };
@@ -247,13 +281,22 @@ macro_rules! completion_request_fields {
         const _: () = assert!(CompletionRequestField::COUNT <= u64::BITS as usize);
 
         #[inline(always)]
-        fn empty_completion_request() -> CompletionRequest {
-            CompletionRequest {
-                model: String::new(),
-                prompt: CompletionPrompt::Text(String::new()),
+        fn completion_request_with(
+            model: String,
+            prompt: CompletionPrompt,
+            max_tokens: Option<u32>,
+            temperature: Option<f32>,
+        ) -> CompletionRequest {
+            let other = Map::new();
+            let mut req = CompletionRequest {
+                model,
+                prompt,
                 $( $field: completion_request_fields!(@init $kind), )*
-                other: Map::new(),
-            }
+                other,
+            };
+            req.max_tokens = max_tokens;
+            req.temperature = temperature;
+            req
         }
 
         #[cold]
@@ -321,10 +364,84 @@ completion_request_fields! {
     SessionParams => session_params : plain, ReturnHiddenStates => return_hidden_states : null_false, SamplingSeed => sampling_seed : plain, Rid => rid : plain,
 }
 
+#[inline(never)]
+fn lookup_optional_or_unknown_completion_key(
+    slot: &mut Option<String>,
+    key: &str,
+) -> Option<CompletionRequestField> {
+    if let Some(field) = CompletionRequestField::optional_from_str(key) {
+        return Some(field);
+    }
+    *slot = Some(key.to_owned());
+    None
+}
+
 #[cold]
 #[inline(never)]
-fn store_unknown_completion_key(slot: &mut Option<String>, key: &str) {
-    *slot = Some(key.to_owned());
+fn lookup_optional_or_store_owned_completion_key(
+    slot: &mut Option<String>,
+    key: String,
+) -> Option<CompletionRequestField> {
+    if let Some(field) = CompletionRequestField::optional_from_str(&key) {
+        return Some(field);
+    }
+    *slot = Some(key);
+    None
+}
+
+struct FastCompletionKeySeed<'a>(&'a mut Option<String>);
+
+impl<'de> de::DeserializeSeed<'de> for FastCompletionKeySeed<'_> {
+    type Value = Option<CompletionRequestField>;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FastCompletionKeySeed<'_> {
+    type Value = Option<CompletionRequestField>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("field identifier")
+    }
+
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        match value {
+            "model" => Ok(Some(CompletionRequestField::Model)),
+            "prompt" => Ok(Some(CompletionRequestField::Prompt)),
+            "max_tokens" => Ok(Some(CompletionRequestField::MaxTokens)),
+            "temperature" => Ok(Some(CompletionRequestField::Temperature)),
+            _ => Ok(lookup_optional_or_unknown_completion_key(self.0, value)),
+        }
+    }
+
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        match value.as_str() {
+            "model" => Ok(Some(CompletionRequestField::Model)),
+            "prompt" => Ok(Some(CompletionRequestField::Prompt)),
+            "max_tokens" => Ok(Some(CompletionRequestField::MaxTokens)),
+            "temperature" => Ok(Some(CompletionRequestField::Temperature)),
+            _ => Ok(lookup_optional_or_store_owned_completion_key(self.0, value)),
+        }
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+        match std::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => Err(de::Error::invalid_value(
+                de::Unexpected::Bytes(value),
+                &self,
+            )),
+        }
+    }
 }
 
 struct CompletionRequestKeySeed<'a>(&'a mut Option<String>);
@@ -347,7 +464,7 @@ impl<'de> Visitor<'de> for CompletionRequestKeySeed<'_> {
         if let Some(field) = CompletionRequestField::from_str(value) {
             return Ok(Some(field));
         }
-        store_unknown_completion_key(self.0, value);
+        *self.0 = Some(value.to_owned());
         Ok(None)
     }
     #[inline]
@@ -384,71 +501,200 @@ fn insert_unknown_completion_field<'de, A: de::MapAccess<'de>>(
     Ok(())
 }
 
-#[inline(always)]
-fn read_completion_map<'de, A: de::MapAccess<'de>>(
-    map: &mut A,
-    req: &mut CompletionRequest,
-) -> Result<(), A::Error> {
-    let mut seen: u64 = 0;
-    let mut unknown_key: Option<String> = None;
-    while let Some(field) = map.next_key_seed(CompletionRequestKeySeed(&mut unknown_key))? {
-        let Some(known) = field else {
-            insert_unknown_completion_field(&mut req.other, &mut unknown_key, map)?;
-            continue;
-        };
-        let bit = 1u64 << (known as u8);
-        if seen & bit != 0 {
-            return Err(de::Error::duplicate_field(known.name()));
-        }
-        seen |= bit;
-        match known {
-            CompletionRequestField::Model => write_fresh_field(&mut req.model, map.next_value()?),
-            CompletionRequestField::Prompt => write_fresh_field(&mut req.prompt, map.next_value()?),
-            CompletionRequestField::MaxTokens => {
-                write_fresh_field(&mut req.max_tokens, map.next_value()?);
-            }
-            CompletionRequestField::Temperature => {
-                write_fresh_field(&mut req.temperature, map.next_value()?);
-            }
-            optional => {
-                seen = finish_completion_optional(optional, map, req, seen)?;
-                break;
-            }
-        }
-    }
+#[cold]
+#[inline(never)]
+fn missing_required_completion_field<E: de::Error>(seen: u64) -> E {
     if seen & (1u64 << (CompletionRequestField::Model as u8)) == 0 {
-        return Err(de::Error::missing_field("model"));
+        de::Error::missing_field("model")
+    } else {
+        de::Error::missing_field("prompt")
     }
-    if seen & (1u64 << (CompletionRequestField::Prompt as u8)) == 0 {
-        return Err(de::Error::missing_field("prompt"));
+}
+
+struct CompletionHot {
+    model: String,
+    prompt: CompletionPrompt,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+}
+
+struct CompletionPartial {
+    model: Option<String>,
+    prompt: Option<CompletionPrompt>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+}
+
+#[cold]
+#[inline(never)]
+fn empty_completion_request_fallback() -> CompletionRequest {
+    completion_request_with(
+        String::new(),
+        CompletionPrompt::Text(String::new()),
+        None,
+        None,
+    )
+}
+
+#[inline(never)]
+fn finish_completion_in_slot<'de, A: de::MapAccess<'de>>(
+    full: &mut Option<CompletionRequest>,
+    first: Option<CompletionRequestField>,
+    unknown_key: &mut Option<String>,
+    map: &mut A,
+    mut seen: u64,
+    partial: CompletionPartial,
+) -> Result<(), A::Error> {
+    const REQUIRED_MASK: u64 = (1u64 << (CompletionRequestField::Model as u8))
+        | (1u64 << (CompletionRequestField::Prompt as u8));
+
+    *full = Some(completion_request_with(
+        partial.model.unwrap_or_default(),
+        partial
+            .prompt
+            .unwrap_or_else(|| CompletionPrompt::Text(String::new())),
+        partial.max_tokens,
+        partial.temperature,
+    ));
+    let Some(req) = full.as_mut() else {
+        return Ok(());
+    };
+    if let Some(optional) = first {
+        seen = finish_completion_optional(optional, map, req, seen)?;
+    } else {
+        let key = unknown_key.take().unwrap_or_default();
+        req.other.insert(key, map.next_value()?);
+        while let Some(field) = map.next_key_seed(CompletionRequestKeySeed(unknown_key))? {
+            let Some(known) = field else {
+                let key = unknown_key.take().unwrap_or_default();
+                req.other.insert(key, map.next_value()?);
+                continue;
+            };
+            let bit = 1u64 << (known as u8);
+            if seen & bit != 0 {
+                return Err(de::Error::duplicate_field(known.name()));
+            }
+            seen |= bit;
+            seen = finish_completion_optional(known, map, req, seen)?;
+            break;
+        }
+    }
+    if seen & REQUIRED_MASK != REQUIRED_MASK {
+        return Err(missing_required_completion_field(seen));
     }
     Ok(())
 }
 
-struct CompletionRequestVisitor;
+/// In-place `Visitor` for [`CompletionRequest`]: keeps hot 4-field
+/// requests on four stack locals so `Deserialize::deserialize` writes wire
+/// defaults directly into the return slot with zero struct copies, while
+/// optional/unknown requests populate `full` in place with `Value = ()`.
+struct CompletionRequestSeed<'a> {
+    hot: &'a mut Option<CompletionHot>,
+    full: &'a mut Option<CompletionRequest>,
+}
 
-impl<'de> Visitor<'de> for CompletionRequestVisitor {
-    type Value = CompletionRequest;
+impl<'de> Visitor<'de> for CompletionRequestSeed<'_> {
+    type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("struct CompletionRequest")
     }
 
     #[inline(never)]
-    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut out: Result<CompletionRequest, A::Error> = Ok(empty_completion_request());
-        if let Ok(req) = &mut out {
-            if let Err(err) = read_completion_map(&mut map, req) {
-                out = Err(err);
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen: u64 = 0;
+        let mut model: Option<String> = None;
+        let mut prompt: Option<CompletionPrompt> = None;
+        let mut max_tokens: Option<u32> = None;
+        let mut temperature: Option<f32> = None;
+        let mut unknown_key: Option<String> = None;
+
+        while let Some(field) = map.next_key_seed(FastCompletionKeySeed(&mut unknown_key))? {
+            let Some(known) = field else {
+                return finish_completion_in_slot(
+                    self.full,
+                    None,
+                    &mut unknown_key,
+                    &mut map,
+                    seen,
+                    CompletionPartial {
+                        model,
+                        prompt,
+                        max_tokens,
+                        temperature,
+                    },
+                );
+            };
+            let bit = 1u64 << (known as u8);
+            if seen & bit != 0 {
+                return Err(de::Error::duplicate_field(known.name()));
+            }
+            seen |= bit;
+            match known {
+                CompletionRequestField::Model => model = Some(map.next_value()?),
+                CompletionRequestField::Prompt => prompt = Some(map.next_value()?),
+                CompletionRequestField::MaxTokens => {
+                    max_tokens = map.next_value_seed(OptSeed::<0, u32>(PhantomData))?;
+                }
+                CompletionRequestField::Temperature => {
+                    temperature = map.next_value_seed(OptSeed::<1, f32>(PhantomData))?;
+                }
+                optional => {
+                    return finish_completion_in_slot(
+                        self.full,
+                        Some(optional),
+                        &mut unknown_key,
+                        &mut map,
+                        seen,
+                        CompletionPartial {
+                            model,
+                            prompt,
+                            max_tokens,
+                            temperature,
+                        },
+                    );
+                }
             }
         }
-        out
+        let Some(model) = model else {
+            return Err(missing_required_completion_field(0));
+        };
+        let Some(prompt) = prompt else {
+            return Err(missing_required_completion_field(
+                1u64 << (CompletionRequestField::Model as u8),
+            ));
+        };
+        *self.hot = Some(CompletionHot {
+            model,
+            prompt,
+            max_tokens,
+            temperature,
+        });
+        Ok(())
     }
 }
 
 impl<'de> Deserialize<'de> for CompletionRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(CompletionRequestVisitor)
+        let mut hot: Option<CompletionHot> = None;
+        let mut full: Option<CompletionRequest> = None;
+        deserializer.deserialize_map(CompletionRequestSeed {
+            hot: &mut hot,
+            full: &mut full,
+        })?;
+        if let Some(h) = hot {
+            Ok(completion_request_with(
+                h.model,
+                h.prompt,
+                h.max_tokens,
+                h.temperature,
+            ))
+        } else if let Some(req) = full {
+            Ok(req)
+        } else {
+            Ok(empty_completion_request_fallback())
+        }
     }
 }
 
@@ -1165,6 +1411,7 @@ impl<T: Serialize + ?Sized, const SLOT: u8> Serialize for InlineSome<'_, T, SLOT
 }
 
 impl Serialize for CompletionResponse {
+    #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Self {
             id,
@@ -1182,8 +1429,8 @@ impl Serialize for CompletionResponse {
         s.serialize_field("created", &InlineU64::<2>(*created))?;
         s.serialize_field("model", &InlineStr::<3>(model.as_str()))?;
         s.serialize_field("choices", choices.as_slice())?;
-        if usage.is_some() {
-            s.serialize_field("usage", usage)?;
+        if let Some(usage) = usage {
+            s.serialize_field("usage", &SomeUsageSlot::<2>(usage))?;
         } else {
             s.skip_field("usage")?;
         }
@@ -1252,8 +1499,8 @@ impl Serialize for CompletionStreamResponse {
         } else {
             s.skip_field("system_fingerprint")?;
         }
-        if usage.is_some() {
-            s.serialize_field("usage", usage)?;
+        if let Some(usage) = usage {
+            s.serialize_field("usage", &InlineSome::<_, 25>(usage))?;
         } else {
             s.skip_field("usage")?;
         }

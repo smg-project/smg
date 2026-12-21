@@ -1181,4 +1181,945 @@ fn messages_direct_serialize_preserves_non_json_option_and_enum_data_model() {
     .serialize(&mut r_txt_none)
     .unwrap();
     assert!(r_txt_none.0.contains(&Tok::SkipField("citations")));
+
+    // 5. Fast-path vs full-path Message, ServerToolUsage inside fast Message,
+    //    and all MessageStreamEvent, ContentBlockDelta, Citation, and ErrorResponse variants
+    //    preserve exact serialized token sequences.
+    fn rec_toks<T: Serialize>(v: &T) -> Vec<Tok> {
+        let mut r = Rec(Vec::new());
+        v.serialize(&mut r).unwrap();
+        r.0
+    }
+
+    let fast_msg = Message {
+        id: "msg_fast".to_string(),
+        message_type: "message".to_string(),
+        role: "assistant".to_string(),
+        content: vec![
+            ContentBlock::Thinking {
+                thinking: "plan".to_string(),
+                signature: "sig".to_string(),
+            },
+            ContentBlock::Text {
+                text: "ok".to_string(),
+                citations: None,
+            },
+            ContentBlock::ToolUse {
+                id: "toolu_1".to_string(),
+                name: "lookup".to_string(),
+                input: json!({"k": "v"}),
+                caller: ToolUseCaller::Direct,
+            },
+        ],
+        model: "m".to_string(),
+        stop_reason: Some(StopReason::ToolUse),
+        stop_sequence: None,
+        stop_details: None,
+        usage: full_usage.clone(),
+        container: None,
+    };
+    let fast_msg_toks = rec_toks(&fast_msg);
+    let expected_fast_msg_toks = vec![
+        Tok::StructStart("Message", 10),
+        Tok::Field("id"),
+        Tok::Str("msg_fast".to_string()),
+        Tok::Field("type"),
+        Tok::Str("message".to_string()),
+        Tok::Field("role"),
+        Tok::Str("assistant".to_string()),
+        Tok::Field("content"),
+        Tok::SeqStart(3),
+        Tok::StructStart("ContentBlock", 3),
+        Tok::Field("type"),
+        Tok::Str("thinking".to_string()),
+        Tok::Field("thinking"),
+        Tok::Str("plan".to_string()),
+        Tok::Field("signature"),
+        Tok::Str("sig".to_string()),
+        Tok::StructEnd,
+        Tok::StructStart("ContentBlock", 2),
+        Tok::Field("type"),
+        Tok::Str("text".to_string()),
+        Tok::Field("text"),
+        Tok::Str("ok".to_string()),
+        Tok::SkipField("citations"),
+        Tok::StructEnd,
+        Tok::StructStart("ContentBlock", 5),
+        Tok::Field("type"),
+        Tok::Str("tool_use".to_string()),
+        Tok::Field("id"),
+        Tok::Str("toolu_1".to_string()),
+        Tok::Field("name"),
+        Tok::Str("lookup".to_string()),
+        Tok::Field("input"),
+        Tok::Str("k".to_string()),
+        Tok::Str("v".to_string()),
+        Tok::Field("caller"),
+        Tok::StructStart("ToolUseCaller", 1),
+        Tok::Field("type"),
+        Tok::Str("direct".to_string()),
+        Tok::StructEnd,
+        Tok::StructEnd,
+        Tok::Field("model"),
+        Tok::Str("m".to_string()),
+        Tok::Field("stop_reason"),
+        Tok::Some,
+        Tok::UnitVariant("StopReason", 3, "tool_use"),
+        Tok::Field("stop_sequence"),
+        Tok::None,
+        Tok::Field("stop_details"),
+        Tok::None,
+        Tok::Field("usage"),
+        Tok::StructStart("Usage", 9),
+        Tok::Field("input_tokens"),
+        Tok::U32(12),
+        Tok::Field("output_tokens"),
+        Tok::U32(9),
+        Tok::Field("cache_creation_input_tokens"),
+        Tok::Some,
+        Tok::U32(3),
+        Tok::Field("cache_read_input_tokens"),
+        Tok::Some,
+        Tok::U32(4),
+        Tok::Field("cache_creation"),
+        Tok::Some,
+        Tok::StructStart("CacheCreation", 2),
+        Tok::Field("ephemeral_5m_input_tokens"),
+        Tok::U32(5),
+        Tok::Field("ephemeral_1h_input_tokens"),
+        Tok::U32(6),
+        Tok::StructEnd,
+        Tok::Field("server_tool_use"),
+        Tok::Some,
+        Tok::StructStart("ServerToolUsage", 1),
+        Tok::Field("web_search_requests"),
+        Tok::U32(2),
+        Tok::StructEnd,
+        Tok::Field("service_tier"),
+        Tok::Some,
+        Tok::Str("standard".to_string()),
+        Tok::Field("inference_geo"),
+        Tok::Some,
+        Tok::Str("not_available".to_string()),
+        Tok::Field("output_tokens_details"),
+        Tok::Some,
+        Tok::StructStart("OutputTokensDetails", 1),
+        Tok::Field("thinking_tokens"),
+        Tok::U32(8),
+        Tok::StructEnd,
+        Tok::StructEnd,
+        Tok::Field("container"),
+        Tok::None,
+        Tok::StructEnd,
+    ];
+    assert_eq!(fast_msg_toks, expected_fast_msg_toks);
+
+    let mut mixed_msg = fast_msg.clone();
+    mixed_msg.content.push(ContentBlock::RedactedThinking {
+        data: "opaque".to_string(),
+    });
+    let mut expected_mixed_toks = expected_fast_msg_toks.clone();
+    expected_mixed_toks[8] = Tok::SeqStart(4);
+    expected_mixed_toks.splice(
+        40..40,
+        [
+            Tok::StructStart("ContentBlock", 2),
+            Tok::Field("type"),
+            Tok::Str("redacted_thinking".to_string()),
+            Tok::Field("data"),
+            Tok::Str("opaque".to_string()),
+            Tok::StructEnd,
+        ],
+    );
+    assert_eq!(rec_toks(&mixed_msg), expected_mixed_toks);
+
+    let mut expected_msg_start = vec![
+        Tok::StructStart("MessageStreamEvent", 2),
+        Tok::Field("type"),
+        Tok::Str("message_start".to_string()),
+        Tok::Field("message"),
+    ];
+    expected_msg_start.extend(fast_msg_toks);
+    expected_msg_start.push(Tok::StructEnd);
+
+    let char_cit_none = Citation::CharLocation(CharLocationCitation {
+        cited_text: "c0".to_string(),
+        document_index: 0,
+        document_title: Some("Doc".to_string()),
+        file_id: None,
+        start_char_index: 1,
+        end_char_index: 3,
+    });
+    let char_cit_file = Citation::CharLocation(CharLocationCitation {
+        cited_text: "c1".to_string(),
+        document_index: 0,
+        document_title: None,
+        file_id: Some("file_1".to_string()),
+        start_char_index: 4,
+        end_char_index: 6,
+    });
+
+    let cases: Vec<(&str, MessageStreamEvent, Vec<Tok>)> = vec![
+        (
+            "text_delta",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 0,
+                delta: ContentBlockDelta::TextDelta {
+                    text: "hi".to_string(),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(0),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("text_delta".to_string()),
+                Tok::Field("text"),
+                Tok::Str("hi".to_string()),
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "input_json_delta",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 1,
+                delta: ContentBlockDelta::InputJsonDelta {
+                    partial_json: "{}".to_string(),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(1),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("input_json_delta".to_string()),
+                Tok::Field("partial_json"),
+                Tok::Str("{}".to_string()),
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "thinking_delta",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 2,
+                delta: ContentBlockDelta::ThinkingDelta {
+                    thinking: "t".to_string(),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(2),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("thinking_delta".to_string()),
+                Tok::Field("thinking"),
+                Tok::Str("t".to_string()),
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "signature_delta",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 3,
+                delta: ContentBlockDelta::SignatureDelta {
+                    signature: "s".to_string(),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(3),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("signature_delta".to_string()),
+                Tok::Field("signature"),
+                Tok::Str("s".to_string()),
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "citations_delta_char_no_file_id",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 0,
+                delta: ContentBlockDelta::CitationsDelta {
+                    citation: char_cit_none,
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(0),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("citations_delta".to_string()),
+                Tok::Field("citation"),
+                Tok::StructStart("CharLocationCitation", 6),
+                Tok::Field("type"),
+                Tok::Str("char_location".to_string()),
+                Tok::Field("cited_text"),
+                Tok::Str("c0".to_string()),
+                Tok::Field("document_index"),
+                Tok::U32(0),
+                Tok::Field("document_title"),
+                Tok::Some,
+                Tok::Str("Doc".to_string()),
+                Tok::Field("start_char_index"),
+                Tok::U32(1),
+                Tok::Field("end_char_index"),
+                Tok::U32(3),
+                Tok::SkipField("file_id"),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "citations_delta_char_file_id",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 0,
+                delta: ContentBlockDelta::CitationsDelta {
+                    citation: char_cit_file.clone(),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(0),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("citations_delta".to_string()),
+                Tok::Field("citation"),
+                Tok::StructStart("CharLocationCitation", 7),
+                Tok::Field("type"),
+                Tok::Str("char_location".to_string()),
+                Tok::Field("cited_text"),
+                Tok::Str("c1".to_string()),
+                Tok::Field("document_index"),
+                Tok::U32(0),
+                Tok::Field("document_title"),
+                Tok::None,
+                Tok::Field("start_char_index"),
+                Tok::U32(4),
+                Tok::Field("end_char_index"),
+                Tok::U32(6),
+                Tok::Field("file_id"),
+                Tok::Some,
+                Tok::Str("file_1".to_string()),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "citations_delta_page",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 0,
+                delta: ContentBlockDelta::CitationsDelta {
+                    citation: Citation::PageLocation(
+                        openai_protocol::messages::PageLocationCitation {
+                            cited_text: "p1".to_string(),
+                            document_index: 0,
+                            document_title: Some("Doc".to_string()),
+                            start_page_number: 1,
+                            end_page_number: 2,
+                        },
+                    ),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(0),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("citations_delta".to_string()),
+                Tok::Field("citation"),
+                Tok::StructStart("PageLocationCitation", 6),
+                Tok::Field("type"),
+                Tok::Str("page_location".to_string()),
+                Tok::Field("cited_text"),
+                Tok::Str("p1".to_string()),
+                Tok::Field("document_index"),
+                Tok::U32(0),
+                Tok::Field("document_title"),
+                Tok::Some,
+                Tok::Str("Doc".to_string()),
+                Tok::Field("start_page_number"),
+                Tok::U32(1),
+                Tok::Field("end_page_number"),
+                Tok::U32(2),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "citations_delta_block",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 0,
+                delta: ContentBlockDelta::CitationsDelta {
+                    citation: Citation::ContentBlockLocation(
+                        openai_protocol::messages::ContentBlockLocationCitation {
+                            cited_text: "b1".to_string(),
+                            document_index: 0,
+                            document_title: None,
+                            start_block_index: 0,
+                            end_block_index: 1,
+                        },
+                    ),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(0),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("citations_delta".to_string()),
+                Tok::Field("citation"),
+                Tok::StructStart("ContentBlockLocationCitation", 6),
+                Tok::Field("type"),
+                Tok::Str("content_block_location".to_string()),
+                Tok::Field("cited_text"),
+                Tok::Str("b1".to_string()),
+                Tok::Field("document_index"),
+                Tok::U32(0),
+                Tok::Field("document_title"),
+                Tok::None,
+                Tok::Field("start_block_index"),
+                Tok::U32(0),
+                Tok::Field("end_block_index"),
+                Tok::U32(1),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "citations_delta_web",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 0,
+                delta: ContentBlockDelta::CitationsDelta {
+                    citation: Citation::WebSearchResultLocation(
+                        openai_protocol::messages::WebSearchResultLocationCitation {
+                            cited_text: "w1".to_string(),
+                            url: "https://example.com".to_string(),
+                            title: Some("Ex".to_string()),
+                            encrypted_index: "enc".to_string(),
+                        },
+                    ),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(0),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("citations_delta".to_string()),
+                Tok::Field("citation"),
+                Tok::StructStart("WebSearchResultLocationCitation", 5),
+                Tok::Field("type"),
+                Tok::Str("web_search_result_location".to_string()),
+                Tok::Field("cited_text"),
+                Tok::Str("w1".to_string()),
+                Tok::Field("url"),
+                Tok::Str("https://example.com".to_string()),
+                Tok::Field("title"),
+                Tok::Some,
+                Tok::Str("Ex".to_string()),
+                Tok::Field("encrypted_index"),
+                Tok::Str("enc".to_string()),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "citations_delta_search",
+            MessageStreamEvent::ContentBlockDelta {
+                index: 0,
+                delta: ContentBlockDelta::CitationsDelta {
+                    citation: Citation::SearchResultLocation(
+                        openai_protocol::messages::SearchResultLocationCitation {
+                            cited_text: "s1".to_string(),
+                            search_result_index: 0,
+                            source: "src".to_string(),
+                            title: Some("T".to_string()),
+                            start_block_index: 1,
+                            end_block_index: 2,
+                        },
+                    ),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_delta".to_string()),
+                Tok::Field("index"),
+                Tok::U32(0),
+                Tok::Field("delta"),
+                Tok::StructStart("ContentBlockDelta", 2),
+                Tok::Field("type"),
+                Tok::Str("citations_delta".to_string()),
+                Tok::Field("citation"),
+                Tok::StructStart("SearchResultLocationCitation", 7),
+                Tok::Field("type"),
+                Tok::Str("search_result_location".to_string()),
+                Tok::Field("cited_text"),
+                Tok::Str("s1".to_string()),
+                Tok::Field("search_result_index"),
+                Tok::U32(0),
+                Tok::Field("source"),
+                Tok::Str("src".to_string()),
+                Tok::Field("title"),
+                Tok::Some,
+                Tok::Str("T".to_string()),
+                Tok::Field("start_block_index"),
+                Tok::U32(1),
+                Tok::Field("end_block_index"),
+                Tok::U32(2),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "message_start",
+            MessageStreamEvent::MessageStart { message: fast_msg },
+            expected_msg_start,
+        ),
+        (
+            "message_delta",
+            MessageStreamEvent::MessageDelta {
+                delta: MessageDelta {
+                    stop_reason: Some(StopReason::EndTurn),
+                    stop_sequence: Some("END".to_string()),
+                    stop_details: None,
+                    container: None,
+                },
+                usage: MessageDeltaUsage {
+                    output_tokens: 9,
+                    input_tokens: Some(12),
+                    cache_creation_input_tokens: Some(0),
+                    cache_read_input_tokens: Some(0),
+                    server_tool_use: None,
+                    output_tokens_details: Some(OutputTokensDetails { thinking_tokens: 4 }),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("message_delta".to_string()),
+                Tok::Field("delta"),
+                Tok::StructStart("MessageDelta", 4),
+                Tok::Field("stop_reason"),
+                Tok::Some,
+                Tok::UnitVariant("StopReason", 0, "end_turn"),
+                Tok::Field("stop_sequence"),
+                Tok::Some,
+                Tok::Str("END".to_string()),
+                Tok::Field("stop_details"),
+                Tok::None,
+                Tok::Field("container"),
+                Tok::None,
+                Tok::StructEnd,
+                Tok::Field("usage"),
+                Tok::StructStart("MessageDeltaUsage", 5),
+                Tok::Field("output_tokens"),
+                Tok::U32(9),
+                Tok::Field("input_tokens"),
+                Tok::Some,
+                Tok::U32(12),
+                Tok::Field("cache_creation_input_tokens"),
+                Tok::Some,
+                Tok::U32(0),
+                Tok::Field("cache_read_input_tokens"),
+                Tok::Some,
+                Tok::U32(0),
+                Tok::SkipField("server_tool_use"),
+                Tok::Field("output_tokens_details"),
+                Tok::Some,
+                Tok::StructStart("OutputTokensDetails", 1),
+                Tok::Field("thinking_tokens"),
+                Tok::U32(4),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "message_stop",
+            MessageStreamEvent::MessageStop,
+            vec![
+                Tok::StructStart("MessageStreamEvent", 1),
+                Tok::Field("type"),
+                Tok::Str("message_stop".to_string()),
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "content_block_start_fast",
+            MessageStreamEvent::ContentBlockStart {
+                index: 0,
+                content_block: ContentBlock::Text {
+                    text: "start".to_string(),
+                    citations: None,
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_start".to_string()),
+                Tok::Field("index"),
+                Tok::U32(0),
+                Tok::Field("content_block"),
+                Tok::StructStart("ContentBlock", 2),
+                Tok::Field("type"),
+                Tok::Str("text".to_string()),
+                Tok::Field("text"),
+                Tok::Str("start".to_string()),
+                Tok::SkipField("citations"),
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "content_block_start_cited",
+            MessageStreamEvent::ContentBlockStart {
+                index: 1,
+                content_block: ContentBlock::Text {
+                    text: "cited".to_string(),
+                    citations: Some(vec![char_cit_file]),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 3),
+                Tok::Field("type"),
+                Tok::Str("content_block_start".to_string()),
+                Tok::Field("index"),
+                Tok::U32(1),
+                Tok::Field("content_block"),
+                Tok::StructStart("ContentBlock", 3),
+                Tok::Field("type"),
+                Tok::Str("text".to_string()),
+                Tok::Field("text"),
+                Tok::Str("cited".to_string()),
+                Tok::Field("citations"),
+                Tok::Some,
+                Tok::SeqStart(1),
+                Tok::StructStart("CharLocationCitation", 7),
+                Tok::Field("type"),
+                Tok::Str("char_location".to_string()),
+                Tok::Field("cited_text"),
+                Tok::Str("c1".to_string()),
+                Tok::Field("document_index"),
+                Tok::U32(0),
+                Tok::Field("document_title"),
+                Tok::None,
+                Tok::Field("start_char_index"),
+                Tok::U32(4),
+                Tok::Field("end_char_index"),
+                Tok::U32(6),
+                Tok::Field("file_id"),
+                Tok::Some,
+                Tok::Str("file_1".to_string()),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "content_block_stop",
+            MessageStreamEvent::ContentBlockStop { index: 0 },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 2),
+                Tok::Field("type"),
+                Tok::Str("content_block_stop".to_string()),
+                Tok::Field("index"),
+                Tok::U32(0),
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "ping",
+            MessageStreamEvent::Ping,
+            vec![
+                Tok::StructStart("MessageStreamEvent", 1),
+                Tok::Field("type"),
+                Tok::Str("ping".to_string()),
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "error_simple",
+            MessageStreamEvent::Error {
+                error: ErrorResponse::new("api_error", "boom"),
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 2),
+                Tok::Field("type"),
+                Tok::Str("error".to_string()),
+                Tok::Field("error"),
+                Tok::StructStart("ErrorResponse", 2),
+                Tok::Field("type"),
+                Tok::Str("api_error".to_string()),
+                Tok::Field("message"),
+                Tok::Str("boom".to_string()),
+                Tok::SkipField("details"),
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "error_details_no_unsupported",
+            MessageStreamEvent::Error {
+                error: ErrorResponse {
+                    error_type: "invalid_request_error".to_string(),
+                    message: "mismatch".to_string(),
+                    details: Some(openai_protocol::messages::ErrorDetails {
+                        error_code: "thread_fingerprint_mismatch".to_string(),
+                        unsupported: None,
+                    }),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 2),
+                Tok::Field("type"),
+                Tok::Str("error".to_string()),
+                Tok::Field("error"),
+                Tok::StructStart("ErrorResponse", 3),
+                Tok::Field("type"),
+                Tok::Str("invalid_request_error".to_string()),
+                Tok::Field("message"),
+                Tok::Str("mismatch".to_string()),
+                Tok::Field("details"),
+                Tok::Some,
+                Tok::StructStart("ErrorDetails", 1),
+                Tok::Field("error_code"),
+                Tok::Str("thread_fingerprint_mismatch".to_string()),
+                Tok::SkipField("unsupported"),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+        (
+            "error_details_with_unsupported",
+            MessageStreamEvent::Error {
+                error: ErrorResponse {
+                    error_type: "invalid_request_error".to_string(),
+                    message: "bad".to_string(),
+                    details: Some(openai_protocol::messages::ErrorDetails {
+                        error_code: "thread_not_found".to_string(),
+                        unsupported: Some(vec!["feature_a".to_string()]),
+                    }),
+                },
+            },
+            vec![
+                Tok::StructStart("MessageStreamEvent", 2),
+                Tok::Field("type"),
+                Tok::Str("error".to_string()),
+                Tok::Field("error"),
+                Tok::StructStart("ErrorResponse", 3),
+                Tok::Field("type"),
+                Tok::Str("invalid_request_error".to_string()),
+                Tok::Field("message"),
+                Tok::Str("bad".to_string()),
+                Tok::Field("details"),
+                Tok::Some,
+                Tok::StructStart("ErrorDetails", 2),
+                Tok::Field("error_code"),
+                Tok::Str("thread_not_found".to_string()),
+                Tok::Field("unsupported"),
+                Tok::Some,
+                Tok::SeqStart(1),
+                Tok::Str("feature_a".to_string()),
+                Tok::StructEnd,
+                Tok::StructEnd,
+                Tok::StructEnd,
+            ],
+        ),
+    ];
+
+    for (label, ev, expected) in cases {
+        assert_eq!(rec_toks(&ev), expected, "stream event {label}");
+    }
+}
+
+#[test]
+fn create_message_request_in_place_deserialize_and_max_tokens_parity() {
+    let base_msg = r#"[{"role":"user","content":"hi"}]"#;
+
+    // Boundary u32 values (0 and u32::MAX) across both fast and optional paths.
+    for (label, raw, expected_max, expected_temp) in [
+        (
+            "fast_zero",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":0}}"#),
+            0u32,
+            None,
+        ),
+        (
+            "fast_u32_max",
+            format!(
+                r#"{{"model":"m","messages":{base_msg},"max_tokens":{}}}"#,
+                u32::MAX
+            ),
+            u32::MAX,
+            None,
+        ),
+        (
+            "opt_before_max_tokens",
+            format!(
+                r#"{{"temperature":0.5,"model":"m","messages":{base_msg},"max_tokens":{}}}"#,
+                u32::MAX
+            ),
+            u32::MAX,
+            Some(0.5),
+        ),
+        (
+            "null_optional_fields",
+            format!(
+                r#"{{"model":"m","messages":{base_msg},"max_tokens":64,"temperature":null,"stream":null,"system":null}}"#
+            ),
+            64,
+            None,
+        ),
+    ] {
+        let from_str: CreateMessageRequest = serde_json::from_str(&raw).expect(label);
+        assert_eq!(from_str.max_tokens, expected_max, "{label}");
+        assert_eq!(from_str.temperature, expected_temp, "{label}");
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        let from_val: CreateMessageRequest = serde_json::from_value(val).expect(label);
+        assert_eq!(from_val.max_tokens, expected_max, "{label} from_value");
+        assert_eq!(from_val.temperature, expected_temp, "{label} from_value");
+    }
+
+    // Unknown fields preserved both before and after optional fields.
+    let unknown_raw = format!(
+        r#"{{"extra_a":1,"model":"m","messages":{base_msg},"temperature":0.2,"extra_b":"x","max_tokens":16}}"#
+    );
+    let unknown_req: CreateMessageRequest = serde_json::from_str(&unknown_raw).unwrap();
+    assert_eq!(unknown_req.other.get("extra_a"), Some(&json!(1)));
+    assert_eq!(unknown_req.other.get("extra_b"), Some(&json!("x")));
+    assert_eq!(unknown_req.max_tokens, 16);
+
+    // Exact error parity for invalid max_tokens, missing fields (in order), and duplicate fields.
+    for (label, raw, expected_substr) in [
+        (
+            "max_tokens_null",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":null}}"#),
+            "invalid type: null, expected u32",
+        ),
+        (
+            "max_tokens_negative",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":-1}}"#),
+            "invalid value: integer `-1`, expected u32",
+        ),
+        (
+            "max_tokens_overflow",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":4294967296}}"#),
+            "invalid value: integer `4294967296`, expected u32",
+        ),
+        (
+            "max_tokens_string_after_opt",
+            format!(
+                r#"{{"temperature":0.5,"model":"m","messages":{base_msg},"max_tokens":"100"}}"#
+            ),
+            r#"invalid type: string "100", expected u32"#,
+        ),
+        (
+            "max_tokens_float",
+            format!(r#"{{"model":"m","messages":{base_msg},"max_tokens":1.5}}"#),
+            "invalid type: floating point `1.5`, expected u32",
+        ),
+        (
+            "missing_model_first",
+            "{}".to_string(),
+            "missing field `model`",
+        ),
+        (
+            "missing_messages_second",
+            r#"{"model":"m"}"#.to_string(),
+            "missing field `messages`",
+        ),
+        (
+            "missing_max_tokens_third",
+            format!(r#"{{"model":"m","messages":{base_msg}}}"#),
+            "missing field `max_tokens`",
+        ),
+        (
+            "missing_max_tokens_after_opt",
+            format!(r#"{{"temperature":0.5,"model":"m","messages":{base_msg}}}"#),
+            "missing field `max_tokens`",
+        ),
+        (
+            "dup_model_fast",
+            format!(r#"{{"model":"a","model":"b","messages":{base_msg},"max_tokens":8}}"#),
+            "duplicate field `model`",
+        ),
+        (
+            "dup_messages_after_opt",
+            format!(
+                r#"{{"model":"m","messages":{base_msg},"temperature":0.5,"messages":{base_msg},"max_tokens":8}}"#
+            ),
+            "duplicate field `messages`",
+        ),
+        (
+            "dup_max_tokens_after_opt",
+            format!(
+                r#"{{"model":"m","max_tokens":8,"temperature":0.5,"max_tokens":9,"messages":{base_msg}}}"#
+            ),
+            "duplicate field `max_tokens`",
+        ),
+        (
+            "dup_optional",
+            format!(
+                r#"{{"model":"m","messages":{base_msg},"max_tokens":8,"temperature":0.1,"temperature":0.2}}"#
+            ),
+            "duplicate field `temperature`",
+        ),
+    ] {
+        let err = serde_json::from_str::<CreateMessageRequest>(&raw)
+            .expect_err(label)
+            .to_string();
+        assert!(
+            err.contains(expected_substr),
+            "{label}: expected `{expected_substr}` in `{err}`"
+        );
+    }
 }

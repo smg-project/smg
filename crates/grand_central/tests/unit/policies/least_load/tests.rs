@@ -117,10 +117,7 @@ fn decode_prices_active_kv_after_credit_release() {
 
     use crate::{
         document::spec::{AppliedSpec, PolicySpec},
-        engine::{
-            records::{DecisionClock, Live, PoolRecords},
-            view::LoadReportCutoff,
-        },
+        engine::records::{DecisionClock, Live, PoolRecords},
     };
 
     let ll = LeastLoad::new(0.15, 1024, 2000.0);
@@ -201,9 +198,12 @@ fn decode_prices_active_kv_after_credit_release() {
                 );
             }
             if third == Some(0) {
-                let cutoff = LoadReportCutoff::new(2_000, 1);
                 pool[2].load_sampled_at_micros = 999;
-                ll.score_with(&facts, pool, &kept(3), &mut all, |row| cutoff.load(row));
+                ll.score_with(&facts, pool, &kept(3), &mut all, |row| {
+                    row.load
+                        .as_ref()
+                        .filter(|_| row.load_sampled_at_micros >= 1_000)
+                });
                 assert_eq!(all, [0.0, 1.0, 1.0]);
             }
             for role in [Role::Single, Role::Prefill] {

@@ -852,6 +852,95 @@ fn response_answer_and_usage_preserve_serde_map_events_and_exact_lengths() {
 }
 
 #[test]
+fn direct_deserializer_handles_tag_order_duplicates_escapes_and_all_paths() {
+    for valid in [
+        r#"{"model":"m","state":"s","questions":{"q":{"instructions":"hi","x":1,"type":"noul","y":2}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"instructions":null,"criteria":null,"type":"noul"}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"\u0074ype":"noul","\u0069nstructions":{"k":1},"x":1,"x":2}}}"#,
+        r#"{"model":"m","state":{"a":1},"questions":{"q":{"criteria":{"z":null,"a":"x"},"type":"choice","instructions":null}}}"#,
+        r#"{"model":"m","state":[1,"x"],"questions":{"q":{"criteria":["lo",{"hi":1}],"type":"score"}},"k":1,"k":2}"#,
+    ] {
+        let from_str: SystemOneRequest = serde_json::from_str(valid).unwrap();
+        let from_slice: SystemOneRequest = serde_json::from_slice(valid.as_bytes()).unwrap();
+        let val: Value = serde_json::from_str(valid).unwrap();
+        let from_val: SystemOneRequest = serde_json::from_value(val).unwrap();
+        assert_eq!(
+            serde_json::to_string(&from_str).unwrap(),
+            serde_json::to_string(&from_slice).unwrap(),
+            "{valid}"
+        );
+        assert_eq!(
+            serde_json::to_string(&from_str).unwrap(),
+            serde_json::to_string(&from_val).unwrap(),
+            "{valid}"
+        );
+        #[cfg(feature = "axum")]
+        {
+            use axum::{body::Body, extract::FromRequest, http::Request};
+            use openai_protocol::validated::ValidatedJson;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let req = Request::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(valid))
+                .unwrap();
+            let ValidatedJson(from_vj) = rt
+                .block_on(ValidatedJson::<SystemOneRequest>::from_request(req, &()))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(&from_str).unwrap(),
+                serde_json::to_string(&from_vj).unwrap(),
+                "ValidatedJson wire order {valid}"
+            );
+        }
+    }
+
+    for invalid in [
+        r#"{"model":"m","model":"n","state":"s","questions":{"q":{"type":"noul"}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"type":"noul","type":"noul"}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"type":"noul","type":"score","criteria":["a"]}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"instructions":null,"type":"noul","instructions":"hi"}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"criteria":null,"type":"noul","criteria":{}}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"instructions":"hi"}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"type":123}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"instructions":"hi","type":"bogus"}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"instructions":"hi","type":"choice"}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"instructions":"hi","type":"score"}}}"#,
+        r#"{"model":"m","state":null,"questions":{"q":{"type":"noul"}}}"#,
+        r#"{"model":"m","state":true,"questions":{"q":{"type":"noul"}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"criteria":123,"type":"choice"}}}"#,
+        r#"{"model":"m","state":"s","questions":{"q":{"instructions":123,"type":"bogus"}}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<SystemOneRequest>(invalid).is_err(),
+            "str accepted {invalid}"
+        );
+        assert!(
+            serde_json::from_slice::<SystemOneRequest>(invalid.as_bytes()).is_err(),
+            "slice accepted {invalid}"
+        );
+        #[cfg(feature = "axum")]
+        {
+            use axum::{body::Body, extract::FromRequest, http::Request};
+            use openai_protocol::validated::ValidatedJson;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let req = Request::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(invalid))
+                .unwrap();
+            assert!(
+                rt.block_on(ValidatedJson::<SystemOneRequest>::from_request(req, &()))
+                    .is_err(),
+                "ValidatedJson accepted {invalid}"
+            );
+        }
+    }
+}
+
+#[test]
 fn validation_collects_multiple_empty_score_criteria_in_insertion_order() {
     let req: SystemOneRequest = serde_json::from_value(json!({
         "model": "m",
