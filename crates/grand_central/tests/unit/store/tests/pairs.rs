@@ -515,7 +515,7 @@ fn a_pair_s_decode_side_is_told_issued_on_the_decode_worker() {
     decode.tokens = 24;
     let heard = RefCell::new(Vec::new());
     let prefill = store
-        .issue_decided_pair(record, decode, (false, 0), |lease| {
+        .issue_decided_pair(record, decode, (false, 0, 0), |lease| {
             heard.borrow_mut().push(*lease);
         })
         .expect("minted under the store's term");
@@ -1070,12 +1070,12 @@ fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_
     let [p, d0, d1] = keys.map(|key| ready(&store, key));
     let (gateway, now) = (GatewayId(1), Instant::now());
     store.set_term(1);
-    let decided = |said: (bool, u64)| {
+    let decided = |said: (bool, u64, u32)| {
         let (record, decode) = chosen_pair(0, p, &[d0, d1], now);
         let lease = store.issue_decided_pair(record, decode, said, |_| ());
         lease.expect("minted under the store's term").id
     };
-    let (taken, left, whole) = (decided((true, 7)), decided((false, 9)), LeaseId(900));
+    let (taken, left, whole) = (decided((true, 7, 16)), decided((false, 9, 0)), LeaseId(900));
     issue_pair(&store, chosen_pair(whole.0, p, &[d0, d1], now)).expect("the key is free");
     for id in [taken, left, whole] {
         assert!(store.dispatched(gateway, id, on(Side::Prefill, 0), now));

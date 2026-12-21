@@ -621,6 +621,23 @@ mod stream_ser {
         }
     }
 
+    struct PlainTextDelta<'a>(Option<&'a str>);
+
+    impl Serialize for PlainTextDelta<'_> {
+        #[inline(always)]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut s = serializer.serialize_struct("Delta", 1 + usize::from(self.0.is_some()))?;
+            s.serialize_field("type", &SerSlot::<9, _>("text"))?;
+            if let Some(v) = self.0 {
+                s.serialize_field("text", &OptSome::<10, _>(v))?;
+            } else {
+                s.skip_field("text")?;
+            }
+            s.skip_field("annotations")?;
+            s.end()
+        }
+    }
+
     macro_rules! ser_tagged_opts {
         ($ser:expr, $name:literal, $tag_key:literal => $tag_val:literal $(, $f:ident)* $(,)?) => {{
             let mut s = $ser.serialize_struct(
@@ -703,12 +720,12 @@ mod stream_ser {
                 error,
                 event_id
             ),
-            InteractionStreamEvent::ContentDelta { .. } => event.serialize(serializer),
+            InteractionStreamEvent::ContentDelta { .. } => serializer.serialize_unit(),
         }
     }
 
     impl Serialize for InteractionStreamEvent {
-        #[inline(never)]
+        #[inline]
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             match self {
                 Self::ContentDelta {
@@ -733,12 +750,26 @@ mod stream_ser {
                     } else {
                         s.skip_field("event_id")?;
                     }
-                    if let Some(v) = delta {
-                        s.serialize_field("delta", &OptSome::<3, _>(v))?;
-                    } else {
-                        s.skip_field("delta")?;
+                    match delta {
+                        Some(Delta::Text {
+                            text,
+                            annotations: None,
+                        }) => {
+                            s.serialize_field(
+                                "delta",
+                                &OptSome::<3, _>(&PlainTextDelta(text.as_deref())),
+                            )?;
+                            s.end()
+                        }
+                        Some(v) => {
+                            s.serialize_field("delta", &OptSome::<11, _>(v))?;
+                            s.end()
+                        }
+                        None => {
+                            s.skip_field("delta")?;
+                            s.end()
+                        }
                     }
-                    s.end()
                 }
                 other @ (Self::InteractionStart { .. }
                 | Self::InteractionComplete { .. }
@@ -862,7 +893,7 @@ mod stream_ser {
             } => {
                 ser_tagged_opts!(serializer, "Delta", "type" => "mcp_server_tool_result", name, server_name, result, call_id)
             }
-            Delta::Text { .. } => delta.serialize(serializer),
+            Delta::Text { .. } => serializer.serialize_unit(),
         }
     }
 
@@ -883,9 +914,9 @@ mod stream_ser {
                     }
                     if let Some(v) = annotations {
                         s.serialize_field("annotations", &OptSomeOob::<6, _>(v))?;
-                    } else {
-                        s.skip_field("annotations")?;
+                        return s.end();
                     }
+                    s.skip_field("annotations")?;
                     s.end()
                 }
                 other @ (Self::Image { .. }

@@ -1086,3 +1086,123 @@ fn a_guard_refuses_a_place_answered_alone_as_a_fault() {
     assert_eq!(made.err(), Some(DecisionRefused::Faulted));
     assert_eq!(door.words(), [], "no word is said of a place");
 }
+
+#[test]
+fn a_decode_call_preserves_the_prefills_dispatch_overlap_only_from_target_zero() {
+    use crate::engine::decision::{Overlap, OverlapSource};
+
+    let host = PairHost::of(1, 2);
+    let door = host.door();
+    let now = Instant::now();
+    let stated = Overlap {
+        blocks: 128,
+        of: 256,
+        source: OverlapSource::Index,
+        ..Overlap::NONE
+    };
+    let make = || {
+        let mut handle = chosen(&door, now);
+        let Decision::Pick(pick) = &mut handle.decided.decision else {
+            panic!("a pair pick");
+        };
+        pick.targets.state(stated);
+        handle
+    };
+
+    let mut from_first = make();
+    assert!(from_first.take(0).is_some());
+    from_first.dispatched(now);
+    assert!(from_first.take_decode(1).is_some());
+    let again = from_first
+        .decide_decode(&later_request(), now)
+        .expect("a decode decision");
+    assert_eq!(
+        again.pick().expect("a pick").overlap(),
+        stated,
+        "prefill dispatched on target 0 keeps its overlap across decode_again"
+    );
+    drop(from_first);
+
+    let mut from_alt = make();
+    assert!(from_alt.take(1).is_some());
+    from_alt.dispatched(now);
+    let again = from_alt
+        .decide_decode(&later_request(), now)
+        .expect("a decode decision");
+    assert_eq!(
+        again.pick().expect("a pick").overlap(),
+        Overlap::NONE,
+        "prefill dispatched off target 0 had zero cached credit"
+    );
+    drop(from_alt);
+
+    let mut rolled_back = make();
+    assert!(rolled_back.take(0).is_some());
+    rolled_back.dispatched(now);
+    let later = later_request();
+    let rejected = rolled_back
+        .decode_placed_under(
+            now,
+            |door, gateway, held| door.decide_decode_under(gateway, &later, held, now),
+            |_| false,
+            |_| {},
+        )
+        .expect("rollback returns unplaced decision");
+    assert!(rejected.is_some());
+    assert_eq!(
+        rolled_back.decision().pick().expect("a pick").overlap(),
+        stated,
+        "rollback keeps the original overlap"
+    );
+    let retried = rolled_back
+        .decide_decode(&later, now)
+        .expect("retry after rollback");
+    assert_eq!(retried.pick().expect("a pick").overlap(), stated);
+    drop(rolled_back);
+}
+
+#[test]
+fn a_pair_dispatch_records_its_prefill_target_index_on_the_held_lease() {
+    let host = PairHost::of(1, 2);
+    let door = host.door();
+    let now = Instant::now();
+
+    let mut unsent = paired(&door, now);
+    assert!(unsent.take(1).is_some());
+    assert_eq!(unsent.lease().expect("prefill lease").lease.target_index, 0);
+    drop(unsent);
+
+    let mut plain = paired(&door, now);
+    let alt = plain.take(1).expect("alternate target");
+    plain.dispatched(now);
+    assert_eq!(plain.lease().expect("prefill lease").lease.target_index, 1);
+    assert!(plain.take_decode(0).is_some());
+    plain.dispatched_decode(now);
+    assert_eq!(plain.lease().expect("prefill lease").lease.target_index, 1);
+    plain.completed(&outcome(Side::Prefill, alt.id, TransportClass::Ok), now);
+    assert_eq!(plain.lease().expect("prefill lease").lease.target_index, 1);
+    drop(plain);
+
+    let mut later = chosen(&door, now);
+    assert!(later.take(1).is_some());
+    later.dispatched(now);
+    assert_eq!(later.lease().expect("prefill lease").lease.target_index, 1);
+    let req = later_request();
+    let rolled = later
+        .decode_placed_under(
+            now,
+            |door, gateway, held| door.decide_decode_under(gateway, &req, held, now),
+            |_| false,
+            |_| {},
+        )
+        .expect("rollback returns unplaced decision");
+    assert!(
+        matches!(rolled, Some(Decision::Pick(_))),
+        "expected rolled-back pick, got {rolled:?}"
+    );
+    assert_eq!(later.lease().expect("prefill lease").lease.target_index, 1);
+    assert!(later.decide_decode(&req, now).is_ok());
+    assert!(!later.decode_chosen());
+    assert_eq!(later.lease().expect("prefill lease").lease.target_index, 1);
+    drop(later);
+}

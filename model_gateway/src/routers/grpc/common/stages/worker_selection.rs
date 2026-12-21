@@ -1664,6 +1664,7 @@ impl WorkerSelectionStage {
                 }
             }
         }
+        let asked_evidence = answer.as_ref().map(placement::AskedPair::evidence);
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1717,7 +1718,20 @@ impl WorkerSelectionStage {
                     EpdSelectionFailure::CachePartitionUnsupported(partition) => {
                         return partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
                     }
-                    EpdSelectionFailure::Unavailable => {}
+                    EpdSelectionFailure::Unavailable => {
+                        let snap = self.canonical_snapshot(model_id);
+                        let empty = snap.pool(RoutingPool::GrpcPrefill).is_empty()
+                            && snap.pool(RoutingPool::GrpcDecode).is_empty();
+                        if empty
+                            && placement::lost_pool_after_wait(
+                                inputs().hold,
+                                asked_evidence,
+                                placement::controller_session(&self.policy_registry),
+                            )
+                        {
+                            return Self::workers_unavailable(model_id);
+                        }
+                    }
                 }
                 // Encode is a demanded role only when the request carries encode items; an
                 // idle-but-vetoed encode pool must not shed a text-only request.
@@ -2336,6 +2350,10 @@ impl WorkerSelectionStage {
         // Membership, not health: a large worker that is down must not turn a 503 into a 400.
         let mut capable = self.capable_regular(model_id, wire, media, scope);
         if capable.is_empty() {
+            if let Some(name) = miss.shed_after_controller_wait() {
+                let reason = placement::shed_under(name, None);
+                return Self::workers_unavailable_because(model_id, reason);
+            }
             return self.selection_failure_scoped(
                 model_id,
                 &[WorkerType::Regular],
@@ -3360,7 +3378,7 @@ impl WorkerSelectionStage {
                 demand,
                 prefill_capacity,
                 || stated,
-                Some(if refused || matches!(miss, EngineMiss::Saturated) {
+                Some(if refused || matches!(miss, EngineMiss::Saturated(_)) {
                     Err(miss)
                 } else {
                     Ok(&ask)
@@ -3445,7 +3463,8 @@ impl WorkerSelectionStage {
                 );
             }
         }
-        let check_availability = needs_encode && !matches!(again, Some(Err(EngineMiss::Saturated)));
+        let check_availability =
+            needs_encode && !matches!(again, Some(Err(EngineMiss::Saturated(_))));
         let mut available_encode = if check_availability {
             Self::available_workers(&snapshot, RoutingPool::GrpcEncode)
         } else {
@@ -3511,7 +3530,7 @@ impl WorkerSelectionStage {
             return Err(EpdSelectionFailure::CachePartitionUnsupported(partition));
         }
         if no_encoder {
-            if let Some(Err(miss @ EngineMiss::Saturated)) = again {
+            if let Some(Err(miss @ EngineMiss::Saturated(_))) = again {
                 return Err(EpdSelectionFailure::Placement(miss.into_failure(model_id)));
             }
             return Err(if registered_encode.iter().any(capable) {
