@@ -3410,6 +3410,127 @@ mod tests {
             }
         }
 
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        #[test]
+        fn exact_limbs_remainder_tails_keep_fast_f64_road_and_match_scalar() {
+            if !exact_limbs_supported() {
+                return;
+            }
+            let output_scale = (1.0_f64 / 2.0_f64.powi(62)) * (1.0_f64 / 2.0_f64.powi(40));
+            let c_pos = 1_i64 << 33;
+            let loud_lanes = [1_i64 << 34, -(1_i64 << 35), 3_i64 << 33];
+            let quiet_s = 1_i64 << 22;
+            let mk = || PolyphaseKernel {
+                key: (1, 1),
+                kernel_len: 4,
+                phases: vec![PhaseSpan {
+                    tap_start: 0,
+                    window_offset: 0,
+                    tap_len: 4,
+                }],
+                taps: vec![c_pos, 0, 0, 0],
+                limbs: false,
+            };
+            let k_scalar = pack_exact_kernel_limbs(mk(), false).unwrap();
+            let k_limbs = pack_exact_kernel_limbs(mk(), true).unwrap();
+            for orig_freq in [1_usize, 3] {
+                for rem in 1..=3_usize {
+                    let q_len = (rem - 1) * orig_freq + 8;
+                    let mut raw_q = vec![0_i64; q_len];
+                    let mut packed_q = vec![0_i64; q_len];
+                    for lane in 0..rem {
+                        raw_q[lane * orig_freq] = loud_lanes[lane];
+                        packed_q[lane * orig_freq] =
+                            super::super::pack_sample_limbs(loud_lanes[lane]);
+                    }
+                    let (mut out_scalar, mut out_limbs) = (vec![0.0_f32; rem], vec![0.0_f32; rem]);
+                    convolve_exact_strip(
+                        &raw_q,
+                        &k_scalar,
+                        orig_freq,
+                        1,
+                        rem,
+                        output_scale,
+                        &mut out_scalar,
+                    );
+                    let (br, bf, bc) = (road_counts(), fast_f64_entries(), cold_f64_entries());
+                    convolve_exact_strip(
+                        &packed_q,
+                        &k_limbs,
+                        orig_freq,
+                        1,
+                        rem,
+                        output_scale,
+                        &mut out_limbs,
+                    );
+                    assert_eq!(
+                        road_delta(br, road_counts()),
+                        (0, 0, 0, 1),
+                        "loud rem={rem} stride={orig_freq} road"
+                    );
+                    assert_eq!(
+                        fast_f64_entries() - bf,
+                        1,
+                        "loud rem={rem} stride={orig_freq} fast"
+                    );
+                    assert_eq!(
+                        cold_f64_entries() - bc,
+                        0,
+                        "loud rem={rem} stride={orig_freq} cold"
+                    );
+                    for i in 0..rem {
+                        assert_eq!(
+                            out_limbs[i].to_bits(),
+                            out_scalar[i].to_bits(),
+                            "loud rem={rem} stride={orig_freq} out[{i}]"
+                        );
+                    }
+                    for cold_lane in 0..rem {
+                        let (mut mix_raw, mut mix_packed) = (raw_q.clone(), packed_q.clone());
+                        mix_raw[cold_lane * orig_freq] = quiet_s;
+                        mix_packed[cold_lane * orig_freq] =
+                            super::super::pack_sample_limbs(quiet_s);
+                        convolve_exact_strip(
+                            &mix_raw,
+                            &k_scalar,
+                            orig_freq,
+                            1,
+                            rem,
+                            output_scale,
+                            &mut out_scalar,
+                        );
+                        let (bf2, bc2) = (fast_f64_entries(), cold_f64_entries());
+                        convolve_exact_strip(
+                            &mix_packed,
+                            &k_limbs,
+                            orig_freq,
+                            1,
+                            rem,
+                            output_scale,
+                            &mut out_limbs,
+                        );
+                        assert_eq!(
+                            fast_f64_entries() - bf2,
+                            0,
+                            "cold rem={rem} lane={cold_lane} stride={orig_freq} fast"
+                        );
+                        assert_eq!(
+                            cold_f64_entries() - bc2,
+                            1,
+                            "cold rem={rem} lane={cold_lane} stride={orig_freq} cold"
+                        );
+                        for i in 0..rem {
+                            assert_eq!(
+                                out_limbs[i].to_bits(),
+                                out_scalar[i].to_bits(),
+                                "cold rem={rem} lane={cold_lane} stride={orig_freq} out[{i}]"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         #[cfg(target_arch = "x86_64")]
         #[test]
         fn exact_limbs_pack_unpack_roundtrips_all_edges() {
