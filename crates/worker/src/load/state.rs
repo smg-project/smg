@@ -96,6 +96,9 @@ pub(super) struct Reading {
     /// `None` when unknown or built from synthetic test fixtures without live workers.
     local_at_sample: Option<usize>,
     state: SampleState,
+    /// Newest sample instant of a current rank with running or waiting work, read at ingestion;
+    /// `None` when all are idle or the reading was not built `Live`. Retention ages the older of
+    /// this and `sampled_at`, since a mixed poll stamps its own rows after the report's instant.
     busy_sampled_at: Option<Instant>,
     placeholder_waiting: bool,
     replayed: bool,
@@ -539,8 +542,9 @@ impl LoadSnapshot {
         ))
     }
 
-    /// After a failed poll, only a report with running or waiting work remains eligible, until an
-    /// answer, departure, rebuild or a poll finding it 30 seconds old.
+    /// After a failed poll, only a report whose running or waiting work was sampled in the last 30
+    /// seconds remains eligible, until an answer, departure, rebuild or a poll finding either the
+    /// report or that work 30 seconds old.
     pub fn report_or_kept(&self, url: &str) -> Option<(&WorkerLoadResponse, Instant)> {
         let sample = self.entries.get(url)?.sample.as_ref()?;
         sample

@@ -871,6 +871,60 @@ async fn stale_busy_push_with_fresh_idle_push_demotes_to_admission_only_on_failu
         "fresh polled busy rank must keep KeptForScoring on failure"
     );
 
+    let mixed_polled_stale_report = worker_with_mode(
+        "grpc://mixed-polled-stale-report.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry
+        .register(Arc::clone(&mixed_polled_stale_report))
+        .expect("register");
+    for rank in 0..4 {
+        monitor.apply_pushed_load(&mixed_polled_stale_report, rank, &idle4, t0);
+    }
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&mixed_polled_stale_report, 1, &stale_busy4, t_stale_recv);
+    let mut polled_busy = idle_poll();
+    polled_busy.loads[2].num_running_reqs = 1;
+    publish_poll_at(
+        &monitor,
+        &mixed_polled_stale_report,
+        poll_asked,
+        polled_busy,
+    );
+    let snap = monitor.load_snapshot();
+    let (report, at) = snap
+        .report(mixed_polled_stale_report.url())
+        .expect("mixed poll with stale push + fresh polled busy rank published");
+    assert_eq!(at, expected_stale);
+    assert_eq!(report.sampled_at, Some(expected_stale));
+    assert_eq!(report.loads[2].sampled_at, Some(poll_late));
+    assert!(snap
+        .scored_for(mixed_polled_stale_report.as_ref())
+        .is_some());
+    monitor.load_state.publish(vec![(
+        Arc::clone(&mixed_polled_stale_report),
+        LoadOutcome::Failed,
+    )]);
+    let after = monitor.load_snapshot();
+    assert!(after.report(mixed_polled_stale_report.url()).is_none());
+    assert!(
+        after
+            .scored_for(mixed_polled_stale_report.as_ref())
+            .is_none(),
+        "stale report timestamp must demote to AdmissionOnly despite fresh polled busy rank"
+    );
+    assert!(after
+        .report_or_kept(mixed_polled_stale_report.url())
+        .is_none());
+    assert_eq!(
+        after
+            .report_for(&mixed_polled_stale_report)
+            .map(|(_, ts)| ts),
+        Some(expected_stale),
+        "AdmissionOnly sample must remain available at expected_stale"
+    );
+
     let flush_stale = worker_with_mode(
         "grpc://flush-stale-busy.invalid:50051",
         "llama-3",
