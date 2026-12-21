@@ -673,8 +673,9 @@ impl Since {
     /// value, avoiding per-request wake passes under a steady backlog.
     #[cold]
     #[inline(never)]
-    pub(super) fn recheck_unobservable(&self) -> bool {
+    pub(super) fn recheck_unobservable(&self, may_wake_sized: bool) -> bool {
         let prev = self.last_unobservable_in_flight.load(SeqCst);
+        let was_not_ready = self.load.over.load(Relaxed) & NOT_READY != 0;
         let cleared = self.stabilize(false, false);
         let after = self.load.in_flight();
         self.last_unobservable_in_flight.store(after, SeqCst);
@@ -684,15 +685,22 @@ impl Since {
         if cleared {
             return true;
         }
-        if after < prev
-            && self.load_limits.sized_pool(self.pool)
-            && self.load.over.load(Relaxed) & (NOT_READY | RETIRED) == 0
-        {
-            if !self.routable(true) {
-                let _ = self.stabilize(false, true);
-                return false;
+        if after < prev {
+            let over = self.load.over.load(Relaxed);
+            if was_not_ready && over & RETIRED == 0 {
+                return self.stabilize(false, true);
             }
-            return self.load_limits.resized(self.pool);
+            if may_wake_sized
+                && over & (NOT_READY | RETIRED) == 0
+                && self.load_limits.has_waiters()
+                && self.load_limits.sized_pool(self.pool)
+            {
+                if !self.routable(true) {
+                    let _ = self.stabilize(false, true);
+                    return false;
+                }
+                return self.load_limits.resized(self.pool);
+            }
         }
         false
     }
@@ -710,14 +718,13 @@ impl Since {
         loop {
             let step = self.rejudged_step((notify, check_ready, net_cleared != 0), &mut pending);
             notify = false;
-            net_cleared = if step.not_ready {
-                0
-            } else {
-                (net_cleared | step.cleared) & !step.added
-            };
+            if step.not_ready {
+                net_cleared = 0;
+            }
             if step.deferred {
                 break;
             }
+            net_cleared = (net_cleared | step.cleared) & !step.added;
             let mut recrossed = 0u64;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
@@ -739,49 +746,51 @@ impl Since {
         false
     }
 
+    pub(super) fn cache_ready_word(&self, worker: &dyn Worker) -> bool {
+        let word = published_word();
+        let ok = worker.published_available() && published_word() == word;
+        self.ready_word.store(if ok { word } else { 0 }, Release);
+        ok
+    }
+
+    pub(super) fn mark_not_ready(&self) {
+        self.ready_word.store(0, Release);
+        let was = self.load.over.fetch_or(NOT_READY, SeqCst);
+        if was & (NOT_READY | RETIRED) == 0 {
+            self.load_limits.moved(self.pool, was, was | NOT_READY);
+        }
+    }
+
     #[inline(always)]
     fn routable(&self, warn_on_panic: bool) -> bool {
         let word = self.ready_word.load(Acquire);
-        if word != 0 && word == published_word() {
-            return true;
-        }
-        self.routable_slow(warn_on_panic)
+        (word != 0 && word == published_word()) || self.routable_slow(warn_on_panic)
     }
 
     #[cold]
-    #[inline(never)]
     fn routable_slow(&self, warn_on_panic: bool) -> bool {
         let Some(worker) = self.object.upgrade() else {
             return false;
         };
-        let check = || {
+        catch_unwind(AssertUnwindSafe(|| {
             #[cfg(test)]
             super::tests::run_the_readiness_step(&*worker);
-            let word = published_word();
-            if worker.published_available() && published_word() == word {
-                self.ready_word.store(word, Release);
-                return true;
-            }
+            self.cache_ready_word(&*worker) || worker_routable(&*worker)
+        }))
+        .unwrap_or_else(|panic| {
             self.ready_word.store(0, Release);
-            worker_routable(&*worker)
-        };
-        catch_unwind(AssertUnwindSafe(check)).unwrap_or_else(|panic| {
-            self.ready_word.store(0, Release);
-            release(panic);
-            if warn_on_panic {
-                contained(
-                    || warn!(worker = %worker.redacted_url(), "worker readiness read panicked"),
-                );
-            }
+            let w = warn_on_panic.then(|| (Arc::clone(&worker), "worker readiness read panicked"));
+            super::release_or_defer(panic, w);
             false
         })
     }
 
     fn rejudged_step(
         &self,
-        (notify, mut check_ready, mut had_clear): (bool, bool, bool),
+        flags: (bool, bool, bool),
         pending: &mut PendingFree<'_>,
     ) -> RecheckStep {
+        let (notify, mut check_ready, mut had_clear) = flags;
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
@@ -790,7 +799,10 @@ impl Since {
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {
-                if (pending.any && pending.deltas.iter().any(|&d| d > 0)) || had_clear {
+                // Re-close if unroutable so a raced clear cannot reopen room while restating.
+                if ((pending.any && pending.deltas.iter().any(|&d| d > 0)) || had_clear)
+                    && !self.routable_slow(false)
+                {
                     let cur = self.load.over.fetch_or(NOT_READY, SeqCst);
                     if cur & NOT_READY == 0 && pending.apply_closing(cur, cur | NOT_READY) {
                         load_limits.close(self.pool);
@@ -874,10 +886,9 @@ impl Since {
                 };
             }
             #[cfg(test)]
-            {
-                super::tests::run_the_rejudge_step();
-                super::tests::run_the_rejudge_cas_step();
-            }
+            super::tests::run_the_rejudge_step();
+            #[cfg(test)]
+            super::tests::run_the_rejudge_cas_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     load_limits.moved_over(was, next);
@@ -934,15 +945,15 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let over_cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
-                    let mut cleared = over_cleared || (was & !next & NOT_READY != 0);
+                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
-                        if over_cleared {
+                        if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
                         }
                     }
+                    cleared |= was & !next & NOT_READY != 0;
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
                         cleared |= self.rejudged();
@@ -1001,17 +1012,14 @@ impl Drop for Turn<'_> {
 /// failure episode), releases the payload, and warns once with the worker's masked address.
 #[cold]
 #[inline(never)]
-pub(super) fn unread(worker: &dyn Worker, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
-    let first = !panicked.swap(true, SeqCst);
-    release(panic);
-    if first {
-        contained(|| {
-            warn!(
-                worker = %worker.redacted_url(),
-                "a worker's load read panicked: it reads as full"
-            );
-        });
-    }
+pub(super) fn unread(worker: &Arc<dyn Worker>, panicked: &AtomicBool, panic: Box<dyn Any + Send>) {
+    let w = (!panicked.swap(true, SeqCst)).then(|| {
+        (
+            Arc::clone(worker),
+            "a worker's load read panicked: it reads as full",
+        )
+    });
+    super::release_or_defer(panic, w);
 }
 
 /// Contains a scrape-only [`Worker::load`] panic without latching admission, marking the scrape

@@ -5,6 +5,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{hash_map::Entry, BTreeSet},
     fmt, hint,
+    ops::{Deref, DerefMut},
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
@@ -18,7 +19,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
@@ -1196,19 +1197,19 @@ enum ReadMode<'a> {
 
 #[inline(never)]
 fn read_live_load(
-    worker: &dyn Worker,
+    worker: &Arc<dyn Worker>,
     panicked: &AtomicBool,
     usage_state: Option<&AtomicU8>,
 ) -> Option<i64> {
     match catch_unwind(AssertUnwindSafe(|| {
         #[cfg(test)]
-        tests::load_panics::run_the_worker_load_step(worker);
+        tests::load_panics::run_the_worker_load_step(&**worker);
         worker.load()
     })) {
         Ok(guards) => Some(i64::try_from(guards).unwrap_or(i64::MAX)),
         Err(panic) => {
             match usage_state {
-                Some(state) => worker::usage_unread(worker, state, panic),
+                Some(state) => worker::usage_unread(&**worker, state, panic),
                 None => worker::unread(worker, panicked, panic),
             }
             None
@@ -1255,8 +1256,7 @@ impl WorkerLoad {
             }
             let epoch = self.tx_epoch.load(SeqCst);
             if self.tx_active.load(SeqCst) == 0 {
-                let Some(guards) = read_live_load(&*worker, &self.load_panicked, usage_state)
-                else {
+                let Some(guards) = read_live_load(&worker, &self.load_panicked, usage_state) else {
                     return i64::MAX;
                 };
                 #[cfg(test)]
@@ -1542,17 +1542,68 @@ fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
 }
 
-type CaughtPanic = (Box<dyn Any + Send>, Option<Arc<dyn Worker>>);
-
-struct DeferredPanics(Vec<CaughtPanic>);
-
-impl Drop for DeferredPanics {
+type DeferredPanic = (Box<dyn Any + Send>, Option<(Arc<dyn Worker>, &'static str)>);
+thread_local! {
+    static PANIC_DEFER: Cell<usize> = const { Cell::new(0) };
+    static DEFERRED_PANICS: RefCell<Vec<DeferredPanic>> = const { RefCell::new(Vec::new()) };
+}
+#[derive(Debug)]
+struct PanicDeferGuard;
+impl Drop for PanicDeferGuard {
     fn drop(&mut self) {
-        for (panic, worker) in self.0.drain(..) {
-            release(panic);
-            if let Some(w) = worker {
-                contained(|| warn!(worker = %w.redacted_url(), "worker readiness read panicked"));
-            }
+        PANIC_DEFER.set(PANIC_DEFER.get().saturating_sub(2));
+        if PANIC_DEFER.get() == 1 {
+            drain_deferred_panics();
+        }
+    }
+}
+#[derive(Debug, Default)]
+pub(crate) struct DeferredMutex<T>(Mutex<T>);
+#[derive(Debug)]
+pub(crate) struct DeferredGuard<'a, T>(MutexGuard<'a, T>, PanicDeferGuard);
+impl<T> DeferredMutex<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+    pub(crate) fn lock(&self) -> DeferredGuard<'_, T> {
+        let guard = self.0.lock();
+        PANIC_DEFER.set(PANIC_DEFER.get().saturating_add(2));
+        DeferredGuard(guard, PanicDeferGuard)
+    }
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.0.is_locked()
+    }
+}
+impl<T> Deref for DeferredGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T> DerefMut for DeferredGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+#[cold]
+pub(super) fn release_or_defer(p: Box<dyn Any + Send>, w: Option<(Arc<dyn Worker>, &'static str)>) {
+    if PANIC_DEFER.get() >= 2 {
+        PANIC_DEFER.set(PANIC_DEFER.get() | 1);
+        DEFERRED_PANICS.with_borrow_mut(|q| q.push((p, w)));
+    } else {
+        release(p);
+        if let Some((w, msg)) = w {
+            contained(|| warn!(worker = %w.redacted_url(), "{msg}"));
+        }
+    }
+}
+#[cold]
+fn drain_deferred_panics() {
+    while PANIC_DEFER.get() & 1 != 0 {
+        PANIC_DEFER.set(PANIC_DEFER.get() & !1);
+        for (p, w) in DEFERRED_PANICS.take() {
+            release_or_defer(p, w);
         }
     }
 }
@@ -1648,7 +1699,13 @@ impl Held {
         self.restate_as(key, now_micros, wake_sized, ready)
     }
 
-    fn restate_as(&mut self, (id, first): Key, now_micros: u64, wake: bool, ready: bool) -> bool {
+    fn restate_as(
+        &mut self,
+        (id, first): Key,
+        now_micros: u64,
+        wake_sized: bool,
+        ready: bool,
+    ) -> bool {
         let worker = &self.worker;
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
@@ -1810,6 +1867,11 @@ impl Held {
                     }
                 }
             }
+            if !ready {
+                since.ready_word.store(0, Release);
+            } else if !since.unobservable {
+                since.cache_ready_word(&**worker);
+            }
             let mut cleared = since.restated(was, is);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
@@ -1819,7 +1881,7 @@ impl Held {
             {
                 cleared |= since.rejudged();
             }
-            if (cleared || (sized_pool && (wake || wake_recheck || freed_sized_room)))
+            if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
@@ -1843,28 +1905,23 @@ impl Held {
             .any(|member| (member.since.load.over.load(Relaxed) & NOT_READY == 0) != ready)
     }
 
-    fn restate_status(
-        &mut self,
-        key: Key,
-        now: u64,
-        only_changed: bool,
-        panics: &mut DeferredPanics,
-    ) -> bool {
-        let ready = catch_unwind(AssertUnwindSafe(|| {
-            worker::read_worker_routable(&*self.worker)
-        }))
-        .unwrap_or_else(|p| {
-            panics.0.push((p, Some(Arc::clone(&self.worker))));
+    fn restate_status(&mut self, key: Key, now: u64, only_changed: bool, faults: &mut u64) -> bool {
+        let mut fail = |w: &Arc<dyn Worker>, p, msg| {
+            *faults += 1;
+            release_or_defer(p, Some((Arc::clone(w), msg)));
             false
-        });
+        };
+        let w = &*self.worker;
+        let ready = catch_unwind(AssertUnwindSafe(|| worker::read_worker_routable(w)))
+            .unwrap_or_else(|p| fail(&self.worker, p, "worker readiness read panicked"));
         let differs = |m: &Member| (m.since.load.over.load(Relaxed) & NOT_READY == 0) != ready;
         if only_changed && !self.of.iter().any(differs) {
             return false;
         }
         catch_unwind(AssertUnwindSafe(|| self.restate_as(key, now, false, ready))).unwrap_or_else(
             |p| {
-                panics.0.push((p, None));
-                false
+                self.of.iter().for_each(|m| m.since.mark_not_ready());
+                fail(&self.worker, p, "worker status restate panicked")
             },
         )
     }
@@ -2190,7 +2247,7 @@ pub(crate) struct Admitted {
     trues: bool,
     valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
-    kept: Mutex<Kept>,
+    kept: DeferredMutex<Kept>,
     generation: u64,
     active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
@@ -2238,7 +2295,7 @@ impl Admitted {
             trues: false,
             valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
-            kept: Mutex::default(),
+            kept: DeferredMutex::default(),
             generation: 0,
             active: OnceLock::new(),
             bookings: booked::LazyBookings::default(),
@@ -2693,15 +2750,20 @@ impl Admitted {
         let _kept = self.kept.lock();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
+        let mut sized_woken = 0u8;
         for members in self.senders.load().values() {
             for since in &**members {
                 if !std::ptr::eq(&*since.load_limits, load_limits) {
                     continue;
                 }
                 if since.unobservable {
-                    reopened |= since.recheck_unobservable();
+                    let bit = 1u8 << since.pool;
+                    if since.recheck_unobservable(sized_woken & bit == 0) {
+                        (reopened, sized_woken) = (true, sized_woken | bit);
+                    }
                 } else if stale_gen != 0 {
-                    reopened |= since.stabilize(true, false);
+                    reopened |=
+                        since.stabilize(true, since.load.over.load(Relaxed) & NOT_READY == 0);
                 }
             }
         }
@@ -3114,43 +3176,32 @@ impl Admitted {
         reopened_for_waiters | self.takes_owed()
     }
 
-    /// Restates members bound to `url`, or every member whose readiness changed when `url` is
-    /// `None`; releases `kept` before callers take the tickets lock.
+    /// Restates members bound to `url`, or all whose readiness changed when `None`; returns `(reopened, faults)`.
     #[cold]
-    #[inline(never)]
     #[must_use]
-    pub(crate) fn restated_status(
-        &self,
-        url: Option<&str>,
-        clock: &DecisionClock,
-        now: Instant,
-    ) -> bool {
+    pub(crate) fn restated_status(&self, url: Option<&str>, now_micros: u64) -> (bool, u64) {
         if !self.has_load_limits() {
-            return false;
+            return (false, 0);
         }
-        let now_micros = clock.micros(now);
-        let mut panics = DeferredPanics(Vec::new());
-        let mut guard = self.kept.lock();
+        let (mut reopened, mut faults, mut guard) = (false, 0, self.kept.lock());
         let kept = &mut *guard;
-        let mut reopened = false;
         if let Some(url) = url {
             let Some(keys) = kept.by_url.get(url) else {
-                return false;
+                return (false, 0);
             };
             for &key in keys {
                 if let Some(held) = kept.workers.get_mut(&key) {
-                    reopened |= held.restate_status(key, now_micros, false, &mut panics);
+                    reopened |= held.restate_status(key, now_micros, false, &mut faults);
                 }
             }
         } else {
             for (&key, held) in &mut kept.workers {
-                reopened |= held.restate_status(key, now_micros, true, &mut panics);
+                reopened |= held.restate_status(key, now_micros, true, &mut faults);
             }
         }
         self.latched(&mut kept.known);
         drop(guard);
-        drop(panics);
-        reopened | self.takes_owed()
+        (reopened | self.takes_owed(), faults)
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep

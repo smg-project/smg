@@ -12,6 +12,7 @@ use super::*;
 use crate::{
     document::spec::Admission,
     engine::{
+        framework::admission::on_worker_load,
         in_process::{tickets::tests::at_the_file, WorkerLists},
         PlaceRequest, Turn, Unplaced,
     },
@@ -297,5 +298,92 @@ async fn lagged_status_recovery_refreshes_unobservable_worker_under_ticket_lock(
         "lag recovery must refresh unobservable workers under the ticket lock before granting a turn"
     );
     idle_worker.decrement_load();
+    drop(placed);
+}
+
+#[test]
+fn tickets_reported_defers_unobservable_panic_drop_until_both_locks_release() {
+    use std::{
+        panic::panic_any,
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc,
+        },
+        thread,
+        time::Instant,
+    };
+
+    let engine = enforced_engine_for(
+        "sent.in_flight",
+        json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]),
+    );
+    let w0 = without_runtime_state(ready_worker(&url(0), MODEL));
+    let w1 = without_runtime_state(ready_worker(&url(1), MODEL));
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req.priority = -100;
+    let placed = engine.place(&req).expect("first worker is free");
+    let idle = if placed.worker.url() == w0.url() {
+        Arc::clone(&w1)
+    } else {
+        Arc::clone(&w0)
+    };
+    let now = Instant::now();
+    idle.set_status(WorkerStatus::Draining);
+    engine.status_changed(Some(idle.url()), now);
+
+    let mut held_req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    held_req.priority = -100;
+    let Err(Unplaced::Held(_ticket)) = engine.place(&held_req) else {
+        panic!("expected Held ticket");
+    };
+
+    struct ReenterEngine {
+        engine: &'static InProcess,
+        at: Instant,
+        reentered: Arc<AtomicBool>,
+    }
+    impl Drop for ReenterEngine {
+        fn drop(&mut self) {
+            let (tx, rx) = mpsc::channel();
+            let engine = self.engine;
+            let at = self.at;
+            let probe = thread::spawn(move || {
+                engine.upkeep(at);
+                let _ = tx.send(());
+            });
+            if rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+                let _ = probe.join();
+                self.engine.upkeep(self.at);
+                self.reentered.store(true, SeqCst);
+            }
+        }
+    }
+
+    let reentered = Arc::new(AtomicBool::new(false));
+    let reentered_cb = Arc::clone(&reentered);
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_cb = Arc::clone(&armed);
+    let t1 = now + Duration::from_millis(5);
+    let t2 = t1 + Duration::from_millis(5);
+    let _hook = on_worker_load(move |_| {
+        if armed_cb.swap(false, SeqCst) {
+            panic_any(ReenterEngine {
+                engine,
+                at: t2,
+                reentered: Arc::clone(&reentered_cb),
+            });
+        }
+    });
+    at_the_file(move || {
+        armed.store(true, SeqCst);
+    });
+    idle.set_status(WorkerStatus::Ready);
+    engine.status_changed(Some(idle.url()), t1);
+    drop(_hook);
+    assert!(
+        reentered.load(SeqCst),
+        "panic payload from refresh_unobservable under ticket lock must defer until both kept and ticket locks release"
+    );
     drop(placed);
 }

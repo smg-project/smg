@@ -946,7 +946,11 @@ impl InProcess {
     pub(super) fn admitted_status_changed(&self, url: Option<&str>, now: Instant) {
         let document = self.document.load();
         if let Some(admitted) = document.spec.engine().admitted() {
-            if admitted.restated_status(url, &self.clock, now) {
+            let (reopened, faults) = admitted.restated_status(url, self.clock.micros(now));
+            if faults != 0 {
+                self.held.upkeep.fetch_add(faults, Relaxed);
+            }
+            if reopened {
                 self.tickets.reported(&**document, now);
             }
         }

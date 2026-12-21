@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tokio::sync::Notify;
 use tracing::info;
@@ -40,7 +40,8 @@ use crate::{
         framework::admission::{
             booked::Measure,
             put_out::{Carried, PutOut},
-            BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
+            BandEntries, BandTerms, DeferredGuard, DeferredMutex, FirstPass, LoadLimits, Part,
+            TicketEnd, DECODES,
         },
         view::Phase,
     },
@@ -1929,7 +1930,7 @@ impl Tries {
 
 #[derive(Debug, Default)]
 pub(crate) struct Tickets {
-    file: Mutex<File>,
+    file: DeferredMutex<File>,
     #[cfg(feature = "follower")]
     asked: asked::AskedTickets,
     #[cfg(feature = "controller")]
@@ -1937,7 +1938,7 @@ pub(crate) struct Tickets {
 }
 
 #[derive(Debug)]
-pub(crate) struct Pushing<'a>(MutexGuard<'a, File>);
+pub(crate) struct Pushing<'a>(DeferredGuard<'a, File>);
 
 impl Pushing<'_> {
     pub(crate) fn tells(&self, rooms: &impl Rooms) {
@@ -1969,7 +1970,7 @@ impl Tickets {
             ..File::default()
         };
         Self {
-            file: Mutex::new(file),
+            file: DeferredMutex::new(file),
             #[cfg(feature = "follower")]
             asked: asked::AskedTickets::default(),
             #[cfg(feature = "controller")]
@@ -2368,7 +2369,7 @@ impl Tickets {
     )]
     fn sought_behind<R: Room>(
         &self,
-        mut locked: MutexGuard<'_, File>,
+        mut locked: DeferredGuard<'_, File>,
         asked: &Asked<'_>,
         room: &dyn Room,
         lent: u64,

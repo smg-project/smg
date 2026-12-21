@@ -332,15 +332,14 @@ impl<G: Generation> Objects<G> {
         };
         let written = self.registry.apply_if_revision(id, revision, under);
         // Date the resulting status, including a rollback, in a second turn of the object lock.
-        if let Some((told, moved)) = written {
+        if written.is_some() {
             self.date_status(id, revision, Since::follow);
             #[cfg(feature = "in-process")]
-            if moved.is_some() || told.moved().is_some() {
+            if written.is_some_and(|(t, m)| m.is_some() || t.moved().is_some()) {
                 self.restate_status(store, id);
             }
-            return (told, moved);
         }
-        (HealthWrite::Stale, None)
+        written.unwrap_or((HealthWrite::Stale, None))
     }
 
     #[cfg(feature = "in-process")]
@@ -376,13 +375,13 @@ impl<G: Generation> Objects<G> {
             ((), next)
         };
         let revision = object.revision();
-        if let Some(((), moved)) = self.registry.apply_if_revision(&id, revision, write) {
+        let written = self.registry.apply_if_revision(&id, revision, write);
+        if written.is_some() {
             self.date_status(&id, revision, dating);
             #[cfg(feature = "in-process")]
-            if moved.is_some() {
+            if written.is_some_and(|((), m)| m.is_some()) {
                 self.restate_status(store, &id);
             }
-            let _ = moved;
         }
     }
 
