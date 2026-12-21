@@ -568,10 +568,6 @@ const SCANNED_BOUNDS: usize = 9;
 
 const LINE_WORDS: usize = 8;
 
-#[derive(Debug, Default)]
-#[repr(align(64))]
-struct Line([AtomicU64; LINE_WORDS]);
-
 thread_local! {
     /// `usize::MAX` until the thread takes a number.
     static THREAD_NUMBER: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -596,10 +592,11 @@ fn thread_number() -> usize {
 struct BucketCells {
     bounds: Box<[f64]>,
     halve_above: f64,
-    /// The first word of a stripe is the sum of its samples, as the bits of an `f64`; behind it
-    /// stand one count a bound and one for samples over every bound.
-    lines: Box<[Line]>,
-    stripe_lines: usize,
+    /// From `first_word` on, each stripe fills whole 64-byte lines: first the sum of its samples,
+    /// as the bits of an `f64`, then one count a bound and one for samples over every bound.
+    words: Box<[AtomicU64]>,
+    first_word: usize,
+    stripe_words: usize,
     last_stripe: usize,
 }
 
@@ -611,23 +608,26 @@ impl BucketCells {
             _ => f64::INFINITY,
         };
         let stripes = stripes.max(1).next_power_of_two();
-        let stripe_lines = (bounds.len() + 2).div_ceil(LINE_WORDS);
+        let stripe_words = (bounds.len() + 2).next_multiple_of(LINE_WORDS);
+        let words: Box<[AtomicU64]> = (0..stripes * stripe_words + LINE_WORDS - 1)
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        let start = words.as_ptr().addr();
+        let line_bytes = LINE_WORDS * size_of::<AtomicU64>();
+        let first_word = (start.next_multiple_of(line_bytes) - start) / size_of::<AtomicU64>();
         Self {
             bounds,
             halve_above,
-            lines: (0..stripes * stripe_lines)
-                .map(|_| Line::default())
-                .collect(),
-            stripe_lines,
+            words,
+            first_word,
+            stripe_words,
             last_stripe: stripes - 1,
         }
     }
 
     fn word(&self, stripe: usize, word: usize) -> Option<&AtomicU64> {
-        self.lines
-            .get(stripe * self.stripe_lines + word / LINE_WORDS)?
-            .0
-            .get(word % LINE_WORDS)
+        self.words
+            .get(self.first_word + stripe * self.stripe_words + word)
     }
 
     fn count(&self, cell: usize) -> u64 {
@@ -1343,6 +1343,28 @@ mod tests {
                 let first = bounds.iter().position(|bound| sample <= *bound);
                 let cell = first.unwrap_or(bounds.len());
                 assert_eq!(cells.count(cell), 1, "{sample} in {bounds:?}");
+            }
+        }
+    }
+
+    /// A stripe's sum starts a 64-byte line; its last cell stands before the next stripe. Run it
+    /// with `cargo test -p smg-worker --features runtime --lib every_stripe_of_the_cells`.
+    #[test]
+    fn every_stripe_of_the_cells_starts_a_64_byte_line_and_holds_every_cell() {
+        for bounds in 0..20 {
+            let cells = BucketCells::new(std::iter::repeat_n(1.0, bounds), STRIPES);
+            for stripe in 0..STRIPES {
+                let sum = cells
+                    .word(stripe, 0)
+                    .map(|sum| std::ptr::from_ref(sum).addr() % 64);
+                assert_eq!(sum, Some(0), "{bounds} bounds, stripe {stripe}");
+                let over = cells.word(stripe, 1 + bounds).map(std::ptr::from_ref);
+                let next = cells.word(stripe + 1, 0).map(std::ptr::from_ref);
+                assert!(over.is_some(), "{bounds} bounds, stripe {stripe}");
+                assert!(
+                    next.is_none() || over < next,
+                    "{bounds} bounds, stripe {stripe}"
+                );
             }
         }
     }
