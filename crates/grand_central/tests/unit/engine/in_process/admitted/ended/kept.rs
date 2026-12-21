@@ -363,7 +363,15 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
         "decode": [{ "limit": 100, "metrics": [{ "name": decode }] }],
     });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-    kept_by(admitting(presets, number, load_limits))
+    let mut document = kept_by(admitting(presets, number, load_limits));
+    if !decode_sends {
+        document
+            .admissions
+            .get_mut("batch")
+            .expect("admission")
+            .scheduler = None;
+    }
+    document
 }
 
 /// The two lists of a pair's bed, the prefills' first.
