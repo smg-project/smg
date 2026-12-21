@@ -1188,7 +1188,7 @@ impl Shared {
 #[derive(Debug)]
 pub(super) struct Pending<S: Deref<Target = Shared>> {
     shared: S,
-    session: u64,
+    pub(super) session: u64,
     id: Id,
     deadline: Option<Instant>,
     pub(super) answer: oneshot::Receiver<Answer>,

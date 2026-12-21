@@ -73,8 +73,8 @@ const _: () = assert!(TenantFair::EVERY_TURN == BandTerms::every_turn(QueueOrder
 
 pub(crate) trait Room {
     fn holds(&self, band: i32) -> bool;
-    /// A starved ticket (`band` is `None`) skips the band's reserve and the fit-a-worker test,
-    /// even when a queue covers `i32::MAX`.
+    /// A starved ticket (`band` is `None`) skips the queue's `limit_percent` and the fit-a-worker
+    /// test, even when a queue covers `i32::MAX`.
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;

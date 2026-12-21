@@ -264,7 +264,7 @@ Requests that arrive at the same instant are each checked before any of them is 
 | `priority` | integer | A signed 32-bit integer that no other queue of the scheduler states | Unset: the top queue, holding every priority above the others (one queue at most) | The queue holds its priority and every lower number above the next queue's priority. The lowest queue holds every number below its own. |
 | `size` | integer | 1 to 65535; at most the scheduler's `size` where one is written | Required | The most tickets of the queue's bands at one time, beside the scheduler's cap over every queue. |
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
-| `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of each worker's ceiling that the bands under the queue leave free, but for a starved ticket. |
+| `limit_percent` | integer | 1 to 100; at most the `limit_percent` of the queue above | `100` | The percent of each worker's ceiling under which a request of the queue's bands passes, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, by each worker's whole ceiling. |
 | `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Selects the first request, the earliest fit on one worker, the tightest fit on one worker, the smallest request, or the next tenant's earliest request. |
 | `can_preempt` | boolean | `true` only where a queue under the queue writes `preemptible: before_first_byte` or `always` | `false` | Whether a request of the queue's bands that would wait evicts one placed request of a lower queue, as far as that queue's `preemptible` reaches. |
@@ -277,7 +277,7 @@ An SMG gateway does not put a request back yet: it answers 503, and it reads `al
 
 A queue that states no `priority` is the top queue: it takes every band above the other queues.
 One queue at most leaves it out.
-A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
+A queue that states its `size` and `timeout_ms` alone reads every load limit whole, does not age, and its order is `fifo`.
 
 ### `admissions.<name>.rate_limits[]`
 
@@ -344,6 +344,9 @@ A seventh old word stands outside an admission: the `capacity` of a `has-room` r
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: -1`.
 The refusal of `queue_size` says so, and `queue_timeout_ms` moves into that same queue.
 
+A queue's `reserved_share` is refused at its path like the six words above, and is listed beside them in the table below.
+Its refusal names `limit_percent`: 100 less the percent that the queues above it reserved.
+
 The reader refuses `enabled` on an admission as an unknown field.
 
 | Old word | Type | Bounds | Written now |
@@ -354,6 +357,7 @@ The reader refuses `enabled` on an admission as an unknown field.
 | `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`, in the queue that takes the `size`. |
 | `admissions.<name>.retry_after_s` | null | A value is refused | `scheduler.retry_after_s` |
 | `admissions.<name>.bands` | null | A value is refused | `scheduler.queues`: an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`. |
+| `admissions.<name>.scheduler.queues[].reserved_share` | null | A value is refused | A queue's own `limit_percent`: 100 less the percent that the queues above it reserved. |
 
 ### A load limit of the list form
 
