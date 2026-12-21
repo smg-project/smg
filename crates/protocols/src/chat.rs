@@ -2970,7 +2970,7 @@ impl<const SLOT: u8> Serialize for OptLogProbsSlot<'_, SLOT> {
 }
 
 impl Serialize for ChatCompletionResponse {
-    #[inline]
+    #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Self {
             id,
@@ -2994,7 +2994,7 @@ impl Serialize for ChatCompletionResponse {
         s.serialize_field("model", &SerSlot::<3, str>(model.as_str()))?;
         s.serialize_field("choices", &SerSlot::<4, [ChatChoice]>(choices.as_slice()))?;
         if let Some(usage) = usage {
-            s.serialize_field("usage", &SomeSlot::<5, _>(usage))?;
+            s.serialize_field("usage", &crate::common::SomeUsageSlot::<1>(usage))?;
         } else {
             s.skip_field("usage")?;
         }

@@ -2663,13 +2663,13 @@ impl<'de> Deserialize<'de> for FunctionCallResponse {
     }
 }
 
-// Distinct const slots give each hot `u32` field a single monomorphized
+// Distinct `(CALLER, SLOT)` pairs give each hot `u32` field a single monomorphized
 // `SerializeStruct::serialize_field` site so LLVM inlines the field write and
 // folds `State::First`/`State::Rest` away without changing serialized output.
 #[repr(transparent)]
-struct InlineU32<const SLOT: u8>(u32);
+struct InlineU32<const CALLER: u8, const SLOT: u8>(u32);
 
-impl<const SLOT: u8> Serialize for InlineU32<SLOT> {
+impl<const CALLER: u8, const SLOT: u8> Serialize for InlineU32<CALLER, SLOT> {
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_u32(self.0)
@@ -2679,9 +2679,9 @@ impl<const SLOT: u8> Serialize for InlineU32<SLOT> {
 // Preserves `serialize_some` for formats that encode `Option` tags explicitly
 // while keeping each optional field's `serialize_field` monomorphization unique.
 #[repr(transparent)]
-struct InlineSome<const SLOT: u8, T>(T);
+struct InlineSome<const CALLER: u8, const SLOT: u8, T>(T);
 
-impl<const SLOT: u8, T: Serialize> Serialize for InlineSome<SLOT, T> {
+impl<const CALLER: u8, const SLOT: u8, T: Serialize> Serialize for InlineSome<CALLER, SLOT, T> {
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_some(&self.0)
@@ -2689,12 +2689,106 @@ impl<const SLOT: u8, T: Serialize> Serialize for InlineSome<SLOT, T> {
 }
 
 #[repr(transparent)]
-struct InlinePromptDetails<'a>(&'a PromptTokenUsageInfo);
+struct InlinePromptDetails<
+    'a,
+    const CALLER: u8,
+    const CACHED: u8,
+    const AUDIO: u8,
+    const TEXT: u8,
+    const IMAGE: u8,
+    const CACHE_WRITE: u8,
+>(&'a PromptTokenUsageInfo);
 
-impl Serialize for InlinePromptDetails<'_> {
+impl<
+        const CALLER: u8,
+        const CACHED: u8,
+        const AUDIO: u8,
+        const TEXT: u8,
+        const IMAGE: u8,
+        const CACHE_WRITE: u8,
+    > Serialize for InlinePromptDetails<'_, CALLER, CACHED, AUDIO, TEXT, IMAGE, CACHE_WRITE>
+{
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize_fields::<3, 4, 5, 6, 7, _>(serializer)
+        self.0
+            .serialize_fields::<CALLER, CACHED, AUDIO, TEXT, IMAGE, CACHE_WRITE, _>(serializer)
+    }
+}
+
+#[repr(transparent)]
+struct InlineCompletionDetails<'a, const CALLER: u8>(&'a CompletionTokensDetails);
+
+impl<const CALLER: u8> Serialize for InlineCompletionDetails<'_, CALLER> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_fields::<CALLER, _>(serializer)
+    }
+}
+
+/// Caller-keyed wrapper that inlines `Usage` serialization into one response
+/// `to_writer` without sharing field-slot monomorphizations across callers.
+#[repr(transparent)]
+pub(crate) struct UsageSlot<'a, const CALLER: u8>(pub &'a Usage);
+
+impl<const CALLER: u8> Serialize for UsageSlot<'_, CALLER> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Zero-sized value-tree serializers (e.g. serde_json::value::ser::Serializer) keep
+        // Usage out-of-line so outer to_value frames stay compact without extra stack spills.
+        if size_of::<S>() == 0 {
+            self.0.serialize(serializer)
+        } else {
+            self.0.serialize_fields::<CALLER, _>(serializer)
+        }
+    }
+}
+
+/// Caller-keyed `Option::Some(&Usage)` wrapper preserving `serialize_some`.
+#[repr(transparent)]
+pub(crate) struct SomeUsageSlot<'a, const CALLER: u8>(pub &'a Usage);
+
+impl<const CALLER: u8> Serialize for SomeUsageSlot<'_, CALLER> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if size_of::<S>() == 0 {
+            serializer.serialize_some(self.0)
+        } else {
+            serializer.serialize_some(&UsageSlot::<CALLER>(self.0))
+        }
+    }
+}
+
+/// Caller-keyed wrapper that inlines `UsageInfo` serialization into one
+/// response `to_writer` without sharing field-slot monomorphizations across callers.
+#[repr(transparent)]
+pub(crate) struct UsageInfoSlot<'a, const CALLER: u8>(pub &'a UsageInfo);
+
+impl<const CALLER: u8> Serialize for UsageInfoSlot<'_, CALLER> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if size_of::<S>() == 0 {
+            self.0.serialize(serializer)
+        } else {
+            self.0.serialize_fields::<CALLER, _>(serializer)
+        }
+    }
+}
+
+/// Caller-keyed `Option<&UsageInfo>` wrapper preserving `serialize_some`/`serialize_none`.
+#[repr(transparent)]
+pub(crate) struct OptUsageInfoSlot<'a, const CALLER: u8>(pub Option<&'a UsageInfo>);
+
+impl<const CALLER: u8> Serialize for OptUsageInfoSlot<'_, CALLER> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if size_of::<S>() == 0 {
+            self.0.serialize(serializer)
+        } else {
+            match self.0 {
+                Some(info) => serializer.serialize_some(&UsageInfoSlot::<CALLER>(info)),
+                None => serializer.serialize_none(),
+            }
+        }
     }
 }
 
@@ -2710,9 +2804,12 @@ pub struct Usage {
     pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
-impl Serialize for Usage {
-    #[inline(never)]
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Usage {
+    #[inline(always)]
+    fn serialize_fields<const CALLER: u8, S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let Self {
             prompt_tokens,
             completion_tokens,
@@ -2724,23 +2821,36 @@ impl Serialize for Usage {
             + usize::from(prompt_tokens_details.is_some())
             + usize::from(completion_tokens_details.is_some());
         let mut s = serializer.serialize_struct("Usage", len)?;
-        s.serialize_field("prompt_tokens", &InlineU32::<0>(*prompt_tokens))?;
-        s.serialize_field("completion_tokens", &InlineU32::<1>(*completion_tokens))?;
-        s.serialize_field("total_tokens", &InlineU32::<2>(*total_tokens))?;
+        s.serialize_field("prompt_tokens", &InlineU32::<CALLER, 0>(*prompt_tokens))?;
+        s.serialize_field(
+            "completion_tokens",
+            &InlineU32::<CALLER, 1>(*completion_tokens),
+        )?;
+        s.serialize_field("total_tokens", &InlineU32::<CALLER, 2>(*total_tokens))?;
         if let Some(details) = prompt_tokens_details {
             s.serialize_field(
                 "prompt_tokens_details",
-                &InlineSome::<22, _>(InlinePromptDetails(details)),
+                &InlineSome::<CALLER, 22, _>(InlinePromptDetails::<CALLER, 3, 4, 5, 6, 7>(details)),
             )?;
         } else {
             s.skip_field("prompt_tokens_details")?;
         }
         if let Some(details) = completion_tokens_details {
-            s.serialize_field("completion_tokens_details", &InlineSome::<23, _>(details))?;
+            s.serialize_field(
+                "completion_tokens_details",
+                &InlineSome::<CALLER, 23, _>(InlineCompletionDetails::<CALLER>(details)),
+            )?;
         } else {
             s.skip_field("completion_tokens_details")?;
         }
         s.end()
+    }
+}
+
+impl Serialize for Usage {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_fields::<0, _>(serializer)
     }
 }
 
@@ -2869,9 +2979,12 @@ pub struct CompletionTokensDetails {
     pub text_tokens: Option<u32>,
 }
 
-impl Serialize for CompletionTokensDetails {
-    #[inline]
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl CompletionTokensDetails {
+    #[inline(always)]
+    fn serialize_fields<const CALLER: u8, S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let Self {
             reasoning_tokens,
             audio_tokens,
@@ -2886,31 +2999,44 @@ impl Serialize for CompletionTokensDetails {
             + usize::from(text_tokens.is_some());
         let mut s = serializer.serialize_struct("CompletionTokensDetails", len)?;
         if let Some(v) = *reasoning_tokens {
-            s.serialize_field("reasoning_tokens", &InlineSome::<8, _>(v))?;
+            s.serialize_field("reasoning_tokens", &InlineSome::<CALLER, 8, _>(v))?;
         } else {
             s.skip_field("reasoning_tokens")?;
         }
         if let Some(v) = *audio_tokens {
-            s.serialize_field("audio_tokens", &InlineSome::<9, _>(v))?;
+            s.serialize_field("audio_tokens", &InlineSome::<CALLER, 9, _>(v))?;
         } else {
             s.skip_field("audio_tokens")?;
         }
         if let Some(v) = *accepted_prediction_tokens {
-            s.serialize_field("accepted_prediction_tokens", &InlineSome::<10, _>(v))?;
+            s.serialize_field(
+                "accepted_prediction_tokens",
+                &InlineSome::<CALLER, 10, _>(v),
+            )?;
         } else {
             s.skip_field("accepted_prediction_tokens")?;
         }
         if let Some(v) = *rejected_prediction_tokens {
-            s.serialize_field("rejected_prediction_tokens", &InlineSome::<11, _>(v))?;
+            s.serialize_field(
+                "rejected_prediction_tokens",
+                &InlineSome::<CALLER, 11, _>(v),
+            )?;
         } else {
             s.skip_field("rejected_prediction_tokens")?;
         }
         if let Some(v) = *text_tokens {
-            s.serialize_field("text_tokens", &InlineSome::<12, _>(v))?;
+            s.serialize_field("text_tokens", &InlineSome::<CALLER, 12, _>(v))?;
         } else {
             s.skip_field("text_tokens")?;
         }
         s.end()
+    }
+}
+
+impl Serialize for CompletionTokensDetails {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_fields::<0, _>(serializer)
     }
 }
 
@@ -2930,9 +3056,12 @@ pub struct UsageInfo {
     pub prompt_tokens_details: Option<PromptTokenUsageInfo>,
 }
 
-impl Serialize for UsageInfo {
-    #[inline(never)]
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl UsageInfo {
+    #[inline(always)]
+    fn serialize_fields<const CALLER: u8, S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let Self {
             prompt_tokens,
             completion_tokens,
@@ -2944,20 +3073,35 @@ impl Serialize for UsageInfo {
             + usize::from(reasoning_tokens.is_some())
             + usize::from(prompt_tokens_details.is_some());
         let mut s = serializer.serialize_struct("UsageInfo", len)?;
-        s.serialize_field("prompt_tokens", &InlineU32::<13>(*prompt_tokens))?;
-        s.serialize_field("completion_tokens", &InlineU32::<14>(*completion_tokens))?;
-        s.serialize_field("total_tokens", &InlineU32::<15>(*total_tokens))?;
+        s.serialize_field("prompt_tokens", &InlineU32::<CALLER, 13>(*prompt_tokens))?;
+        s.serialize_field(
+            "completion_tokens",
+            &InlineU32::<CALLER, 14>(*completion_tokens),
+        )?;
+        s.serialize_field("total_tokens", &InlineU32::<CALLER, 15>(*total_tokens))?;
         if let Some(v) = *reasoning_tokens {
-            s.serialize_field("reasoning_tokens", &InlineSome::<16, _>(v))?;
+            s.serialize_field("reasoning_tokens", &InlineSome::<CALLER, 16, _>(v))?;
         } else {
             s.skip_field("reasoning_tokens")?;
         }
         if let Some(details) = prompt_tokens_details {
-            s.serialize_field("prompt_tokens_details", &InlineSome::<24, _>(details))?;
+            s.serialize_field(
+                "prompt_tokens_details",
+                &InlineSome::<CALLER, 24, _>(InlinePromptDetails::<CALLER, 17, 18, 19, 20, 21>(
+                    details,
+                )),
+            )?;
         } else {
             s.skip_field("prompt_tokens_details")?;
         }
         s.end()
+    }
+}
+
+impl Serialize for UsageInfo {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_fields::<10, _>(serializer)
     }
 }
 
@@ -2979,6 +3123,7 @@ pub struct PromptTokenUsageInfo {
 impl PromptTokenUsageInfo {
     #[inline(always)]
     fn serialize_fields<
+        const CALLER: u8,
         const CACHED: u8,
         const AUDIO: u8,
         const TEXT: u8,
@@ -3002,24 +3147,30 @@ impl PromptTokenUsageInfo {
             + usize::from(image_tokens.is_some())
             + usize::from(cache_write_tokens.is_some());
         let mut s = serializer.serialize_struct("PromptTokenUsageInfo", len)?;
-        s.serialize_field("cached_tokens", &InlineU32::<CACHED>(*cached_tokens))?;
+        s.serialize_field(
+            "cached_tokens",
+            &InlineU32::<CALLER, CACHED>(*cached_tokens),
+        )?;
         if let Some(v) = *audio_tokens {
-            s.serialize_field("audio_tokens", &InlineSome::<AUDIO, _>(v))?;
+            s.serialize_field("audio_tokens", &InlineSome::<CALLER, AUDIO, _>(v))?;
         } else {
             s.skip_field("audio_tokens")?;
         }
         if let Some(v) = *text_tokens {
-            s.serialize_field("text_tokens", &InlineSome::<TEXT, _>(v))?;
+            s.serialize_field("text_tokens", &InlineSome::<CALLER, TEXT, _>(v))?;
         } else {
             s.skip_field("text_tokens")?;
         }
         if let Some(v) = *image_tokens {
-            s.serialize_field("image_tokens", &InlineSome::<IMAGE, _>(v))?;
+            s.serialize_field("image_tokens", &InlineSome::<CALLER, IMAGE, _>(v))?;
         } else {
             s.skip_field("image_tokens")?;
         }
         if let Some(v) = *cache_write_tokens {
-            s.serialize_field("cache_write_tokens", &InlineSome::<CACHE_WRITE, _>(v))?;
+            s.serialize_field(
+                "cache_write_tokens",
+                &InlineSome::<CALLER, CACHE_WRITE, _>(v),
+            )?;
         } else {
             s.skip_field("cache_write_tokens")?;
         }
@@ -3030,7 +3181,7 @@ impl PromptTokenUsageInfo {
 impl Serialize for PromptTokenUsageInfo {
     #[inline]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.serialize_fields::<17, 18, 19, 20, 21, _>(serializer)
+        self.serialize_fields::<0, 17, 18, 19, 20, 21, _>(serializer)
     }
 }
 

@@ -1165,6 +1165,7 @@ impl<T: Serialize + ?Sized, const SLOT: u8> Serialize for InlineSome<'_, T, SLOT
 }
 
 impl Serialize for CompletionResponse {
+    #[inline(always)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Self {
             id,
@@ -1183,7 +1184,7 @@ impl Serialize for CompletionResponse {
         s.serialize_field("model", &InlineStr::<3>(model.as_str()))?;
         s.serialize_field("choices", choices.as_slice())?;
         if let Some(usage) = usage {
-            s.serialize_field("usage", &InlineSome::<_, 5>(usage))?;
+            s.serialize_field("usage", &SomeUsageSlot::<2>(usage))?;
         } else {
             s.skip_field("usage")?;
         }
