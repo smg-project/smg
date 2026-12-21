@@ -384,7 +384,7 @@ fn v32_reads_the_final_role_after_stripping_marks() {
         assert!(!rendered.generation_prompt, "role={role:?}");
     }
 
-    // Marked key and key-collision cases where raw `m.get("role")` disagrees with stripped keys.
+    // A marked `role` key, alone or after a plain `role`: the later key wins after stripping.
     for (label, final_msg) in [
         (
             "marked_key_assistant",
