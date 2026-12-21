@@ -2324,26 +2324,32 @@ async fn a_controllers_cache_aware_pick_is_not_counted_on_the_gateways_page() {
     );
     let tokens: Vec<u32> = (0..256).collect();
     let recorder = PrometheusBuilder::new().build_recorder();
-    for _ in 0..2 {
-        let mut ctx = accepted_now(&app);
-        ctx.state.preparation = Some(PreparationOutput::Generate {
-            original_text: None,
-            token_ids: tokens.clone(),
-        });
-        let executed = {
-            let executed = stage.execute(&mut ctx);
-            let mut executed = std::pin::pin!(executed);
-            std::future::poll_fn(|context| {
-                metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
-            })
-            .await
-        };
-        assert!(executed.is_ok(), "placement succeeded: {executed:?}");
-        let Some(WorkerSelection::Single { worker }) = ctx.state.workers.take() else {
-            panic!("a single worker");
-        };
-        worker.take_count().count();
-    }
+    placement::controller_answers_within(
+        WITHIN,
+        Box::pin(async {
+            for _ in 0..2 {
+                let mut ctx = accepted_now(&app);
+                ctx.state.preparation = Some(PreparationOutput::Generate {
+                    original_text: None,
+                    token_ids: tokens.clone(),
+                });
+                let executed = {
+                    let executed = stage.execute(&mut ctx);
+                    let mut executed = std::pin::pin!(executed);
+                    std::future::poll_fn(|context| {
+                        metrics::with_local_recorder(&recorder, || executed.as_mut().poll(context))
+                    })
+                    .await
+                };
+                assert!(executed.is_ok(), "placement succeeded: {executed:?}");
+                let Some(WorkerSelection::Single { worker }) = ctx.state.workers.take() else {
+                    panic!("a single worker");
+                };
+                worker.take_count().count();
+            }
+        }),
+    )
+    .await;
     let rendered = recorder.handle().render();
     let controller_picks = rendered
         .lines()
