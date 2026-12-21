@@ -3,6 +3,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
 use reqwest::{Client, StatusCode};
+use tokio::time::{sleep_until, Instant};
 use tracing::{debug, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -55,24 +56,49 @@ async fn detect_grpc_runtime_with(
 ) -> Result<RuntimeType, String> {
     dial.check_grpc(url)?;
     let mut errors = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-
-    for (i, runtime) in GRPC_DETECTION_ORDER.into_iter().enumerate() {
-        let share = deadline.saturating_duration_since(tokio::time::Instant::now())
-            / (GRPC_DETECTION_ORDER.len() - i) as u32;
-        let answer = grpc_health_answer_guarded(connector, url, timeout_secs, runtime, dial);
-        match grpc_probe(dial, tokio::time::timeout(share, answer))
-            .await?
-            .unwrap_or_else(|_| Err("gRPC health check timeout".to_string()))
-        {
-            Ok(_) => return Ok(runtime),
-            Err(error) if error.contains(POOL_TLS_SUPERSEDED) => return Err(error),
-            Err(error) => errors.push(format!("{runtime}: {error}")),
+    let budget = Duration::from_secs(timeout_secs);
+    let n = GRPC_DETECTION_ORDER.len();
+    let (deadline, hedge) = (Instant::now() + budget, budget / (n * 2) as u32);
+    let mut errs = [const { None }; GRPC_DETECTION_ORDER.len()];
+    let mut pending = FuturesUnordered::new();
+    let (mut next, mut latest, mut hedge_at) = (0usize, None, deadline);
+    if let Some(runtime) = grpc_probe(dial, async {
+        loop {
+            if latest.is_none() && next < n {
+                let (i, rt) = (next, GRPC_DETECTION_ORDER[next]);
+                (next, latest, hedge_at) = (i + 1, Some(i), (Instant::now() + hedge).min(deadline));
+                let fut = grpc_health_answer_guarded(connector, url, timeout_secs, rt, dial);
+                pending.push(async move { (i, fut.await) });
+            }
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            tokio::select! {
+                biased;
+                Some((i, res)) = pending.next() => match res {
+                    Ok(_) => return Ok(Some(GRPC_DETECTION_ORDER[i])),
+                    Err(e) if e.contains(POOL_TLS_SUPERSEDED) => return Err(e),
+                    Err(e) => {
+                        errs[i] = Some(e);
+                        if latest == Some(i) { latest = None; }
+                    }
+                },
+                () = sleep_until(hedge_at), if next < n => latest = None,
+                () = sleep_until(deadline) => return Ok(None),
+            }
         }
+    })
+    .await??
+    {
+        return Ok(runtime);
     }
-
+    for (rt, e) in GRPC_DETECTION_ORDER.into_iter().zip(errs) {
+        let msg = e.as_deref().unwrap_or("gRPC health check timeout");
+        errors.push(format!("{rt}: {msg}"));
+    }
     Err(format!(
-        "gRPC backend detection failed for {} (tried {}): {}",
+        "gRPC backend detection failed for {} (tried {}): {}. \
+         Set runtime_type on the worker to skip detection.",
         Endpoint::redacted_str(url),
         listed(&GRPC_DETECTION_ORDER),
         errors.join("; ")
@@ -87,14 +113,16 @@ enum ModelsProbe {
 
 async fn probe_models_endpoint(
     url: &str,
-    timeout: Duration,
+    timeout_secs: u64,
     client: &Client,
     api_key: Option<&str>,
 ) -> ModelsProbe {
     let models_url = http_route_url(&http_base_url(url), "/v1/models");
     let shown = Endpoint::redacted_str(&models_url);
 
-    let mut req = client.get(&models_url).timeout(timeout);
+    let mut req = client
+        .get(&models_url)
+        .timeout(Duration::from_secs(timeout_secs));
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
@@ -133,12 +161,13 @@ async fn probe_models_endpoint(
 async fn probe_path(
     url: &str,
     path: &str,
-    timeout: Duration,
+    deadline: Instant,
     client: &Client,
     api_key: Option<&str>,
 ) -> Result<Option<StatusCode>, String> {
     let probe_url = http_route_url(&http_base_url(url), path);
 
+    let timeout = deadline.saturating_duration_since(Instant::now());
     let mut req = client
         .get(&probe_url)
         .timeout(timeout.max(Duration::from_nanos(1)));
@@ -170,26 +199,32 @@ async fn detect_http_runtime(
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
     ensure_policy_current(policy_guard)?;
-    let budget = Duration::from_secs(timeout_secs);
-    let deadline = tokio::time::Instant::now() + budget;
-    let models_probe = probe_models_endpoint(url, budget / 2, client, api_key).await;
+    let (budget, now) = (Duration::from_secs(timeout_secs), Instant::now());
+    let deadline = now + budget;
+    let mut models_fut = Box::pin(probe_models_endpoint(url, timeout_secs, client, api_key));
+    let mut models_probe = tokio::select! {
+        biased;
+        probe = &mut models_fut => Some(probe),
+        () = sleep_until(now + budget / 2) => None,
+    };
     match &models_probe {
-        ModelsProbe::Detected(runtime) => {
+        Some(ModelsProbe::Detected(runtime)) => {
             debug!("Detected HTTP backend via /v1/models owned_by: {}", runtime);
             return Ok(*runtime);
         }
-        ModelsProbe::UnrecognizedOwnedBy(owned_by) => {
+        Some(ModelsProbe::UnrecognizedOwnedBy(owned_by)) => {
             debug!(
                 "No known engine in /v1/models owned_by ({:?}), trying fallback probes",
                 owned_by
             );
         }
-        ModelsProbe::Failed(e) => {
+        Some(ModelsProbe::Failed(e)) => {
             debug!(
                 "Could not detect backend via /v1/models, trying fallback: {}",
                 e
             );
         }
+        None => {}
     }
 
     // Re-check so a policy update during `/v1/models` cannot send more probes, with bearer
@@ -198,23 +233,53 @@ async fn detect_http_runtime(
 
     // A later row's path may be served by an earlier row's runtime too, so the earliest row whose
     // path answers decides.
-    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let mut pending: FuturesUnordered<_> = HTTP_RUNTIMES
-        .iter()
-        .enumerate()
-        .map(|(i, row)| async move { (i, probe_path(url, row.path, rem, client, api_key).await) })
-        .collect();
+    let mut pending = FuturesUnordered::new();
+    for (i, row) in HTTP_RUNTIMES.iter().enumerate() {
+        pending.push(async move {
+            let res = async {
+                let Some(s) = probe_path(url, row.path, deadline, client, api_key).await? else {
+                    return Ok(None);
+                };
+                if let Some(legacy) = row.legacy_path.filter(|_| s == StatusCode::NOT_FOUND) {
+                    ensure_policy_current(policy_guard)?;
+                    return probe_path(url, legacy, deadline, client, api_key)
+                        .await
+                        .map(|l| l.map(|l| format!("returned {s} ({legacy}: returned {l})")))
+                        .map_err(|e| format!("returned {s} ({e})"));
+                }
+                Ok(Some(format!("returned {s}")))
+            }
+            .await;
+            (i, res)
+        });
+    }
     let mut probes = [const { None }; HTTP_RUNTIMES.len()];
     let mut inconclusive = false;
-    while let Some((i, probe)) = pending.next().await {
-        probes[i] = Some(probe);
-        match probes.iter().position(|s| !matches!(s, Some(Ok(Some(_))))) {
-            Some(j) if matches!(probes[j], Some(Ok(None))) => break,
-            Some(j) if matches!(probes[j], Some(Err(_))) => {
-                inconclusive = true;
-                break;
+    while !pending.is_empty() || models_probe.is_none() {
+        tokio::select! {
+            biased;
+            probe = &mut models_fut, if models_probe.is_none() => {
+                if let ModelsProbe::Detected(runtime) = probe {
+                    ensure_policy_current(policy_guard)?;
+                    debug!("Detected HTTP backend via /v1/models owned_by: {}", runtime);
+                    return Ok(runtime);
+                }
+                models_probe = Some(probe);
             }
-            _ => {}
+            Some((i, probe)) = pending.next(), if !pending.is_empty() => {
+                probes[i] = Some(match probe {
+                    Err(e) if e.contains(POOL_TLS_SUPERSEDED) => return Err(e),
+                    other => other,
+                });
+                match probes.iter().find(|s| !matches!(s, Some(Ok(Some(_))))) {
+                    Some(Some(Ok(None))) => break,
+                    Some(Some(Err(_))) => {
+                        inconclusive = true;
+                        pending.clear();
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     let answered: Vec<&HttpRuntime> = HTTP_RUNTIMES
@@ -224,6 +289,7 @@ async fn detect_http_runtime(
         .map(|(row, _)| row)
         .collect();
     if let Some(row) = answered.first().filter(|_| !inconclusive) {
+        ensure_policy_current(policy_guard)?;
         if let Some(later) = answered.get(1) {
             debug!(
                 "Both {} and {} succeeded for {}; {} is {}-specific, detecting as {}",
@@ -243,7 +309,8 @@ async fn detect_http_runtime(
         return Ok(row.runtime);
     }
 
-    let models_probe = match models_probe {
+    let models_probe = match models_probe.unwrap_or_else(|| ModelsProbe::Failed("timed out".into()))
+    {
         ModelsProbe::UnrecognizedOwnedBy(o) if inconclusive => {
             ModelsProbe::Failed(format!("unrecognized owned_by ({o:?})"))
         }
@@ -274,13 +341,13 @@ async fn detect_http_runtime(
                 .zip(probes)
                 .map(|(row, probe)| match probe {
                     Some(Ok(None)) => format!("; {}: answered", row.path),
-                    Some(Ok(Some(s))) => format!("; {}: returned {s}", row.path),
-                    Some(Err(e)) => format!("; {}: {e}", row.path),
+                    Some(Ok(Some(d)) | Err(d)) => format!("; {}: {d}", row.path),
                     None => format!("; {}: not completed", row.path),
                 })
                 .collect();
             Err(format!(
-                "Could not detect HTTP backend for {}: /v1/models: {models_failure}{paths}",
+                "Could not detect HTTP backend for {}: /v1/models: {models_failure}{paths}. \
+                 Set runtime_type on the worker to skip detection.",
                 Endpoint::redacted_str(url)
             ))
         }

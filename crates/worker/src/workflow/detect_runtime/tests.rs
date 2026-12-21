@@ -49,6 +49,7 @@ async fn grpc_detection_identifies_a_runtime_that_reports_not_healthy() {
         assert!(at.is_some(), "{runtime}'s reason is not in its turn: {err}");
         rest = &rest[at.unwrap_or_default() + reason.len()..];
     }
+    assert!(err.contains("runtime_type"), "{err}");
 }
 
 async fn serve_router(router: Router) -> (String, tokio::task::JoinHandle<()>) {
@@ -645,16 +646,19 @@ async fn http_detection_error_preserves_fallback_http_status_code() {
         .expect_err("all probes failed");
     server.abort();
 
-    assert!(err.contains("403"), "{err}");
-    assert!(err.contains("404"), "{err}");
+    assert!(err.contains("/version: returned 403"), "{err}");
+    assert!(err.contains("/server_info: returned 404"), "{err}");
+    assert!(err.contains("/get_server_info: returned 404"), "{err}");
+    assert!(err.contains("runtime_type"), "{err}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn worker_registration_fails_when_inconclusive_runtime_detection_exhausts_retries() {
-    use wfaas::{WorkflowEngine, WorkflowId, WorkflowStatus};
+    use wfaas::{StepStatus, WorkflowEngine, WorkflowId, WorkflowStatus};
 
     use crate::workflow::registration::{
-        worker_registration_workflow, RegistrationGates, WORKER_REGISTRATION_WORKFLOW,
+        worker_registration_workflow, RegistrationGates, DETECT_CONNECTION_MODE_STEP,
+        WORKER_REGISTRATION_WORKFLOW,
     };
 
     let cases = [
@@ -737,7 +741,216 @@ async fn worker_registration_fails_when_inconclusive_runtime_detection_exhausts_
 
         assert_eq!(state.status, WorkflowStatus::Failed, "{label}");
         assert!(state.context.data.actual_workers.is_none(), "{label}");
+        let conn = &state.step_states[&StepId::new(DETECT_CONNECTION_MODE_STEP)];
+        assert_eq!(conn.status, StepStatus::Succeeded, "{label}");
+        let detect = &state.step_states[&StepId::new(DETECT_RUNTIME_STEP)];
+        assert_eq!(detect.status, StepStatus::Failed, "{label}");
+        assert_eq!(detect.attempt, 3, "{label}");
+        assert!(
+            detect
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("/version") && e.contains("503")),
+            "{label}: {:?}",
+            detect.last_error
+        );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn detect_grpc_runtime_keeps_slow_first_runtime_eligible_under_shared_deadline() {
+    use crate::connection::engine::{EngineConnection, ZmqLink};
+
+    #[derive(Debug)]
+    struct SlowFirstConnector {
+        delay: Duration,
+        first: Arc<ScriptedAnswers>,
+    }
+
+    #[async_trait]
+    impl EngineConnector for SlowFirstConnector {
+        async fn connect_grpc(
+            &self,
+            _base_url: &str,
+            runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            if runtime == GRPC_DETECTION_ORDER[0] {
+                tokio::time::sleep(self.delay).await;
+                return Ok(Arc::clone(&self.first) as Arc<dyn EngineConnection>);
+            }
+            Ok(Arc::new(ScriptedAnswers::answering_health(Err(
+                tonic::Code::Unimplemented,
+            ))))
+        }
+
+        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("unused".to_string())
+        }
+
+        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    for secs in [3, 7] {
+        let connector = SlowFirstConnector {
+            delay: Duration::from_secs(secs),
+            first: Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            }))),
+        };
+        let runtime = tokio::time::timeout(
+            Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+            detect_grpc_runtime(
+                &connector,
+                "grpc://worker-a:9000",
+                DETECT_RUNTIME_TIMEOUT_SECS,
+                None,
+            ),
+        )
+        .await
+        .expect("slow first gRPC runtime must finish within step budget")
+        .expect("slow first gRPC runtime must stay eligible under shared deadline");
+
+        assert_eq!(runtime, GRPC_DETECTION_ORDER[0], "{secs}s response");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn detect_runtime_step_keeps_slow_models_request_alive_past_halfway_mark() {
+    let cases = [
+        (
+            "6s /v1/models with 404 fallbacks",
+            Router::new().route(
+                "/v1/models",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    Json(json!({
+                        "object": "list",
+                        "data": [{"id": "m", "object": "model", "owned_by": "vllm"}]
+                    }))
+                }),
+            ),
+        ),
+        (
+            "6s /v1/models with 503 /version fallback",
+            Router::new()
+                .route(
+                    "/v1/models",
+                    get(|| async {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        Json(json!({
+                            "object": "list",
+                            "data": [{"id": "m", "object": "model", "owned_by": "vllm"}]
+                        }))
+                    }),
+                )
+                .route(
+                    "/version",
+                    get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                ),
+        ),
+    ];
+
+    for (label, router) in cases {
+        let (url, server) = serve_router(router).await;
+        let mut ctx = local_context(
+            no_engine_host(),
+            WorkerSpec::new(url),
+            Some(ConnectionMode::Http),
+        );
+        ctx.data.http_client_handle = Some(worker_client());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS),
+            DetectRuntimeStep.execute(&mut ctx),
+        )
+        .await
+        .expect("slow /v1/models must finish within the step timeout")
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        server.abort();
+
+        assert_eq!(result, StepResult::Success, "{label}");
+        assert_eq!(
+            ctx.data.detected_runtime_type.as_deref(),
+            Some("vllm"),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_registration_detects_legacy_sglang_via_get_server_info_fallback() {
+    use wfaas::{WorkflowEngine, WorkflowId, WorkflowStatus};
+
+    use crate::workflow::registration::{
+        worker_registration_workflow, RegistrationGates, WORKER_REGISTRATION_WORKFLOW,
+    };
+
+    let router = Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route(
+            "/get_server_info",
+            get(|| async { Json(json!({"model_path": "m"})) }),
+        );
+    let (url, server) = serve_router(router).await;
+    let host = no_engine_host();
+    let engine = WorkflowEngine::new();
+    engine
+        .register_workflow(worker_registration_workflow::<ProbingHost>(
+            host.registration_settings(),
+            RegistrationGates::default(),
+        ))
+        .unwrap();
+    let mut data = WorkerRegistrationWorkflowData::new(
+        WorkerSpec::new(&url),
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&host),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    let id = engine
+        .start_workflow(WorkflowId::new(WORKER_REGISTRATION_WORKFLOW), data)
+        .await
+        .unwrap();
+    let state = engine
+        .wait_for_terminal_state(id, &url, Duration::from_secs(60))
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(state.status, WorkflowStatus::Completed);
+    assert_eq!(
+        state.context.data.detected_runtime_type.as_deref(),
+        Some("sglang")
+    );
+    let workers = state
+        .context
+        .data
+        .actual_workers
+        .expect("legacy sglang worker should be created");
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].metadata().spec.runtime_type, RuntimeType::Sglang);
+    assert_eq!(workers[0].model_id(), "m");
+
+    let (url, server) = serve_router(
+        models_route(json!({
+            "object": "list",
+            "data": [{"id": "m", "object": "model", "owned_by": "self_hosted"}]
+        }))
+        .route(
+            "/get_server_info",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        ),
+    )
+    .await;
+    let err = detect_http_runtime(&url, 5, &worker_client(), None, None)
+        .await
+        .expect_err("503 /get_server_info must retry instead of falling back to Generic");
+    server.abort();
+    assert!(err.contains("/get_server_info"), "{err}");
+    assert!(err.contains("503"), "{err}");
 }
 
 #[tokio::test(start_paused = true)]
