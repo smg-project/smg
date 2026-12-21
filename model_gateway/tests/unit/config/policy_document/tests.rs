@@ -1256,9 +1256,9 @@ fn a_document_that_lists_labels_is_taken_over_the_gateways_table() {
     // Labels beside a sessions rule beside a match on a fact of the request: the table says the
     // word for that rule too, in the sum of the placing calls.
     let beside = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"],"labels":["tier=gold"]},
+        "view":{"headers":["x-talk"],"labels":["tier=gold"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[{"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
                      "profile":"turns","sessions":"sticky"},
                     {"match":{"model":"*"},"profile":"turns","sessions":"sticky"}]}"#;
@@ -1273,10 +1273,10 @@ fn a_document_that_lists_labels_is_taken_over_the_gateways_table() {
 /// header behind the one the id returns under.
 #[test]
 fn a_rule_whose_issued_id_comes_back_under_x_request_id_is_refused_by_the_words_path() {
-    let spec = |rule: &str| {
+    let spec = |sources: &str, rule: &str| {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "view":{{"headers":["x-request-id","x-talk"]}},
+            "view":{{"headers":["x-request-id","x-talk"],"routing_key":{{"sources":[{sources}]}}}},
             "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "sessions":{{"sticky":{{{rule}}}}},
             "bindings":[{{"match":{{"model":"llama"}},"profile":"turns"}},
@@ -1286,27 +1286,31 @@ fn a_rule_whose_issued_id_comes_back_under_x_request_id_is_refused_by_the_words_
     };
     let config = RouterConfig::default();
     let table = &config.stage_table(None);
-    let hosted = |rule: &str| config.hosted_policy(&spec(rule), table).err();
+    let hosted =
+        |sources: &str, rule: &str| config.hosted_policy(&spec(sources, rule), table).err();
 
-    let under = r#""sticky_header":"x-request-id""#;
-    assert_eq!(hosted(under), None, "the rule without the word");
-    let word = format!(r#"{under},"issue_session_id":true"#);
+    let under = r#"{"header":"x-request-id"}"#;
+    assert_eq!(hosted(under, ""), None, "the rule without the word");
+    let word = r#""issue_session_id":true"#;
     let at = || "sessions.sticky.issue_session_id".to_owned();
     let what = ISSUED_UNDER_REQUEST_ID;
     let refused = Some(SpecError::NotInBuild { path: at(), what });
-    assert_eq!(hosted(&word), refused, "the start's check");
-    assert_eq!(spec(&word).validate_in(table, &[]).err(), refused);
-    let stock = spec(&word).validate_in(&StageRegistry::builtin(), &[]);
+    assert_eq!(hosted(under, word), refused, "the start's check");
+    assert_eq!(spec(under, word).validate_in(table, &[]).err(), refused);
+    let stock = spec(under, word).validate_in(&StageRegistry::builtin(), &[]);
     let what = "issuing a session id";
     let unbuilt = Some(SpecError::NotInBuild { path: at(), what });
     assert_eq!(stock.err(), unbuilt, "a host that issues no id");
-    let behind = r#""sticky_header":"x-talk","headers":["x-talk","x-request-id"],
-        "issue_session_id":true"#;
-    assert_eq!(hosted(behind), None, "that header behind the id's own");
+    let behind = r#"{"header":"x-talk"},{"header":"x-request-id"}"#;
+    assert_eq!(
+        hosted(behind, word),
+        None,
+        "that header behind the id's own"
+    );
 
     // A document that holds a fault of the crate's own check too reads this refusal first: the
     // validator asks the judge ahead of every check. A host that issues no id reads the fault.
-    let mut both = spec(&word);
+    let mut both = spec(under, word);
     both.api_version = "smg.policy/v0".to_owned();
     assert_eq!(config.hosted_policy(&both, table).err(), refused);
     assert_eq!(both.validate_in(table, &[]).err(), refused);

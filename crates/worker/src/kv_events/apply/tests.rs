@@ -1551,16 +1551,31 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
     });
 }
 
+fn flat_store(block_hashes: Vec<i64>, content_hashes: Vec<u64>, block_size: u32) -> KvBlocksStored {
+    KvBlocksStored {
+        block_hashes,
+        content_hashes,
+        block_size,
+        ..Default::default()
+    }
+}
+
+fn store_batch(sequence_number: u64, stores: Vec<KvBlocksStored>) -> KvEventBatch {
+    KvEventBatch {
+        sequence_number,
+        events: stores.into_iter().map(store_event).collect(),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn flat_prehashed_stores_match_legacy_content_hashes_and_chain_scores() {
     use prost::Message;
 
-    let legacy_idx = KvIndex::chain();
-    let flat_idx = KvIndex::chain();
+    let (legacy_idx, flat_idx) = (KvIndex::chain(), KvIndex::chain());
     let lw = legacy_idx.intern_worker("http://w1:8000").unwrap();
     let fw = flat_idx.intern_worker("http://w1:8000").unwrap();
-    let mut lwb = WorkerIndexState::default();
-    let mut fwb = WorkerIndexState::default();
+    let (mut lwb, mut fwb) = (WorkerIndexState::default(), WorkerIndexState::default());
 
     let namespaces: [(Option<&str>, Option<&str>, i64); 4] = [
         (None, None, 100),
@@ -1568,7 +1583,6 @@ fn flat_prehashed_stores_match_legacy_content_hashes_and_chain_scores() {
         (None, Some("salt-b"), 300),
         (Some("lora-a"), Some("salt-b"), 400),
     ];
-
     for (lora, salt, base) in namespaces {
         let b0: Vec<u32> = (0..16).map(|i| base as u32 * 10 + i).collect();
         let b1: Vec<u32> = (16..32).map(|i| base as u32 * 10 + i).collect();
@@ -1596,42 +1610,30 @@ fn flat_prehashed_stores_match_legacy_content_hashes_and_chain_scores() {
             kv_cache_spec_kind: Some("full_attention".to_string()),
             ..Default::default()
         };
-        let flat_stored = KvBlocksStored {
-            block_hashes: vec![base, base + 1],
-            content_hashes: vec![
+        let mut flat_stored = flat_store(
+            vec![base, base + 1],
+            vec![
                 content_hash_with_seed(&b0, seed).0,
                 content_hash_with_seed(&b1, seed).0,
             ],
-            block_size: 16,
-            tier: Some(KvCacheTier::Device as i32),
-            lora_name: lora.map(str::to_string),
-            cache_salt: salt.map(str::to_string),
-            group_idx: Some(0),
-            kv_cache_spec_kind: Some("full_attention".to_string()),
-            ..Default::default()
-        };
+            16,
+        );
+        flat_stored.tier = Some(KvCacheTier::Device as i32);
+        flat_stored.lora_name = lora.map(str::to_string);
+        flat_stored.cache_salt = salt.map(str::to_string);
+        flat_stored.group_idx = Some(0);
+        flat_stored.kv_cache_spec_kind = Some("full_attention".to_string());
 
-        assert!(tokenful(&legacy_stored));
-        assert!(tokenful(&flat_stored));
+        assert!(tokenful(&legacy_stored) && tokenful(&flat_stored));
         assert_eq!(store_width(&flat_stored), Some(16));
 
-        let legacy_batch = KvEventBatch {
-            sequence_number: base as u64,
-            events: vec![store_event(legacy_stored)],
-            ..Default::default()
-        };
-        let flat_wire = KvEventBatch {
-            sequence_number: base as u64,
-            events: vec![store_event(flat_stored)],
-            ..Default::default()
-        }
-        .encode_to_vec();
+        let legacy_batch = store_batch(base as u64, vec![legacy_stored]);
+        let flat_wire = store_batch(base as u64, vec![flat_stored]).encode_to_vec();
         let flat_batch = KvEventBatch::decode(flat_wire.as_slice()).unwrap();
 
         let ls = apply_batch_measured(&legacy_batch, "http://w1:8000", lw, &legacy_idx, &mut lwb);
         let fs = apply_batch_measured(&flat_batch, "http://w1:8000", fw, &flat_idx, &mut fwb);
-        assert_eq!(ls.stored_blocks, 2);
-        assert_eq!(fs.stored_blocks, 2);
+        assert_eq!((ls.stored_blocks, fs.stored_blocks), (2, 2));
 
         let mut prompt = b0;
         prompt.extend_from_slice(&b1);
@@ -1643,10 +1645,6 @@ fn flat_prehashed_stores_match_legacy_content_hashes_and_chain_scores() {
         assert_eq!(
             flat_idx.find_matches(&query, false).scores.get(&fw),
             Some(&2)
-        );
-        assert_eq!(
-            legacy_idx.find_matches(&query, false).scores.get(&lw),
-            flat_idx.find_matches(&query, false).scores.get(&fw),
         );
     }
 
@@ -1660,13 +1658,12 @@ fn flat_prehashed_stores_match_legacy_content_hashes_and_chain_scores() {
         tier: Some(KvCacheTier::Device as i32),
         ..Default::default()
     };
-    let sub_flat = KvBlocksStored {
-        block_hashes: vec![999],
-        content_hashes: vec![content_hash_with_seed(&[1; 8], XXH3_SEED).0],
-        block_size: 8,
-        tier: Some(KvCacheTier::Device as i32),
-        ..Default::default()
-    };
+    let mut sub_flat = flat_store(
+        vec![999],
+        vec![content_hash_with_seed(&[1; 8], XXH3_SEED).0],
+        8,
+    );
+    sub_flat.tier = Some(KvCacheTier::Device as i32);
     apply_event(&store_event(sub_legacy), lw, &legacy_idx, &mut lwb);
     apply_event(&store_event(sub_flat), fw, &flat_idx, &mut fwb);
 
@@ -1683,23 +1680,21 @@ fn flat_prehashed_stores_match_legacy_content_hashes_and_chain_scores() {
         kv_cache_spec_sliding_window: Some(64),
         ..Default::default()
     };
-    let grp_flat = KvBlocksStored {
-        block_hashes: vec![100],
-        block_size: 16,
-        tier: Some(KvCacheTier::Device as i32),
-        group_idx: Some(1),
-        kv_cache_spec_kind: Some("sliding_window".to_string()),
-        kv_cache_spec_sliding_window: Some(64),
-        ..Default::default()
-    };
+    let mut grp_flat = flat_store(vec![100], Vec::new(), 16);
+    grp_flat.tier = Some(KvCacheTier::Device as i32);
+    grp_flat.group_idx = Some(1);
+    grp_flat.kv_cache_spec_kind = Some("sliding_window".to_string());
+    grp_flat.kv_cache_spec_sliding_window = Some(64);
     assert!(!tokenful(&grp_flat));
     assert_eq!(store_width(&grp_flat), Some(16));
     apply_event(&store_event(grp_legacy), lw, &legacy_idx, &mut lwb);
     apply_event(&store_event(grp_flat), fw, &flat_idx, &mut fwb);
 
     assert_eq!(legacy_idx.current_size(), flat_idx.current_size());
-    assert_eq!(lwb.block_of_record(), Some(16));
-    assert_eq!(fwb.block_of_record(), Some(16));
+    assert_eq!(
+        (lwb.block_of_record(), fwb.block_of_record()),
+        (Some(16), Some(16))
+    );
     assert_eq!(lwb.counters, fwb.counters);
 }
 
@@ -1710,99 +1705,77 @@ fn flat_prehashed_malformed_and_empty_stores_are_rejected_safely() {
     let mut wb = WorkerIndexState::default();
 
     let mismatched = [
-        KvBlocksStored {
-            block_hashes: vec![1, 2],
-            content_hashes: vec![11],
-            block_size: 32,
-            ..Default::default()
-        },
-        KvBlocksStored {
-            block_hashes: vec![1],
-            content_hashes: vec![11, 22],
-            block_size: 32,
-            ..Default::default()
-        },
-        KvBlocksStored {
-            block_hashes: Vec::new(),
-            content_hashes: vec![11],
-            block_size: 32,
-            ..Default::default()
-        },
+        flat_store(vec![1, 2], vec![11], 32),
+        flat_store(vec![1], vec![11, 22], 32),
+        flat_store(Vec::new(), vec![11], 32),
     ];
     for malformed in mismatched {
         assert!(!tokenful(&malformed));
         assert_eq!(store_width(&malformed), None);
+        assert_eq!(stored_tier(&malformed), None);
+        assert_eq!(stored_len(&malformed), 0);
         apply_stored(&malformed, w1, &indexer, &mut wb);
     }
-    let flat_tokenless = KvBlocksStored {
-        block_hashes: vec![1, 2],
-        content_hashes: Vec::new(),
-        block_size: 32,
-        ..Default::default()
-    };
+    let flat_tokenless = flat_store(vec![1, 2], Vec::new(), 32);
     assert!(!tokenful(&flat_tokenless));
     assert_eq!(store_width(&flat_tokenless), Some(32));
     apply_stored(&flat_tokenless, w1, &indexer, &mut wb);
-
-    assert_eq!(indexer.current_size(), 0);
-    assert_eq!(wb.counters.tokenless_stores, 4);
+    assert_eq!(
+        (
+            indexer.current_size(),
+            wb.counters.mismatched_hash_stores,
+            wb.counters.tokenless_stores
+        ),
+        (0, 3, 1)
+    );
     assert_eq!(wb.block_of_record(), None);
 
-    let empty = KvBlocksStored::default();
-    assert!(!tokenful(&empty));
-    assert_eq!(store_width(&empty), None);
-    apply_stored(&empty, w1, &indexer, &mut wb);
-
-    let empty_with_width = KvBlocksStored {
-        block_size: 32,
-        ..Default::default()
-    };
-    assert!(!tokenful(&empty_with_width));
-    assert_eq!(store_width(&empty_with_width), None);
-    apply_stored(&empty_with_width, w1, &indexer, &mut wb);
-    assert_eq!(indexer.current_size(), 0);
+    for empty in [
+        KvBlocksStored::default(),
+        flat_store(Vec::new(), Vec::new(), 32),
+    ] {
+        assert!(!tokenful(&empty));
+        assert_eq!(store_width(&empty), None);
+        apply_stored(&empty, w1, &indexer, &mut wb);
+    }
+    assert_eq!(
+        (indexer.current_size(), wb.counters.sub_block_stores),
+        (0, 0)
+    );
     assert_eq!(wb.block_of_record(), None);
-    assert_eq!(wb.counters.sub_block_stores, 0);
 
-    let zero_width = KvBlocksStored {
-        block_hashes: vec![50],
-        content_hashes: vec![content_hash_with_seed(&[1, 2, 3, 4], XXH3_SEED).0],
-        block_size: 0,
-        ..Default::default()
-    };
+    let zero_width = flat_store(
+        vec![50],
+        vec![content_hash_with_seed(&[1, 2, 3, 4], XXH3_SEED).0],
+        0,
+    );
     assert!(tokenful(&zero_width));
     assert_eq!(store_width(&zero_width), None);
     apply_stored(&zero_width, w1, &indexer, &mut wb);
-    assert_eq!(indexer.current_size(), 1);
-    assert_eq!(wb.block_of_record(), None);
+    assert_eq!((indexer.current_size(), wb.block_of_record()), (1, None));
 
     for bad_width in [i32::MAX as u32 + 1, u32::MAX] {
-        let overflow_width = KvBlocksStored {
-            block_hashes: vec![51],
-            content_hashes: vec![content_hash_with_seed(&[5, 6, 7, 8], XXH3_SEED).0],
-            block_size: bad_width,
-            ..Default::default()
-        };
+        let overflow_width = flat_store(
+            vec![51],
+            vec![content_hash_with_seed(&[5, 6, 7, 8], XXH3_SEED).0],
+            bad_width,
+        );
         assert_eq!(store_width(&overflow_width), None);
         apply_stored(&overflow_width, w1, &indexer, &mut wb);
         assert_eq!(wb.block_of_record(), None);
     }
     assert_eq!(indexer.current_size(), 2);
 
-    let record_store = KvBlocksStored {
-        block_hashes: vec![52],
-        content_hashes: vec![content_hash_with_seed(&[9, 10, 11, 12], XXH3_SEED).0],
-        block_size: 64,
-        ..Default::default()
-    };
+    let record_store = flat_store(
+        vec![52],
+        vec![content_hash_with_seed(&[9, 10, 11, 12], XXH3_SEED).0],
+        64,
+    );
     assert_eq!(store_width(&record_store), Some(64));
     apply_stored(&record_store, w1, &indexer, &mut wb);
     assert_eq!(wb.block_of_record(), Some(64));
 
-    let empty_narrow = KvBlocksStored {
-        block_size: 8,
-        ..Default::default()
-    };
+    let empty_narrow = flat_store(Vec::new(), Vec::new(), 8);
     assert_eq!(store_width(&empty_narrow), None);
     apply_stored(&empty_narrow, w1, &indexer, &mut wb);
     assert_eq!(wb.counters.sub_block_stores, 0);
@@ -1829,38 +1802,29 @@ fn mixed_blocks_and_flat_fields_are_rejected_uniformly() {
     let w1 = indexer.intern_worker("http://w1:8000").unwrap();
     let mut wb = WorkerIndexState::default();
 
+    let legacy_blk = |h, toks: &[u32]| KvBlock {
+        block_hash: h,
+        token_ids: toks.to_vec(),
+        block_size: 16,
+        ..Default::default()
+    };
     let mixed_cases = [
         KvBlocksStored {
-            blocks: vec![KvBlock {
-                block_hash: 1,
-                token_ids: vec![1, 2, 3, 4],
-                block_size: 16,
-                ..Default::default()
-            }],
+            blocks: vec![legacy_blk(1, &[1, 2, 3, 4])],
             block_hashes: vec![2],
             block_size: 32,
             tier: Some(KvCacheTier::Device as i32),
             ..Default::default()
         },
         KvBlocksStored {
-            blocks: vec![KvBlock {
-                block_hash: 3,
-                token_ids: vec![5, 6, 7, 8],
-                block_size: 16,
-                ..Default::default()
-            }],
+            blocks: vec![legacy_blk(3, &[5, 6, 7, 8])],
             content_hashes: vec![99],
             block_size: 32,
             tier: Some(KvCacheTier::Device as i32),
             ..Default::default()
         },
         KvBlocksStored {
-            blocks: vec![KvBlock {
-                block_hash: 4,
-                token_ids: vec![9, 10, 11, 12],
-                block_size: 16,
-                ..Default::default()
-            }],
+            blocks: vec![legacy_blk(4, &[9, 10, 11, 12])],
             block_hashes: vec![4],
             content_hashes: vec![content_hash_with_seed(&[9, 10, 11, 12], XXH3_SEED).0],
             block_size: 16,
@@ -1871,18 +1835,12 @@ fn mixed_blocks_and_flat_fields_are_rejected_uniformly() {
             ..Default::default()
         },
     ];
-
     for mixed in mixed_cases {
         assert_eq!(stored_tier(&mixed), None);
         assert_eq!(store_width(&mixed), None);
         assert!(!tokenful(&mixed));
         assert_eq!(stored_len(&mixed), 0);
-
-        let batch = KvEventBatch {
-            sequence_number: 1,
-            events: vec![store_event(mixed.clone())],
-            ..Default::default()
-        };
+        let batch = store_batch(1, vec![mixed.clone()]);
         let stats = apply_batch_measured(&batch, "http://w1:8000", w1, &indexer, &mut wb);
         assert_eq!(stats.stored_blocks, 0);
         apply_stored(&mixed, w1, &indexer, &mut wb);
@@ -1892,5 +1850,113 @@ fn mixed_blocks_and_flat_fields_are_rejected_uniformly() {
     assert_eq!(indexer.current_size(), 0);
     assert_eq!(wb.block_of_record(), None);
     assert!(wb.groups.is_none());
-    assert_eq!(wb.counters, WorkerIndexCounters::default());
+    assert_eq!(wb.shown, GroupsShown::default());
+    assert_eq!(
+        wb.counters,
+        WorkerIndexCounters {
+            mixed_encoding_stores: 9,
+            ..WorkerIndexCounters::default()
+        }
+    );
+}
+
+#[test]
+fn malformed_flat_store_does_not_clear_window_only_prefix_index() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let window_store = |hash, parent, tokens: &[u32]| {
+        let mut s = flat_store(
+            vec![hash],
+            vec![content_hash_with_seed(tokens, XXH3_SEED).0],
+            4,
+        );
+        s.parent_block_hash = parent;
+        s.tier = Some(KvCacheTier::Device as i32);
+        s.group_idx = Some(0);
+        s.kv_cache_spec_kind = Some("sliding_window".to_string());
+        s.kv_cache_spec_sliding_window = Some(64);
+        s
+    };
+    let batch1 = store_batch(1, vec![window_store(1, None, &TOKENS)]);
+    assert_eq!(
+        apply_batch_measured(&batch1, "http://w1:8000", w1, &indexer, &mut wb).stored_blocks,
+        1
+    );
+    assert_eq!(indexer.current_size(), 1);
+
+    let malformed_ungrouped = flat_store(vec![10, 11], vec![99], 4);
+    let mut malformed_group = flat_store(vec![20, 21], vec![88], 4);
+    malformed_group.group_idx = Some(1);
+    malformed_group.kv_cache_spec_kind = Some("sliding_window".to_string());
+    malformed_group.kv_cache_spec_sliding_window = Some(64);
+    let bad_batch = store_batch(2, vec![malformed_ungrouped, malformed_group.clone()]);
+    let stats = apply_batch_measured(&bad_batch, "http://w1:8000", w1, &indexer, &mut wb);
+    assert_eq!((stats.stored_blocks, indexer.current_size()), (0, 1));
+    assert_eq!(
+        (
+            wb.counters.main_signal_dropped,
+            wb.counters.mismatched_hash_stores
+        ),
+        (0, 2)
+    );
+    assert!(!wb.shown.main_shown && !wb.shown.knows_group(1) && wb.groups.is_none());
+
+    apply_group_stored(&malformed_group, 1 << 1, w1, &indexer, &mut wb);
+    assert_eq!(
+        (wb.counters.mismatched_hash_stores, wb.counters.group_stores),
+        (3, 0)
+    );
+
+    let batch3 = store_batch(3, vec![window_store(2, Some(1), &SECOND)]);
+    apply_batch_measured(&batch3, "http://w1:8000", w1, &indexer, &mut wb);
+    assert_eq!(
+        (
+            indexer.current_size(),
+            wb.counters.window_only_stores,
+            wb.counters.group_stores
+        ),
+        (2, 2, 0)
+    );
+    let q = compute_request_content_hashes(&[10, 20, 30, 40, 50, 60, 70, 80], 4);
+    assert_eq!(indexer.find_matches(&q, false).scores.get(&w1), Some(&2));
+}
+
+#[test]
+fn flat_hybrid_group_placement_and_parent_chaining_work() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let h1 = content_hash_with_seed(&TOKENS, XXH3_SEED).0;
+    let h2 = content_hash_with_seed(&SECOND, XXH3_SEED).0;
+    let mut grp = flat_store(vec![1, 2], Vec::new(), 8);
+    grp.group_idx = Some(1);
+    grp.kv_cache_spec_kind = Some("sliding_window".to_string());
+    grp.kv_cache_spec_sliding_window = Some(5);
+    let mut main1 = flat_store(vec![1], vec![h1], 4);
+    main1.group_idx = Some(0);
+    main1.kv_cache_spec_kind = Some("full_attention".to_string());
+    let mut main2 = flat_store(vec![2], vec![h2], 4);
+    main2.parent_block_hash = Some(1);
+
+    apply_events(
+        &[store_event(grp), store_event(main1), store_event(main2)],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!((indexer.current_size(), wb.block_of_record()), (2, Some(4)));
+    let view = indexer.groups().get(w1).expect("the view");
+    assert_eq!((view.retained_blocks(), view.groups()[0].width), (2, 8));
+    assert_eq!(
+        (
+            wb.counters.group_stores,
+            wb.counters.group_blocks,
+            wb.counters.group_unplaced,
+            wb.counters.parentless_stores,
+        ),
+        (1, 2, 0, 0)
+    );
+    let q = compute_request_content_hashes(&[10, 20, 30, 40, 50, 60, 70, 80], 4);
+    assert_eq!(indexer.find_matches(&q, false).scores.get(&w1), Some(&2));
 }

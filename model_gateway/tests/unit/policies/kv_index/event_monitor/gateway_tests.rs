@@ -108,6 +108,78 @@ fn the_first_stored_block_replaces_a_provisional_seed() {
     assert_eq!(learned(&sizes), Some(128));
 }
 
+#[test]
+fn a_wider_non_main_group_does_not_overwrite_the_models_block_size() {
+    use smg_worker::kv_events::batch_facts;
+
+    let main_flat = |seq: u64, hash: i64| KvEventBatch {
+        sequence_number: seq,
+        events: vec![common::KvCacheEvent {
+            event_id: seq,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![hash],
+                content_hashes: vec![0x1111_2222_3333_4444],
+                block_size: 16,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(0),
+                kv_cache_spec_kind: Some("full_attention".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let mamba_flat = |seq: u64, hash: i64| KvEventBatch {
+        sequence_number: seq,
+        events: vec![common::KvCacheEvent {
+            event_id: seq,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![hash],
+                block_size: 64,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                kv_cache_spec_kind: Some("mamba".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let mamba_tokenful = KvEventBatch {
+        sequence_number: 3,
+        events: vec![common::KvCacheEvent {
+            event_id: 3,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                block_hashes: vec![2],
+                content_hashes: vec![0x5555_6666_7777_8888],
+                block_size: 64,
+                tier: Some(common::KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                kv_cache_spec_kind: Some("mamba".to_string()),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+
+    let sizes: DashMap<String, KvBlockSize> = DashMap::new();
+    KvEventMonitor::learn_block_size(&sizes, "m", &main_flat(1, 1));
+    KvEventMonitor::learn_block_size(&sizes, "m", &mamba_flat(2, 1));
+    assert_eq!(learned(&sizes), Some(16));
+
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let (feed, row_id) = sink
+        .open(Arc::clone(&index), "m", "grpc://w1:9000", None, None)
+        .expect("worker opens")
+        .into_feed();
+    for batch in [main_flat(1, 1), mamba_flat(2, 1), mamba_tokenful] {
+        feed.admit(row_id, 0, batch_facts(&batch), &batch);
+    }
+    assert_eq!(sink.block_size("m"), Some(16));
+    let worker_id = index.worker_id("grpc://w1:9000").expect("worker interned");
+    let view = index.groups().get(worker_id).expect("group view");
+    assert_eq!(view.groups()[0].width, 64);
+}
+
 enum Subscribe {
     Hang,
     Unimplemented,
@@ -295,6 +367,7 @@ async fn a_loads_only_subscription_asks_for_records_alone_and_keeps_no_index() {
     };
     assert!(request.loads_only, "{request:?}");
     assert!(request.load_records_before_first_batch, "{request:?}");
+    assert!(!request.content_hashes_only, "{request:?}");
     assert_eq!(request.start_sequence_number, 0);
     assert!(
         monitor.get_indexer(worker.model_id()).is_none()
@@ -413,6 +486,7 @@ async fn the_subscription_asks_for_load_records_before_the_first_batch() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert!(request.load_records_before_first_batch, "{request:?}");
+    assert!(request.content_hashes_only, "{request:?}");
     assert_eq!(request.start_sequence_number, 0);
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -811,3 +885,6 @@ async fn an_exhausted_kv_index_falls_back_to_a_loads_only_stream() {
     monitor.on_worker_removed(&worker_url).await;
     server.abort();
 }
+
+#[path = "mixed_fleet_recovery.rs"]
+mod mixed_fleet_recovery;

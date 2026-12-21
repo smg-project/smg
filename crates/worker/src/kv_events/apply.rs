@@ -67,7 +67,8 @@ pub fn apply_event<I: BlockIndex>(
 
     match data {
         kv_cache_event::Data::Stored(stored) => {
-            if is_mixed_store(stored) {
+            if let Some(reason) = malformed_store(stored) {
+                note_malformed_store(worker_blocks, worker_id, reason, stored);
                 return;
             }
             match worker_blocks.admit(
@@ -267,7 +268,8 @@ fn apply_stored<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    if is_mixed_store(stored) {
+    if let Some(reason) = malformed_store(stored) {
+        note_malformed_store(worker_blocks, worker_id, reason, stored);
         return;
     }
     let Some(tier) = stored_tier(stored) else {
@@ -275,8 +277,7 @@ fn apply_stored<I: BlockIndex>(
         return;
     };
     let flat = !stored.content_hashes.is_empty();
-    if (flat && stored.content_hashes.len() != stored.block_hashes.len())
-        || (!flat && stored.blocks.is_empty() && !stored.block_hashes.is_empty())
+    if (!flat && stored.blocks.is_empty() && !stored.block_hashes.is_empty())
         || (!flat && stored.blocks.iter().any(|block| block.token_ids.is_empty()))
     {
         worker_blocks.counters.tokenless_stores += 1;
@@ -378,6 +379,35 @@ fn note_cap_refusal<H: HeldBlocks>(
     }
 }
 
+fn note_malformed_store<H: HeldBlocks>(
+    worker_blocks: &mut WorkerIndexState<H>,
+    worker_id: u32,
+    reason: MalformedStore,
+    stored: &KvBlocksStored,
+) {
+    let seen = match reason {
+        MalformedStore::MixedEncoding => {
+            worker_blocks.counters.mixed_encoding_stores += 1;
+            worker_blocks.counters.mixed_encoding_stores
+        }
+        MalformedStore::HashLengthMismatch => {
+            worker_blocks.counters.mismatched_hash_stores += 1;
+            worker_blocks.counters.mismatched_hash_stores
+        }
+    };
+    if seen == 1 {
+        warn!(
+            worker_id,
+            ?reason,
+            blocks = stored.blocks.len(),
+            block_hashes = stored.block_hashes.len(),
+            content_hashes = stored.content_hashes.len(),
+            "KV index rejected a malformed store; further stores with this reason for this worker \
+             are counted, not logged"
+        );
+    }
+}
+
 fn apply_group_stored<I: BlockIndex>(
     stored: &KvBlocksStored,
     mask: u16,
@@ -385,17 +415,12 @@ fn apply_group_stored<I: BlockIndex>(
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
-    if is_mixed_store(stored) {
+    if let Some(reason) = malformed_store(stored) {
+        note_malformed_store(worker_blocks, worker_id, reason, stored);
         return;
     }
     if stored_tier(stored).is_none() {
         worker_blocks.counters.untracked_tier += 1;
-        return;
-    }
-    if stored.blocks.is_empty()
-        && !stored.content_hashes.is_empty()
-        && stored.content_hashes.len() != stored.block_hashes.len()
-    {
         return;
     }
     let width = store_width(stored)
@@ -571,17 +596,31 @@ pub fn indexed_tier(tier: Option<i32>, cache_level: Option<i32>) -> Option<Index
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MalformedStore {
+    MixedEncoding,
+    HashLengthMismatch,
+}
+
 #[inline]
-fn is_mixed_store(stored: &KvBlocksStored) -> bool {
-    !stored.blocks.is_empty()
+fn malformed_store(stored: &KvBlocksStored) -> Option<MalformedStore> {
+    if !stored.blocks.is_empty()
         && (!stored.block_hashes.is_empty() || !stored.content_hashes.is_empty())
+    {
+        return Some(MalformedStore::MixedEncoding);
+    }
+    if !stored.content_hashes.is_empty() && stored.content_hashes.len() != stored.block_hashes.len()
+    {
+        return Some(MalformedStore::HashLengthMismatch);
+    }
+    None
 }
 
 /// The tier a store's blocks are on, when the index tracks it: the store's `tier`, else its first
 /// block's `cache_level`.
 #[inline]
 pub fn stored_tier(stored: &KvBlocksStored) -> Option<IndexedTier> {
-    if is_mixed_store(stored) {
+    if malformed_store(stored).is_some() {
         return None;
     }
     let first_level = stored.blocks.first().and_then(|block| block.cache_level);
@@ -590,7 +629,7 @@ pub fn stored_tier(stored: &KvBlocksStored) -> Option<IndexedTier> {
 
 #[inline]
 fn stored_len(stored: &KvBlocksStored) -> usize {
-    if is_mixed_store(stored) {
+    if malformed_store(stored).is_some() {
         return 0;
     }
     if stored.blocks.is_empty() {
@@ -603,13 +642,11 @@ fn stored_len(stored: &KvBlocksStored) -> usize {
 /// A width of zero or less is unknown, and names none.
 #[inline]
 pub fn store_width(stored: &KvBlocksStored) -> Option<u32> {
-    if is_mixed_store(stored) {
+    if malformed_store(stored).is_some() {
         return None;
     }
     if stored.blocks.is_empty() {
         return (!stored.block_hashes.is_empty()
-            && (stored.content_hashes.is_empty()
-                || stored.content_hashes.len() == stored.block_hashes.len())
             && stored.block_size > 0
             && i32::try_from(stored.block_size).is_ok())
         .then_some(stored.block_size);
@@ -641,15 +678,15 @@ fn foreign(stored: &KvBlocksStored) -> bool {
     foreign_owner(stored.ownership.as_deref()) || remote(stored.locality)
 }
 
-/// Whether every block of a store carries its tokens: a main-lane store does, a group lane's store
-/// (hashes only) does not.
+/// Whether every block carries its tokens, or in the flat encoding its content hash: a main-lane
+/// store does, a group lane's store (block hashes only) does not.
 #[inline]
 pub fn tokenful(stored: &KvBlocksStored) -> bool {
-    if is_mixed_store(stored) {
+    if malformed_store(stored).is_some() {
         return false;
     }
     if !stored.content_hashes.is_empty() {
-        return stored.content_hashes.len() == stored.block_hashes.len();
+        return true;
     }
     !stored.blocks.is_empty()
         && stored
@@ -719,6 +756,8 @@ pub struct WorkerIndexCounters {
     pub group_unnamed: u64,
     pub group_view_late: u64,
     tokenless_stores: u64,
+    mixed_encoding_stores: u64,
+    mismatched_hash_stores: u64,
     window_only_stores: u64,
     window_only_removals: u64,
     pub main_signal_dropped: u64,
@@ -858,6 +897,9 @@ impl GroupsShown {
     /// and should be applied last.
     #[inline]
     pub fn is_group_store(&self, stored: &KvBlocksStored) -> bool {
+        if malformed_store(stored).is_some() {
+            return false;
+        }
         match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
             (Some(kind), Some(_)) => {
                 !MAIN_ATTENTION_KINDS.contains(&kind) && (self.main_shown || !tokenful(stored))
@@ -892,7 +934,7 @@ impl GroupsShown {
         let mut hybrid = false;
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) || is_mixed_store(stored) {
+                if foreign(stored) || malformed_store(stored).is_some() {
                     continue;
                 }
                 let main = match (stored.kv_cache_spec_kind.as_deref(), stored.group_idx) {
@@ -914,7 +956,7 @@ impl GroupsShown {
         }
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-                if foreign(stored) || is_mixed_store(stored) {
+                if foreign(stored) || malformed_store(stored).is_some() {
                     continue;
                 }
                 if let (Some(kind), Some(group)) =

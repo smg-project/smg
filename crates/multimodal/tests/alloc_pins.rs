@@ -3986,6 +3986,58 @@ fn small_write_u8_float16_wires_allocate_no_heap_table() {
 }
 
 #[test]
+fn u8_into_bytes_as_uint8_moves_below_pool_floor_without_copy_or_retention() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+    let _window = window();
+    assert_eq!(configure_parallelism(Parallelism::Inline), Ok(()));
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let raw: Vec<u8> = (0..256 * 256 * 3)
+        .map(|i| ((i * 23 + 7) % 251) as u8)
+        .collect();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_raw(256, 256, raw).expect("rgb"));
+    let proc = PixtralProcessor::new();
+
+    let warm = proc.preprocess(&[&image]).expect("warm pixtral");
+    let expected = warm.encoder_input.write_as(EncoderDtype::Uint8);
+    buffer_pool::recycle(
+        warm.encoder_input
+            .into_bytes_as(EncoderDtype::Uint8)
+            .unwrap(),
+    );
+
+    let inputs = proc.preprocess(&[&image]).expect("pixtral 256");
+    let (wire, count) = std::thread::scope(|s| {
+        s.spawn(|| {
+            counted(|| {
+                inputs
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Uint8)
+                    .unwrap()
+            })
+        })
+        .join()
+        .expect("u8 wire thread")
+    });
+    assert_eq!(
+        count.calls, 0,
+        "u8->Uint8 must move without allocating: {count:?}"
+    );
+    assert_eq!(
+        count.bytes, 0,
+        "u8->Uint8 must move without allocating: {count:?}"
+    );
+    assert_eq!(wire.len(), 256 * 256 * 3);
+    assert_eq!(wire.capacity(), 256 * 256 * 3);
+    assert_eq!(wire, expected);
+    buffer_pool::recycle(wire);
+    assert_eq!(
+        buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+        0,
+        "pool retained bytes below floor"
+    );
+}
+
+#[test]
 fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
     use common::counting_alloc::HELD_BYTES;
     use llm_multimodal::vision::{preprocessor_config::PatchSize, processors::PixtralProcessor};
