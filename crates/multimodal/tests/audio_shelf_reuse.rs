@@ -7,7 +7,7 @@ mod common;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
-use common::counting_alloc::{Counting, OWN};
+use common::counting_alloc::{counted, Counting};
 use llm_multimodal::{
     audio::{
         AudioPreProcessor, DecodedAudio, NemotronTranscribeAudioProcessor, ParakeetAudioProcessor,
@@ -21,28 +21,6 @@ use serde_json::json;
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
-
-#[derive(Debug)]
-struct Count {
-    #[expect(dead_code, reason = "printed in failure Debug output")]
-    calls: usize,
-    bytes: usize,
-    large: usize,
-}
-
-fn counted<T>(work: impl FnOnce() -> T) -> (T, Count) {
-    let [calls, bytes, large] = OWN.get();
-    let value = work();
-    let [calls_after, bytes_after, large_after] = OWN.get();
-    (
-        value,
-        Count {
-            calls: calls_after - calls,
-            bytes: bytes_after - bytes,
-            large: large_after - large,
-        },
-    )
-}
 
 static SHELF_GUARD: Mutex<()> = Mutex::new(());
 
@@ -280,8 +258,7 @@ fn nemotron_transcribe_cross_thread_poisoned_shelf_and_padded_batch_match_fresh(
     clear_shelf();
 }
 
-#[test]
-fn nemotron_transcribe_non_native_single_clip_reuses_shelf_over_200_requests() {
+fn run_nemotron_non_native_shelf_reuse(requests: usize) {
     let _guard = SHELF_GUARD.lock().unwrap_or_else(PoisonError::into_inner);
     for rate in [48_000_usize, 44_100] {
         clear_shelf();
@@ -310,7 +287,7 @@ fn nemotron_transcribe_non_native_single_clip_reuses_shelf_over_200_requests() {
 
         let shelf_cap = expected_len + 4_096;
         let dirty_ptr = plant_poisoned_on_shelf(shelf_cap);
-        for req in 0..200 {
+        for req in 0..requests {
             let clip = Arc::clone(&clip_non_native);
             let (out, ptr) = std::thread::spawn(move || {
                 let proc = nemotron_processor();
@@ -324,7 +301,7 @@ fn nemotron_transcribe_non_native_single_clip_reuses_shelf_over_200_requests() {
                 ptr, dirty_ptr,
                 "rate={rate} req={req} must reuse single shelf buffer"
             );
-            if req == 0 || req == 199 {
+            if req == 0 || req + 1 == requests {
                 let bits: Vec<u32> = out
                     .encoder_input
                     .as_f32()
@@ -356,10 +333,21 @@ fn nemotron_transcribe_non_native_single_clip_reuses_shelf_over_200_requests() {
         assert_eq!(
             freed,
             shelf_cap * size_of::<f32>(),
-            "rate={rate}: exactly one shelf buffer must remain after 200 wire-dropped requests"
+            "rate={rate}: exactly one shelf buffer must remain after {requests} wire-dropped requests"
         );
         clear_shelf();
     }
+}
+
+#[test]
+fn nemotron_transcribe_non_native_single_clip_reuses_shelf() {
+    run_nemotron_non_native_shelf_reuse(4);
+}
+
+#[test]
+#[ignore = "200-request release soak (~3s in --release): cargo test --release -p llm-multimodal --test audio_shelf_reuse -- --ignored"]
+fn nemotron_transcribe_non_native_single_clip_reuses_shelf_over_200_requests() {
+    run_nemotron_non_native_shelf_reuse(200);
 }
 
 #[test]
