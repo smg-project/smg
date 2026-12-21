@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::future::join_all;
-use reqwest::Client;
+use futures::stream::{FuturesUnordered, StreamExt};
+use reqwest::{Client, StatusCode};
 use tracing::{debug, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -10,7 +10,7 @@ use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
     host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     model_list::ModelsResponse,
-    reach::{grpc_health_answer_guarded, http_base_url},
+    reach::{grpc_health_answer_guarded, grpc_probe, http_base_url},
     registration::{DETECT_RUNTIME_STEP, DETECT_RUNTIME_TIMEOUT_SECS},
     runtimes::{listed, runtime_of_owner, HttpRuntime, GRPC_DETECTION_ORDER, HTTP_RUNTIMES},
 };
@@ -55,10 +55,16 @@ async fn detect_grpc_runtime_with(
 ) -> Result<RuntimeType, String> {
     dial.check_grpc(url)?;
     let mut errors = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
-    for runtime in GRPC_DETECTION_ORDER {
+    for (i, runtime) in GRPC_DETECTION_ORDER.into_iter().enumerate() {
+        let share = deadline.saturating_duration_since(tokio::time::Instant::now())
+            / (GRPC_DETECTION_ORDER.len() - i) as u32;
         let answer = grpc_health_answer_guarded(connector, url, timeout_secs, runtime, dial);
-        match answer.await {
+        match grpc_probe(dial, tokio::time::timeout(share, answer))
+            .await?
+            .unwrap_or_else(|_| Err("gRPC health check timeout".to_string()))
+        {
             Ok(_) => return Ok(runtime),
             Err(error) if error.contains(POOL_TLS_SUPERSEDED) => return Err(error),
             Err(error) => errors.push(format!("{runtime}: {error}")),
@@ -81,16 +87,14 @@ enum ModelsProbe {
 
 async fn probe_models_endpoint(
     url: &str,
-    timeout_secs: u64,
+    timeout: Duration,
     client: &Client,
     api_key: Option<&str>,
 ) -> ModelsProbe {
     let models_url = http_route_url(&http_base_url(url), "/v1/models");
     let shown = Endpoint::redacted_str(&models_url);
 
-    let mut req = client
-        .get(&models_url)
-        .timeout(Duration::from_secs(timeout_secs));
+    let mut req = client.get(&models_url).timeout(timeout);
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
@@ -129,15 +133,15 @@ async fn probe_models_endpoint(
 async fn probe_path(
     url: &str,
     path: &str,
-    timeout_secs: u64,
+    timeout: Duration,
     client: &Client,
     api_key: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<Option<StatusCode>, String> {
     let probe_url = http_route_url(&http_base_url(url), path);
 
     let mut req = client
         .get(&probe_url)
-        .timeout(Duration::from_secs(timeout_secs));
+        .timeout(timeout.max(Duration::from_nanos(1)));
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
@@ -155,7 +159,7 @@ async fn probe_path(
         return Err(format!("{path} returned {status}"));
     }
 
-    Ok(status.is_success())
+    Ok((!status.is_success()).then_some(status))
 }
 
 async fn detect_http_runtime(
@@ -166,7 +170,9 @@ async fn detect_http_runtime(
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
     ensure_policy_current(policy_guard)?;
-    let models_probe = probe_models_endpoint(url, timeout_secs, client, api_key).await;
+    let budget = Duration::from_secs(timeout_secs);
+    let deadline = tokio::time::Instant::now() + budget;
+    let models_probe = probe_models_endpoint(url, budget / 2, client, api_key).await;
     match &models_probe {
         ModelsProbe::Detected(runtime) => {
             debug!("Detected HTTP backend via /v1/models owned_by: {}", runtime);
@@ -192,22 +198,31 @@ async fn detect_http_runtime(
 
     // A later row's path may be served by an earlier row's runtime too, so the earliest row whose
     // path answers decides.
-    let probes = join_all(
-        HTTP_RUNTIMES
-            .iter()
-            .map(|row| probe_path(url, row.path, timeout_secs, client, api_key)),
-    )
-    .await;
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let mut pending: FuturesUnordered<_> = HTTP_RUNTIMES
+        .iter()
+        .enumerate()
+        .map(|(i, row)| async move { (i, probe_path(url, row.path, rem, client, api_key).await) })
+        .collect();
+    let mut probes = [const { None }; HTTP_RUNTIMES.len()];
+    let mut inconclusive = false;
+    while let Some((i, probe)) = pending.next().await {
+        probes[i] = Some(probe);
+        match probes.iter().position(|s| !matches!(s, Some(Ok(Some(_))))) {
+            Some(j) if matches!(probes[j], Some(Ok(None))) => break,
+            Some(j) if matches!(probes[j], Some(Err(_))) => {
+                inconclusive = true;
+                break;
+            }
+            _ => {}
+        }
+    }
     let answered: Vec<&HttpRuntime> = HTTP_RUNTIMES
         .iter()
         .zip(&probes)
-        .filter(|(_, probe)| matches!(probe, Ok(true)))
+        .filter(|(_, probe)| matches!(probe, Some(Ok(None))))
         .map(|(row, _)| row)
         .collect();
-    let inconclusive = probes
-        .iter()
-        .take_while(|p| !matches!(p, Ok(true)))
-        .any(Result::is_err);
     if let Some(row) = answered.first().filter(|_| !inconclusive) {
         if let Some(later) = answered.get(1) {
             debug!(
@@ -258,9 +273,10 @@ async fn detect_http_runtime(
                 .iter()
                 .zip(probes)
                 .map(|(row, probe)| match probe {
-                    Ok(true) => format!("; {}: answered", row.path),
-                    Ok(false) => format!("; {}: not exposed", row.path),
-                    Err(e) => format!("; {}: {e}", row.path),
+                    Some(Ok(None)) => format!("; {}: answered", row.path),
+                    Some(Ok(Some(s))) => format!("; {}: returned {s}", row.path),
+                    Some(Err(e)) => format!("; {}: {e}", row.path),
+                    None => format!("; {}: not completed", row.path),
                 })
                 .collect();
             Err(format!(

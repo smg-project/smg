@@ -92,7 +92,7 @@ pub fn worker_registration_workflow<H: WorkflowHost>(
                 },
             })
             .with_timeout(Duration::from_secs(DETECT_RUNTIME_TIMEOUT_SECS))
-            .with_failure_action(FailureAction::ContinueNextStep)
+            .with_failure_action(FailureAction::FailWorkflow)
             .depends_on(&[DETECT_CONNECTION_MODE_STEP]),
         )
         .add_step(
