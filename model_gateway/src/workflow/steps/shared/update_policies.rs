@@ -15,47 +15,43 @@ use crate::{
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
 
-/// Start the worker's stream on the KV event monitor, or restart it for the object given
-/// when the registry replaced the worker in place.
-///
-/// The stream follows the policy that places the worker (the role's policy for a prefill,
-/// decode or encode worker, not the model's): KV events into the model's index under a policy
-/// that reads the index (`needs_kv_events`), load records alone otherwise, when the worker
-/// monitor wants loads at all (always by default; `WorkerMonitor::loads_wanted`). gRPC streams
-/// events; direct ZMQ streams load records only. A worker that streams nothing still tells
-/// the monitor, which ends the stream a former object has under the URL (nothing else on the
-/// replace path stops it). A registration and an update that rebuilt the worker both come
-/// here, so they cannot choose differently. The monitor reads the registry under its slot
-/// lock before it stops or starts anything, so a worker removed or replaced again while the
-/// add waited for an old task to end gets no stream.
-pub(crate) async fn start_kv_stream(
+pub(crate) fn desired_kv_stream(
     app_context: &AppContext,
     worker: &Arc<dyn Worker>,
-    needs_kv_events: bool,
-) {
+) -> Option<SubscriptionKind> {
     if *worker.connection_mode() == ConnectionMode::Http {
+        return None;
+    }
+    if *worker.connection_mode() == ConnectionMode::Grpc
+        && app_context
+            .policy_registry
+            .worker_needs_kv_events(worker.as_ref())
+    {
+        return Some(SubscriptionKind::Events);
+    }
+    app_context
+        .worker_monitor
+        .as_ref()
+        .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
+        .then_some(SubscriptionKind::Loads)
+}
+
+/// Reconciles `worker`'s KV-event or load stream on the KV event monitor against the current
+/// policy and load-monitoring state, restarting or retiring it when the worker or kind changes.
+pub(crate) async fn reconcile_kv_stream(app_context: &AppContext, worker: &Arc<dyn Worker>) {
+    if app_context.follows_controller() {
         return;
     }
     let Some(monitor) = app_context.kv_event_monitor.as_ref() else {
         return;
     };
-    let kind = if needs_kv_events && *worker.connection_mode() == ConnectionMode::Grpc {
-        Some(SubscriptionKind::Events)
-    } else {
-        app_context
-            .worker_monitor
-            .as_ref()
-            .is_some_and(|loads| loads.loads_wanted(std::slice::from_ref(worker)))
-            .then_some(SubscriptionKind::Loads)
-    };
-    match kind {
-        Some(kind) => monitor.on_worker_added(worker, kind).await,
-        None => monitor.on_worker_added_without_stream(worker).await,
-    }
+    monitor
+        .reconcile_worker(worker, |w| desired_kv_stream(app_context, w))
+        .await;
 }
 
 /// Adds each registered worker to its model's policy in the policy registry and starts its stream
-/// of KV events or loads where one is wanted (`start_kv_stream`).
+/// of KV events or loads where one is wanted (`reconcile_kv_stream`).
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {
@@ -180,7 +176,7 @@ impl UpdatePoliciesStep {
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
-            start_kv_stream(app_context, worker, needs_kv_events).await;
+            reconcile_kv_stream(app_context, worker).await;
 
             Self::warn_on_cache_aware_without_kv_events(&model_id, worker, needs_kv_events);
 

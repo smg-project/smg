@@ -310,17 +310,44 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// collector without a registry holds every object. A stopped
     /// collector starts nothing: the add reads that on the same turns.
     pub async fn on_worker_added(&self, worker: &Arc<dyn Worker>, kind: SubscriptionKind) {
-        let url = worker.url().to_string();
-        let model_id = Self::normalize_model_id(worker.model_id());
-
-        // Direct ZMQ supplies load records only.
-        if *worker.connection_mode() == ConnectionMode::Http
-            || (*worker.connection_mode() == ConnectionMode::Zmq
-                && kind == SubscriptionKind::Events)
-        {
-            debug!(worker_url = %Endpoint::redacted_str(&url), mode = %worker.connection_mode(), "non-gRPC worker, skipping KV event subscription");
+        if !Self::supports_kind(worker, kind) {
+            debug!(worker_url = %Endpoint::redacted_str(worker.url()), mode = %worker.connection_mode(), "non-gRPC worker, skipping KV event subscription");
             return;
         }
+        self.apply_worker_stream(worker, false, |_| Some(kind))
+            .await;
+    }
+
+    /// Reconciles `worker`'s stream against `desired(worker)`, evaluated under the slot lock on
+    /// each turn, restarting or ending an active stream held by the same worker when its kind
+    /// changes.
+    pub async fn reconcile_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+        desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+    ) {
+        self.apply_worker_stream(worker, true, desired).await;
+    }
+
+    /// Worker URLs currently filed in any subscription slot.
+    pub async fn subscribed_urls(&self) -> Vec<String> {
+        self.worker_handles.lock().await.urls()
+    }
+
+    fn supports_kind(worker: &Arc<dyn Worker>, kind: SubscriptionKind) -> bool {
+        *worker.connection_mode() != ConnectionMode::Http
+            && !(*worker.connection_mode() == ConnectionMode::Zmq
+                && kind == SubscriptionKind::Events)
+    }
+
+    async fn apply_worker_stream(
+        &self,
+        worker: &Arc<dyn Worker>,
+        reconcile_kind: bool,
+        mut desired: impl FnMut(&Arc<dyn Worker>) -> Option<SubscriptionKind>,
+    ) {
+        let url = worker.url().to_string();
+        let model_id = Self::normalize_model_id(worker.model_id());
 
         loop {
             let mut handles = self.worker_handles.lock().await;
@@ -336,18 +363,44 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 return;
             }
             let filed = handles.key_of(&url).map(str::to_owned);
-            let again = filed.as_ref().is_some_and(|key| handles.holds(key, worker));
+            let same_object = filed.as_ref().is_some_and(|key| handles.holds(key, worker));
+            let Some(kind) = desired(worker).filter(|&k| Self::supports_kind(worker, k)) else {
+                let Some(old) = filed else {
+                    return;
+                };
+                handles.leave(&old, &url);
+                let left = Self::settle(&mut handles, &self.start(), &old, true);
+                drop(handles);
+                if matches!(left, Settled::Stop(_)) {
+                    if same_object {
+                        info!(worker_url = %Endpoint::redacted_str(&url), "Ending KV event subscription: worker no longer requires a stream");
+                    } else {
+                        info!(worker_url = %Endpoint::redacted_str(&url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
+                    }
+                }
+                self.finish_removal(&old, left).await;
+                continue;
+            };
+            let target_key = Self::slot_key(worker, kind);
+            let again = same_object
+                && (!reconcile_kind
+                    || (filed.as_deref() == Some(target_key.as_str())
+                        && handles.holds_kind(&target_key, worker, kind)));
             // The member that the registry has replaced leaves as at its
             // removal, and the object given joins on a later turn.
             if let Some(old) = filed.as_ref().filter(|_| !again) {
                 handles.leave(old, &url);
                 let left = Self::settle(&mut handles, &self.start(), old, true);
                 drop(handles);
-                info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
+                if same_object {
+                    info!(worker_url = %Endpoint::redacted_str(&url), ?kind, "Restarting KV event subscription for updated subscription kind");
+                } else {
+                    info!(worker_url = %Endpoint::redacted_str(&url), "Restarting KV event subscription for a re-registered worker");
+                }
                 self.finish_removal(old, left).await;
                 continue;
             }
-            let key = filed.unwrap_or_else(|| Self::slot_key(worker, kind));
+            let key = filed.unwrap_or(target_key);
             let (roster, join_result) = match handles.get_mut(&key) {
                 Some(Slot::Active(_)) if again => {
                     debug!(worker_url = %Endpoint::redacted_str(&url), "KV event subscription already active, skipping");
@@ -3115,5 +3168,100 @@ mod tests {
             "unavailable clears once events reconnect"
         );
         collector.on_worker_removed(worker.url()).await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_worker_transitions_same_object_between_none_loads_and_events() {
+        let host = Arc::new(RecordingHost::default());
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let worker = unconnected_grpc_worker_at("grpc://127.0.0.1:41");
+        let url = worker.url().to_string();
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert_eq!(collector.slot_ids(&url).await, (None, None));
+        assert!(collector.subscribed_urls().await.is_empty());
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let (loads_id, _) = collector.slot_ids(&url).await;
+        assert!(loads_id.is_some());
+        assert_eq!(collector.subscribed_urls().await, [url.as_str()]);
+        assert!(host.calls().is_empty());
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        assert_eq!(collector.slot_ids(&url).await, (loads_id, None));
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Events))
+            .await;
+        let (events_id, _) = collector.slot_ids(&url).await;
+        assert!(events_id.is_some() && events_id != loads_id);
+        assert!(host
+            .calls()
+            .iter()
+            .any(|c| c == "enroll unknown grpc://127.0.0.1:41"));
+
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let (back_to_loads, _) = collector.slot_ids(&url).await;
+        assert!(back_to_loads.is_some() && back_to_loads != events_id);
+        assert!(host.calls().iter().any(|c| c == "model_left unknown"));
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert_eq!(collector.slot_ids(&url).await, (None, None));
+        assert!(collector.subscribed_urls().await.is_empty());
+        collector.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_worker_moves_ranked_worker_between_shared_loads_and_own_events() {
+        let host = Arc::new(RecordingHost::default());
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        let rank0: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:42")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .dp_config(0, 2)
+                .build(),
+        );
+        let rank1: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:42")
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .dp_config(1, 2)
+                .build(),
+        );
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Loads))
+            .await;
+        collector
+            .reconcile_worker(&rank1, |_| Some(SubscriptionKind::Loads))
+            .await;
+        let (shared, _) = collector.slot_ids(rank0.url()).await;
+        assert_eq!(collector.slot_ids(rank1.url()).await, (shared, None));
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Events))
+            .await;
+        let (own, _) = collector.slot_ids(rank0.url()).await;
+        let (remaining, _) = collector.slot_ids(rank1.url()).await;
+        assert!(own.is_some() && remaining.is_some() && own != remaining);
+
+        collector
+            .reconcile_worker(&rank0, |_| Some(SubscriptionKind::Loads))
+            .await;
+        assert_eq!(collector.slot_ids(rank0.url()).await, (remaining, None));
+        collector.stop().await;
     }
 }
