@@ -187,11 +187,13 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         .running_window(state.model.max_running_requests);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let observed = client.rank_loads_by_rank();
-    let waiting_by_rank: Vec<_> = observed
-        .loads
-        .iter()
-        .map(|row| (row.snapshot.dp_rank, row.waiting_uncached_tokens))
-        .collect();
+    let mut waiting_by_rank = vec![None; usize::try_from(observed.dp_rank_count).unwrap_or(0)];
+    for row in &observed.loads {
+        if let Ok(rank) = usize::try_from(row.snapshot.dp_rank) {
+            waiting_by_rank.resize(waiting_by_rank.len().max(rank + 1), None);
+            waiting_by_rank[rank] = row.waiting_uncached_tokens;
+        }
+    }
     let mut snapshot = observed.into_worker_load_response();
     let now = std::time::Instant::now();
     for load in &mut snapshot.loads {
@@ -205,10 +207,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         &ranks,
         dp_rank,
         |load, figures| {
-            let waiting = waiting_by_rank
-                .iter()
-                .find_map(|&(rank, tokens)| (rank == load.dp_rank).then_some(tokens))
-                .flatten();
+            let waiting = *waiting_by_rank.get(load.dp_rank as usize).unwrap_or(&None);
             reported_entry(state, load, figures, max_running_requests, waiting)
         },
         |dp_rank, max_total_num_tokens| {

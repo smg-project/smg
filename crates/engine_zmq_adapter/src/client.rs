@@ -2079,14 +2079,24 @@ impl ZmqEngineClient {
     /// Per-rank load from the scheduler stats piggybacked on output batches, numbered by engine
     /// index, in the shape of the gRPC `GetLoads` response.
     pub fn get_loads(&self) -> WorkerLoadResponse {
+        self.rank_loads_by_index().into_worker_load_response()
+    }
+
+    fn rank_loads_by_index(&self) -> RankLoadsSnapshot {
         let engines = self.engines();
         let expected = self.engine_count();
-        let loads: Vec<SchedulerLoadSnapshot> = engines
+        let obs = match &self.backend {
+            ZmqBackend::Vllm(c) => c.engine_load_observations(),
+            ZmqBackend::TokenSpeed(c) => c.engine_load_observations(),
+            ZmqBackend::Sglang(c) => c.engine_load_observations(),
+            ZmqBackend::Trtllm(c) => c.engine_load_observations(),
+        };
+        let loads: Vec<_> = engines
             .iter()
-            .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
+            .filter_map(|e| self.observed_from(&obs, e.engine_id.engine_index()?))
             .collect();
         let all_covered = expected > 0 && loads.len() == expected;
-        Self::load_report(expected, all_covered, loads)
+        Self::rank_loads_report(expected, all_covered, loads)
     }
 
     /// A TokenSpeed rank is its engine's index only when the ranks dialled in at indices 0..n in
@@ -2095,26 +2105,14 @@ impl ZmqEngineClient {
         self.rank_loads_by_rank().into_worker_load_response()
     }
 
-    /// Per-rank load snapshots and optional queued-token counts read under one routing lock,
-    /// numbered by TokenSpeed handshake rank (or engine index on other dialects).
+    /// Per-rank load snapshots and optional queued-token counts read under one routing lock.
     pub fn rank_loads_by_rank(&self) -> RankLoadsSnapshot {
+        let ZmqBackend::TokenSpeed(c) = &self.backend else {
+            return self.rank_loads_by_index();
+        };
         let expected = self.engine_count();
-        let observations = match &self.backend {
-            ZmqBackend::Vllm(c) => c.engine_load_observations(),
-            ZmqBackend::TokenSpeed(c) => c.engine_load_observations(),
-            ZmqBackend::Sglang(c) => c.engine_load_observations(),
-            ZmqBackend::Trtllm(c) => c.engine_load_observations(),
-        };
-        let ZmqBackend::TokenSpeed(_) = &self.backend else {
-            let loads: Vec<_> = self
-                .engines()
-                .iter()
-                .filter_map(|e| self.observed_from(&observations, e.engine_id.engine_index()?))
-                .collect();
-            let all_covered = expected > 0 && loads.len() == expected;
-            return Self::rank_loads_report(expected, all_covered, loads);
-        };
         let expected_ranks = self.meta.tokenspeed.ranks.len().max(expected);
+        let observations = c.engine_load_observations();
         let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
             self.observed_from(&observations, index)
         });
@@ -2134,25 +2132,11 @@ impl ZmqEngineClient {
         loads: Vec<ObservedRankLoad>,
     ) -> RankLoadsSnapshot {
         RankLoadsSnapshot {
+            // A shared poll can only acknowledge dispatches through its oldest row.
             sampled_at: loads.iter().filter_map(|row| row.snapshot.sampled_at).min(),
             dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
             dp_rank_count_unverified: !all_covered,
             loads,
-        }
-    }
-
-    fn load_report(
-        expected_ranks: usize,
-        all_covered: bool,
-        loads: Vec<SchedulerLoadSnapshot>,
-    ) -> WorkerLoadResponse {
-        WorkerLoadResponse {
-            // A shared poll can only acknowledge dispatches through its oldest row.
-            sampled_at: loads.iter().filter_map(|row| row.sampled_at).min(),
-            dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
-            dp_rank_count_unverified: !all_covered,
-            loads,
-            ..Default::default()
         }
     }
 
@@ -2239,24 +2223,12 @@ impl ZmqEngineClient {
         self.meta.tokenspeed.ranks.rank_of_index(engine_index)
     }
 
-    /// For a caller that holds the index of a connected engine; `None` until it has reported.
-    fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        self.observed_load(engine_index)
-            .map(|(mut load, received_at)| {
-                load.sampled_at = self.has_load_heartbeat().then_some(received_at);
-                load
-            })
-    }
-
     fn observed_from(
         &self,
-        observations: &[(u32, EngineLoad, std::time::Instant)],
+        obs: &[(u32, EngineLoad, std::time::Instant)],
         index: u32,
     ) -> Option<ObservedRankLoad> {
-        let pos = observations
-            .binary_search_by_key(&index, |&(i, _, _)| i)
-            .ok()?;
-        let (_, load, received_at) = observations[pos];
+        let (_, load, received_at) = obs[obs.binary_search_by_key(&index, |&(i, _, _)| i).ok()?];
         let mut snapshot = Self::snapshot_of(index, load);
         snapshot.sampled_at = self.has_load_heartbeat().then_some(received_at);
         Some(ObservedRankLoad {
@@ -5406,14 +5378,37 @@ mod tests {
                 (2, 1, 2, 512, Some(512)),
             ]
         );
+        let expected_sampled_at = full.sampled_at;
+        let expected_rows: Vec<_> = full
+            .loads
+            .iter()
+            .map(|r| {
+                (
+                    r.snapshot.dp_rank,
+                    r.snapshot.num_running_reqs,
+                    r.snapshot.num_waiting_reqs,
+                    r.snapshot.num_waiting_uncached_tokens,
+                    r.snapshot.sampled_at,
+                )
+            })
+            .collect();
         let projected = full.into_worker_load_response();
-        let legacy = client.get_loads_by_rank();
-        assert_eq!(projected.dp_rank_count, legacy.dp_rank_count);
+        assert_eq!(projected.dp_rank_count, 3);
+        assert!(!projected.dp_rank_count_unverified);
+        assert_eq!(projected.sampled_at, expected_sampled_at);
         assert_eq!(
-            projected.dp_rank_count_unverified,
-            legacy.dp_rank_count_unverified
+            projected
+                .loads
+                .iter()
+                .map(|r| (
+                    r.dp_rank,
+                    r.num_running_reqs,
+                    r.num_waiting_reqs,
+                    r.num_waiting_uncached_tokens,
+                    r.sampled_at,
+                ))
+                .collect::<Vec<_>>(),
+            expected_rows
         );
-        assert_eq!(projected.sampled_at, legacy.sampled_at);
-        assert_eq!(projected.loads.len(), legacy.loads.len());
     }
 }

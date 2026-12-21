@@ -4614,7 +4614,7 @@ async fn pushed_load_uses_queued_tokens_from_same_sample() {
 
 #[tokio::test]
 async fn get_loads_never_mixes_counts_and_queued_tokens_across_concurrent_batches() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
     use engine_zmq_client::protocol::tokenspeed::output::{
         BASE_COLUMN_NAMES, BATCH_TOKEN_ID_OUT_SLIM_TAG, FINISHED_MESSAGES, FINISHED_STATUS_CODES,
@@ -4672,7 +4672,9 @@ async fn get_loads_never_mixes_counts_and_queued_tokens_across_concurrent_batche
     wait_until(|| client.engine_load(0).is_some()).await;
 
     let stop = Arc::new(AtomicBool::new(false));
+    let seen_mask = Arc::new(AtomicU8::new(0));
     let poller_stop = Arc::clone(&stop);
+    let poller_seen = Arc::clone(&seen_mask);
     let poller_state = Arc::clone(&h.server.state);
     let poller = std::thread::spawn(move || -> Result<(usize, u8), String> {
         let mut polls = 0usize;
@@ -4699,13 +4701,30 @@ async fn get_loads_never_mixes_counts_and_queued_tokens_across_concurrent_batche
                     actual.0, actual.1, actual.2, expected
                 ));
             }
-            seen |= 1 << (row.num_running_reqs - 1);
+            let bit = 1u8 << (row.num_running_reqs - 1);
+            seen |= bit;
+            poller_seen.fetch_or(bit, Ordering::Release);
             polls += 1;
         }
         Ok((polls, seen))
     });
 
     let mut updates = client.load_updates();
+    for (idx, &(running, waiting, uncached, _)) in states.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if idx > 0 {
+            updates.borrow_and_update();
+            send(&mut h.engine_out, &stats_batch(running, waiting, uncached)).await;
+            updates.changed().await.expect("dispatcher applied batch");
+        }
+        let bit = 1u8 << idx;
+        wait_until(|| {
+            stop.load(Ordering::Relaxed) || (seen_mask.load(Ordering::Acquire) & bit) != 0
+        })
+        .await;
+    }
     for round in 0..2_000usize {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -4787,11 +4806,32 @@ async fn get_loads_preserves_optional_queued_tokens_across_permuted_ranks() {
         num_waiting_uncached_tokens: uncached,
         ..Default::default()
     };
-    send(&mut out1, &report(1, 1, Some(0))).await;
-    send(&mut out0, &report(0, 1, None)).await;
-    wait_until(|| adapter.engine_load(0).is_some() && adapter.engine_load(1).is_some()).await;
+    let mut updates = adapter.load_updates();
+    updates.borrow_and_update();
+    send(&mut out0, &report(0, 1, Some(512))).await;
+    updates.changed().await.unwrap();
+    let partial = grpc
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!partial.dp_rank_count_verified);
+    assert_eq!(
+        partial
+            .loads
+            .iter()
+            .map(|r| (r.dp_rank, r.num_waiting_reqs, r.num_waiting_uncached_tokens))
+            .collect::<Vec<_>>(),
+        vec![(0, 0, 0), (1, 1, 512)]
+    );
 
-    let captured = adapter.rank_loads_by_rank();
+    updates.borrow_and_update();
+    send(&mut out1, &report(1, 1, Some(0))).await;
+    updates.changed().await.unwrap();
+    updates.borrow_and_update();
+    send(&mut out0, &report(0, 1, None)).await;
+    updates.changed().await.unwrap();
+
     let polled = grpc
         .get_loads(ts::GetLoadsRequest::default())
         .await
@@ -4807,38 +4847,12 @@ async fn get_loads_preserves_optional_queued_tokens_across_permuted_ranks() {
         vec![(0, 1, 0), (1, 1, 3)]
     );
 
-    let mut updates = adapter.load_updates();
     updates.borrow_and_update();
     send(&mut out1, &report(1, 1, Some(777))).await;
     updates.changed().await.unwrap();
     updates.borrow_and_update();
     send(&mut out0, &report(0, 0, Some(0))).await;
     updates.changed().await.unwrap();
-
-    assert_eq!(captured.loads[0].waiting_uncached_tokens, Some(0));
-    assert_eq!(captured.loads[1].waiting_uncached_tokens, None);
-    let max_running = server
-        .state
-        .shared
-        .running_window(server.state.model.max_running_requests);
-    let cap0 = server.state.shared.kv_capacity_tokens_for_rank(0);
-    let cap1 = server.state.shared.kv_capacity_tokens_for_rank(1);
-    let entry0 = info::reported_entry(
-        &server.state,
-        &captured.loads[0].snapshot,
-        &crate::load_report::RankFigures::of(&captured.loads[0].snapshot, cap0),
-        max_running,
-        captured.loads[0].waiting_uncached_tokens,
-    );
-    let entry1 = info::reported_entry(
-        &server.state,
-        &captured.loads[1].snapshot,
-        &crate::load_report::RankFigures::of(&captured.loads[1].snapshot, cap1),
-        max_running,
-        captured.loads[1].waiting_uncached_tokens,
-    );
-    assert_eq!(entry0.num_waiting_uncached_tokens, 0);
-    assert_eq!(entry1.num_waiting_uncached_tokens, 3);
 
     let updated = grpc
         .get_loads(ts::GetLoadsRequest::default())

@@ -6357,9 +6357,12 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
     assert_eq!(obs[1].1.num_waiting_uncached_tokens, None);
 
     let stop = Arc::new(AtomicBool::new(false));
+    let saw_mid = Arc::new(AtomicBool::new(false));
     let writer_stop = Arc::clone(&stop);
+    let writer_saw = Arc::clone(&saw_mid);
     let inner = Arc::clone(&client.inner);
     let writer = std::thread::spawn(move || {
+        let mut synced = false;
         for gen in 1..=2_000u64 {
             if writer_stop.load(Ordering::Relaxed) {
                 break;
@@ -6375,28 +6378,41 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
                 num_waiting_uncached_tokens: queued,
                 ..Default::default()
             };
-            let mut routing = inner.routing.lock();
-            let now = std::time::Instant::now();
-            routing.load.insert(
-                0,
-                ReceivedLoad {
-                    load,
-                    received_at: now,
-                },
-            );
-            routing.load.insert(
-                1,
-                ReceivedLoad {
-                    load,
-                    received_at: now,
-                },
-            );
+            {
+                let mut routing = inner.routing.lock();
+                let now = std::time::Instant::now();
+                routing.load.insert(
+                    0,
+                    ReceivedLoad {
+                        load,
+                        received_at: now,
+                    },
+                );
+                routing.load.insert(
+                    1,
+                    ReceivedLoad {
+                        load,
+                        received_at: now,
+                    },
+                );
+            }
+            if gen == 1_000 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !writer_saw.load(Ordering::Acquire)
+                    && !writer_stop.load(Ordering::Relaxed)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                synced = writer_saw.load(Ordering::Acquire);
+            }
         }
         writer_stop.store(true, Ordering::Relaxed);
+        synced
     });
 
-    let mut reads = 0usize;
-    while !stop.load(Ordering::Relaxed) || reads == 0 {
+    let mut validated = 0usize;
+    while !stop.load(Ordering::Relaxed) || validated == 0 {
         let rows = client.engine_load_observations();
         assert_eq!(rows.len(), 2);
         let r0 = rows[0].1;
@@ -6414,9 +6430,15 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
             assert_eq!(r0.num_waiting, r0.num_running % 2);
             assert_eq!(r0.num_waiting_uncached_tokens, expected_queued);
             assert_eq!(r1.num_waiting_uncached_tokens, expected_queued);
+            validated += 1;
+            if r0.num_running >= 1_000 {
+                saw_mid.store(true, Ordering::Release);
+            }
         }
-        reads += 1;
     }
-    writer.join().expect("writer thread joined");
-    assert!(reads > 0);
+    assert!(
+        writer.join().expect("writer thread joined"),
+        "reader must validate the intermediate writer generation before writer finishes"
+    );
+    assert!(validated > 0);
 }
