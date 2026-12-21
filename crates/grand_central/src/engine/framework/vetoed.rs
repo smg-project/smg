@@ -692,12 +692,15 @@ impl<'a> Half<'a> {
     }
 
     pub(super) fn usable(&self, lifted: LiftedVeto, steers: bool, buf: &mut Buffers) {
-        let r = self.profile.active_fences();
-        let doubt = lifted == LiftedVeto::Liveness;
+        self.usable_in(&self.profile.active_fences(), lifted, steers, buf);
+    }
+
+    fn usable_in(&self, r: &super::ActiveFences, l: LiftedVeto, steers: bool, buf: &mut Buffers) {
+        let doubt = l == LiftedVeto::Liveness;
         let pass = lifted_cx(self.cx, steers, doubt);
         let own = doubt && self.rows.iter().any(|row| row.health.stalled);
         buf.with_undoubted(own, self.rows, |buf, read| {
-            buf.keep_lifted(lifted, read, self.cx, |row| self.stands(&r, row, &pass));
+            buf.keep_lifted(l, read, self.cx, |row| self.stands(r, row, &pass));
         });
     }
 
@@ -715,12 +718,11 @@ impl<'a> Half<'a> {
 
     /// The gateway's prefill pool excludes classes with no decode anywhere,
     /// before a request's places or filters apply (`pair_index.rs:158-161`).
-    fn partner_classes(&self) -> impl Iterator<Item = u32> + '_ {
-        let retired = self.profile.active_fences();
+    fn partner_classes<'r>(&'r self, r: &'r super::ActiveFences) -> impl Iterator<Item = u32> + 'r {
         self.rows.iter().filter_map(move |row| {
             #[cfg(test)]
             tests::PARTNER_ROWS.set(tests::PARTNER_ROWS.get() + 1);
-            (!retired.contains(row.id)).then_some(row.pair_class)
+            (!r.contains(row.id)).then_some(row.pair_class)
         })
     }
 
@@ -867,27 +869,25 @@ pub(super) fn paired<const SHADOW: bool>(
     scratch: &mut Scratch,
 ) -> Option<Decision> {
     let prefill = prefill.limit_aside();
-    let pf = prefill.profile.active_fences();
+    let [pf, df] = super::ActiveFences::of_sides([Some(prefill.profile), Some(decode.profile)]);
     let mut standing = prefill
         .places()
         .filter(|row| row.pair_class != 0 && prefill.stands(&pf, row, prefill.cx))
         .peekable();
-    let both_open = standing.peek().is_some() && {
-        let df = decode.profile.active_fences();
-        decode
+    let both_open = standing.peek().is_some()
+        && decode
             .places()
-            .any(|row| decode.stands(&df, row, decode.cx))
-    };
+            .any(|row| decode.stands(&df, row, decode.cx));
     if both_open {
-        let classes = scratch.pool_partners::<SHADOW>(table, &decode);
+        let classes = scratch.pool_partners::<SHADOW>(table, &decode, &df);
         if standing.any(|row| classed(classes, row.pair_class)) {
             return None;
         }
     }
     let tiers = [LiftedVeto::Overload, LiftedVeto::Liveness];
     for lifted in tiers.into_iter().skip(usize::from(!steers)) {
-        prefill.usable(lifted, steers, &mut scratch.single);
-        decode.usable(lifted, steers, &mut scratch.decode);
+        prefill.usable_in(&pf, lifted, steers, &mut scratch.single);
+        decode.usable_in(&df, lifted, steers, &mut scratch.decode);
         let Some((usable, full)) = scratch.keep_paired_prefills(table, &prefill, &decode) else {
             continue;
         };
@@ -922,7 +922,7 @@ pub(super) fn paired<const SHADOW: bool>(
         return Some(shed(reason_of(limit), limit, trace).of_side(PairSide::Prefill));
     }
     if !SHADOW && !both_open {
-        scratch.pool_partners::<false>(table, &decode);
+        scratch.pool_partners::<false>(table, &decode, &df);
     }
     None
 }
@@ -933,8 +933,9 @@ impl Scratch {
         &mut self,
         table: &PairTable<'_>,
         decode: &Half<'_>,
+        r: &super::ActiveFences,
     ) -> &[u32] {
-        let classes = decode.partner_classes();
+        let classes = decode.partner_classes(r);
         if SHADOW {
             self.decode
                 .prefill_classes(table, &mut self.marks, |_| classes)

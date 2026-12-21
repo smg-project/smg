@@ -547,8 +547,8 @@ impl Engine {
                     let says = vetoed == AllVetoed::Shed;
                     let all = &scratch.firsts;
                     let pairs = |c: &Candidate| classed(all, c.pair_class);
-                    let any_pairs = prefills.iter().any(pairs);
                     let r = prefill_profile.active_fences();
+                    let any_pairs = prefills.iter().any(|c| !r.contains(c.id) && pairs(c));
                     let unlifted =
                         |c: &Candidate| lifted_run.is_none() || sides[0].but_for_the_limit(&r, c);
                     let (mut routable, mut pair_stands) = (0usize, false);

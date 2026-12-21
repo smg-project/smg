@@ -378,6 +378,7 @@ impl DecodeClasses {
         decodes: &[Candidate],
         fleet: usize,
         table: &PairTable<'_>,
+        keep: impl Fn(&Candidate) -> bool,
     ) -> &Self {
         let tabled = !table.is_empty();
         let width = if tabled { table.width() } else { fleet + 1 };
@@ -385,7 +386,10 @@ impl DecodeClasses {
         self.vision.reset(width);
         self.far.clear();
         self.far_vision.clear();
-        for row in decodes.iter().filter(|row| row.pair_class != 0) {
+        for row in decodes
+            .iter()
+            .filter(|row| row.pair_class != 0 && keep(row))
+        {
             if self.registered.insert(row.pair_class) {
                 if row.vision {
                     self.vision.insert(row.pair_class);

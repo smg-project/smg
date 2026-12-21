@@ -8,6 +8,23 @@ type Fences = Box<[(&'static str, Arc<RetiredFence>)]>;
 pub(super) struct ActiveFences(pub(super) Option<LiveFence>, Vec<LiveFence>);
 
 impl ActiveFences {
+    pub(super) fn of_sides<const N: usize>(plans: [Option<Planned<'_>>; N]) -> [Self; N] {
+        if plans.iter().flatten().all(|p| !p.1.has_retired()) {
+            return std::array::from_fn(|_| Self(None, Vec::new()));
+        }
+        let mut seen: Vec<(&Arc<RetiredFence>, Option<LiveFence>)> = Vec::new();
+        plans.map(|plan| {
+            let mut it = plan.iter().flat_map(|p| &p.1 .4).filter_map(|(_, f)| {
+                if let Some((_, l)) = seen.iter().find(|(o, _)| Arc::ptr_eq(o, f)) {
+                    return l.clone();
+                }
+                let l = f.live();
+                seen.push((f, l.clone()));
+                l
+            });
+            Self(it.next(), it.collect())
+        })
+    }
     #[inline(always)]
     pub(super) fn contains(&self, id: WorkerId) -> bool {
         let Some(l) = &self.0 else { return false };

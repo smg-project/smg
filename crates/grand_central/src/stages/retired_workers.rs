@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::VecDeque,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -7,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::{ArcSwapOption, Guard};
+use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
@@ -31,15 +32,13 @@ impl RetiredFence {
     pub(crate) fn is_active(&self) -> bool {
         self.0.load(Ordering::Acquire) & 1 != 0
     }
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.load(Ordering::Acquire) & 3 == 0
-    }
     #[inline(always)]
     pub(crate) fn live(&self) -> Option<LiveFence> {
         self.is_active().then(|| self.load_live()).flatten()
     }
     pub(crate) fn snap_at(&self, now: Instant) -> Option<LiveFence> {
-        Some(LiveFence(self.is_active().then(|| self.1.load())?, now))
+        let snap = self.is_active().then(|| self.1.load_full())??;
+        Some(LiveFence(snap, now))
     }
     pub(crate) fn is_retired(&self, id: WorkerId, now: Instant) -> bool {
         self.snap_at(now).is_some_and(|l| l.contains(id))
@@ -47,21 +46,17 @@ impl RetiredFence {
     pub(crate) fn admit(&self, id: WorkerId) {
         self.edit(false, |w| w.admit(id));
     }
-    pub(crate) fn expire(&self, now: Instant) {
-        self.edit(false, |w| w.expire(now));
-    }
     pub(crate) fn retire(&self, id: WorkerId, now: Instant) {
         self.edit(true, |w| w.retire(id, now));
     }
     pub(crate) fn edit(&self, activate: bool, f: impl FnOnce(&mut RetiredWorkers)) {
-        if !activate && self.is_empty() {
+        if !activate && self.0.load(Ordering::Acquire) & 3 == 0 {
             return;
         }
         let mut w = self.2.lock();
-        let (ptr, len) = (Arc::as_ptr(&w.fenced), w.fenced.len());
+        w.dirty = false;
         f(&mut w);
-        let moved = Arc::as_ptr(&w.fenced) != ptr || w.fenced.len() != len;
-        if !moved && !(activate && !w.is_empty() && !self.is_active()) {
+        if !w.dirty && !(activate && !w.is_empty() && !self.is_active()) {
             return;
         }
         w.gen = w.gen.wrapping_add(4);
@@ -69,6 +64,9 @@ impl RetiredFence {
             self.1.store(None);
             return self.0.store(w.gen & !3, Ordering::Release);
         };
+        if !activate && !self.is_active() {
+            return;
+        }
         let next = (w.gen & !3) | 1;
         let snap = FenceSnap(next, newest, Arc::clone(&w.fenced));
         self.1.store(Some(Arc::new(snap)));
@@ -86,9 +84,9 @@ impl RetiredFence {
         loop {
             let (now, guard) = (clock(), self.1.load());
             hook();
-            let s = guard.as_deref()?;
+            let s = guard.as_ref()?;
             if now.saturating_duration_since(s.1) < RETIRED_WORKER_TTL {
-                return Some(LiveFence(guard, now));
+                return Some(LiveFence(Arc::clone(s), now));
             }
             let (off, a, b) = (s.0.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire);
             match self.0.compare_exchange(s.0, off, a, b) {
@@ -105,15 +103,35 @@ impl RetiredFence {
     }
 }
 
-pub(crate) struct LiveFence(Guard<Option<Arc<FenceSnap>>>, Instant);
+#[derive(Clone)]
+pub(crate) struct LiveFence(Arc<FenceSnap>, Instant);
 
 impl LiveFence {
     #[inline(always)]
     pub(crate) fn contains(&self, id: WorkerId) -> bool {
-        self.0.as_deref().is_some_and(|s| {
-            s.2.get(&id)
-                .is_some_and(|&at| self.1.saturating_duration_since(at) < RETIRED_WORKER_TTL)
-        })
+        let at = self.0 .2.get(&id);
+        at.is_some_and(|&at| self.1.saturating_duration_since(at) < RETIRED_WORKER_TTL)
+    }
+}
+
+thread_local! {
+    static AT: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub(crate) struct MembershipAt(Option<Instant>);
+
+impl Drop for MembershipAt {
+    fn drop(&mut self) {
+        AT.set(self.0);
+    }
+}
+
+impl MembershipAt {
+    pub(crate) fn enter() -> Self {
+        Self(AT.replace(Some(Instant::now())))
+    }
+    pub(crate) fn now() -> Instant {
+        AT.get().unwrap_or_else(Instant::now)
     }
 }
 
@@ -122,6 +140,7 @@ pub(crate) struct RetiredWorkers {
     retired: VecDeque<(WorkerId, Instant)>,
     fenced: Arc<FxHashMap<WorkerId, Instant>>,
     gen: u64,
+    dirty: bool,
 }
 
 impl RetiredWorkers {
@@ -144,6 +163,7 @@ impl RetiredWorkers {
     pub(crate) fn admit(&mut self, id: WorkerId) {
         if self.fenced.contains_key(&id) {
             Arc::make_mut(&mut self.fenced).remove(&id);
+            self.dirty = true;
         }
     }
 
@@ -155,6 +175,7 @@ impl RetiredWorkers {
             self.retired.pop_front();
             if self.fenced.get(&old) == Some(&at) {
                 Arc::make_mut(&mut self.fenced).remove(&old);
+                self.dirty = true;
             }
         }
     }
@@ -165,9 +186,14 @@ impl RetiredWorkers {
             return;
         }
         Arc::make_mut(&mut self.fenced).insert(id, now);
+        self.dirty = true;
         // Two callers can read their clocks in one order and get here in the other; inserting by
         // time keeps the list oldest first.
         let behind = self.retired.partition_point(|&(_, at)| at <= now);
         self.retired.insert(behind, (id, now));
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/stages/retired_workers/tests.rs"]
+pub(crate) mod tests;

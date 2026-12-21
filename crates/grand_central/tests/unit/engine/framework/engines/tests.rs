@@ -1463,3 +1463,35 @@ fn consistent_hash_scorers_in_one_spec_share_one_o1_retirement_fence_over_64_wor
         "unretired worker stays live"
     );
 }
+
+#[test]
+fn shared_fence_removed_publishes_once_across_multiple_scorers() {
+    use crate::{
+        document::spec::PolicySpec,
+        engine::view::WorkerId,
+        stages::{retired_workers::tests::snap_gen, Lifecycle as _},
+        tracking::lease::Membership,
+    };
+
+    let spec = PolicySpec::epd_presets(
+        "consistent_hashing",
+        "consistent_hashing",
+        "consistent_hashing",
+    )
+    .expect("epd consistent_hashing presets");
+    let engine = spec.validate().expect("epd engine validates");
+    let fence = engine
+        .profiles
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .find_map(|w| w.scorer.retirement_fence())
+        .expect("shared fence");
+    let (gen_before, _) = snap_gen(&fence);
+    engine.on_membership(&Membership::Removed(WorkerId(77_777)));
+    let (gen_after, _) = snap_gen(&fence);
+    assert_eq!(
+        gen_after.wrapping_sub(gen_before),
+        1,
+        "Removed across multiple scorers sharing a fence must publish once"
+    );
+}

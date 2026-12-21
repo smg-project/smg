@@ -441,3 +441,68 @@ fn retired_encoder_does_not_count_toward_class_membership_or_held_places() {
     );
     assert_eq!(scratch.shed_over, Some(ShedOver::Encoders));
 }
+
+#[test]
+fn retired_decoder_and_encoder_in_matching_class_shed_decode_partnered_not_ec_compatible() {
+    use crate::{
+        engine::{decision::ShedReason, framework::PairSide},
+        stages::Lifecycle as _,
+        tracking::lease::Membership,
+    };
+
+    let engine = PolicySpec::epd_presets(
+        "consistent_hashing",
+        "consistent_hashing",
+        "consistent_hashing",
+    )
+    .expect("epd consistent_hashing presets")
+    .validate()
+    .expect("epd engine validates");
+
+    let mut bed = Bed::new();
+    bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 0)];
+    bed.facts = vec![prepared(1), prepared(2)];
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 2, 0)];
+    bed.prefill_classes = vec![1, 2];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0), row(1, Role::Decode, 3, 0)];
+    bed.keys = vec![Identity::plain(TEXTS[0])];
+
+    engine.on_membership(&Membership::Removed(bed.encoders[0].id));
+    engine.on_membership(&Membership::Removed(bed.decodes[0].id));
+
+    let (decision, _) = bed.decide_with(&engine);
+    let Decision::Shed(shed) = decision else {
+        panic!("missing live PD partner must shed, got {decision:?}");
+    };
+    assert_eq!(shed.reason, ShedReason::NoEndpoints);
+    assert_eq!(
+        shed.emptied_by, "partnered",
+        "retired class-1 decoder must not fabricate an ec-compatible gap"
+    );
+    assert_eq!(
+        shed.side,
+        Some(PairSide::Decode),
+        "missing live PD partner must attribute to decode side"
+    );
+
+    let prefill_engine = PolicySpec::epd_presets(
+        "consistent_hashing",
+        "consistent_hashing",
+        "consistent_hashing",
+    )
+    .expect("epd consistent_hashing presets")
+    .validate()
+    .expect("epd engine validates");
+    prefill_engine.on_membership(&Membership::Removed(bed.encoders[0].id));
+    prefill_engine.on_membership(&Membership::Removed(bed.prefills[0].id));
+    let (prefill_decision, _) = bed.decide_with(&prefill_engine);
+    let Decision::Shed(prefill_shed) = prefill_decision else {
+        panic!("missing live PD partner with retired prefill must shed, got {prefill_decision:?}");
+    };
+    assert_eq!(prefill_shed.reason, ShedReason::NoEndpoints);
+    assert_eq!(
+        prefill_shed.emptied_by, "partnered",
+        "retired class-1 prefill must not fabricate an ec-compatible gap"
+    );
+    assert_eq!(prefill_shed.side, Some(PairSide::Decode));
+}

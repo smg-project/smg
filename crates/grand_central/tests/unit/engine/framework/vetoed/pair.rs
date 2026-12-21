@@ -1127,3 +1127,117 @@ fn a_pair_can_shed_for_overload_only_on_a_side_that_tests_it() {
         assert_eq!(sided(&decision), (expected, Some(PairSide::Decode)));
     }
 }
+
+#[test]
+fn pair_recovery_keeps_one_fence_snapshot_across_mid_recovery_removal_and_readmission() {
+    use std::time::Instant;
+
+    use crate::{
+        engine::framework::{
+            stage_plan::{Planned, StagePlan},
+            vetoed::{paired, Half},
+        },
+        stages::RetiredFence,
+    };
+
+    #[derive(Debug)]
+    struct SwapFence {
+        fence: Arc<RetiredFence>,
+        old: WorkerId,
+        new: WorkerId,
+        fired: Arc<AtomicBool>,
+    }
+
+    impl Filter for SwapFence {
+        fn name(&self) -> &'static str {
+            "swap-fence"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            if !self.fired.swap(true, Ordering::AcqRel) {
+                self.fence.edit(true, |w| {
+                    w.retire(self.old, Instant::now());
+                    w.admit(self.new);
+                });
+            }
+            true
+        }
+    }
+
+    let mut unpaired = classed(free(0, 0), 9);
+    unpaired.id = WorkerId(1_001);
+    let mut p = classed(free(1, 0), 1);
+    p.id = WorkerId(1_002);
+    let mut p_over = classed(over(2, 0), 2);
+    p_over.id = WorkerId(1_003);
+    let prefills = [unpaired, p, p_over];
+
+    let mut d = classed(free(0, 0), 1);
+    d.id = WorkerId(2_001);
+    let mut d_ok = classed(free(1, 0), 2);
+    d_ok.id = WorkerId(2_002);
+    let decodes = [d, d_ok];
+
+    let fence = Arc::new(RetiredFence::default());
+    fence.retire(d.id, Instant::now());
+    let fired = Arc::new(AtomicBool::new(false));
+
+    let prefill_profile = Profile {
+        name: "prefill".into(),
+        filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(ConsistentHash::new(None).with_fence(Arc::clone(&fence))),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let decode_profile = Profile {
+        name: "decode".into(),
+        filters: vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(SwapFence {
+                fence: Arc::clone(&fence),
+                old: p.id,
+                new: d.id,
+                fired: Arc::clone(&fired),
+            }),
+        ],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(ConsistentHash::new(None).with_fence(Arc::clone(&fence))),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let prefill_plan = StagePlan::of(&prefill_profile);
+    let decode_plan = StagePlan::of(&decode_profile);
+
+    let req = facts(1);
+    let pool = PoolFacts::default();
+    let cx = Constraints::default();
+    let table = PairTable::default();
+    let mut scratch = Scratch::new();
+    let sides = [
+        Half::new(
+            Planned::new(&prefill_profile, &prefill_plan),
+            0,
+            &req,
+            &prefills,
+            &cx,
+        ),
+        Half::new(
+            Planned::new(&decode_profile, &decode_plan),
+            1,
+            &req,
+            &decodes,
+            &cx,
+        ),
+    ];
+    let decision = paired::<false>(sides, &table, true, &pool, &mut scratch);
+    assert!(fired.load(Ordering::Acquire), "mid-recovery swap fired");
+    let Some(Decision::Pick(pick)) = decision else {
+        panic!("mid-recovery P-removed + D-readmitted must not suppress overload steering, got {decision:?}");
+    };
+    assert_eq!(pick.targets.first().expect("target").id, p_over.id);
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+}

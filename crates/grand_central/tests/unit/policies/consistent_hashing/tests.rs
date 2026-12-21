@@ -2221,3 +2221,153 @@ fn keyed_walk_uses_single_retirement_snapshot_across_mid_walk_replacement() {
         "retired neighbor A must stay excluded across BESIDE probes under the same snapshot, got {first_only:?}"
     );
 }
+
+#[test]
+fn snapshot_batches_retire_and_admit_without_all_fenced_window_or_redundant_publishes() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    use crate::{
+        document::spec::Needs,
+        engine::framework::{Binding, Plan, Profile, WeightedScorer},
+        stages::{filters::Healthy, pickers::Best, retired_workers::tests::snap_gen},
+    };
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let (a, b) = (WorkerId(1), WorkerId(2));
+
+    let mut ring = Ring::new();
+    ring.remove(a, t0);
+    assert_eq!(ring.learn([(b, key_of(b))], t0), 1);
+    let (gen_before, _) = snap_gen(&ring.fence);
+    ring.retain_only(&[a], t1);
+    let (gen_after, _) = snap_gen(&ring.fence);
+    assert_eq!(
+        gen_after.wrapping_sub(gen_before),
+        1,
+        "Snapshot([A]) must retire B and admit A in a single publish"
+    );
+    assert!(!ring.is_retired(a, t1) && ring.is_retired(b, t1));
+
+    let mut bulk = Ring::new();
+    for id in 1..=4u64 {
+        bulk.remove(WorkerId(id), t0);
+    }
+    assert_eq!(
+        bulk.learn((10..26u64).map(|id| (WorkerId(id), id as u32)), t0),
+        16
+    );
+    let (bulk_before, _) = snap_gen(&bulk.fence);
+    let named = [
+        WorkerId(1),
+        WorkerId(2),
+        WorkerId(3),
+        WorkerId(4),
+        WorkerId(10),
+    ];
+    bulk.retain_only(&named, t1);
+    let (bulk_after, _) = snap_gen(&bulk.fence);
+    assert_eq!(
+        bulk_after.wrapping_sub(bulk_before),
+        1,
+        "bulk prune and admit in retain_only must publish once"
+    );
+    for id in named {
+        assert!(!bulk.is_retired(id, t1), "named {id:?} must be admitted");
+    }
+    for id in 11..26u64 {
+        assert!(
+            bulk.is_retired(WorkerId(id), t1),
+            "pruned {id} must be fenced"
+        );
+    }
+
+    let fence = Arc::new(RetiredFence::default());
+    let scorer = ConsistentHash::new(None).with_fence(Arc::clone(&fence));
+    let profile = Profile {
+        name: "consistent_hashing".into(),
+        filters: vec![Box::new(Healthy)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(scorer),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let engine = Engine::new(
+        vec![profile],
+        vec![Binding {
+            model: "*".into(),
+            plan: Plan::Single,
+            profile: 0,
+            decode_profile: None,
+            shadow: None,
+            decode_shadow: None,
+            sessions: None,
+        }],
+        1,
+        Needs::default(),
+    );
+    let rows = addressed(2);
+    let (wa, wb) = (rows[0].id, rows[1].id);
+    engine.on_membership(&Membership::Removed(wa));
+    let init = decide_pool(&engine, &keyed(7), &rows, view::Engines::default(), 1);
+    assert_eq!(target_ids(&init), [wb]);
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut scratch = Scratch::new();
+            let pool = PoolFacts {
+                pool_size: rows.len() as u32,
+                generation: 1,
+                ..PoolFacts::default()
+            };
+            let req = keyed(7);
+            let cx = Constraints::default();
+            while !done.load(Ordering::Relaxed) {
+                if let Some(live) = fence.live() {
+                    assert!(
+                        !(live.contains(wa) && live.contains(wb)),
+                        "concurrent reader observed both A and B fenced during Snapshot"
+                    );
+                }
+                let decision = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
+                assert!(
+                    decision.pick().is_some(),
+                    "stale [A, B] view must never shed across Snapshot([A]) / Snapshot([B]): {decision:?}"
+                );
+            }
+        });
+        for round in 0..200 {
+            let live_id = if round % 2 == 0 { wa } else { wb };
+            engine.on_membership(&Membership::Snapshot(&[live_id]));
+            let picked = decide_pool(&engine, &keyed(7), &rows, view::Engines::default(), 1);
+            assert_eq!(target_ids(&picked), [live_id]);
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+}
+
+#[test]
+fn ring_learn_uses_time_aware_snapshot_without_cloning_or_republishing_on_partial_expiry() {
+    use crate::stages::retired_workers::tests::snap_gen;
+
+    let t0 = Instant::now();
+    let (early, late) = (WorkerId(10), WorkerId(20));
+    let mut ring = Ring::new();
+    ring.remove(early, t0);
+    ring.remove(late, t0 + RETIRED_WORKER_TTL / 2);
+    let before = snap_gen(&ring.fence);
+    let at = t0 + RETIRED_WORKER_TTL;
+    let learned = ring.learn([(early, key_of(early)), (late, key_of(late))], at);
+    assert_eq!(learned, 1, "expired worker joins while newer stays fenced");
+    assert!(ring.contains(early) && !ring.contains(late));
+    assert_eq!(
+        snap_gen(&ring.fence),
+        before,
+        "Ring::learn must not clone or republish the retirement map on partial expiry"
+    );
+}

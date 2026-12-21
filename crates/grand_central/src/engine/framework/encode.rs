@@ -497,8 +497,8 @@ fn saturation(
     cx: &Constraints<'_>,
     encode: &EncodePool<'_>,
     wanted: &Wanted<'_>,
+    retired: &super::ActiveFences,
 ) -> Option<&'static str> {
-    let retired = profile.active_fences();
     let hard = || profile.hard_filters();
     let taken = || {
         reached(encode, cx.places)
@@ -681,11 +681,14 @@ impl Engine {
                 Plan::Epd { encode } => {
                     let canary = entry.canary.as_ref();
                     let taken = canary.and_then(|canary| canary.encode_of(facts));
-                    Some((taken.unwrap_or(encode), entry.vetoed))
+                    let sides = canary
+                        .filter(|c| taken.is_some() || c.takes(facts))
+                        .map_or_else(|| super::live_sides(&entry.binding), |c| c.sides());
+                    Some((taken.unwrap_or(encode), sides, entry.vetoed))
                 }
                 Plan::Single | Plan::PdPair => None,
             });
-        let Some((index, vetoed)) = epd else {
+        let Some((index, sides, vetoed)) = epd else {
             *room = turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
             return;
         };
@@ -758,9 +761,12 @@ impl Engine {
         let steered;
         let mut key_cx = encode_cx;
         let mut held_off = false;
-        let retired = profile.active_fences();
-        let takes =
-            |at, row: &Candidate, of| !retired.contains(row.id) && wanted.takes(at, row, of);
+        let [ef, pf, df] = super::ActiveFences::of_sides([
+            Some(profile),
+            self.planned(sides[0]),
+            self.planned(sides[1]),
+        ]);
+        let takes = |at, row: &Candidate, of| !ef.contains(row.id) && wanted.takes(at, row, of);
         let open = |cx: &Constraints<'_>, row: &Candidate| {
             let hard = profile.hard_filters();
             hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
@@ -786,9 +792,9 @@ impl Engine {
                 key_cx = &unplaced;
             }
             if !side.encoders.any_open() && !held_off {
-                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted);
+                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted, &ef);
                 let Some(stage) = veto else {
-                    *room = gap(encode_gap(&encode, &wanted, any_member, &retired));
+                    *room = gap(encode_gap(&encode, &wanted, any_member, &ef));
                     return;
                 };
                 if vetoed != AllVetoed::Steer {
@@ -808,7 +814,7 @@ impl Engine {
                     |row| open(&lifted, row),
                 );
                 if !opened {
-                    *room = gap(encode_gap(&encode, &wanted, any_member, &retired));
+                    *room = gap(encode_gap(&encode, &wanted, any_member, &ef));
                     return;
                 }
                 steered = Constraints {
@@ -837,10 +843,14 @@ impl Engine {
             Some(true) => (&[], &[]),
             _ => (pools.decodes, pools.prefills),
         };
-        let decode_classes = side
-            .decode_classes
-            .fill(decodes, pools.decodes.len(), &pools.table);
+        let live_d = |r: &Candidate| !df.contains(r.id);
+        let decode_classes =
+            side.decode_classes
+                .fill(decodes, pools.decodes.len(), &pools.table, live_d);
         for (at, row) in prefills.iter().enumerate() {
+            if pf.contains(row.id) {
+                continue;
+            }
             let listed = pools.table.of(&row.pair_class);
             if listed.iter().any(|&class| decode_classes.holds(class)) {
                 any_pair = true;

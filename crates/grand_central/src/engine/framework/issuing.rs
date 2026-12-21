@@ -17,7 +17,7 @@ use crate::{
         sticky_sessions::SessionVerdict,
         view::WorkerId,
     },
-    stages::lifecycle::Lifecycle,
+    stages::{lifecycle::Lifecycle, retired_workers::MembershipAt},
     tracking::lease::{
         EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
     },
@@ -848,6 +848,7 @@ impl Engine {
         if let Some(admitted) = &self.admitted {
             admitted.membership(change);
         }
+        let _at = MembershipAt::enter();
         for profile in &self.profiles {
             for w in &profile.scorers {
                 w.scorer.on_membership(change);

@@ -18,7 +18,10 @@ use crate::{
         prefix_hash::{prefix_key, HeadRule, Prefix},
         standard_filters,
     },
-    stages::{lifecycle::Lifecycle, retired_workers::RetiredFence},
+    stages::{
+        lifecycle::Lifecycle,
+        retired_workers::{MembershipAt, RetiredFence},
+    },
     tracking::lease::Membership,
     Draw,
 };
@@ -251,7 +254,6 @@ impl Ring {
         members: impl IntoIterator<Item = (WorkerId, u32)>,
         now: Instant,
     ) -> usize {
-        self.fence.expire(now);
         let live = self.fence.snap_at(now);
         let fresh: Vec<(WorkerId, u32)> = members
             .into_iter()
@@ -384,20 +386,19 @@ impl Ring {
     /// is admitted again (one the ring does not hold joins from the next view).
     pub fn retain_only(&mut self, ids: &[WorkerId], now: Instant) {
         self.forget_shown();
-        // A fence a named id holds stood before the pruning, which fences the unnamed ids.
-        let fenced = !self.fence.is_empty();
+        let mut gone = Vec::new();
         if !self.members.is_empty() {
             let keep: FxHashSet<WorkerId> = ids.iter().copied().collect();
-            self.prune(&keep, now);
+            gone = self.prune(&keep);
         }
-        if fenced {
-            for &id in ids {
-                self.admit(id);
-            }
-        }
+        self.fence.edit(!gone.is_empty(), |w| {
+            w.expire(now);
+            gone.iter().for_each(|&id| w.retire(id, now));
+            ids.iter().for_each(|&id| w.admit(id));
+        });
     }
 
-    fn prune(&mut self, keep: &FxHashSet<WorkerId>, now: Instant) {
+    fn prune(&mut self, keep: &FxHashSet<WorkerId>) -> Vec<WorkerId> {
         const LEFT: u32 = u32::MAX;
         let gone: Vec<WorkerId> = self
             .members
@@ -408,7 +409,7 @@ impl Ring {
         match gone.as_slice() {
             [] => {}
             &[one] => {
-                self.remove(one, now);
+                self.drop_member(one);
             }
             _ => {
                 let mut next = 0;
@@ -441,12 +442,10 @@ impl Ring {
                     at += 1;
                     to[at - 1] != LEFT
                 });
-                for &id in &gone {
-                    self.fence.retire(id, now);
-                }
                 self.rebuild_buckets();
             }
         }
+        gone
     }
 
     #[inline(always)]
@@ -861,7 +860,7 @@ fn passed<const BY: u8>(
 
 impl Lifecycle for ConsistentHash {
     fn on_membership(&self, change: &Membership<'_>) {
-        let now = Instant::now();
+        let now = MembershipAt::now();
         let mut ring = self.ring.write();
         match *change {
             Membership::Added(id) => ring.admit(id),
