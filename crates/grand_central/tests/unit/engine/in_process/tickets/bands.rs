@@ -157,7 +157,7 @@ fn a_ticket_that_waits_no_more_gives_its_bands_place_back() {
     let late = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
     full(&tickets, 4);
     let past = now + Duration::from_millis(251);
-    assert!(tickets.waited(late, &spec, past).is_some());
+    assert!(matches!(tickets.waited(late, &spec, past), Waited::Hint(_)));
 
     let turned = held(tickets.admit(&asked(-100, 5), spec.pool(), &spec, now));
     full(&tickets, 6);

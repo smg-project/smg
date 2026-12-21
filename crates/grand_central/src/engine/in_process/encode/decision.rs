@@ -626,6 +626,7 @@ fn decided_booked<'p>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     booking.keep_pair(own, later, answer);
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -702,6 +703,7 @@ fn decided_settling<'p>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     super::super::hold::keep_pair_charged(own, booking, later, answer, word);
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -818,6 +820,7 @@ fn decided_sizing<'p>(
     } else if let Some(booking) = booking {
         booking.keep_pair(own, later, answer);
     }
+    own.wake_owed(own.document);
 }
 
 #[expect(
@@ -911,4 +914,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
         count_sides(own, &said, false);
     }
     issued(own, request, answer, None, now, true);
+    if own.document.admits {
+        own.wake_owed(own.document);
+    }
 }
