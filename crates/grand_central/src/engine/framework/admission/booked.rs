@@ -25,7 +25,7 @@ use super::{
     member_among, reaches,
     worker::one,
     Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    BEFORE_COUNT, RETIRED, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -161,6 +161,10 @@ impl LoadLimits {
     /// The turn is counted before it is judged, so two tickets woken together never take the one
     /// worker with room; a failed turn sets the latch from the counts as they stand, never blind.
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
+        self.book_with(part, pools, None)
+    }
+
+    pub(crate) fn book_with(&self, part: impl Booked, pools: u8, v: Option<&Verified>) -> bool {
         let level = part.level();
         let enforced = self.enforced_queue_pools();
         let on = pools & enforced & (FIRST | DECODES);
@@ -178,8 +182,8 @@ impl LoadLimits {
             #[cfg(test)]
             super::tests::run_the_set_step();
             let unbooking = self.unbooking_closed();
-            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            stands &= !unbooking && i64::from(free) > i64::from(out);
+            let free = self.available_free(pool, level, v);
+            stands &= !unbooking && free > i64::from(out);
         }
         if stands && self.before_count() {
             stands = self.first.take(self.number);
@@ -202,6 +206,11 @@ impl LoadLimits {
 
     #[inline(never)]
     pub(crate) fn candidate(&self, part: impl Booked) -> bool {
+        self.candidate_with(part, None)
+    }
+
+    #[inline(never)]
+    pub(crate) fn candidate_with(&self, part: impl Booked, v: Option<&Verified>) -> bool {
         if self.waiting_for_count() {
             return false;
         }
@@ -215,9 +224,30 @@ impl LoadLimits {
             if self.unbooking_closed() {
                 return false;
             }
-            let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
-            i64::from(free) > i64::from(out)
+            self.available_free(pool, level, v) > i64::from(out)
         })
+    }
+
+    #[inline(always)]
+    fn available_free(&self, pool: usize, level: usize, v: Option<&Verified>) -> i64 {
+        let slot = self.pools[pool].free.get(level);
+        let read = || i64::from(slot.map_or(0, |f| f.load(SeqCst)));
+        let Some(v) = v.filter(|_| pool == 0) else {
+            return read();
+        };
+        let (before, free) = (self.unobservable_in_flight.load(SeqCst), read());
+        let unobs = before.max(self.unobservable_in_flight.load(SeqCst));
+        if unobs == 0 {
+            return free;
+        }
+        let (v_unobs, v_free) = v.0.as_ref().map_or((0, 0), |(s, checked)| {
+            let (w, q) = (s.load.over.load(SeqCst), self.queue_rules);
+            let alive = w & RETIRED == 0;
+            let open = alive && has_room(*checked & q, level) && has_room(w & q, level);
+            (i64::from(alive && s.unobservable), i64::from(open))
+        });
+        let unver = (i64::from(unobs) - v_unobs).max(0);
+        (free - unver).max(v_free).min(free)
     }
 
     /// Ends a turn on the pools of `pools`: the request's placing call
@@ -476,8 +506,25 @@ impl<B: Booked> Booked for Under<B> {
 
 const SHARDS: usize = 16;
 
-/// Reopened member keys per pool (`[first, decode]`) from a quiet pick or unbook.
-pub(crate) type Reopened = [Option<(WorkerId, u16)>; 2];
+/// Pool-0 key and wake flag from a quiet pick (pool 1 has no unobservable members).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reopened {
+    id: WorkerId,
+    rank: u16,
+    has_first: bool,
+    pub(crate) woke: bool,
+}
+
+impl Reopened {
+    #[inline(always)]
+    pub(crate) fn first(self) -> Option<(WorkerId, u16)> {
+        self.has_first.then_some((self.id, self.rank))
+    }
+}
+
+/// Pool-0 member checked by a keyed unobservable refresh; excludes other unobservable members.
+#[derive(Default)]
+pub(crate) struct Verified(pub(super) Option<(Arc<Since>, u64)>);
 
 /// One request whose part stands on the workers that its placing call
 /// picked: the member it stands on in each pool, the pools where it still
@@ -521,15 +568,21 @@ impl Booking {
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         named: (WorkerId, u16),
-    ) -> Option<(WorkerId, u16)> {
-        let member = member_among(senders, load_limits, pool, named)?;
-        let reopened = member
-            .picked::<false>(self.part, self.left_in(pool))
-            .then(|| member.key());
+    ) -> Reopened {
+        let Some(member) = member_among(senders, load_limits, pool, named) else {
+            return Reopened::default();
+        };
+        let woke = member.picked::<false>(self.part, self.left_in(pool));
+        let ((id, rank), has_first) = (member.key(), pool == 0);
         if let Some(on) = self.on.get_mut(pool) {
             *on = Some(Arc::clone(member));
         }
-        reopened
+        Reopened {
+            id,
+            rank,
+            has_first,
+            woke,
+        }
     }
 
     fn take_pools(&mut self, pools: u8) -> (u8, bool) {
@@ -548,16 +601,18 @@ impl Booking {
         let _ = self.ends_with(pools, true);
     }
 
-    fn ends_with(&mut self, pools: u8, owe: bool) -> Reopened {
+    fn ends_with(&mut self, pools: u8, owe: bool) -> bool {
         let (ending, release_first_in_flight) = self.take_pools(pools);
-        let mut reopened = [None; 2];
+        let mut reopened = false;
         for (pool, member) in self.on.iter().enumerate() {
             if ending & (1 << pool) != 0 {
                 if let Some(member) = member {
-                    let release = pool == 0 && release_first_in_flight;
-                    if member.unpicked(self.part, self.left_in(pool), release, owe) {
-                        reopened[pool] = Some(member.key());
-                    }
+                    reopened |= member.unpicked(
+                        self.part,
+                        self.left_in(pool),
+                        pool == 0 && release_first_in_flight,
+                        owe,
+                    );
                 }
             }
         }
@@ -677,14 +732,16 @@ impl Ending {
         let _ = self.unpick_with(true);
     }
 
-    fn unpick_with(self, owe: bool) -> Reopened {
-        let mut reopened = [None; 2];
+    fn unpick_with(self, owe: bool) -> bool {
+        let mut reopened = false;
         for (pool, entry) in self.on.into_iter().enumerate() {
             if let Some((member, left)) = entry {
-                let release = pool == 0 && self.release_first_in_flight;
-                if member.unpicked(self.part, left, release, owe) {
-                    reopened[pool] = Some(member.key());
-                }
+                reopened |= member.unpicked(
+                    self.part,
+                    left,
+                    pool == 0 && self.release_first_in_flight,
+                    owe,
+                );
             }
         }
         reopened
@@ -765,7 +822,7 @@ impl Standing {
     #[inline(always)]
     fn record(&mut self, key: Key, made: impl FnOnce() -> (Booking, Reopened)) -> (bool, Reopened) {
         match self.booked.entry(key) {
-            Entry::Occupied(_) => (false, [None; 2]),
+            Entry::Occupied(_) => (false, Reopened::default()),
             Entry::Vacant(free) => {
                 let (booking, reopened) = made();
                 free.insert(booking);
@@ -929,10 +986,10 @@ impl Admitted {
     /// A request's placing call picked its workers: its `part` goes on
     /// the workers that `picked` names in `pools` of `load_limits`, and
     /// stands there under `key`, so that the words of its request's lease
-    /// end it ([`Self::unbook_quiet`], [`Self::sent_booked`]). The answer is
+    /// end it ([`Bookings::unbook`], [`Self::sent_booked`]). The answer is
     /// whether it is kept (no where the key keeps one already, and nothing
-    /// is put on a worker then) and the member keys whose part reopened
-    /// room without setting shared `owes`: the caller wakes `load_limits`.
+    /// is put on a worker then) and the quiet [`Reopened`] state (pool-0 key
+    /// and wake flag, no shared `owes`): the caller wakes `load_limits`.
     #[inline]
     pub(crate) fn record(
         &self,
@@ -969,13 +1026,13 @@ impl Admitted {
             in_flight: None,
         };
         let senders = self.senders.load();
-        let mut reopened = [None; 2];
+        let mut reopened = Reopened::default();
         if pools & FIRST_POOL != 0 {
-            reopened[0] = booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
+            reopened = booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
         }
         if let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) {
             let decode = (pair.decode_id, pair.decode_dp_rank);
-            reopened[1] = booking.put(&senders, load_limits, 1, decode);
+            reopened.woke |= booking.put(&senders, load_limits, 1, decode).woke;
         }
         (booking, reopened)
     }
@@ -1057,10 +1114,10 @@ impl Admitted {
         self.bookings().unbook(key, pools);
     }
 
-    /// Ends the booking under `key` on `pools` without setting shared `owes`; returns reopened
-    /// member keys for the caller to wake.
-    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> Reopened {
-        self.bookings().unbook_quiet(key, pools)
+    /// Ends the booking under `key` on `pools` for a pick that takes no word, without setting
+    /// shared `owes`; returns whether any pool reopened.
+    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> bool {
+        self.bookings().end_with(key, pools, false, false)
     }
 
     #[cfg(feature = "controller")]
@@ -1091,11 +1148,6 @@ impl Bookings {
         self.end(key, pools, false);
     }
 
-    /// [`Self::unbook`] without setting shared `owes`; returns reopened member keys for the caller.
-    pub(crate) fn unbook_quiet(&self, key: Key, pools: u8) -> Reopened {
-        self.end_with(key, pools, false, false)
-    }
-
     /// [`Self::unbook`], by a word that is the release of the decode alone
     /// where `released`. Behind a decode call such a release may be the
     /// call's own, of a side it issued and could send to nobody: the
@@ -1111,10 +1163,10 @@ impl Bookings {
         let _ = self.end_with(key, pools, released, true);
     }
 
-    fn end_with(&self, key: Key, pools: u8, released: bool, owe: bool) -> Reopened {
+    fn end_with(&self, key: Key, pools: u8, released: bool, owe: bool) -> bool {
         let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
-            return [None; 2];
+            return false;
         };
         let booking = record.get_mut();
         let asked = booking.asked && released;

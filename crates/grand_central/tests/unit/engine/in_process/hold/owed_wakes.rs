@@ -5,7 +5,7 @@ use std::{
     future::Future,
     pin::pin,
     rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -665,6 +665,33 @@ async fn unticketed_sent_requests_booking_end_skips_unrelated_first_fit_workers_
     drop((paid_third, b0, b1, g0, g1, turn_b, turn_b2));
 }
 
+fn queue_on_step(engine: &InProcess, pools: u8) -> Option<Ticket> {
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, pools).expect("admission room");
+    let facts = RequestFacts {
+        model: MODEL,
+        priority: -100,
+        ..RequestFacts::default()
+    };
+    let filed = match step(
+        engine.under(&doc),
+        &room,
+        &facts,
+        pools,
+        None,
+        None,
+        Instant::now(),
+        true,
+    ) {
+        Step::Answer(Decision::Queue(q)) => Some(Ticket {
+            id: q.ticket,
+            max_wait_micros: q.max_wait_micros,
+        }),
+        _ => None,
+    };
+    filed
+}
+
 fn end_first_under_late_mark_step(
     engine: &'static InProcess,
     mut first: Placement<'static>,
@@ -689,32 +716,7 @@ fn end_first_under_late_mark_step(
             );
             mark_ended.set(true);
         },
-        move || {
-            let doc = engine.in_force();
-            let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("admission room");
-            let facts = RequestFacts {
-                model: MODEL,
-                priority: -100,
-                ..RequestFacts::default()
-            };
-            let filed = match step(
-                engine.under(&doc),
-                &room,
-                &facts,
-                FIRST,
-                None,
-                None,
-                Instant::now(),
-                true,
-            ) {
-                Step::Answer(Decision::Queue(q)) => Some(Ticket {
-                    id: q.ticket,
-                    max_wait_micros: q.max_wait_micros,
-                }),
-                _ => None,
-            };
-            filed
-        },
+        move || queue_on_step(engine, FIRST),
     );
     (ended, ticket)
 }
@@ -772,13 +774,21 @@ async fn unticketed_sent_in_flight_booking_end_revalidates_only_reopened_unobser
 
     let w0_reads = Arc::new(AtomicUsize::new(0));
     let w1_reads = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
     let w0_reads_hook = Arc::clone(&w0_reads);
     let w1_reads_hook = Arc::clone(&w1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
     let _load_hook = on_worker_load(move |worker| {
         if worker.url() == w0_url {
             w0_reads_hook.fetch_add(1, Ordering::SeqCst);
+            if engine.tickets.file_locked() {
+                locked_hook.store(true, Ordering::SeqCst);
+            }
         } else if worker.url() == w1_url {
             w1_reads_hook.fetch_add(1, Ordering::SeqCst);
+            if engine.tickets.file_locked() {
+                locked_hook.store(true, Ordering::SeqCst);
+            }
         }
     });
 
@@ -789,10 +799,12 @@ async fn unticketed_sent_in_flight_booking_end_revalidates_only_reopened_unobser
         let scans_hook = Arc::clone(&full_scans);
         let w0_zero = Arc::clone(&w0_reads);
         let w1_zero = Arc::clone(&w1_reads);
+        let locked_zero = Arc::clone(&saw_file_locked);
         at_the_wake_one(move || {
             entered_hook.fetch_add(1, Ordering::SeqCst);
             w0_zero.store(0, Ordering::SeqCst);
             w1_zero.store(0, Ordering::SeqCst);
+            locked_zero.store(false, Ordering::SeqCst);
             scans_hook.store(0, Ordering::SeqCst);
             let scans_inner = Arc::clone(&scans_hook);
             at_the_unobservable_recheck(move |_| {
@@ -816,7 +828,7 @@ async fn unticketed_sent_in_flight_booking_end_revalidates_only_reopened_unobser
     assert_eq!(
         full_scans.load(Ordering::SeqCst),
         0,
-        "unticketed Booking::end must not run a full-room unobservable refresh under the ticket lock"
+        "unticketed Booking::end must not run a full-room unobservable refresh"
     );
     assert_eq!(
         w1_reads.load(Ordering::SeqCst),
@@ -826,6 +838,10 @@ async fn unticketed_sent_in_flight_booking_end_revalidates_only_reopened_unobser
     assert!(
         w0_reads.load(Ordering::SeqCst) > 0,
         "unticketed Booking::end must revalidate the reopened unobservable member by key"
+    );
+    assert!(
+        !saw_file_locked.load(Ordering::SeqCst),
+        "unticketed Booking::end keyed worker reads must run with Tickets::file unlocked"
     );
     let doc = engine.in_force();
     let admitted = doc.spec.engine().admitted().expect("admitted");
@@ -901,6 +917,10 @@ async fn unticketed_sent_in_flight_booking_end_revalidates_only_reopened_unobser
         "paid unticketed Booking::end_turn must revalidate the reopened unobservable member by key"
     );
     assert!(
+        !saw_file_locked.load(Ordering::SeqCst),
+        "paid unticketed Booking::end_turn keyed worker reads must run with Tickets::file unlocked"
+    );
+    assert!(
         !admitted.takes_owed(),
         "paid key-based unobservable revalidation must not set shared Admitted::owes"
     );
@@ -918,6 +938,7 @@ async fn unticketed_sent_in_flight_booking_end_revalidates_only_reopened_unobser
 #[tokio::test]
 async fn unticketed_sent_in_flight_booking_end_blocks_stale_wake_when_reopened_member_refills() {
     let (engine, w0, w1, both, _) = unobservable_in_flight_fixture();
+    let w0_url = w0.url().to_owned();
     let w1_url = w1.url().to_owned();
     let place_on = |worker: &Arc<dyn Worker>| {
         let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
@@ -935,10 +956,15 @@ async fn unticketed_sent_in_flight_booking_end_blocks_stale_wake_when_reopened_m
     w1_s2.sent(Side::Single);
 
     let w1_reads = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
     let w1_reads_hook = Arc::clone(&w1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
     let _load_hook = on_worker_load(move |worker| {
         if worker.url() == w1_url {
             w1_reads_hook.fetch_add(1, Ordering::SeqCst);
+        }
+        if (worker.url() == w0_url || worker.url() == w1_url) && engine.tickets.file_locked() {
+            locked_hook.store(true, Ordering::SeqCst);
         }
     });
 
@@ -953,11 +979,13 @@ async fn unticketed_sent_in_flight_booking_end_blocks_stale_wake_when_reopened_m
     let entered_hook = Arc::clone(&wake_entered);
     let scans_hook = Arc::clone(&full_scans);
     let w1_zero = Arc::clone(&w1_reads);
+    let locked_zero = Arc::clone(&saw_file_locked);
     let g_race_hook = Arc::clone(&g_race);
     let w0_hook = Arc::clone(&w0);
     at_the_wake_one(move || {
         entered_hook.fetch_add(1, Ordering::SeqCst);
         w1_zero.store(0, Ordering::SeqCst);
+        locked_zero.store(false, Ordering::SeqCst);
         scans_hook.store(0, Ordering::SeqCst);
         let scans_inner = Arc::clone(&scans_hook);
         at_the_unobservable_recheck(move |_| {
@@ -980,6 +1008,10 @@ async fn unticketed_sent_in_flight_booking_end_blocks_stale_wake_when_reopened_m
         0,
         "revalidating w0 must not read unrelated unobservable worker w1"
     );
+    assert!(
+        !saw_file_locked.load(Ordering::SeqCst),
+        "key-based unobservable revalidation must release Tickets::file before reading workers"
+    );
 
     let ticket = ticket
         .take()
@@ -988,7 +1020,7 @@ async fn unticketed_sent_in_flight_booking_end_blocks_stale_wake_when_reopened_m
     let mut noop_cx = Context::from_waker(Waker::noop());
     assert!(
         turn.as_mut().poll(&mut noop_cx).is_pending(),
-        "key-based revalidation under ticket lock must observe racing guard on w0 and hold ticket at 2/2"
+        "key-based revalidation off the ticket lock must observe racing guard on w0 and hold ticket at 2/2"
     );
 
     drop(g_race.lock().take());
@@ -1003,4 +1035,302 @@ async fn unticketed_sent_in_flight_booking_end_blocks_stale_wake_when_reopened_m
         ))
         .expect("ticket places once racing guard drops");
     drop((second, third, w1_s1, w1_s2));
+}
+
+#[tokio::test]
+async fn unticketed_sent_in_flight_booking_end_excludes_unverified_unobservable_capacity_against_outstanding_turn(
+) {
+    let (engine, w0, w1, both, _) = unobservable_in_flight_fixture();
+    let w0_url = w0.url().to_owned();
+    let w1_url = w1.url().to_owned();
+    let place_on = |worker: &Arc<dyn Worker>| {
+        let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+        engine
+            .place(&PlaceRequest {
+                admits: Some(&admits),
+                ..request(-100, 0, None, WorkerLists::Single(both.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let mut first = place_on(&w0).expect("w0 first fits");
+    first.sent(Side::Single);
+    let fill_w0 = place_on(&w0).expect("w0 temp fill");
+    let fill_w1_a = place_on(&w1).expect("w1 temp fill a");
+    let fill_w1_b = place_on(&w1).expect("w1 temp fill b");
+    let Err(Unplaced::Held(t1)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(both.lent())))
+    else {
+        panic!("expected t1 to queue while both workers are at limit");
+    };
+    drop((fill_w1_a, fill_w1_b));
+    let mut t1_turn = pin!(engine.turn(t1));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        t1_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "t1 holds the single outstanding turn against w1"
+    );
+    drop(fill_w0);
+
+    let w0_reads = Arc::new(AtomicUsize::new(0));
+    let w1_reads = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
+    let w0_reads_hook = Arc::clone(&w0_reads);
+    let w1_reads_hook = Arc::clone(&w1_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == w0_url {
+            w0_reads_hook.fetch_add(1, Ordering::SeqCst);
+            if engine.tickets.file_locked() {
+                locked_hook.store(true, Ordering::SeqCst);
+            }
+        } else if worker.url() == w1_url {
+            w1_reads_hook.fetch_add(1, Ordering::SeqCst);
+            if engine.tickets.file_locked() {
+                locked_hook.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let g_w0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let g_w0_cross = Arc::clone(&g_w0);
+    let w0_cross = Arc::clone(&w0);
+    let ended = Rc::new(Cell::new(false));
+    let mark_ended = Rc::clone(&ended);
+    let t2_cell = late_mark_with(
+        move || {
+            first.ended(
+                Side::Single,
+                Outcome {
+                    side: Side::Single,
+                    served: worker_id(first.worker.as_ref()),
+                    status: 200,
+                    class: TransportClass::Ok,
+                    ttft_micros: 0,
+                    duration_micros: 0,
+                    tokens_in: 1,
+                    tokens_out: 1,
+                    tokens_cached: 0,
+                },
+            );
+            *g_w0_cross.lock() = Some(Placed::from(w0_cross).guard(None));
+            mark_ended.set(true);
+        },
+        move || queue_on_step(engine, FIRST),
+    );
+
+    let wake_entered = Arc::new(AtomicUsize::new(0));
+    let full_scans = Arc::new(AtomicUsize::new(0));
+    let g_w1: Arc<parking_lot::Mutex<Vec<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let entered_hook = Arc::clone(&wake_entered);
+    let scans_hook = Arc::clone(&full_scans);
+    let w0_zero = Arc::clone(&w0_reads);
+    let w1_zero = Arc::clone(&w1_reads);
+    let locked_zero = Arc::clone(&saw_file_locked);
+    let g_w0_wake = Arc::clone(&g_w0);
+    let g_w1_wake = Arc::clone(&g_w1);
+    let w1_wake = Arc::clone(&w1);
+    at_the_wake_one(move || {
+        entered_hook.fetch_add(1, Ordering::SeqCst);
+        w0_zero.store(0, Ordering::SeqCst);
+        w1_zero.store(0, Ordering::SeqCst);
+        locked_zero.store(false, Ordering::SeqCst);
+        scans_hook.store(0, Ordering::SeqCst);
+        let scans_inner = Arc::clone(&scans_hook);
+        at_the_unobservable_recheck(move |_| {
+            scans_inner.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut guards = g_w1_wake.lock();
+        guards.push(Placed::from(Arc::clone(&w1_wake)).guard(None));
+        guards.push(Placed::from(Arc::clone(&w1_wake)).guard(None));
+        drop(g_w0_wake.lock().take());
+    });
+
+    let second = place_on(&w0).expect("unticketed second on w0 fits");
+    assert!(ended.get(), "first send ended during crossing");
+    assert_eq!(wake_entered.load(Ordering::SeqCst), 1);
+    assert_eq!(full_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(w1_reads.load(Ordering::SeqCst), 0);
+    assert!(w0_reads.load(Ordering::SeqCst) > 0);
+    assert!(!saw_file_locked.load(Ordering::SeqCst));
+
+    let t2 = t2_cell
+        .take()
+        .expect("t2 must queue behind t1's outstanding turn");
+    let mut t2_turn = pin!(engine.turn(t2));
+    assert!(
+        t2_turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "partial refresh of w0 must not grant a second FIFO turn for one available worker while t1 is outstanding"
+    );
+
+    engine.sweep(Instant::now());
+    assert!(
+        t2_turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "off-path sweep debits full w1 and keeps t2 pending while only w0 is free"
+    );
+
+    drop(g_w1.lock().pop());
+    engine.sweep(Instant::now());
+    assert_eq!(
+        t2_turn.as_mut().poll(&mut noop_cx),
+        Poll::Ready(Turn::Now),
+        "t2 wakes once a second worker genuinely opens"
+    );
+    let p1 = engine
+        .place(&request(
+            -100,
+            0,
+            Some(t1),
+            WorkerLists::Single(both.lent()),
+        ))
+        .expect("t1 places");
+    let p2 = engine
+        .place(&request(
+            -100,
+            0,
+            Some(t2),
+            WorkerLists::Single(both.lent()),
+        ))
+        .expect("t2 places");
+    drop((second, p1, p2, g_w1));
+}
+
+#[tokio::test]
+async fn unticketed_pair_decode_only_reopen_revalidates_paired_unobservable_prefill() {
+    let limits = json!({
+        "prefill": [{ "limit": 3, "metrics": [{ "name": "sent.in_flight" }] }],
+        "decode": [
+            { "limit": 2, "metrics": [{ "name": "sent.requests" }] },
+            { "limit": 1000, "metrics": [{ "name": "sent.tokens" }] },
+        ],
+    });
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut spec = holding(presets, 1, limits, 8);
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let p0 = smg_worker::test_support::without_runtime_state(
+        side("prefill", WorkerType::Prefill, 1)[0].clone(),
+    );
+    let d0 = side("decode", WorkerType::Decode, 1)[0].clone();
+    let p0_url = p0.url().to_owned();
+    let sides: &'static Sides = Box::leak(Box::new(Sides {
+        published: [
+            PublishedList::new(Arc::from([Arc::clone(&p0)])),
+            PublishedList::new(Arc::from([Arc::clone(&d0)])),
+        ],
+        classes: PartnerClasses::number(1, [&[0_u32][..], &[0][..]]),
+    }));
+
+    let mut first = engine
+        .place(&sides.request(true))
+        .expect("first pair fits")
+        .kept();
+    first.sent(Side::Decode);
+    let first_slot = Rc::new(RefCell::new(Some(first)));
+    let first_end = Rc::clone(&first_slot);
+
+    let p0_reads = Arc::new(AtomicUsize::new(0));
+    let saw_file_locked = Arc::new(AtomicBool::new(false));
+    let p0_reads_hook = Arc::clone(&p0_reads);
+    let locked_hook = Arc::clone(&saw_file_locked);
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == p0_url {
+            p0_reads_hook.fetch_add(1, Ordering::SeqCst);
+            if engine.tickets.file_locked() {
+                locked_hook.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let ended = Rc::new(Cell::new(false));
+    let mark_ended = Rc::clone(&ended);
+    let d0_served = worker_id(d0.as_ref());
+    let ticket = late_mark_with(
+        move || {
+            if let Some(first) = first_end.borrow_mut().as_mut() {
+                first.ended(
+                    Side::Decode,
+                    Outcome {
+                        side: Side::Decode,
+                        served: d0_served,
+                        status: 200,
+                        class: TransportClass::Ok,
+                        ttft_micros: 0,
+                        duration_micros: 0,
+                        tokens_in: 1,
+                        tokens_out: 1,
+                        tokens_cached: 0,
+                    },
+                );
+            }
+            mark_ended.set(true);
+        },
+        move || queue_on_step(engine, FIRST | DECODES),
+    );
+
+    let wake_entered = Arc::new(AtomicUsize::new(0));
+    let full_scans = Arc::new(AtomicUsize::new(0));
+    let g_p0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let entered_hook = Arc::clone(&wake_entered);
+    let scans_hook = Arc::clone(&full_scans);
+    let p0_zero = Arc::clone(&p0_reads);
+    let locked_zero = Arc::clone(&saw_file_locked);
+    let g_p0_hook = Arc::clone(&g_p0);
+    let p0_hook = Arc::clone(&p0);
+    at_the_wake_one(move || {
+        entered_hook.fetch_add(1, Ordering::SeqCst);
+        p0_zero.store(0, Ordering::SeqCst);
+        locked_zero.store(false, Ordering::SeqCst);
+        scans_hook.store(0, Ordering::SeqCst);
+        let scans_inner = Arc::clone(&scans_hook);
+        at_the_unobservable_recheck(move |_| {
+            scans_inner.fetch_add(1, Ordering::SeqCst);
+        });
+        *g_p0_hook.lock() = Some(Placed::from(p0_hook).guard(None));
+    });
+
+    let second = engine
+        .place(&sides.request(true))
+        .expect("second pair fits");
+    assert!(ended.get(), "first decode send ended during crossing");
+    assert_eq!(wake_entered.load(Ordering::SeqCst), 1);
+    assert_eq!(full_scans.load(Ordering::SeqCst), 0);
+
+    let ticket = ticket
+        .take()
+        .expect("pair ticket must queue while decode late mark stands");
+    let mut turn = pin!(engine.turn(ticket));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(
+        turn.as_mut().poll(&mut noop_cx).is_pending(),
+        "decode-only reopen must observe classic guard filling sole prefill and hold pair ticket at 3/3"
+    );
+    assert!(
+        p0_reads.load(Ordering::SeqCst) > 0,
+        "decode-only reopen must revalidate the paired prefill even when prefill stayed below limit"
+    );
+    assert!(
+        !saw_file_locked.load(Ordering::SeqCst),
+        "paired prefill revalidation must run with Tickets::file unlocked"
+    );
+
+    drop(g_p0.lock().take());
+    engine.sweep(Instant::now());
+    assert_eq!(turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
+    let third = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket),
+            ..sides.request(true)
+        })
+        .expect("pair ticket places once prefill guard drops");
+    drop((first_slot, second, third));
 }

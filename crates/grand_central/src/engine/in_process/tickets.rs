@@ -39,7 +39,7 @@ use crate::{
     engine::{
         framework::{
             admission::{
-                booked::{Measure, Reopened},
+                booked::{Measure, Reopened, Under, Verified},
                 put_out::{Carried, PutOut},
                 BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
             },
@@ -216,6 +216,7 @@ impl<P: Deref<Target: Room>> Room for P {
 struct Handed<'r> {
     room: &'r LoadLimits,
     left: Cell<bool>,
+    verified: Option<&'r Verified>,
 }
 
 impl Room for Handed<'_> {
@@ -224,6 +225,14 @@ impl Room for Handed<'_> {
     }
 
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        if let Some(v) = self.verified {
+            let (level, sized) = band.map_or((0, false), |b| {
+                (self.entries().level_of(b), self.entries().sizes(b))
+            });
+            let u = Under { part, level };
+            return (!sized || (self.room.candidate_with(u, Some(v)) && self.room.fits(u, pools)))
+                && self.room.book_with(u, pools, Some(v));
+        }
         let booked = self.left.get() && Room::book(self.room, part, pools, band);
         if booked {
             self.left.set(false);
@@ -232,6 +241,12 @@ impl Room for Handed<'_> {
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+        if let Some(v) = self.verified {
+            let level = self.entries().level_of(band);
+            let u = Under { part, level };
+            return self.room.candidate_with(u, Some(v))
+                && (!self.entries().sizes(band) || self.room.fits(u, pools));
+        }
         self.left.get() && Room::candidate(self.room, part, pools, band)
     }
 
@@ -240,6 +255,12 @@ impl Room for Handed<'_> {
     }
 
     fn measure(&self, band: i32) -> Measure {
+        if let Some(v) = self.verified {
+            let (part, level) = (Part::default(), self.entries().level_of(band));
+            if !self.room.candidate_with(Under { part, level }, Some(v)) {
+                return Measure::FULL;
+            }
+        }
         Room::measure(self.room, band)
     }
 
@@ -317,7 +338,9 @@ pub(crate) trait Rooms {
     }
     fn refresh_unobservable(&self, _room: &Self::Room<'_>) {}
     fn refresh_unobservable_limits(&self, _room: &LoadLimits) {}
-    fn refresh_unobservable_members(&self, _room: &LoadLimits, _members: &Reopened) {}
+    fn refresh_unobservable_member(&self, _room: &LoadLimits, _m: Reopened) -> Verified {
+        Verified::default()
+    }
 
     fn number(&self) -> u64;
 
@@ -2061,6 +2084,7 @@ impl File {
             let handed = Handed {
                 room: owing,
                 left: Cell::new(true),
+                verified: None,
             };
             wake(&handed, owing.hold().entries.ages());
             if handed.left.get() {
@@ -2712,6 +2736,7 @@ impl Tickets {
         let handed = Handed {
             room,
             left: Cell::new(true),
+            verified: None,
         };
         let ages = room.hold().entries.ages();
         file.wake(room.name(), model, &handed, ages, rooms.number(), now);
@@ -3365,11 +3390,12 @@ impl Tickets {
     }
 
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
-    /// When `members` is `Some`, revalidates only those reopened keys instead of scanning the room.
+    /// When `members` is `Some`, revalidates only its pool-0 key and excludes other unobservable
+    /// members' cached capacity so ambiguous grants defer to an off-path refresh.
     pub(crate) fn wake_one(
         &self,
         (room, model): (&Arc<LoadLimits>, &str),
-        members: Option<&Reopened>,
+        members: Option<Reopened>,
         rooms: &impl Rooms,
         at: Instant,
     ) {
@@ -3386,9 +3412,10 @@ impl Tickets {
             }
             let admission = room.name();
             let mut has_waiting = file.order_has_waiting(admission, model);
+            let mut verified = Verified::default();
             if has_waiting && room.needs_unobservable_recheck() {
                 file.unlocked(|| match members {
-                    Some(members) => rooms.refresh_unobservable_members(room, members),
+                    Some(m) => verified = rooms.refresh_unobservable_member(room, m),
                     None => rooms.refresh_unobservable_limits(room),
                 });
                 if under != file.under || !room.has_waiters() {
@@ -3401,7 +3428,16 @@ impl Tickets {
                 return;
             }
             let ages = room.entries().ages();
-            file.wake(admission, model, &**room, ages, under, at);
+            if members.is_some() && room.needs_unobservable_recheck() {
+                let handed = Handed {
+                    room,
+                    left: Cell::new(true),
+                    verified: Some(&verified),
+                };
+                file.wake(admission, model, &handed, ages, under, at);
+            } else {
+                file.wake(admission, model, &**room, ages, under, at);
+            }
             file.deferred_for(admission, model, &**room, under, at)
                 .map(|id| DeferredSeek(id, under, Arc::clone(room)))
         };
@@ -3604,10 +3640,11 @@ impl Rooms for InForce {
         }
     }
 
-    fn refresh_unobservable_members(&self, room: &LoadLimits, members: &Reopened) {
-        if let Some(admitted) = self.spec.engine().admitted() {
-            admitted.recheck_unobservable_members(room, members);
-        }
+    fn refresh_unobservable_member(&self, room: &LoadLimits, m: Reopened) -> Verified {
+        let Some(admitted) = self.spec.engine().admitted() else {
+            return Verified::default();
+        };
+        admitted.recheck_unobservable_member(room, m)
     }
 
     fn number(&self) -> u64 {

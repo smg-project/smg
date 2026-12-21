@@ -2699,24 +2699,34 @@ impl Admitted {
         reopened
     }
 
-    /// Revalidates only `members`'s unobservable `sent.in_flight` entries by key under `kept`.
-    pub(crate) fn recheck_unobservable_members(
+    /// Revalidates only `reopened`'s pool-0 key under `kept`, returning the checked member so
+    /// partial-refresh wakes exclude every other unobservable member.
+    pub(crate) fn recheck_unobservable_member(
         &self,
         load_limits: &LoadLimits,
-        members: &booked::Reopened,
-    ) {
-        if load_limits.unobservable_in_flight.load(Acquire) == 0 {
-            return;
-        }
-        let kept = self.kept.lock();
-        let Some(room) = kept.unobservable.get(&load_limits.number()) else {
-            return;
+        reopened: booked::Reopened,
+    ) -> booked::Verified {
+        let Some(key) = reopened
+            .first()
+            .filter(|_| load_limits.unobservable_in_flight.load(Acquire) != 0)
+        else {
+            return booked::Verified::default();
         };
-        for (pool, key) in members.iter().enumerate() {
-            if let Some(since) = key.and_then(|k| room.get(&k)).filter(|s| s.pool == pool) {
-                let _ = since.recheck_unobservable(false);
-            }
-        }
+        let kept = self.kept.lock();
+        let room = kept.unobservable.get(&load_limits.number());
+        let since = if let Some(since) = room.and_then(|r| r.get(&key)) {
+            let _ = since.recheck_unobservable(false);
+            Arc::clone(since)
+        } else if let Some(m) = kept.workers.get(&key).and_then(|h| {
+            h.of.iter()
+                .find(|m| m.pool == 0 && std::ptr::eq(&*m.load_limits, load_limits))
+        }) {
+            Arc::clone(&m.since)
+        } else {
+            return booked::Verified::default();
+        };
+        let checked = since.load.over.load(SeqCst);
+        booked::Verified(Some((since, checked)))
     }
 
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {

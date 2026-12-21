@@ -1060,7 +1060,7 @@ impl InProcess {
         document: &InForce,
         room: &Arc<LoadLimits>,
         model: &str,
-        members: Option<&Reopened>,
+        members: Option<Reopened>,
     ) {
         let now = tokio::time::Instant::now().into_std();
         let wake = || self.tickets.wake_one((room, model), members, document, now);

@@ -563,15 +563,9 @@ impl Since {
         i64::from(left.map_or(0, |held| self.load_limits.left(part.tokens, held)))
     }
 
-    pub(super) fn unpicked(
-        &self,
-        part: Part,
-        left: i64,
-        release_in_flight: bool,
-        owe: bool,
-    ) -> bool {
+    pub(super) fn unpicked(&self, part: Part, left: i64, release: bool, owe: bool) -> bool {
         self.load.on.less(one(part, left));
-        if release_in_flight && self.load.live_worker.is_some() {
+        if release && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
         }
         self.stabilize(true, owe)
@@ -746,12 +740,7 @@ impl Since {
         resized
     }
 
-    fn rejudged_step(
-        &self,
-        notify_resized: bool,
-        owe: bool,
-        pending: &mut PendingFree<'_>,
-    ) -> RecheckStep {
+    fn rejudged_step(&self, notify: bool, owe: bool, pending: &mut PendingFree<'_>) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
         let mut was = self.load.over.load(SeqCst);
@@ -808,7 +797,7 @@ impl Since {
                     }
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
-                let resized = notify_resized && load_limits.resized(self.pool, owe) && !owe;
+                let resized = notify && load_limits.resized(self.pool, owe) && !owe;
                 return RecheckStep {
                     cleared: 0,
                     added: 0,
