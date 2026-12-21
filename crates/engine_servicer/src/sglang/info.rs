@@ -213,11 +213,11 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
 
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsResponse, Status> {
     let client = state.shared.loads_engine()?;
-    let ranks = state.shared.rank_count(state.model.data_parallel_size);
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        ranks,
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures),
         |dp_rank, max_total_num_tokens| unreported_entry(state, dp_rank, max_total_num_tokens),
@@ -242,16 +242,17 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
     })
 }
 
-/// `None` names the answer's first entry, rank 0; a rank past the connected ones has no entry.
+/// `None` names the answer's first entry, its lowest managed rank; an unmanaged rank has none.
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
 ) -> Option<(sg::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
+    let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
         |index| client.rank_load(index),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
-        state.shared.rank_count(state.model.data_parallel_size),
+        &ranks,
         dp_rank,
         |load, figures| reported_entry(state, load, figures),
         |rank, max_total_num_tokens| unreported_entry(state, rank, max_total_num_tokens),
