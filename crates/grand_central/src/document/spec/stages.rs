@@ -933,7 +933,7 @@ const HAS_CAPACITY: &str = "has-capacity";
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct HasCapacityParams {
-    /// Return HTTP 503 when the load limits of their role close every
+    /// Refuse with `refusal.status` (default 503) when role load limits close every
     /// worker the profile may take. Left out, the binding's other profiles
     /// and its overload block decide. False, the profile's own scorers and
     /// picker choose among them, and no other profile of the binding may

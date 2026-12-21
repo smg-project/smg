@@ -1050,3 +1050,59 @@ async fn has_capacity_refusal_sets_custom_status_and_headers_on_single_and_pair(
     assert_eq!(resp.headers()["x-side"], "decode");
     assert!(hint(&resp).is_some());
 }
+
+#[tokio::test]
+async fn pd_token_count_applies_has_capacity_refusal_status_and_headers() {
+    let app = create_test_app_context();
+    let worker =
+        worker_with_model_aliases("http://127.0.0.1:9714", MODEL, &[], WorkerType::Prefill);
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("registered");
+    assert!(app.worker_registry.set_worker_overloaded(&worker, true));
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "prefill_custom": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-busy": "prefill" } }
+                    }
+                }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "match": { "model": MODEL }, "profile": "prefill_custom" }]
+    }))
+    .expect("spec parses");
+    let config = RouterConfig::default();
+    let stages = config.stage_table(None);
+    let applied = config
+        .hosted_policy(&spec, &stages)
+        .expect("gateway validates");
+    engine_on(&app.policy_registry, applied);
+    let pair = PDRouter::new(&app).await.expect("the pair router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body = serde_json::from_value(serde_json::json!({
+        "model": MODEL, "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("a token count");
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let response = pair
+        .route_messages_count_tokens(None, &tenant, body, MODEL)
+        .await;
+    assert_eq!(response.status(), StatusCode::from_u16(529).unwrap());
+    assert_eq!(response.headers()["x-busy"], "prefill");
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "no_prefill_servers"
+    );
+    assert!(hint(&response).is_none());
+    let series = r#"smg_worker_overload_shed_total{stage="selection"} "#;
+    let page = recorder.handle().render();
+    let count = page.lines().find_map(|line| line.strip_prefix(series));
+    assert_eq!(count.unwrap_or("0"), "0");
+}

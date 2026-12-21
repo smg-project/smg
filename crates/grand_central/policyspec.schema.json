@@ -642,7 +642,7 @@
       "type": "object",
       "properties": {
         "refuse_when_all_overloaded": {
-          "description": "Return HTTP 503 when the load limits of their role close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
+          "description": "Refuse with `refusal.status` (default 503) when role load limits close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
           "type": "boolean"
         },
         "refusal": {
@@ -653,7 +653,7 @@
       "additionalProperties": false
     },
     "RefusalSpec": {
-      "description": "The `refusal` block of a rate limit or of a scheduler: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
+      "description": "The `refusal` block of a rate limit, scheduler, or `has-capacity`: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
       "type": "object",
       "properties": {
         "status": {

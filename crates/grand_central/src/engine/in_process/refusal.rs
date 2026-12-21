@@ -4,16 +4,13 @@ use std::{cell::Cell, sync::Arc};
 
 use http::{HeaderName, HeaderValue, StatusCode};
 
-use super::{loaded::Loaded, request::PlaceRequest, unplaced::Unplaced};
+use super::{loaded::Loaded, request::PlaceRequest};
 use crate::{
     document::spec::{
-        Admission, AdmissionMode, AdmissionRateLimit, FilterSpec, PolicySpec, RefusalSpec,
+        Admission, AdmissionMode, AdmissionRateLimit, FilterSpec, PolicySpec, ProfileSpec,
+        RefusalSpec,
     },
-    engine::{
-        decision::{LimitAmount, ShedReason, Trace},
-        framework::limits::AMOUNTS,
-        view::RequestFacts,
-    },
+    engine::{decision::LimitAmount, framework::limits::AMOUNTS, view::RequestFacts},
 };
 
 /// Shared HTTP status and headers for a rate limit or scheduler refusal.
@@ -85,9 +82,15 @@ pub(crate) struct Refusals {
     by_profile: Box<[RefusalBlock]>,
     limit: RefusalBlock,
     scheduler: RefusalBlock,
-    overload: RefusalBlock,
     /// Without custom blocks, skip binding resolution by facts and scheduler name searches.
     written: bool,
+}
+
+fn default_overload() -> RefusalBlock {
+    static DEFAULT: std::sync::OnceLock<RefusalBlock> = std::sync::OnceLock::new();
+    DEFAULT
+        .get_or_init(|| RefusalBlock::of(&RefusalSpec::default(), RefusalSpec::OVERLOAD_STATUS))
+        .clone()
 }
 
 impl Default for Refusals {
@@ -99,7 +102,6 @@ impl Default for Refusals {
             by_profile: Box::default(),
             limit: RefusalBlock::of(&unwritten, RefusalSpec::RATE_LIMIT_STATUS),
             scheduler: RefusalBlock::of(&unwritten, RefusalSpec::SCHEDULER_STATUS),
-            overload: RefusalBlock::of(&unwritten, RefusalSpec::OVERLOAD_STATUS),
             written: false,
         }
     }
@@ -109,10 +111,7 @@ impl Refusals {
     pub(crate) fn of(spec: &PolicySpec) -> Self {
         let unwritten = RefusalSpec::default();
         let Self {
-            limit,
-            scheduler,
-            overload,
-            ..
+            limit, scheduler, ..
         } = Self::default();
         let written = Cell::new(false);
         let prepared = |stated: &RefusalSpec, unstated, shared: &RefusalBlock| {
@@ -151,24 +150,22 @@ impl Refusals {
         });
         let by_binding = by_binding.collect();
         let by_name = made.into_iter().map(|(name, blocks)| (name.into(), blocks));
-        let profiles: Vec<_> = spec
-            .profiles
-            .values()
-            .map(|p| {
-                p.filter
-                    .iter()
-                    .find_map(|e| match e {
-                        FilterSpec::Params(s) => s.overload_refusal().filter(|r| **r != unwritten),
-                        _ => None,
-                    })
-                    .map_or_else(
-                        || overload.clone(),
-                        |s| RefusalBlock::of(s, RefusalSpec::OVERLOAD_STATUS),
-                    )
+        fn overload_of(p: &ProfileSpec) -> Option<&RefusalSpec> {
+            p.filter.iter().find_map(|e| match e {
+                FilterSpec::Params(s) => s
+                    .overload_refusal()
+                    .filter(|r| r.status.is_some() || !r.headers.is_empty()),
+                _ => None,
             })
-            .collect();
-        let by_profile = if profiles.iter().any(|b| b != &overload) {
-            profiles.into()
+        }
+        let values = spec.profiles.values();
+        let by_profile = if values.clone().any(|p| overload_of(p).is_some()) {
+            let def = default_overload();
+            let block = |p| match overload_of(p) {
+                Some(s) => RefusalBlock::of(s, RefusalSpec::OVERLOAD_STATUS),
+                None => def.clone(),
+            };
+            values.map(block).collect()
         } else {
             Box::default()
         };
@@ -178,16 +175,13 @@ impl Refusals {
             by_profile,
             limit,
             scheduler,
-            overload,
             written: written.get(),
         }
     }
 
     fn of_profile(&self, profile: u16) -> RefusalBlock {
-        self.by_profile
-            .get(usize::from(profile))
-            .cloned()
-            .unwrap_or_else(|| self.overload.clone())
+        let block = self.by_profile.get(usize::from(profile));
+        block.cloned().unwrap_or_else(default_overload)
     }
 
     fn at(&self, binding: Option<u32>) -> Option<&OfAdmission> {
@@ -290,33 +284,31 @@ fn written_in(
 }
 
 thread_local! {
-    static SHED_PROFILE: Cell<u16> = const { Cell::new(Trace::NO_PROFILE) };
+    /// Read only after a local `Saturated` shed from `placed_under`, before any other call on this thread.
+    static SHED_BLOCK: Cell<Option<RefusalBlock>> = const { Cell::new(None) };
 }
 
 #[cold]
-pub(super) fn note_overload_profile(profile: u16) {
-    SHED_PROFILE.set(profile);
+pub(super) fn note_overload_block(own: Loaded<'_, '_>, profile: u16) {
+    SHED_BLOCK.set(Some(own.document.spec.refusals().of_profile(profile)));
 }
 
-#[inline(always)]
-pub(super) fn told_overload(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, unplaced: &Unplaced) {
-    if let (
-        Some(kept),
-        Unplaced::Shed {
-            reason: ShedReason::Saturated,
-            ..
-        },
-    ) = (request.refusal_block_kept, unplaced)
-    {
-        if unplaced.refusal().is_none() {
-            overload_written_in(own, kept);
-        }
+#[cold]
+pub(super) fn restore_overload_block(block: Option<RefusalBlock>) {
+    if block.is_some() {
+        SHED_BLOCK.set(block);
     }
 }
 
 #[cold]
+pub(super) fn take_overload_block() -> Option<RefusalBlock> {
+    SHED_BLOCK.take()
+}
+
+#[cold]
 #[inline(never)]
-fn overload_written_in(own: Loaded<'_, '_>, kept: &Cell<Option<RefusalBlock>>) {
-    let profile = SHED_PROFILE.replace(Trace::NO_PROFILE);
-    kept.set(Some(own.document.spec.refusals().of_profile(profile)));
+pub(super) fn told_overload(kept: Option<&Cell<Option<RefusalBlock>>>) {
+    if let (Some(kept), Some(block)) = (kept, SHED_BLOCK.take()) {
+        kept.set(Some(block));
+    }
 }

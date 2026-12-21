@@ -906,9 +906,11 @@ where
                         ..
                     },
                 ) if RULE && call.admitted.is_none() => {
+                    let block = super::super::refusal::take_overload_block();
                     hold_to_rule(request, list, None, &mut call.admitted)?;
                     let held = call.admitted.as_deref().map_or(0, <[u32]>::len);
                     if held == list.map_or(0, |list| list.workers.len()) {
+                        super::super::refusal::restore_overload_block(block);
                         return Err(shed);
                     }
                     call.again(|call| ask::<RULE, false>(engine, request, list, call))

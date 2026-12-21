@@ -118,12 +118,15 @@ pub(super) fn written_at(admission: &Admission, at: &At) -> Option<String> {
 
 fn capacity_refusals(profile: &ProfileSpec) -> impl Iterator<Item = (usize, &RefusalSpec)> {
     let unwritten = RefusalSpec::default();
-    profile.filter.iter().enumerate().filter_map(move |(i, f)| {
+    let listed = profile.filter.iter().enumerate();
+    listed.filter_map(move |(i, f)| {
         let FilterSpec::Params(stage) = f else {
             return None;
         };
-        let r = stage.overload_refusal()?;
-        (*r != unwritten).then_some((i, r))
+        stage
+            .overload_refusal()
+            .filter(|r| **r != unwritten)
+            .map(|r| (i, r))
     })
 }
 
@@ -145,7 +148,7 @@ pub(super) fn check_capacity_refusals(profile: &ProfileSpec, at: &At) -> Result<
     Ok(())
 }
 
-pub(super) fn capacity_written_at(profile: &ProfileSpec, at: &At) -> Option<String> {
-    let (index, _) = capacity_refusals(profile).next()?;
-    Some(format!("{}.filter[{index}].has-capacity.refusal", at.0))
+pub(super) fn capacity_written_at(profile: &ProfileSpec, name: &str) -> Option<String> {
+    let (i, _) = capacity_refusals(profile).next()?;
+    Some(format!("profiles.{name}.filter[{i}].has-capacity.refusal"))
 }

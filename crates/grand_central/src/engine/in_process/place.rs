@@ -392,13 +392,17 @@ pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
     }
 }
 
-pub(super) fn picked_local(decision: &Decision) -> Result<&Pick, Unplaced> {
-    if let Decision::Shed(shed) = decision {
-        if shed.reason == ShedReason::Saturated {
-            super::refusal::note_overload_profile(shed.trace.profile);
+pub(super) fn picked_local<'d>(
+    own: Loaded<'_, '_>,
+    decision: &'d Decision,
+) -> Result<&'d Pick, Unplaced> {
+    let answer = picked(decision);
+    if let (Decision::Shed(shed), Err(unplaced)) = (decision, answer) {
+        if shed.reason == ShedReason::Saturated && unplaced.refusal().is_none() {
+            super::refusal::note_overload_block(own, shed.trace.profile);
         }
     }
-    picked(decision)
+    answer
 }
 
 fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
@@ -408,7 +412,7 @@ fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
             id: queue.ticket,
             max_wait_micros: queue.max_wait_micros,
         })),
-        Decision::Shed(_) => picked_local(decision),
+        Decision::Shed(_) => picked(decision),
     }
 }
 
@@ -460,7 +464,10 @@ pub(super) fn walk_naming_side<'a>(
     states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    let pick = picked_own(&decided.decision)?;
+    let pick = match &decided.decision {
+        Decision::Shed(_) => picked_local(engine, &decided.decision)?,
+        other => picked_own(other)?,
+    };
     let mut failed = [[None; 2]; MAX_TARGETS];
     let mut ask = || {
         for (index, target) in pick.targets.iter().enumerate() {
@@ -765,6 +772,7 @@ impl InProcess {
                 engine: self,
                 reason,
                 name: emptied_by,
+                kept: request.refusal_block_kept,
             })
         } else {
             None
@@ -790,12 +798,7 @@ impl InProcess {
             return Err(declined(ENCODE_ITEMS));
         }
         let document = self.in_force();
-        let own = self.under(&document).for_request(request);
-        let placed = placed_under(own, request);
-        if let Err(ref unplaced) = placed {
-            super::refusal::told_overload(own, request, unplaced);
-        }
-        placed
+        placed_under(self.under(&document).for_request(request), request)
     }
 
     /// Dropped before it ends (even before its first poll), the wait gives the ticket up.

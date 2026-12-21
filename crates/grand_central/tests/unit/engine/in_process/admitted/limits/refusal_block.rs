@@ -339,3 +339,175 @@ fn an_overloaded_pool_reads_the_has_capacity_refusal_block_by_profile() {
         (502, vec![("x-side", "decode")])
     );
 }
+
+#[test]
+fn nested_placement_preserves_the_outer_overload_refusal_block() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "outer_single": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-owner": "outer-single" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "inner_single": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 502, "headers": { "x-owner": "inner-single" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "plain": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            },
+            "prefill_p": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 529, "headers": { "x-side": "prefill" } }
+                    }
+                }],
+                "pick": "round-robin"
+            },
+            "decode_d": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": { "status": 504, "headers": { "x-side": "decode" } }
+                    }
+                }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "outer" }, "profile": "outer_single" },
+            { "match": { "model": "inner" }, "profile": "inner_single" },
+            { "match": { "model": "plain" }, "profile": "plain", "override": "allowed" },
+            { "match": { "model": "pair" }, "plan": "pd-pair", "profile": { "prefill": "prefill_p", "decode": "decode_d" } }
+        ]
+    }))
+    .expect("spec parses");
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .naming_profiles()
+        .answering_refusal_blocks();
+    let engine = hosted_as(AppliedSpec::validate_in(&spec, &catalog, &[]).expect("valid"));
+    let singles = pool(2);
+    for worker in singles.iter() {
+        worker.set_overloaded(true);
+    }
+    let single_list = PublishedList::new(Arc::clone(&singles));
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let decodes = side("decode", WorkerType::Decode, 1);
+    prefills[0].set_overloaded(true);
+    let pair_lists = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(1, [&[0_u32][..], &[0][..]]);
+    let pair = PairLists {
+        prefill: pair_lists[0].lent(),
+        decode: pair_lists[1].lent(),
+        classes: &classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+
+    for lend_inner in [true, false] {
+        let pair_kept = Cell::new(None);
+        let pair_rule = |_: &dyn Worker| {
+            let inner_kept = Cell::new(None);
+            let nested = PlaceRequest {
+                model: "inner",
+                refusal_block_kept: lend_inner.then_some(&inner_kept),
+                ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+            };
+            assert!(engine.place(&nested).is_err());
+            if lend_inner {
+                let b = nested.refusal_block().expect("inner block");
+                assert_eq!(
+                    (status(&b), headers(&b)),
+                    (502, vec![("x-owner", "inner-single")])
+                );
+            }
+            false
+        };
+        let outer_pair = PlaceRequest {
+            model: "pair",
+            admits: Some(&pair_rule),
+            refusal_block_kept: Some(&pair_kept),
+            ..asked(None, 0, WorkerLists::Pair(pair))
+        };
+        assert!(engine.place(&outer_pair).is_err());
+        let block = outer_pair.refusal_block().expect("outer pair block");
+        assert_eq!(
+            (status(&block), headers(&block)),
+            (529, vec![("x-side", "prefill")]),
+            "pair lend_inner={lend_inner}"
+        );
+
+        let single_kept = Cell::new(None);
+        let single_rule = |_: &dyn Worker| {
+            let inner_kept = Cell::new(None);
+            let nested = PlaceRequest {
+                model: "inner",
+                refusal_block_kept: lend_inner.then_some(&inner_kept),
+                ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+            };
+            assert!(engine.place(&nested).is_err());
+            true
+        };
+        let outer_single = PlaceRequest {
+            model: "outer",
+            admits: Some(&single_rule),
+            refusal_block_kept: Some(&single_kept),
+            ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+        };
+        assert!(engine.place(&outer_single).is_err());
+        let block = outer_single.refusal_block().expect("outer single block");
+        assert_eq!(
+            (status(&block), headers(&block)),
+            (529, vec![("x-owner", "outer-single")]),
+            "single lend_inner={lend_inner}"
+        );
+
+        let override_kept = Cell::new(None);
+        let override_rule = |_: &dyn Worker| {
+            let inner_kept = Cell::new(None);
+            let nested = PlaceRequest {
+                model: "plain",
+                refusal_block_kept: lend_inner.then_some(&inner_kept),
+                ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+            };
+            assert!(engine.place_overriding(&nested, b"inner_single").is_err());
+            true
+        };
+        let outer_override = PlaceRequest {
+            model: "plain",
+            admits: Some(&override_rule),
+            refusal_block_kept: Some(&override_kept),
+            ..asked(None, 0, WorkerLists::Single(single_list.lent()))
+        };
+        assert!(engine
+            .place_overriding(&outer_override, b"outer_single")
+            .is_err());
+        let block = outer_override
+            .refusal_block()
+            .expect("outer override block");
+        assert_eq!(
+            (status(&block), headers(&block)),
+            (529, vec![("x-owner", "outer-single")]),
+            "override lend_inner={lend_inner}"
+        );
+    }
+}

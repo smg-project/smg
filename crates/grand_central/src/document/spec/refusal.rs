@@ -1,11 +1,10 @@
 //! How a spec answers a request that it refuses: the `refusal` block.
 //!
-//! Two places of an admission refuse a request, and each may write the
-//! block: a rate limit, for a request over a budget, and the scheduler,
-//! for a request that a full queue refuses or that waited its queue's
-//! longest wait. The block states the answer's status and the headers
-//! added to it. A place that writes none answers by its own status
-//! ([`RefusalSpec::RATE_LIMIT_STATUS`], [`RefusalSpec::SCHEDULER_STATUS`])
+//! Three places may write the block: an admission's rate limit, its
+//! scheduler, and a profile's `has-capacity` filter. The block states the
+//! answer's status and the headers added to it. A place that writes none
+//! answers by its own status ([`RefusalSpec::RATE_LIMIT_STATUS`],
+//! [`RefusalSpec::SCHEDULER_STATUS`], [`RefusalSpec::OVERLOAD_STATUS`])
 //! and adds no header.
 //!
 //! The retry hint of a refusal is no part of the block: the engine counts
@@ -18,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{MAX_KEY_BYTES, MAX_LABELS};
 
-/// The `refusal` block of a rate limit or of a scheduler: the status of
+/// The `refusal` block of a rate limit, scheduler, or `has-capacity`: the status of
 /// the answer to a request that the place refuses, and the headers added
 /// to that answer. The validator holds its shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

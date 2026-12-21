@@ -76,8 +76,8 @@ impl InProcess {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
-        if let Err(ref unplaced) = placed {
-            super::super::refusal::told_overload(own, request, unplaced);
+        if placed.is_err() {
+            super::super::refusal::told_overload(request.refusal_block_kept);
         }
         #[cfg(feature = "follower")]
         let placed = self.marked(request.without_controller, placed);

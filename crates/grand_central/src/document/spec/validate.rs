@@ -1590,6 +1590,13 @@ const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
     "a picker that places by the sessions rule on a side the rule's `sides` leaves out";
 
 impl PolicySpec {
+    /// Whether any binding can reach `name`, directly, as a shadow or canary, or through
+    /// `override: allowed`; an empty bindings list reaches every profile.
+    #[must_use]
+    pub fn reaches_profile(&self, name: &str) -> bool {
+        self.bindings.is_empty() || Reached::by(&self.bindings).takes(name)
+    }
+
     /// Validate the document and build the engine; the needs summary comes with it.
     pub fn validate(&self) -> Result<Engine, SpecError> {
         self.validate_with(&[])
@@ -1731,11 +1738,9 @@ impl PolicySpec {
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         if !host.answers_refusal_blocks {
-            let active = (!self.bindings.is_empty()).then(|| Reached::by(&self.bindings));
             for (name, profile) in &self.profiles {
-                if active.as_ref().is_none_or(|reached| reached.takes(name)) {
-                    let at = At::new(format!("profiles.{name}"));
-                    if let Some(path) = capacity_written_at(profile, &at) {
+                if let Some(path) = capacity_written_at(profile, name) {
+                    if self.reaches_profile(name) {
                         deferred.note(path, BLOCK_WITH_NO_ANSWER);
                     }
                 }
