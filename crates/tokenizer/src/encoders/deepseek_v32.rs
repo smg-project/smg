@@ -10,15 +10,16 @@ use std::{borrow::Cow, collections::HashMap, fmt::Write as _, sync::OnceLock};
 use serde_json::Value;
 
 // The error type, the message read, the index predicates, the JSON spelling,
-// the OpenAI-shape readers and the tools-and-response-format section are the
-// V4 family's too and come from `deepseek_common`. V3.2's tool-message
-// handling, drop-thinking role set, DSML argument rendering and tools template
-// are different algorithms and texts and stay here.
+// the OpenAI-shape readers and the response-format block are the V4 family's
+// too and come from `deepseek_common`. V3.2's tool-message handling,
+// drop-thinking role set, DSML argument rendering and tools template are
+// different algorithms and texts and stay here.
 use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
-        drop_thinking_would_change, find_last_user_index, text, to_json, tool_schemas,
-        PromptScratchHold, Turn, ASSISTANT, BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
+        drop_thinking_would_change, find_last_user_index, push_response_format, text, to_json,
+        tool_schemas, PromptScratchHold, Turn, ASSISTANT, BOS, DSML, EOS, THINKING_END,
+        THINKING_START, USER,
     },
     marks::{self, PromptSink, SpanPrompt},
     RendererProfile,
@@ -210,10 +211,10 @@ fn push_tools_and_response_format<S: PromptSink>(
     if let Some(tools) = tools {
         static TOOLS_HEAD: OnceLock<String> = OnceLock::new();
         let head = TOOLS_HEAD.get_or_init(|| {
-            let empty = render_tools_template("");
-            empty
+            #[expect(clippy::expect_used, reason = "fixed </functions> suffix")]
+            render_tools_template("")
                 .strip_suffix("\n</functions>\n")
-                .unwrap_or(&empty)
+                .expect("render_tools_template ends with \\n</functions>\\n")
                 .to_owned()
         });
         prompt.push_str("\n\n");
@@ -221,13 +222,7 @@ fn push_tools_and_response_format<S: PromptSink>(
         prompt.push_str(&tool_schemas(tools));
         prompt.push_str("\n</functions>\n");
     }
-    if let Some(schema) = response_format {
-        let _ = write!(
-            prompt,
-            "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
-            to_json(schema)
-        );
-    }
+    push_response_format(prompt, response_format);
 }
 
 fn render_message<S: PromptSink>(
@@ -555,6 +550,8 @@ fn render_assistant<S: PromptSink>(
     }
     prompt.push_str(turn.content);
     if !tool_calls_content.is_empty() {
+        // Safe because `marks::without_marks` (in `render_into`) and `marks::strip`
+        // (in `encode_arguments_to_dsml`) stripped all client marks from tool calls.
         prompt.push_marked(&tool_calls_content);
     }
     prompt.push_control(EOS);
@@ -582,10 +579,8 @@ pub fn encode_messages(
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
-/// [`encode_messages`] with the renderer's own control tokens marked (see
-/// `marks`): the form the tokenizer wrapper encodes by segments, so that a
-/// control-token spelling typed in a message stays text. Request strings
-/// lose any mark a client wrote into them first.
+/// Shared V3.2 rendering core: strips request marks to match `main`'s output
+/// bytes, applies `drop_thinking`, and emits text and control tokens into `S`.
 fn render_into<S: PromptSink>(
     messages: &[Value],
     thinking_mode: ThinkingMode,
@@ -700,6 +695,7 @@ fn estimate_span_capacity(
     for msg in messages {
         let (mut role, mut content_len, mut reasoning_len, mut tools_len, mut calls_len) =
             ("", 0, 0, 0, 0);
+        let mut has_response_format = false;
         if let Some(obj) = msg.as_object() {
             for (k, v) in obj {
                 match k.as_str() {
@@ -708,6 +704,7 @@ fn estimate_span_capacity(
                     "reasoning_content" => reasoning_len = v.as_str().map_or(0, str::len),
                     "tools" => tools_len = v.as_array().map_or(0, Vec::len),
                     "tool_calls" => calls_len = v.as_array().map_or(0, Vec::len),
+                    "response_format" => has_response_format = !v.is_null(),
                     _ => {}
                 }
             }
@@ -735,20 +732,22 @@ fn estimate_span_capacity(
             };
         if calls_len > 0 {
             bytes += 48 + calls_len * 260;
-            controls += 2 + calls_len * 6;
+            controls += 2 + calls_len * 8;
         }
         if tools_len > 0 {
-            bytes += 1160 + tools_len * 1150;
+            bytes += 1160 + tools_len * 1536;
             controls += 13;
+        }
+        if has_response_format {
+            bytes += 256;
         }
     }
     (bytes, controls)
 }
 
 /// [`encode_messages`] with the renderer's own control tokens marked (see
-/// `marks`): the form the tokenizer wrapper encodes by segments, so that a
-/// control-token spelling typed in a message stays text. Request strings
-/// lose any mark a client wrote into them first.
+/// `marks`), used by [`encode_messages`] and scratch-buffer tests. Request
+/// strings lose any mark a client wrote into them first.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "the same signature as `encode_messages`"
@@ -764,7 +763,7 @@ pub(crate) fn render_messages(
 }
 
 /// Direct-span counterpart of [`render_messages`]: emits plain prompt text and
-/// control-token byte ranges in one pass without sentinel marks or `flatten`.
+/// control-token byte ranges in one pass without `marks::flatten`.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "the same signature as `encode_messages`"
@@ -983,14 +982,130 @@ pub(crate) mod tests {
                     add_default_bos_token: true,
                     drop_thinking,
                 };
-                let s = assert_spans_match_flatten("rich_full", &rich, mode, p, 32);
-                assert_eq!(s.controls[0], 0..BOS_TOKEN.len());
+                let full_lbl = format!("rich_full mode={mode:?} drop={drop_thinking}");
+                let s = assert_spans_match_flatten(&full_lbl, &rich, mode, p, 32);
+                assert_eq!(s.controls[0], 0..BOS_TOKEN.len(), "{full_lbl}");
                 let last = s.controls.last().expect("trailing EOS");
-                assert_eq!(&s.text[last.clone()], EOS_TOKEN);
-                assert_eq!(last.end, s.text.len());
-                assert_spans_match_flatten("rich_gen", &rich[..6], mode, p, 16);
+                assert_eq!(&s.text[last.clone()], EOS_TOKEN, "{full_lbl}");
+                assert_eq!(last.end, s.text.len(), "{full_lbl}");
+                let gen_lbl = format!("rich_gen mode={mode:?} drop={drop_thinking}");
+                assert_spans_match_flatten(&gen_lbl, &rich[..6], mode, p, 16);
             }
         }
+    }
+
+    #[test]
+    fn render_spans_pre_sizes_four_tools_and_response_format_without_realloc() {
+        // 20-turn, 4-tool (~1.4 KB/schema) + 2 tool calls shape matching the 4-tool benchmark.
+        let tools: Vec<Value> = (0..4)
+            .map(|idx| {
+                let mut props = serde_json::Map::new();
+                for p in 0..8 {
+                    props.insert(
+                        format!("param_{idx}_{p}"),
+                        json!({
+                            "type": "string",
+                            "description": format!("Structured parameter {p} for tool {idx} controlling backend filtering and pagination behavior.")
+                        }),
+                    );
+                }
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_operation_{idx}"),
+                        "description": format!("Tool {idx} executes structured backend operations over indexed cluster records and returns typed JSON summaries."),
+                        "parameters": {
+                            "type": "object",
+                            "properties": Value::Object(props),
+                            "required": [format!("param_{idx}_0"), format!("param_{idx}_1")],
+                            "additionalProperties": false
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut msgs = vec![json!({
+            "role": "system",
+            "content": "s".repeat(300),
+            "tools": tools,
+            "response_format": {"type": "json_schema", "name": "reply", "strict": true}
+        })];
+        for i in 0..12 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            msgs.push(json!({"role": role, "content": "m".repeat(300)}));
+        }
+        msgs.push(json!({"role": "user", "content": "u".repeat(300)}));
+        for c in 0..2 {
+            msgs.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": format!("call_{c}"),
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_operation_{c}"),
+                        "arguments": {"param_0": "latency_p99", "param_1": 60, "param_2": true}
+                    }
+                }]
+            }));
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{c}"),
+                "content": "r".repeat(250)
+            }));
+        }
+        msgs.push(json!({"role": "assistant", "content": "a".repeat(300)}));
+        msgs.push(json!({"role": "user", "content": "q".repeat(300)}));
+
+        let params = EncodeParams::default();
+        let prefix_reserve = 32;
+        let (est_bytes, est_ctrls) =
+            estimate_span_capacity(&msgs, params.add_default_bos_token, prefix_reserve);
+        let spans = assert_spans_match_flatten(
+            "four_tools_no_realloc",
+            &msgs,
+            ThinkingMode::Chat,
+            params,
+            prefix_reserve,
+        );
+        assert!(
+            spans.text.len() + prefix_reserve <= est_bytes,
+            "text len {} + prefix {prefix_reserve} exceeded estimate {est_bytes}",
+            spans.text.len()
+        );
+        assert_eq!(
+            spans.text.capacity(),
+            est_bytes,
+            "four-tool render reallocated SpanPrompt::text"
+        );
+        assert_eq!(
+            spans.controls.capacity(),
+            est_ctrls,
+            "four-tool render reallocated SpanPrompt::controls"
+        );
+
+        let rf_only = [
+            json!({
+                "role": "system",
+                "content": "sys",
+                "response_format": {"type": "json_schema", "properties": {"ok": {"type": "boolean"}}}
+            }),
+            user("hi"),
+        ];
+        let (rf_bytes, rf_ctrls) = estimate_span_capacity(&rf_only, true, 0);
+        let rf_spans = assert_spans_match_flatten(
+            "response_format_only",
+            &rf_only,
+            ThinkingMode::Chat,
+            params,
+            0,
+        );
+        assert_eq!(
+            rf_spans.text.capacity(),
+            rf_bytes,
+            "response_format-only render reallocated SpanPrompt::text"
+        );
+        assert_eq!(rf_spans.controls.capacity(), rf_ctrls);
     }
 
     #[test]
@@ -1084,7 +1199,11 @@ pub(crate) mod tests {
                 add_default_bos_token: case % 3 != 0,
                 drop_thinking: case % 4 != 0,
             };
-            assert_spans_match_flatten("gen", &msgs, mode, params, (case % 5) * 16);
+            let lbl = format!(
+                "gen case={case} mode={mode:?} bos={} drop={}",
+                params.add_default_bos_token, params.drop_thinking
+            );
+            assert_spans_match_flatten(&lbl, &msgs, mode, params, (case % 5) * 16);
             checked += 1;
         }
         assert_eq!(checked, 500);

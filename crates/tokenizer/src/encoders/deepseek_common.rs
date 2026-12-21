@@ -15,14 +15,14 @@
 //! rendering and tools template are different algorithms and texts under
 //! some of the same names; they stay in `deepseek_v32.rs`.
 
-use std::{borrow::Cow, fmt::Write as _, sync::OnceLock};
+use std::{borrow::Cow, sync::OnceLock};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use serde_json::{json, Value};
 use thiserror::Error;
 
 use super::{
-    marks::{self, control},
+    marks::{self, control, PromptSink},
     truthy,
 };
 use crate::json_dumps;
@@ -884,6 +884,18 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     )
 }
 
+/// The response-format block shared by all DeepSeek dialects.
+pub(super) fn push_response_format<S: PromptSink>(prompt: &mut S, response_format: Option<&Value>) {
+    if let Some(schema) = response_format {
+        prompt.push_str("\n\n");
+        let _ = write!(
+            prompt,
+            "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
+            to_json(schema)
+        );
+    }
+}
+
 /// The tools template and the response format a system or developer turn
 /// carries, each after a blank line, when the turn has them; `render_tools`
 /// is the dialect's tools template.
@@ -897,14 +909,7 @@ pub(super) fn push_tools_and_response_format(
         prompt.push_str("\n\n");
         prompt.push_str(&render_tools(tools));
     }
-    if let Some(schema) = response_format {
-        prompt.push_str("\n\n");
-        let _ = write!(
-            prompt,
-            "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
-            to_json(schema)
-        );
-    }
+    push_response_format(prompt, response_format);
 }
 
 /// A system message: its content (the families' `system_msg_template` is

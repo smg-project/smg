@@ -413,15 +413,18 @@ thread_local! {
 /// Strips the wrapping [`START`] and [`END`] marks from a [`control!`] literal.
 #[inline]
 pub(crate) fn unmark(marked: &str) -> &str {
-    marked
+    #[expect(clippy::expect_used, reason = "compile-time control! literals only")]
+    let spelling = marked
         .strip_prefix(START)
         .and_then(|rest| rest.strip_suffix(END))
-        .unwrap_or(marked)
+        .expect("push_control requires a control! literal wrapped in START/END");
+    debug_assert!(!spelling.is_empty() && !has_marks(spelling));
+    spelling
 }
 
 /// Flat prompt built directly with its control-token byte ranges, bypassing
-/// sentinel marks and [`flatten`]. Spans are recorded from `text.len()` at push
-/// time, so request text pushed via `push_str` cannot enter or shift one.
+/// `marks::flatten`. Spans are recorded from `text.len()` at push time, so
+/// request text pushed via `push_str` cannot enter or shift one.
 pub(crate) struct SpanPrompt {
     pub(crate) text: String,
     pub(crate) controls: Vec<Range<usize>>,
@@ -482,14 +485,15 @@ impl PromptSink for SpanPrompt {
         self.controls.push(start..self.text.len());
     }
     fn push_marked(&mut self, marked: &str) {
-        // Callers pass only renderer-marked fragments whose marks are paired.
-        let _ = pieces(marked, |control, piece| {
+        #[expect(clippy::expect_used, reason = "renderer-marked fragments only")]
+        pieces(marked, |control, piece| {
             let start = self.text.len();
             self.text.push_str(piece);
             if control {
                 self.controls.push(start..self.text.len());
             }
-        });
+        })
+        .expect("push_marked requires paired control marks");
     }
 }
 
@@ -514,6 +518,10 @@ pub(crate) fn segments_from_spans(text: &str, controls: &[Range<usize>]) -> Vec<
     let mut out = Vec::with_capacity(controls.len() * 2 + 1);
     let mut cursor = 0;
     for span in controls {
+        assert!(
+            cursor <= span.start && span.start < span.end,
+            "control spans must be sorted, non-overlapping, and non-empty"
+        );
         if cursor < span.start {
             out.push(PromptSegment::text(&text[cursor..span.start]));
         }
@@ -976,6 +984,22 @@ mod tests {
         let from_spans = segments_from_spans(&spans.text, &spans.controls);
         let from_marked = segments(&marked).expect("paired marks");
         assert_eq!(from_spans, from_marked);
+
+        // Fail-closed contract checks (no silent fallback on bad inputs).
+        assert!(std::panic::catch_unwind(|| unmark("<bos>")).is_err());
+        assert!(std::panic::catch_unwind(|| {
+            let mut s = SpanPrompt::with_capacity(16, 2);
+            s.push_marked("\u{FDD0}<unclosed>");
+        })
+        .is_err());
+        assert!(
+            std::panic::catch_unwind(|| segments_from_spans("abcdefgh", &[0..5, 4..8])).is_err()
+        );
+        assert!(std::panic::catch_unwind(|| segments_from_spans(
+            "abcd",
+            std::slice::from_ref(&(2..2))
+        ))
+        .is_err());
     }
 
     /// The one scan of a marked prompt, held to the reading by two searches a

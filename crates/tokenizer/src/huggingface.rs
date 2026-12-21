@@ -2849,6 +2849,9 @@ impl HuggingFaceTokenizer {
             Renderer::Inkling2 => {
                 return self.apply_inkling2_with_encoding(&messages, params, assistant_prefix)
             }
+            Renderer::DeepseekV32 => {
+                return self.apply_deepseek_v32_with_encoding(&messages, &params, assistant_prefix)
+            }
             _ => return self.apply_marked_with_encoding(messages, params, assistant_prefix, &[]),
         };
         if let Some(prefix) = assistant_prefix {
@@ -4094,7 +4097,7 @@ impl Decoder for HuggingFaceTokenizer {
     }
 }
 
-/// A marked prompt: owned for Jinja/V4, or a per-thread scratch hold for V3.2/V4.1.
+/// A marked prompt: owned for Jinja/V4, or a per-thread scratch hold for V4.1.
 enum MarkedPrompt {
     Owned(String),
     Scratch(crate::encoders::PromptScratchHold),
@@ -4143,11 +4146,12 @@ impl HuggingFaceTokenizer {
             Renderer::Jinja if self.chat_template.marked() => self
                 .apply_jinja_with_controls(messages, params, control_spans)
                 .map(|(marked, continued)| (MarkedPrompt::Owned(marked), continued)),
-            Renderer::Jinja | Renderer::Glm53(_) | Renderer::Inkling2 => Err(Error::msg(
-                "the Jinja, GLM and Inkling2 renderers render no marked prompt",
+            Renderer::Jinja
+            | Renderer::Glm53(_)
+            | Renderer::Inkling2
+            | Renderer::DeepseekV32 => Err(Error::msg(
+                "the Jinja, GLM, Inkling2 and DeepSeek V3.2 renderers render no marked prompt here",
             )),
-            Renderer::DeepseekV32 => apply_deepseek_v32(&messages, &params)
-                .map(|hold| (MarkedPrompt::Scratch(hold), false)),
             Renderer::DeepseekV4 => apply_deepseek_v4(&messages, &params)
                 .map(|marked| (MarkedPrompt::Owned(marked), false)),
             Renderer::DeepseekV41(table) => apply_deepseek_v41(messages, &params, table)
@@ -4155,7 +4159,7 @@ impl HuggingFaceTokenizer {
         }
     }
 
-    /// Direct-span path for DeepSeek V3.2: bypasses sentinel marks and `marks::flatten`.
+    /// Direct-span path for DeepSeek V3.2: bypasses `marks::flatten`.
     #[inline(never)]
     fn apply_deepseek_v32_with_encoding(
         &self,
@@ -4171,6 +4175,9 @@ impl HuggingFaceTokenizer {
             spans.text.push_str(&marks::strip(prefix));
         }
         let encoding = if !self.core.matches_after_normalization()
+            && !self
+                .core
+                .has_flagged_control(&spans.text, &spans.controls, false)
             && self
                 .core
                 .flat_encode_is_segment_encode(&spans.text, &spans.controls)
@@ -4201,32 +4208,25 @@ impl HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
         control_spans: &[ControlSpan],
     ) -> Result<ChatTemplateOutput> {
-        if matches!(self.renderer, Renderer::DeepseekV32) {
-            return self.apply_deepseek_v32_with_encoding(&messages, &params, assistant_prefix);
-        }
         // The native encoders read neither flag, as the engines' own encoders
         // do, and the flags report what the renderer wrote: a continuation by
         // the V4.1 encoder alone, on a trailing assistant message, when the
         // request asks (`wo_eos`; V4 closes it with EOS); the header read from
         // the marked render for V4 and V4.1 (their encoders' final transition,
-        // after their own preprocessing), and from the final message's role
-        // for V3.2, which writes the header inside every user, developer and
-        // tool-result render, before any trailing system text.
+        // after their own preprocessing).
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let specials = params.special_tokens.unwrap_or(&self.special_tokens);
         let continued_by_encoder = matches!(self.renderer, Renderer::DeepseekV41(_))
             && continues_final_assistant_message(&messages, &params);
-        let last_is_assistant = final_message_is_assistant(&messages);
         let (mut marked, continued_by_template) =
             self.render_marked_with_controls(messages, params, control_spans)?;
         let continued_final_message = continued_by_encoder || continued_by_template;
         let generation_prompt = match self.renderer {
-            Renderer::DeepseekV32 => !last_is_assistant,
             Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => ends_with_generation_header(&marked),
             // The template's header is the flag it rendered under.
             Renderer::Jinja => generation_prompt_unless_continued && !continued_final_message,
             // No marked prompt: `render_marked` refused above.
-            Renderer::Glm53(_) | Renderer::Inkling2 => false,
+            Renderer::DeepseekV32 | Renderer::Glm53(_) | Renderer::Inkling2 => false,
         };
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
@@ -4806,15 +4806,11 @@ fn inject_tools_and_response_format(
     Some(owned)
 }
 
-fn apply_deepseek_v32_with<T>(
+fn apply_deepseek_v32_spans(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
-    render: impl FnOnce(
-        &[serde_json::Value],
-        deepseek_v32::ThinkingMode,
-        &deepseek_v32::EncodeParams,
-    ) -> Result<T, deepseek_v32::DsEncodingError>,
-) -> Result<T> {
+    prefix_reserve: usize,
+) -> Result<marks::SpanPrompt> {
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path): the encoder renders it as a user turn under a
@@ -4830,7 +4826,8 @@ fn apply_deepseek_v32_with<T>(
         add_default_bos_token: true,
         drop_thinking: resolve_drop_thinking(msgs),
     };
-    render(msgs, thinking_mode, &encode_params).map_err(|e| match e {
+    let rendered = deepseek_v32::render_spans(msgs, thinking_mode, &encode_params, prefix_reserve);
+    rendered.map_err(|e| match e {
         deepseek_v32::DsEncodingError::InvalidToolMessages { index, context } => {
             Error::new(crate::chat_template::IndexedMessageError {
                 prefix: "DeepSeek V3.2 encode failed",
@@ -4839,23 +4836,6 @@ fn apply_deepseek_v32_with<T>(
             })
         }
         other => Error::msg(format!("DeepSeek V3.2 encode failed: {other}")),
-    })
-}
-
-fn apply_deepseek_v32(
-    messages: &[serde_json::Value],
-    params: &ChatTemplateParams,
-) -> Result<crate::encoders::PromptScratchHold> {
-    apply_deepseek_v32_with(messages, params, deepseek_v32::render_messages)
-}
-
-fn apply_deepseek_v32_spans(
-    messages: &[serde_json::Value],
-    params: &ChatTemplateParams,
-    prefix_reserve: usize,
-) -> Result<marks::SpanPrompt> {
-    apply_deepseek_v32_with(messages, params, |msgs, mode, ep| {
-        deepseek_v32::render_spans(msgs, mode, ep, prefix_reserve)
     })
 }
 /// The V3.2 and V4 shims' explicit thinking toggle: `template_kwargs["thinking"]`,
