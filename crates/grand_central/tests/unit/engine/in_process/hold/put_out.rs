@@ -4878,8 +4878,132 @@ fn pd_booking_rollback_during_routine_wake_retries_in_flight_eviction_without_re
 #[test]
 fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check() {
     use crate::engine::{
-        framework::admission::at_the_put_out_look, in_process::tickets::tests::at_the_file,
+        framework::admission::{
+            booked::Measure, put_out::PutOut, BandEntries, LoadLimits, TicketEnd,
+        },
+        in_process::{
+            tickets::{self, tests::at_the_file, Terms},
+            InForce,
+        },
     };
+
+    struct CountingRoom {
+        inner: Arc<LoadLimits>,
+        looks: Arc<Mutex<Vec<(i32, PutOut)>>>,
+    }
+
+    impl tickets::Room for CountingRoom {
+        fn holds(&self, band: i32) -> bool {
+            tickets::Room::holds(&self.inner, band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            tickets::Room::book(&self.inner, part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            tickets::Room::candidate(&self.inner, part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            tickets::Room::measure(&self.inner, band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            tickets::Room::arrives(&self.inner, part, pools, band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            tickets::Room::unbook(&self.inner, part, pools);
+        }
+        fn begin_unbook_hold(&self) -> bool {
+            tickets::Room::begin_unbook_hold(&self.inner)
+        }
+        fn end_unbook_hold(&self) {
+            tickets::Room::end_unbook_hold(&self.inner);
+        }
+        fn mark_unobservable_stale(&self) {
+            tickets::Room::mark_unobservable_stale(&self.inner);
+        }
+        fn unbooking_closed(&self) -> bool {
+            tickets::Room::unbooking_closed(&self.inner)
+        }
+        fn has_turns_out(&self) -> bool {
+            tickets::Room::has_turns_out(&self.inner)
+        }
+        fn unstaffed(&self) -> bool {
+            tickets::Room::unstaffed(&self.inner)
+        }
+        fn unlisted(&self) -> bool {
+            tickets::Room::unlisted(&self.inner)
+        }
+        fn number(&self) -> u64 {
+            tickets::Room::number(&self.inner)
+        }
+        fn waits(&self, any: bool) {
+            tickets::Room::waits(&self.inner, any);
+        }
+        fn terms(&self) -> Terms {
+            tickets::Room::terms(&self.inner)
+        }
+        fn entries(&self) -> &BandEntries {
+            tickets::Room::entries(&self.inner)
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            tickets::Room::ended(&self.inner, band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            tickets::Room::put_out(&self.inner, part, pools, band)
+        }
+        fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
+            let res = tickets::Room::put_out_checked(&self.inner, part, pools, band, aged);
+            self.looks.lock().push((band, res));
+            res
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            tickets::Room::sought(&self.inner, band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            tickets::Room::took_turn(&self.inner, part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            tickets::Room::owing(&self.inner)
+        }
+    }
+
+    struct CountingRooms<'a> {
+        inner: &'a InForce,
+        looks: Arc<Mutex<Vec<(i32, PutOut)>>>,
+    }
+
+    impl Rooms for CountingRooms<'_> {
+        type Room<'a>
+            = CountingRoom
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<Self::Room<'a>> {
+            self.inner
+                .room(admission, model, pools)
+                .map(|inner| CountingRoom {
+                    inner,
+                    looks: Arc::clone(&self.looks),
+                })
+        }
+        fn needs_unobservable_refresh(&self, room: &CountingRoom) -> bool {
+            self.inner.needs_unobservable_refresh(&room.inner)
+        }
+        fn refresh_unobservable(&self, room: &CountingRoom) {
+            self.inner.refresh_unobservable(&room.inner);
+        }
+        fn refresh_unobservable_limits(&self, room: &LoadLimits) {
+            self.inner.refresh_unobservable_limits(room);
+        }
+        fn take_owed(&self) -> bool {
+            self.inner.take_owed()
+        }
+        fn number(&self) -> u64 {
+            self.inner.number()
+        }
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.inner.unheld(admission, band, end, waited);
+        }
+    }
 
     let load_limits = json!({
         "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
@@ -4922,24 +5046,28 @@ fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check()
     // seek_all, and wake_owed must not replay the same release through woken.
     let woken_calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&woken_calls);
-    let first_looks = Arc::new(AtomicUsize::new(0));
-    let seen_first_look = Arc::clone(&first_looks);
+    let first_looks = Arc::new(Mutex::new(Vec::new()));
     let after = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
     thread::scope(|s| {
+        let first_looks = &first_looks;
         s.spawn(move || {
+            let doc = engine.in_force();
+            let wrapped = CountingRooms {
+                inner: &doc,
+                looks: Arc::clone(first_looks),
+            };
             at_the_file(move || {
                 seen.fetch_add(1, Ordering::SeqCst);
             });
-            at_the_put_out_look(move || {
-                seen_first_look.fetch_add(1, Ordering::SeqCst);
-            });
-            engine.sweep(after);
+            let _ = engine.admitted_swept(after);
+            engine.tickets.sweep(&wrapped, after);
+            engine.wake_owed(&doc);
         });
     });
     assert_eq!(
-        first_looks.load(Ordering::SeqCst),
-        1,
-        "live h must look for preemption during sweep when b's booked turn expires"
+        *first_looks.lock(),
+        vec![(-5, PutOut::TurnsOut)],
+        "live h must call put_out_checked once during sweep when b's booked turn expires"
     );
     assert_eq!(
         woken_calls.load(Ordering::SeqCst),
@@ -4955,23 +5083,28 @@ fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check()
     room.owe();
     let pre_calls = Arc::new(AtomicUsize::new(0));
     let seen_pre = Arc::clone(&pre_calls);
-    let second_looks = Arc::new(AtomicUsize::new(0));
-    let seen_second_look = Arc::clone(&second_looks);
+    let second_looks = Arc::new(Mutex::new(Vec::new()));
+    let second_after = after + Duration::from_millis(10);
     thread::scope(|s| {
+        let second_looks = &second_looks;
         s.spawn(move || {
+            let doc = engine.in_force();
+            let wrapped = CountingRooms {
+                inner: &doc,
+                looks: Arc::clone(second_looks),
+            };
             at_the_file(move || {
                 seen_pre.fetch_add(1, Ordering::SeqCst);
             });
-            at_the_put_out_look(move || {
-                seen_second_look.fetch_add(1, Ordering::SeqCst);
-            });
-            engine.sweep(after + Duration::from_millis(10));
+            let _ = engine.admitted_swept(second_after);
+            engine.tickets.sweep(&wrapped, second_after);
+            engine.wake_owed(&doc);
         });
     });
     assert_eq!(
-        second_looks.load(Ordering::SeqCst),
-        1,
-        "coalesced pre-existing owed wake must forward released=true so parked h looks during sweep"
+        *second_looks.lock(),
+        vec![(-5, PutOut::TurnsOut)],
+        "coalesced pre-existing owed wake must forward released=true so parked h calls put_out_checked once"
     );
     assert_eq!(
         pre_calls.load(Ordering::SeqCst),
