@@ -629,15 +629,29 @@ fn row_table_matches_held_across_add_replace_drain_and_remove_transitions() {
     assert_row_table_parity(&replica.objects);
 
     {
-        let _write_guard = replica.objects.held.write();
-        assert!(replica.objects.count_of(a).is_some());
-        assert!(replica.objects.object_of(a).is_some());
-        assert!(replica.objects.lists_rank(a, 0));
-        assert!(!replica.objects.lists_rank(a, 1));
-        assert!(replica.objects.count_of(b).is_some());
-        assert!(replica.objects.object_of(b).is_some());
-        assert!(replica.objects.lists_rank(b, 1));
-        assert!(!replica.objects.lists_rank(b, 0));
+        let held = replica.objects.held.write();
+        let (tell, told) = mpsc::channel();
+        let seen = thread::scope(|scope| {
+            scope.spawn(|| {
+                let objects = &replica.objects;
+                let seen = [
+                    objects.count_of(a).is_some(),
+                    objects.object_of(a).is_some(),
+                    objects.lists_rank(a, 0),
+                    !objects.lists_rank(a, 1),
+                    objects.count_of(b).is_some(),
+                    objects.object_of(b).is_some(),
+                    objects.lists_rank(b, 1),
+                    !objects.lists_rank(b, 0),
+                ];
+                let _ = tell.send(seen);
+            });
+            let seen = told.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            seen
+        });
+        let seen = seen.expect("a hot lookup waited on `held`'s write lock");
+        assert_eq!(seen, [true; 8], "lookups under `held.write()`");
     }
 
     let before_a = replica.at(A);
@@ -738,115 +752,25 @@ fn row_table_matches_held_across_add_replace_drain_and_remove_transitions() {
     assert!(replica.objects.published.load().is_empty());
 }
 
-#[test]
-fn row_map_shares_unrelated_subtrees_and_collapses_deep_collisions() {
-    use std::collections::HashMap;
-
-    use super::super::row_map::{hash_key, RowMap};
-
-    fn key_for_hash(mut z: u64) -> WorkerId {
-        z ^= z >> 31;
-        z = z.wrapping_mul(0x3196_42b2_d24d_8ec3);
-        z ^= z >> 27;
-        z ^= z >> 54;
-        z = z.wrapping_mul(0x96de_1b17_3f11_9089);
-        z ^= z >> 30;
-        z ^= z >> 60;
-        WorkerId(z)
-    }
-
-    let empty = RowMap::<u64>::default();
-    assert!(empty.is_empty());
-    assert_eq!(empty.len(), 0);
-    assert!(empty.get(&WorkerId(1)).is_none());
-    assert!(empty.remove(WorkerId(1)).is_none());
-    assert_eq!(empty.iter().count(), 0);
-
-    let mut map = empty;
-    let mut values = Vec::new();
-    for i in 1..=512u64 {
-        let v = Arc::new(i);
-        let (next, old) = map.insert(WorkerId(i), Arc::clone(&v));
-        assert!(old.is_none());
-        map = next;
-        values.push((WorkerId(i), v));
-    }
-    assert_eq!(map.len(), 512);
-    assert!(!map.is_empty());
-    let seen: HashMap<WorkerId, u64> = map.iter().map(|(&k, &v)| (k, v)).collect();
-    assert_eq!(seen.len(), 512);
-    for (k, v) in &values {
-        assert_eq!(map.get(k), Some(v.as_ref()));
-        assert_eq!(seen.get(k), Some(&**v));
-    }
-
-    let mutated_key = WorkerId(10_000);
-    let mutated_nibble = hash_key(mutated_key) & 0xf;
-    let (after_insert, old) = map.insert(mutated_key, Arc::new(10_000));
-    assert!(old.is_none());
-    assert_eq!(after_insert.len(), 513);
-    let mut checked_unrelated = 0usize;
-    for (k, v) in &values {
-        if hash_key(*k) & 0xf != mutated_nibble {
-            assert_eq!(Arc::strong_count(v), 2);
-            checked_unrelated += 1;
-        }
-    }
-    assert!(checked_unrelated > 400);
-
-    let (after_replace, old) = after_insert.insert(mutated_key, Arc::new(20_000));
-    assert_eq!(old.as_deref().copied(), Some(10_000));
-    assert_eq!(after_replace.len(), 513);
-    assert_eq!(after_replace.get(&mutated_key).copied(), Some(20_000));
-    assert!(after_replace.remove(WorkerId(99_999)).is_none());
-
-    let (after_remove, removed) = after_replace.remove(mutated_key).expect("remove hit");
-    assert_eq!(*removed, 20_000);
-    assert_eq!(after_remove.len(), 512);
-    assert!(after_remove.get(&mutated_key).is_none());
-    drop((after_insert, after_replace, after_remove));
-
-    let base_hash = 0x0123_4567_89ab_cdef_u64;
-    let k1 = key_for_hash(base_hash);
-    let k2 = key_for_hash(base_hash ^ (1 << 60));
-    let k3 = key_for_hash(base_hash ^ (1 << 56));
-    let k4 = key_for_hash(base_hash ^ (1 << 4));
-    assert_eq!(hash_key(k1), base_hash);
-    assert_eq!(hash_key(k2), base_hash ^ (1 << 60));
-    assert_eq!(hash_key(k3), base_hash ^ (1 << 56));
-    assert_eq!(hash_key(k4), base_hash ^ (1 << 4));
-
-    let (deep, _) = RowMap::<u64>::default().insert(k1, Arc::new(1));
-    let (deep, _) = deep.insert(k2, Arc::new(2));
-    let (deep, _) = deep.insert(k3, Arc::new(3));
-    let (deep, _) = deep.insert(k4, Arc::new(4));
-    assert_eq!(deep.len(), 4);
-    assert_eq!(deep.get(&k1).copied(), Some(1));
-    assert_eq!(deep.get(&k2).copied(), Some(2));
-    assert_eq!(deep.get(&k3).copied(), Some(3));
-    assert_eq!(deep.get(&k4).copied(), Some(4));
-    assert!(deep.remove(key_for_hash(base_hash ^ (2 << 60))).is_none());
-
-    let (deep, removed) = deep.remove(k4).expect("remove sibling of branch");
-    assert_eq!(*removed, 4);
-    assert_eq!(deep.get(&k1).copied(), Some(1));
-    assert_eq!(deep.get(&k2).copied(), Some(2));
-    assert_eq!(deep.get(&k3).copied(), Some(3));
-
-    let (deep, removed) = deep.remove(k2).expect("remove deep leaf");
-    assert_eq!(*removed, 2);
-    assert_eq!(deep.get(&k1).copied(), Some(1));
-    assert_eq!(deep.get(&k3).copied(), Some(3));
-
-    let (deep, removed) = deep.remove(k3).expect("collapse to singleton");
-    assert_eq!(*removed, 3);
-    assert_eq!(deep.len(), 1);
-    assert_eq!(deep.get(&k1).copied(), Some(1));
-
-    let (deep, removed) = deep.remove(k1).expect("drain to empty");
-    assert_eq!(*removed, 1);
-    assert!(deep.is_empty());
-    assert_eq!(deep.len(), 0);
+fn assert_live_row(objects: &Objects<Members>, row: WorkerId, url: &str, rank: usize, label: &str) {
+    let count = objects
+        .count_of(row)
+        .unwrap_or_else(|| panic!("{label}: count_of({row:?}) missed"));
+    count.booked();
+    count.freed();
+    let worker = objects
+        .object_of(row)
+        .unwrap_or_else(|| panic!("{label}: object_of({row:?}) missed"));
+    assert_eq!(worker.url(), url, "{label}: url mismatch");
+    assert!(
+        objects.lists_rank(row, rank as u16),
+        "{label}: lists_rank({row:?}, {rank}) missed"
+    );
+    assert!(
+        !objects.lists_rank(row, (rank + 1) as u16),
+        "{label}: unexpected rank {}",
+        rank + 1
+    );
 }
 
 #[test]
@@ -855,6 +779,9 @@ fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Barrier,
     };
+
+    const ROUNDS: u64 = 25;
+    const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
     struct Finish<'a>(&'a AtomicBool);
 
@@ -885,31 +812,71 @@ fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
 
     let start = Barrier::new(5);
     let done = AtomicBool::new(false);
-    let ready_readers = AtomicUsize::new(0);
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (ack_tx, ack_rx) = mpsc::channel::<u64>();
+    let watch_rank = AtomicUsize::new(0);
+    let watch_prev = AtomicU64::new(0);
+    let watch_next = AtomicU64::new(0);
+    let watch_gen = AtomicU64::new(0);
     let count_hits = AtomicUsize::new(0);
     let object_hits = AtomicUsize::new(0);
     let rank_hits = AtomicUsize::new(0);
 
-    thread::scope(|scope| {
+    let acked_rounds = thread::scope(|scope| {
         for reader in 0..4usize {
             let objects = &replica.objects;
             let urls = &urls;
+            let initial_ids = &initial_ids;
             let live_ids = &live_ids;
             let start = &start;
             let done = &done;
-            let ready_readers = &ready_readers;
+            let ready_tx = ready_tx.clone();
+            let ack_tx = ack_tx.clone();
+            let watch_rank = &watch_rank;
+            let watch_prev = &watch_prev;
+            let watch_next = &watch_next;
+            let watch_gen = &watch_gen;
             let count_hits = &count_hits;
             let object_hits = &object_hits;
             let rank_hits = &rank_hits;
             scope.spawn(move || {
+                let ack_tx = ack_tx;
+                let ready_tx = ready_tx;
                 let _finish = Finish(done);
                 start.wait();
-                let mut local_count = 0usize;
-                let mut local_object = 0usize;
-                let mut local_rank = 0usize;
-                let mut signalled = false;
                 let mut slot = reader % urls.len();
+                assert_live_row(objects, initial_ids[slot], &urls[slot], slot, "seed");
+                let mut local_count = 1usize;
+                let mut local_object = 1usize;
+                let mut local_rank = 1usize;
+                let _ = ready_tx.send(());
+                drop(ready_tx);
+                let mut seen_gen = 0u64;
                 while !done.load(Ordering::Acquire) {
+                    let g = watch_gen.load(Ordering::Acquire);
+                    if g > seen_gen && (g - 1) % 4 == reader as u64 {
+                        let rank = watch_rank.load(Ordering::Relaxed);
+                        let prev = WorkerId(watch_prev.load(Ordering::Relaxed));
+                        let next = WorkerId(watch_next.load(Ordering::Relaxed));
+                        assert_live_row(objects, next, &urls[rank], rank, "replacement");
+                        assert!(
+                            objects.count_of(prev).is_none(),
+                            "predecessor {prev:?} still in count_of"
+                        );
+                        assert!(
+                            objects.object_of(prev).is_none(),
+                            "predecessor {prev:?} still in object_of"
+                        );
+                        assert!(
+                            !objects.lists_rank(prev, rank as u16),
+                            "predecessor {prev:?} still in lists_rank"
+                        );
+                        local_count += 1;
+                        local_object += 1;
+                        local_rank += 1;
+                        seen_gen = g;
+                        let _ = ack_tx.send(g);
+                    }
                     let raw = live_ids[slot].load(Ordering::Acquire);
                     let row = WorkerId(raw);
                     if let Some(count) = objects.count_of(row) {
@@ -925,10 +892,6 @@ fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
                         local_rank += 1;
                     }
                     assert!(!objects.lists_rank(row, (slot + 1) as u16));
-                    if !signalled && local_count > 0 && local_object > 0 && local_rank > 0 {
-                        ready_readers.fetch_add(1, Ordering::Release);
-                        signalled = true;
-                    }
                     slot = (slot + 1) % urls.len();
                 }
                 count_hits.fetch_add(local_count, Ordering::Relaxed);
@@ -937,14 +900,26 @@ fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
             });
         }
 
+        drop(ready_tx);
+        drop(ack_tx);
         let _finish = Finish(&done);
         start.wait();
-        while ready_readers.load(Ordering::Acquire) < 4 && !done.load(Ordering::Acquire) {
-            thread::yield_now();
+        for _ in 0..4 {
+            match ready_rx.recv_timeout(WAIT_LIMIT) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) if done.load(Ordering::Acquire) => {
+                    return 0;
+                }
+                Err(err) => panic!("readers did not complete initial seed lookups: {err:?}"),
+            }
         }
 
-        let mut ids = initial_ids;
-        for round in 0..25u64 {
+        let mut acked = 0u64;
+        let mut ids = initial_ids.clone();
+        for round in 0..ROUNDS {
+            if done.load(Ordering::Acquire) {
+                break;
+            }
             let inc = round * 2 + 2;
             for url in &urls {
                 replica.relabel(url);
@@ -958,7 +933,9 @@ fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
                     .objects
                     .drain_row(&replica.store, row.id, row.revision));
             }
+            let mut replaced_pairs = [(WorkerId(0), WorkerId(0)); 2];
             for (rank, url) in urls[..2].iter().enumerate() {
+                let prev = ids[rank];
                 let facts = WorkerFacts {
                     dp_rank: rank as u16,
                     dp_size: urls.len() as u16,
@@ -969,8 +946,27 @@ fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
                     .upsert(&replica.store, facts, Registrant::Control)
                     .expect("replace")
                     .id();
+                assert_ne!(replaced, prev);
                 ids[rank] = replaced;
                 live_ids[rank].store(replaced.0, Ordering::Release);
+                replaced_pairs[rank] = (prev, replaced);
+            }
+            let watch_idx = (round as usize) % 2;
+            let (prev, next) = replaced_pairs[watch_idx];
+            let expected_gen = round + 1;
+            watch_rank.store(watch_idx, Ordering::Relaxed);
+            watch_prev.store(prev.0, Ordering::Relaxed);
+            watch_next.store(next.0, Ordering::Relaxed);
+            watch_gen.store(expected_gen, Ordering::Release);
+            match ack_rx.recv_timeout(WAIT_LIMIT) {
+                Ok(got) => {
+                    assert_eq!(got, expected_gen, "out-of-order replacement ack");
+                    acked += 1;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) if done.load(Ordering::Acquire) => break,
+                Err(err) => panic!(
+                    "no reader acknowledged replacement {next:?} (predecessor {prev:?}) in round {round}: {err:?}"
+                ),
             }
             for id in ids.drain(..) {
                 let row = replica.objects.read_row(id).expect("row to remove");
@@ -979,7 +975,7 @@ fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
                     .remove(&replica.store, row.id, row.revision)
                     .is_some());
             }
-            if round + 1 < 25 {
+            if round + 1 < ROUNDS {
                 for (rank, url) in urls.iter().enumerate() {
                     let facts = WorkerFacts {
                         dp_rank: rank as u16,
@@ -996,11 +992,13 @@ fn concurrent_hot_lookups_stay_consistent_during_membership_churn() {
                 }
             }
         }
+        acked
     });
 
-    assert!(count_hits.load(Ordering::Relaxed) >= 4);
-    assert!(object_hits.load(Ordering::Relaxed) >= 4);
-    assert!(rank_hits.load(Ordering::Relaxed) >= 4);
+    assert_eq!(acked_rounds, ROUNDS);
+    assert!(count_hits.load(Ordering::Relaxed) >= 4 + ROUNDS as usize);
+    assert!(object_hits.load(Ordering::Relaxed) >= 4 + ROUNDS as usize);
+    assert!(rank_hits.load(Ordering::Relaxed) >= 4 + ROUNDS as usize);
     assert_row_table_parity(&replica.objects);
     assert!(replica.objects.published.load().is_empty());
 }

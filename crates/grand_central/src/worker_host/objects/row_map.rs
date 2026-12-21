@@ -9,7 +9,7 @@ const BITS: u32 = 4;
 const MASK: u64 = (1 << BITS) - 1;
 
 /// SplitMix64 finalizer: bijection on `u64`, so distinct keys cannot collide and depth is <= 16.
-pub(super) fn hash_key(id: WorkerId) -> u64 {
+fn hash_key(id: WorkerId) -> u64 {
     let mut x = id.0;
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -281,3 +281,7 @@ impl<'a, V> Iterator for RowIter<'a, V> {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/worker_host/objects/row_map/tests.rs"]
+mod tests;
