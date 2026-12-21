@@ -169,7 +169,7 @@ impl PoolMembers {
         let Some(admitted) = engine.admitted() else {
             return (None, false);
         };
-        let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
+        let Some((admission, every, catches, labels)) = engine.admission_for(model, phase) else {
             return (None, false);
         };
         // An empty pool has no verdicts. Only a scheduler needs its membership.
@@ -184,7 +184,7 @@ impl PoolMembers {
         let live = Some(Arc::downgrade(self.live.get_or_init(Arc::default)));
         let list = (&self.workers, live, records.ids(), cut);
         let woke = admitted.staffed_into(&load_limits, pool, list, loads, (&own.clock, now), drops);
-        (Some((load_limits, every)), woke)
+        (Some((load_limits, every && catches)), woke)
     }
 
     /// The byte is of the list's first model: a gateway's list is one model's.
@@ -784,7 +784,7 @@ pub(super) fn pair_unleased_keeping(
 }
 
 #[inline(always)]
-fn pair_sides<'m>(
+pub(super) fn pair_sides<'m>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'m>,
     wires: WireModes,
