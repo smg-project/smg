@@ -2683,16 +2683,16 @@ async fn delayed_split_removal_claim_defers_while_another_removal_is_live() {
         .expect("removal 3 claims");
     let id_3 = claim_3.claim_id;
 
-    queue
-        .submit_with_claim(Work::Removal("r3"), claim_3)
-        .await
-        .unwrap();
+    assert_eq!(
+        queue.submit_with_claim(Work::Removal("r3"), claim_3).await,
+        Ok(true)
+    );
     assert_eq!(next(&mut started).await, "r3");
 
-    queue
-        .submit_with_claim(Work::Removal("r1"), claim_1)
-        .await
-        .unwrap();
+    assert_eq!(
+        queue.submit_with_claim(Work::Removal("r1"), claim_1).await,
+        Ok(false)
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(10), started.recv())
             .await
@@ -2837,4 +2837,152 @@ async fn worker_jobs_in_flight_stays_true_during_live_removal_after_patch_clears
     .await
     .expect("deferred second DELETE finishes and releases live_removals");
     assert!(!jobs.job_in_flight(url));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_deferred_removal_guard_outside_tokio_still_wakes_acknowledged_plain_removal() {
+    let key = Work::Removal("a").key();
+    let (a_tx, a_rx) = oneshot::channel();
+    let (host, mut started, _) = RaceHost::new(vec![("a", a_rx)]);
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 4,
+        },
+        Arc::downgrade(&host),
+    );
+
+    let held = queue.tx.reserve().await.unwrap();
+
+    let mut submit_a = Box::pin(queue.submit(Work::Removal("a")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut submit_a)
+            .await
+            .is_err()
+    );
+
+    let mut submit_b = Box::pin({
+        let queue = Arc::clone(&queue);
+        async move { queue.submit_or_defer(Work::Removal("b")).await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut submit_b)
+            .await
+            .is_err()
+    );
+    assert!(
+        queue.status_claims.live_removals.contains(key),
+        "submit_or_defer(B) must hold the live removal guard before its slot opens"
+    );
+
+    drop(held);
+    assert_eq!(submit_a.await, Ok(()));
+    assert!(
+        queue.kept.get(key).is_some_and(|slots| !slots.is_empty()),
+        "plain removal A is acknowledged and deferred behind B's guard"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started.recv())
+            .await
+            .is_err(),
+        "A must not run while B still holds the removal guard"
+    );
+
+    std::thread::spawn(move || {
+        assert!(Handle::try_current().is_err());
+        drop(submit_b);
+    })
+    .join()
+    .unwrap();
+
+    let started_job = tokio::time::timeout(Duration::from_secs(1), started.recv())
+        .await
+        .expect(
+            "dropping B outside Tokio must wake acknowledged removal A while the runtime is alive",
+        )
+        .expect("host stays alive");
+    assert_eq!(started_job, "a");
+
+    let status = queue
+        .get_status(key)
+        .expect("woken removal A tracks processing status");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Removal", "processing")
+    );
+    a_tx.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
+    assert!(queue.status_claims.live_removals.is_empty());
+    assert!(queue.kept.get(key).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn claimed_removal_reports_deferred_when_plain_removal_wins_slot_first() {
+    let url = "http://cleanup-race:8000";
+    let health = WorkerJob::Remove {
+        url: url.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Health,
+    };
+    let cleanup = WorkerJob::Remove {
+        url: url.to_string(),
+        expected_revisions: None,
+        asker: WorkerJobAsker::Api,
+    };
+    let ScriptQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<WorkerJob>::new(false);
+
+    let held = queue.tx.reserve().await.unwrap();
+    let mut health_submit = Box::pin(queue.submit(health));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut health_submit)
+            .await
+            .is_err()
+    );
+
+    let claim = queue
+        .claim_status_if_idle(&cleanup)
+        .expect("cleanup claims before health removal gets the slot");
+    let mut cleanup_submit = Box::pin(queue.submit_with_claim(cleanup, claim));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut cleanup_submit)
+            .await
+            .is_err()
+    );
+
+    drop(held);
+    assert_eq!(health_submit.await, Ok(()));
+    assert!(matches!(
+        next(&mut started).await,
+        WorkerJob::Remove {
+            asker: WorkerJobAsker::Health,
+            ..
+        }
+    ));
+    assert_eq!(
+        cleanup_submit.await,
+        Ok(false),
+        "claimed removal deferred behind a live health removal must report false"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started.recv())
+            .await
+            .is_err(),
+        "deferred cleanup must wait until the live health removal finishes"
+    );
+
+    release.send(()).unwrap();
+    assert!(matches!(
+        next(&mut started).await,
+        WorkerJob::Remove {
+            asker: WorkerJobAsker::Api,
+            ..
+        }
+    ));
+    wait_status_cleared(&queue, url).await;
+    assert!(queue.status_claims.live_removals.is_empty());
 }

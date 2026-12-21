@@ -394,13 +394,11 @@ async fn queue_removal(
         ),
         asker,
     };
-    if let Some(claim) = queue.claim_status_if_idle(&job) {
-        return queue
-            .submit_with_claim(job, claim)
-            .await
-            .map(|()| CleanupRemoval::Queued);
-    }
-    let submitted = queue.submit_or_defer(job).await?;
+    let submitted = if let Some(claim) = queue.claim_status_if_idle(&job) {
+        queue.submit_with_claim(job, claim).await?
+    } else {
+        queue.submit_or_defer(job).await?
+    };
     Ok(if submitted {
         CleanupRemoval::Queued
     } else {

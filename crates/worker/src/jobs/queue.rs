@@ -138,6 +138,7 @@ impl Drop for LiveRemoval {
 pub struct JobQueue<H: JobHost> {
     tx: mpsc::Sender<Queued<H::Job>>,
     host: Weak<H>,
+    runtime: Option<Handle>,
     status_map: Arc<DashMap<String, JobStatus>>,
     status_claims: Arc<Claims>,
     concurrency_limit: Arc<Semaphore>,
@@ -162,6 +163,8 @@ pub enum JobOutcomeError {
     Failed(String),
     /// The job did not end within the wait; it keeps running.
     TimedOut(Duration),
+    /// Another caller is already waiting on the key, or a removal reached its slot while another
+    /// removal of its key is live.
     InFlight(String),
 }
 
@@ -275,6 +278,7 @@ mod slots {
 #[must_use = "dropping StatusClaim releases the claim; pass it to submit_with_claim"]
 pub struct StatusClaim<H: JobHost> {
     host: Weak<H>,
+    runtime: Option<Handle>,
     status_map: Arc<DashMap<String, JobStatus>>,
     status_claims: Arc<Claims>,
     kept: Arc<DashMap<String, Kept<H::Job>>>,
@@ -361,6 +365,7 @@ impl<H: JobHost> JobQueue<H> {
         let queue = Arc::new(Self {
             tx,
             host: host.clone(),
+            runtime: Some(Handle::current()),
             status_map: status_map.clone(),
             status_claims: status_claims.clone(),
             concurrency_limit: concurrency_limit.clone(),
@@ -443,19 +448,22 @@ impl<H: JobHost> JobQueue<H> {
             .map(|id| self.make_claim(k.to_string(), t, id))
     }
 
-    /// Submit a job with the token returned by [`Self::claim_status_if_idle`].
+    /// Submit a job with the token returned by [`Self::claim_status_if_idle`]. Returns `Ok(true)`
+    /// when dispatched onto the queue; a removal that reaches its slot while another removal of
+    /// its key runs gives up the claim, is kept to run after that one, and returns `Ok(false)`
+    /// (or `Ok(true)` if the running removal cleared in time to dispatch the same group).
     pub async fn submit_with_claim(
         &self,
         job: H::Job,
         claim: StatusClaim<H>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if !Arc::ptr_eq(&self.status_map, &claim.status_map)
             || claim.url != job.key()
             || claim.job_type != job.job_type()
         {
             return Err("status claim does not match job or queue".to_string());
         }
-        self.submit_inner(job, Some(claim), None).await.map(|_| ())
+        self.submit_inner(job, Some(claim), None).await
     }
 
     /// Only the caller that holds the claim can prepare the job and pass it to
@@ -483,6 +491,7 @@ impl<H: JobHost> JobQueue<H> {
     fn make_claim(&self, url: String, job_type: &'static str, claim_id: u64) -> StatusClaim<H> {
         StatusClaim {
             host: self.host.clone(),
+            runtime: self.runtime.clone(),
             status_map: self.status_map.clone(),
             status_claims: self.status_claims.clone(),
             kept: self.kept.clone(),
@@ -627,7 +636,7 @@ impl<H: JobHost> JobQueue<H> {
         if !claim.kept.contains_key(url) {
             return;
         }
-        let Ok(runtime) = Handle::try_current() else {
+        let Some(runtime) = claim.runtime.clone().or_else(|| Handle::try_current().ok()) else {
             debug!(
                 "No runtime is entered: the jobs kept behind the {} job for worker={} wait for the next job under their key",
                 job_type,
@@ -753,7 +762,8 @@ impl<H: JobHost> JobQueue<H> {
         }
     }
 
-    /// Submits a job without first claiming its key.
+    /// Submits a job without first claiming its key. A removal that reaches its slot while another
+    /// removal of its key runs is kept and runs after that one.
     pub async fn submit(&self, job: H::Job) -> Result<(), String> {
         self.submit_inner(job, None, None).await.map(|_| ())
     }
@@ -790,6 +800,7 @@ impl<H: JobHost> JobQueue<H> {
         let held_live = claim.as_mut().and_then(|c| c.live_removal.take());
         let live = (job.is_removal() && held_live.is_none())
             .then_some((&self.status_map, &self.status_claims));
+        let mut dispatched = true;
         let (claim_id, live_removal) =
             match Self::write_pending(&self.status_map, c, &worker_url, job_type, prior, live) {
                 Some((id, new_live)) => (id, held_live.or(new_live)),
@@ -798,16 +809,18 @@ impl<H: JobHost> JobQueue<H> {
                     if waiter.is_some() {
                         return Ok(false);
                     }
+                    let removal_asker = job.asker().cloned();
                     Self::keep(&self.kept, &worker_url, job);
                     let Some(next) = Self::take_next(&self.kept, &worker_url, |n| {
                         claim = self.claim_if_free(n);
                         claim.is_some()
                     }) else {
-                        return Ok(true);
+                        return Ok(false);
                     };
+                    dispatched = next.is_removal() && next.asker() == removal_asker.as_ref();
                     job = next;
                     let Some(c) = claim.as_mut() else {
-                        return Ok(true);
+                        return Ok(false);
                     };
                     (c.claim_id, c.live_removal.take())
                 }
@@ -835,10 +848,12 @@ impl<H: JobHost> JobQueue<H> {
             queue_depth,
             available_permits
         );
-        Ok(true)
+        Ok(dispatched)
     }
 
-    /// A job that outlives `timeout` keeps running and its outcome is dropped.
+    /// A job that outlives `timeout` keeps running and its outcome is dropped. A removal that
+    /// reaches its slot while another removal of its key runs is refused with
+    /// [`JobOutcomeError::InFlight`].
     pub async fn submit_and_wait(
         &self,
         job: H::Job,

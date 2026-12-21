@@ -3753,3 +3753,65 @@ async fn a_late_failed_create_preserves_a_retrys_in_flight_status_and_blocks_a_t
     .expect("retry registration completed");
     assert!(context.worker_registry.get(&retry.worker_id).is_some());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_registration_cleanup_reports_behind_when_a_health_removal_wins_the_slot() {
+    use crate::{
+        app_context::testing::app_context_for_tests, routers::common::snapshot::WorkerRegistry,
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let context = app_context_for_tests(RouterConfig::default(), Arc::clone(&registry));
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 0,
+        },
+        Arc::downgrade(&context),
+    );
+    context.worker_job_queue.set(Arc::clone(&queue)).ok();
+    let url = "http://w:8000";
+    let entries = HashMap::from([("worker-id".to_string(), 1u64)]);
+    let health = Job::RemoveWorker {
+        url: url.to_string(),
+        expected_revisions: Some(HashMap::from([("health-id".to_string(), Some(1u64))])),
+        asker: WorkerJobAsker::Health,
+    };
+    QueueTest::hold_url_for_tests(&queue, url, Job::REGISTRATION_TYPE);
+
+    let held = QueueTest::reserve_slot(&queue).await.unwrap();
+    let mut health_submit = Box::pin(queue.submit(health));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), &mut health_submit)
+            .await
+            .is_err()
+    );
+    let mut cleanup = Box::pin(queue_removal(&context, url, entries, WorkerJobAsker::Api));
+    assert!(tokio::time::timeout(Duration::from_millis(1), &mut cleanup)
+        .await
+        .is_err());
+
+    drop(held);
+    assert_eq!(health_submit.await, Ok(()));
+    assert_eq!(
+        cleanup.await,
+        Ok(CleanupRemoval::Behind),
+        "cleanup deferred behind a health removal that won the slot must report Behind"
+    );
+
+    let slots = QueueTest::state(&queue)
+        .kept
+        .get(url)
+        .expect("deferred cleanup is kept behind the health removal");
+    let Some(Job::RemoveWorker {
+        expected_revisions: Some(pins),
+        asker: WorkerJobAsker::Api,
+        ..
+    }) = slots.removals.front()
+    else {
+        panic!("the kept job is the deferred API cleanup removal");
+    };
+    assert_eq!(
+        pins,
+        &HashMap::from([("worker-id".to_string(), Some(1u64))])
+    );
+}

@@ -1,7 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use dashmap::{DashMap, DashSet};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, Semaphore},
+};
 
 pub use super::slots::{Kept, Outcomes, Waiter, WaiterSlot};
 use super::{JobHost, JobQueue, Queued};
@@ -32,6 +35,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         let queue = Arc::new(JobQueue {
             tx,
             host: Arc::downgrade(host),
+            runtime: Handle::try_current().ok(),
             status_map: Arc::default(),
             status_claims: Arc::default(),
             concurrency_limit: Arc::new(Semaphore::new(config.max_concurrent_jobs)),
