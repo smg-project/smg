@@ -818,10 +818,10 @@ struct RoutingArgs {
     /// --priority-scheduler-config. The document caps each tenant's priority
     /// as that file and --priority-scheduler-default-max-class say, for the
     /// tenants that --trust-tenant-header lets a request have. A start
-    /// checks the rest of the command line. A setting the document cannot
-    /// say yet, a scheduler setting that cannot be read, and a part of the
-    /// document this build's controller does not run yet, is named in one
-    /// sentence on stderr, and the exit is then a failure
+    /// checks the rest of the command line. A setting the document cannot say yet, a scheduler
+    /// setting that cannot be read, a part of the document this build's controller does not run
+    /// yet, or a served request family the document binds no plan for, is named in one sentence
+    /// on stderr, and the exit is then a failure
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
 

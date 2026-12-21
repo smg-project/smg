@@ -39,6 +39,9 @@ const RICH_SPEC: &str = r#"
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   cache:
     filter: [healthy]
@@ -51,7 +54,6 @@ profiles:
     pick: round-robin
 sessions:
   sticky:
-    sticky_header: x-session-id
     inflight_cap: 4
 admissions:
   gate:
