@@ -3832,3 +3832,226 @@ async fn canceled_duplicate_add_deferred_retire_keeps_wedged_veto_across_kind_sw
     );
     collector.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canceled_overlapping_loads_add_after_switch_leave_keeps_wedged_veto() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://overlap-after-switch-leave:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (entered_tx, release_rx), |r| {
+        r.engine_silence_ms.is_some()
+    });
+    let stalled_batch = KvEventBatch {
+        dp_rank: Some(1),
+        load: Some(EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(5_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let engine = ScriptedEngine::new(Script::Split {
+        events: Box::new(Script::Open),
+        loads: Box::new(Script::StreamOpen(vec![
+            Ok(load_of(1, 1)),
+            Ok(stalled_batch),
+        ])),
+    });
+    let collector = new_collector();
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank = engine.rank_worker(base, 1, 4);
+    let url = rank.url().to_string();
+    let loads_key = KvEventCollector::<RecordingHost>::slot_key(&rank, SubscriptionKind::Loads);
+    registry.register(Arc::clone(&rank)).expect("register rank");
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("stalled push_load entered")
+        .expect("entered channel");
+    let rt = rank.runtime_state().expect("runtime");
+    assert!(rt.pushes_load_records());
+    assert_eq!(rank.stall_reason(), None);
+
+    let mut switch = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Events));
+    poll_fn(|cx| {
+        assert!(
+            switch.as_mut().poll(cx).is_pending(),
+            "Loads->Events switch waits on gated Loads slot R1"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    assert!(
+        collector.worker_handles.lock().await.key_of(&url).is_none(),
+        "switch left Loads before overlapping add starts"
+    );
+    assert!(
+        collector.slot_ids(&loads_key).await.1.is_some(),
+        "draining Loads slot R1 is still paused in push_load"
+    );
+
+    {
+        let mut overlap = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Loads));
+        poll_fn(|cx| {
+            assert!(
+                overlap.as_mut().poll(cx).is_pending(),
+                "overlapping Loads add waits on draining Loads slot R1"
+            );
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), &mut switch)
+        .await
+        .expect("Loads->Events switch finishes after R1 exits");
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("Events stream opens");
+
+    assert!(collector.slot_ids(&url).await.0.is_some());
+    assert_eq!(
+        (
+            rank.stall_reason(),
+            rt.engine_stalled(),
+            rt.pushes_load_records(),
+        ),
+        (Some(StallReason::Wedged), true, true),
+        "canceled overlapping Loads add after switch leave must not erase fresh Wedged veto"
+    );
+    collector.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passive_retry_wait_keeps_fresh_wedged_veto_when_retry_succeeds() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    let base = "grpc://passive-retry-keeps-wedged:9000";
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let sink = GatedLoadSink::when(monitor, (entered_tx, release_rx), |r| {
+        r.engine_silence_ms.is_some()
+    });
+    let stalled_batch = KvEventBatch {
+        dp_rank: Some(1),
+        load: Some(EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(5_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::StreamOpen(vec![Ok(load_of(1, 1)), Ok(stalled_batch)]),
+        Script::Open,
+    ]));
+    let collector = new_collector();
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let rank = engine.rank_worker(base, 1, 4);
+    let url = rank.url().to_string();
+    let loads_key = KvEventCollector::<RecordingHost>::slot_key(&rank, SubscriptionKind::Loads);
+    registry.register(Arc::clone(&rank)).expect("register rank");
+    collector
+        .on_worker_added(&rank, SubscriptionKind::Loads)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("stalled push_load entered")
+        .expect("entered channel");
+    let rt = rank.runtime_state().expect("runtime");
+    assert!(rt.pushes_load_records());
+
+    let mut switch = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Events));
+    poll_fn(|cx| {
+        assert!(
+            switch.as_mut().poll(cx).is_pending(),
+            "Loads->Events switch waits on gated Loads slot R1"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    assert!(collector.worker_handles.lock().await.key_of(&url).is_none());
+    assert!(collector.slot_ids(&loads_key).await.1.is_some());
+
+    let mut deferred_done = collector.deferred_retires.subscribe();
+    let slot_guard = collector.worker_handles.lock().await;
+    let mut retry = Box::pin(collector.on_worker_added(&rank, SubscriptionKind::Loads));
+    poll_fn(|cx| {
+        assert!(
+            retry.as_mut().poll(cx).is_pending(),
+            "retry suspends on contended slot lock ahead of deferred cleanup"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    drop(switch);
+    drop(slot_guard);
+
+    tokio::select! {
+        biased;
+        () = &mut retry => panic!("retry must wait on gated Loads slot R1"),
+        res = tokio::time::timeout(Duration::from_secs(5), deferred_done.changed()) => {
+            res.expect("canceled switch deferred cleanup ran")
+                .expect("deferred retire channel open");
+        }
+    }
+    assert!(
+        !rt.pushes_load_records(),
+        "canceled switch deferred cleanup clears pushed_loads during passive retry wait"
+    );
+
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), &mut retry)
+        .await
+        .expect("retry joins Loads after R1 lifts");
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("rejoined Loads stream opens");
+
+    assert!(collector.slot_ids(&loads_key).await.0.is_some());
+    assert_eq!(
+        (
+            rank.stall_reason(),
+            rt.engine_stalled(),
+            rt.pushes_load_records(),
+        ),
+        (Some(StallReason::Wedged), true, true),
+        "canceled switch deferred cleanup must not queue_forget and erase fresh Wedged veto before passive retry joins"
+    );
+    collector.stop().await;
+}
