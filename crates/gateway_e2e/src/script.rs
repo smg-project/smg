@@ -461,7 +461,7 @@ async fn run_steps<'a>(
                     Step::Replace(_) => Some(true),
                     _ => None,
                 };
-                let ctx = (&mut *gw_open, open_ended, &mut *seen);
+                let ctx = (&mut *gw_open, open_ended, open_echoed, &mut *seen);
                 gateway_step((n, index, start), bed, client, started, open, ctx)
                     .await
                     .with_context(at)?;
@@ -505,7 +505,12 @@ async fn gateway_step(
     client: &Client,
     started: Instant,
     open: &mut JoinSet<Result<()>>,
-    (gw_open, open_ended, seen): (&mut GatewayOpen, &OpenEnded, &mut Seen),
+    (gw_open, open_ended, open_echoed, seen): (
+        &mut GatewayOpen,
+        &OpenEnded,
+        &OpenEchoed,
+        &mut Seen,
+    ),
 ) -> Result<()> {
     if start.is_none() || bed.gateway_alive(name) == Some(true) {
         let page = page_beside(open, client, bed, Some(name)).await?;
@@ -513,6 +518,7 @@ async fn gateway_step(
             page.iter().any(|s| s.name == SPEC_GENERATION),
             "the gateway `{name}` metrics page before kill lacks `{SPEC_GENERATION}`"
         );
+        rebind_open_echoed(open_echoed, &mut seen.receipts);
         let (explained, local_hits) = if bed.explain_sample {
             let first = bed.gateway_names().first().map(String::as_str) == Some(name);
             let url = bed.gateway(Some(name))?;

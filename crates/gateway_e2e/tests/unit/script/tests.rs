@@ -605,6 +605,7 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
         )
     });
     let open_ended: OpenEnded = Arc::default();
+    let open_echoed: OpenEchoed = Arc::default();
 
     // 1. Live open task stays connected while paused inside reap_program, then is discarded.
     let mut bed = bed_of(&[]);
@@ -622,7 +623,7 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
     let mut seen = Seen::default();
     let started = Instant::now();
     tokio::select! {
-        res = gateway_step(("gateway", 0, None), &mut bed, &client, started, &mut open, (&mut gw_open, &open_ended, &mut seen)) => {
+        res = gateway_step(("gateway", 0, None), &mut bed, &client, started, &mut open, (&mut gw_open, &open_ended, &open_echoed, &mut seen)) => {
             panic!("gateway_step finished before reap pause: {res:?}");
         }
         () = reap_entered.notified() => {
@@ -659,7 +660,7 @@ async fn gateway_kill_discards_its_open_requests_and_keeps_prior_and_other_failu
         &client,
         Instant::now(),
         &mut open,
-        (&mut gw_open, &open_ended, &mut seen),
+        (&mut gw_open, &open_ended, &OpenEchoed::default(), &mut seen),
     )
     .await
     .unwrap();
@@ -732,7 +733,7 @@ async fn gateway_kill_catches_open_failure_that_finished_just_before_kill() {
             &client,
             Instant::now(),
             &mut open,
-            (&mut gw_open, &open_ended, &mut seen),
+            (&mut gw_open, &open_ended, &OpenEchoed::default(), &mut seen),
         )
         .await;
         let err = step_res
@@ -803,7 +804,7 @@ async fn gateway_kill_records_interruption_time_in_open_ended() {
         &client,
         started,
         &mut open,
-        (&mut gw_open, &open_ended, &mut seen),
+        (&mut gw_open, &open_ended, &OpenEchoed::default(), &mut seen),
     )
     .await
     .unwrap();
@@ -893,7 +894,7 @@ async fn gateway_kill_catches_stream_cut_during_pre_kill_scrape() {
         &client,
         Instant::now(),
         &mut open,
-        (&mut gw_open, &open_ended, &mut seen),
+        (&mut gw_open, &open_ended, &OpenEchoed::default(), &mut seen),
     )
     .await;
     let err = step_res
@@ -930,7 +931,7 @@ async fn gateway_kill_rejects_empty_or_malformed_pre_kill_metrics_page() {
         &client,
         Instant::now(),
         &mut open,
-        (&mut gw_open, &open_ended, &mut seen),
+        (&mut gw_open, &open_ended, &OpenEchoed::default(), &mut seen),
     )
     .await
     .expect_err("malformed pre-kill metrics response must be rejected");
@@ -947,7 +948,7 @@ async fn gateway_kill_rejects_empty_or_malformed_pre_kill_metrics_page() {
         &client,
         Instant::now(),
         &mut open,
-        (&mut gw_open, &open_ended, &mut seen),
+        (&mut gw_open, &open_ended, &OpenEchoed::default(), &mut seen),
     )
     .await
     .expect_err("empty pre-kill metrics response must be rejected");
@@ -1103,7 +1104,7 @@ async fn gateway_kill_does_not_suppress_cut_before_kill_starts() {
         &client,
         Instant::now(),
         &mut open,
-        (&mut gw_open, &open_ended, &mut seen),
+        (&mut gw_open, &open_ended, &OpenEchoed::default(), &mut seen),
     )
     .await;
     let err = step_res
@@ -1886,5 +1887,179 @@ expect:
     assert!(
         replace_at <= registered_at,
         "replacement cutoff ({replace_at:?}) must be captured before registering the new worker ({registered_at:?})"
+    );
+}
+
+#[tokio::test]
+async fn gateway_kill_drains_open_echoed_before_pre_kill_explain_lookup() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+    };
+
+    use crate::bed::tests::with_standing_gateway;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[("a", "grpc://127.0.0.1:7001")]);
+    let grpc_worker: crate::cell::Worker = serde_yaml::from_str("{ name: a, wire: grpc }").unwrap();
+    on_port(&mut bed, "a", 7001, &grpc_worker);
+    let admin = serving(|read| {
+        let count = u64::from(read > 0);
+        json!({
+            "workers": [{ "worker": "grpc:7001", "requests": count }],
+            "records": [],
+            "next": 0
+        })
+    });
+    with_admin(&mut bed, "a", &admin, "grpc:7001");
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| http_page("smg_policy_spec_generation 1\n"))
+    );
+    bed.explain_sample = true;
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let (release_504_tx, release_504_rx) = mpsc::channel::<()>();
+    let release_504_rx = Arc::new(Mutex::new(Some(release_504_rx)));
+    let explained_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let explained_paths_srv = Arc::clone(&explained_paths);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let rx_slot = Arc::clone(&release_504_rx);
+            let paths = Arc::clone(&explained_paths_srv);
+            thread::spawn(move || {
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                if first.starts_with("POST /v1/chat/completions ") {
+                    if let Some(rx) = rx_slot.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    let body = r#"{"error":{"code":"call_upstream_timeout"}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 504 Gateway Timeout\r\ncontent-type: application/json\r\n\
+                         x-request-id: gw-slow-504\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                } else if let Some(path) = first
+                    .split_whitespace()
+                    .nth(1)
+                    .filter(|p| p.starts_with("/policy/explain/"))
+                {
+                    paths.lock().unwrap().push(path.to_string());
+                    let reply = if path == "/policy/explain/gw-slow-504" {
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: 2\r\nconnection: close\r\n\r\n{}"
+                            .to_string()
+                    } else {
+                        let body = r#"{"error":"not kept","code":"DECISION_NOT_KEPT"}"#;
+                        format!(
+                            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+        }
+    });
+    *gateway_of(&mut bed) = gw_addr;
+
+    let cell = crate::cell::parse(
+        "
+shows: Pre-kill explain lookup drains open_echoed before querying stopped gateway.
+controller: { replicas: [lead] }
+gateway:
+  args: [--request-id-headers, x-alt]
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: slow, open: true, ends: [{ status: 504 }] }
+  - kill: gateway
+  - restart: gateway
+expect:
+  - received: { a: 1 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (mut open, mut gw_open) = (JoinSet::new(), GatewayOpen::new());
+    let (mut own, mut seen) = (BTreeMap::new(), Seen::default());
+    let open_ended: OpenEnded = Arc::default();
+    let open_echoed: OpenEchoed = Arc::default();
+    let open_listed: OpenListed = Arc::default();
+    let started = Instant::now();
+
+    let send_only = Cell {
+        script: cell.script[0..1].to_vec(),
+        ..cell.clone()
+    };
+    run_steps(
+        &send_only,
+        &mut bed,
+        &client,
+        started,
+        &mut open,
+        &mut gw_open,
+        &open_ended,
+        &open_echoed,
+        &open_listed,
+        &mut own,
+        &mut seen,
+    )
+    .await
+    .unwrap();
+    assert!(seen.receipts.sent[0].echoed_id.is_none());
+
+    release_504_tx.send(()).unwrap();
+    open.join_next().await.unwrap().unwrap().unwrap();
+    assert!(seen.receipts.sent[0].echoed_id.is_none());
+    assert_eq!(open_echoed.lock().unwrap().len(), 1);
+
+    let kill_only = Cell {
+        script: cell.script[1..2].to_vec(),
+        ..cell.clone()
+    };
+    run_steps(
+        &kill_only,
+        &mut bed,
+        &client,
+        started,
+        &mut open,
+        &mut gw_open,
+        &open_ended,
+        &open_echoed,
+        &open_listed,
+        &mut own,
+        &mut seen,
+    )
+    .await
+    .unwrap();
+    bed.stop().await;
+
+    let sent_id = seen.receipts.sent[0].id.clone();
+    assert_eq!(
+        explained_paths.lock().unwrap().as_slice(),
+        ["/policy/explain/gw-slow-504"],
+        "pre-kill explain lookup must query the late echoed ID rather than the original ID"
+    );
+    assert_eq!(seen.stopped_gateways.len(), 1);
+    assert!(
+        seen.stopped_gateways[0]
+            .explained
+            .locally
+            .contains(&sent_id),
+        "stopped gateway must keep the explain hit for the late listed open response"
+    );
+    assert_eq!(
+        seen.stopped_gateways[0].local_hits,
+        vec![(sent_id, "slow".to_string())]
     );
 }

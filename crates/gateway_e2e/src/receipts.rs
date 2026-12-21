@@ -492,15 +492,16 @@ struct OwnerMaps<'a> {
 }
 
 fn each_http_key<'a>(entry: &'a Sent, mut f: impl FnMut(&'a str)) {
-    f(entry.id.as_str());
     let trimmed = entry.id.trim_matches([' ', '\t']);
-    if trimmed != entry.id && (!entry.rewrites_x_request_id() || is_acceptable_inbound_id(trimmed))
-    {
-        f(trimmed);
-    } else if entry.rewrites_x_request_id() && !is_acceptable_inbound_id(trimmed) {
+    if entry.rewrites_x_request_id() && !is_acceptable_inbound_id(trimmed) {
         if let Some(echoed) = entry.echoed_id.as_deref() {
             f(echoed);
         }
+        return;
+    }
+    f(entry.id.as_str());
+    if trimmed != entry.id {
+        f(trimmed);
     }
 }
 

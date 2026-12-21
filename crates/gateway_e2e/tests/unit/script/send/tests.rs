@@ -2062,9 +2062,95 @@ fn custom_selected_request_id_echo_does_not_collide_with_forwarded_http_header()
             x_request_id: Some("dup".to_string()),
         },
     ]);
+    assert_eq!(
+        rewritten.unmatched.len(),
+        2,
+        "shared rewritten HTTP key `dup` must leave both receipts unmatched"
+    );
     assert!(
         rewritten.ambiguity(" dup").is_some(),
         "rewritten `x-request-id` echo `dup` must still flag ambiguity with trimmed `\" dup\"`"
     );
     assert!(rewritten.ambiguity("bad id").is_some());
+}
+
+#[test]
+fn rewritten_invalid_x_request_id_does_not_claim_rejected_raw_http_key() {
+    let bed = bed();
+    let client = http::client().unwrap();
+    let id_headers = vec!["x-correlation-id".to_string(), "x-request-id".to_string()];
+
+    // Closed / echoed: s1 selects and rewrites invalid `x-request-id: "bad id"` to a fresh ID;
+    // s2 selects `x-correlation-id: c2`, so hyper forwards trimmed `x-request-id: "bad id"`.
+    let mut receipts = Receipts::default();
+    let s1: SendStep =
+        serde_yaml::from_str("{ as: s1, headers: { x-request-id: \"bad id\" } }").unwrap();
+    let s2: SendStep = serde_yaml::from_str(
+        "{ as: s2, headers: { x-request-id: \" bad id\", x-correlation-id: c2 } }",
+    )
+    .unwrap();
+    requests(&s1, &id_headers, &bed, &client, &mut receipts).unwrap();
+    requests(&s2, &id_headers, &bed, &client, &mut receipts).unwrap();
+    receipts.rebind("s1", 0, "chatcmpl-fresh");
+    receipts.ingest([
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("chatcmpl-fresh".to_string()),
+        },
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("bad id".to_string()),
+        },
+    ]);
+    assert_eq!(
+        receipts.ambiguity(" bad id"),
+        None,
+        "forwarded trimmed `\" bad id\"` must not collide with rewritten `\"bad id\"`"
+    );
+    assert_eq!(receipts.attempts(" bad id"), 1);
+    assert_eq!(
+        receipts.ambiguity("bad id"),
+        None,
+        "rewritten invalid `x-request-id` must not retain its rejected raw HTTP key"
+    );
+    assert_eq!(receipts.attempts("bad id"), 1);
+    assert_eq!(receipts.unmatched.len(), 0);
+
+    // Unechoed open variant: even before s1 echoes, its rewritten invalid `x-request-id` never
+    // reaches the worker as `"bad id"`, so s2's forwarded `"bad id"` still matches uniquely.
+    let mut open_receipts = Receipts::default();
+    let s1_open: SendStep =
+        serde_yaml::from_str("{ as: s1, open: true, headers: { x-request-id: \"bad id\" } }")
+            .unwrap();
+    requests(&s1_open, &id_headers, &bed, &client, &mut open_receipts).unwrap();
+    requests(&s2, &id_headers, &bed, &client, &mut open_receipts).unwrap();
+    open_receipts.ingest([
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: String::new(),
+            x_request_id: Some("chatcmpl-fresh".to_string()),
+        },
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 2,
+            arrived_unix_ns: 200,
+            request_id: String::new(),
+            x_request_id: Some("bad id".to_string()),
+        },
+    ]);
+    assert_eq!(open_receipts.unmatched.len(), 1);
+    assert_eq!(open_receipts.ambiguity(" bad id"), None);
+    assert_eq!(open_receipts.attempts(" bad id"), 1);
 }
