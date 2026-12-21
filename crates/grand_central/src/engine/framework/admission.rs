@@ -2117,6 +2117,12 @@ impl Admission {
                 .iter()
                 .any(|rule| rule.terms.sizes_sends() || rule.left.is_some())
     }
+
+    fn sizes_prefill_sends(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.pool == 0 && (rule.terms.sizes_sends() || rule.left.is_some()))
+    }
 }
 
 #[derive(Debug)]
@@ -2468,6 +2474,12 @@ impl Admitted {
             .and_then(|admission| self.admissions.get(admission))
             .is_some_and(Admission::sizes_prompts);
         load || self.trues_at(at)
+    }
+
+    pub(crate) fn sizes_prefill_sends_at(&self, at: u32) -> bool {
+        self.of_binding(at)
+            .and_then(|admission| self.admissions.get(admission))
+            .is_some_and(Admission::sizes_prefill_sends)
     }
 
     #[cfg(feature = "follower")]

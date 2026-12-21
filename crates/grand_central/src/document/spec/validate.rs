@@ -1676,7 +1676,7 @@ impl PolicySpec {
         let reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
         for (name, profile) in &self.profiles {
-            let (built, by_key, asked) = check_profile(
+            let (built, by_key, asked, sizes_sends) = check_profile(
                 name,
                 profile,
                 &self.view,
@@ -1714,7 +1714,7 @@ impl PolicySpec {
             if within != 0 {
                 accounted.push((build.len(), within));
             }
-            build.push(built, asked);
+            build.push(built, asked, sizes_sends);
         }
         let host = Host {
             holds_requests: catalog.holds_requests(),

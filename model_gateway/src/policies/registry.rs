@@ -142,7 +142,7 @@ impl TextNeeds {
     /// No text question reads this bit: a route holding the body reads the id off the request and
     /// renders no text for it.
     const REQUEST_ID: u8 = 1 << 4;
-    /// Single-phase requests placed on prefill workers (`Phase::Single` text or `Phase::Prefill` prompt size).
+    /// Single-phase requests on prefill workers (`Phase::Single` text or shared prefill send sizing).
     const PREFILL_SINGLE_TEXT: u8 = 1 << 5;
 
     fn of(policy: &dyn LoadBalancingPolicy) -> Self {
@@ -193,16 +193,13 @@ impl TextNeeds {
     }
 
     fn of_pairs(engine: &Engine) -> Self {
-        let prefill = engine.needs_for_phase(Phase::Prefill);
-        let decode = engine.needs_for_phase(Phase::Decode);
-        let pair = Self::of_document(prefill).join(Self::of_document(decode));
+        let read = |phase| Self::of_document(engine.needs_for_phase(phase));
+        let pair = read(Phase::Prefill).join(read(Phase::Decode));
         let mut single = engine.needs_for_phase(Phase::Single);
-        single.prompt_size |= prefill.prompt_size;
-        if Self::of_document(single).answer(false, false) {
-            Self(pair.0 | Self::PREFILL_SINGLE_TEXT)
-        } else {
-            pair
-        }
+        single.prompt_size |= engine.sizes_prefill_sends();
+        let bit =
+            u8::from(Self::of_document(single).answer(false, false)) * Self::PREFILL_SINGLE_TEXT;
+        Self(pair.0 | bit)
     }
 
     fn prefill_single_text(self) -> bool {
@@ -785,11 +782,16 @@ impl PolicyRegistry {
 
     fn read_spec_again(&self, engine: &InProcess) {
         let spec = engine.spec();
-        let pairs = TextNeeds::of_pairs(spec.engine());
-        self.pair_text_needs.store(pairs.0, Ordering::Release);
         self.callers.read_spec(&spec);
         self.refresh_text_needs();
         Metrics::policy_spec_applied();
+    }
+
+    fn store_engine_text_needs(&self, spec: &AppliedSpec) {
+        self.pair_text_needs
+            .store(TextNeeds::of_pairs(spec.engine()).0, Ordering::Release);
+        self.text_needs
+            .store(TextNeeds::of_spec(spec).0, Ordering::Release);
     }
 
     #[inline]
@@ -832,14 +834,31 @@ impl PolicyRegistry {
         let shed = RouterConfig::shed_word_of(&document);
         let trees = &self.lent_trees;
         let followed = super::labels::trees_under(trees, workers, document, &spec);
-        // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
-        // is not met by the new spec without its tenant, which would take the cap of `"*"`.
-        self.callers.read_spec_too(&spec);
-        if let Err(stale) = engine.apply(spec) {
+        let applied = {
+            let _one_at_a_time = self.text_needs_refresh.lock();
+            // Joins what the next spec reads of a caller ahead of the put, so a request built meanwhile
+            // is not met by the new spec without its tenant, which would take the cap of `"*"`.
+            self.callers.read_spec_too(&spec);
+            self.pair_text_needs
+                .fetch_or(TextNeeds::of_pairs(spec.engine()).0, Ordering::AcqRel);
+            self.text_needs
+                .fetch_or(TextNeeds::of_spec(&spec).0, Ordering::AcqRel);
+            #[cfg(test)]
+            tests::on_put_pushed_step(engine, self, false);
+            let applied = engine.apply(spec);
+            let active = engine.spec();
+            if applied.is_err() {
+                self.callers.set_flags(&active);
+            }
+            self.store_engine_text_needs(&active);
+            applied
+        };
+        if let Err(stale) = applied {
             super::labels::trees_back(trees, followed);
-            self.callers.set_flags(&engine.spec());
             return Err(stale);
         }
+        #[cfg(test)]
+        tests::on_put_pushed_step(engine, self, true);
         workers.publish_again();
         self.read_spec_again(engine);
         let shed = shed.unwrap_or_else(|differs| {
@@ -1366,7 +1385,12 @@ impl PolicyRegistry {
     fn refresh_text_needs(&self) {
         let _one_at_a_time = self.text_needs_refresh.lock();
         let needs = match self.engine() {
-            Some(engine) => TextNeeds::of_spec(&engine.spec()),
+            Some(engine) => {
+                let spec = engine.spec();
+                self.pair_text_needs
+                    .store(TextNeeds::of_pairs(spec.engine()).0, Ordering::Release);
+                TextNeeds::of_spec(&spec)
+            }
             None => self.policies_text_needs(),
         };
         self.text_needs.store(needs.0, Ordering::Release);
@@ -1406,17 +1430,6 @@ impl PolicyRegistry {
             return TextNeeds(self.pair_text_needs.load(Ordering::Acquire)).prefill_single_text();
         }
         self.pair_needs_request_text()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn single_needs_prompt_size(&self) -> bool {
-        self.engine().is_some_and(|engine| {
-            engine
-                .spec()
-                .engine()
-                .needs_for_phase(Phase::Single)
-                .prompt_size
-        })
     }
 
     /// Whether `worker`'s stream carries its KV events into its model's
@@ -4207,6 +4220,15 @@ mod tests {
                 "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "gate" }]
             })
         };
+        let single_needs_prompt_size = |reg: &PolicyRegistry| {
+            reg.engine().is_some_and(|engine| {
+                engine
+                    .spec()
+                    .engine()
+                    .needs_for_phase(Phase::Single)
+                    .prompt_size
+            })
+        };
         let hinted = headers_with_tokens("1,2,3");
         for (order, metric, enforce, wants) in [
             ("smallest-first", "sent.requests", true, true),
@@ -4233,7 +4255,7 @@ mod tests {
                 "single body {order} / {metric} enforce={enforce}"
             );
             assert_eq!(
-                reg.single_needs_prompt_size(),
+                single_needs_prompt_size(&reg),
                 wants,
                 "single prompt_size {order} / {metric} enforce={enforce}"
             );
@@ -4330,7 +4352,7 @@ mod tests {
         ] {
             let reg = install(pair_admitted(admission));
             assert_eq!(reg.pair_needs_request_text(), wants, "pair {name}");
-            assert!(!reg.single_needs_prompt_size(), "pair single {name}");
+            assert!(!single_needs_prompt_size(&reg), "pair single {name}");
         }
 
         let mixed = install(json!({
@@ -4351,7 +4373,7 @@ mod tests {
         }));
         assert!(mixed.any_policy_needs_request_text(None));
         assert!(!mixed.pair_needs_request_text());
-        assert!(mixed.single_needs_prompt_size());
+        assert!(single_needs_prompt_size(&mixed));
 
         let conditional_pair = install(json!({
             "apiVersion": "smg.policy/v1",
@@ -4379,8 +4401,10 @@ mod tests {
             ]
         }));
         assert!(conditional_pair.pair_needs_request_text());
-        assert!(!conditional_pair.single_needs_prompt_size());
-        assert!(!PolicyRegistry::new(PolicyConfig::RoundRobin).single_needs_prompt_size());
+        assert!(!single_needs_prompt_size(&conditional_pair));
+        assert!(!single_needs_prompt_size(&PolicyRegistry::new(
+            PolicyConfig::RoundRobin
+        )));
     }
 
     #[test]
@@ -4540,30 +4564,110 @@ mod tests {
                     "admissions":{"gate":{"load_limits":{"decode":[{"limit":60,"metrics":[{"name":"sent.uncached_tokens"}]}]},
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000}]}}},
-                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
-                (true, true, true),
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, false),
             ),
             (
-                "smallest-first on sent.requests",
+                "smallest-first on decode sent.requests",
                 r#"{"apiVersion":"smg.policy/v1","generation":1,
                     "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                     "admissions":{"gate":{"load_limits":{"decode":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
-                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
-                (true, true, true),
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, false),
             ),
             (
-                "first-fit with sent.tokens",
+                "smallest-first on prefill sent.requests",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"load_limits":{"prefill":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
+                        "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
+                            "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}]}}},
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, false),
+            ),
+            (
+                "first-fit with decode sent.tokens",
                 r#"{"apiVersion":"smg.policy/v1","generation":1,
                     "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
                     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
                     "admissions":{"gate":{"load_limits":{"decode":[{"limit":10,"metrics":[{"name":"sent.tokens"}]}]},
                         "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":5},
                             "queues":[{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"first-fit"}]}}},
-                    "bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"}]}"#,
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, false),
+            ),
+            (
+                "pair token rate limit ahead of plain single",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+                    "admissions":{"gate":{"rate_limits":[{"by":"admission","tokens_per_minute":1000}]}},
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"admission":"gate"},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, false),
+            ),
+            (
+                "prefill prefix-affinity with least-cost sent.requests ahead of plain single",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{
+                        "ca":{"filter":["healthy"],"score":[
+                            {"prefix-affinity":{"source":"predictor","threshold":0.5}},
+                            {"least-cost":{"terms":{"sent.requests":1.0}}}
+                        ],"pick":"best"},
+                        "p":{"filter":["healthy"],"pick":"round-robin"}
+                    },
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"ca","decode":"p"}},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, false),
+            ),
+            (
+                "prefill has-room sent.tokens ahead of plain single",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{
+                        "hr":{"filter":["healthy",{"has-room":{"used":{"sent.tokens":1.0},"capacity_per_worker":1000}}],"pick":"round-robin"},
+                        "p":{"filter":["healthy"],"pick":"round-robin"}
+                    },
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"hr","decode":"p"}},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
                 (true, true, true),
+            ),
+            (
+                "prefill has-room request.prompt_tokens only ahead of plain single",
+                r#"{"apiVersion":"smg.policy/v1","generation":1,
+                    "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+                    "profiles":{
+                        "hr":{"filter":["healthy",{"has-room":{"used":{"request.prompt_tokens":1.0,"sent.requests":1.0},"capacity_per_worker":1000}}],"pick":"round-robin"},
+                        "p":{"filter":["healthy"],"pick":"round-robin"}
+                    },
+                    "bindings":[
+                        {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"hr","decode":"p"}},
+                        {"match":{"model":"*"},"profile":"p"}
+                    ]}"#,
+                (true, true, false),
             ),
             (
                 "first-fit request-only stays unsized",
@@ -4630,5 +4734,197 @@ mod tests {
         ] {
             assert_eq!(check(json), expected, "{label}");
         }
+    }
+
+    type PutPushedStep = (bool, u64, (bool, bool, bool));
+
+    thread_local! {
+        static PUT_PUSHED_LOG: std::cell::RefCell<Option<Vec<PutPushedStep>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn on_put_pushed_step(engine: &InProcess, reg: &PolicyRegistry, after_apply: bool) {
+        PUT_PUSHED_LOG.with(|log| {
+            if let Some(entries) = log.borrow_mut().as_mut() {
+                entries.push((
+                    after_apply,
+                    engine.spec().generation(),
+                    (
+                        reg.pair_needs_request_text(),
+                        reg.any_policy_needs_request_text(None),
+                        reg.prefill_single_needs_request_text(),
+                    ),
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn put_pushed_publishes_text_needs_before_apply_and_restores_on_stale() {
+        use smg_grand_central::document::PolicySpec;
+
+        use crate::routers::common::placement::tests::engine_on;
+
+        let config = RouterConfig::default();
+        let stages = config.stage_table(None);
+        let build = |json: String| {
+            let document: PolicySpec = serde_json::from_str(&json).expect("a policy spec");
+            let spec = config
+                .hosted_policy(&document, &stages)
+                .expect("a valid policy spec");
+            (document, spec)
+        };
+        let plain = |generation: u64| {
+            build(format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                    "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                    "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                    "bindings":[
+                        {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}}}},
+                        {{"match":{{"model":"*"}},"profile":"p"}}
+                    ]}}"#
+            ))
+        };
+        let single_min_prompt = |generation: u64| {
+            build(format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                    "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                    "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                    "bindings":[
+                        {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}}}},
+                        {{"match":{{"model":"*","prompt_tokens":{{"min":1}}}},"profile":"p"}},
+                        {{"match":{{"model":"*"}},"profile":"p"}}
+                    ]}}"#
+            ))
+        };
+        let single_smallest_first = |generation: u64| {
+            build(format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                    "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                    "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                    "admissions":{{"gate":{{"load_limits":{{"single":[{{"limit":1,"metrics":[{{"name":"sent.requests"}}]}}]}},
+                        "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                            "queues":[{{"size":4,"timeout_ms":60000,"starvation_threshold_ms":50000,"order":"smallest-first"}}]}}}}}},
+                    "bindings":[
+                        {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}}}},
+                        {{"match":{{"model":"*"}},"profile":"p","admission":"gate"}}
+                    ]}}"#
+            ))
+        };
+        let prefill_sent_tokens = |generation: u64| {
+            build(format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                    "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                    "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                    "admissions":{{"gate":{{"load_limits":{{"prefill":[{{"limit":10,"metrics":[{{"name":"sent.tokens"}}]}}]}},
+                        "scheduler":{{"mode":"enforce","retry_after_s":{{"min":1,"max":5}},
+                            "queues":[{{"size":4,"timeout_ms":60000}}]}}}}}},
+                    "bindings":[
+                        {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"admission":"gate"}},
+                        {{"match":{{"model":"*"}},"profile":"p"}}
+                    ]}}"#
+            ))
+        };
+
+        let reg = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let workers = WorkerRegistry::new();
+        engine_on(&reg, plain(1).1);
+        let engine = reg.engine().expect("engine set");
+        let flags = || {
+            (
+                reg.pair_needs_request_text(),
+                reg.any_policy_needs_request_text(None),
+                reg.prefill_single_needs_request_text(),
+            )
+        };
+        let record = |doc, spec| {
+            PUT_PUSHED_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+            let out = reg.put_pushed(engine, &workers, doc, spec);
+            let steps = PUT_PUSHED_LOG.with(|log| log.borrow_mut().take().unwrap_or_default());
+            (out, steps)
+        };
+        assert_eq!(flags(), (false, false, false));
+
+        let (doc, spec) = single_min_prompt(1);
+        let (stale, steps) = record(doc, spec);
+        assert!(stale.is_err());
+        assert_eq!(
+            steps,
+            vec![(false, 1, (true, true, true))],
+            "union must be published ahead of engine.apply"
+        );
+        assert_eq!(
+            flags(),
+            (false, false, false),
+            "rejected push must restore active spec bits"
+        );
+
+        let (doc, spec) = single_min_prompt(2);
+        let (applied, steps) = record(doc, spec);
+        assert!(applied.is_ok());
+        assert_eq!(
+            steps,
+            vec![
+                (false, 1, (true, true, true)),
+                (true, 2, (true, true, true))
+            ],
+            "newly applied spec must expose sizing bits ahead of apply and before republish"
+        );
+        assert_eq!(flags(), (true, true, true));
+
+        let (doc, spec) = plain(3);
+        let (applied, steps) = record(doc, spec);
+        assert!(applied.is_ok());
+        assert_eq!(
+            steps,
+            vec![
+                (false, 2, (true, true, true)),
+                (true, 3, (false, false, false))
+            ],
+            "downgrade keeps union ahead of apply and restores active bits once applied"
+        );
+        assert_eq!(flags(), (false, false, false));
+
+        let (doc, spec) = single_smallest_first(4);
+        let (applied, steps) = record(doc, spec);
+        assert!(applied.is_ok());
+        assert_eq!(
+            steps,
+            vec![
+                (false, 3, (false, true, true)),
+                (true, 4, (false, true, true))
+            ],
+            "single-only sizing upgrade publishes prefill-single bits without tainting pair bits"
+        );
+        assert_eq!(flags(), (false, true, true));
+
+        let (doc, spec) = plain(5);
+        let (applied, steps) = record(doc, spec);
+        assert!(applied.is_ok());
+        assert_eq!(
+            steps,
+            vec![
+                (false, 4, (false, true, true)),
+                (true, 5, (false, false, false))
+            ],
+            "downgrade from single-only sizing clears prefill-single bits"
+        );
+        assert_eq!(flags(), (false, false, false));
+
+        let (doc, spec) = prefill_sent_tokens(6);
+        let (applied, steps) = record(doc, spec);
+        assert!(applied.is_ok());
+        assert_eq!(
+            steps,
+            vec![
+                (false, 5, (true, true, true)),
+                (true, 6, (true, true, true))
+            ],
+            "pair upgrade joins pair and prefill-single bits ahead of apply"
+        );
+        assert_eq!(flags(), (true, true, true));
     }
 }

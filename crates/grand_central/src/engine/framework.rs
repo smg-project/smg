@@ -5597,6 +5597,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     shadow_rings: bool,
     profile_needs: Vec<Needs>,
+    profile_sizes_sends: Box<[bool]>,
     named_by: Vec<NamedBy>,
     /// Per profile, its match threshold if it reads affinity, else `-1.0`. Empty if none reads it.
     #[cfg(feature = "in-process")]
@@ -7084,6 +7085,7 @@ impl Engine {
                 .collect(),
             most_rows: u16::from(profile_needs.iter().any(|own| own.affinity)),
             profile_needs,
+            profile_sizes_sends: Box::new([]),
             named_by,
             #[cfg(feature = "in-process")]
             selection_thresholds,
@@ -8161,6 +8163,36 @@ impl Engine {
     /// What any decision of `phase` may read, over every binding that covers the phase.
     pub fn needs_for_phase(&self, phase: Phase) -> Needs {
         self.phase_needs[slot(phase)]
+    }
+
+    /// Whether any reachable [`Phase::Prefill`] binding reads token-sized send counts on prefill workers.
+    pub fn sizes_prefill_sends(&self) -> bool {
+        let sizes = |i: u16| self.profile_sizes_sends.get(usize::from(i)) == Some(&true);
+        for (at, entry) in (0_u32..).zip(&self.bindings) {
+            let binding = &entry.binding;
+            if !binding.covers(Phase::Prefill) {
+                continue;
+            }
+            if sizes(binding.profile)
+                || shadow_index(binding, Phase::Prefill).is_some_and(sizes)
+                || entry.canary.as_ref().is_some_and(|c| sizes(c.profile))
+                || (entry.override_allowed && self.profile_sizes_sends.iter().any(|&s| s))
+            {
+                return true;
+            }
+            #[cfg(feature = "in-process")]
+            if self
+                .admitted
+                .as_ref()
+                .is_some_and(|on| on.sizes_prefill_sends_at(at))
+            {
+                return true;
+            }
+            if binding.model == "*" && !self.asks_at(at) {
+                break;
+            }
+        }
+        false
     }
 
     /// What a host must feed, as rows: one for each model glob the bindings write and each phase

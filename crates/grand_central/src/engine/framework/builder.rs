@@ -12,6 +12,7 @@ pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
     sent_credits: Vec<Arc<DispatchCredit>>,
     sent_of: Vec<Option<usize>>,
+    profile_sizes_sends: Vec<bool>,
     #[cfg(feature = "in-process")]
     stage_table: u64,
 }
@@ -24,6 +25,7 @@ impl EngineBuilder {
             profiles: Vec::new(),
             sent_credits: Vec::new(),
             sent_of: Vec::new(),
+            profile_sizes_sends: Vec::new(),
             #[cfg(feature = "in-process")]
             stage_table,
         }
@@ -50,7 +52,12 @@ impl EngineBuilder {
         self.profiles.len()
     }
 
-    pub(crate) fn push(&mut self, profile: Profile, asked: Option<Arc<DispatchCredit>>) {
+    pub(crate) fn push(
+        &mut self,
+        profile: Profile,
+        asked: Option<Arc<DispatchCredit>>,
+        sizes_sends: bool,
+    ) {
         let read = asked.map(|asked| {
             let listed = |count: &Arc<DispatchCredit>| Arc::ptr_eq(count, &asked);
             match self.sent_credits.iter().position(listed) {
@@ -62,6 +69,7 @@ impl EngineBuilder {
             }
         });
         self.sent_of.push(read);
+        self.profile_sizes_sends.push(sizes_sends);
         self.profiles.push(profile);
     }
 }
@@ -81,6 +89,7 @@ impl Engine {
     ) -> Self {
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
         engine.sent_credits = build.sent_credits;
+        engine.profile_sizes_sends = build.profile_sizes_sends.into_boxed_slice();
         engine.count_sends();
         engine.made_by_a_catalog();
         engine.leave_unasked(&build.sent_of);
