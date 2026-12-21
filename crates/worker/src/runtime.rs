@@ -680,6 +680,7 @@ pub struct WorkerRuntime {
     transport_failed: AtomicBool,
     pushed_loads: AtomicBool,
     engine_stalled: AtomicBool,
+    stream_join_gen: AtomicU64,
     last_load_sample: AtomicUsize,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
@@ -1032,6 +1033,7 @@ impl WorkerRuntime {
             transport_failed: AtomicBool::new(false),
             pushed_loads: AtomicBool::new(false),
             engine_stalled: AtomicBool::new(false),
+            stream_join_gen: AtomicU64::new(0),
             last_load_sample: AtomicUsize::new(0),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
@@ -1346,6 +1348,14 @@ impl WorkerRuntime {
         let _liveness = self.liveness_lock.lock();
         self.pushed_loads.store(false, Ordering::Relaxed);
         self.engine_stalled.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn stream_join_gen(&self) -> u64 {
+        self.stream_join_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_stream_join(&self) {
+        self.stream_join_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn pushes_load_records(&self) -> bool {

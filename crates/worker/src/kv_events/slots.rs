@@ -131,6 +131,9 @@ impl<T> Slots<T> {
         if let Some((cancel, _)) = self.retire_cancels.remove(worker.url()) {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(rt) = worker.runtime_state() {
+            rt.note_stream_join();
+        }
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
         slot.members.insert(worker.url().to_string(), member);
@@ -445,7 +448,17 @@ mod tests {
             (Arc::clone(&token1), Some(ENGINE.to_string())),
         );
 
+        let gen0_before = rank0.runtime_state().expect("rt0").stream_join_gen();
+        let gen1_before = rank1.runtime_state().expect("rt1").stream_join_gen();
         slots.join(ENGINE, &rank0, "m".to_string(), Loads);
+        assert_eq!(
+            rank0.runtime_state().expect("rt0").stream_join_gen(),
+            gen0_before + 1
+        );
+        assert_eq!(
+            rank1.runtime_state().expect("rt1").stream_join_gen(),
+            gen1_before
+        );
         assert!(token0.load(Ordering::Relaxed));
         assert!(!token1.load(Ordering::Relaxed));
         assert!(!slots.retire_cancels.contains_key(rank0.url()));
