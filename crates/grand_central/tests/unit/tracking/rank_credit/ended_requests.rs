@@ -312,13 +312,15 @@ fn an_older_publication_that_waited_for_the_locks_keeps_the_newer_count() {
             });
             20_000
         },
-        (1, 0),
+        (2, 5_000),
         20_100,
     );
     assert_eq!(row.release_counting(30_000, 9, 0), 1);
-    // Pub 9 keeps its 30 ms cutoff: a send at 25 ms, after pub 8's 20 ms, still counts.
+    // Pub 9 keeps its 30 ms cutoff: a send at 25 ms, after pub 8's 15 ms, still counts.
     row.completed(25_000, 30_600);
     assert_eq!(row.release_counting(30_000, 9, 0), 2);
+    // The stale call leaves pub 9's 0 ms delay in place, so a 5 ms reader takes no count.
+    assert_eq!(row.release_counting(30_000, 9, 5_000), 0);
 }
 
 #[test]
