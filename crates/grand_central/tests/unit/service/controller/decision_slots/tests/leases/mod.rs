@@ -96,7 +96,7 @@ async fn a_decision_reads_its_rows_behind_what_was_handed_ahead_of_it() {
 
 #[tokio::test]
 async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     let answer = bed.ask(frame(7, 7)).await;
     let lease = *lease_of(&answer);
     assert_eq!(lease.id, 1 << 32 | 1, "the term over its first count");
@@ -219,7 +219,7 @@ async fn an_answer_that_names_no_worker_or_does_not_leave_files_no_lease() {
 
 #[tokio::test]
 async fn a_pick_the_store_mints_no_lease_for_leaves_as_busy() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     bed.store.spend_ids(1);
     let last = bed.ask(frame(1, 1)).await;
     assert_eq!(lease_of(&last).id, 1 << 32 | u64::from(u32::MAX));

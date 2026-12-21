@@ -24,11 +24,10 @@ async fn a_request_asked_again_ends_the_lease_its_first_ask_was_issued() {
 async fn a_request_sent_twice_without_the_word_is_issued_two_leases() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
-    let id = |count: u64| 1 << 32 | count;
-    for _ in 0..2 {
-        bed.ask(frame(1, 1)).await;
-    }
-    assert_eq!(*told.lock(), [(id(1), None), (id(2), None)]);
+    let first = lease_of(&bed.ask(frame(1, 1)).await).id;
+    let second = lease_of(&bed.ask(frame(1, 1)).await).id;
+    assert_ne!(first, second);
+    assert_eq!(*told.lock(), [(first, None), (second, None)]);
     assert_eq!(bed.store.live(GATEWAY), 2);
     assert_eq!(asked_again(&bed), [0, 0]);
 }
@@ -60,6 +59,7 @@ async fn a_request_asked_again_ends_no_lease_of_another_gateway() {
     let repeat = again(frame(1, 1));
     assert_eq!(bed.submit_at(repeat, OTHER, Duration::ZERO), None);
     let second = lease_of(&bed.answer().await).id;
+    assert_ne!(first, second);
     assert_eq!(*told.lock(), [(first, None), (second, None)]);
     assert_eq!((bed.store.live(GATEWAY), bed.store.live(OTHER)), (1, 1));
     assert_eq!(asked_again(&bed), [1, 0]);

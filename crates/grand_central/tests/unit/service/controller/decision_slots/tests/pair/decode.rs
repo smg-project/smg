@@ -1058,9 +1058,10 @@ async fn a_decode_call_is_decided_by_its_leases_decider_whatever_model_it_names(
     let (id, [chosen, other], _) = held(&mut bed).await;
     let lease_file = bed.store.file_of(LeaseId(id));
     let home = format!("decide-{lease_file}");
+    let deciders = bed.store.decision_slots() as u64;
     let elsewhere = (0..64)
         .map(|index| format!("model-{index}"))
-        .find(|model| usize::try_from(fingerprint(model.as_bytes()) % 4).unwrap_or(0) != lease_file)
+        .find(|model| fingerprint(model.as_bytes()) % deciders != lease_file as u64)
         .expect("some model of sixty-four has another decider");
     let answer = bed.ask(call(1, id)).await;
     assert_eq!(sides_of(&answer), [(id, proto::Side::Decode, 0)]);
