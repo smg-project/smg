@@ -364,14 +364,20 @@ impl AppliedSpec {
             let Some(spec) = named.spec.as_mut() else {
                 return true;
             };
-            spec.keep_from(self);
+            // Before the keep, else the count its own admission reads takes over the one a kept
+            // profile reads, and the check below drops the variant.
             spec.engine.share_admitted(&self.engine);
+            spec.keep_from(self);
             let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
-            kept.len() == own.len()
+            let same = kept.len() == own.len()
                 && kept
                     .iter()
                     .zip(own)
-                    .all(|(kept, own)| Arc::ptr_eq(kept, own))
+                    .all(|(kept, own)| Arc::ptr_eq(kept, own));
+            if same {
+                spec.engine.share_sent_credits(&self.engine);
+            }
+            same
         });
         named
     }
@@ -399,6 +405,12 @@ impl AppliedSpec {
     #[must_use]
     pub fn block_size(&self) -> u32 {
         self.block_size
+    }
+
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    #[inline]
+    pub(crate) const fn view_block_size(&self) -> Option<u32> {
+        self.built_from.view.block_size
     }
 
     /// The most specific matching index settings, or the default.

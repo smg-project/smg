@@ -38,7 +38,6 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `block_size` | integer | 1 or above | Unset: the host's own | The token block size used to hash prefixes until a worker publishes its own. |
 | `boundaries` | list of integers | Each 1 or above, ascending | `[]` | The token positions the hash index and the prefix-hash ring key on. |
 | `max_block_hashes` | integer | 1 to 8190 | `4096` | How many prefix block hashes a request carries into the view. |
-| `max_report_age_ms` | integer | 1 to 3599999 | Unset: no limit | The age past which a load report counts as missing for the stages that read it. |
 | `labels` | list of strings | At most 64, unique; each `key` or `key=value` | `[]` | The worker labels a stage may read. |
 | `zones` | list of strings | At most 256, unique; each not empty | `[]` | The zones a stage may tell apart. |
 | `runtimes` | list of strings | At most 64, unique; each not empty | `[]` | The runtime families a stage may tell apart. The key's first name, `engines`, is still read for one release. |
@@ -210,7 +209,7 @@ Without the block, write `sticky_header`: the validator says it must be `named w
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `load_limits` | map from role to list of load limits | At least one per listed role, at most six in all | Unset | Each role (`single`, `prefill`, `decode` or `encode`) must belong to every plan that uses the admission. |
-| `scheduler` | map | Required exactly when a load limit counts sends | Unset | Queues for limits with a `sent.` metric. |
+| `scheduler` | map | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric | Unset | Queues for limits with a `sent.` metric. |
 | `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of each worker's ceiling and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
@@ -310,7 +309,6 @@ It states one amount at least, and only amounts that the limit itself states.
 | `input_tokens_per_minute` | integer | 1 to 4294967295 | The limit's own | The tenant's budget in input tokens a minute. |
 
 The tenant's bucket holds the limit's `burst_s` seconds of each of its amounts.
-The standalone controller refuses a limit that names tenants, in an admission that a binding names.
 
 ### `refusal`
 

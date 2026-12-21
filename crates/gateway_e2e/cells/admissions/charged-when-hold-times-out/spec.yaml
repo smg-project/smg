@@ -2,8 +2,6 @@
 # more every 20 seconds. One worker may carry one request. One queue holds
 # the bands under 0 alone, and a request held there waits one second at most.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     pick: round-robin

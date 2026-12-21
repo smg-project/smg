@@ -62,8 +62,10 @@ impl Ranks {
 }
 
 impl RankedLoads for Ranks {
-    fn rank_count(&self) -> usize {
-        self.count.load(Ordering::Relaxed)
+    fn rank_ids(&self, ranks: &mut Vec<i32>) {
+        ranks.extend(crate::load_report::rank_ids(
+            self.count.load(Ordering::Relaxed),
+        ));
     }
 
     fn rank_record(&self, rank: i32) -> Option<common::EngineLoad> {
