@@ -120,6 +120,26 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
         })
     };
 
+    let assert_matches_singles = |got: &[u8], expected: &[&[u8]], label: &str| {
+        let total: usize = expected.iter().map(|part| part.len()).sum();
+        assert_eq!(got.len(), total, "{label}: byte length mismatch");
+        let mut offset = 0;
+        for part in expected {
+            assert_eq!(
+                &got[offset..offset + part.len()],
+                *part,
+                "{label}: bytes must match single-image calls"
+            );
+            offset += part.len();
+        }
+    };
+    let measure_checked = |batch: &[&DynamicImage], expected: &[&[u8]], label: &str| {
+        let (bytes, peak, kept, count) = measure(batch);
+        assert_matches_singles(&bytes, expected, label);
+        drop(bytes);
+        (peak, kept, count)
+    };
+
     // First-seen lone images, one-off triples, and 1-px height breaks must take the one-off road
     // (`Found::Not`, then `Found::Again` on the second call) rather than eagerly promoting a
     // `ClipBicubic` kernel into `KEPT_KERNELS` on the first call (which makes call 2 drop ~500 KiB).
@@ -143,112 +163,127 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
     );
 
     let (a_bytes, _, _, _) = measure(&[&a]);
+    let (one_px_h_bytes, _, _, _) = measure(&[&one_px_h]);
+    assert_matches_singles(
+        &ah_bytes,
+        &[a_bytes.as_slice(), one_px_h_bytes.as_slice()],
+        "[2000x1500, 2000x1499]",
+    );
+    drop(ah_bytes);
+
     let (a2_bytes, _, _, _) = measure(&[&a2]);
+    let _ = measure_checked(
+        &[&a, &a2, &one_px_h],
+        &[
+            a_bytes.as_slice(),
+            a2_bytes.as_slice(),
+            one_px_h_bytes.as_slice(),
+        ],
+        "1-pixel height break [A, A2, one_px_h]",
+    );
+    drop(one_px_h_bytes);
+
+    let (one_px_w_bytes, _, _, _) = measure(&[&one_px_w]);
+    let _ = measure_checked(
+        &[&a, &a2, &one_px_w],
+        &[
+            a_bytes.as_slice(),
+            a2_bytes.as_slice(),
+            one_px_w_bytes.as_slice(),
+        ],
+        "1-pixel width break [A, A2, one_px_w]",
+    );
+    let (_, _, wab_count) = measure_checked(
+        &[&one_px_w, &a, &a2],
+        &[
+            one_px_w_bytes.as_slice(),
+            a_bytes.as_slice(),
+            a2_bytes.as_slice(),
+        ],
+        "1-pixel width break [one_px_w, A, A2]",
+    );
+    drop(one_px_w_bytes);
+
     let (b_bytes, _, _, _) = measure(&[&b]);
     let (b2_bytes, _, _, _) = measure(&[&b2]);
-    let (one_px_w_bytes, _, _, _) = measure(&[&one_px_w]);
-    let (one_px_h_bytes, _, _, _) = measure(&[&one_px_h]);
-    let (mid_rgb_bytes, _, _, _) = measure(&[&mid_rgb]);
-    let (mid_luma_bytes, _, _, _) = measure(&[&mid_luma]);
-    let (mid_rgba_bytes, _, _, _) = measure(&[&mid_rgba]);
 
     let (_, one_off_peak, _, one_off_count) = measure(&[&a, &b, &c]);
     let (_, four_one_off_peak, _, four_one_off_count) = measure(&[&a, &b, &c, &d]);
     let (_, _, _, aa_count) = measure(&[&a, &a2]);
     let (_, _, _, aabc_count) = measure(&[&a, &a2, &b, &c]);
-    let (aaa_bytes, aaa_peak, aaa_kept, aaa_count) = measure(&[&a, &a2, &a]);
-    let (aab_bytes, aab_peak, aab_kept, aab_count) = measure(&[&a, &a2, &b]);
-    let (baa_bytes, baa_peak, baa_kept, baa_count) = measure(&[&b, &a, &a2]);
-    let (aba_bytes, aba_peak, aba_kept, aba_count) = measure(&[&a, &b, &a2]);
-    let (aabb_bytes, aabb_peak, aabb_kept, aabb_count) = measure(&[&a, &a2, &b, &b2]);
-    let (one_px_w_pair_bytes, _, _, _) = measure(&[&a, &a2, &one_px_w]);
-    let (one_px_h_pair_bytes, _, _, _) = measure(&[&a, &a2, &one_px_h]);
-    let (_, one_off_rgba_peak, _, _) = measure(&[&a, &c, &mid_rgba]);
-    let (_, aab_rgba_peak, aab_rgba_kept, _) = measure(&[&a, &a2, &mid_rgba]);
-    let (_, color_one_off_peak, _, color_one_off_count) =
-        measure(&[&mid_rgb, &mid_luma_b, &mid_rgba_c]);
-    let (color_run_bytes, color_run_peak, color_run_kept, color_run_count) =
-        measure(&[&mid_rgb, &mid_luma, &mid_rgba]);
-
-    assert_eq!(
-        ah_bytes,
-        [a_bytes.as_slice(), one_px_h_bytes.as_slice()].concat(),
-        "[2000x1500, 2000x1499] bytes must match single-image calls"
+    let (aaa_peak, aaa_kept, aaa_count) = measure_checked(
+        &[&a, &a2, &a],
+        &[a_bytes.as_slice(), a2_bytes.as_slice(), a_bytes.as_slice()],
+        "[A, A2, A]",
     );
-
-    assert_eq!(
-        aaa_bytes,
-        [a_bytes.as_slice(), a2_bytes.as_slice(), a_bytes.as_slice()].concat(),
-        "[A, A2, A] bytes must match single-image calls"
+    let (aab_peak, aab_kept, aab_count) = measure_checked(
+        &[&a, &a2, &b],
+        &[a_bytes.as_slice(), a2_bytes.as_slice(), b_bytes.as_slice()],
+        "[A, A2, B]",
     );
-    assert_eq!(
-        aab_bytes,
-        [a_bytes.as_slice(), a2_bytes.as_slice(), b_bytes.as_slice()].concat(),
-        "[A, A2, B] bytes must match single-image calls"
+    let (baa_peak, baa_kept, baa_count) = measure_checked(
+        &[&b, &a, &a2],
+        &[b_bytes.as_slice(), a_bytes.as_slice(), a2_bytes.as_slice()],
+        "[B, A, A2]",
     );
-    assert_eq!(
-        baa_bytes,
-        [b_bytes.as_slice(), a_bytes.as_slice(), a2_bytes.as_slice()].concat(),
-        "[B, A, A2] bytes must match single-image calls"
+    let (aba_peak, aba_kept, aba_count) = measure_checked(
+        &[&a, &b, &a2],
+        &[a_bytes.as_slice(), b_bytes.as_slice(), a2_bytes.as_slice()],
+        "[A, B, A2]",
     );
-    assert_eq!(
-        aba_bytes,
-        [a_bytes.as_slice(), b_bytes.as_slice(), a2_bytes.as_slice()].concat(),
-        "[A, B, A2] bytes must match single-image calls"
-    );
-    assert_eq!(
-        aabb_bytes,
-        [
+    let (aabb_peak, aabb_kept, aabb_count) = measure_checked(
+        &[&a, &a2, &b, &b2],
+        &[
             a_bytes.as_slice(),
             a2_bytes.as_slice(),
             b_bytes.as_slice(),
             b2_bytes.as_slice(),
-        ]
-        .concat(),
-        "[A, A2, B, B2] bytes must match single-image calls"
+        ],
+        "[A, A2, B, B2]",
     );
-    assert_eq!(
-        one_px_w_pair_bytes,
-        [
-            a_bytes.as_slice(),
-            a2_bytes.as_slice(),
-            one_px_w_bytes.as_slice()
-        ]
-        .concat(),
-        "1-pixel width change must break the run and match single-image calls"
-    );
-    assert_eq!(
-        one_px_h_pair_bytes,
-        [
-            a_bytes.as_slice(),
-            a2_bytes.as_slice(),
-            one_px_h_bytes.as_slice()
-        ]
-        .concat(),
-        "1-pixel height change must break the run and match single-image calls"
-    );
-    assert_eq!(
-        color_run_bytes,
-        [
+    drop((a_bytes, a2_bytes, b_bytes, b2_bytes));
+
+    let (_, one_off_rgba_peak, _, _) = measure(&[&a, &c, &mid_rgba]);
+    let (_, aab_rgba_peak, aab_rgba_kept, _) = measure(&[&a, &a2, &mid_rgba]);
+
+    let (mid_rgb_bytes, _, _, _) = measure(&[&mid_rgb]);
+    let (mid_luma_bytes, _, _, _) = measure(&[&mid_luma]);
+    let (mid_rgba_bytes, _, _, _) = measure(&[&mid_rgba]);
+    let (_, color_one_off_peak, _, color_one_off_count) =
+        measure(&[&mid_rgb, &mid_luma_b, &mid_rgba_c]);
+    let (color_run_peak, color_run_kept, color_run_count) = measure_checked(
+        &[&mid_rgb, &mid_luma, &mid_rgba],
+        &[
             mid_rgb_bytes.as_slice(),
             mid_luma_bytes.as_slice(),
             mid_rgba_bytes.as_slice(),
-        ]
-        .concat(),
-        "[Rgb8, Luma8, Rgba8] equal-size run must match single-image calls"
+        ],
+        "[Rgb8, Luma8, Rgba8]",
     );
+    drop((mid_rgb_bytes, mid_luma_bytes, mid_rgba_bytes));
 
     #[cfg(target_arch = "x86_64")]
     {
-        // A third same-size image in a run shares the 64 MiB `out` class with `[A, A2]` and must
-        // reuse both `reuse_buf` and `ClipResizeScratch.mid` with zero extra large allocations.
+        // `[A, A2, A]` reuses `reuse_buf` and `ClipResizeScratch.mid`; portable x86-64 allocates
+        // one `i32` row buffer per band in `pil_v_band`, so the slack tracks the active height pass.
+        let third_frame_slack = if (std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+            && std::arch::is_x86_feature_detected!("avx512vbmi"))
+            || std::arch::is_x86_feature_detected!("avx2")
+        {
+            64 * 1024
+        } else {
+            640 * 1024
+        };
         assert_eq!(
             aaa_count.large, aa_count.large,
             "[A, A2, A] must reuse both reuse_buf and ClipResizeScratch.mid: aaa={aaa_count:?} aa={aa_count:?}"
         );
         assert!(
-            aaa_count.bytes <= aa_count.bytes + 64 * 1024,
-            "[A, A2, A] allocated extra bytes beyond [A, A2]: aaa={aaa_count:?} aa={aa_count:?}"
+            aaa_count.bytes <= aa_count.bytes + third_frame_slack,
+            "[A, A2, A] allocated extra bytes beyond [A, A2]: aaa={aaa_count:?} aa={aa_count:?} slack={third_frame_slack}"
         );
         assert!(
             aab_count.large < one_off_count.large && aab_count.bytes < one_off_count.bytes,
@@ -257,6 +292,10 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
         assert!(
             baa_count.large < one_off_count.large && baa_count.bytes < one_off_count.bytes,
             "[B, A, A2] must start a run on the second image: baa={baa_count:?} one_off={one_off_count:?}"
+        );
+        assert_eq!(
+            wab_count.large, baa_count.large,
+            "a 1-px width change must break the run: wab={wab_count:?} baa={baa_count:?}"
         );
         assert_eq!(
             aba_count.large, one_off_count.large,
@@ -278,6 +317,7 @@ fn muse_spark_image_batch_adjacent_runs_reuse_and_drop_resize_scratch() {
             ("[A, A2, A]", aaa_count, one_off_count),
             ("[A, A2, B]", aab_count, one_off_count),
             ("[B, A, A2]", baa_count, one_off_count),
+            ("[one_px_w, A, A2]", wab_count, one_off_count),
             ("[A, B, A2]", aba_count, one_off_count),
             ("[A, A2, B, B2]", aabb_count, four_one_off_count),
             ("[Rgb8, Luma8, Rgba8]", color_run_count, color_one_off_count),
