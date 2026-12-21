@@ -118,6 +118,132 @@ where
     Option::<bool>::deserialize(deserializer).map(|opt| opt.unwrap_or(false))
 }
 
+#[inline]
+pub(crate) fn cautious_arc_slice_capacity<T>(
+    size_hint: Option<usize>,
+    already_read: usize,
+) -> usize {
+    const MAX_PREALLOC_BYTES: usize = 4096;
+    let cap_limit = (MAX_PREALLOC_BYTES / size_of::<T>().max(1)).max(already_read);
+    match size_hint {
+        Some(hint) => hint.saturating_add(already_read).min(cap_limit),
+        None => 4.min(cap_limit),
+    }
+}
+
+#[inline]
+fn deserialize_arc_slice_seq<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
+    mut seq: A,
+) -> Result<Arc<[T]>, A::Error> {
+    if const { size_of::<T>() <= 16 } {
+        let Some(first) = seq.next_element::<T>()? else {
+            return Ok(Arc::from([]));
+        };
+        let Some(second) = seq.next_element::<T>()? else {
+            return Ok(Arc::from([first]));
+        };
+        let Some(third) = seq.next_element::<T>()? else {
+            return Ok(Arc::from([first, second]));
+        };
+        let cap = cautious_arc_slice_capacity::<T>(seq.size_hint(), 3);
+        let mut items = Vec::with_capacity(cap);
+        items.push(first);
+        items.push(second);
+        items.push(third);
+        while let Some(item) = seq.next_element::<T>()? {
+            items.push(item);
+        }
+        return Ok(Arc::from(items));
+    }
+
+    struct PushArcSliceItem<'a, T> {
+        single: &'a mut Option<T>,
+        items: &'a mut Option<Vec<T>>,
+        remaining_after_two: Option<usize>,
+    }
+
+    impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for PushArcSliceItem<'_, T> {
+        type Value = ();
+
+        #[inline]
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            let item = T::deserialize(deserializer)?;
+            if let Some(items) = self.items.as_mut() {
+                items.push(item);
+            } else if self.single.is_some() {
+                let cap = cautious_arc_slice_capacity::<T>(self.remaining_after_two, 2);
+                let mut items = Vec::with_capacity(cap);
+                if let Some(first) = self.single.take() {
+                    items.push(first);
+                }
+                items.push(item);
+                *self.items = Some(items);
+            } else {
+                *self.single = Some(item);
+            }
+            Ok(())
+        }
+    }
+
+    let remaining_after_two = seq.size_hint().map(|hint| hint.saturating_sub(2));
+    let mut single: Option<T> = None;
+    let mut items: Option<Vec<T>> = None;
+    while seq
+        .next_element_seed(PushArcSliceItem {
+            single: &mut single,
+            items: &mut items,
+            remaining_after_two,
+        })?
+        .is_some()
+    {}
+    if let Some(items) = items {
+        Ok(Arc::from(items))
+    } else if let Some(first) = single {
+        Ok(Arc::from([first]))
+    } else {
+        Ok(Arc::from([]))
+    }
+}
+
+/// Deserialize an `Option<Arc<[T]>>` without serde's `Vec` -> `Box<[T]>` shrink realloc.
+///
+/// Use with `#[serde(default, deserialize_with = "deserialize_optional_arc_slice")]`
+/// on derived structs; without `default`, serde rejects missing keys instead of reading `None`.
+#[inline]
+pub(crate) fn deserialize_optional_arc_slice<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Arc<[T]>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct ArcSlice<T>(Arc<[T]>);
+
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for ArcSlice<T> {
+        #[inline]
+        fn deserialize<D2: Deserializer<'de>>(deserializer: D2) -> Result<Self, D2::Error> {
+            struct ArcSliceVisitor<T>(std::marker::PhantomData<T>);
+
+            impl<'de, T: Deserialize<'de>> Visitor<'de> for ArcSliceVisitor<T> {
+                type Value = ArcSlice<T>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a sequence")
+                }
+
+                #[inline]
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                    deserialize_arc_slice_seq(seq).map(ArcSlice)
+                }
+            }
+
+            deserializer.deserialize_seq(ArcSliceVisitor(std::marker::PhantomData))
+        }
+    }
+
+    Option::<ArcSlice<T>>::deserialize(deserializer).map(|opt| opt.map(|v| v.0))
+}
+
 /// Deserialize a list that also accepts JSON `null` (mapped to the empty list).
 ///
 /// Use with `#[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]`
@@ -4431,5 +4557,93 @@ mod tests {
         assert_eq!(json_type_name(&json!("x")), "a string");
         assert_eq!(json_type_name(&json!([])), "an array");
         assert_eq!(json_type_name(&json!({})), "an object");
+    }
+
+    #[test]
+    fn optional_arc_slice_deserialize_handles_all_lengths_and_errors() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Holder {
+            #[serde(default, deserialize_with = "deserialize_optional_arc_slice")]
+            items: Option<Arc<[u32]>>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct ToolHolder {
+            #[serde(default, deserialize_with = "deserialize_optional_arc_slice")]
+            tools: Option<Arc<[Tool]>>,
+        }
+
+        assert_eq!(serde_json::from_str::<Holder>("{}").unwrap().items, None);
+        assert_eq!(
+            serde_json::from_str::<Holder>(r#"{"items":null}"#)
+                .unwrap()
+                .items,
+            None
+        );
+        assert!(serde_json::from_str::<ToolHolder>("{}")
+            .unwrap()
+            .tools
+            .is_none());
+        assert!(serde_json::from_str::<ToolHolder>(r#"{"tools":null}"#)
+            .unwrap()
+            .tools
+            .is_none());
+        for n in [0usize, 1, 2, 3, 4, 5, 8, 16, 128] {
+            let expected: Vec<u32> = (0..n as u32).collect();
+            let raw = serde_json::to_string(&json!({"items": expected})).unwrap();
+            let from_s: Holder = serde_json::from_str(&raw).unwrap();
+            assert_eq!(from_s.items.as_deref(), Some(expected.as_slice()), "n={n}");
+            let from_v: Holder = serde_json::from_value(json!({"items": expected})).unwrap();
+            assert_eq!(from_v.items.as_deref(), Some(expected.as_slice()), "n={n}");
+        }
+        for n in [0usize, 1, 2, 3, 4, 5, 8, 20] {
+            let tools: Vec<Value> = (0..n)
+                .map(|i| json!({"type": "function", "function": {"name": format!("f{i}")}}))
+                .collect();
+            let raw = serde_json::to_string(&json!({"tools": tools})).unwrap();
+            let from_s: ToolHolder = serde_json::from_str(&raw).unwrap();
+            assert_eq!(from_s.tools.as_ref().map(|t| t.len()), Some(n), "n={n}");
+            let from_v: ToolHolder = serde_json::from_value(json!({"tools": tools})).unwrap();
+            assert_eq!(from_v.tools.as_ref().map(|t| t.len()), Some(n), "n={n}");
+        }
+        for bad in [
+            r#"{"items":123}"#,
+            r#"{"items":"bad"}"#,
+            r#"{"items":{}}"#,
+            r#"{"items":[-1]}"#,
+            r#"{"items":[1,2,-1]}"#,
+        ] {
+            assert!(serde_json::from_str::<Holder>(bad).is_err(), "{bad}");
+        }
+        for syntax in [r#"{"items":[1,1e400]}"#, r#"{"items":[1,2,"\udc00"]}"#] {
+            let err = serde_json::from_str::<Holder>(syntax).unwrap_err();
+            assert_eq!(
+                err.classify(),
+                serde_json::error::Category::Syntax,
+                "{syntax}: {err}"
+            );
+        }
+
+        assert_eq!(cautious_arc_slice_capacity::<u32>(Some(1024), 3), 1024);
+        assert_eq!(
+            cautious_arc_slice_capacity::<u32>(Some(usize::MAX), 3),
+            1024
+        );
+        assert_eq!(cautious_arc_slice_capacity::<u32>(Some(5), 3), 8);
+        assert_eq!(cautious_arc_slice_capacity::<u32>(None, 3), 4);
+        let tool_cap = (4096 / size_of::<Tool>().max(1)).max(3);
+        assert_eq!(
+            cautious_arc_slice_capacity::<Tool>(Some(tool_cap), 3),
+            tool_cap
+        );
+        assert_eq!(
+            cautious_arc_slice_capacity::<Tool>(Some(usize::MAX), 3),
+            tool_cap
+        );
+        assert_eq!(cautious_arc_slice_capacity::<Tool>(Some(0), 2), 2);
+        assert_eq!(
+            cautious_arc_slice_capacity::<Tool>(None, 3),
+            4.min(tool_cap)
+        );
     }
 }
