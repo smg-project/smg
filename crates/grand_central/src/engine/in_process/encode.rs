@@ -646,6 +646,7 @@ impl EncodeLists<'_> {
                 || listed(decode, decode_records),
                 &mut buffers.columns,
                 &mut buffers.scratch,
+                token_key,
                 sends,
                 over_columns,
                 |_, _, _, _| {},

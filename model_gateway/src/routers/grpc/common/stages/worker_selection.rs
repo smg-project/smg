@@ -14,9 +14,7 @@ use axum::{
 use futures::{future::Either, FutureExt};
 use parking_lot::Mutex;
 use smg_grand_central::{
-    engine::{
-        Demands, EncodeItems, Identity, InProcess, MediaCounts, Phase, References, UnmetDemand,
-    },
+    engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References, UnmetDemand},
     store,
 };
 use smg_worker::{
@@ -744,7 +742,12 @@ impl WorkerSelectionStage {
                 || self.keeps_the_id_for_a_decode_call(),
                 inputs
                     .intermediate
-                    .filter(|_| self.prefill_uses_image_prefix(inputs.model_id))
+                    .filter(|_| {
+                        self.mode == WorkerSelectionMode::PrefillDecode
+                            && (self.policy_registry.engine().is_some()
+                                || self.policy_registry.get_prefill_policy().name()
+                                    == "cache_aware")
+                    })
                     .and_then(|media| multimodal::prefill_image_prefix(inputs.ids, media)),
             ),
         );
@@ -1505,22 +1508,6 @@ impl WorkerSelectionStage {
 
     fn prefill_side_needs_vision(&self, needs_vision: bool) -> bool {
         self.mode == WorkerSelectionMode::PrefillDecode && needs_vision
-    }
-
-    fn prefill_uses_image_prefix(&self, model_id: &str) -> bool {
-        if self.mode != WorkerSelectionMode::PrefillDecode {
-            return false;
-        }
-        match self.policy_registry.engine() {
-            Some(engine) => {
-                engine
-                    .spec()
-                    .engine()
-                    .needs_for(model_id, Phase::Prefill)
-                    .sent_prefixes
-            }
-            None => self.policy_registry.get_prefill_policy().name() == "cache_aware",
-        }
     }
 
     #[expect(

@@ -124,7 +124,7 @@ fn gc_pd_stage(
         policies.lend_trees(&document, spec.block_size(), &registry);
     }
     let engine = InProcess::new(spec);
-    if let Some(caches) = EngineCaches::of(None, policies.lent_cell(), false) {
+    if let Some(caches) = EngineCaches::of(None, policies.lent_cell(), true) {
         engine
             .affinity()
             .set_indexes(Arc::new(caches) as Arc<dyn CacheIndexes>);
@@ -252,15 +252,16 @@ async fn grand_central_pd_cache_aware_both_sides_scopes_image_markers_to_prefill
 }
 
 #[tokio::test]
-async fn grand_central_pd_non_cache_aware_prefill_skips_image_prefix() {
-    let classic_cache_aware = PolicyConfig::cache_aware(0.3, 64, 1.5, 0, 1024);
+async fn grand_central_pd_non_cache_aware_prefill_retains_image_prefix_for_reload() {
     let (stage, registry, _, _) =
-        gc_pd_stage("round_robin", "cache_aware", classic_cache_aware, 2, 2);
+        gc_pd_stage("round_robin", "cache_aware", PolicyConfig::RoundRobin, 2, 2);
     let (_, _, marked) = select_urls(&stage, &registry, Some("red-image")).await;
     assert!(
-        !marked,
-        "Grand Central prefill policy drives image prefixing, not classic fallback"
+        marked,
+        "Grand Central PD retains compact image markers so retries stay marked after policy reload"
     );
+    let (_, _, text_marked) = select_urls(&stage, &registry, None).await;
+    assert!(!text_marked, "text-only prompt still skips image prefixing");
 }
 
 #[tokio::test]
@@ -333,5 +334,83 @@ async fn grand_central_pd_retry_retains_image_prefix_affinity() {
             .url(),
         prefills[2],
         "retry with distinct image must miss loaded prefill and pick idle peer"
+    );
+}
+
+#[tokio::test]
+async fn grand_central_pd_reload_from_round_robin_to_cache_aware_keeps_image_prefix_on_retry() {
+    let (stage, registry, prefills, _) =
+        gc_pd_stage("round_robin", "round_robin", PolicyConfig::RoundRobin, 3, 1);
+
+    let mut red_ctx = multimodal_ctx(&registry, Some("red-image"));
+    stage.execute(&mut red_ctx).await.expect("initial red");
+    let red_snapshot = red_ctx.state.routing_snapshot.take().expect("red snapshot");
+    drop(red_ctx);
+
+    let mut blue_ctx = multimodal_ctx(&registry, Some("blue-image"));
+    stage.execute(&mut blue_ctx).await.expect("initial blue");
+    let blue_snapshot = blue_ctx
+        .state
+        .routing_snapshot
+        .take()
+        .expect("blue snapshot");
+    drop(blue_ctx);
+
+    let mut next_doc = PolicySpec::pair_presets("cache_aware", "round_robin").expect("presets");
+    next_doc.generation = 2;
+    let next_spec = AppliedSpec::validate(&next_doc).expect("valid reloaded spec");
+    let engine = stage.policy_registry.engine().expect("engine");
+    stage
+        .policy_registry
+        .put_pushed(engine, &registry, next_doc, next_spec)
+        .expect("reload to cache_aware");
+
+    set_load(&registry, &prefills[0], 5);
+    set_load(&registry, &prefills[1], 0);
+    set_load(&registry, &prefills[2], 5);
+    let (warm_p, _, _) = select_urls(&stage, &registry, Some("red-image")).await;
+    assert_eq!(warm_p, prefills[1]);
+
+    let tokens = prompt_tokens();
+    let plan = retained_plan(&tokens);
+    set_load(&registry, &prefills[0], 0);
+    set_load(&registry, &prefills[1], 3);
+    set_load(&registry, &prefills[2], 0);
+
+    let mut red_retry = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Sglang));
+    red_retry.tried = vec![prefills[0].clone()];
+    red_retry.routing = red_snapshot;
+    stage
+        .reselect_workers(&mut red_retry, &plan)
+        .await
+        .expect("red retry after reload");
+    assert_eq!(
+        red_retry
+            .workers
+            .as_ref()
+            .and_then(WorkerSelection::prefill_worker)
+            .expect("prefill")
+            .url(),
+        prefills[1],
+        "retry captured under round_robin must hit red-warmed prefill after reload to cache_aware"
+    );
+    drop(red_retry);
+
+    let mut blue_retry = dispatch_ctx(MODEL, grpc_wire(RuntimeType::Sglang));
+    blue_retry.tried = vec![prefills[0].clone()];
+    blue_retry.routing = blue_snapshot;
+    stage
+        .reselect_workers(&mut blue_retry, &plan)
+        .await
+        .expect("blue retry after reload");
+    assert_eq!(
+        blue_retry
+            .workers
+            .as_ref()
+            .and_then(WorkerSelection::prefill_worker)
+            .expect("prefill")
+            .url(),
+        prefills[2],
+        "distinct-image retry captured under round_robin must miss loaded prefill after reload"
     );
 }

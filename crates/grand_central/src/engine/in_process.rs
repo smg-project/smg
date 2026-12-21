@@ -1826,7 +1826,7 @@ impl Loaded<'_, '_> {
                         None,
                         loads,
                         now,
-                        overlap::MakerKeys(maker),
+                        overlap::MakerKeys(maker, HashSeeds::PLAIN.event),
                         sends_to,
                         counted,
                         room,
@@ -2418,13 +2418,14 @@ impl Loaded<'_, '_> {
                 let lends = |shadow| maker.shadow_ring(spec, shadow);
                 let unread = late.is_some() && !self.document.reads_best_rows();
                 let answer = &mut whole.insert((pair::unanswered(), later)).0;
+                let seed = late.map_or(HashSeeds::PLAIN.event, |m| m.request.prompt.seeds.event);
                 pair::decided(
                     self,
                     lists,
                     &mut request,
                     loads,
                     now,
-                    overlap::MakerKeys(maker),
+                    overlap::MakerKeys(maker, seed),
                     move || late?.hashed_whole(spec),
                     sends_to,
                     counted,

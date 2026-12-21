@@ -1007,6 +1007,7 @@ impl<'a> PairLists<'a> {
                 || listed(decode, decode_records),
                 &mut buffers.columns,
                 scratch,
+                token_key,
                 &sends_to,
                 over_columns,
                 turned,

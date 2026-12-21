@@ -746,3 +746,84 @@ fn a_prefill_token_key_overrides_the_prefill_tree_alone() {
     assert_eq!(lent.holders(&red), [vec![prefill_red], vec![]]);
     assert_eq!(lent.holders(&raw), [vec![], vec![decode_url]]);
 }
+
+fn assert_prefill_predictor_distinguishes_images(lent: &Lent) {
+    let raw = tokens(1_000, 4);
+    let red = tokens(2_000, 4);
+    let blue = tokens(3_000, 4);
+
+    let (first, pages) = lent.asked(&raw, 1, |m| m.prefill_tokens = Some(red.clone()), alone);
+    assert!(pages.is_empty(), "column path asks no shared tree entry");
+    assert_eq!(lent.holders(&red), NOBODY);
+    assert_eq!(lent.holders(&raw), NOBODY);
+    let [(_, prefill_red_id), (_, decode_id)] = lent.workers(first);
+    assert_eq!(lent.recorded(), [prefill_red_id, decode_id]);
+
+    for _ in 0..3 {
+        lent.host.prefills[first.0].increment_load();
+        lent.host.decodes[first.1].increment_load();
+    }
+    for seed in 2..18 {
+        let (again, _) = lent.asked(&raw, seed, |m| m.prefill_tokens = Some(red.clone()), alone);
+        assert_eq!(again, first, "same prefill key hits warmed predictor pair");
+    }
+
+    let ((blue_p, blue_d), _) =
+        lent.asked(&raw, 1, |m| m.prefill_tokens = Some(blue.clone()), alone);
+    assert_ne!(
+        blue_p, first.0,
+        "distinct prefill key must miss loaded predictor holder of red"
+    );
+    assert_eq!(
+        blue_d, first.1,
+        "decode predictor stays pinned to raw hashes"
+    );
+}
+
+#[test]
+fn a_prefill_token_key_distinguishes_images_in_the_prefill_predictor_under_an_indexed_block() {
+    let lent = Lent::under(aware(), [Some(16); 2], Some(another_workers_block()));
+    assert_prefill_predictor_distinguishes_images(&lent);
+}
+
+#[test]
+fn a_prefill_token_key_distinguishes_images_in_decide_by_columns() {
+    let lent = Lent::under(aware(), [None, None], None);
+    assert_prefill_predictor_distinguishes_images(&lent);
+}
+
+#[test]
+fn a_prefill_token_key_preserves_unmarked_event_index_overlap_on_prefill() {
+    let raw = tokens(1_000, 4);
+    let blue = tokens(3_000, 4);
+    let index = Arc::new(ChainIndex::new());
+    let lent = Lent::under(aware(), [Some(16); 2], Some(Arc::clone(&index)));
+    let indexed_prefill = 2;
+    let url = lent.host.prefills[indexed_prefill].url();
+    let number = index.intern_worker(url).expect("worker number");
+    let content_hashes =
+        kv_index::salt::request_content_hashes_with_seed(&raw, 16, kv_index::XXH3_SEED);
+    let blocks: Vec<StoredBlock> = request_prefix_hashes(&content_hashes)
+        .into_iter()
+        .zip(content_hashes)
+        .map(|(seq_hash, content_hash)| StoredBlock {
+            seq_hash,
+            content_hash,
+        })
+        .collect();
+    index
+        .apply_stored(number, &blocks, None, &mut ChainBlockMap::new())
+        .expect("store raw blocks");
+
+    for _ in 0..3 {
+        lent.host.prefills[indexed_prefill].increment_load();
+    }
+    for seed in 1..17 {
+        let ((picked_p, _), _) =
+            lent.asked(&raw, seed, |m| m.prefill_tokens = Some(blue.clone()), alone);
+        assert_eq!(
+            picked_p, indexed_prefill,
+            "event index lookup must keep unmarked hashes despite prefill_token_key"
+        );
+    }
+}

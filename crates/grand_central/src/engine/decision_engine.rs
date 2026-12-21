@@ -103,8 +103,8 @@ pub trait RequestMaker {
         None
     }
 
-    /// The host's name ([`TokenKey`]) for the prompt's entry in the prefill side's token tree when
-    /// it differs from [`Self::token_key`], or `None` (the default).
+    /// The host's name ([`TokenKey`]) for the prompt's prefill-side token tree entry and prefill
+    /// predictor hashes when it differs from [`Self::token_key`], or `None` (the default).
     #[cfg(feature = "in-process")]
     fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         let _ = page;
