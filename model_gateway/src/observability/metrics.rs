@@ -1385,8 +1385,8 @@ impl Metrics {
             duration,
         );
     }
-    /// Records a terminal router error and clears the preemption watch labels so it does not count
-    /// the request again. Must only record terminal errors.
+    /// Records a terminal router error. Inside a preemption watch the error waits for the watch to
+    /// pick the answer, and a put-out replaces it: only a request's last error is counted.
     pub fn record_router_error(
         router_type: &'static str,
         backend_type: &'static str,

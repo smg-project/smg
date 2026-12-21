@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{http, response::Response};
 use openai_protocol::responses::{ResponsesRequest, ResponsesResponse};
@@ -8,6 +8,7 @@ use uuid::Uuid;
 use super::{common::ResponsesCallContext, conversions, non_streaming, streaming};
 use crate::{
     middleware::TenantRequestMeta,
+    observability::metrics::metrics_labels,
     routers::{
         common::json_response,
         error,
@@ -90,21 +91,20 @@ async fn route_responses_sync(
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
 ) -> Response {
-    crate::observability::metrics::Metrics::record_router_request(
-        crate::observability::metrics::metrics_labels::ROUTER_GRPC,
-        ctx.pipeline.backend_type,
-        crate::observability::metrics::metrics_labels::CONNECTION_GRPC,
-        ctx.pipeline
-            .worker_registry
-            .metric_model_label(&params.model_id),
-        crate::observability::metrics::metrics_labels::ENDPOINT_RESPONSES,
-        "false",
-    );
+    const ENDPOINT: &str = metrics_labels::ENDPOINT_RESPONSES;
+    let start = Instant::now();
+    let model_id = params.model_id.clone();
+    ctx.pipeline.record_request(ENDPOINT, &model_id, false);
     match non_streaming::route_responses_internal(ctx, request, params).await {
         Ok((responses_response, issued)) => {
+            ctx.pipeline.record_duration(ENDPOINT, &model_id, start);
             with_issued_session(json_response(&responses_response), issued)
         }
-        Err(response) => response,
+        Err(response) => {
+            ctx.pipeline
+                .record_error(Some(ENDPOINT), &model_id, &response);
+            response
+        }
     }
 }
 

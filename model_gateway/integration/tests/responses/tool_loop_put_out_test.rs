@@ -6,7 +6,7 @@ use axum::{
     response::Response,
     Router,
 };
-use openai_protocol::model_card::ModelCard;
+use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde_json::{json, Value};
 use smg_grand_central::document::PolicySpec;
 use smg_test_harness::{
@@ -14,7 +14,7 @@ use smg_test_harness::{
         grpc_router, grpc_router_config, grpc_test_context_with_tokenizer, grpc_worker,
     },
     held_worker::HeldWorker,
-    metrics_capture::render_after,
+    metrics_capture::{render_after, sample},
     mock_mcp_server::MockMCPServer,
     scripted_tokenizer::ScriptedTokenizer,
     test_app::create_test_app_with_context,
@@ -45,12 +45,16 @@ impl Drop for Gateway {
     }
 }
 
+async fn gateway() -> Gateway {
+    gateway_with_timeout(60_000).await
+}
+
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
     reason = "test helper: failures should panic; the in-process worker is aborted with the gateway"
 )]
-async fn gateway() -> Gateway {
+async fn gateway_with_timeout(timeout_ms: u64) -> Gateway {
     let tool = MockMCPServer::start().await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -69,9 +73,9 @@ async fn gateway() -> Gateway {
                 "mode": "enforce",
                 "retry_after_s": { "min": 3, "max": 3 },
                 "queues": [
-                    { "priority": 200, "size": 2, "timeout_ms": 60_000,
+                    { "priority": 200, "size": 2, "timeout_ms": timeout_ms,
                       "can_preempt": true },
-                    { "priority": -1, "size": 2, "timeout_ms": 60_000,
+                    { "priority": -1, "size": 2, "timeout_ms": timeout_ms,
                       "preemptible": "before_first_byte" },
                 ],
             },
@@ -217,6 +221,74 @@ fn a_tool_loop_put_out_ahead_of_its_first_tool_runs_no_tool() {
         .collect();
     assert_eq!(requests.len(), 1, "{requests:?}\n{rendered}");
     assert!(requests[0].ends_with(" 2"), "{}", requests[0]);
+
+    assert_eq!(
+        sample(
+            &rendered,
+            "smg_router_request_duration_seconds",
+            "count",
+            &[r#"endpoint="responses""#],
+        ),
+        Some(1.0),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn a_non_preemption_responses_error_records_router_error_and_no_duration() {
+    let rendered = render_after(|| async {
+        let gateway = gateway_with_timeout(5).await;
+        gateway.worker.set_status(WorkerStatus::NotReady);
+        let answer = gateway.app.clone().oneshot(tool_loop(None)).await.unwrap();
+        let (status, preempted, _, body) = read(answer).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["error"]["code"], "policy_hold_timeout", "{body}");
+        assert_eq!(preempted, None);
+    });
+
+    let rows: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{rendered}");
+    let model_label = format!(r#"model="{MODEL}""#);
+    for expected in [
+        r#"router_type="grpc""#,
+        r#"backend_type="regular""#,
+        r#"connection_mode="grpc""#,
+        model_label.as_str(),
+        r#"endpoint="responses""#,
+        r#"error_type="rate_limit_error""#,
+        r#"reason="overload_shed""#,
+    ] {
+        assert!(
+            rows[0].contains(expected),
+            "missing {expected} in {}",
+            rows[0]
+        );
+    }
+    assert!(rows[0].ends_with(" 1"), "{}", rows[0]);
+
+    let requests: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_router_requests_total{")
+                && line.contains(r#"endpoint="responses""#)
+        })
+        .collect();
+    assert_eq!(requests.len(), 1, "{requests:?}\n{rendered}");
+    assert!(requests[0].ends_with(" 1"), "{}", requests[0]);
+
+    assert_eq!(
+        sample(
+            &rendered,
+            "smg_router_request_duration_seconds",
+            "count",
+            &[r#"endpoint="responses""#],
+        ),
+        None,
+        "{rendered}"
+    );
 }
 
 #[tokio::test]

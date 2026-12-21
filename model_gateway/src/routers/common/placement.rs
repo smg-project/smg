@@ -1768,8 +1768,8 @@ pub(crate) fn note_router_request(
     });
 }
 
-/// The request's terminal error is counted: the watch must not count it again. Called by
-/// `Metrics::record_router_error`, which must therefore only record terminal errors.
+/// Holds a terminal error until the watch picks the request's answer. `true`: held, and the caller
+/// must not record it; `false`: no watched route, and the caller records it.
 pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str) -> bool {
     WATCHED_ROUTE
         .try_with(|route| {
@@ -1787,7 +1787,7 @@ pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str)
 fn emit_deferred_error() {
     if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
         if let Some((error_type, reason)) = route.deferred_error {
-            crate::observability::metrics::RouterMetrics::record_router_error(
+            Metrics::record_router_error(
                 route.router_type,
                 route.backend_type,
                 route.connection_mode,
@@ -1802,7 +1802,7 @@ fn emit_deferred_error() {
 
 fn record_preempted_error(answer: &Response) {
     if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
-        crate::observability::metrics::RouterMetrics::record_router_error(
+        Metrics::record_router_error(
             route.router_type,
             route.backend_type,
             route.connection_mode,

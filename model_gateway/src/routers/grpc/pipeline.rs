@@ -817,7 +817,7 @@ impl RequestPipeline {
         }
     }
 
-    fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
+    pub(crate) fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
         Metrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,
