@@ -2164,6 +2164,8 @@ impl SchedulerState {
         }
     }
 
+    /// `end` is the pass's real end: a pass longer than the ttl would otherwise expire as it
+    /// ended, and the previous sample is judged at that same end.
     fn record_prefill_sample(&mut self, end: Instant, sample: f64) -> f64 {
         let rate = match self.prefill_tp {
             Some((at, prev)) if end.saturating_duration_since(at) <= PREFILL_RATE_TTL => {
@@ -6640,10 +6642,11 @@ mod tests {
             "prefill sample is not published before pass completion"
         );
         tok(&mut rx).await;
-        tok(&mut rx).await;
-        done(&mut rx).await;
-        tokio::task::yield_now().await;
-        assert_eq!(engine.load().prefill_throughput, Some(1600.0));
+        assert_eq!(
+            engine.load().prefill_throughput,
+            Some(1600.0),
+            "prefill sample is published on the prefill pass's own snapshot"
+        );
         let prefill_at = engine
             .shared
             .snapshot
@@ -6655,6 +6658,9 @@ mod tests {
             prefill_at >= before_submit && prefill_at <= Instant::now(),
             "prefill_at is stamped at real pass completion, never in the future"
         );
+        tok(&mut rx).await;
+        done(&mut rx).await;
+        tokio::task::yield_now().await;
         tokio::time::advance(ms(5)).await;
         let t_idle = tokio::time::Instant::now();
         let (after_idle, mut rx) = req("idle-b", vec![2; 16], 2);
