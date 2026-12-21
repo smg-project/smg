@@ -504,4 +504,54 @@ fn interactions_stream_event_delta_and_error_direct_serialize_parity() {
             r#"st:InteractionsError:1|f:code|Some(|s:"e"|)|skip:message|es"#
         );
     }
+
+    let extra_events = [
+        (
+            InteractionStreamEvent::ContentDelta {
+                index: None,
+                event_id: Some("e0".into()),
+                delta: Some(Delta::Text {
+                    text: None,
+                    annotations: None,
+                }),
+            },
+            r#"st:InteractionStreamEvent:3|f:event_type|s:"content.delta"|skip:index|f:event_id|Some(|s:"e0"|)|f:delta|Some(|st:Delta:1|f:type|s:"text"|skip:text|skip:annotations|es|)|es"#,
+        ),
+        (
+            InteractionStreamEvent::ContentDelta {
+                index: Some(1),
+                event_id: None,
+                delta: None,
+            },
+            r#"st:InteractionStreamEvent:2|f:event_type|s:"content.delta"|f:index|Some(|u32:1|)|skip:event_id|skip:delta|es"#,
+        ),
+        (
+            InteractionStreamEvent::ContentDelta {
+                index: Some(0),
+                event_id: None,
+                delta: Some(Delta::Text {
+                    text: Some("hi".into()),
+                    annotations: Some(vec![]),
+                }),
+            },
+            r#"st:InteractionStreamEvent:3|f:event_type|s:"content.delta"|f:index|Some(|u32:0|)|skip:event_id|f:delta|Some(|st:Delta:3|f:type|s:"text"|f:text|Some(|s:"hi"|)|f:annotations|Some(|seq:Some(0)|]|)|es|)|es"#,
+        ),
+        (
+            InteractionStreamEvent::ContentDelta {
+                index: Some(2),
+                event_id: Some("ef".into()),
+                delta: Some(Delta::FunctionCall {
+                    name: Some("f".into()),
+                    arguments: None,
+                    id: Some("c1".into()),
+                }),
+            },
+            r#"st:InteractionStreamEvent:4|f:event_type|s:"content.delta"|f:index|Some(|u32:2|)|f:event_id|Some(|s:"ef"|)|f:delta|Some(|st:Delta:3|f:type|s:"function_call"|f:name|Some(|s:"f"|)|skip:arguments|f:id|Some(|s:"c1"|)|es|)|es"#,
+        ),
+    ];
+    for (ev, expected) in extra_events {
+        for hr in [true, false] {
+            assert_eq!(EventRec::capture(&ev, hr), expected);
+        }
+    }
 }
