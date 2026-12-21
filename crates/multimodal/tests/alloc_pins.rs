@@ -3261,7 +3261,7 @@ fn a_llava_next_one_pass_wire_takes_the_same_large_buffers_in_each_dtype() {
 }
 
 const LLAVA_NEXT_WIRE_LARGE: Large = Large {
-    x86_64: 11,
+    x86_64: 4,
     other: 10,
 };
 

@@ -5905,6 +5905,37 @@ pub(crate) fn resize_bicubic_torch_aa_cropped(
     )
 }
 
+pub(crate) fn resize_bicubic_torch_aa_into(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    out: &mut [u8],
+) {
+    let (in_w, in_h, data) = rgb_bytes(image);
+    #[cfg(target_arch = "x86_64")]
+    resize_pil_bytes_into::<3>(
+        &data,
+        (in_w as u32, in_h as u32),
+        (out_w, out_h),
+        (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+        Buffers::Pooled,
+        out,
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let resized = resize_torch_uint8_rgb(
+            &data,
+            in_w as u32,
+            in_h as u32,
+            out_w,
+            out_h,
+            PilResizeFilter::Bicubic,
+            Buffers::Pooled,
+        );
+        out.copy_from_slice(&resized);
+    }
+}
+
 pub(crate) fn squared_resize_serves(w: u32, h: u32, out: u32) -> bool {
     cfg!(target_arch = "x86_64") && w != h && w.max(h) != out && out != 0 && w.min(h) != 0
 }
