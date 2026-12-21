@@ -349,7 +349,7 @@ impl LoadLimitRule {
         (over, percent_of(over, self.reopen))
     }
 
-    pub(super) fn reads_sends(&self) -> bool {
+    pub(crate) fn reads_sends(&self) -> bool {
         self.terms.sent_requests != 0.0
             || self.terms.sent_tokens != 0.0
             || self.terms.in_flight != 0.0
@@ -765,6 +765,10 @@ impl LoadLimits {
         left(tokens, held, self.floor)
     }
 
+    pub(crate) const fn scheduled(&self) -> bool {
+        self.bands.0 <= self.bands.1
+    }
+
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
     }
@@ -777,7 +781,7 @@ impl LoadLimits {
         self.local_pools == 0
     }
 
-    fn enforced_queue_pools(&self) -> u8 {
+    pub(crate) fn enforced_queue_pools(&self) -> u8 {
         if self.hears_no_report() && !self.needs_reports_to_hold() {
             self.local_pools
         } else {
@@ -2204,6 +2208,8 @@ pub(crate) struct Admitted {
     valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
+    generation: u64,
+    active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
     bookings: booked::LazyBookings,
     columns: Box<[SignalColumn]>,
@@ -2251,6 +2257,8 @@ impl Admitted {
             valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
             kept: Mutex::default(),
+            generation: 0,
+            active: OnceLock::new(),
             bookings: booked::LazyBookings::default(),
             columns: Box::default(),
             untold: Vec::new(),
@@ -2273,6 +2281,14 @@ impl Admitted {
             in_flight_wake: OnceLock::new(),
             in_flight_slots: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+    pub(crate) fn share_active(&self, active: Arc<booked::ActiveBookings>) {
+        let shared = self.active.set(active).is_ok();
+        debug_assert!(shared, "shared once");
     }
 
     pub(crate) fn bookings(&self) -> &booked::Bookings {
@@ -2496,7 +2512,7 @@ impl Admitted {
         self.reads_window |= rules
             .iter()
             .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
-        self.keeps |= hold.keeps();
+        self.keeps |= bands.0 <= bands.1 && hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
             name: name.into(),

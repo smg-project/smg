@@ -26,7 +26,7 @@ use self::{
     best_fit::BestFit,
     charged_here::{ChargedHere, Paid},
     first_fit::FirstFit,
-    order::{Asks, Chooses, Look, Move, Order, Starved},
+    order::{Asks, Chooses, Key, Look, Move, Order, Starved},
     smallest_first::SmallestFirst,
     spare_waiters::SpareWaiters,
     tenant_fair::TenantFair,
@@ -467,6 +467,13 @@ pub(crate) enum Wait {
     Late,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waited {
+    Hint(u16),
+    Gone,
+    Earlier,
+}
+
 const NOW: u32 = 1;
 /// Waiter state: the close ended the wait; the retry hint is stored above the low byte.
 const CLOSED: u32 = 2;
@@ -625,6 +632,13 @@ impl Turned {
 
     fn left(&self, place: Place) {
         self.tickets.lock().remove(&place);
+    }
+
+    #[cfg(any(test, feature = "controller"))]
+    fn clear(&self) {
+        self.tickets.lock().clear();
+        #[cfg(feature = "controller")]
+        let _ = self.take_named();
     }
 
     #[cfg(feature = "controller")]
@@ -811,6 +825,7 @@ impl Ticket {
 #[derive(Debug, Default)]
 struct Held {
     waiting: u32,
+    oversized: bool,
     orders: FxHashMap<Arc<str>, Order>,
 }
 
@@ -842,6 +857,64 @@ impl Held {
     }
 }
 
+const SPARE_ORDERS_CAP: usize = 16;
+const HELD_SHRINK_CAP: usize = 64;
+
+/// Single-slot cache of empty shells from drained queues so an oscillating queue allocates nothing.
+#[derive(Debug, Default)]
+struct SpareHeld {
+    admission: Option<Arc<str>>,
+    model: Option<Arc<str>>,
+    orders: Option<FxHashMap<Arc<str>, Order>>,
+    arrivals: Option<BTreeSet<Key>>,
+    rings: Option<Box<tenant_fair::Rings>>,
+    by_size: Option<Box<smallest_first::BySize>>,
+}
+
+impl SpareHeld {
+    fn take_name(slot: &mut Option<Arc<str>>, name: &str) -> Arc<str> {
+        slot.take_if(|kept| **kept == *name)
+            .unwrap_or_else(|| Arc::from(name))
+    }
+
+    fn keep_name_ref(slot: &mut Option<Arc<str>>, name: &Arc<str>) {
+        if slot.as_ref().is_none_or(|kept| !Arc::ptr_eq(kept, name)) {
+            *slot = Some(Arc::clone(name));
+        }
+    }
+
+    fn keep_orders(&mut self, orders: FxHashMap<Arc<str>, Order>, oversized: bool) {
+        if !oversized
+            && self.orders.is_none()
+            && orders.is_empty()
+            && orders.capacity() <= SPARE_ORDERS_CAP
+        {
+            self.orders = Some(orders);
+        }
+    }
+
+    fn keep_empty_order(&mut self, order: &mut Order) {
+        let (arrivals, rings, by_size) = order.take_empty();
+        if self.arrivals.is_none() {
+            self.arrivals = Some(arrivals);
+        }
+        if let Some(mut rings) = rings {
+            if self.rings.is_none() && rings.prepare_reuse() {
+                self.rings = Some(rings);
+            }
+        }
+        if let Some(by_size) = by_size {
+            if self.by_size.is_none() && by_size.is_empty() {
+                self.by_size = Some(by_size);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug, Default)]
 struct File {
     first: FirstPass,
@@ -857,11 +930,61 @@ struct File {
     held: FxHashMap<Arc<str>, Held>,
     turned: FxHashMap<GatewayId, Arc<Turned>>,
     spare_waiters: SpareWaiters,
+    spare_held: SpareHeld,
     charged_here: ChargedHere,
     led: u64,
 }
 
 impl File {
+    fn drop_empty_order(held: &mut Held, spare: &mut SpareHeld, model: &str) -> bool {
+        if let Some((model, mut order)) = held.orders.remove_entry(model) {
+            spare.model = Some(model);
+            spare.keep_empty_order(&mut order);
+        }
+        held.orders.is_empty()
+    }
+
+    fn drop_empty_held(
+        held_map: &mut FxHashMap<Arc<str>, Held>,
+        spare: &mut SpareHeld,
+        admission: &str,
+    ) {
+        if let Some((admission, held)) = held_map.remove_entry(admission) {
+            debug_assert_eq!(held.waiting, 0);
+            spare.admission = Some(admission);
+            spare.keep_orders(held.orders, held.oversized);
+        }
+    }
+
+    fn unfile(
+        held_map: &mut FxHashMap<Arc<str>, Held>,
+        spare: &mut SpareHeld,
+        (admission, model): (&str, &str),
+        (id, ticket): (u64, &Ticket),
+    ) -> bool {
+        let mut emptied = false;
+        let remove_held = if let Some(held) = held_map.get_mut(admission) {
+            if let Some(order) = held.orders.get_mut(model) {
+                order.leave(&(Reverse(ticket.band), id), ticket);
+                emptied = order.is_empty();
+            }
+            held.waiting = held.waiting.saturating_sub(1);
+            emptied && Self::drop_empty_order(held, spare, model)
+        } else {
+            false
+        };
+        if remove_held {
+            Self::drop_empty_held(held_map, spare, admission);
+        }
+        emptied
+    }
+
+    fn shrink_empty_held(&mut self) {
+        if self.held.is_empty() && self.held.capacity() > HELD_SHRINK_CAP {
+            self.held.shrink_to_fit();
+        }
+    }
+
     /// Nothing happens unless `lent` is the spec in force: a booking on an older spec's room would
     /// book load limits that are gone.
     fn wake(
@@ -890,6 +1013,9 @@ impl File {
             ages,
             now,
         );
+        if order.is_empty() && Self::drop_empty_order(held, &mut self.spare_held, model) {
+            Self::drop_empty_held(&mut self.held, &mut self.spare_held, admission);
+        }
     }
 
     fn wake_order(
@@ -1044,15 +1170,23 @@ impl File {
             return (Held::of_entry(None, own), false, None);
         };
         let mut first = None;
+        let mut emptied = false;
         if let Some(order) = held.orders.get_mut(asked.model) {
             if lent == self.under {
                 let waiting = (&mut *order, &mut held.waiting);
                 Self::starved::<false>(&mut self.tickets, &mut self.turned, waiting, room, now);
             }
             first = order.first().copied();
+            emptied = first.is_none();
         }
+        let remove_held =
+            emptied && Self::drop_empty_order(held, &mut self.spare_held, asked.model);
         let full = held.waiting >= u32::from(cap);
-        (Held::of_entry(Some(&*held), own), full, first)
+        let of_entry = Held::of_entry(Some(&*held), own);
+        if remove_held {
+            Self::drop_empty_held(&mut self.held, &mut self.spare_held, asked.admission);
+        }
+        (of_entry, full, first)
     }
 
     #[cold]
@@ -1400,7 +1534,11 @@ impl File {
         if by == QueueOrder::TenantFair {
             let held = self.held.get_mut(asked.admission);
             if let Some(order) = held.and_then(|held| held.orders.get_mut(asked.model)) {
-                order.join_line(&(Reverse(band), id), asked.tenant);
+                order.join_line(
+                    &(Reverse(band), id),
+                    asked.tenant,
+                    &mut self.spare_held.rings,
+                );
             }
         } else if by == QueueOrder::SmallestFirst {
             self.files_by_size((id, band), asked, now);
@@ -1429,7 +1567,11 @@ impl File {
         };
         let waiting = (&mut *order, &mut held.waiting);
         Self::chosen(&mut self.tickets, &mut self.turned, waiting, room, now);
-        room.waits(!order.is_empty());
+        let emptied = order.is_empty();
+        room.waits(!emptied);
+        if emptied && Self::drop_empty_order(held, &mut self.spare_held, asked.model) {
+            Self::drop_empty_held(&mut self.held, &mut self.spare_held, asked.admission);
+        }
     }
 
     /// Two requests read their clocks before taking the lock, so a later number may carry an
@@ -1442,7 +1584,7 @@ impl File {
         };
         let key = (Reverse(band), id);
         if !order.any_behind(&key) {
-            order.sized(key, asked.part);
+            order.sized(key, asked.part, &mut self.spare_held.by_size);
         }
         let ahead = order.ahead_of(&key).and_then(|at| self.tickets.get(&at.1));
         if let Some(later) = ahead.map(|ticket| ticket.issued).filter(|&at| at > now) {
@@ -1496,13 +1638,12 @@ impl File {
         let ticket = self.tickets.remove(&id)?;
         let mut emptied = false;
         if ticket.stands == Stands::Waiting {
-            if let Some(held) = self.held.get_mut(&*ticket.admission) {
-                if let Some(order) = held.orders.get_mut(&*ticket.model) {
-                    order.leave(&(Reverse(ticket.band), id), &ticket);
-                    emptied = order.is_empty();
-                }
-                held.waiting = held.waiting.saturating_sub(1);
-            }
+            emptied = Self::unfile(
+                &mut self.held,
+                &mut self.spare_held,
+                (&ticket.admission, &ticket.model),
+                (id, &ticket),
+            );
         } else if let Some(place) = ticket.place(id) {
             if let Some(turned) = self.turned.get(&ticket.gateway) {
                 turned.left(place);
@@ -1580,16 +1721,6 @@ impl File {
             .map(|id| DeferredSeek(id, rooms.number(), room))
     }
 
-    /// Every order, and its rings, keeps only the tickets that wait ([`Order::keep_waiting`]).
-    fn keep_waiting(&mut self) {
-        let tickets = &self.tickets;
-        for held in self.held.values_mut() {
-            for order in held.orders.values_mut() {
-                order.keep_waiting(tickets);
-            }
-        }
-    }
-
     #[cfg(any(test, feature = "controller"))]
     fn held_by(&self, gateway: GatewayId) -> Vec<u64> {
         let theirs = |(&id, ticket): (&u64, &Ticket)| (ticket.gateway == gateway).then_some(id);
@@ -1630,20 +1761,18 @@ impl File {
                 ticket.stands = Stands::Closed;
             }
         }
-        for held in self.held.values_mut() {
-            held.waiting = 0;
-        }
-        self.keep_waiting();
-        for (id, mut ticket) in std::mem::take(&mut self.tickets) {
-            if let (Some(place), Some(turned)) =
-                (ticket.place(id), self.turned.get(&ticket.gateway))
-            {
-                turned.left(place);
-            }
+        self.held.clear();
+        self.shrink_empty_held();
+        self.spare_held.clear();
+        for mut ticket in std::mem::take(&mut self.tickets).into_values() {
             ticket.counts = Counts::Nothing;
             self.left(&ticket, true, (TicketEnd::Client, now), rooms, now);
             self.spare_waiters.keep(ticket.waiter);
         }
+        for turned in self.turned.values() {
+            turned.clear();
+        }
+        self.turned.clear();
     }
 
     fn each_order<'a, R: Rooms>(
@@ -1672,6 +1801,27 @@ impl File {
         }
     }
 
+    fn prune_empty_held(&mut self) {
+        let spare = &mut self.spare_held;
+        self.held.retain(|admission, held| {
+            held.orders.retain(|model, order| {
+                if order.is_empty() {
+                    SpareHeld::keep_name_ref(&mut spare.model, model);
+                    spare.keep_empty_order(order);
+                    return false;
+                }
+                true
+            });
+            if held.orders.is_empty() {
+                debug_assert_eq!(held.waiting, 0);
+                SpareHeld::keep_name_ref(&mut spare.admission, admission);
+                spare.keep_orders(std::mem::take(&mut held.orders), held.oversized);
+                return false;
+            }
+            true
+        });
+    }
+
     fn wake_all<'a, R: Rooms>(
         &mut self,
         rooms: &'a R,
@@ -1683,6 +1833,7 @@ impl File {
             return deferred;
         }
         let under = self.under;
+        let mut emptied = false;
         self.each_order(rooms, |tickets, told, (order, waiting), room| {
             if let Some(room) = room {
                 if refresh {
@@ -1696,8 +1847,12 @@ impl File {
                 if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now) {
                     deferred.push(DeferredSeek(id, under, room));
                 }
+                emptied |= order.is_empty();
             }
         });
+        if emptied {
+            self.prune_empty_held();
+        }
         deferred
     }
 
@@ -2068,11 +2223,11 @@ impl Tickets {
             let (admission, model) = names.unwrap_or_else(|| {
                 let admission = match on_file {
                     Some((admission, _)) => Arc::clone(admission),
-                    None => Arc::from(asked.admission),
+                    None => SpareHeld::take_name(&mut file.spare_held.admission, asked.admission),
                 };
                 let model = match order_on_file {
                     Some((model, _)) => Arc::clone(model),
-                    None => Arc::from(asked.model),
+                    None => SpareHeld::take_name(&mut file.spare_held.model, asked.model),
                 };
                 (admission, model)
             });
@@ -2094,12 +2249,26 @@ impl Tickets {
                         )
                     },
                 );
-            let held = file.held.entry(Arc::clone(&admission)).or_default();
+            let held = file
+                .held
+                .entry(Arc::clone(&admission))
+                .or_insert_with(|| Held {
+                    waiting: 0,
+                    oversized: false,
+                    orders: file.spare_held.orders.take().unwrap_or_default(),
+                });
             held.waiting += 1;
+            let mut new_order = false;
             held.orders
                 .entry(Arc::clone(&model))
-                .or_default()
+                .or_insert_with(|| {
+                    new_order = true;
+                    Order::from_arrivals(file.spare_held.arrivals.take().unwrap_or_default())
+                })
                 .join((Reverse(band), id), asked);
+            if new_order && held.orders.capacity() > SPARE_ORDERS_CAP {
+                held.oversized = true;
+            }
             let wait = asked
                 .wait_left
                 .map_or(terms.queue_timeout, |left| left.min(terms.queue_timeout));
@@ -2446,12 +2615,12 @@ impl Tickets {
                     }
                     if ticket.stands == Stands::Waiting {
                         ticket.turn(now, TurnBooking::None);
-                        if let Some(held) = file.held.get_mut(admission) {
-                            if let Some(order) = held.orders.get_mut(back.model) {
-                                order.leave(&(Reverse(ticket.band), id), ticket);
-                            }
-                            held.waiting = held.waiting.saturating_sub(1);
-                        }
+                        File::unfile(
+                            &mut file.held,
+                            &mut file.spare_held,
+                            (admission, back.model),
+                            (id, ticket),
+                        );
                     }
                     let deferred = booked.and_then(|room| {
                         let ages = room.entries().ages();
@@ -2792,20 +2961,36 @@ impl Tickets {
         if rooms.number() < file.under {
             return false;
         }
-        file.led = file.led.max(led);
+        if led <= file.led {
+            return true;
+        }
+        file.led = led;
         file.charged_here.keep(&file.tickets, rooms, now);
         file.leave_all(rooms, now);
         true
     }
 
-    /// `None` if it no longer waits: its turn came first, or it left.
-    pub(crate) fn waited(&self, id: u64, rooms: &impl Rooms, now: Instant) -> Option<u16> {
+    /// [`Waited::Earlier`] if lent an earlier document than the file last heard put in force:
+    /// removes nothing, and the caller asks again under the document in force. [`Waited::Gone`] if
+    /// it no longer waits: its turn came first, or it left.
+    pub(crate) fn waited(&self, id: u64, rooms: &impl Rooms, now: Instant) -> Waited {
+        #[cfg(test)]
+        tests::run_at_the_file();
         let (hint, deferred) = {
             let mut file = self.file.lock();
-            if file.tickets.get(&id)?.stands != Stands::Waiting {
-                return None;
+            if rooms.number() < file.under {
+                return Waited::Earlier;
             }
-            let (ticket, emptied) = file.leave(id)?;
+            if file
+                .tickets
+                .get(&id)
+                .is_none_or(|ticket| ticket.stands != Stands::Waiting)
+            {
+                return Waited::Gone;
+            }
+            let Some((ticket, emptied)) = file.leave(id) else {
+                return Waited::Gone;
+            };
             let end = (TicketEnd::Waited, ticket.waiter.deadline);
             let deferred = file.left(&ticket, emptied, end, rooms, now);
             let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
@@ -2813,7 +2998,7 @@ impl Tickets {
             (terms.hint(ticket.waiter.seed), deferred)
         };
         self.seek_deferred(deferred, now);
-        Some(hint)
+        Waited::Hint(hint)
     }
 
     /// Every ticket on file is counted here as closed, a granted turn not yet taken up too, so its
@@ -2851,10 +3036,9 @@ impl Tickets {
                 room.waits(false);
             }
         });
-        for held in file.held.values_mut() {
-            held.waiting = 0;
-        }
-        file.keep_waiting();
+        file.held.clear();
+        file.shrink_empty_held();
+        file.spare_held.clear();
         first.then_some(ended)
     }
 
@@ -2915,12 +3099,23 @@ impl Tickets {
             }
         }
         let tickets = &file.tickets;
-        for held in file.held.values_mut() {
-            for order in held.orders.values_mut() {
+        file.held.retain(|_, held| {
+            held.orders.retain(|_, order| {
                 let left = u32::try_from(order.keep_waiting(tickets)).unwrap_or(u32::MAX);
                 held.waiting = held.waiting.saturating_sub(left);
+                !order.is_empty()
+            });
+            if held.orders.is_empty() {
+                debug_assert_eq!(held.waiting, 0);
+                return false;
             }
-        }
+            if held.orders.capacity() > HELD_SHRINK_CAP
+                && held.orders.len() * 4 < held.orders.capacity()
+            {
+                held.orders.shrink_to_fit();
+            }
+            true
+        });
         for ((admission, model), moves) in moves {
             let held = file.held.get_mut(&admission);
             let order = held.and_then(|held| held.orders.get_mut(&model));
@@ -2932,6 +3127,8 @@ impl Tickets {
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
         let _ = file.wake_all(rooms, now, true);
+        file.shrink_empty_held();
+        file.spare_held.clear();
     }
 
     pub(crate) fn reported(&self, rooms: &impl Rooms, now: Instant) {
@@ -2994,7 +3191,12 @@ impl Tickets {
         let deferred = {
             let mut file = self.file.lock();
             file.charged_here.expire(rooms, now);
-            if file.tickets.is_empty() || rooms.number() < file.under {
+            if file.tickets.is_empty() {
+                file.shrink_empty_held();
+                file.spare_held.clear();
+                return;
+            }
+            if rooms.number() < file.under {
                 return;
             }
             let stale = |ticket: &Ticket| {
@@ -3035,6 +3237,10 @@ impl Tickets {
                 }
             }
             deferred.retain(|DeferredSeek(id, _, _)| file.still_waiting(*id));
+            file.shrink_empty_held();
+            if file.tickets.is_empty() {
+                file.spare_held.clear();
+            }
             deferred
         };
         self.seek_all(deferred, now);
@@ -3183,17 +3389,34 @@ impl InProcess {
                     self.given_up(id);
                     Turn::Closed { retry_after_secs }
                 }
-                Wait::Late => match self.tickets.waited(id, &*self.in_force(), Instant::now()) {
+                Wait::Late => match self.waited(id) {
                     Some(retry_after_secs) => Turn::Waited { retry_after_secs },
-                    // Its turn came as its timeout ran out.
-                    None if waiter.read() == Some(Wait::Now) => {
-                        waiter.take();
-                        Turn::Now
-                    }
-                    None => Turn::Waited {
-                        retry_after_secs: waiter.hint(),
+                    None => match waiter.read() {
+                        // Its turn came or the file closed as its timeout ran out.
+                        Some(Wait::Now) => {
+                            waiter.take();
+                            Turn::Now
+                        }
+                        Some(Wait::Closed { retry_after_secs }) => {
+                            self.given_up(id);
+                            Turn::Closed { retry_after_secs }
+                        }
+                        None | Some(Wait::Late) => Turn::Waited {
+                            retry_after_secs: waiter.hint(),
+                        },
                     },
                 },
+            }
+        }
+    }
+
+    fn waited(&self, id: u64) -> Option<u16> {
+        let now = Instant::now();
+        loop {
+            match self.tickets.waited(id, &*self.in_force(), now) {
+                Waited::Earlier => continue,
+                Waited::Hint(hint) => return Some(hint),
+                Waited::Gone => return None,
             }
         }
     }
@@ -3248,6 +3471,16 @@ impl InProcess {
     pub(crate) fn lead_taken(&self, led: u64) {
         let now = Instant::now();
         until_taken(|| self.tickets.lead_taken(&*self.in_force(), led, now));
+    }
+
+    /// Drops held tickets on leadership loss while keeping charges and blocking late
+    /// decisions of that ended term without overflowing `LeaseId::OWN` at `TERM_CEILING - 1`.
+    #[cfg(feature = "controller")]
+    pub(crate) fn lead_left(&self, term: u64) {
+        if term == 0 {
+            return;
+        }
+        self.lead_taken((term << LeaseId::MINTED_UNDER) | 1);
     }
 
     pub(super) fn close_tickets(&self) {

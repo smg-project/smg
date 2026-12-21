@@ -739,6 +739,7 @@ impl InProcess {
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         if let Some(admitted) = next.spec.engine().admitted() {
+            admitted.share_active(Arc::clone(self.bookings.get_or_init(Arc::default)));
             admitted
                 .share_in_flight_slots(Arc::clone(self.in_flight_slots.get_or_init(Arc::default)));
             if admitted.reads_in_flight() {
