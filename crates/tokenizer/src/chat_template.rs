@@ -3980,6 +3980,78 @@ fn trim_method_chars<'a>(text: &'a str, chars: &str, method: &str) -> &'a str {
     apply(&stack[..count])
 }
 
+fn split_from_first(
+    s: &str,
+    safe: bool,
+    sep_len: usize,
+    maxsplit: Option<i64>,
+    first: usize,
+    finder: &memchr::memmem::Finder<'_>,
+) -> Value {
+    let wrap = |item: &str| {
+        if safe {
+            Value::from_safe_string(item.to_owned())
+        } else {
+            Value::from(item)
+        }
+    };
+    let mut rem = maxsplit
+        .and_then(|x| usize::try_from(x).ok())
+        .map(|x| x - 1);
+    let mut parts = Vec::with_capacity(rem.map_or(4, |r| r.saturating_add(2).min(16)));
+    parts.push(wrap(&s[..first]));
+    let mut pos = first + sep_len;
+    while rem != Some(0) {
+        let Some(rel) = finder.find(&s.as_bytes()[pos..]) else {
+            break;
+        };
+        parts.push(wrap(&s[pos..pos + rel]));
+        pos += rel + sep_len;
+        if let Some(left) = &mut rem {
+            *left -= 1;
+        }
+    }
+    parts.push(wrap(&s[pos..]));
+    Value::from(parts)
+}
+
+fn replace_from_first(
+    s: &str,
+    old_len: usize,
+    new: &str,
+    count: i32,
+    first: usize,
+    finder: &memchr::memmem::Finder<'_>,
+) -> Value {
+    let cap = if count == 1 {
+        (s.len() - old_len).saturating_add(new.len())
+    } else {
+        s.len()
+    };
+    let mut out = String::with_capacity(cap);
+    out.push_str(&s[..first]);
+    out.push_str(new);
+    let mut pos = first + old_len;
+    if count != 1 {
+        let mut rem = if count < 0 {
+            usize::MAX
+        } else {
+            count as usize - 1
+        };
+        while rem > 0 {
+            let Some(rel) = finder.find(&s.as_bytes()[pos..]) else {
+                break;
+            };
+            out.push_str(&s[pos..pos + rel]);
+            out.push_str(new);
+            pos += rel + old_len;
+            rem -= 1;
+        }
+    }
+    out.push_str(&s[pos..]);
+    Value::from(out)
+}
+
 #[inline]
 fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option<Value> {
     let s = value.as_str()?;
@@ -3993,10 +4065,21 @@ fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option
                 None => None,
                 Some(v) => Some(i64::try_from(v.clone()).ok()?),
             };
-            if maxsplit == Some(0) || memchr::memmem::find(s.as_bytes(), sep.as_bytes()).is_none() {
+            if maxsplit == Some(0) {
                 return Some(Value::from(vec![value.clone()]));
             }
-            None
+            let finder = memchr::memmem::Finder::new(sep.as_bytes());
+            match finder.find(s.as_bytes()) {
+                None => Some(Value::from(vec![value.clone()])),
+                Some(first) => Some(split_from_first(
+                    s,
+                    value.is_safe(),
+                    sep.len(),
+                    maxsplit,
+                    first,
+                    &finder,
+                )),
+            }
         }
         "strip" | "lstrip" | "rstrip" if is_plain_string(value) && args.len() <= 1 => {
             let trimmed = match args.first().filter(|v| !v.is_none() && !v.is_undefined()) {
@@ -4020,13 +4103,17 @@ fn try_fast_string_method(value: &Value, method: &str, args: &[Value]) -> Option
                 None => -1i32,
                 Some(v) => i32::try_from(v.clone()).ok()?,
             };
-            if count == 0
-                || old == new
-                || (!old.is_empty() && memchr::memmem::find(s.as_bytes(), old.as_bytes()).is_none())
-            {
+            if count == 0 || old == new {
                 return Some(value.clone());
             }
-            None
+            if old.is_empty() {
+                return None;
+            }
+            let finder = memchr::memmem::Finder::new(old.as_bytes());
+            match finder.find(s.as_bytes()) {
+                None => Some(value.clone()),
+                Some(first) => Some(replace_from_first(s, old.len(), new, count, first, &finder)),
+            }
         }
         _ => None,
     }
