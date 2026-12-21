@@ -46,7 +46,7 @@ use crate::{
     tracking::{Placed, Placement, RequestEnd},
 };
 
-struct RecordingWake(AtomicBool);
+pub(super) struct RecordingWake(pub(super) AtomicBool);
 
 impl Wake for RecordingWake {
     fn wake(self: Arc<Self>) {
@@ -58,7 +58,7 @@ impl Wake for RecordingWake {
     }
 }
 
-fn recording_waker() -> (Arc<RecordingWake>, Waker) {
+pub(super) fn recording_waker() -> (Arc<RecordingWake>, Waker) {
     let wake = Arc::new(RecordingWake(AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&wake));
     (wake, waker)
@@ -70,11 +70,11 @@ fn counting_catalog() -> StageRegistry {
         .counting_worker_load()
 }
 
-fn counting_validated(document: &PolicySpec) -> AppliedSpec {
+pub(super) fn counting_validated(document: &PolicySpec) -> AppliedSpec {
     AppliedSpec::validate_in(document, &counting_catalog(), &[]).expect("document validates")
 }
 
-fn counting_hosted(document: &PolicySpec) -> &'static InProcess {
+pub(super) fn counting_hosted(document: &PolicySpec) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(counting_validated(document))))
 }
 
@@ -91,7 +91,7 @@ fn random_spec(generation: u64, load_limits: Value, queue_size: u16) -> PolicySp
     holding(document, generation, load_limits, queue_size)
 }
 
-fn zero_load_snapshot(workers: &[Arc<dyn Worker>]) -> Arc<LoadSnapshot> {
+pub(super) fn zero_load_snapshot(workers: &[Arc<dyn Worker>]) -> Arc<LoadSnapshot> {
     let entries = workers
         .iter()
         .map(|worker| {
@@ -4703,8 +4703,8 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 4,
             ),
             json!([
-                { "priority": -11, "size": 4, "timeout_ms": 1000 },
-                { "priority": -1, "size": 4, "timeout_ms": 1000, "reserved_share": 0.5 }
+                { "priority": -11, "size": 4, "timeout_ms": 1000, "limit_percent": 50 },
+                { "priority": -1, "size": 4, "timeout_ms": 1000 }
             ]),
         );
         let engine4c = counting_hosted(&spec4c);

@@ -905,7 +905,8 @@ impl InProcess {
         (guard, state)
     }
 
-    /// Call before dispatch notification for a single placement.
+    /// Call before dispatch notification for a single or prefill placement, or from
+    /// [`Self::replica_guard_added`] for a live replica.
     pub(crate) fn primary_guard_added(
         door: &'static Self,
         worker: WorkerId,
@@ -915,6 +916,33 @@ impl InProcess {
         let lease = lease?;
         let (room, listed) = door.listings.guard_added(lease)?;
         Some(GuardHold::new(door, room, listed, worker, rank, lease))
+    }
+
+    /// For a guard that has already raised `worker.load()` (a replica of a live primary guard, or
+    /// an unleased prefill's own guard): judges the worker's `sent.in_flight` members, then takes
+    /// the lease's guard credit.
+    pub(crate) fn replica_guard_added(
+        door: &'static Self,
+        worker: WorkerId,
+        rank: u16,
+        lease: Option<u64>,
+    ) -> Option<GuardHold> {
+        if door.reads_in_flight.load(Ordering::Acquire) {
+            let document = door.in_force();
+            if let Some(admitted) = document
+                .spec
+                .engine()
+                .admitted()
+                .filter(|admitted| admitted.reads_in_flight())
+            {
+                door.word_caught(|| {
+                    if admitted.judge_in_flight_for((worker, rank)) {
+                        door.wake_owed(&document);
+                    }
+                });
+            }
+        }
+        Self::primary_guard_added(door, worker, rank, lease)
     }
 
     pub(crate) fn in_flight_guard_added(
@@ -2451,6 +2479,9 @@ impl Loaded<'_, '_> {
                     late,
                     answer,
                 );
+                if let Some(made) = late {
+                    made.note_shed_over(&answer.decision, pair::shed_over);
+                }
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
             }
@@ -2644,7 +2675,7 @@ impl DecisionEngine for InProcess {
         } {
             self.told_in_line(&document, held, said);
         }
-        if held.lease.side == Side::Single
+        if matches!(held.lease.side, Side::Single | Side::Prefill)
             && !matches!(said, Said::Dispatched(..))
             && self.reads_in_flight.load(Ordering::Acquire)
         {
