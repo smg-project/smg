@@ -167,6 +167,7 @@ async fn probe_models_endpoint(
 enum RowProbe {
     Answered(&'static str, Option<StatusCode>),
     Absent(String),
+    PendingLegacy(StatusCode, &'static str),
     Inconclusive(String, bool),
 }
 
@@ -175,6 +176,7 @@ impl RowProbe {
         match self {
             Self::Absent(_) => true,
             Self::Answered(_, primary) => ignore_legacy && primary.is_some(),
+            Self::PendingLegacy(_, _) => ignore_legacy,
             Self::Inconclusive(_, legacy_only) => ignore_legacy && *legacy_only,
         }
     }
@@ -261,42 +263,19 @@ async fn detect_http_runtime(
     // credentials, over a superseded client or plaintext.
     ensure_policy_current(policy_guard)?;
 
-    // Gateways proxy `/get_server_info`; skip it once `/v1/models` names an unrecognized owner.
-    let skip_legacy = models_probe
-        .as_ref()
-        .is_some_and(ModelsProbe::has_unrecognized_owner);
     // A later row's path may be served by an earlier row's runtime too, so the earliest row whose
     // path answers decides.
+    let start_probe = |i: usize, path: &'static str, primary: Option<StatusCode>| async move {
+        (
+            i,
+            path,
+            primary,
+            probe_path(url, path, deadline, client, api_key).await,
+        )
+    };
     let mut pending = FuturesUnordered::new();
     for (i, row) in HTTP_RUNTIMES.iter().enumerate() {
-        pending.push(async move {
-            let res: Result<RowProbe, String> = async {
-                let (s, smg_unknown) =
-                    match probe_path(url, row.path, deadline, client, api_key).await {
-                        Ok(None) => return Ok(RowProbe::Answered(row.path, None)),
-                        Ok(Some(v)) => v,
-                        Err(e) => return Ok(RowProbe::Inconclusive(e, false)),
-                    };
-                if let Some(legacy) = row
-                    .legacy_path
-                    .filter(|_| s == StatusCode::NOT_FOUND && !smg_unknown && !skip_legacy)
-                {
-                    ensure_policy_current(policy_guard)?;
-                    return Ok(
-                        match probe_path(url, legacy, deadline, client, api_key).await {
-                            Ok(None) => RowProbe::Answered(legacy, Some(s)),
-                            Ok(Some((l, _))) => {
-                                RowProbe::Absent(format!("returned {s} ({legacy}: returned {l})"))
-                            }
-                            Err(e) => RowProbe::Inconclusive(format!("returned {s} ({e})"), true),
-                        },
-                    );
-                }
-                Ok(RowProbe::Absent(format!("returned {s}")))
-            }
-            .await;
-            (i, res)
-        });
+        pending.push(start_probe(i, row.path, None));
     }
     let mut probes = [const { None }; HTTP_RUNTIMES.len()];
     // Hold a legacy-only answer for a slow `/v1/models` until one tenth of the budget remains.
@@ -312,7 +291,33 @@ async fn detect_http_runtime(
                 }
                 models_probe = Some(probe);
             }
-            Some((i, probe)) = pending.next(), if !pending.is_empty() => probes[i] = Some(probe?),
+            Some((i, path, primary, res)) = pending.next(), if !pending.is_empty() => match (primary, res) {
+                (None, Ok(None)) => probes[i] = Some(RowProbe::Answered(path, None)),
+                (None, Err(e)) => probes[i] = Some(RowProbe::Inconclusive(e, false)),
+                (None, Ok(Some((s, smg_unknown)))) => {
+                    // Gateways proxy `/get_server_info`; skip if `/v1/models` names an owner.
+                    let skip_legacy = models_probe
+                        .as_ref()
+                        .is_some_and(ModelsProbe::has_unrecognized_owner);
+                    if let Some(legacy) = HTTP_RUNTIMES[i]
+                        .legacy_path
+                        .filter(|_| s == StatusCode::NOT_FOUND && !smg_unknown && !skip_legacy)
+                    {
+                        ensure_policy_current(policy_guard)?;
+                        probes[i] = Some(RowProbe::PendingLegacy(s, legacy));
+                        pending.push(start_probe(i, legacy, Some(s)));
+                    } else {
+                        probes[i] = Some(RowProbe::Absent(format!("returned {s}")));
+                    }
+                }
+                (Some(s), Ok(None)) => probes[i] = Some(RowProbe::Answered(path, Some(s))),
+                (Some(s), Ok(Some((l, _)))) => {
+                    probes[i] = Some(RowProbe::Absent(format!("returned {s} ({path}: returned {l})")));
+                }
+                (Some(s), Err(e)) => {
+                    probes[i] = Some(RowProbe::Inconclusive(format!("returned {s} ({e})"), true));
+                }
+            },
             () = sleep_until(legacy_deadline), if legacy_only_winner && models_probe.is_none() => {
                 break;
             }
@@ -333,6 +338,7 @@ async fn detect_http_runtime(
             {
                 pending.clear();
             }
+            None if models_probe.is_some() => break,
             _ => {}
         }
     }
@@ -410,6 +416,9 @@ async fn detect_http_runtime(
                     Some(RowProbe::Answered(_, None)) => format!("; {}: answered", row.path),
                     Some(RowProbe::Answered(p, Some(s))) => {
                         format!("; {}: returned {s} ({p}: answered)", row.path)
+                    }
+                    Some(RowProbe::PendingLegacy(s, p)) => {
+                        format!("; {}: returned {s} ({p}: not completed)", row.path)
                     }
                     Some(RowProbe::Absent(d) | RowProbe::Inconclusive(d, _)) => {
                         format!("; {}: {d}", row.path)
