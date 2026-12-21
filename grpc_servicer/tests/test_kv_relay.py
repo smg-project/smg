@@ -1115,6 +1115,76 @@ def test_ungrouped_removal_reconciles_default_main_copies():
     assert counts.dropped == {"malformed": 1, "non_main_attention_group": 1}
 
 
+def test_ungrouped_removal_tracks_remaining_budget_without_discarding_surviving_owners():
+    batch1 = _batch(
+        [
+            _store([10], [1, 2, 3, 4], group_idx=1, cache_salt="s1"),
+            _store([10], [1, 2, 3, 4], group_idx=2, cache_salt="s1"),
+            {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU"},
+        ]
+    )
+    batch2 = _batch(
+        [
+            _store(
+                [10],
+                [1, 2, 3, 4],
+                parent_block_hash="bad",
+                group_idx=2,
+                kv_cache_spec_kind="sliding_window",
+            ),
+            {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": 2},
+            _store([11], [5, 6, 7, 8], parent_block_hash=10, group_idx=0),
+        ]
+    )
+    batches, counts = _normalize([batch1, batch2])
+    events = batches[1].events
+    assert [e.WhichOneof("data") for e in events] == ["removed", "stored"]
+    assert list(events[0].removed.block_hashes) == [10]
+    assert not events[1].stored.HasField("cache_salt")
+    assert counts.dropped == {"malformed": 1}
+
+    capped1 = _batch(
+        [
+            _store([20], [1, 2, 3, 4], group_idx=1, cache_salt="s2"),
+            _store([20], [1, 2, 3, 4], group_idx=2, cache_salt="s2"),
+            {"type": "BlockRemoved", "block_hashes": [20], "medium": "GPU"},
+        ]
+    )
+    capped2 = _batch(
+        [
+            _store(
+                [20],
+                [1, 2, 3, 4],
+                group_idx=0,
+                kv_cache_spec_kind="full_attention",
+                cache_salt="main",
+            ),
+            _store(
+                [20],
+                [1, 2, 3, 4],
+                parent_block_hash="bad",
+                group_idx=1,
+                kv_cache_spec_kind="sliding_window",
+            ),
+            _store(
+                [20],
+                [1, 2, 3, 4],
+                parent_block_hash="bad",
+                group_idx=2,
+                kv_cache_spec_kind="sliding_window",
+            ),
+            {"type": "BlockRemoved", "block_hashes": [20], "medium": "GPU", "group_idx": 2},
+            {"type": "BlockRemoved", "block_hashes": [20], "medium": "GPU", "group_idx": 1},
+            _store([21], [5, 6, 7, 8], parent_block_hash=20, group_idx=0),
+        ]
+    )
+    batches, counts = _normalize([capped1, capped2])
+    events = batches[1].events
+    assert [e.WhichOneof("data") for e in events] == ["stored", "removed", "stored"]
+    assert events[-1].stored.cache_salt == "main"
+    assert counts.dropped == {"malformed": 2, "non_main_attention_group": 1}
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------

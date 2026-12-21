@@ -501,16 +501,37 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, _GroupInfo] = {}
-        self.default_main_copies: dict[tuple[int, int], list[int]] = {}
+        # (tier, hash) -> [remaining copy budget, {group: eligible count}]
+        self.default_main_copies: dict[tuple[int, int], list] = {}
+
+    def _add_default(self, group: int, tier: int, block_hash: int) -> None:
+        entry = self.default_main_copies.setdefault((tier, block_hash), [0, {}])
+        entry[0] = min(entry[0] + 1, COPIES_CAP)
+        entry[1][group] = min(entry[1].get(group, 0) + 1, COPIES_CAP)
 
     def _take(self, group: int, tier: int, block_hash: int) -> bool:
-        groups = self.default_main_copies.get((tier, block_hash))
-        if not groups or group not in groups:
+        entry = self.default_main_copies.get((tier, block_hash))
+        if not entry or entry[0] <= 0 or entry[1].get(group, 0) <= 0:
             return False
-        groups.remove(group)
-        if not groups:
+        entry[0] -= 1
+        if (left := entry[1][group] - 1) == 0:
+            del entry[1][group]
+        else:
+            entry[1][group] = left
+        if entry[0] == 0 or not entry[1]:
             del self.default_main_copies[(tier, block_hash)]
         return True
+
+    def _cap_default(self, tier: int, block_hash: int, left: int) -> None:
+        entry = self.default_main_copies.get((tier, block_hash))
+        if entry is None:
+            return
+        if left == 0:
+            del self.default_main_copies[(tier, block_hash)]
+        elif entry[0] > left:
+            entry[0] = left
+            for grp, cnt in entry[1].items():
+                entry[1][grp] = min(cnt, left)
 
 
 class Normalizer:
@@ -671,10 +692,9 @@ class Normalizer:
                 # A second physical copy: the digest stays, one more copy counted.
                 blocks_state[block_hash] = (namespace, record[1], min(record[2] + 1, COPIES_CAP))
         if (g := event.group_idx) is not None and default_main:
+            state = self.ranks[rank]
             for h in event.block_hashes:
-                groups = self.ranks[rank].default_main_copies.setdefault((tier, h), [])
-                if groups.count(g) < COPIES_CAP:
-                    groups.append(g)
+                state._add_default(g, tier, h)
         elif (g := event.group_idx) is not None and spec_kind is not None:
             main = spec_kind in MAIN_ATTENTION_KINDS
             self.ranks[rank].groups[g] = _GroupInfo(main, spec_kind, sliding_window)
@@ -728,23 +748,18 @@ class Normalizer:
         state = self.ranks.get(rank)
         if state is not None:
             blocks_state = state.tiers.get(tier)
-            if blocks_state:
-                # One physical copy goes; the record goes with the last.
-                for block_hash in hashes:
-                    record = blocks_state.get(block_hash)
-                    if record is None:
-                        continue
-                    if record[2] <= 1:
+            # One physical copy goes; the record goes with the last.
+            for block_hash in hashes:
+                left = 0
+                if blocks_state and (record := blocks_state.get(block_hash)) is not None:
+                    left = record[2] - 1
+                    if left <= 0:
                         del blocks_state[block_hash]
+                        left = 0
                     else:
-                        blocks_state[block_hash] = (record[0], record[1], record[2] - 1)
-            if state.default_main_copies:
-                for block_hash in hashes:
-                    if (groups := state.default_main_copies.get((tier, block_hash))) is not None:
-                        record = blocks_state.get(block_hash) if blocks_state else None
-                        del groups[record[2] if record else 0 :]
-                        if not groups:
-                            del state.default_main_copies[(tier, block_hash)]
+                        blocks_state[block_hash] = (record[0], record[1], left)
+                if state.default_main_copies:
+                    state._cap_default(tier, block_hash, left)
         removed = common_pb2.KvBlocksRemoved(block_hashes=hashes, tier=tier, locality=locality)
         cache_level = _CACHE_LEVEL[tier]
         if cache_level is not None:

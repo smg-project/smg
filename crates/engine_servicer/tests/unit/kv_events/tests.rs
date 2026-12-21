@@ -5206,6 +5206,74 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
     let second_age = record_of(&second).age_ms;
     assert!(
         second_age >= 95,
-        "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
+        "rank 1 due record must include its own and rank 1's 80ms construction delay after measurement (got {second_age})"
+    );
+}
+
+#[tokio::test]
+async fn restart_rank_clears_live_state_groups_for_restarted_rank_only() {
+    let lab = start_rank_lab(2, 50).await;
+    let window_batch = |rank: i32, hash: i64| common::KvEventBatch {
+        sequence_number: 1,
+        timestamp: 1.0,
+        dp_rank: Some(rank),
+        events: vec![common::KvCacheEvent {
+            event_id: 1,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: vec![common::KvBlock {
+                    block_hash: hash,
+                    block_size: 4,
+                    ..Default::default()
+                }],
+                tier: Some(KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                kv_cache_spec_kind: Some("sliding_window".to_string()),
+                ..Default::default()
+            })),
+        }],
+        snapshot: None,
+        load: None,
+    };
+    let kindless_batch = |rank: i32, hash: i64| common::KvEventBatch {
+        sequence_number: 2,
+        timestamp: 2.0,
+        dp_rank: Some(rank),
+        events: vec![common::KvCacheEvent {
+            event_id: 2,
+            data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                blocks: vec![common::KvBlock {
+                    block_hash: hash,
+                    token_ids: vec![1, 2, 3, 4],
+                    block_size: 4,
+                    ..Default::default()
+                }],
+                tier: Some(KvCacheTier::Device as i32),
+                group_idx: Some(1),
+                ..Default::default()
+            })),
+        }],
+        snapshot: None,
+        load: None,
+    };
+
+    let mut shared = lock(&lab.relay.shared);
+    shared.state.apply(&window_batch(0, 10));
+    shared.state.apply(&window_batch(1, 20));
+    shared.restart_rank(0, Some(0));
+    shared.state.apply(&kindless_batch(0, 30));
+    shared.state.apply(&kindless_batch(1, 40));
+
+    assert_eq!(shared.state.copies(Some(0), KvCacheTier::Device, 30), 1);
+    assert_eq!(
+        shared
+            .state
+            .group_copies(Some(0), KvCacheTier::Device, 1, 30),
+        0
+    );
+    assert_eq!(
+        shared
+            .state
+            .group_copies(Some(1), KvCacheTier::Device, 1, 40),
+        1
     );
 }
