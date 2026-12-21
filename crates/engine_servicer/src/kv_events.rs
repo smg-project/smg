@@ -36,6 +36,7 @@ use crate::{
         is_owned_clear, is_residency_agent_event, is_unowned_clear, low64_big_endian,
         Counts as WireCounts, Normalizer, WireBatch,
     },
+    metrics::ServicerMetrics,
     servicer::{KvRelayState, Shared as ServicerShared},
     BoxStream,
 };
@@ -967,6 +968,7 @@ struct Shared {
     failed: Option<String>,
     subscribed: usize,
     snapshot_build: Weak<SnapshotBuild>,
+    metrics: Arc<OnceLock<Arc<ServicerMetrics>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1275,6 +1277,7 @@ impl KvEventRelay {
                 failed: None,
                 subscribed: 0,
                 snapshot_build: Weak::new(),
+                metrics: Arc::new(OnceLock::new()),
             })),
             config: Arc::new(config),
             live,
@@ -1286,6 +1289,10 @@ impl KvEventRelay {
 
     pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.load_source.set(source);
+    }
+
+    pub(crate) fn set_metrics(&self, metrics: Arc<ServicerMetrics>) {
+        let _ = lock(&self.shared).metrics.set(metrics);
     }
 
     pub(crate) fn for_publisher(
@@ -2184,13 +2191,14 @@ async fn run(
             return;
         }
     };
+    let metrics = Arc::clone(&lock(&shared).metrics);
     let mut relay = Relaying {
         config: &config,
         source,
         index,
         shared: &shared,
         live: &live,
-        normalizer: Normalizer::from_env(),
+        normalizer: Normalizer::from_env().with_metrics(Arc::clone(&metrics)),
         progress: &load_source,
     };
     if index == 0 {
@@ -2305,7 +2313,7 @@ async fn run(
                     "KV event publisher restarted; live subscribers end with DATA_LOSS"
                 );
                 let _ = live.send(Live::Restart { generation });
-                relay.normalizer = Normalizer::from_env();
+                relay.normalizer = Normalizer::from_env().with_metrics(Arc::clone(&metrics));
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
                     relay.recover_start(sequence).await;
@@ -2557,7 +2565,8 @@ impl Relaying<'_> {
                              stale prefix"
                         );
                         let _ = self.live.send(Live::Restart { generation });
-                        self.normalizer = Normalizer::from_env();
+                        self.normalizer = Normalizer::from_env()
+                            .with_metrics(Arc::clone(&lock(self.shared).metrics));
                         return false;
                     }
                     None => {

@@ -3573,6 +3573,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_e2e_request_latency_seconds Seconds from a request's arrival at the servicer to the end of its stream.
 # HELP smg_servicer_generation_tokens_total Generated tokens streamed to callers.
 # HELP smg_servicer_inter_token_latency_seconds Seconds between consecutive output chunks of a choice, per token when a chunk carries several (servicer clock; sampled above a pending-observation bound).
+# HELP smg_servicer_kv_events_dropped_total KV cache events not forwarded whole, by reason (wide_token_truncated forwarded its leading u32 prefix).
 # HELP smg_servicer_metrics_dropped_total Observations the pressure sampler dropped, by family.
 # HELP smg_servicer_metrics_scrape_seconds How long the last scrape took to render.
 # HELP smg_servicer_metrics_scrapes_total Scrapes answered, by HTTP status code.
@@ -3593,6 +3594,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # TYPE smg_servicer_e2e_request_latency_seconds histogram
 # TYPE smg_servicer_generation_tokens_total counter
 # TYPE smg_servicer_inter_token_latency_seconds histogram
+# TYPE smg_servicer_kv_events_dropped_total counter
 # TYPE smg_servicer_metrics_dropped_total counter
 # TYPE smg_servicer_metrics_scrape_seconds gauge
 # TYPE smg_servicer_metrics_scrapes_total counter
@@ -3615,6 +3617,17 @@ smg_servicer_e2e_request_latency_seconds_sum{model="served",wire="sglang",rank="
 smg_servicer_generation_tokens_total{model="served",wire="sglang",rank="0"} 8
 smg_servicer_inter_token_latency_seconds_count{model="served",wire="sglang",rank="0"} 2
 smg_servicer_inter_token_latency_seconds_sum{model="served",wire="sglang",rank="0"} <v>
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="malformed"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="non_local_locality"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="non_main_attention_group"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="placeholder"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="self_referencing_hashes"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="unaligned_blocks"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="unknown_medium"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="unknown_type"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="unsupported_ownership"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="wide_token"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="sglang",reason="wide_token_truncated"} 0
 smg_servicer_metrics_dropped_total{model="served",wire="sglang",family="inter_token_latency"} 0
 smg_servicer_metrics_scrape_seconds{model="served",wire="sglang"} <v>
 smg_servicer_metrics_scrapes_total{model="served",wire="sglang",code="200"} 0
@@ -3758,6 +3771,163 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     let body = scrape(&h.server);
     assert_bucket_edges(&body, 4096);
     assert_golden(&body, GOLDEN_SCRAPE);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn kv_event_drops_render_on_metrics_scrape_by_reason() {
+    use zeromq::prelude::SocketSend;
+
+    use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
+
+    let (mut publisher, endpoint) = bound_publisher().await;
+    let mut model = model_info();
+    model.kv_events_endpoint = endpoint;
+    model.kv_events_topic = "kv".to_string();
+    let mut h = metrics_harness(model).await;
+    let relay = h
+        .server
+        .state
+        .shared
+        .kv_relay()
+        .expect("a relay for the publisher");
+    relay_takes_the_first_two_batches(&mut publisher, &relay).await;
+
+    let pad: u64 = 750_437_259_385_834_976;
+    let payload = rmp_serde::to_vec_named(&serde_json::json!([3.0, [
+        {
+            "type": "BlockStored",
+            "block_hashes": [10, 11],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4, 5, pad, 7, 8],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        },
+        {
+            "type": "BlockStored",
+            "block_hashes": [15],
+            "parent_block_hash": null,
+            "token_ids": [pad, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        },
+        {
+            "type": "BlockStored",
+            "block_hashes": [20],
+            "parent_block_hash": null,
+            "token_ids": [1, -2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let mut frame = zeromq::ZmqMessage::from(b"kv".to_vec());
+    frame.push_back(2u64.to_be_bytes().to_vec().into());
+    frame.push_back(payload.into());
+    publisher.send(frame).await.expect("publish");
+    wait_until(|| relay.counts().relayed >= 3).await;
+
+    let mut stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+        .await
+        .expect("subscribe")
+        .into_inner();
+    let mut third = None;
+    for _ in 0..3 {
+        let batch = next_batch(&mut stream).await;
+        if batch.sequence_number == 2 {
+            third = Some(batch);
+        }
+    }
+    let third = third.expect("batch 2");
+    assert_eq!(third.events.len(), 1);
+    let Some(common::kv_cache_event::Data::Stored(stored)) = &third.events[0].data else {
+        panic!("expected forwarded prefix store");
+    };
+    assert_eq!(stored.blocks.len(), 1);
+    assert_eq!(stored.blocks[0].block_hash, 10);
+    assert_eq!(stored.blocks[0].token_ids, vec![1, 2, 3, 4]);
+
+    let body = scrape(&h.server);
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_kv_events_dropped_total",
+            "wire=\"sglang\",reason=\"wide_token\"",
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_kv_events_dropped_total",
+            "wire=\"sglang\",reason=\"wide_token_truncated\"",
+        ),
+        1.0
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_kv_events_dropped_total",
+            "wire=\"sglang\",reason=\"malformed\"",
+        ),
+        1.0
+    );
+    drop(stream);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn install_kv_relay_wires_metrics_for_kv_event_drops() {
+    use zeromq::prelude::SocketSend;
+
+    use crate::{
+        kv_events::KvEventRelay,
+        testing::{bound_publisher, relay_takes_the_first_two_batches},
+    };
+
+    let (mut publisher, endpoint) = bound_publisher().await;
+    let h = metrics_harness(model_info()).await;
+    assert!(h.server.state.shared.kv_relay().is_none());
+
+    let installed =
+        KvEventRelay::for_publisher(&endpoint, None, "kv", 1).expect("replacement relay");
+    h.server.state.shared.install_kv_relay(installed);
+    let relay = h.server.state.shared.kv_relay().expect("installed relay");
+    relay_takes_the_first_two_batches(&mut publisher, &relay).await;
+
+    let pad: u64 = 750_437_259_385_834_976;
+    let payload = rmp_serde::to_vec_named(&serde_json::json!([3.0, [
+        {
+            "type": "BlockStored",
+            "block_hashes": [10],
+            "parent_block_hash": null,
+            "token_ids": [pad, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    let mut frame = zeromq::ZmqMessage::from(b"kv".to_vec());
+    frame.push_back(2u64.to_be_bytes().to_vec().into());
+    frame.push_back(payload.into());
+    publisher.send(frame).await.expect("publish");
+    wait_until(|| relay.counts().relayed >= 3).await;
+
+    let body = scrape(&h.server);
+    assert_eq!(
+        sample(
+            &body,
+            "smg_servicer_kv_events_dropped_total",
+            "wire=\"sglang\",reason=\"wide_token\"",
+        ),
+        1.0
+    );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

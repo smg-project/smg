@@ -53,7 +53,7 @@ use tokio::net::TcpListener;
 use tonic::{Code, Status};
 use tracing::{info, warn};
 
-use crate::{ServerThread, ServicerError, Shutdown};
+use crate::{kv_wire::DropReason, ServerThread, ServicerError, Shutdown};
 
 const CONTENT_TYPE_PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
 pub(crate) const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
@@ -258,6 +258,7 @@ struct Recorded {
     errors: Vec<OnceLock<Counter>>,
     active: Gauge,
     state: [Gauge; ServicerState::ALL.len()],
+    kv_events_dropped: [Counter; DropReason::ALL.len()],
     dropped_inter_token: Counter,
     scrape_seconds: Gauge,
     scrapes_ok: Counter,
@@ -364,6 +365,7 @@ pub(crate) mod names {
     pub(crate) const REQUEST_PARAMS_N: &str = "smg_servicer_request_params_n";
     pub(crate) const STATE: &str = "smg_servicer_state";
     pub(crate) const START_TIME_SECONDS: &str = "smg_servicer_start_time_seconds";
+    pub(crate) const KV_EVENTS_DROPPED_TOTAL: &str = "smg_servicer_kv_events_dropped_total";
     pub(crate) const METRICS_DROPPED_TOTAL: &str = "smg_servicer_metrics_dropped_total";
     pub(crate) const METRICS_SCRAPE_SECONDS: &str = "smg_servicer_metrics_scrape_seconds";
     pub(crate) const METRICS_SCRAPES_TOTAL: &str = "smg_servicer_metrics_scrapes_total";
@@ -589,6 +591,14 @@ impl ServicerMetrics {
         }
     }
 
+    pub(crate) fn kv_events_dropped(&self, reason: DropReason, count: u64) {
+        if let Some(recorded) = &self.recorded {
+            if let Some(counter) = recorded.kv_events_dropped.get(reason as usize) {
+                counter.increment(count);
+            }
+        }
+    }
+
     pub(crate) fn request_not_started(&self, status: &Status) {
         let Some(recorded) = &self.recorded else {
             return;
@@ -743,6 +753,8 @@ impl Recorded {
         });
         let state = ServicerState::ALL
             .map(|state| registrar.gauge(names::STATE, &[("state", state.label())]));
+        let kv_events_dropped = DropReason::ALL
+            .map(|r| registrar.counter(names::KV_EVENTS_DROPPED_TOTAL, &[("reason", r.as_str())]));
         let start_time = registrar.gauge(names::START_TIME_SECONDS, &[]);
         start_time.set(
             SystemTime::now()
@@ -757,6 +769,7 @@ impl Recorded {
             errors: (0..=GRPC_CODES).map(|_| OnceLock::new()).collect(),
             active: registrar.gauge(names::REQUESTS_ACTIVE, &[]),
             state,
+            kv_events_dropped,
             dropped_inter_token: registrar.counter(
                 names::METRICS_DROPPED_TOTAL,
                 &[("family", "inter_token_latency")],
@@ -890,6 +903,11 @@ fn describe(registrar: &Registrar) {
     registrar.describe_gauge(
         names::START_TIME_SECONDS,
         "When the servicer started, in seconds since the Unix epoch.",
+    );
+    registrar.describe_counter(
+        names::KV_EVENTS_DROPPED_TOTAL,
+        "KV cache events not forwarded whole, by reason (wide_token_truncated forwarded its \
+         leading u32 prefix).",
     );
     registrar.describe_counter(
         names::METRICS_DROPPED_TOTAL,

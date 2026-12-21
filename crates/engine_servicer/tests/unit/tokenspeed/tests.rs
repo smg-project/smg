@@ -3276,6 +3276,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_e2e_request_latency_seconds Seconds from a request's arrival at the servicer to the end of its stream.
 # HELP smg_servicer_generation_tokens_total Generated tokens streamed to callers.
 # HELP smg_servicer_inter_token_latency_seconds Seconds between consecutive output chunks of a choice, per token when a chunk carries several (servicer clock; sampled above a pending-observation bound).
+# HELP smg_servicer_kv_events_dropped_total KV cache events not forwarded whole, by reason (wide_token_truncated forwarded its leading u32 prefix).
 # HELP smg_servicer_metrics_dropped_total Observations the pressure sampler dropped, by family.
 # HELP smg_servicer_metrics_scrape_seconds How long the last scrape took to render.
 # HELP smg_servicer_metrics_scrapes_total Scrapes answered, by HTTP status code.
@@ -3297,6 +3298,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # TYPE smg_servicer_e2e_request_latency_seconds histogram
 # TYPE smg_servicer_generation_tokens_total counter
 # TYPE smg_servicer_inter_token_latency_seconds histogram
+# TYPE smg_servicer_kv_events_dropped_total counter
 # TYPE smg_servicer_metrics_dropped_total counter
 # TYPE smg_servicer_metrics_scrape_seconds gauge
 # TYPE smg_servicer_metrics_scrapes_total counter
@@ -3320,6 +3322,17 @@ smg_servicer_e2e_request_latency_seconds_sum{model="served",wire="tokenspeed",ra
 smg_servicer_generation_tokens_total{model="served",wire="tokenspeed",rank="0"} 8
 smg_servicer_inter_token_latency_seconds_count{model="served",wire="tokenspeed",rank="0"} 2
 smg_servicer_inter_token_latency_seconds_sum{model="served",wire="tokenspeed",rank="0"} <v>
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="malformed"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="non_local_locality"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="non_main_attention_group"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="placeholder"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="self_referencing_hashes"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="unaligned_blocks"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="unknown_medium"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="unknown_type"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="unsupported_ownership"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="wide_token"} 0
+smg_servicer_kv_events_dropped_total{model="served",wire="tokenspeed",reason="wide_token_truncated"} 0
 smg_servicer_metrics_dropped_total{model="served",wire="tokenspeed",family="inter_token_latency"} 0
 smg_servicer_metrics_scrape_seconds{model="served",wire="tokenspeed"} <v>
 smg_servicer_metrics_scrapes_total{model="served",wire="tokenspeed",code="200"} 0

@@ -65,7 +65,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -211,13 +211,13 @@ def _tokens(value: object) -> tuple[list[int], list[int] | None] | None:
     pairs = 0
     for cell in value:
         if isinstance(cell, int) and not isinstance(cell, bool):
-            if not 0 <= cell < 2**32:
+            if not 0 <= cell < 2**64:
                 return None
             ids.append(cell)
         elif (
             isinstance(cell, (list, tuple))
             and len(cell) == 2
-            and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 2**32 for t in cell)
+            and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < 2**64 for t in cell)
         ):
             ids.append(cell[0])
             words.extend(cell)
@@ -340,20 +340,27 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         "ownership": _text(tail["ownership"]),
         "session_id": _text(tail["session_id"]),
     }
+    bad_group = tail["group_idx"] is not None and tail_parsed["group_idx"] is None
     if kind == "BlockStored":
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
-            return WireEvent("malformed", "block_hashes")
+            return WireEvent("malformed", "block_hashes", **tail_parsed)
         tokens = _tokens(raw.get("token_ids"))
         if tokens is None:
-            return WireEvent("malformed", "token_ids")
+            return WireEvent("malformed", "token_ids", **tail_parsed)
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
-            return WireEvent("malformed", "block_size")
+            return WireEvent("malformed", "block_size", **tail_parsed)
+        raw_parent = raw.get("parent_block_hash")
+        parent_block_hash = None if raw_parent is None else fold_hash(raw_parent)
+        if raw_parent is not None and parent_block_hash is None:
+            return WireEvent("malformed", "parent_block_hash", **tail_parsed)
+        if bad_group:
+            return WireEvent("malformed", "group_idx")
         return WireEvent(
             kind,
             block_hashes=hashes,
-            parent_block_hash=fold_hash(raw.get("parent_block_hash")),
+            parent_block_hash=parent_block_hash,
             token_ids=tokens[0],
             bigrams=tokens[1] is not None,
             bigram_words=tokens[1],
@@ -368,6 +375,8 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
             return WireEvent("malformed", "block_hashes")
+        if bad_group:
+            return WireEvent("malformed", "group_idx")
         return WireEvent(kind, block_hashes=hashes, **tail_parsed)
     if kind == "AllBlocksCleared":
         return WireEvent(kind, ownership=tail_parsed["ownership"])
@@ -500,11 +509,11 @@ class Normalizer:
         self._event_id = 0
         self.hash_check = _hash_check_name(hash_check)
 
-    def _drop(self, reason: str, event_id: int) -> None:
+    def _drop(self, reason: str, event_id: int, action: str = "not forwarded") -> None:
         count = self.counts.dropped.get(reason, 0) + 1
         self.counts.dropped[reason] = count
         if count <= 3:
-            logger.debug("KV event %d not forwarded: %s", event_id, reason)
+            logger.debug("KV event %d %s: %s", event_id, action, reason)
 
     def normalize_batch(
         self, batch: WireBatch, sequence_number: int, dp_rank: int | None = None
@@ -530,6 +539,15 @@ class Normalizer:
             self._drop("unknown_type", event_id)
             return None
         if event.kind == "malformed":
+            g, k = event.group_idx, event.kv_cache_spec_kind
+            if (
+                g is not None
+                and k is not None
+                and not _is_residency_agent(event.ownership)
+                and _locality_of(event.locality) is not None
+                and tier_of(event.medium) is not None
+            ):
+                self.ranks.setdefault(rank, _RankState()).groups[g] = k in MAIN_ATTENTION_KINDS
             logger.debug("KV event %d field unreadable: %s", event_id, event.missing)
             self._drop("malformed", event_id)
             return None
@@ -602,6 +620,23 @@ class Normalizer:
                 self._drop("self_referencing_hashes", event_id)
                 return None
             seen.add(block_hash)
+
+        bw = event.bigram_words
+        words = bw if bw is not None else event.token_ids
+        if max(words) >= 2**32:
+            step = 2 if bw is not None else 1
+            first = next(i // step for i, w in enumerate(words) if w >= 2**32)
+            keep = 0 if event.parent_block_hash is not None else first // width
+            if keep == 0:
+                self._drop("wide_token", event_id)
+                return None
+            self._drop("wide_token_truncated", event_id, "prefix-truncated")
+            event = replace(
+                event,
+                block_hashes=event.block_hashes[:keep],
+                token_ids=event.token_ids[: keep * width],
+                bigram_words=bw[: keep * 2 * width] if bw is not None else None,
+            )
 
         lora_name = event.lora_name or None
         cache_salt = (event.cache_salt or None) or _salt_from_extra_keys(

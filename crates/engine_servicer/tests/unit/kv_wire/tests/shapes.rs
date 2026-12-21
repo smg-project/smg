@@ -1200,3 +1200,117 @@ fn the_normalized_streams_round_trip_into_the_reference_index() {
         }
     }
 }
+
+#[test]
+fn root_wide_token_prefix_indexes_and_non_root_wide_stores_drop() {
+    let pad: u64 = 750_437_259_385_834_976;
+    let wide_ints =
+        |tokens: &[u64]| Value::Array(tokens.iter().copied().map(Value::from).collect());
+    for layout in [Layout::Map, Layout::Array] {
+        let h = Hash::Signed;
+        let payload = batch(
+            1_700_000_000.0,
+            0,
+            vec![
+                SglangStored {
+                    tokens: wide_ints(&[1, 2, 3, 4, pad, 6, 7, 8]),
+                    ..SglangStored::gpu(vec![h(10), h(11)], None, &[])
+                }
+                .wire(layout),
+                SglangStored::gpu(vec![h(14)], Some(h(10)), &[5, 6, 7, 8]).wire(layout),
+                SglangStored {
+                    tokens: wide_ints(&[9, 10, 11, 12, pad, 14, 15, 16]),
+                    ..SglangStored::gpu(vec![h(12), h(13)], Some(h(11)), &[])
+                }
+                .wire(layout),
+                SglangStored::gpu(vec![h(20)], None, &[21, 22, 23, 24]).wire(layout),
+                SglangStored {
+                    tokens: wide_ints(&[25, 26, 27, 28, pad, 30, 31, 32]),
+                    ..SglangStored::gpu(vec![h(21), h(22)], Some(h(20)), &[])
+                }
+                .wire(layout),
+            ],
+        );
+        let mut normalizer = Normalizer::new();
+        let mut event_id = 0;
+        let decoded = rmp_serde::from_slice::<TrailingTolerant<WireBatch>>(&payload)
+            .expect("decodes")
+            .0;
+        let out = normalizer.normalize_batch(decoded, 0, &mut event_id);
+        let indexer = index(&[out]);
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[1, 2, 3, 4], 4)
+            ),
+            1,
+            "{}: root wide prefix block 10 stays indexed",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[1, 2, 3, 4, 5, 6, 7, 8], 4)
+            ),
+            2,
+            "{}: narrow child 14 chains under retained root prefix 10",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[9, 10, 11, 12], 4)
+            ),
+            0,
+            "{}: non-root wide store after omitted parent 11 drops",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[21, 22, 23, 24, 25, 26, 27, 28], 4)
+            ),
+            1,
+            "{}: non-root wide store after live parent 20 drops whole",
+            layout.name()
+        );
+        assert_eq!(
+            depth(
+                &indexer,
+                0,
+                &compute_request_content_hashes(&[25, 26, 27, 28], 4)
+            ),
+            0,
+            "{}: dropped non-root wide store does not re-root",
+            layout.name()
+        );
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(super::super::DropReason::Malformed),
+            0,
+            "{}: wide tokens are not counted as malformed",
+            layout.name()
+        );
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(super::super::DropReason::WideToken),
+            2,
+            "{}: both non-root wide stores count under wide_token",
+            layout.name()
+        );
+        assert_eq!(
+            normalizer
+                .counts()
+                .dropped(super::super::DropReason::WideTokenTruncated),
+            1,
+            "{}: root truncated store counts under wide_token_truncated",
+            layout.name()
+        );
+    }
+}
