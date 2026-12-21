@@ -19,12 +19,12 @@ use openai_protocol::{
     worker::{ProfileOptions, WorkerLoadResponse},
 };
 use smg_grpc_client::{
-    common_proto, connect_channel_with_timeout,
+    common_proto, connect_channel_with_timeout, connect_channel_with_tls,
     engine_labels::{ModelInfo, ServerInfo},
     sglang_encoder_proto as sglang_encoder, sglang_proto,
     tokenizer_bundle::StreamBundle,
     tokenspeed_encoder::{tokenspeed_encoder_proto as tokenspeed_encoder, TokenSpeedEncoderClient},
-    tokenspeed_proto, vllm_proto, OutputConstraint, SglangGenerateRequestOptions,
+    tokenspeed_proto, vllm_proto, GrpcTlsConfig, OutputConstraint, SglangGenerateRequestOptions,
     SglangSchedulerClient, TokenSpeedSchedulerClient, VllmEngineClient,
 };
 use smg_worker::{
@@ -488,6 +488,58 @@ impl BackendConnector {
             LazyLock::new(|| Arc::new(BackendConnector));
         Arc::clone(&SHARED)
     }
+
+    /// A stock connector that dials `grpcs://` endpoints with `tls` and `grpc://` endpoints in
+    /// clear.
+    pub fn with_tls(tls: GrpcTlsConfig) -> TlsBackendConnector {
+        TlsBackendConnector(tls)
+    }
+}
+
+/// A gateway [`EngineConnector`] that dials `grpcs://` endpoints with [`GrpcTlsConfig`].
+#[derive(Debug, Clone)]
+pub struct TlsBackendConnector(GrpcTlsConfig);
+
+#[async_trait]
+impl EngineConnector for TlsBackendConnector {
+    async fn connect_grpc(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.connect_grpc_with(base_url, runtime, &EngineDial::default())
+            .await
+    }
+
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        let client = connect_stock_grpc(base_url, runtime, dial, Some(self.0.clone())).await?;
+        Ok(Arc::new(client))
+    }
+
+    async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        BackendConnector.connect_zmq(link).await
+    }
+
+    async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String> {
+        connect_channel_with_tls(
+            base_url,
+            timeout,
+            &EngineDial::default(),
+            Some(self.0.clone()),
+        )
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+    }
+
+    fn supports_tls(&self) -> bool {
+        true
+    }
 }
 
 impl ConnectorDefault for BackendConnector {
@@ -517,7 +569,7 @@ impl EngineConnector for BackendConnector {
         runtime: RuntimeType,
         dial: &EngineDial,
     ) -> Result<Arc<dyn EngineConnection>, String> {
-        let client = connect_stock_grpc(base_url, runtime, dial).await?;
+        let client = connect_stock_grpc(base_url, runtime, dial, None).await?;
         Ok(Arc::new(client))
     }
 
@@ -574,8 +626,9 @@ async fn connect_stock_grpc(
     base_url: &str,
     runtime: RuntimeType,
     dial: &EngineDial,
+    tls: Option<GrpcTlsConfig>,
 ) -> Result<BackendClient, String> {
-    match GrpcClient::connect_with(base_url, &runtime.to_string(), dial).await {
+    match GrpcClient::connect_with_tls(base_url, &runtime.to_string(), dial, tls).await {
         Ok(client) => Ok(BackendClient::Grpc(client)),
         Err(e) => Err(e.to_string()),
     }
@@ -684,7 +737,7 @@ impl Fronted {
                 tracing::warn!(worker_url = %url, %runtime, "The gateway's client has no wire for the runtime behind a host's connection");
                 return Ok(None);
             }
-            let stock = match connect_stock_grpc(base_url, *runtime, dial).await {
+            let stock = match connect_stock_grpc(base_url, *runtime, dial, None).await {
                 Ok(stock) => stock,
                 Err(reason) => return Err(failed.record(reason)),
             };

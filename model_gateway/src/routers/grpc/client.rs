@@ -5,15 +5,19 @@ use openai_protocol::{
     messages::CreateMessageRequest, worker::WorkerLoadResponse,
 };
 use smg_grpc_client::{
-    common_proto,
+    common_proto, connect_channel_with_tls,
     engine_labels::{ModelInfo, ServerInfo},
     mlx_proto, sglang_proto, tokenizer_bundle,
     tokenizer_bundle::StreamBundle,
-    tokenspeed_proto, trtllm_proto, trtllm_service, vllm_proto, BoxedTraceInjector, FormatSetAside,
-    MlxEngineClient, OutputConstraint, SglangGenerateRequestOptions, SglangSchedulerClient,
-    TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
+    tokenspeed_proto, trtllm_proto, trtllm_service, vllm_proto, BoxedTraceInjector, Channel,
+    FormatSetAside, GrpcTlsConfig, MlxEngineClient, OutputConstraint, SglangGenerateRequestOptions,
+    SglangSchedulerClient, TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
+    DEFAULT_CONNECT_TIMEOUT,
 };
-use smg_worker::{identity::basic::RuntimeType, worker::EngineDial};
+use smg_worker::{
+    identity::{basic::RuntimeType, endpoint::Endpoint},
+    worker::EngineDial,
+};
 
 use crate::{
     observability::otel_trace::OtelTraceInjector,
@@ -114,25 +118,33 @@ impl GrpcClient {
         runtime_type: &str,
         dial: &EngineDial,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::connect_with_tls(url, runtime_type, dial, None).await
+    }
+
+    /// [`Self::connect_with`] using optional TLS/mTLS settings for `grpcs://` endpoints.
+    pub async fn connect_with_tls(
+        url: &str,
+        runtime_type: &str,
+        dial: &EngineDial,
+        tls: Option<GrpcTlsConfig>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let build: fn(Channel, BoxedTraceInjector) -> Self = match runtime_type {
+            "sglang" => |c, t| Self::Sglang(SglangSchedulerClient::from_channel(c, t)),
+            "vllm" => |c, t| Self::Vllm(VllmEngineClient::from_channel(c, t)),
+            "trtllm" | "tensorrt-llm" => {
+                |c, t| Self::Trtllm(TrtllmServiceClient::from_channel(c, t))
+            }
+            "mlx" => |c, t| Self::Mlx(MlxEngineClient::from_channel(c, t)),
+            "tokenspeed" => |c, t| Self::TokenSpeed(TokenSpeedSchedulerClient::from_channel(c, t)),
+            _ => return Err(format!("Unknown runtime type: {runtime_type}").into()),
+        };
+        let channel = connect_channel_with_tls(url, DEFAULT_CONNECT_TIMEOUT, dial, tls).await?;
+        tracing::debug!(
+            "Connected to {runtime_type} gRPC server at {}",
+            Endpoint::redacted_str(url)
+        );
         let traces: BoxedTraceInjector = Arc::new(OtelTraceInjector);
-        match runtime_type {
-            "sglang" => Ok(Self::Sglang(
-                SglangSchedulerClient::connect_with(url, traces, dial).await?,
-            )),
-            "vllm" => Ok(Self::Vllm(
-                VllmEngineClient::connect_with(url, traces, dial).await?,
-            )),
-            "trtllm" | "tensorrt-llm" => Ok(Self::Trtllm(
-                TrtllmServiceClient::connect_with(url, traces, dial).await?,
-            )),
-            "mlx" => Ok(Self::Mlx(
-                MlxEngineClient::connect_with(url, traces, dial).await?,
-            )),
-            "tokenspeed" => Ok(Self::TokenSpeed(
-                TokenSpeedSchedulerClient::connect_with(url, traces, dial).await?,
-            )),
-            _ => Err(format!("Unknown runtime type: {runtime_type}").into()),
-        }
+        Ok(build(channel, traces))
     }
 
     pub async fn health_check(&self) -> Result<HealthCheckResponse, tonic::Status> {

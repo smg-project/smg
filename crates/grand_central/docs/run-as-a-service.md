@@ -150,6 +150,7 @@ What else changes on the gateway:
 - Give those settings to the controller.
   The controller takes `--load-monitor-interval`, `--load-monitor-interval-ms`, `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, under the gateway's own names.
   A worker that a call registers states its health check settings in that call.
+- Followed HTTPS and `grpcs://` workers trust `--ca-cert-paths` from startup, with no client certificate or API key.
 - The gateway's circuit breaker still applies to each worker of the list.
   When the controller answers with a worker that this breaker refuses, the gateway skips that worker.
   Where another worker can serve, it tells the controller, which stops giving it that worker while the breaker stays open.

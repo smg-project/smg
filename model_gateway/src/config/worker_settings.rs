@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use smg_grpc_client::GrpcTlsConfig;
 use smg_worker::{
     connection::http_client::WorkerHttpClientSettings,
     health::{
@@ -60,6 +61,17 @@ impl RouterConfig {
             client_identity: None,
             ..self.worker_http_client_settings()
         }
+    }
+
+    /// TLS settings for controller-followed gRPC workers: trusts `--ca-cert-paths` and presents no
+    /// client identity, matching [`Self::followed_worker_http_client_settings`].
+    pub fn followed_worker_grpc_tls(&self) -> Result<Option<GrpcTlsConfig>, String> {
+        if self.ca_certificates.is_empty() {
+            return Ok(None);
+        }
+        GrpcTlsConfig::from_pem(&self.ca_certificates, None)
+            .map(Some)
+            .map_err(|e| format!("Failed to build followed gRPC worker TLS config: {e}"))
     }
 
     /// The settings the worker's detection and creation steps read.

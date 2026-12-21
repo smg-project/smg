@@ -369,15 +369,14 @@ The stock image holds neither command, so the provider cannot start there: run i
 
 - A certificate and a key that make no identity are refused at the start, under `--client-cert-path`.
 
-- The controller dials every worker its discovery finds over HTTP with them.
-  It presents the certificate, and it verifies the worker's certificate against the CAs beside the roots of the host's trust store.
+- The controller dials every discovered HTTP worker with them, verifying against the CAs beside the host's trust store.
+  For discovered `grpcs://` workers, `--ca-cert-paths` turns on TLS trusting those CAs alone, and presents `--client-cert-path` when given.
 
-- A registration's dials carry them, and so do the health probes and the load polls behind it.
-  A gRPC worker's channel is clear text and takes neither.
+- A registration's dials carry them, and so do the health probes, load polls, load pushes and cache-event streams behind it.
   A worker that a `RegisterWorker` call registered is dialed without them.
 
 - Start every replica with the same files, as with the worker key.
-  A standby builds the object of each found worker's row with a client that holds what its own start gave.
+  A standby builds the object of each found worker's row with a client and gRPC connector that hold what its own start gave.
 
 - A replica started without them dials found workers without them.
   A worker that requires mTLS refuses those dials: while such a replica leads, the probes of those workers fail and no new one is registered.
@@ -872,6 +871,7 @@ It builds the protocol and the clients, and no part of the controller.
   A certificate that does not parse is passed over beside one that does.
 
 - A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
+  A `grpcs://` worker of the list trusts `--ca-cert-paths` from startup, with no client certificate.
 
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`.
   A request such a worker does not answer inside the request timeout ends in 504.

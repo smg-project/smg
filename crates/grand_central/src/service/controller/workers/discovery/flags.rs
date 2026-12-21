@@ -15,6 +15,7 @@ use rustls::{
     pki_types::{pem::PemObject, CertificateDer},
     RootCertStore,
 };
+use smg_grpc_client::GrpcTlsConfig;
 use smg_service_discovery::{
     ConsulDiscoveryConfig, DiscoveryConfig, DiscoveryConfigError, FileDiscoveryConfig,
     KubernetesDiscoveryConfig, ModelIdSource, Roles, SlurmDiscoveryConfig,
@@ -282,6 +283,24 @@ impl ClientTls {
         } else {
             "--ca-cert-paths"
         }
+    }
+
+    pub(super) fn grpc_tls(&self) -> Result<Option<GrpcTlsConfig>, ConfigError> {
+        if self.ca_certificates.is_empty() {
+            return Ok(None);
+        }
+        GrpcTlsConfig::from_pem(&self.ca_certificates, self.identity.as_deref())
+            .map(Some)
+            .map_err(|error| {
+                let flag = if self.identity.is_some()
+                    && GrpcTlsConfig::from_pem(&self.ca_certificates, None).is_ok()
+                {
+                    "--client-cert-path"
+                } else {
+                    "--ca-cert-paths"
+                };
+                refuse(flag, error.to_string())
+            })
     }
 }
 

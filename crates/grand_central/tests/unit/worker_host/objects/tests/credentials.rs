@@ -227,3 +227,70 @@ fn a_row_that_states_http2_is_dialed_so_under_its_hosts_own_switch() {
         assert_eq!(speaks_http2(D), None, "a gRPC row, switch {switch}");
     }
 }
+
+#[test]
+fn a_found_rows_object_takes_the_hosts_found_connector_and_no_other_row_does() {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use smg_worker::{
+        connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+        worker::RuntimeType,
+    };
+
+    #[derive(Debug)]
+    struct StubConnector(bool);
+
+    #[async_trait]
+    impl EngineConnector for StubConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("stub".to_owned())
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("stub".to_owned())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Err("stub".to_owned())
+        }
+
+        fn supports_tls(&self) -> bool {
+            self.0
+        }
+    }
+
+    let plain: Arc<dyn EngineConnector> = Arc::new(StubConnector(false));
+    let found: Arc<dyn EngineConnector> = Arc::new(StubConnector(true));
+    let registry = Arc::new(WorkerRegistry::<Members>::new());
+    let objects = Objects::new(Arc::clone(&registry))
+        .with_connector(Arc::clone(&plain))
+        .with_found_connector(Arc::clone(&found));
+    let store = MemoryStore::new();
+    let stranger = Registrant::provider("cluster", C).expect("a whole maker");
+    for (url, maker) in [
+        (A, found_by_discovery(A)),
+        (B, Registrant::Control),
+        (C, stranger),
+    ] {
+        let stated = WorkerFacts {
+            wire_modes: WireModes::GRPC,
+            ..facts(url, 1)
+        };
+        objects.upsert(&store, stated, maker);
+    }
+    let conn_of = |url: &str| {
+        registry
+            .get_by_url(url)
+            .expect("an object")
+            .engine_connector()
+            .expect("a connector")
+    };
+    assert!(Arc::ptr_eq(&conn_of(A), &found));
+    assert!(Arc::ptr_eq(&conn_of(B), &plain));
+    assert!(Arc::ptr_eq(&conn_of(C), &plain));
+}

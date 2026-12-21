@@ -376,7 +376,9 @@ async fn an_absent_manifest_is_unreadable_not_empty() {
         Some(Roles::Regular),
     )
     .unwrap();
-    let err = read_manifest(&config).await.unwrap_err();
+    let err = read_manifest(&config, DoorSettings::default())
+        .await
+        .unwrap_err();
     assert!(matches!(err, ManifestError::Unreadable { .. }), "{err}");
     assert_eq!(err.metric_reason(), series::SNAPSHOT_ERROR_UNREADABLE);
 }
@@ -463,6 +465,22 @@ async fn one_entry_the_door_refuses_refuses_its_manifest_whole() {
     for part in ["adm1n", "s3cret", "127.0.0.1"] {
         assert!(!logs_contain(part), "a line names '{part}'");
     }
+}
+
+#[tokio::test]
+async fn grpcs_entries_are_accepted_when_host_supports_grpcs() {
+    let raw = br#"{"version": 1, "workers": [{"url": "grpcs://127.0.0.1:9000"}]}"#;
+    let err = parse_manifest(raw, Roles::Regular).unwrap_err();
+    assert!(err.contains("grpcs:// workers are not supported"), "{err}");
+
+    let workers = parse_manifest_under(
+        raw,
+        Roles::Regular,
+        DoorSettings::default().with_grpcs(true),
+    )
+    .unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].endpoint.render(), "grpcs://127.0.0.1:9000");
 }
 
 #[tokio::test]

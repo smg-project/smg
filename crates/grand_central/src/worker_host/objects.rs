@@ -256,6 +256,7 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
 pub struct Objects<G> {
     registry: Arc<WorkerRegistry<G>>,
     connector: Option<Arc<dyn EngineConnector>>,
+    found_connector: Option<Arc<dyn EngineConnector>>,
     found: Option<String>,
     found_clients: Option<Arc<WorkerHttpClientCache>>,
     http_clients: Option<Arc<WorkerHttpClientCache>>,
@@ -331,6 +332,7 @@ impl<G: Generation> Objects<G> {
         Self {
             registry,
             connector: None,
+            found_connector: None,
             found: None,
             found_clients: None,
             http_clients: None,
@@ -394,6 +396,16 @@ impl<G: Generation> Objects<G> {
         expect(dead_code, reason = "the stock controller's holder hands it")
     )]
     #[must_use]
+    pub(crate) fn with_found_connector(mut self, connector: Arc<dyn EngineConnector>) -> Self {
+        self.found_connector = Some(connector);
+        self
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "the stock controller's holder hands it")
+    )]
+    #[must_use]
     pub(crate) fn with_found_credential(mut self, credential: String) -> Self {
         self.found = Some(credential);
         self
@@ -433,7 +445,7 @@ impl<G: Generation> Objects<G> {
 
     #[cfg(feature = "discovery")]
     pub(crate) fn registration_connector(&self) -> Arc<dyn EngineConnector> {
-        match &self.connector {
+        match self.found_connector.as_ref().or(self.connector.as_ref()) {
             Some(handed) => Arc::clone(handed),
             None => Arc::new(smg_grpc_client::engine_port::GrpcConnector),
         }
@@ -878,13 +890,14 @@ impl<G: Generation> Objects<G> {
             worker = worker.circuit_breaker_config(settings.clone());
         }
         let mut worker = worker.connect_signal_tx(self.registry.connect_signal_sender());
-        if let Some(connector) = &self.connector {
-            worker = worker.engine_connector(Arc::clone(connector));
-        }
         let found = match &row.maker {
             Registrant::Provider(by) if by.provider() == DISCOVERY => Some(by.key()),
             _ => None,
         };
+        let found_connector = self.found_connector.as_ref().filter(|_| found.is_some());
+        if let Some(connector) = found_connector.or(self.connector.as_ref()) {
+            worker = worker.engine_connector(Arc::clone(connector));
+        }
         if let (Some(original), Some(credential)) = (found, &self.found) {
             worker = worker.discovery_api_key(original, credential);
         }

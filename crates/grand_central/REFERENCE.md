@@ -429,8 +429,8 @@ Each refusal that prints "is not in this build" has an item here.
   A named standby that is gone has no claim.
   `Leader` says who took.
 
-- TLS on a gRPC worker's channel.
-  The channel is clear text, so the client identity and the private CAs of a controller's start reach its HTTP workers alone.
+- TLS on a standalone gateway's gRPC workers or `RegisterWorker` rows.
+  A controller's discovered `grpcs://` workers use `--ca-cert-paths` and optional `--client-cert-path`, and followed `grpcs://` workers trust `--ca-cert-paths`.
 
 - A second sessions rule named by one binding.
   A prefill-decode pair with `manual` on one side beside a side the sticky override places would need one.
@@ -450,7 +450,7 @@ Each refusal that prints "is not in this build" has an item here.
   The gateway presents no client certificate to a followed worker, so `--client-cert-path` and `--client-key-path` reach none.
   It gives a followed worker no key: `--api-key` is no such worker's key.
   And a followed worker that discovery did not find by an `http://` address is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
-  The gateway's request timeout, the idle timeout of its pooled connections and its private CAs do reach a followed HTTP worker.
+  The gateway's request and pool idle timeouts reach followed HTTP workers, and its private CAs reach followed HTTP and `grpcs://` workers.
 
 - A certificate of its own on an SMG gateway's dial of its controller.
   Under `--grand-central-ca-cert-path` the gateway dials under TLS and proves the controller's certificate by that root.
