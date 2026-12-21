@@ -4,7 +4,7 @@ use dashmap::{DashMap, DashSet};
 use tokio::sync::{mpsc, Semaphore};
 
 pub use super::slots::{Kept, Outcomes, Waiter, WaiterSlot};
-use super::{Claims, JobHost, JobQueue, Queued};
+use super::{JobHost, JobQueue, Queued};
 use crate::{registry::WorkerId, worker::JobStatus};
 
 pub struct QueueTest<'a, H: JobHost> {
@@ -69,7 +69,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim(status_map, None, url, job_type, false).is_some()
+        JobQueue::<H>::claim(status_map, None, url, job_type, false, false).is_some()
     }
 
     pub fn claim_unless_in_flight(
@@ -77,7 +77,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         url: &str,
         job_type: &'static str,
     ) -> bool {
-        JobQueue::<H>::claim_unless_in_flight(status_map, None, url, job_type).is_some()
+        JobQueue::<H>::claim_unless_in_flight(status_map, None, url, job_type, None).is_some()
     }
 
     pub fn keep(kept: &DashMap<String, Kept<H::Job>>, url: &str, job: H::Job) {
@@ -103,7 +103,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         kept: &DashMap<String, Kept<H::Job>>,
         marks: &DashSet<WorkerId>,
     ) {
-        JobQueue::<H>::run_kept(url, host, status_map, &Claims::default(), kept, marks).await;
+        JobQueue::<H>::run_kept(url, host, status_map, &Arc::default(), kept, marks).await;
     }
 
     pub fn deliver_outcome(
@@ -131,7 +131,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         job_type: &'static str,
         own_only: bool,
     ) {
-        JobQueue::<H>::write_pending(status_map, None, url, job_type, own_only.then_some(0));
+        JobQueue::<H>::write_pending(status_map, None, url, job_type, own_only.then_some(0), None);
     }
 
     pub fn record_own_status(

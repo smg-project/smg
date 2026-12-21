@@ -13,6 +13,7 @@ use crate::{
 enum Work {
     Other(&'static str),
     Removal(&'static str),
+    Update(&'static str),
 }
 
 impl QueueJob for Work {
@@ -22,6 +23,7 @@ impl QueueJob for Work {
         match self {
             Self::Other(_) => "Other",
             Self::Removal(_) => "Removal",
+            Self::Update(_) => "Update",
         }
     }
 
@@ -309,6 +311,7 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
         job: Work::Other("last"),
         waiter: None,
         claim_id: 0,
+        live_removal: None,
     });
     assert!(first.await.is_err());
     assert!(queue.get_status("one-key").is_none());
@@ -933,7 +936,7 @@ impl JobHost for RaceHost {
 
     async fn execute(self: &Arc<Self>, job: &Work, _run: &JobRun<'_>) -> Result<String, String> {
         let name = match job {
-            Work::Other(name) | Work::Removal(name) => *name,
+            Work::Other(name) | Work::Removal(name) | Work::Update(name) => *name,
         };
         self.started.send(name).unwrap();
         let hold = self.holds.lock().unwrap().remove(name);
@@ -949,7 +952,7 @@ impl JobHost for RaceHost {
 
     fn failed(&self, job: &Work) {
         let name = match job {
-            Work::Other(name) | Work::Removal(name) => *name,
+            Work::Other(name) | Work::Removal(name) | Work::Update(name) => *name,
         };
         let _ = self.failed.send(name);
     }
@@ -1244,6 +1247,7 @@ async fn cleanup_old_statuses_removes_expired_claim_ids_and_keeps_in_flight_ones
         "expired",
         "Other",
         false,
+        false,
     )
     .unwrap();
     let mut failed = JobStatus::failed("Other", "expired", "boom".to_string());
@@ -1260,6 +1264,7 @@ async fn cleanup_old_statuses_removes_expired_claim_ids_and_keeps_in_flight_ones
         Some(&queue.status_claims),
         "active",
         "Other",
+        false,
         false,
     )
     .unwrap();
@@ -1340,33 +1345,44 @@ async fn write_pending_with_real_claims_restores_vacant_handoff_and_leaves_other
     let ScriptQueue { queue, .. } = ScriptQueue::<Work>::new(false);
     let key = Work::Other("first").key();
 
+    let mut older_claim = queue
+        .claim_status_if_idle(&Work::Removal("older"))
+        .expect("older claims");
+    let older_id = older_claim.claim_id;
     let other_claim = queue
         .claim_status_if_idle(&Work::Other("other"))
         .expect("other claims");
-    let skipped = Queue::write_pending(
+    let (skipped, _) = Queue::write_pending(
         &queue.status_map,
         Some(&queue.status_claims),
         key,
         "Removal",
-        Some(999),
+        Some(older_id),
+        None,
     );
-    assert_eq!(skipped, 999);
+    assert_eq!(skipped, older_id);
     let status = queue.get_status(key).expect("other claim stays");
     assert_eq!(
         (status.job_type.as_str(), status.status.as_str()),
         ("Other", "pending")
     );
+    assert_eq!(
+        queue.status_claims.slots.get(key).map(|s| s.0),
+        Some(other_claim.claim_id)
+    );
 
+    older_claim.held = true;
     drop(other_claim);
     queue.status_map.remove(key);
     queue.status_claims.slots.remove(key);
 
-    let restored = Queue::write_pending(
+    let (restored, _) = Queue::write_pending(
         &queue.status_map,
         Some(&queue.status_claims),
         key,
         "Removal",
-        Some(999),
+        Some(older_id),
+        None,
     );
     assert_ne!(restored, 0);
     let status = queue
@@ -2071,8 +2087,14 @@ async fn displaced_claim_completion_retires_older_prefix_and_preserves_newer_cla
         .unwrap();
     assert_eq!(next(&mut started).await, "newer");
 
+    assert!(
+        queue
+            .claim_status_if_idle(&Work::Removal("blocked"))
+            .is_none(),
+        "live removal B must block another removal claim even under C"
+    );
     let claim_d = queue
-        .claim_status_if_idle(&Work::Removal("fourth"))
+        .claim_status_if_idle(&Work::Update("fourth"))
         .expect("D claims");
     b_tx.send(()).unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2495,4 +2517,146 @@ async fn newer_claim_promotes_over_restored_pending_or_processing_owner() {
     })
     .await
     .expect("promoted registration 2 records its terminal failure");
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_removal_waits_for_displaced_live_removal_after_promoted_registration_ends() {
+    let key = Work::Other("first").key();
+
+    // Case 1: promoted registration 2 fails before displaced live removal r1 finishes.
+    let (r1_tx, r1_rx) = oneshot::channel();
+    let (reg2_tx, reg2_rx) = oneshot::channel();
+    let (deferred_tx, deferred_rx) = oneshot::channel();
+    let (host, mut started, mut failed) = RaceHost::new(vec![
+        ("r1", r1_rx),
+        ("first", reg2_rx),
+        ("deferred", deferred_rx),
+    ]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    let claim_1 = queue
+        .claim_status_if_idle(&Work::Removal("r1"))
+        .expect("removal 1 claims");
+    let claim_2 = queue
+        .claim_status_if_idle(&Work::Other("first"))
+        .expect("registration 2 claims");
+    let claim_3 = queue
+        .claim_status_if_idle(&Work::Removal("r3"))
+        .expect("removal 3 claims");
+    queue
+        .submit_with_claim(Work::Removal("r3"), claim_3)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "r3");
+    wait_status_cleared(&queue, key).await;
+
+    let claim_4 = queue
+        .claim_status_if_idle(&Work::Other("reg4"))
+        .expect("registration 4 claims");
+    queue
+        .submit_with_claim(Work::Removal("r1"), claim_1)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "r1");
+    drop(claim_4);
+
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("deferred")).await,
+        Ok(false),
+        "second removal must defer behind restored live removal r1"
+    );
+
+    queue
+        .submit_with_claim(Work::Other("first"), claim_2)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "first");
+
+    reg2_tx.send(()).unwrap();
+    assert_eq!(next(&mut failed).await, "first");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started.recv())
+            .await
+            .is_err(),
+        "deferred removal must not start while displaced live removal r1 is still running"
+    );
+    let status = queue
+        .get_status(key)
+        .expect("promoted registration 2 records its terminal failure");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Other", "failed")
+    );
+    assert!(
+        queue
+            .claim_status_if_idle(&Work::Removal("cleanup"))
+            .is_none(),
+        "removal claim must stay blocked while r1 is still running"
+    );
+
+    r1_tx.send(()).unwrap();
+    assert_eq!(next(&mut started).await, "deferred");
+    let status = queue
+        .get_status(key)
+        .expect("deferred removal tracks processing once r1 completes");
+    assert_eq!(
+        (status.job_type.as_str(), status.status.as_str()),
+        ("Removal", "processing")
+    );
+    deferred_tx.send(()).unwrap();
+    wait_status_cleared(&queue, key).await;
+    assert!(queue.status_claims.live_removals.is_empty());
+
+    // Case 2: direct registration claimed over a run_kept live removal succeeds before r1 finishes.
+    let (holder_tx, holder_rx) = oneshot::channel();
+    let (r1_tx, r1_rx) = oneshot::channel();
+    let (reg_tx, reg_rx) = oneshot::channel();
+    let (deferred_tx, deferred_rx) = oneshot::channel();
+    let (host, mut started, _) = RaceHost::new(vec![
+        ("holder", holder_rx),
+        ("r1", r1_rx),
+        ("reg_ok", reg_rx),
+        ("deferred", deferred_rx),
+    ]);
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+
+    assert_eq!(queue.submit_or_defer(Work::Other("holder")).await, Ok(true));
+    assert_eq!(next(&mut started).await, "holder");
+    assert_eq!(queue.submit_or_defer(Work::Removal("r1")).await, Ok(false));
+    holder_tx.send(()).unwrap();
+    assert_eq!(next(&mut started).await, "r1");
+
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("deferred")).await,
+        Ok(false)
+    );
+    let reg_claim = queue
+        .claim_status_if_idle(&Work::Other("reg_ok"))
+        .expect("registration claims over live run_kept removal");
+    queue
+        .submit_with_claim(Work::Other("reg_ok"), reg_claim)
+        .await
+        .unwrap();
+    assert_eq!(next(&mut started).await, "reg_ok");
+
+    reg_tx.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), started.recv())
+            .await
+            .is_err(),
+        "deferred removal must not start while run_kept removal r1 is still running"
+    );
+    assert!(queue.get_status(key).is_none());
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("late")).await,
+        Ok(false),
+        "fresh submit_or_defer must defer while run_kept removal r1 is still running"
+    );
+
+    r1_tx.send(()).unwrap();
+    assert_eq!(next(&mut started).await, "deferred");
+    deferred_tx.send(()).unwrap();
+    assert_eq!(next(&mut started).await, "late");
+    wait_status_cleared(&queue, key).await;
+    assert!(queue.status_claims.live_removals.is_empty());
 }
