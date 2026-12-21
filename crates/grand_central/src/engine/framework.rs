@@ -1006,7 +1006,8 @@ pub struct Scratch {
     /// this scratch shed its request over, where it says one
     /// ([`Self::shed_over`]).
     shed_over: Option<ShedOver>,
-    /// The last pair's prefill set key (`0` when none), computed during class building.
+    /// The last pair's prefill set key, `0` when none. [`Self::prefill_turn`] reads no other
+    /// source, so a decision that sets `single.turned` sets this key too.
     #[cfg(feature = "in-process")]
     prefill_key: u32,
 }
