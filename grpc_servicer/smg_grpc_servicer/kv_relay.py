@@ -190,7 +190,11 @@ def _unsigned32(value: object) -> int | None:
 
 
 def _signed(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and -(2**63) <= value < 2**63
+        else None
+    )
 
 
 def _hashes(value: object) -> list[int] | None:
@@ -340,6 +344,7 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         "ownership": _text(tail["ownership"]),
         "session_id": _text(tail["session_id"]),
     }
+    bad_group = tail["group_idx"] is not None and tail_parsed["group_idx"] is None
     if kind == "BlockStored":
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
@@ -350,10 +355,16 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
             return WireEvent("malformed", "block_size")
+        if bad_group:
+            return WireEvent("malformed", "group_idx")
+        raw_parent = raw.get("parent_block_hash")
+        parent = fold_hash(raw_parent)
+        if raw_parent is not None and parent is None:
+            return WireEvent("malformed", "parent_block_hash")
         return WireEvent(
             kind,
             block_hashes=hashes,
-            parent_block_hash=fold_hash(raw.get("parent_block_hash")),
+            parent_block_hash=parent,
             token_ids=tokens[0],
             bigrams=tokens[1] is not None,
             bigram_words=tokens[1],
@@ -368,6 +379,8 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
             return WireEvent("malformed", "block_hashes")
+        if bad_group:
+            return WireEvent("malformed", "group_idx")
         return WireEvent(kind, block_hashes=hashes, **tail_parsed)
     if kind == "AllBlocksCleared":
         return WireEvent(kind, ownership=tail_parsed["ownership"])

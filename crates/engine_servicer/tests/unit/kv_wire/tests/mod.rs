@@ -1247,3 +1247,368 @@ fn residency_agent_events_match_kvcr_ownership_only() {
     assert!(!is_residency_agent_event(&WireEvent::Unknown));
     assert!(!is_residency_agent_event(&WireEvent::Malformed("type")));
 }
+
+fn rmpv_batch(events: Vec<rmpv::Value>) -> WireBatch {
+    let batch = rmpv::Value::Array(vec![
+        rmpv::Value::from(1.5_f64),
+        rmpv::Value::Array(events),
+        rmpv::Value::from(0),
+    ]);
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &batch).expect("msgpack encodes");
+    rmp_serde::from_slice(&bytes).expect("decodes")
+}
+
+#[test]
+fn boolean_values_in_integer_fields_are_rejected_as_malformed() {
+    let i64_overflow = (i64::MAX as u64) + 1;
+    let bad_events = vec![
+        with(store(&[1], None, &[]), "token_ids", json!([true, 2, 3, 4])),
+        with(
+            store(&[2], None, &[]),
+            "token_ids",
+            json!([[true, 2], [2, 3], [3, 4], [4, 5]]),
+        ),
+        with(
+            store(&[3], None, &[]),
+            "token_ids",
+            json!([[1, false], [2, 3], [3, 4], [4, 5]]),
+        ),
+        with(
+            store(&[4], None, &[1, 2, 3, 4]),
+            "block_hashes",
+            json!([true]),
+        ),
+        with(remove(&[4]), "block_hashes", json!([false])),
+        with(store(&[5], None, &[1, 2, 3, 4]), "block_size", json!(true)),
+        with(
+            store(&[5], None, &[1, 2, 3, 4]),
+            "block_size",
+            json!(i64_overflow),
+        ),
+        with(
+            store(&[6], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(true),
+        ),
+        with(
+            store(&[6], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(false),
+        ),
+        with(store(&[7], None, &[1, 2, 3, 4]), "group_idx", json!(true)),
+        with(remove(&[7]), "group_idx", json!(false)),
+    ];
+    let decoded = batch_from(one(bad_events.clone()));
+    assert_eq!(
+        decoded.events,
+        vec![
+            WireEvent::Malformed("token_ids"),
+            WireEvent::Malformed("token_ids"),
+            WireEvent::Malformed("token_ids"),
+            WireEvent::Malformed("block_hashes"),
+            WireEvent::Malformed("block_hashes"),
+            WireEvent::Malformed("block_size"),
+            WireEvent::Malformed("block_size"),
+            WireEvent::Malformed("parent_block_hash"),
+            WireEvent::Malformed("parent_block_hash"),
+            WireEvent::Malformed("group_idx"),
+            WireEvent::Malformed("group_idx"),
+        ]
+    );
+
+    let mut events = bad_events;
+    events.push(with(
+        with(
+            with(
+                with(store(&[8], None, &[1, 2, 3, 4]), "lora_id", json!(true)),
+                "kv_cache_spec_sliding_window",
+                json!(true),
+            ),
+            "group_mask",
+            json!(true),
+        ),
+        "extra_keys",
+        json!([[true, ["mm", false]]]),
+    ));
+    events.push(with(
+        store(&[9], None, &[1, 2, 3, 4]),
+        "lora_id",
+        json!(i64_overflow),
+    ));
+
+    let (batches, normalizer) = normalize_all(vec![one(events)]);
+    assert_eq!(batches[0].events.len(), 2, "{:?}", batches[0].events);
+    let kept = stored(&batches[0].events[0]);
+    assert_eq!(kept.blocks[0].block_hash, 8);
+    assert_eq!(kept.blocks[0].lora_id, None);
+    assert_eq!(kept.kv_cache_spec_sliding_window, None);
+    assert_eq!(kept.group_mask, None);
+    assert!(kept.blocks[0].extra_keys.is_empty());
+    let overflow_lora = stored(&batches[0].events[1]);
+    assert_eq!(overflow_lora.blocks[0].block_hash, 9);
+    assert_eq!(overflow_lora.blocks[0].lora_id, None);
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 11);
+}
+
+#[test]
+fn unreadable_parent_block_hash_is_malformed_not_root() {
+    let high_bit = 1_u64 << 63;
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        with(
+            store(&[1], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        with(
+            store(&[2], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(true),
+        ),
+        with(
+            store(&[3], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(false),
+        ),
+        with(
+            store(&[4], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(1.5),
+        ),
+        with(
+            store(&[5], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!([1]),
+        ),
+        with(
+            store(&[6], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!({"a": 1}),
+        ),
+        json!(["BlockStored", [7], "bad", [1, 2, 3, 4], 4, null, "GPU"]),
+        json!(["BlockStored", [8], true, [1, 2, 3, 4], 4, null, "GPU"]),
+        store(&[10], None, &[1, 2, 3, 4]),
+        json!({
+            "type": "BlockStored",
+            "block_hashes": [11],
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "medium": "GPU",
+        }),
+        store(&[12], Some(0), &[1, 2, 3, 4]),
+        store(&[13], Some(-3), &[1, 2, 3, 4]),
+        with(
+            store(&[14], None, &[1, 2, 3, 4]),
+            "parent_block_hash",
+            json!(high_bit),
+        ),
+        json!(["BlockStored", [15], null, [1, 2, 3, 4], 4, null, "GPU"]),
+    ])]);
+    assert_eq!(batches[0].events.len(), 6, "{:?}", batches[0].events);
+    assert_eq!(stored(&batches[0].events[0]).parent_block_hash, None);
+    assert_eq!(stored(&batches[0].events[1]).parent_block_hash, None);
+    assert_eq!(stored(&batches[0].events[2]).parent_block_hash, Some(0));
+    assert_eq!(stored(&batches[0].events[3]).parent_block_hash, Some(-3));
+    assert_eq!(
+        stored(&batches[0].events[4]).parent_block_hash,
+        Some(i64::MIN)
+    );
+    assert_eq!(stored(&batches[0].events[5]).parent_block_hash, None);
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 8);
+
+    let bin_parent = rmpv_batch(vec![rmpv::Value::Map(vec![
+        (rmpv::Value::from("type"), rmpv::Value::from("BlockStored")),
+        (
+            rmpv::Value::from("block_hashes"),
+            rmpv::Value::Array(vec![rmpv::Value::from(16)]),
+        ),
+        (
+            rmpv::Value::from("parent_block_hash"),
+            rmpv::Value::Binary(vec![0, 0, 0, 0, 0, 0, 0, 7]),
+        ),
+        (
+            rmpv::Value::from("token_ids"),
+            rmpv::Value::Array(vec![
+                rmpv::Value::from(1),
+                rmpv::Value::from(2),
+                rmpv::Value::from(3),
+                rmpv::Value::from(4),
+            ]),
+        ),
+        (rmpv::Value::from("block_size"), rmpv::Value::from(4)),
+    ])]);
+    let mut bin_norm = Normalizer::new();
+    let mut id = 0;
+    let out = bin_norm.normalize_batch(bin_parent, 0, &mut id);
+    assert_eq!(stored(&out.events[0]).parent_block_hash, Some(7));
+}
+
+#[test]
+fn unreadable_group_idx_is_malformed_on_stores_and_removals() {
+    let overflow = u64::from(u32::MAX) + 1;
+    let (batches, normalizer) = normalize_all(vec![one(vec![
+        with(store(&[1], None, &[1, 2, 3, 4]), "group_idx", json!(true)),
+        with(store(&[2], None, &[1, 2, 3, 4]), "group_idx", json!(false)),
+        with(store(&[3], None, &[1, 2, 3, 4]), "group_idx", json!("bad")),
+        with(store(&[4], None, &[1, 2, 3, 4]), "group_idx", json!(-1)),
+        with(
+            store(&[5], None, &[1, 2, 3, 4]),
+            "group_idx",
+            json!(overflow),
+        ),
+        with(store(&[6], None, &[1, 2, 3, 4]), "group_idx", json!(1.5)),
+        with(store(&[7], None, &[1, 2, 3, 4]), "group_idx", json!([0])),
+        with(
+            store(&[8], None, &[1, 2, 3, 4]),
+            "group_idx",
+            json!({"a": 1}),
+        ),
+        with(remove(&[1]), "group_idx", json!(true)),
+        with(remove(&[2]), "group_idx", json!(false)),
+        with(remove(&[3]), "group_idx", json!("bad")),
+        with(remove(&[4]), "group_idx", json!(-1)),
+        with(remove(&[5]), "group_idx", json!(overflow)),
+        with(remove(&[6]), "group_idx", json!(1.5)),
+        with(remove(&[7]), "group_idx", json!([0])),
+        with(remove(&[8]), "group_idx", json!({"a": 1})),
+        json!([
+            "BlockStored",
+            [9],
+            null,
+            [1, 2, 3, 4],
+            4,
+            null,
+            "GPU",
+            null,
+            null,
+            "bad"
+        ]),
+        json!([
+            "BlockStored",
+            [9],
+            null,
+            [1, 2, 3, 4],
+            4,
+            null,
+            "GPU",
+            null,
+            null,
+            -1
+        ]),
+        json!(["BlockRemoved", [9], "GPU", "bad"]),
+        json!(["BlockRemoved", [9], "GPU", true]),
+        with(store(&[10], None, &[1, 2, 3, 4]), "group_idx", Value::Null),
+        json!({
+            "type": "BlockStored",
+            "block_hashes": [11],
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "medium": "GPU",
+        }),
+        with(store(&[12], None, &[1, 2, 3, 4]), "group_idx", json!(0)),
+        with(
+            store(&[13], None, &[1, 2, 3, 4]),
+            "group_idx",
+            json!(u32::MAX),
+        ),
+        with(remove(&[10]), "group_idx", Value::Null),
+        json!({"type": "BlockRemoved", "block_hashes": [11], "medium": "GPU"}),
+        with(remove(&[12]), "group_idx", json!(0)),
+        with(remove(&[13]), "group_idx", json!(u32::MAX)),
+        json!(["BlockStored", [14], null, [1, 2, 3, 4], 4, null, "GPU"]),
+        json!(["BlockRemoved", [14], "GPU"]),
+        json!(["BlockRemoved", [15], "GPU", null]),
+    ])]);
+    assert_eq!(batches[0].events.len(), 11, "{:?}", batches[0].events);
+    assert_eq!(stored(&batches[0].events[0]).group_idx, None);
+    assert_eq!(stored(&batches[0].events[1]).group_idx, None);
+    assert_eq!(stored(&batches[0].events[2]).group_idx, Some(0));
+    assert_eq!(stored(&batches[0].events[3]).group_idx, Some(u32::MAX));
+    assert_eq!(removed(&batches[0].events[4]).group_idx, None);
+    assert_eq!(removed(&batches[0].events[5]).group_idx, None);
+    assert_eq!(removed(&batches[0].events[6]).group_idx, Some(0));
+    assert_eq!(removed(&batches[0].events[7]).group_idx, Some(u32::MAX));
+    assert_eq!(stored(&batches[0].events[8]).group_idx, None);
+    assert_eq!(removed(&batches[0].events[9]).group_idx, None);
+    assert_eq!(removed(&batches[0].events[10]).group_idx, None);
+    assert_eq!(normalizer.counts().dropped(DropReason::Malformed), 20);
+
+    let bin_group = rmpv_batch(vec![
+        rmpv::Value::Map(vec![
+            (rmpv::Value::from("type"), rmpv::Value::from("BlockStored")),
+            (
+                rmpv::Value::from("block_hashes"),
+                rmpv::Value::Array(vec![rmpv::Value::from(1)]),
+            ),
+            (
+                rmpv::Value::from("token_ids"),
+                rmpv::Value::Array(vec![rmpv::Value::from(1)]),
+            ),
+            (rmpv::Value::from("block_size"), rmpv::Value::from(1)),
+            (rmpv::Value::from("group_idx"), rmpv::Value::Binary(vec![0])),
+        ]),
+        rmpv::Value::Map(vec![
+            (rmpv::Value::from("type"), rmpv::Value::from("BlockRemoved")),
+            (
+                rmpv::Value::from("block_hashes"),
+                rmpv::Value::Array(vec![rmpv::Value::from(1)]),
+            ),
+            (rmpv::Value::from("group_idx"), rmpv::Value::Binary(vec![0])),
+        ]),
+    ]);
+    assert_eq!(
+        bin_group.events,
+        vec![
+            WireEvent::Malformed("group_idx"),
+            WireEvent::Malformed("group_idx"),
+        ]
+    );
+
+    let precedence = batch_from(one(vec![
+        with(
+            with(store(&[20], None, &[1, 2, 3, 4]), "group_idx", json!("bad")),
+            "parent_block_hash",
+            json!("bad"),
+        ),
+        with(
+            with(
+                store(&[21], None, &[1, 2, 3, 4]),
+                "block_hashes",
+                json!("bad"),
+            ),
+            "group_idx",
+            json!("bad"),
+        ),
+        with(
+            with(store(&[22], None, &[1, 2, 3, 4]), "token_ids", json!("bad")),
+            "group_idx",
+            json!("bad"),
+        ),
+        with(
+            with(
+                store(&[23], None, &[1, 2, 3, 4]),
+                "block_size",
+                json!("bad"),
+            ),
+            "group_idx",
+            json!("bad"),
+        ),
+        with(
+            with(remove(&[24]), "block_hashes", json!("bad")),
+            "group_idx",
+            json!("bad"),
+        ),
+        with(remove(&[25]), "group_idx", json!("bad")),
+    ]));
+    assert_eq!(
+        precedence.events,
+        vec![
+            WireEvent::Malformed("group_idx"),
+            WireEvent::Malformed("block_hashes"),
+            WireEvent::Malformed("token_ids"),
+            WireEvent::Malformed("block_size"),
+            WireEvent::Malformed("block_hashes"),
+            WireEvent::Malformed("group_idx"),
+        ]
+    );
+}

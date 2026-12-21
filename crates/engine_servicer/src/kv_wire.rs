@@ -174,8 +174,8 @@ impl<'de> Deserialize<'de> for Loose {
                 Loose::deserialize(deserializer)
             }
 
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Loose, E> {
-                Ok(Loose::Unsigned(u64::from(value)))
+            fn visit_bool<E: de::Error>(self, _value: bool) -> Result<Loose, E> {
+                Ok(Loose::Other)
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<Loose, E> {
@@ -376,9 +376,12 @@ const TAIL_KEYS: [&str; 8] = [
     "group_mask",
 ];
 
-fn tail_from(slots: [Option<Loose>; 8]) -> EventTail {
+fn tail_from(slots: [Option<Loose>; 8]) -> (bool, EventTail) {
     let [medium, group_idx, kind, sliding, locality, ownership, session_id, group_mask] = slots;
-    EventTail {
+    let has_group = group_idx
+        .as_ref()
+        .is_some_and(|value| !matches!(value, Loose::Nil));
+    let tail = EventTail {
         medium: medium.and_then(Loose::text),
         group_idx: group_idx.and_then(Loose::unsigned32),
         kv_cache_spec_kind: kind.and_then(Loose::text),
@@ -387,7 +390,8 @@ fn tail_from(slots: [Option<Loose>; 8]) -> EventTail {
         ownership: ownership.and_then(Loose::text),
         session_id: session_id.and_then(Loose::text),
         group_mask: group_mask.and_then(Loose::unsigned64),
-    }
+    };
+    (has_group && tail.group_idx.is_none(), tail)
 }
 
 impl Fields {
@@ -406,25 +410,39 @@ impl Fields {
                 let Some(block_size) = self.block_size.and_then(Loose::signed) else {
                     return WireEvent::Malformed("block_size");
                 };
+                let (bad_group, tail) = tail_from(self.tail);
+                if bad_group {
+                    return WireEvent::Malformed("group_idx");
+                }
+                let parent_block_hash = match self.parent_block_hash {
+                    None | Some(Loose::Nil) => None,
+                    Some(hash) => match hash.block_hash() {
+                        Some(hash) => Some(hash),
+                        None => return WireEvent::Malformed("parent_block_hash"),
+                    },
+                };
                 WireEvent::BlockStored(WireStored {
                     block_hashes,
-                    parent_block_hash: self.parent_block_hash.and_then(|hash| hash.block_hash()),
+                    parent_block_hash,
                     token_ids,
                     block_size,
                     lora_id: self.lora_id.and_then(Loose::signed),
                     lora_name: self.lora_name.and_then(Loose::text),
                     cache_salt: self.cache_salt.and_then(Loose::text),
                     extra_keys: self.extra_keys.and_then(Loose::extra_keys),
-                    tail: tail_from(self.tail),
+                    tail,
                 })
             }
-            "BlockRemoved" => match self.block_hashes.and_then(Loose::block_hashes) {
-                Some(block_hashes) => WireEvent::BlockRemoved(WireRemoved {
-                    block_hashes,
-                    tail: tail_from(self.tail),
-                }),
-                None => WireEvent::Malformed("block_hashes"),
-            },
+            "BlockRemoved" => {
+                let Some(block_hashes) = self.block_hashes.and_then(Loose::block_hashes) else {
+                    return WireEvent::Malformed("block_hashes");
+                };
+                let (bad_group, tail) = tail_from(self.tail);
+                if bad_group {
+                    return WireEvent::Malformed("group_idx");
+                }
+                WireEvent::BlockRemoved(WireRemoved { block_hashes, tail })
+            }
             "AllBlocksCleared" => {
                 let [_, _, _, _, _, ownership, _, _] = self.tail;
                 WireEvent::AllBlocksCleared {

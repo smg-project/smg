@@ -783,6 +783,183 @@ def test_a_non_batch_payload_is_an_error():
         kv_relay.decode_batch(msgspec.msgpack.encode({"not": "a batch"}))
 
 
+def test_boolean_values_in_integer_fields_are_rejected_as_malformed():
+    i64_overflow = 1 << 63
+    bad_events = [
+        _store([1], [True, 2, 3, 4]),
+        _store([2], [[True, 2], [2, 3], [3, 4], [4, 5]]),
+        _store([3], [[1, False], [2, 3], [3, 4], [4, 5]]),
+        _store([True], [1, 2, 3, 4]),
+        {"type": "BlockRemoved", "block_hashes": [False], "medium": "GPU"},
+        _store([5], [1, 2, 3, 4], block_size=True),
+        _store([5], [1, 2, 3, 4], block_size=i64_overflow),
+        _store([6], [1, 2, 3, 4], parent_block_hash=True),
+        _store([6], [1, 2, 3, 4], parent_block_hash=False),
+        _store([7], [1, 2, 3, 4], group_idx=True),
+        {"type": "BlockRemoved", "block_hashes": [7], "medium": "GPU", "group_idx": False},
+    ]
+    decoded = kv_relay.decode_batch(_batch(bad_events))
+    assert [(event.kind, event.missing) for event in decoded.events] == [
+        ("malformed", "token_ids"),
+        ("malformed", "token_ids"),
+        ("malformed", "token_ids"),
+        ("malformed", "block_hashes"),
+        ("malformed", "block_hashes"),
+        ("malformed", "block_size"),
+        ("malformed", "block_size"),
+        ("malformed", "parent_block_hash"),
+        ("malformed", "parent_block_hash"),
+        ("malformed", "group_idx"),
+        ("malformed", "group_idx"),
+    ]
+
+    events = [
+        *bad_events,
+        _store(
+            [8],
+            [1, 2, 3, 4],
+            lora_id=True,
+            kv_cache_spec_sliding_window=True,
+            extra_keys=[[True, ["mm", False]]],
+        ),
+        _store([9], [1, 2, 3, 4], lora_id=i64_overflow),
+    ]
+    batches, counts = _normalize([_batch(events)])
+    forwarded = batches[0].events
+    assert len(forwarded) == 2
+    kept = forwarded[0].stored
+    assert kept.blocks[0].block_hash == 8
+    assert not kept.blocks[0].HasField("lora_id")
+    assert not kept.HasField("kv_cache_spec_sliding_window")
+    assert not kept.blocks[0].extra_keys
+    overflow_lora = forwarded[1].stored
+    assert overflow_lora.blocks[0].block_hash == 9
+    assert not overflow_lora.blocks[0].HasField("lora_id")
+    assert counts.dropped == {"malformed": 11}
+
+
+def test_unreadable_parent_block_hash_is_malformed_not_root():
+    payload = _batch(
+        [
+            _store([1], [1, 2, 3, 4], parent_block_hash="bad"),
+            _store([2], [1, 2, 3, 4], parent_block_hash=True),
+            _store([3], [1, 2, 3, 4], parent_block_hash=False),
+            _store([4], [1, 2, 3, 4], parent_block_hash=1.5),
+            _store([5], [1, 2, 3, 4], parent_block_hash=[1]),
+            _store([6], [1, 2, 3, 4], parent_block_hash={"a": 1}),
+            ["BlockStored", [7], "bad", [1, 2, 3, 4], 4, None, "GPU"],
+            ["BlockStored", [8], True, [1, 2, 3, 4], 4, None, "GPU"],
+            _store([10], [1, 2, 3, 4], parent_block_hash=None),
+            {
+                "type": "BlockStored",
+                "block_hashes": [11],
+                "token_ids": [1, 2, 3, 4],
+                "block_size": 4,
+                "medium": "GPU",
+            },
+            _store([12], [1, 2, 3, 4], parent_block_hash=0),
+            _store([13], [1, 2, 3, 4], parent_block_hash=-3),
+            _store([14], [1, 2, 3, 4], parent_block_hash=1 << 63),
+            ["BlockStored", [15], None, [1, 2, 3, 4], 4, None, "GPU"],
+            _store([16], [1, 2, 3, 4], parent_block_hash=b"\x00\x00\x00\x00\x00\x00\x00\x07"),
+        ]
+    )
+    batches, counts = _normalize([payload])
+    events = batches[0].events
+    assert [e.stored.blocks[0].block_hash for e in events] == [10, 11, 12, 13, 14, 15, 16]
+    assert not events[0].stored.HasField("parent_block_hash")
+    assert not events[1].stored.HasField("parent_block_hash")
+    assert events[2].stored.parent_block_hash == 0
+    assert events[3].stored.parent_block_hash == -3
+    assert events[4].stored.parent_block_hash == -(1 << 63)
+    assert not events[5].stored.HasField("parent_block_hash")
+    assert events[6].stored.parent_block_hash == 7
+    assert counts.dropped == {"malformed": 8}
+
+
+def test_unreadable_group_idx_is_malformed_on_stores_and_removals():
+    payload = _batch(
+        [
+            _store([1], [1, 2, 3, 4], group_idx=True),
+            _store([2], [1, 2, 3, 4], group_idx=False),
+            _store([3], [1, 2, 3, 4], group_idx="bad"),
+            _store([4], [1, 2, 3, 4], group_idx=-1),
+            _store([5], [1, 2, 3, 4], group_idx=2**32),
+            _store([6], [1, 2, 3, 4], group_idx=1.5),
+            _store([7], [1, 2, 3, 4], group_idx=[0]),
+            _store([8], [1, 2, 3, 4], group_idx={"a": 1}),
+            _store([9], [1, 2, 3, 4], group_idx=b"\x00"),
+            {"type": "BlockRemoved", "block_hashes": [1], "medium": "GPU", "group_idx": True},
+            {"type": "BlockRemoved", "block_hashes": [2], "medium": "GPU", "group_idx": False},
+            {"type": "BlockRemoved", "block_hashes": [3], "medium": "GPU", "group_idx": "bad"},
+            {"type": "BlockRemoved", "block_hashes": [4], "medium": "GPU", "group_idx": -1},
+            {"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU", "group_idx": 2**32},
+            {"type": "BlockRemoved", "block_hashes": [6], "medium": "GPU", "group_idx": 1.5},
+            {"type": "BlockRemoved", "block_hashes": [7], "medium": "GPU", "group_idx": [0]},
+            {"type": "BlockRemoved", "block_hashes": [8], "medium": "GPU", "group_idx": {"a": 1}},
+            {"type": "BlockRemoved", "block_hashes": [9], "medium": "GPU", "group_idx": b"\x00"},
+            ["BlockStored", [9], None, [1, 2, 3, 4], 4, None, "GPU", None, None, "bad"],
+            ["BlockStored", [9], None, [1, 2, 3, 4], 4, None, "GPU", None, None, -1],
+            ["BlockRemoved", [9], "GPU", "bad"],
+            ["BlockRemoved", [9], "GPU", True],
+            _store([10], [1, 2, 3, 4], group_idx=None),
+            {
+                "type": "BlockStored",
+                "block_hashes": [11],
+                "token_ids": [1, 2, 3, 4],
+                "block_size": 4,
+                "medium": "GPU",
+            },
+            _store([12], [1, 2, 3, 4], group_idx=0),
+            _store([13], [1, 2, 3, 4], group_idx=2**32 - 1),
+            {"type": "BlockRemoved", "block_hashes": [10], "medium": "GPU", "group_idx": None},
+            {"type": "BlockRemoved", "block_hashes": [11], "medium": "GPU"},
+            {"type": "BlockRemoved", "block_hashes": [12], "medium": "GPU", "group_idx": 0},
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [13],
+                "medium": "GPU",
+                "group_idx": 2**32 - 1,
+            },
+            ["BlockStored", [14], None, [1, 2, 3, 4], 4, None, "GPU"],
+            ["BlockRemoved", [14], "GPU"],
+            ["BlockRemoved", [15], "GPU", None],
+        ]
+    )
+    batches, counts = _normalize([payload])
+    events = batches[0].events
+    assert len(events) == 11
+    assert not events[0].stored.HasField("group_idx")
+    assert not events[1].stored.HasField("group_idx")
+    assert events[2].stored.group_idx == 0
+    assert events[3].stored.group_idx == 2**32 - 1
+    assert not events[4].removed.HasField("group_idx")
+    assert not events[5].removed.HasField("group_idx")
+    assert events[6].removed.group_idx == 0
+    assert events[7].removed.group_idx == 2**32 - 1
+    assert not events[8].stored.HasField("group_idx")
+    assert not events[9].removed.HasField("group_idx")
+    assert not events[10].removed.HasField("group_idx")
+    assert counts.dropped == {"malformed": 22}
+
+    precedence = [
+        _store([20], [1, 2, 3, 4], group_idx="bad", parent_block_hash="bad"),
+        _store("bad", [1, 2, 3, 4], group_idx="bad"),
+        _store([22], "bad", group_idx="bad"),
+        _store([23], [1, 2, 3, 4], block_size="bad", group_idx="bad"),
+        {"type": "BlockRemoved", "block_hashes": "bad", "medium": "GPU", "group_idx": "bad"},
+        {"type": "BlockRemoved", "block_hashes": [25], "medium": "GPU", "group_idx": "bad"},
+    ]
+    assert [(ev.kind, ev.missing) for ev in kv_relay.decode_batch(_batch(precedence)).events] == [
+        ("malformed", "group_idx"),
+        ("malformed", "block_hashes"),
+        ("malformed", "token_ids"),
+        ("malformed", "block_size"),
+        ("malformed", "block_hashes"),
+        ("malformed", "group_idx"),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Streaming: ranks, cursors, replay
 # ---------------------------------------------------------------------------
