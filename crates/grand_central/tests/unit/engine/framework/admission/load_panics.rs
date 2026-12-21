@@ -26,7 +26,8 @@ use super::{
 };
 use crate::{
     engine::framework::admission::{
-        at_the_in_flight_read, edges::tests::logged, over_bit, BandTerms, Since,
+        at_the_in_flight_read, edges::tests::logged, over_bit, sizing::tests as sizing_tests,
+        BandTerms, OwnLimit, Since,
     },
     stages::cost_terms::CostTerm,
     tracking::Placed,
@@ -952,4 +953,90 @@ fn a_partial_healthy_scrape_across_shared_admissions_does_not_reset_the_warning(
         1,
         "new episode warns once after a fully healthy scrape: {after_recovery_log}"
     );
+}
+
+#[test]
+fn dirty_slot_retry_panic_on_unbound_running_window_marks_finite_in_flight_full() {
+    let finite = live(0, 10.0);
+    let unbound = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..live(1, 10.0)
+    };
+    let (room, member, start) = single(measure::sizing(COUNT_ONLY), vec![finite, unbound], 0);
+    assert!(room.pick(1, 0, Part::default()));
+    room.admitted.unbook(Key::Seed(1), FIRST);
+    assert!(!room.overloaded(0));
+    assert_eq!(sizing_tests::dirty_slots(&room.load_limits, 0), vec![0]);
+
+    let limits = Arc::clone(&room.load_limits);
+    let member_look = Arc::clone(&member);
+    let member_load = Arc::clone(&member);
+    let saw_odd_lookup = Arc::new(AtomicBool::new(false));
+    let odd_fit = Arc::new(AtomicBool::new(false));
+    let rejudge_requested = Arc::new(AtomicBool::new(false));
+    let retry_reads = Arc::new(AtomicUsize::new(0));
+    let saw_look = Arc::clone(&saw_odd_lookup);
+    let fit_look = Arc::clone(&odd_fit);
+    let rejudge_look = Arc::clone(&rejudge_requested);
+    look::at_the_look(move || {
+        fit_look.store(limits.fits(Part::default(), FIRST), SeqCst);
+        rejudge_look.store(member_look.load.rejudge.load(SeqCst), SeqCst);
+        saw_look.store(true, SeqCst);
+    });
+
+    let saw_cb = Arc::clone(&saw_odd_lookup);
+    let reads_cb = Arc::clone(&retry_reads);
+    let _hook = on_worker_load(move |_| {
+        if saw_cb.load(SeqCst)
+            && member_load.load.restating.load(SeqCst) & 1 == 0
+            && reads_cb.fetch_add(1, SeqCst) == 1
+        {
+            panic_any("dirty-slot retry running-window panic");
+        }
+    });
+
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(1));
+    assert!(
+        saw_odd_lookup.load(SeqCst),
+        "look hook must run during restate"
+    );
+    assert!(odd_fit.load(SeqCst), "worker fits before retry panic");
+    assert!(
+        rejudge_requested.load(SeqCst),
+        "odd-turn lookup must request dirty-slot retry"
+    );
+    assert_eq!(
+        retry_reads.load(SeqCst),
+        2,
+        "finite rule must succeed and unbound rule panic during dirty-slot retry"
+    );
+    assert!(
+        member.load.load_panicked.load(SeqCst),
+        "retry panic must latch load_panicked"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "finite sent.in_flight rule must be marked overloaded after dirty-slot retry panic"
+    );
+    assert!(
+        room.overloaded(0),
+        "worker must not remain available after dirty-slot retry panic"
+    );
+    assert!(!room.load_limits.open());
+    assert!(!room.load_limits.fits(Part::default(), FIRST));
+    assert!(
+        sizing_tests::dirty_slots(&room.load_limits, 0).is_empty(),
+        "post-rejudge refresh_slot must clear dirty slot"
+    );
+
+    saw_odd_lookup.store(false, SeqCst);
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(2));
+    assert!(!member.load.load_panicked.load(SeqCst));
+    assert_eq!(member.load.over.load(SeqCst), 0);
+    assert!(room.load_limits.open());
+    assert!(room.load_limits.fits(Part::default(), FIRST));
 }

@@ -50,12 +50,50 @@ fn snapshot_page(page: &DirtyPage, base: usize, slots: &mut Vec<u32>) -> bool {
     any
 }
 
+fn overflow_pages(sizing: &Sizing) -> Vec<Arc<DirtyPage>> {
+    sizing
+        .dirty
+        .overflow
+        .load()
+        .as_deref()
+        .map_or_else(Vec::new, |o| o.pages.to_vec())
+}
+
+fn assert_bit_marked(page: &DirtyPage, offset: usize, what: &str) {
+    let word = offset >> 6;
+    let bit = 1_u64 << (offset & 63);
+    let word_bit = 1_u64 << word;
+    assert_ne!(
+        page.words[word].load(SeqCst) & bit,
+        0,
+        "{what} must have its word bit set"
+    );
+    assert_ne!(
+        page.summary.load(SeqCst) & word_bit,
+        0,
+        "{what} must have its summary bit set"
+    );
+}
+
 fn snapshot_overflow(sizing: &Sizing, slots: &mut Vec<u32>) -> bool {
     let overflow = sizing.dirty.overflow.load();
     let mut any = false;
-    if let Some(pages) = overflow.as_deref() {
-        for (i, page) in pages.iter().enumerate() {
-            any |= snapshot_page(page, (i + 1) * PAGE_SLOTS, slots);
+    if let Some(o) = overflow.as_deref() {
+        for (i, page) in o.pages.iter().enumerate() {
+            if snapshot_page(page, (i + 1) * PAGE_SLOTS, slots) {
+                any = true;
+                let group_idx = i / PAGE_SLOTS;
+                assert_bit_marked(
+                    &o.groups[group_idx],
+                    i % PAGE_SLOTS,
+                    "non-empty overflow page in group bitmap",
+                );
+                assert_bit_marked(
+                    &o.root,
+                    group_idx,
+                    "non-empty overflow group in root bitmap",
+                );
+            }
         }
     }
     if any {
@@ -195,12 +233,7 @@ fn dirty_bitmask_splits_inline_and_overflow_pages_and_clears_individually() {
         );
     }
     assert_eq!(
-        sizing
-            .dirty
-            .overflow
-            .load()
-            .as_deref()
-            .map_or(0, |p| p.len()),
+        overflow_pages(&sizing).len(),
         1,
         "registration past 4096 pre-allocates the first overflow page"
     );
@@ -227,12 +260,7 @@ fn dirty_bitmask_splits_inline_and_overflow_pages_and_clears_individually() {
         );
     }
     assert_eq!(
-        sizing
-            .dirty
-            .overflow
-            .load()
-            .as_deref()
-            .map_or(0, |p| p.len()),
+        overflow_pages(&sizing).len(),
         2,
         "registration past 8192 pre-allocates the second overflow page"
     );
@@ -311,4 +339,148 @@ fn odd_restating_preserves_dirty_bit_and_requests_rejudge() {
         snapshot_dirty(&sizing).is_empty(),
         "even restating must clear dirty bits"
     );
+}
+
+#[test]
+fn sparse_overflow_drain_visits_only_dirty_pages_after_growth() {
+    let sizing = Sizing::new();
+    let overflow_count = 16_usize;
+    let total = (overflow_count + 1) * PAGE_SLOTS;
+    let target_page = 11_usize;
+    let target = (target_page + 1) * PAGE_SLOTS + 7;
+    let target_u32 = u32::try_from(target).expect("slot fits u32");
+    let loads: Vec<_> = (0..total).map(|i| stub_load(i as u64)).collect();
+    for (i, load) in loads.iter().enumerate() {
+        assert_eq!(
+            sizing.register(load, false),
+            u32::try_from(i).expect("slot fits u32")
+        );
+    }
+    for (i, load) in loads.iter().enumerate() {
+        if i != 0 && i != target {
+            sizing.unregister(u32::try_from(i).expect("slot fits u32"), load);
+        }
+    }
+
+    let pages = overflow_pages(&sizing);
+    assert_eq!(pages.len(), overflow_count);
+    assert!(snapshot_dirty(&sizing).is_empty());
+
+    for (i, page) in pages.iter().enumerate() {
+        if i != target_page {
+            page.summary.store(1, SeqCst);
+        }
+    }
+    sizing.mark_dirty(target_u32);
+    let mut drained = Vec::new();
+    sizing.dirty.drain(|slot| drained.push(slot));
+    assert_eq!(drained, vec![target]);
+    assert_eq!(pages[target_page].summary.load(SeqCst), 0);
+    assert!(!sizing.dirty.overflowed.load(SeqCst));
+    for (i, page) in pages.iter().enumerate() {
+        if i != target_page {
+            assert_eq!(
+                page.summary.load(SeqCst),
+                1,
+                "clean overflow page {i} must not be visited by sparse drain"
+            );
+        }
+    }
+
+    loads[target].restating.store(1, SeqCst);
+    sizing.mark_dirty(target_u32);
+    {
+        let _members = sizing.members();
+    }
+    assert!(loads[target].rejudge.load(SeqCst));
+    for (i, page) in pages.iter().enumerate() {
+        if i != target_page {
+            assert_eq!(
+                page.summary.load(SeqCst),
+                1,
+                "clean overflow page {i} must not be visited by members() sparse drain"
+            );
+            page.summary.store(0, SeqCst);
+        }
+    }
+    assert_eq!(
+        snapshot_dirty(&sizing),
+        vec![target_u32],
+        "odd restating re-mark must preserve overflow hierarchy"
+    );
+
+    loads[target].restating.store(2, SeqCst);
+    {
+        let _members = sizing.members();
+    }
+    assert!(snapshot_dirty(&sizing).is_empty());
+}
+
+#[test]
+fn sparse_overflow_drain_skips_clean_groups_across_group_boundary() {
+    let sizing = Sizing::new();
+    let slot_g0 = u32::try_from(PAGE_SLOTS + 3).expect("slot fits u32");
+    sizing.dirty.ensure_slot(slot_g0);
+    sizing.mark_dirty(slot_g0);
+
+    let grow_to = u32::try_from((PAGE_SLOTS + 2) * PAGE_SLOTS).expect("slot fits u32");
+    sizing.dirty.ensure_slot(grow_to);
+    assert_eq!(
+        snapshot_dirty(&sizing),
+        vec![slot_g0],
+        "growing across group boundary must preserve existing dirty bits"
+    );
+    let mut initial = Vec::new();
+    sizing.dirty.drain(|slot| initial.push(slot));
+    assert_eq!(initial, vec![slot_g0 as usize]);
+
+    let overflow = sizing.dirty.overflow.load();
+    let o = overflow.as_deref().expect("overflow allocated");
+    assert_eq!(o.groups.len(), 2);
+    assert_eq!(o.pages.len(), PAGE_SLOTS + 2);
+
+    o.groups[0].summary.store(1, SeqCst);
+    o.pages[0].summary.store(1, SeqCst);
+    o.pages[PAGE_SLOTS + 1].summary.store(1, SeqCst);
+
+    let slot_g1 = (PAGE_SLOTS + 1) * PAGE_SLOTS + 5;
+    let slot_g1_u32 = u32::try_from(slot_g1).expect("slot fits u32");
+    sizing.mark_dirty(slot_g1_u32);
+    assert_eq!(snapshot_dirty(&sizing), vec![slot_g1_u32]);
+
+    let mut drained = Vec::new();
+    sizing.dirty.drain(|slot| drained.push(slot));
+    assert_eq!(drained, vec![slot_g1]);
+    assert_eq!(
+        o.groups[0].summary.load(SeqCst),
+        1,
+        "clean group 0 must not be visited"
+    );
+    assert_eq!(
+        o.pages[0].summary.load(SeqCst),
+        1,
+        "clean page in group 0 must not be visited"
+    );
+    assert_eq!(
+        o.pages[PAGE_SLOTS + 1].summary.load(SeqCst),
+        1,
+        "clean sibling page in group 1 must not be visited"
+    );
+    assert_eq!(o.root.summary.load(SeqCst), 0);
+    assert_eq!(o.groups[1].summary.load(SeqCst), 0);
+    assert_eq!(o.pages[PAGE_SLOTS].summary.load(SeqCst), 0);
+    assert!(!sizing.dirty.overflowed.load(SeqCst));
+
+    o.groups[0].summary.store(0, SeqCst);
+    o.pages[0].summary.store(0, SeqCst);
+    o.pages[PAGE_SLOTS + 1].summary.store(0, SeqCst);
+    assert!(snapshot_dirty(&sizing).is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "has no dirty page; register must allocate it")]
+fn mark_missing_overflow_page_triggers_debug_assert() {
+    let sizing = Sizing::new();
+    sizing.mark_dirty(u32::try_from(PAGE_SLOTS).expect("page size fits u32"));
 }

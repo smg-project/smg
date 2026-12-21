@@ -57,10 +57,17 @@ impl DirtyPage {
 }
 
 #[derive(Debug)]
+struct Overflow {
+    root: Arc<DirtyPage>,
+    groups: Box<[Arc<DirtyPage>]>,
+    pages: Box<[Arc<DirtyPage>]>,
+}
+
+#[derive(Debug)]
 struct Dirty {
     inline: DirtyPage,
     overflowed: AtomicBool,
-    overflow: ArcSwapOption<Box<[Arc<DirtyPage>]>>,
+    overflow: ArcSwapOption<Overflow>,
 }
 
 impl Dirty {
@@ -76,18 +83,28 @@ impl Dirty {
         if idx < PAGE_SLOTS || slot == NO_SLOT {
             return;
         }
-        let need = idx / PAGE_SLOTS;
+        let need_pages = idx / PAGE_SLOTS;
         let cur = self.overflow.load();
-        if cur.as_deref().is_some_and(|pages| pages.len() >= need) {
+        if cur.as_deref().is_some_and(|o| o.pages.len() >= need_pages) {
             return;
         }
-        let mut pages = Vec::with_capacity(need);
+        let need_groups = need_pages.div_ceil(PAGE_SLOTS);
+        let root = cur
+            .as_deref()
+            .map_or_else(|| Arc::new(DirtyPage::new()), |o| Arc::clone(&o.root));
+        let mut groups = Vec::with_capacity(need_groups);
+        let mut pages = Vec::with_capacity(need_pages);
         if let Some(existing) = cur.as_deref() {
-            pages.extend(existing.iter().cloned());
+            groups.extend(existing.groups.iter().cloned());
+            pages.extend(existing.pages.iter().cloned());
         }
-        pages.resize_with(need, || Arc::new(DirtyPage::new()));
-        self.overflow
-            .store(Some(Arc::new(pages.into_boxed_slice())));
+        groups.resize_with(need_groups, || Arc::new(DirtyPage::new()));
+        pages.resize_with(need_pages, || Arc::new(DirtyPage::new()));
+        self.overflow.store(Some(Arc::new(Overflow {
+            root,
+            groups: groups.into_boxed_slice(),
+            pages: pages.into_boxed_slice(),
+        })));
     }
     #[inline(always)]
     fn mark(&self, slot: u32) {
@@ -105,10 +122,20 @@ impl Dirty {
         }
         let idx = slot as usize;
         let page_idx = (idx / PAGE_SLOTS) - 1;
+        let group_idx = page_idx / PAGE_SLOTS;
         let overflow = self.overflow.load();
-        if let Some(page) = overflow.as_deref().and_then(|pages| pages.get(page_idx)) {
-            // Publish page bits before overflowed; drain swaps overflowed before visiting pages.
+        let page = overflow
+            .as_deref()
+            .and_then(|o| Some((o, o.pages.get(page_idx)?, o.groups.get(group_idx)?)));
+        debug_assert!(
+            page.is_some(),
+            "slot {slot} has no dirty page; register must allocate it"
+        );
+        if let Some((o, page, group)) = page {
+            // Publish page -> group -> root -> overflowed; drain swaps in reverse order.
             page.mark(idx % PAGE_SLOTS);
+            group.mark(page_idx % PAGE_SLOTS);
+            o.root.mark(group_idx);
             if !self.overflowed.load(SeqCst) {
                 self.overflowed.store(true, SeqCst);
             }
@@ -121,7 +148,7 @@ impl Dirty {
         } else if slot != NO_SLOT {
             let page_idx = (idx / PAGE_SLOTS) - 1;
             let overflow = self.overflow.load();
-            if let Some(page) = overflow.as_deref().and_then(|pages| pages.get(page_idx)) {
+            if let Some(page) = overflow.as_deref().and_then(|o| o.pages.get(page_idx)) {
                 page.clear(idx % PAGE_SLOTS);
             }
         }
@@ -130,10 +157,16 @@ impl Dirty {
         self.inline.drain(0, &mut visit);
         if self.overflowed.load(SeqCst) && self.overflowed.swap(false, SeqCst) {
             let overflow = self.overflow.load();
-            if let Some(pages) = overflow.as_deref() {
-                for (i, page) in pages.iter().enumerate() {
-                    page.drain((i + 1) * PAGE_SLOTS, &mut visit);
-                }
+            if let Some(o) = overflow.as_deref() {
+                o.root.drain(0, &mut |group_idx| {
+                    if let Some(group) = o.groups.get(group_idx) {
+                        group.drain(group_idx * PAGE_SLOTS, &mut |page_idx| {
+                            if let Some(page) = o.pages.get(page_idx) {
+                                page.drain((page_idx + 1) * PAGE_SLOTS, &mut visit);
+                            }
+                        });
+                    }
+                });
             }
         }
     }

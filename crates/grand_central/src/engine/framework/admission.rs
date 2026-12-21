@@ -1812,7 +1812,12 @@ impl Held {
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
+                let panicked = load.load_panicked.load(SeqCst);
                 cleared |= since.rejudged();
+                if !panicked && load.load_panicked.load(SeqCst) {
+                    // Rejudge once so earlier finite rules see the latched panic before clearing.
+                    cleared |= since.rejudged();
+                }
             }
             if let Some(sizing) = load_limits.sizing(pool) {
                 sizing.refresh_slot(since.sizing_slot, load);
