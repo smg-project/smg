@@ -23,7 +23,7 @@ use tracing::{debug, error, info};
 use super::{
     port::KvEventSink,
     roster::EngineRoster,
-    slots::{Member, Slots},
+    slots::{JoinGens, Member, Slots},
     subscription::{Backoff, KvEventFeed, PushedLoadSink, Rounds, SubscriptionKind},
 };
 use crate::{
@@ -153,6 +153,9 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// tasks hold a `Weak` reference so dropping the collector drops the map
     /// and closes their shutdown channels even if `Drop::try_lock` contends.
     worker_handles: Arc<Mutex<Slots<Slot>>>,
+    /// Shared with [`Slots::join_gens`] so `arm_retire` can snapshot a handle's generation before
+    /// awaiting `worker_handles`; mutated only under `worker_handles`.
+    join_gens: Arc<parking_lot::Mutex<JoinGens>>,
     /// Where the load records on the event streams go (`KvEventBatch.load`):
     /// the load monitor, which treats them as polls. Weak: the two are
     /// peers in their host, neither owns the other.
@@ -272,10 +275,6 @@ enum Settled {
     Leaving(watch::Receiver<()>),
 }
 
-fn join_gen(worker: &Arc<dyn Worker>) -> u64 {
-    worker.runtime_state().map_or(0, |rt| rt.stream_join_gen())
-}
-
 fn retire_if_unjoined(
     handles: &Slots<Slot>,
     registry: &OnceLock<Weak<dyn WorkerLookup>>,
@@ -291,7 +290,7 @@ fn retire_if_unjoined(
         let joined = handles
             .key_of(worker.url())
             .is_some_and(|key| handles.holds(key, worker));
-        if held && !joined && expected_gen.is_none_or(|g| join_gen(worker) == g) {
+        if held && !joined && expected_gen.is_none_or(|g| handles.join_gen(worker) == g) {
             liveness::retire_engine_stall(worker, "load stream not started");
         }
     }
@@ -323,9 +322,12 @@ impl<H: KvEventHost> KvEventCollector<H> {
             .ok()
             .map(OnceLock::from)
             .unwrap_or_default();
+        let slots = Slots::default();
+        let join_gens = Arc::clone(&slots.join_gens);
         Self {
             host,
-            worker_handles: Arc::new(Mutex::new(Slots::default())),
+            worker_handles: Arc::new(Mutex::new(slots)),
+            join_gens,
             load_sink: Arc::new(OnceLock::new()),
             worker_registry: Arc::new(OnceLock::new()),
             stopped: Arc::default(),
@@ -350,7 +352,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             collector: self,
             runtime: runtime.or_else(|| self.runtime.get().cloned()),
             worker,
-            join_gen: worker.map(join_gen),
+            join_gen: worker.map(|w| self.join_gens.lock().get(w)),
         }
     }
 
@@ -570,9 +572,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
             // The member that the registry has replaced leaves as at its
             // removal, and the object given joins on a later turn.
             if let Some(old) = filed.as_ref().filter(|_| !again) {
-                retire_on_drop.join_gen = Some(join_gen(worker));
                 retired = None;
                 let left = handles.leave(old, &url).map(|m| (url.as_str(), m));
+                retire_on_drop.join_gen = Some(handles.join_gen(worker));
                 let left = Self::settle(&mut handles, &self.start(), old, left);
                 if desired_kind.is_none() {
                     let s = self.start();
@@ -5856,6 +5858,146 @@ mod tests {
             .await
             .retire_cancels
             .is_empty());
+        collector.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn superseded_workers_late_join_does_not_block_replacements_cancelled_stall_retirement() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Instant,
+        };
+
+        use crate::{
+            common_proto::EngineLoad, load::monitor::WorkerMonitor, runtime::StallReason,
+            test_support::LoadReaders, worker::WorkerStatus,
+        };
+
+        let (_, host) = NotifyHost::pair();
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let build_worker = || -> Arc<dyn Worker> {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("grpc://127.0.0.1:62")
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .dp_config(0, 2)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            w
+        };
+
+        let worker_a = build_worker();
+        registry
+            .register(Arc::clone(&worker_a))
+            .expect("register A");
+        let opened = host.opened.notified();
+        collector
+            .reconcile_worker(&worker_a, |_| Some(SubscriptionKind::Events))
+            .await;
+        opened.await;
+
+        let stalled_load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            engine_silence_ms: Some(120_000),
+            engine_reports_steps: Some(true),
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker_a, 0, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt_a = worker_a.runtime_state().expect("runtime A");
+        assert!(rt_a.engine_stalled());
+        assert_eq!(worker_a.stall_reason(), Some(StallReason::Wedged));
+
+        let (passed_tx, passed_rx) = oneshot::channel();
+        let (proceed_tx, proceed_rx) = sync_mpsc::channel();
+        let collector_a = Arc::clone(&collector);
+        let a_handle = Arc::clone(&worker_a);
+        let mut passed_tx = Some(passed_tx);
+        let mut turn = 0usize;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: pause superseded worker under slot lock on rejoining turn"
+        )]
+        let task_a = tokio::spawn(async move {
+            collector_a
+                .reconcile_worker(&a_handle, move |_| {
+                    turn += 1;
+                    if turn == 2 {
+                        if let Some(tx) = passed_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        let _ = proceed_rx.recv();
+                    }
+                    Some(SubscriptionKind::Loads)
+                })
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), passed_rx)
+            .await
+            .expect("A reached rejoining turn")
+            .expect("A signalled");
+
+        let worker_b = build_worker();
+        registry.register_or_replace(Arc::clone(&worker_b));
+        let rt_b = worker_b.runtime_state().expect("runtime B");
+        assert!(
+            Arc::ptr_eq(&rt_a, &rt_b),
+            "same-backend replace shares runtime"
+        );
+        assert!(rt_b.engine_stalled());
+        assert_eq!(worker_b.stall_reason(), Some(StallReason::Wedged));
+
+        let mut deferred = collector.deferred_retires.subscribe();
+        let mut b_reconcile =
+            Box::pin(collector.reconcile_worker(&worker_b, |_| Some(SubscriptionKind::Loads)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            b_reconcile.as_mut().poll(&mut cx).is_pending(),
+            "B must block waiting on the slot lock held by A"
+        );
+        drop(b_reconcile);
+
+        let _ = proceed_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), task_a)
+            .await
+            .expect("A reconcile finished")
+            .expect("A task joined");
+        tokio::time::timeout(Duration::from_secs(5), deferred.changed())
+            .await
+            .expect("B deferred retire finished")
+            .expect("deferred retire channel open");
+
+        let loads_key =
+            KvEventCollector::<NotifyHost>::slot_key(&worker_b, SubscriptionKind::Loads);
+        assert_eq!(collector.slot_ids(&loads_key).await, (None, None));
+        assert_eq!(collector.slot_ids(worker_b.url()).await, (None, None));
+        assert!(
+            !rt_b.engine_stalled(),
+            "superseded A's late join must not prevent B's cancelled guard from clearing engine_stalled"
+        );
+        assert_eq!(
+            worker_b.stall_reason(),
+            None,
+            "superseded A's late join must not leave replacement B Wedged without a stream"
+        );
         collector.stop().await;
     }
 }

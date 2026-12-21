@@ -52,6 +52,33 @@ impl<T> EngineSlot<T> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct JoinGens {
+    gens: HashMap<usize, (Weak<dyn Worker>, u64)>,
+    prune_at: usize,
+}
+
+impl JoinGens {
+    pub(super) fn get(&self, worker: &Arc<dyn Worker>) -> u64 {
+        self.gens
+            .get(&Arc::as_ptr(worker).addr())
+            .map_or(0, |(_, g)| *g)
+    }
+
+    fn bump(&mut self, worker: &Arc<dyn Worker>) {
+        let addr = Arc::as_ptr(worker).addr();
+        if let Some((_, g)) = self.gens.get_mut(&addr) {
+            *g += 1;
+            return;
+        }
+        if self.gens.len() >= self.prune_at {
+            self.gens.retain(|_, (w, _)| w.strong_count() > 0);
+            self.prune_at = self.gens.len().saturating_mul(2).max(64);
+        }
+        self.gens.insert(addr, (Arc::downgrade(worker), 1));
+    }
+}
+
 /// The slots by key. A slot stands while it has a member or a task; `get`,
 /// `get_mut`, `insert`, `remove` and `values` read and write the tasks as a
 /// map of them would.
@@ -61,6 +88,10 @@ pub(super) struct Slots<T> {
     keys: HashMap<String, String>,
     pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
     pub(super) retire_cancels: HashMap<String, (Arc<AtomicBool>, Option<String>)>,
+    /// Mutated only by `Slots::join`, `Slots::leave`, and `Slots::drain` under the collector's
+    /// slot lock and compared by `retire_if_unjoined` under that lock; the inner mutex lets
+    /// `arm_retire` snapshot a handle's generation before awaiting the slot lock.
+    pub(super) join_gens: Arc<parking_lot::Mutex<JoinGens>>,
 }
 
 impl<T> Default for Slots<T> {
@@ -70,6 +101,7 @@ impl<T> Default for Slots<T> {
             keys: HashMap::new(),
             leaving: HashMap::new(),
             retire_cancels: HashMap::new(),
+            join_gens: Arc::default(),
         }
     }
 }
@@ -101,10 +133,15 @@ impl<T> Slots<T> {
     pub(super) fn drain(&mut self) -> Vec<(String, T)> {
         self.keys.clear();
         self.retire_cancels.clear();
+        *self.join_gens.lock() = JoinGens::default();
         self.engines
             .drain()
             .filter_map(|(key, slot)| Some((key, slot.task?)))
             .collect()
+    }
+
+    pub(super) fn join_gen(&self, worker: &Arc<dyn Worker>) -> u64 {
+        self.join_gens.lock().get(worker)
     }
 
     /// `worker` asks for a `kind` stream of the slot under `key`, in place of
@@ -131,9 +168,7 @@ impl<T> Slots<T> {
         if let Some((cancel, _)) = self.retire_cancels.remove(worker.url()) {
             cancel.store(true, Ordering::Relaxed);
         }
-        if let Some(rt) = worker.runtime_state() {
-            rt.note_stream_join();
-        }
+        self.join_gens.lock().bump(worker);
         self.keys.insert(worker.url().to_string(), key.to_string());
         let slot = self.engines.entry(key.to_string()).or_default();
         slot.members.insert(worker.url().to_string(), member);
@@ -147,6 +182,9 @@ impl<T> Slots<T> {
         let left = self.engines.get_mut(key)?.members.remove(worker_url)?;
         self.keys.remove(worker_url);
         self.prune(key);
+        if let Some(worker) = left.worker.upgrade() {
+            self.join_gens.lock().bump(&worker);
+        }
         Some(left)
     }
 
@@ -448,23 +486,40 @@ mod tests {
             (Arc::clone(&token1), Some(ENGINE.to_string())),
         );
 
-        let gen0_before = rank0.runtime_state().expect("rt0").stream_join_gen();
-        let gen1_before = rank1.runtime_state().expect("rt1").stream_join_gen();
+        let rank0_b = rank_worker(0);
+        assert!(rank0_b.inherit_shared_state_from(&*rank0));
+        assert!(Arc::ptr_eq(
+            &rank0.runtime_state().expect("rt0"),
+            &rank0_b.runtime_state().expect("rt0_b")
+        ));
+
+        let gen0_before = slots.join_gen(&rank0);
+        let gen0_b_before = slots.join_gen(&rank0_b);
+        let gen1_before = slots.join_gen(&rank1);
         slots.join(ENGINE, &rank0, "m".to_string(), Loads);
-        assert_eq!(
-            rank0.runtime_state().expect("rt0").stream_join_gen(),
-            gen0_before + 1
-        );
-        assert_eq!(
-            rank1.runtime_state().expect("rt1").stream_join_gen(),
-            gen1_before
-        );
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 1);
+        assert_eq!(slots.join_gen(&rank0_b), gen0_b_before);
+        assert_eq!(slots.join_gen(&rank1), gen1_before);
         assert!(token0.load(Ordering::Relaxed));
         assert!(!token1.load(Ordering::Relaxed));
         assert!(!slots.retire_cancels.contains_key(rank0.url()));
         assert!(slots.retire_cancels.contains_key(rank1.url()));
 
+        slots.leave(ENGINE, rank0.url());
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
+        assert_eq!(slots.join_gen(&rank0_b), gen0_b_before);
+
+        for _ in 0..63 {
+            let ephemeral = rank_worker(2);
+            slots.join(ENGINE, &ephemeral, "m".to_string(), Loads);
+        }
+        slots.join(ENGINE, &rank1, "m".to_string(), Loads);
+        assert_eq!(slots.join_gens.lock().gens.len(), 2);
+        assert_eq!(slots.join_gen(&rank0), gen0_before + 2);
+        assert_eq!(slots.join_gen(&rank1), gen1_before + 1);
+
         slots.drain();
         assert!(slots.retire_cancels.is_empty());
+        assert!(slots.join_gens.lock().gens.is_empty());
     }
 }
