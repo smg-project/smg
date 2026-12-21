@@ -1340,6 +1340,15 @@ fn chat_cross_parameter_rules_ordering_tool_choice_and_profiles() {
         (err.code.to_string(), field)
     };
 
+    for (key, value) in [("regex", "[a-z]+"), ("ebnf", "root ::= \"a\"")] {
+        let mut body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        body[key] = json!(value);
+        assert!(parse_validate(body).is_ok(), "a lone {key} is accepted");
+    }
+
     assert_eq!(
         code_of(json!({
             "model": "m",
