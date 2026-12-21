@@ -183,7 +183,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     }
     let now = dated.unwrap_or_else(Instant::now);
     let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
-    let unsent = Some((&mut call.unsent, RULE.then(pair_turns)));
+    let unsent = Some((&mut call.unsent, RULE.then(pair_turns).flatten()));
     // A pair's pick is leased wherever a count of sends takes a dispatch:
     // its placement owes no send of its own.
     let no_send = |_| Encoders::default();
@@ -796,10 +796,8 @@ pub(super) fn again<'a>(
         }
         _ => *lent,
     };
-    let _lent = Lent::turn(
-        kept_of(lost, lists).filter(|_| unjudged.is_none()),
-        &call.missed,
-    );
+    let kept = kept_of(lost, lists).filter(|_| unjudged.is_none());
+    let _lent = Lent::turn(kept, &call.missed);
     // The next ask's answer is returned as it is made: a placement is not moved once more.
     let Some(told) = unjudged else {
         return call.again(|call| next(&lent, call));

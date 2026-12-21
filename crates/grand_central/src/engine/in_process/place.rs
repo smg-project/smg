@@ -476,7 +476,7 @@ pub(super) fn walk_naming_side<'a>(
     let Some((index, (worker, decode))) = held else {
         let turns = unsent
             .as_ref()
-            .map(|&(_, turns)| turns.unwrap_or_else(super::pair::pair_turns));
+            .and_then(|&(_, turns)| turns.or_else(super::pair::pair_turns));
         give_up(engine.object, decided, later, now);
         // A target that lost its decode alone had a prefill that could be sent to.
         let mut decode_alone = false;

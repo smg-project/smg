@@ -139,7 +139,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         *later,
         now,
         missed,
-        Some((&mut None, RULE.then(pair_turns))),
+        Some((&mut None, RULE.then(pair_turns).flatten())),
         no_send,
         states,
         |target| {

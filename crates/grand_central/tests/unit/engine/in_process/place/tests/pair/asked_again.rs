@@ -1592,25 +1592,23 @@ fn a_synchronous_ticket_wake_during_a_pair_decision_keeps_the_prefill_turn() {
     drop((wait, second, third));
 
     let engine = make_engine(8, 2);
-    let lists = Lists::of(3, 2);
+    let lists = Lists::of(3, 5);
     let classes = lists.every();
-    let held_req = |ticket| PlaceRequest {
+    let held_req = || PlaceRequest {
         priority: -100,
-        ticket,
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
     };
-    let mut filled = [Vec::new(), Vec::new()];
-    let mut last_prefill = 0;
-    for _ in 0..4 {
-        let p = engine.place(&held_req(None)).expect("fill decode");
-        let (pf, dc) = lists.places(&p);
-        last_prefill = pf;
-        filled[dc].push(p);
+    let mut filled: [Vec<_>; 5] = std::array::from_fn(|_| Vec::new());
+    let mut last = (0, 0);
+    for _ in 0..10 {
+        let p = engine.place(&held_req()).expect("fill decode");
+        last = lists.places(&p);
+        filled[last.1].push(p);
     }
-    let Err(Unplaced::Held(t1)) = engine.place(&held_req(None)) else {
+    let Err(Unplaced::Held(t1)) = engine.place(&held_req()) else {
         panic!("t1 must wait");
     };
-    let Err(Unplaced::Held(t2)) = engine.place(&held_req(None)) else {
+    let Err(Unplaced::Held(t2)) = engine.place(&held_req()) else {
         panic!("t2 must wait");
     };
     let on_wake = Arc::new(ShedOnWake {
@@ -1623,20 +1621,160 @@ fn a_synchronous_ticket_wake_during_a_pair_decision_keeps_the_prefill_turn() {
     let mut cx = Context::from_waker(&waker);
     let mut wait_t2 = pin!(engine.turn(t2));
     assert!(wait_t2.as_mut().poll(&mut cx).is_pending());
-    drop(filled[0].pop());
-    drop(filled[0].pop());
+    drop(filled[last.1].pop());
+    drop(filled[last.1].pop());
     assert_eq!(on_wake.wakes.load(Ordering::SeqCst), 0);
-    let rejected = lists.decodes[0].url();
-    let rule = |worker: &dyn Worker| worker.url() != rejected;
+    for (i, decode) in lists.decodes.iter().enumerate() {
+        if i != last.1 {
+            decode.set_status(WorkerStatus::NotReady);
+        }
+    }
+    let stamps = Cell::new(0);
+    let gate = Gate(&|| stamps.set(stamps.get() + 1));
     let turned = PlaceRequest {
         priority: -100,
         ticket: Some(t1),
-        admits: Some(&rule),
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &gate)))
     };
     let p3 = engine.place(&turned).expect("t1 placement");
     assert_eq!(on_wake.wakes.load(Ordering::SeqCst), 1);
-    let taken = [last_prefill, lists.places(&p3).0];
+    assert_eq!(stamps.get(), 6, "first ask and retry ask must both run");
+    assert_eq!(
+        lists.places(&p3).1,
+        last.1,
+        "retry must land on ready decode"
+    );
+    let unheld = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
+    let p4 = engine.place(&unheld).expect("next pair placement");
+    let taken = [last.0, lists.places(&p3).0, lists.places(&p4).0];
     assert!(in_turn(&taken, 3), "wake_one broke prefill turn: {taken:?}");
-    drop((wait_t2, filled, p3));
+    drop((wait_t2, filled, p3, p4));
+}
+
+#[test]
+fn dropping_a_booked_placement_during_thread_teardown_wakes_waiters_without_panicking() {
+    use std::{
+        future::Future,
+        panic::{catch_unwind, AssertUnwindSafe},
+        pin::pin,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Wake, Waker},
+        thread,
+    };
+
+    use parking_lot::Mutex;
+
+    struct CountWake(AtomicUsize);
+
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    type TeardownOutcome = (bool, Result<(), String>);
+
+    struct DropAtEnd {
+        placement: Option<Placement<'static>>,
+        result: Arc<Mutex<Option<TeardownOutcome>>>,
+    }
+
+    impl Drop for DropAtEnd {
+        fn drop(&mut self) {
+            let buffers_gone = BUFFERS.try_with(|_| ()).is_err();
+            let placement = self.placement.take();
+            let dropped = catch_unwind(AssertUnwindSafe(|| drop(placement))).map_err(|panic| {
+                panic
+                    .downcast_ref::<&str>()
+                    .map(|msg| (*msg).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic".to_owned())
+            });
+            *self.result.lock() = Some((buffers_gone, dropped));
+        }
+    }
+
+    thread_local! {
+        static HELD_AHEAD: RefCell<Option<DropAtEnd>> = const { RefCell::new(None) };
+    }
+
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::WithPrefill;
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    }))
+    .expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid document");
+    let engine = hosted(InProcess::new(applied));
+    let lists: &'static Lists = Box::leak(Box::new(Lists::of(1, 1)));
+    let classes: &'static PartnerClasses = Box::leak(Box::new(lists.every()));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    let _rt = rt.enter();
+
+    let other_doc = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let other = hosted(engine_of(&other_doc));
+    let held_req = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(classes, &Open)))
+    };
+    let placement = engine.place(&held_req).expect("fill prefill");
+    let Err(Unplaced::Held(ticket)) = engine.place(&held_req) else {
+        panic!("second request must wait");
+    };
+    let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut wait = pin!(engine.turn(ticket));
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+
+    let result = Arc::new(Mutex::new(None));
+    let result_slot = Arc::clone(&result);
+    let worker = thread::spawn(move || {
+        HELD_AHEAD.with_borrow_mut(|slot| {
+            *slot = Some(DropAtEnd {
+                placement: None,
+                result: result_slot,
+            });
+        });
+        let warm = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(classes, &Open)));
+        drop(
+            other
+                .place(&warm)
+                .expect("initialize BUFFERS after HELD_AHEAD"),
+        );
+        HELD_AHEAD.with_borrow_mut(|slot| {
+            slot.as_mut().expect("slot").placement = Some(placement);
+        });
+    });
+    worker.join().expect("worker thread exits cleanly");
+
+    let (buffers_gone, dropped) = result.lock().take().expect("teardown ran");
+    assert!(buffers_gone, "BUFFERS must be destroyed before HELD_AHEAD");
+    assert_eq!(dropped, Ok(()), "teardown drop must not panic");
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        1,
+        "teardown drop must wake waiter"
+    );
 }

@@ -1161,23 +1161,25 @@ pub(super) fn shed_over() -> Option<ShedOver> {
     })
 }
 
-pub(super) fn pair_turns() -> PairTurns {
-    BUFFERS.with(|buffers| match buffers.try_borrow() {
+pub(super) fn pair_turns() -> Option<PairTurns> {
+    Result::ok(BUFFERS.try_with(|buffers| match buffers.try_borrow() {
         Ok(buffers) => buffers.scratch.pair_turns(),
         Err(_) => SAID_APART_TURN.get(),
-    })
+    }))
 }
 
 fn restore_pair_turns(turns: PairTurns) {
-    BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
+    let _ = BUFFERS.try_with(|buffers| match buffers.try_borrow_mut() {
         Ok(mut buffers) => buffers.scratch.set_pair_turns(turns),
         Err(_) => SAID_APART_TURN.set(turns),
     });
 }
 
+/// A host callback or a synchronous `Waker` in `run` can place another request on this thread,
+/// and that decision resets the turns the placing call reads once `run` returns.
 #[inline(always)]
 pub(super) fn keeping_turns<T>(engine: &Engine, run: impl FnOnce() -> T) -> T {
-    let saved = engine.some_take_turns().then(pair_turns);
+    let saved = engine.some_take_turns().then(pair_turns).flatten();
     let out = run();
     if let Some(saved) = saved {
         restore_pair_turns(saved);
