@@ -163,6 +163,8 @@ class Layout(unittest.TestCase):
                 moved.append(line)
         unread = sorted({cell["name"] for cell, _, _ in cells} - set(steady))
         print(f"\n{len(steady)} of {len(cells)} cells are steady and read; the others: {unread}")
+        if moved:
+            print(f"moved under plants {PLANTS}:\n" + "\n".join(moved))
         # A run that reads few cells shows nothing.
         self.assertGreaterEqual(2 * len(steady), len(cells))
         if moved:
