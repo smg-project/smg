@@ -37,7 +37,7 @@ use crate::{
             single::tests::lending,
             tickets::{
                 tests::{at_the_left_cleanup_unbook, at_the_seek_deferred},
-                Rooms,
+                Rooms, Waited,
             },
         },
         records::worker_id,
@@ -8051,7 +8051,10 @@ async fn unobservable_recheck_runs_without_holding_ticket_file_lock() {
         };
         drop(g);
         let (calls, saw_locked) = run_watched(&|| {
-            assert!(engine.tickets.waited(t.id, &*doc, Instant::now()).is_some());
+            assert!(matches!(
+                engine.tickets.waited(t.id, &*doc, Instant::now()),
+                Waited::Hint(_)
+            ));
         });
         assert!(calls >= 1, "waited must refresh unobservable room");
         assert!(
@@ -8482,7 +8485,7 @@ async fn sweep_across_reload_during_unlocked_refresh_does_not_leak_new_room_book
             framework::admission::Part,
             in_process::tickets::{Admitted, Asked},
         },
-        tracking::lease::DISPATCH_TTL,
+        tracking::lease::{LeaseId, DISPATCH_TTL},
     };
 
     let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
@@ -8529,7 +8532,7 @@ async fn sweep_across_reload_during_unlocked_refresh_does_not_leak_new_room_book
             tenant: 0,
             ticket: None,
             wait_left: None,
-            minted_under: 0,
+            minted_under: LeaseId::OWN,
             holds: true,
             gateway: GatewayId::LOCAL,
             held_tokens: 0,
@@ -8541,6 +8544,10 @@ async fn sweep_across_reload_during_unlocked_refresh_does_not_leak_new_room_book
     else {
         panic!("live ticket must hold");
     };
+    assert!(
+        live_id > t1.id && live_id > t2.id,
+        "live ticket must queue behind both expired tickets"
+    );
     let t_live = Ticket {
         id: live_id,
         max_wait_micros: live_wait,
@@ -8915,4 +8922,118 @@ async fn let_go_across_reload_during_unlocked_refresh_does_not_leak_new_room_boo
         "gen-2 room must not have a leaked booking after old-spec let_go finishes"
     );
     drop(place(None).expect("fresh request must place without hitting leaked booking"));
+}
+
+#[tokio::test]
+async fn sweep_unwind_in_refresh_releases_remaining_detached_booked_turns() {
+    use crate::tracking::lease::DISPATCH_TTL;
+
+    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let spec = random_spec(1, limits, 4);
+    let engine = counting_hosted(&spec);
+    let raw = pool(2);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs room"));
+    let g0 = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1 = Placed::from(Arc::clone(&w1)).guard(None);
+    let Err(Unplaced::Held(_t1)) = place(None) else {
+        panic!("t1 must hold");
+    };
+    let Err(Unplaced::Held(_t2)) = place(None) else {
+        panic!("t2 must hold");
+    };
+    drop((g0, g1));
+
+    let doc = engine.in_force();
+    engine.tickets.reported(&*doc, Instant::now());
+    assert_eq!(stood(engine).1, 2, "both tickets must hold booked turns");
+
+    let far = Instant::now() + DISPATCH_TTL + Duration::from_secs(1);
+    at_the_unobservable_recheck(|_| panic!("refresh panic during sweep"));
+    let err = catch_unwind(AssertUnwindSafe(|| engine.tickets.sweep(&*doc, far)))
+        .expect_err("sweep must resume the refresh panic");
+    assert_eq!(
+        err.downcast_ref::<&str>().copied(),
+        Some("refresh panic during sweep")
+    );
+
+    engine.tickets.sweep(&*doc, far + Duration::from_secs(1));
+    assert_eq!(
+        stood(engine).1,
+        0,
+        "remaining detached booked turn must be released after sweep refresh panic"
+    );
+    let p1 = placed_guard(place(None).expect("first slot must be usable after sweep panic"));
+    let p2 = placed_guard(place(None).expect("second slot must be usable after sweep panic"));
+    drop((p1, p2));
+}
+
+#[tokio::test]
+async fn let_go_unwind_in_refresh_releases_remaining_detached_booked_turns() {
+    let limits = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.in_flight" }] }] });
+    let spec = random_spec(1, limits, 4);
+    let engine = counting_hosted(&spec);
+    let raw = pool(2);
+    let w0 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let w1 = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let members = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let place = |ticket: Option<Ticket>| {
+        engine.place(&request(
+            -100,
+            0,
+            ticket,
+            WorkerLists::Single(members.lent()),
+        ))
+    };
+
+    drop(place(None).expect("staffs room"));
+    let g0 = Placed::from(Arc::clone(&w0)).guard(None);
+    let g1 = Placed::from(Arc::clone(&w1)).guard(None);
+    let Err(Unplaced::Held(_t1)) = place(None) else {
+        panic!("t1 must hold");
+    };
+    let Err(Unplaced::Held(_t2)) = place(None) else {
+        panic!("t2 must hold");
+    };
+    drop((g0, g1));
+
+    let doc = engine.in_force();
+    engine.tickets.reported(&*doc, Instant::now());
+    assert_eq!(stood(engine).1, 2, "both tickets must hold booked turns");
+
+    at_the_unobservable_recheck(|_| {
+        at_the_unobservable_recheck(|_| panic!("second refresh panic during let_go"));
+        panic!("first refresh panic during let_go");
+    });
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        engine
+            .tickets
+            .let_go(GatewayId::LOCAL, &*doc, Instant::now())
+    }))
+    .expect_err("let_go must resume the first refresh panic");
+    assert_eq!(
+        err.downcast_ref::<&str>().copied(),
+        Some("first refresh panic during let_go")
+    );
+    assert_eq!(
+        stood(engine).1,
+        0,
+        "all detached booked turns must be released even when every refresh panics"
+    );
+
+    engine.tickets.reported(&*doc, Instant::now());
+    let p1 = placed_guard(place(None).expect("first slot must be usable after let_go panic"));
+    let p2 = placed_guard(place(None).expect("second slot must be usable after let_go panic"));
+    drop((p1, p2));
 }
