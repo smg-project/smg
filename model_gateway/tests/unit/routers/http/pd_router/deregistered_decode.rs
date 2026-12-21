@@ -1,5 +1,6 @@
 use std::{
-    future::Future,
+    future::{poll_fn, Future},
+    pin::pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -8,6 +9,7 @@ use std::{
 };
 
 use axum::http::StatusCode;
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusRecorder};
 use openai_protocol::worker::{HealthCheckConfig, WorkerStatus};
 use serde_json::json;
 use smg_worker::{
@@ -32,6 +34,7 @@ use crate::{
         error::extract_error_code_from_response,
         grpc::{backend_client::BasicWorkerBuilder, utils::error_reason_for_response},
     },
+    server::http_client_builder,
     tenant::TenantKey,
 };
 
@@ -109,6 +112,25 @@ async fn chat_with_content(router: &PDRouter, content: String) -> Response {
     router
         .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
         .await
+}
+
+async fn counted_under<T>(recorder: &PrometheusRecorder, served: impl Future<Output = T>) -> T {
+    let mut served = pin!(served);
+    poll_fn(|context| {
+        let poll = || Future::poll(served.as_mut(), context);
+        metrics::with_local_recorder(recorder, poll)
+    })
+    .await
+}
+
+fn worker_error_metric<'a>(rendered: &'a str, error_type: &str) -> Option<&'a str> {
+    let expected_error = format!("error_type=\"{error_type}\"");
+    rendered.lines().find(|line| {
+        line.starts_with("smg_worker_errors_total{")
+            && line.contains("worker_type=\"decode\"")
+            && line.contains("connection_mode=\"http\"")
+            && line.contains(&expected_error)
+    })
 }
 
 #[tokio::test]
@@ -601,10 +623,12 @@ async fn uncloneable_body_transport_error_on_replaced_decode_preserves_502_witho
         }
     });
 
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
     let large_prompt = "a".repeat(1024 * 1024);
     let response = tokio::time::timeout(
         Duration::from_secs(10),
-        chat_with_content(&router, large_prompt),
+        counted_under(&recorder, chat_with_content(&router, large_prompt)),
     )
     .await
     .expect("request timed out");
@@ -617,10 +641,56 @@ async fn uncloneable_body_transport_error_on_replaced_decode_preserves_502_witho
     );
     assert_eq!(replacement_hits.load(Ordering::SeqCst), 0);
     assert_eq!((prefill.load(), d1.load(), d2.load()), (0, 0, 0));
+    assert!(router.worker_registry.is_current_handle(&d2));
+    assert_eq!(d1.circuit_breaker_state(), CircuitState::Closed);
     assert_eq!(d2.circuit_breaker_state(), CircuitState::Closed);
+    let rendered = handle.render();
+    let worker_errors = worker_error_metric(&rendered, metrics_labels::ERROR_BACKEND)
+        .unwrap_or_else(|| panic!("expected decode 502 worker error metric:\n{rendered}"));
+    assert!(worker_errors.ends_with(" 1"), "{worker_errors}");
     let events = heard.lock().expect("stage heard").clone();
     assert!(
         events.iter().any(|e| e == "completed ConnectFailed 502"),
         "expected decode RequestEnd 502 report: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn side_timed_out_without_ledger_still_records_worker_error_metric() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let worker = vllm_worker(&format!("http://{addr}"), WorkerType::Decode, "v1");
+    let error = http_client_builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(50))
+        .build()
+        .expect("client")
+        .get(format!("http://{addr}/v1/chat/completions"))
+        .send()
+        .await
+        .expect_err("expected request timeout");
+    drop(listener);
+    assert!(is_request_timeout(&error));
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let response = metrics::with_local_recorder(&recorder, || {
+        PDRouter::side_failed_below_http(
+            None,
+            PdSide::Decode,
+            SidePhase::Start,
+            "decode request",
+            worker.as_ref(),
+            &error,
+        )
+    });
+
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+    let rendered = handle.render();
+    let worker_errors = worker_error_metric(&rendered, metrics_labels::ERROR_TIMEOUT)
+        .unwrap_or_else(|| panic!("expected decode 504 worker error metric:\n{rendered}"));
+    assert!(worker_errors.ends_with(" 1"), "{worker_errors}");
 }

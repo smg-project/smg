@@ -1542,8 +1542,13 @@ impl PDRouter {
             cause(e)
         );
         if let Some(ledger) = ledger {
-            Self::record_sequential_side(ledger, worker, role, StatusCode::GATEWAY_TIMEOUT);
+            ledger.record_outcome(worker, StatusCode::GATEWAY_TIMEOUT.as_u16());
         }
+        Metrics::record_worker_error(
+            role,
+            metrics_labels::CONNECTION_HTTP,
+            error_type_from_status(StatusCode::GATEWAY_TIMEOUT),
+        );
         request_timeout_response(format!("{what} timed out: {}", cause(e)))
     }
 
@@ -1565,8 +1570,13 @@ impl PDRouter {
             cause(e)
         );
         if let Some(ledger) = ledger {
-            Self::record_sequential_side(ledger, worker, side.name(), StatusCode::BAD_GATEWAY);
+            ledger.record_outcome(worker, StatusCode::BAD_GATEWAY.as_u16());
         }
+        Metrics::record_worker_error(
+            side.name(),
+            metrics_labels::CONNECTION_HTTP,
+            error_type_from_status(StatusCode::BAD_GATEWAY),
+        );
         side.answer(phase, StatusCode::BAD_GATEWAY, cause(e))
     }
 

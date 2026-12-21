@@ -771,6 +771,7 @@ async fn grpc_sequential_pd_retry_preserves_stated_body_tokens() {
     let request: Arc<CompletionRequest> = Arc::new(
         serde_json::from_value(json!({
             "model": MODEL,
+            // Stub prompt_tokens (2) > mock count for "world" (1) so kept vs lost true-up differs.
             "prompt": "world",
             "max_tokens": 1,
             "stream": false,
