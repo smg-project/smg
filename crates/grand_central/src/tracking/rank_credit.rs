@@ -579,6 +579,8 @@ impl RankCredit {
 
     /// Taken in lane order: the one order of every hold of them.
     fn lock_lanes(&self) -> [MutexGuard<'_, Dispatches>; DISPATCH_LANES] {
+        #[cfg(test)]
+        tests::pause_before_lock_lanes();
         std::array::from_fn(|i| self.lanes[i].dispatches.lock())
     }
 

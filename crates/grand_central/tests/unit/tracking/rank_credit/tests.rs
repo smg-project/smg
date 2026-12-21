@@ -10,6 +10,7 @@ mod ended_requests;
 thread_local! {
     static BETWEEN_OLDEST: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static AFTER_INSERT_UNLOCK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    static BEFORE_LOCK_LANES: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 pub(super) fn pause_between_oldest_updates() {
@@ -24,6 +25,12 @@ pub(super) fn pause_after_insert_unlock() {
     }
 }
 
+pub(super) fn pause_before_lock_lanes() {
+    if let Some(hook) = BEFORE_LOCK_LANES.with(Cell::take) {
+        hook();
+    }
+}
+
 #[cfg(feature = "controller")]
 pub(super) fn on_next_oldest_pause(hook: impl FnOnce() + 'static) {
     BETWEEN_OLDEST.with(|slot| slot.set(Some(Box::new(hook))));
@@ -32,6 +39,11 @@ pub(super) fn on_next_oldest_pause(hook: impl FnOnce() + 'static) {
 #[cfg(feature = "controller")]
 pub(crate) fn on_next_insert_unlock_pause(hook: impl FnOnce() + 'static) {
     AFTER_INSERT_UNLOCK.with(|slot| slot.set(Some(Box::new(hook))));
+}
+
+#[cfg(feature = "controller")]
+pub(super) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
+    BEFORE_LOCK_LANES.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
 /// Pins this thread's lane, so a test owns one lane per thread. A lane

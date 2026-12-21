@@ -264,13 +264,24 @@ fn older_generation_advances_newer_publication_under_recorded_delay() {
 
 #[test]
 fn older_generation_picks_its_delay_under_the_lane_locks() {
-    let row = RankCredit::default();
+    let row = Arc::new(RankCredit::default());
     row.count_behind(6, || 5_000, (1, 0), 5_100);
-    // Gen 2 stamps pub 7 after gen 1's unlocked check and before gen 1 takes the lane locks.
+    // Gen 2 stamps pub 7 at lock_lanes entry, after gen 1's sampled() and before locking lane 0.
+    let hook_row = Arc::clone(&row);
     row.count_behind(
         8,
         || {
-            row.count_behind(7, || 10_000, (2, 5_000), 10_100);
+            assert!(
+                row.lanes[0].dispatches.try_lock().is_some(),
+                "lane locks must not be held while computing through"
+            );
+            on_next_lock_lanes_pause(move || {
+                assert!(
+                    hook_row.lanes[0].dispatches.try_lock().is_some(),
+                    "lane locks must not be held before lock_lanes acquires them"
+                );
+                hook_row.count_behind(7, || 10_000, (2, 5_000), 10_100);
+            });
             20_000
         },
         (1, 0),
