@@ -118,7 +118,7 @@ A request must meet every field in the block.
 |---|---|---|
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
 | `match.prompt_tokens` | A prompt size from `min` to `max`; write one bound or both. | Every size |
-| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A controller takes it on a `single` binding whose `override` is `locked`: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
+| `match.uncached_tokens` | Estimated uncached tokens from `min` to `max`; write one bound or both. A controller accepts it on any plan when `override` is `locked`: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
 | `match.header` | A header's `name`, and the `values` that match. | Every request |
 | `match.tenant` | One tenant id: the gateway's name for a caller, as [By tenant and priority](#by-tenant-and-priority) lists. | Every request |
 | `match.priority` | The request's [band after its tenant's cap](#by-tenant-and-priority), from `min` to `max`. | Every band |
