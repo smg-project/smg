@@ -69,6 +69,7 @@ async fn assert_falls_back_to_loads_only(events_script: Script, running_requests
             &mut backoff,
             |_| {},
             &parking_lot::Mutex::new(()),
+            &AtomicBool::new(false),
         )
         .await;
     });
@@ -181,6 +182,7 @@ async fn loads_only_fallback_routes_non_carrier_rank_load_across_shared_roster()
             &mut backoff,
             |_| {},
             &parking_lot::Mutex::new(()),
+            &AtomicBool::new(false),
         )
         .await;
     });
@@ -246,6 +248,7 @@ async fn transient_internal_and_unavailable_refusals_keep_retrying_events_withou
                 &mut backoff,
                 |_| {},
                 &parking_lot::Mutex::new(()),
+                &AtomicBool::new(false),
             )
             .await;
         });
@@ -307,6 +310,7 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
     backoff.grow();
 
     let avail = parking_lot::Mutex::new(());
+    let connected = AtomicBool::new(false);
     let reopen = {
         let loop_fut = Rounds::subscription_loop(
             Arc::clone(&worker),
@@ -319,6 +323,7 @@ async fn relay_failure_without_load_sink_honors_backoff_despite_contact_wakes() 
             &mut backoff,
             |_| {},
             &avail,
+            &connected,
         );
         tokio::pin!(loop_fut);
 
@@ -362,6 +367,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
     backoff.grow();
 
     let avail = parking_lot::Mutex::new(());
+    let connected = AtomicBool::new(false);
     let reopen = {
         let loop_fut = Rounds::subscription_loop(
             Arc::clone(&worker),
@@ -374,6 +380,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
             &mut backoff,
             |_| {},
             &avail,
+            &connected,
         );
         tokio::pin!(loop_fut);
 
@@ -404,6 +411,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
         load_sink: None,
         wake: wake.as_ref(),
         avail: &parking_lot::Mutex::new(()),
+        connected: &AtomicBool::new(false),
     };
     let started = tokio::time::Instant::now();
     let round = Rounds::subscription_round(&sub, &mut backoff, &mut leaving).await;
@@ -442,6 +450,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             &mut backoff,
             |_| {},
             &parking_lot::Mutex::new(()),
+            &AtomicBool::new(false),
         )
         .await
     );
@@ -457,6 +466,7 @@ async fn repeated_relay_failure_logs_new_reason_at_debug_level() {
             &mut backoff,
             |_| {},
             &parking_lot::Mutex::new(()),
+            &AtomicBool::new(false),
         )
         .await
     );
@@ -537,6 +547,7 @@ async fn loads_only_unimplemented_logs_servicer_reason_and_stops() {
                 &mut backoff,
                 |_| {},
                 &parking_lot::Mutex::new(()),
+                &AtomicBool::new(false),
             ),
         )
         .await
@@ -632,6 +643,7 @@ async fn events_fallback_to_loads_only_unimplemented_logs_both_reasons() {
             &mut backoff,
             |_| {},
             &parking_lot::Mutex::new(()),
+            &AtomicBool::new(false),
         ),
     )
     .await
@@ -736,6 +748,7 @@ async fn disabling_a_load_stream_as_unimplemented_retires_engine_wedge() {
                 &mut backoff,
                 |_| {},
                 &parking_lot::Mutex::new(()),
+                &AtomicBool::new(false),
             ),
         )
         .await

@@ -182,8 +182,13 @@ pub struct KvEventCollector<H: KvEventHost> {
     #[cfg(test)]
     before_roster_count: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    before_lift_turn: LiftGate,
+    #[cfg(test)]
     deferred_retires: Arc<watch::Sender<usize>>,
 }
+
+#[cfg(test)]
+type LiftGate = Arc<parking_lot::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
 
 /// The freed places a listener may fall behind before it is told only that
 /// it lagged: it then asks the host again whatever the places were.
@@ -262,6 +267,9 @@ struct WorkerSubscription {
     unavailable: metrics::Gauge,
     /// Set with `SeqCst` when the task starts its open turn, pairing with `stopped` in `stop`/`Drop`.
     started: Arc<AtomicBool>,
+    /// Live members still in this slot when `stop`/`Drop` drained it as `Active`, authorizing an
+    /// unconnected task's `lift_turn` to retire their inherited stalls with no generation check.
+    drained_members: Arc<OnceLock<Vec<Arc<dyn Worker>>>>,
     /// Set under the slot lock, where a removal's first turn reads it.
     ended: bool,
 }
@@ -278,6 +286,8 @@ struct Start<'a, H: KvEventHost> {
     freed_places: &'a broadcast::Sender<(Arc<str>, Arc<AtomicBool>)>,
     stopped: &'a Arc<AtomicBool>,
     avail_lock: &'a Arc<parking_lot::Mutex<()>>,
+    #[cfg(test)]
+    before_lift_turn: &'a LiftGate,
 }
 
 enum Settled {
@@ -352,6 +362,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             #[cfg(test)]
             before_roster_count: parking_lot::Mutex::new(None),
             #[cfg(test)]
+            before_lift_turn: Arc::default(),
+            #[cfg(test)]
             deferred_retires: Arc::new(watch::channel(0usize).0),
         }
     }
@@ -410,6 +422,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             freed_places: &self.freed_places,
             stopped: &self.stopped,
             avail_lock: &self.avail_lock,
+            #[cfg(test)]
+            before_lift_turn: &self.before_lift_turn,
         }
     }
 
@@ -927,10 +941,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let (slot_key, registry) = (key.to_string(), Arc::clone(start.registry));
         let (freed_places, stopped) = (start.freed_places.clone(), Arc::clone(start.stopped));
         let avail_lock = Arc::clone(start.avail_lock);
+        #[cfg(test)]
+        let before_lift_turn = Arc::clone(start.before_lift_turn);
         let roster = Arc::new(ArcSwap::from_pointee(Self::roster(handles, start, key)));
         let reached = Arc::downgrade(&roster);
         let started = Arc::new(AtomicBool::new(false));
         let task_started = Arc::clone(&started);
+        let drained_members = Arc::new(OnceLock::new());
+        let task_drained = Arc::clone(&drained_members);
 
         #[expect(
             clippy::disallowed_methods,
@@ -948,8 +966,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let (task_slots, key, task_avail) = (&slots, &slot_key, &avail_lock);
             let (task_freed, task_stopped) = (&freed_places, &stopped);
             let mut shutdown_rx = shutdown_rx;
-            let mut opened = false;
-            let (task_roster, opened_flag) = (&roster, &mut opened);
+            let connected = AtomicBool::new(false);
+            let (task_roster, task_connected) = (&roster, &connected);
             let result = std::panic::AssertUnwindSafe(async move {
                 let mut next_ticket = ticket;
                 let mut feed = None;
@@ -960,15 +978,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         let _ = task_freed.send((Arc::clone(&model), Arc::default()));
                     }
                 };
+                // Pairs with `stop`/`Drop`: either `drain` sees `started` and bumps
+                // `JoinGens`, or this task sees `stopped` and exits before opening.
+                task_started.store(true, Ordering::SeqCst);
+                if task_stopped.load(Ordering::SeqCst) {
+                    return;
+                }
                 loop {
-                    if !*opened_flag {
-                        // Pairs with `stop`/`Drop`: either `drain` sees `started` and bumps
-                        // `JoinGens`, or this task sees `stopped` and exits before opening.
-                        task_started.store(true, Ordering::SeqCst);
-                        if task_stopped.load(Ordering::SeqCst) {
-                            return;
-                        }
-                    }
                     // A refused task listens from ahead of its open: a place
                     // that frees behind the host's answer is not missed.
                     let mut refused = None;
@@ -985,7 +1001,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
                             KvEventOpen::Skip => return,
                         }
                     }
-                    *opened_flag = true;
                     let rounds = Rounds::subscription_loop(
                         Arc::clone(&worker),
                         worker_url.clone(),
@@ -997,6 +1012,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         &mut backoff,
                         say_freed,
                         task_avail.as_ref(),
+                        task_connected,
                     );
                     if let Some(mut freed) = refused {
                         let place = Self::open_at_a_freed_place(
@@ -1059,7 +1075,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
             })
             .catch_unwind()
             .await;
-            let unopened = (!opened).then(|| roster.load_full());
             drop(roster);
             let panicked = result.is_err();
             if let Err(payload) = result {
@@ -1079,6 +1094,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 Metrics::record_kv_event_subscription_failure(writer.url(), "panic");
             }
             if let Some(slots) = slots.upgrade() {
+                #[cfg(test)]
+                {
+                    let gate = before_lift_turn.lock().take();
+                    if let Some((entered, release)) = gate {
+                        let _ = entered.send(());
+                        let _ = release.await;
+                    }
+                }
                 let start = Start {
                     slots: &slots,
                     host: &host,
@@ -1087,8 +1110,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     freed_places: &freed_places,
                     stopped: &stopped,
                     avail_lock: &avail_lock,
+                    #[cfg(test)]
+                    before_lift_turn: &before_lift_turn,
                 };
-                Self::lift_turn(&start, key, id, panicked, unopened).await;
+                let drained = (!connected.load(Ordering::Relaxed)).then_some(&*task_drained);
+                Self::lift_turn(&start, key, id, panicked, drained).await;
             }
             // The task's last write is made: the worker may go.
             drop(writer);
@@ -1111,6 +1137,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 join_error,
                 unavailable,
                 started,
+                drained_members,
                 ended: false,
             }),
         );
@@ -1179,7 +1206,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         key: &str,
         id: u64,
         panicked: bool,
-        unopened: Option<Arc<EngineRoster>>,
+        drained_unconnected: Option<&OnceLock<Vec<Arc<dyn Worker>>>>,
     ) {
         let mut handles = start.slots.lock().await;
         match handles.get_mut(key) {
@@ -1194,8 +1221,13 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 Self::lift_reservation(&mut handles, start, key, id);
             }
             _ => {
-                if let Some(roster) = unopened.filter(|_| start.stopped.load(Ordering::Relaxed)) {
-                    retire_if_unjoined(&handles, start.registry, roster.all(), None);
+                // Never connected, and drained as `Active` by `stop`/`Drop`: no later stream
+                // reaches these members, so their stalls are inherited and need no gen check.
+                if let Some(members) = drained_unconnected
+                    .filter(|_| start.stopped.load(Ordering::Relaxed))
+                    .and_then(OnceLock::get)
+                {
+                    retire_if_unjoined(&handles, start.registry, members, None);
                 }
             }
         }
@@ -1210,6 +1242,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         );
         let (freed_places, stopped) = (self.freed_places.clone(), Arc::clone(&self.stopped));
         let avail_lock = Arc::clone(&self.avail_lock);
+        #[cfg(test)]
+        let before_lift_turn = Arc::clone(&self.before_lift_turn);
         #[expect(
             clippy::disallowed_methods,
             reason = "reaps a mid-join retired task so JoinError and fallback lift run without suspending the add"
@@ -1230,6 +1264,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     freed_places: &freed_places,
                     stopped: &stopped,
                     avail_lock: &avail_lock,
+                    #[cfg(test)]
+                    before_lift_turn: &before_lift_turn,
                 };
                 let mut handles = slots.lock().await;
                 Self::lift_reservation(&mut handles, &start, &key, id);
@@ -1575,6 +1611,19 @@ impl<H: KvEventHost> KvEventCollector<H> {
         Self::lift_reservation(&mut handles, &self.start(), key, id);
     }
 
+    fn drain_slots(handles: &mut Slots<Slot>) -> Vec<(String, Slot)> {
+        handles
+            .drain(Slot::is_live_active)
+            .into_iter()
+            .map(|(key, slot, members)| {
+                if let Slot::Active(sub) = &slot {
+                    let _ = sub.drained_members.set(members);
+                }
+                (key, slot)
+            })
+            .collect()
+    }
+
     /// Stop every subscription, for good.
     pub async fn stop(&self) {
         let (subscriptions, leaving) = {
@@ -1582,7 +1631,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             self.stopped.store(true, Ordering::SeqCst);
             let mut active = Vec::new();
             let mut leaving: Vec<_> = handles.leaving.drain().map(|(_, (_, done))| done).collect();
-            for (key, slot) in handles.drain(Slot::is_live_active) {
+            for (key, slot) in Self::drain_slots(&mut handles) {
                 match slot {
                     Slot::Active(sub) => active.push((sub.worker_url.clone(), sub)),
                     // The task behind a removal under way lifts its own
@@ -1689,7 +1738,7 @@ impl<H: KvEventHost> Drop for KvEventCollector<H> {
         // Pairs with the fence ahead of a task's read of the flag.
         fence(Ordering::SeqCst);
         if let Ok(mut handles) = self.worker_handles.try_lock() {
-            for (_, slot) in handles.drain(Slot::is_live_active) {
+            for (_, slot) in Self::drain_slots(&mut handles) {
                 if let Slot::Active(sub) = slot {
                     let _ = sub.shutdown_tx.send(());
                     sub.handle.abort(); // Can't await in Drop, abort as fallback
@@ -2659,6 +2708,7 @@ mod tests {
                 join_error: metrics::Counter::noop(),
                 unavailable: metrics::Gauge::noop(),
                 started: Arc::new(AtomicBool::new(true)),
+                drained_members: Arc::default(),
                 ended: true,
             }),
         );
@@ -5648,6 +5698,7 @@ mod tests {
                         join_error: metrics::Counter::noop(),
                         unavailable: metrics::Gauge::noop(),
                         started: Arc::new(AtomicBool::new(true)),
+                        drained_members: Arc::default(),
                         ended: false,
                     }),
                 );
@@ -6650,6 +6701,7 @@ mod tests {
                     join_error: metrics::Counter::noop(),
                     unavailable: metrics::Gauge::noop(),
                     started: Arc::new(AtomicBool::new(true)),
+                    drained_members: Arc::default(),
                     ended: false,
                 }),
             );
@@ -6928,7 +6980,7 @@ mod tests {
                 if let Some(collector) = self.collector.get().and_then(Weak::upgrade) {
                     collector.stopped.store(true, Ordering::SeqCst);
                     if let Ok(mut handles) = collector.worker_handles.try_lock() {
-                        for (_, slot) in handles.drain(Slot::is_live_active) {
+                        for (_, slot) in KvEventCollector::<Self>::drain_slots(&mut handles) {
                             if let Slot::Active(sub) = slot {
                                 *self.drained_done.lock() = Some(sub.done);
                             }
@@ -7123,6 +7175,7 @@ mod tests {
                     join_error: metrics::Counter::noop(),
                     unavailable: metrics::Gauge::noop(),
                     started: Arc::new(AtomicBool::new(true)),
+                    drained_members: Arc::default(),
                     ended: false,
                 }),
             );

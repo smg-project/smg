@@ -21,6 +21,7 @@ pub(super) struct Member {
 
 /// Whether a stream may reach a worker object: the registry holds it.
 pub(super) type Held<'a> = &'a dyn Fn(&Arc<dyn Worker>) -> bool;
+pub(super) type DrainedSlot<T> = (String, T, Vec<Arc<dyn Worker>>);
 type Wanted = (SubscriptionKind, Arc<dyn Worker>, String);
 
 struct EngineSlot<T> {
@@ -136,26 +137,32 @@ impl<T> Slots<T> {
         task
     }
 
-    /// Empty every slot: the members are dropped and the tasks handed out. Members of a slot whose
-    /// task passes `active` get a generation bump, so no guard armed before the drain clears a
-    /// stall that task's stream may still set; the other members keep their count.
-    pub(super) fn drain(&mut self, mut active: impl FnMut(&T) -> bool) -> Vec<(String, T)> {
+    /// Empty every slot: the members are dropped and each task is handed out with its live
+    /// members. Members of a slot whose task passes `active` get a generation bump, so no guard
+    /// armed before the drain clears a stall that task's stream may still set.
+    pub(super) fn drain(&mut self, mut active: impl FnMut(&T) -> bool) -> Vec<DrainedSlot<T>> {
         self.keys.clear();
         self.retire_cancels.clear();
         let mut gens = self.join_gens.lock();
-        for slot in self.engines.values() {
-            if slot.task.as_ref().is_some_and(&mut active) {
-                for worker in slot.members.values().filter_map(|m| m.worker.upgrade()) {
-                    gens.bump(&worker);
+        let mut out = Vec::with_capacity(self.engines.len());
+        for (key, slot) in self.engines.drain() {
+            let Some(task) = slot.task else {
+                continue;
+            };
+            let members: Vec<_> = slot
+                .members
+                .into_values()
+                .filter_map(|m| m.worker.upgrade())
+                .collect();
+            if active(&task) {
+                for worker in &members {
+                    gens.bump(worker);
                 }
             }
+            out.push((key, task, members));
         }
         gens.prune_dead();
-        drop(gens);
-        self.engines
-            .drain()
-            .filter_map(|(key, slot)| Some((key, slot.task?)))
-            .collect()
+        out
     }
 
     pub(super) fn join_gen(&self, worker: &Arc<dyn Worker>) -> u64 {
@@ -457,10 +464,13 @@ mod tests {
 
         slots.insert("grpc://elsewhere:9000".to_string(), 2);
         assert_eq!(slots.values().copied().collect::<Vec<_>>(), [2]);
+        let drained = slots.drain(|_| true);
+        assert_eq!(drained.len(), 1);
         assert_eq!(
-            slots.drain(|_| true),
-            [("grpc://elsewhere:9000".to_string(), 2)]
+            (drained[0].0.as_str(), drained[0].1),
+            ("grpc://elsewhere:9000", 2)
         );
+        assert!(drained[0].2.is_empty());
         assert!(slots.engines.is_empty(), "a drain takes the members too");
     }
 

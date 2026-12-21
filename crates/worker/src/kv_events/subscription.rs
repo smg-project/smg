@@ -2,7 +2,10 @@
 //! pushed load records, and tell the sink what the stream brought and that the worker left.
 
 use std::{
-    sync::{Arc, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Weak,
+    },
     time::{Duration, Instant},
 };
 
@@ -240,6 +243,7 @@ struct WorkerSubscription<'a, S: KvEventSink> {
     load_sink: Option<&'a Weak<dyn PushedLoadSink>>,
     wake: Option<&'a Arc<tokio::sync::Notify>>,
     avail: &'a parking_lot::Mutex<()>,
+    connected: &'a AtomicBool,
 }
 
 /// Returns `true` when the worker left; a contact ends the sleep early, but never before
@@ -354,6 +358,7 @@ impl Rounds {
         backoff: &mut Backoff,
         freed: impl FnOnce(usize),
         avail: &parking_lot::Mutex<()>,
+        connected: &AtomicBool,
     ) -> bool
     where
         S: KvEventSink<Batch = KvEventBatch> + 'static,
@@ -375,6 +380,7 @@ impl Rounds {
             load_sink: load_sink.as_ref(),
             wake: wake.as_ref(),
             avail,
+            connected,
         };
 
         // A panic inside a round is held until the sink has heard that the worker left, so its
@@ -421,6 +427,7 @@ impl Rounds {
                 load_sink: load_sink.as_ref(),
                 wake: wake.as_ref(),
                 avail,
+                connected,
             };
             if retry_loads {
                 backoff.reset();
@@ -614,6 +621,7 @@ impl Rounds {
         .await;
         let stream = match subscribed {
             Subscribed::Stream(stream) => {
+                sub.connected.store(true, Ordering::Relaxed);
                 info!(
                     worker_url = %Endpoint::redacted_str(worker_url),
                     start_seq,
@@ -1119,6 +1127,7 @@ mod tests {
                 &mut backoff,
                 |_| {},
                 &parking_lot::Mutex::new(()),
+                &AtomicBool::new(false),
             )
             .await;
         });
@@ -1357,6 +1366,7 @@ mod tests {
                 load_sink: None,
                 wake: wake.as_ref(),
                 avail: &parking_lot::Mutex::new(()),
+                connected: &AtomicBool::new(false),
             };
             let mut snapshot = None;
             let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1469,6 +1479,7 @@ mod tests {
             load_sink: Some(&sink),
             wake: wake.as_ref(),
             avail: &parking_lot::Mutex::new(()),
+            connected: &AtomicBool::new(false),
         };
         let mut snapshot = None;
         let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
@@ -1559,6 +1570,7 @@ mod tests {
                 load_sink: None,
                 wake: None,
                 avail: &parking_lot::Mutex::new(()),
+                connected: &AtomicBool::new(false),
             };
             let (_keep, mut shutdown_rx) = oneshot::channel();
             let Subscribed::Stream(stream) = subscribe_with_deadline(
@@ -1731,6 +1743,7 @@ mod tests {
         sink: &'a Said,
         avail: &'a parking_lot::Mutex<()>,
     ) -> WorkerSubscription<'a, Said> {
+        static TEST_CONNECTED: AtomicBool = AtomicBool::new(false);
         WorkerSubscription {
             worker,
             worker_url: worker.url(),
@@ -1740,6 +1753,7 @@ mod tests {
             load_sink: None,
             wake: None,
             avail,
+            connected: &TEST_CONNECTED,
         }
     }
 
@@ -1807,6 +1821,7 @@ mod tests {
                 &mut backoff,
                 |_| {},
                 &parking_lot::Mutex::new(()),
+                &AtomicBool::new(false),
             )
             .await;
         });
@@ -2632,6 +2647,7 @@ mod tests {
             load_sink: Some(&sink),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            connected: &AtomicBool::new(false),
         };
         let mut backoff = Backoff::new();
         let (_leave, mut shutdown_rx) = oneshot::channel::<()>();
@@ -2675,6 +2691,7 @@ mod tests {
             load_sink: Some(&sink),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            connected: &AtomicBool::new(false),
         };
         let _ = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
         monitor.flush_pushed_for_test();
@@ -2755,6 +2772,7 @@ mod tests {
             load_sink: Some(&weak_sink),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            connected: &AtomicBool::new(false),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -2784,6 +2802,7 @@ mod tests {
             load_sink: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            connected: &AtomicBool::new(false),
         };
         let (_leave, mut shutdown_rx) = oneshot::channel();
         assert!(matches!(
@@ -2836,6 +2855,7 @@ mod tests {
             load_sink: Some(&sink),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            connected: &AtomicBool::new(false),
         };
 
         for rank in 0..4_i32 {
@@ -2909,6 +2929,7 @@ mod tests {
             load_sink: Some(&shared_weak),
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            connected: &AtomicBool::new(false),
         };
         let load = EngineLoad {
             running_requests: 3,
@@ -2962,6 +2983,7 @@ mod tests {
             load_sink: None,
             wake: None,
             avail: &parking_lot::Mutex::new(()),
+            connected: &AtomicBool::new(false),
         };
 
         let drain_one = |batch: KvEventBatch| async {
