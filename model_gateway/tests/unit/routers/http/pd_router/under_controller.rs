@@ -709,29 +709,27 @@ async fn a_controller_decodes_a_pair_of_the_pair_route_by_the_key_of_its_own_bin
         let held = || engine.spec().digest() == Some(pushed);
         until("the controller's spec in force", held).await;
 
-        for (tier, own, other) in KEYED_ROWS {
-            for (kept, varied) in [(own, other), (other, own)] {
-                let mut decoded = BTreeSet::new();
-                for n in 0..16 {
-                    let stated = stating(tier, kept, varied, n);
-                    let placed = async {
-                        loop {
-                            let inputs = PlacementInputs {
-                                headers: Some(&stated),
-                                ..PlacementInputs::default()
-                            };
-                            match controllers_pair_of(&router, inputs, || None).await {
-                                Some((decode, _let_go)) => break decode.url().to_owned(),
-                                None => tokio::time::sleep(Duration::from_millis(5)).await,
-                            }
+        for (tier, kept, varied, one) in KEYED_ROWS {
+            let mut decoded = BTreeSet::new();
+            for n in 0..16 {
+                let stated = stating(tier, kept, varied, n);
+                let placed = async {
+                    loop {
+                        let inputs = PlacementInputs {
+                            headers: Some(&stated),
+                            ..PlacementInputs::default()
+                        };
+                        match controllers_pair_of(&router, inputs, || None).await {
+                            Some((decode, _let_go)) => break decode.url().to_owned(),
+                            None => tokio::time::sleep(Duration::from_millis(5)).await,
                         }
-                    };
-                    let placed = tokio::time::timeout(WITHIN, placed).await;
-                    decoded.insert(placed.expect("the controller places the pair"));
-                }
-                let row = format!("x-tier: {tier:?}, one value of {kept}");
-                assert_eq!(decoded.len() == 1, kept == own, "{row}: {decoded:?}");
+                    }
+                };
+                let placed = tokio::time::timeout(WITHIN, placed).await;
+                decoded.insert(placed.expect("the controller places the pair"));
             }
+            let row = format!("x-tier: {tier:?}, one value of {kept}");
+            assert_eq!(decoded.len() == 1, one, "{row}: {decoded:?}");
         }
         assert!(stands(&app), "the session stood throughout");
         stop.send(()).expect("the controller still serves");
@@ -1649,7 +1647,9 @@ async fn a_chat_asked_of_a_controller_is_issued_one_session_id_at_both_halves() 
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = presets.expect("the pair presets");
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = json!({"issue_session_id": true});
     let rule = serde_json::from_value(rule).expect("a rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document.bindings[0].sessions = Some("sticky".to_owned());
@@ -1775,7 +1775,10 @@ async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused(
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = presets.expect("the pair presets");
     document.view.headers = vec!["x-request-id".to_owned()];
-    let rule = json!({"sticky_header": "x-request-id", "issue_session_id": true});
+    document.view.routing_key = Some(
+        serde_json::from_str(r#"{"sources":[{"header":"x-request-id"}]}"#).expect("a routing key"),
+    );
+    let rule = json!({"issue_session_id": true});
     let rule = serde_json::from_value(rule).expect("a rule");
     document.sessions.insert("sticky".to_owned(), rule);
     document.bindings[0].sessions = Some("sticky".to_owned());
