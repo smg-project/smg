@@ -19,7 +19,7 @@ use smg_worker::{
     settings::{
         RegistrationSettings, RetryConfig, UnhealthyRemovalScope, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
-    worker::{ConnectionMode, EngineDial, HealthCheckConfig, WorkerSpec},
+    worker::{ConnectionMode, EngineDial, HealthCheckConfig},
     workflow::{
         connect_grpc_for_probe, discover_engine_labels_guarded, find_workers_by_url, require_host,
         RegistrationGates, WorkerKind, WorkerRegistrationWorkflowData, WorkerRemovalRequest,
@@ -214,15 +214,6 @@ fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSe
     }
 }
 
-/// A gRPC server answers the HTTP/2 prior-knowledge probe with success, so an address with no
-/// scheme is probed over HTTP/1.1 alone.
-fn probed(mut spec: WorkerSpec) -> WorkerSpec {
-    if spec.http_pool.http2.is_none() && ConnectionMode::from_url(&spec.url).is_none() {
-        spec.http_pool.http2 = Some(false);
-    }
-    spec
-}
-
 pub(super) fn clients(dial: &ClientTls) -> WorkerHttpClientCache {
     http_clients(
         dial.identity().map(<[u8]>::to_vec),
@@ -399,7 +390,7 @@ impl JobHost for Jobs {
                     return Err(format!("the registration ended ahead of its dial: {why}"));
                 }
                 let mut data = Registration::new(
-                    probed((**spec).clone()),
+                    (**spec).clone(),
                     mode.clone(),
                     Arc::clone(self),
                     asker.clone(),

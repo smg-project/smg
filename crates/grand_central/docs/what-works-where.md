@@ -114,8 +114,8 @@ The two controller columns of the tables above say where a spec feature or a kin
 This list adds the limits that no table row holds.
 
 - A gateway that presents a certificate of its own to the controller, or a client certificate or an API key to a worker.
-- HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
-  The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.
+- HTTP/2 over clear text to a worker registered by a control call, even under `--upstream-http2`.
+  A clear-text worker found by the controller's [discovery](service.md#worker-discovery) negotiates HTTP/2, with an `http://` scheme or no scheme.
 - A worker's count of failed health probes, kept when another controller replica becomes the leader.
 - An exact rate limit across a leader change.
   A standby keeps [sampled spending](guarantees.md#replication) and can miss charges since the last sample.

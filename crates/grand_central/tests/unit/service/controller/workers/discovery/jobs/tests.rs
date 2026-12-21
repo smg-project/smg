@@ -23,9 +23,8 @@ use wfaas::{BackoffStrategy, StepExecutor, StepId, WorkflowContext, WorkflowInst
 
 use super::{
     super::{tests::grpc_engine, Discovery, DiscoverySettings},
-    probed, ClientTls, Jobs, Members, MembershipWriter, Objects, Registration,
-    RegistrationSettings, StartTiming, WorkerKind, WorkflowId, ENDED_RUN_KEPT,
-    WORKER_REGISTRATION_WORKFLOW,
+    ClientTls, Jobs, Members, MembershipWriter, Objects, Registration, RegistrationSettings,
+    StartTiming, WorkerKind, WorkflowId, ENDED_RUN_KEPT, WORKER_REGISTRATION_WORKFLOW,
 };
 use crate::{
     service::{
@@ -293,7 +292,7 @@ async fn keyed_probe(jobs: Arc<Jobs>, url: &str) -> Result<ConnectionMode, Strin
     let mut spec = WorkerSpec::new(url);
     spec.api_key = Some(WORKER_KEY.to_owned());
     let mut data = Registration::new(
-        probed(spec),
+        spec,
         WorkerRegistrationMode::Upsert,
         jobs,
         WorkerJobAsker::Discovery,
@@ -815,8 +814,6 @@ async fn http1_engine(model: &'static str) -> (String, JoinSet<()>) {
 
 #[tokio::test]
 async fn a_registrations_row_states_the_http_version_its_worker_answered() {
-    // An address with no scheme is probed over HTTP/1.1 alone beside gRPC, since a gRPC server
-    // answers the HTTP/2 probe with success and would be taken for HTTP.
     use ConnectionMode::{Grpc, Http};
 
     let bare = |url: String| {
@@ -827,8 +824,9 @@ async fn a_registrations_row_states_the_http_version_its_worker_answered() {
     let (first_alone, _first_task) = http1_engine("served").await;
     let (grpc, _grpc_stop, _grpc_task) = grpc_engine("served").await;
     let (bare_both, _bare_both_task) = http_engine("served").await;
+    let (bare_first, _bare_first_task) = http1_engine("served").await;
     let (bare_grpc, _bare_grpc_stop, _bare_grpc_task) = grpc_engine("served").await;
-    let (bare_both, bare_grpc) = (bare(bare_both), bare(bare_grpc));
+    let (bare_both, bare_first, bare_grpc) = (bare(bare_both), bare(bare_first), bare(bare_grpc));
     let (store, jobs, queue) = queue(true);
 
     let workers = [
@@ -836,7 +834,8 @@ async fn a_registrations_row_states_the_http_version_its_worker_answered() {
         (&first_alone, Http, HttpVersion::Http11),
         (&grpc, Grpc, HttpVersion::Unknown),
         (&bare_grpc, Grpc, HttpVersion::Unknown),
-        (&bare_both, Http, HttpVersion::Http11),
+        (&bare_both, Http, HttpVersion::Http2),
+        (&bare_first, Http, HttpVersion::Http11),
     ];
     for (url, wire, answered) in workers {
         queue

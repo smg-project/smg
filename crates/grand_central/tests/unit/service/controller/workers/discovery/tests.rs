@@ -1478,4 +1478,186 @@ async fn a_found_worker_whose_engine_fails_an_info_call_is_registered_by_a_later
     Ok(())
 }
 
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_bare_discovered_worker_is_dialed_over_http2_by_a_follower_under_the_switch(
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::mpsc;
+
+    use axum::{
+        extract::Request,
+        http::{StatusCode, Version},
+        response::IntoResponse,
+        Json, Router,
+    };
+    use smg_worker::{
+        connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+        registry::WorkerRegistry,
+        worker::ConnectionMode,
+    };
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+
+    use crate::{
+        service::{
+            controller::{Scope, State},
+            worker_follower::{LinkKeeper, WorkerFollowerSettings},
+        },
+        worker_host::{Members, Objects},
+    };
+
+    let models = serde_json::json!({
+        "object": "list",
+        "data": [{ "id": "served", "object": "model", "owned_by": "vllm" }],
+    });
+    let mut servers = JoinSet::new();
+
+    let (dual_tx, dual_rx) = mpsc::channel::<Version>();
+    let dual_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dual_bare = dual_listener.local_addr()?.to_string();
+    let dual_url = format!("http://{dual_bare}");
+    let dual_models = models.clone();
+    servers.spawn(async move {
+        let routes = Router::new().fallback(move |request: Request| {
+            let dual_tx = dual_tx.clone();
+            let dual_models = dual_models.clone();
+            async move {
+                match request.uri().path() {
+                    "/health" => StatusCode::OK.into_response(),
+                    "/v1/models" => Json(dual_models).into_response(),
+                    "/generate" => {
+                        let _ = dual_tx.send(request.version());
+                        (StatusCode::OK, r#"{"text":"ok"}"#).into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let _ = axum::serve(dual_listener, routes).await;
+    });
+
+    let (h1_tx, h1_rx) = mpsc::channel::<Version>();
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let h1_bare = h1_listener.local_addr()?.to_string();
+    let h1_url = format!("http://{h1_bare}");
+    let h1_models = models.to_string();
+    servers.spawn(async move {
+        let mut callers = JoinSet::new();
+        while let Ok((mut caller, _)) = h1_listener.accept().await {
+            let h1_tx = h1_tx.clone();
+            let h1_models = h1_models.clone();
+            callers.spawn(async move {
+                let (mut head, mut chunk) = (Vec::new(), [0_u8; 1024]);
+                while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match caller.read(&mut chunk).await {
+                        Ok(read) if read > 0 => head.extend_from_slice(&chunk[..read]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let body = match head.split(' ').nth(1) {
+                    _ if head.starts_with("PRI ") => return,
+                    Some("/health") => Some(String::new()),
+                    Some("/v1/models") => Some(h1_models),
+                    Some("/generate") => {
+                        let _ = h1_tx.send(Version::HTTP_11);
+                        Some(r#"{"text":"ok"}"#.to_owned())
+                    }
+                    _ => None,
+                };
+                let (status, body) = match body {
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", String::new()),
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = caller.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+
+    let (grpc_url, _grpc_stop, _grpc_task) = grpc_engine("served").await;
+    let grpc_bare = grpc_url
+        .strip_prefix("grpc://")
+        .expect("grpc scheme")
+        .to_owned();
+
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[dual_bare.as_str(), h1_bare.as_str(), grpc_bare.as_str()])?;
+    let mut config = valid();
+    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let mut controller = Controller::bind(config).await?;
+    controller.identity_as_told("gateway")?;
+    let gateway_addr = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("gateway listener");
+    let mut readiness = controller.readiness();
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let follow = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        for (switch, expected_dual) in [(false, Version::HTTP_11), (true, Version::HTTP_2)] {
+            let store = Arc::new(MemoryStore::new());
+            let registry = Arc::new(WorkerRegistry::<Members>::new());
+            let clients = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+                client_identity: None,
+                ca_certificates: Vec::new(),
+                upstream_http2: switch,
+                request_timeout_secs: 10,
+                pool_idle_timeout_secs: 30,
+            }));
+            let objects = Arc::new(Objects::new(Arc::clone(&registry)).with_http_clients(clients));
+            let name = format!("gw-http2-{switch}");
+            let peer = WorkerFollowerSettings::of(gateway_addr.to_string(), None, name);
+            let keeper = LinkKeeper::start(peer, store, objects, || {});
+            let ready = until(SERVED, || {
+                let dual = registry.get_by_url(&dual_url)?;
+                let h1 = registry.get_by_url(&h1_url)?;
+                let grpc = registry.get_by_url(&grpc_url)?;
+                (dual.is_healthy() && h1.is_healthy() && grpc.is_healthy())
+                    .then_some((dual, h1, grpc))
+            })
+            .await;
+            let (dual, h1, grpc) = ready.expect("all three bare-discovered workers followed");
+            assert_eq!(grpc.connection_mode(), &ConnectionMode::Grpc);
+            assert_eq!(dual.http2(), switch, "bare dual worker, switch {switch}");
+            assert!(!h1.http2(), "bare http1-only worker, switch {switch}");
+
+            let dual_resp = dual
+                .http_client()
+                .post(dual.endpoint_url("/generate"))
+                .send()
+                .await
+                .expect("dial bare dual worker");
+            assert_eq!(dual_resp.status().as_u16(), 200);
+            assert_eq!(dual_rx.try_recv(), Ok(expected_dual), "switch {switch}");
+
+            let h1_resp = h1
+                .http_client()
+                .post(h1.endpoint_url("/generate"))
+                .send()
+                .await
+                .expect("dial bare http1-only worker");
+            assert_eq!(h1_resp.status().as_u16(), 200);
+            assert_eq!(h1_rx.try_recv(), Ok(Version::HTTP_11), "switch {switch}");
+
+            keeper.stop().await;
+        }
+        let _ = stop.send(());
+    };
+    let (served, ()) = tokio::join!(serve, follow);
+    served?;
+    servers.abort_all();
+    Ok(())
+}
+
 mod written_rows;

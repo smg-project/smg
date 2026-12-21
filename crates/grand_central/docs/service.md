@@ -413,12 +413,12 @@ The stock image holds neither command, so the provider cannot start there: run i
   A gateway takes such a value under the same flag: the controller differs from it there.
   The timeout keeps its range.
 
-- A registration finds the HTTP version of a worker whose address states `http://`.
+- A registration finds the HTTP version of any clear-text HTTP worker, with an `http://` scheme or no scheme.
   It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered.
   No flag turns that probe off.
 
-- At a bare address the controller probes HTTP/1.1 and gRPC.
-  It skips HTTP/2 because a gRPC server can answer that probe with a success status.
+- At a bare address the controller probes HTTP/2, HTTP/1.1 and gRPC.
+  A gRPC server's answer is refused on the HTTP probes by its gRPC headers.
 
 - A registration's own reads of a worker follow the version its probe found.
   The object that stands for the worker's row is dialed over HTTP/1.1.
@@ -885,7 +885,7 @@ It builds the protocol and the clients, and no part of the controller.
 
 - Under `--upstream-http2`, a worker of the list on a clear-text URL is dialed over HTTP/2 where its row states that it answered HTTP/2.
   The gateway probes none.
-  A row that states no HTTP/2 is dialed over HTTP/1.1: a control call's row, and one found by an address with no scheme.
+  A control call's row states no HTTP/2 and is dialed over HTTP/1.1.
 
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port.
   Its start logs that name in the line `Grand Central: gateway <name> follows the workers of the controller at <address>`, which ends `, under TLS` for a TLS dial.
