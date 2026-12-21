@@ -1353,11 +1353,19 @@ The `calibrate` binary (`cargo run --release -p mock-worker --bin calibrate`)
 measures an OpenAI-compatible streaming endpoint and writes a calibration JSON
 that `mock-worker --engine realistic --timing fit:<path>` loads. For each
 length in `--lengths`, it sends `--repeats` sequential streaming requests with
-unique prompts (no prefix hit) and `max_tokens: 1`, recording the endpoint's
-reported uncached prompt tokens (`prompt_tokens - cached_tokens` from `usage`,
-falling back to the requested length with a stderr note when a stream carries no
-`usage`) and median TTFT into `prefill_table_ms`, together with the default
-decode polynomial (and `--kv-capacity-tokens` when given).
+unique prompts (no prefix hit) and `max_tokens` set from `--answer-tokens`
+(default `8`), recording the endpoint's reported uncached prompt tokens
+(`prompt_tokens - cached_tokens` from `usage`, falling back to the requested
+length with a stderr note when a stream carries no `usage`) and median TTFT into
+`prefill_table_ms`, together with `prefill_answer_tokens`, the default decode
+polynomial (and `--kv-capacity-tokens` when given). Asking for several
+output tokens instead of one avoids measuring the slower first-token path some
+engines take on single-token requests, while still timing only the first token
+and draining each stream before starting the next. `--answer-tokens` accepts
+any positive integer (for example `1` to reproduce single-token probing) and
+refuses `0`. For a model whose first generated token is hidden (for example a
+reasoning parser dropping an opening `<think>`), pass `--answer-tokens 1` or
+`--chat-template-kwargs '{"enable_thinking":false}'`.
 
 ```bash
 target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \

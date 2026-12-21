@@ -14,6 +14,7 @@ use crate::engine::{
     },
     in_process::{
         hold::Step,
+        made::AskFlags,
         overlap,
         pair::{
             count_sides, issued, not_decided, undecided, NoStep, PairStep, Room, SidesSaid, StepBy,
@@ -65,7 +66,7 @@ pub(super) fn decide<'p>(
     }
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
-    let passed = late.is_some_and(|made| made.passed());
+    let flags = late.map_or(AskFlags::NONE, super::super::made::Made::flags);
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_over::<true>(
             own,
@@ -81,7 +82,7 @@ pub(super) fn decide<'p>(
             sends_to_encoder,
             counted,
             room,
-            passed,
+            flags,
             stepped,
             into,
         );
@@ -101,7 +102,7 @@ pub(super) fn decide<'p>(
         sends_to_encoder,
         counted,
         room,
-        passed,
+        flags,
         stepped,
         into,
     );
@@ -617,7 +618,11 @@ fn decided_booked<'p>(
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
     ),
-    (booking, answer): (super::super::hold::Booking<'_>, &mut DecideOutcome),
+    (late, booking, answer): (
+        Option<&super::super::made::Made<'_, '_>>,
+        super::super::hold::Booking<'_>,
+        &mut DecideOutcome,
+    ),
 ) {
     let own = booking.loaded(own);
     let shadowed = own.document.any_shadow;
@@ -637,7 +642,7 @@ fn decided_booked<'p>(
         sends_to_encoder,
         counted,
         room,
-        None,
+        late,
         NoStep,
         &mut answer.decision,
     );
@@ -647,6 +652,7 @@ fn decided_booked<'p>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     booking.keep_pair(own, later, answer);
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -723,6 +729,7 @@ fn decided_settling<'p>(
     issued(own, request, answer, None, now, true);
     let later = request.constraints.decode_later;
     super::super::hold::keep_pair_charged(own, booking, later, answer, word);
+    own.wake_owed(own.document);
 }
 
 #[cold]
@@ -839,6 +846,7 @@ fn decided_sizing<'p>(
     } else if let Some(booking) = booking {
         booking.keep_pair(own, later, answer);
     }
+    own.wake_owed(own.document);
 }
 
 #[expect(
@@ -903,7 +911,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
             Step::Booked(booked) => {
                 let calls = (token_key, sends_to, sends_to_encoder, counted);
                 let (by, of) = ((own, lists, loads, now), (request, items, placed, lends));
-                decided_booked(by, of, calls, (booked, answer));
+                decided_booked(by, of, calls, (late, booked, answer));
                 return;
             }
         }
@@ -932,4 +940,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
         count_sides(own, &said, false);
     }
     issued(own, request, answer, None, now, true);
+    if own.document.admits {
+        own.wake_owed(own.document);
+    }
 }

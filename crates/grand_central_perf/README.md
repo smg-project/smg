@@ -31,7 +31,7 @@ A build holds its folder alone until the side names it: named by its own path be
 A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
 Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
-A run writes `cells.json`, `results.json`, `results.txt`, `summary.md`, `numbers.md`, `scaling.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
+A run writes `cells.json`, `head-cells.json`, `results.json`, `results.txt`, `summary.md`, `numbers.md`, `scaling.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
 `summary.md` is the table a reviewer reads first: the gated metrics of each cell at each pool size, the rows over a gate first.
 `numbers.md` holds the tables for a pull request's `## Numbers` section.
@@ -50,7 +50,7 @@ A figure rounds as its table rounds, and a figure of one repeat has no `spread`.
 Each cell with a ratio gives `RESULT metric=gc_perf.<cell>.instructions_a_candidate_512_over_64`.
 The last line is the largest ratio, `gc_perf.instructions_a_candidate_512_over_64_largest`, with `cell=<cell>`.
 The run prints these lines before its pages, so the print ends on what fails the run.
-`scaling.md` ends with the growth gate ([`growth.toml`](growth.toml)): flat cells stay at most `1.02` at 512/64 and full-pass cells stay at most `1.02` per candidate, outside issue-tagged allowances.
+`scaling.md` ends with the growth gate ([`growth.toml`](growth.toml)): flat cells stay at most `1.02` at 512/64 and full-pass cells stay at most `1.02` per candidate, outside per-cell `[[bound]]` entries and issue-tagged allowances.
 
 
 `grand-central-perf report --out <folder>` prints the pages of a finished run again, writes its `results.txt` anew where the folder allows it, and ends with the run's code.
@@ -291,7 +291,7 @@ A change for the worse beyond the threshold whose repeats overlap is suspect, ne
 A gated id that the base has and the head has not is missing, and fails.
 
 **The growth gate** ([`growth.toml`](growth.toml)) judges each cell's 512-worker instructions against 64 workers.
-Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, and known scaling offenders stand under issue-tagged allowances.
+Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, a `[[bound]]` entry replaces its cell's bound of that kind (`per_candidate_under` for a `full_pass` cell, else `flat_under`), and known scaling offenders stand under issue-tagged allowances.
 A cell fails only where no repeat of the head is within its bound.
 
 **The speed bar** ([`bars.toml`](bars.toml)) judges the head against numbers.
