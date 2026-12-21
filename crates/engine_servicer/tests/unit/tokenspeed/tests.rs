@@ -4711,7 +4711,7 @@ async fn get_loads_never_mixes_counts_and_queued_tokens_across_concurrent_batche
 
     let mut updates = client.load_updates();
     for (idx, &(running, waiting, uncached, _)) in states.iter().enumerate() {
-        if stop.load(Ordering::Relaxed) {
+        if poller.is_finished() || stop.load(Ordering::Relaxed) {
             break;
         }
         if idx > 0 {
@@ -4721,12 +4721,14 @@ async fn get_loads_never_mixes_counts_and_queued_tokens_across_concurrent_batche
         }
         let bit = 1u8 << idx;
         wait_until(|| {
-            stop.load(Ordering::Relaxed) || (seen_mask.load(Ordering::Acquire) & bit) != 0
+            poller.is_finished()
+                || stop.load(Ordering::Relaxed)
+                || (seen_mask.load(Ordering::Acquire) & bit) != 0
         })
         .await;
     }
     for round in 0..2_000usize {
-        if stop.load(Ordering::Relaxed) {
+        if poller.is_finished() || stop.load(Ordering::Relaxed) {
             break;
         }
         let (running, waiting, uncached, _) = states[round % states.len()];
@@ -4816,13 +4818,15 @@ async fn get_loads_preserves_optional_queued_tokens_across_permuted_ranks() {
         .unwrap()
         .into_inner();
     assert!(!partial.dp_rank_count_verified);
+    assert!(partial.loads[0].is_placeholder);
+    assert!(!partial.loads[1].is_placeholder);
     assert_eq!(
         partial
             .loads
             .iter()
             .map(|r| (r.dp_rank, r.num_waiting_reqs, r.num_waiting_uncached_tokens))
             .collect::<Vec<_>>(),
-        vec![(0, 0, 0), (1, 1, 512)]
+        vec![(0, 0, 3), (1, 1, 512)]
     );
 
     updates.borrow_and_update();

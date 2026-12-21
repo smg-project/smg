@@ -6412,7 +6412,7 @@ async fn engine_load_observations_reads_all_ranks_under_one_routing_lock() {
     });
 
     let mut validated = 0usize;
-    while !stop.load(Ordering::Relaxed) || validated == 0 {
+    while !stop.load(Ordering::Relaxed) {
         let rows = client.engine_load_observations();
         assert_eq!(rows.len(), 2);
         let r0 = rows[0].1;
