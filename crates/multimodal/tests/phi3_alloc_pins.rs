@@ -137,8 +137,8 @@ fn phi3_v_portrait_transpose_reuses_pooled_buffers_without_block_alloc() {
     returned(out_ni);
     let drained_ni = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
     assert!(
-        drained_ni >= (8 << 20) + 2 * (4 << 20),
-        "non-identity portrait must recycle 8 MiB first transpose and 4 MiB padded/turned buffers: drained={drained_ni}"
+        drained_ni >= (8 << 20) + 2 * (4 << 20) + (16 << 20),
+        "two quiet ticks must drain the 8 MiB first transpose, the 4 MiB padded/turned buffers and the wire: drained={drained_ni}"
     );
     assert_eq!(buffer_pool::trim_if_quiet(), 0);
 }
