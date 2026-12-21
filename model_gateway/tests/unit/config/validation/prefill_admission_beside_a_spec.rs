@@ -64,9 +64,10 @@ fn refusal(config: &RouterConfig, field: &str, value: &str, flag: &str) -> Strin
     for words in [
         "A request waits in one place only, the queue of an admission's scheduler",
         "Remove --prefill-max-inflight-requests-per-worker, --prefill-queue-size and --prefill-queue-timeout-secs;",
-        "write the cap as a load limit of the `prefill` role on `sent.requests`",
+        "write the cap as a load limit of the `prefill` role on `sent.in_flight`",
         "and the wait as a queue of that admission's `scheduler`",
-        "That load limit is not a strict cap on requests in flight",
+        "That load limit counts a request from its pick until its prefill ends",
+        "A gateway under --grand-central-address refuses it: there write `sent.requests`",
         "keep the three flags and state no --policy-spec",
     ] {
         assert!(reason.contains(words), "{words}: {reason}");
@@ -209,7 +210,7 @@ fn the_decode_admissions_settings_stand_beside_a_spec() {
 fn the_spec_that_the_refusal_names_passes_this_gateways_check() {
     let mut config = beside_a_spec();
     let admission = serde_json::json!({
-        "load_limits": { "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+        "load_limits": { "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.in_flight" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 5 },
