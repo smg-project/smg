@@ -1194,14 +1194,20 @@ fn a_filing_counts_its_wait_from_no_earlier_than_the_lined_ticket_ahead() {
         "original arrival instant preserved for ageing and wait accounting"
     );
 
+    tickets.give_up(first, &spec, now + skew);
     spec.pool().free.set(1);
     tickets.reported(&spec, now + skew + Duration::from_millis(500));
-    assert_eq!(stands(&tickets, other), None, "both reached half timeout");
+    assert_eq!(
+        stands(&tickets, other),
+        None,
+        "head reached half timeout from its raised ordering instant"
+    );
+    assert_eq!(stands(&tickets, second), None, "head does not fit");
     tickets.reported(&spec, now + Duration::from_millis(500));
     assert_eq!(
         stands(&tickets, other),
         Some(Wait::Now),
-        "neither reached half timeout from the raised issue"
+        "head has 498 ms of ordering age so tenant B passes"
     );
 }
 
@@ -1608,7 +1614,7 @@ fn a_filing_pass_that_stops_on_an_unlined_head_gives_it_a_turn_by_arrival() {
 }
 
 #[test]
-fn leader_change_recovery_indexes_lined_predecessors_without_scanning_unlined() {
+fn a_refiled_ticket_takes_its_ordering_instant_from_the_lined_ticket_ahead() {
     let make_spec = || {
         let own = BandTerms {
             bands: (BAND, BAND),

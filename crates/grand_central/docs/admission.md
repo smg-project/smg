@@ -1220,7 +1220,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   The order's first tickets take their turns first, each while it fits.
   The pass then reads only the queue of the first ticket that does not fit.
 
-- **Where a pass runs**: where an order of two tickets or more is woken and its first ticket does not fit, and behind a filing whose part would fit.
+- **Where a pass runs**: where an order of two tickets or more is woken and its first ticket does not fit, and behind a filing whose part would fit and whose queue holds the order's first ticket.
   The filing takes one look at its own part first.
 
 - **A ticket that passes ends as `turn`.**

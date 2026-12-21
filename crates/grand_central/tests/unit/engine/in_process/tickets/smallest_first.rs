@@ -700,17 +700,26 @@ fn a_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
     assert_eq!(ordered(first), Some(now + later));
     assert_eq!(ordered(second), ordered(first), "raised to the one ahead");
     assert_eq!(issued(second), Some(now), "original issue preserved");
+    tickets.give_up(first, &spec, now + later);
     let looked = looks(&spec);
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later + AGE);
-    for id in [first, second, small] {
-        assert_eq!(stands(&tickets, id), None, "both are starved together");
+    for id in [second, small] {
+        assert_eq!(
+            stands(&tickets, id),
+            None,
+            "head reached half timeout from its raised ordering instant"
+        );
     }
     assert_eq!(looks(&spec), looked, "no pass by size runs");
 
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now), "none is starved");
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "head has 498 ms of ordering age so small passes"
+    );
 }
 
 #[test]
