@@ -37,9 +37,7 @@ pub const EOS_TOKEN: &str = "<｜end▁of▁sentence｜>";
 pub const THINKING_START_TOKEN: &str = "<think>";
 pub const THINKING_END_TOKEN: &str = "</think>";
 pub const DSML_TOKEN: &str = "｜DSML｜";
-#[cfg(test)]
 pub(super) const USER_SP_TOKEN: &str = "<｜User｜>";
-#[cfg(test)]
 pub(super) const ASSISTANT_SP_TOKEN: &str = "<｜Assistant｜>";
 #[cfg(test)]
 pub(super) const LATEST_REMINDER_SP_TOKEN: &str = "<｜latest_reminder｜>";

@@ -4169,26 +4169,26 @@ impl HuggingFaceTokenizer {
             apply_deepseek_v32_spans(messages, params, assistant_prefix.map_or(0, str::len))?;
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
-            spans.text.push_str(&marks::strip(prefix));
+            marks::PromptSink::push_str(&mut spans, &marks::strip(prefix));
         }
         let encoding = if !self.core.matches_after_normalization()
             && !self
                 .core
-                .has_flagged_control(&spans.text, &spans.controls, false)
+                .has_flagged_control(spans.text(), spans.controls(), false)
             && self
                 .core
-                .flat_encode_is_segment_encode(&spans.text, &spans.controls)
+                .flat_encode_is_segment_encode(spans.text(), spans.controls())
         {
             PromptEncoding::FromText
         } else {
-            let segments = marks::segments_from_spans(&spans.text, &spans.controls);
+            let segments = marks::segments_from_spans(spans.text(), spans.controls());
             let core = Arc::clone(&self.core);
             PromptEncoding::Deferred(EncodeJob::new(move || {
                 core.encode_segments(&segments).map(Encoding::Plain)
             }))
         };
         Ok(ChatTemplateOutput {
-            text: spans.text,
+            text: spans.into_text(),
             encoding,
             unbilled_prompt_tokens: 0,
             continued_final_message: false,
@@ -4432,7 +4432,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 .map(inkling2::Segment::text)
                 .collect()),
             Renderer::DeepseekV32 => {
-                apply_deepseek_v32_spans(messages, &params, 0).map(|spans| spans.text)
+                apply_deepseek_v32_spans(messages, &params, 0).map(marks::SpanPrompt::into_text)
             }
             _ => self
                 .render_marked(Cow::Borrowed(messages), params)

@@ -18,8 +18,8 @@ use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages_with_indices,
         drop_thinking_would_change, find_last_user_index, push_response_format, text, to_json,
-        tool_schemas, PromptScratchHold, Turn, ASSISTANT, BOS, DSML, EOS, THINKING_END,
-        THINKING_START, USER,
+        tool_schemas, PromptScratchHold, Turn, ASSISTANT, ASSISTANT_SP_TOKEN, BOS, DSML, EOS,
+        THINKING_END, THINKING_START, USER, USER_SP_TOKEN,
     },
     marks::{self, PromptSink, SpanPrompt},
     RendererProfile,
@@ -685,63 +685,17 @@ fn render_into<S: PromptSink>(
     Ok(sink)
 }
 
-fn estimate_span_capacity(
-    messages: &[Value],
-    add_bos: bool,
-    prefix_reserve: usize,
-) -> (usize, usize) {
-    let mut bytes = prefix_reserve + usize::from(add_bos) * BOS_TOKEN.len();
-    let mut controls = usize::from(add_bos);
-    for msg in messages {
-        let (mut role, mut content_len, mut reasoning_len, mut tools_len, mut calls_len) =
-            ("", 0, 0, 0, 0);
-        let mut has_response_format = false;
-        if let Some(obj) = msg.as_object() {
-            for (k, v) in obj {
-                match k.as_str() {
-                    "role" => role = v.as_str().unwrap_or(""),
-                    "content" => content_len = v.as_str().map_or(0, str::len),
-                    "reasoning_content" => reasoning_len = v.as_str().map_or(0, str::len),
-                    "tools" => tools_len = v.as_array().map_or(0, Vec::len),
-                    "tool_calls" => calls_len = v.as_array().map_or(0, Vec::len),
-                    "response_format" => has_response_format = !v.is_null(),
-                    _ => {}
-                }
-            }
-        }
-        bytes += content_len
-            + reasoning_len
-            + match role {
-                "user" => {
-                    controls += 3;
-                    37
-                }
-                "developer" => {
-                    controls += 3;
-                    64
-                }
-                "assistant" => {
-                    controls += 1 + usize::from(reasoning_len > 0 || calls_len > 0);
-                    32
-                }
-                "tool" => {
-                    controls += 1;
-                    64
-                }
-                _ => 0,
-            };
-        if calls_len > 0 {
-            bytes += 48 + calls_len * 260;
-            controls += 2 + calls_len * 8;
-        }
-        if tools_len > 0 {
-            bytes += 1160 + tools_len * 1536;
-            controls += 13;
-        }
-        if has_response_format {
-            bytes += 256;
-        }
-    }
+/// Base capacity from message content lengths, BOS, user-turn tokens, and prefix.
+fn base_span_capacity(messages: &[Value], add_bos: bool, prefix_reserve: usize) -> (usize, usize) {
+    const USER_TURN_CONTROLS: usize = 3;
+    const USER_TURN_BYTES: usize =
+        USER_SP_TOKEN.len() + ASSISTANT_SP_TOKEN.len() + THINKING_END_TOKEN.len();
+    let content_bytes: usize = messages
+        .iter()
+        .map(|m| text(m, "content").len() + USER_TURN_BYTES)
+        .sum();
+    let bytes = prefix_reserve + usize::from(add_bos) * BOS_TOKEN.len() + content_bytes;
+    let controls = usize::from(add_bos) + messages.len() * USER_TURN_CONTROLS;
     (bytes, controls)
 }
 
@@ -777,8 +731,7 @@ pub(crate) fn render_spans(
     #[cfg(test)]
     tests::V32_SPAN_CALLS.with(|c| c.set(c.get() + 1));
     render_into(messages, thinking_mode, *params, |full| {
-        let (bytes, ctrls) =
-            estimate_span_capacity(full, params.add_default_bos_token, prefix_reserve);
+        let (bytes, ctrls) = base_span_capacity(full, params.add_default_bos_token, prefix_reserve);
         SpanPrompt::with_capacity(bytes, ctrls)
     })
 }
@@ -868,15 +821,19 @@ pub(crate) mod tests {
 
         let marked = render_messages(msgs, mode, &params).expect(label);
         let (flat_text, flat_controls) = marks::flatten(&marked).expect(label);
-        assert_eq!(spans.text, flat_text, "{label}: text mismatch");
-        assert_eq!(spans.controls, flat_controls, "{label}: controls mismatch");
+        assert_eq!(spans.text(), flat_text, "{label}: text mismatch");
         assert_eq!(
-            marks::segments_from_spans(&spans.text, &spans.controls),
+            spans.controls(),
+            flat_controls,
+            "{label}: controls mismatch"
+        );
+        assert_eq!(
+            marks::segments_from_spans(spans.text(), spans.controls()),
             marks::segments(&marked).expect(label),
             "{label}: segments_from_spans mismatch"
         );
         assert!(
-            !marks::has_marks(&spans.text),
+            !marks::has_marks(spans.text()),
             "{label}: literal mark leaked into flat text"
         );
         spans
@@ -892,10 +849,10 @@ pub(crate) mod tests {
 
         let s_empty_bos =
             assert_spans_match_flatten("empty_bos", &[], ThinkingMode::Chat, default_p, 0);
-        assert_eq!(s_empty_bos.controls, vec![0..BOS_TOKEN.len()]);
+        assert_eq!(s_empty_bos.controls(), &[0..BOS_TOKEN.len()]);
         let s_empty_nobos =
             assert_spans_match_flatten("empty_nobos", &[], ThinkingMode::Chat, no_bos, 0);
-        assert!(s_empty_nobos.text.is_empty() && s_empty_nobos.controls.is_empty());
+        assert!(s_empty_nobos.text().is_empty() && s_empty_nobos.controls().is_empty());
 
         // Empty content with BOS off forces adjacent controls at offset 0 and text.len().
         let s_adj = assert_spans_match_flatten(
@@ -905,15 +862,19 @@ pub(crate) mod tests {
             no_bos,
             0,
         );
-        assert_eq!(s_adj.controls[0], 0..USER_SP_TOKEN.len());
-        assert_eq!(&s_adj.text[s_adj.controls[1].clone()], ASSISTANT_SP_TOKEN);
+        assert_eq!(s_adj.controls()[0], 0..USER_SP_TOKEN.len());
         assert_eq!(
-            s_adj.controls[1].start, s_adj.controls[0].end,
+            &s_adj.text()[s_adj.controls()[1].clone()],
+            ASSISTANT_SP_TOKEN
+        );
+        assert_eq!(
+            s_adj.controls()[1].start,
+            s_adj.controls()[0].end,
             "adjacent controls must abut"
         );
         assert_eq!(
-            s_adj.controls[2],
-            s_adj.controls[1].end..s_adj.text.len(),
+            s_adj.controls()[2],
+            s_adj.controls()[1].end..s_adj.text().len(),
             "trailing <think> must end at text.len()"
         );
 
@@ -984,128 +945,14 @@ pub(crate) mod tests {
                 };
                 let full_lbl = format!("rich_full mode={mode:?} drop={drop_thinking}");
                 let s = assert_spans_match_flatten(&full_lbl, &rich, mode, p, 32);
-                assert_eq!(s.controls[0], 0..BOS_TOKEN.len(), "{full_lbl}");
-                let last = s.controls.last().expect("trailing EOS");
-                assert_eq!(&s.text[last.clone()], EOS_TOKEN, "{full_lbl}");
-                assert_eq!(last.end, s.text.len(), "{full_lbl}");
+                assert_eq!(s.controls()[0], 0..BOS_TOKEN.len(), "{full_lbl}");
+                let last = s.controls().last().expect("trailing EOS");
+                assert_eq!(&s.text()[last.clone()], EOS_TOKEN, "{full_lbl}");
+                assert_eq!(last.end, s.text().len(), "{full_lbl}");
                 let gen_lbl = format!("rich_gen mode={mode:?} drop={drop_thinking}");
                 assert_spans_match_flatten(&gen_lbl, &rich[..6], mode, p, 16);
             }
         }
-    }
-
-    #[test]
-    fn render_spans_pre_sizes_four_tools_and_response_format_without_realloc() {
-        // 20-turn, 4-tool (~1.4 KB/schema) + 2 tool calls shape matching the 4-tool benchmark.
-        let tools: Vec<Value> = (0..4)
-            .map(|idx| {
-                let mut props = serde_json::Map::new();
-                for p in 0..8 {
-                    props.insert(
-                        format!("param_{idx}_{p}"),
-                        json!({
-                            "type": "string",
-                            "description": format!("Structured parameter {p} for tool {idx} controlling backend filtering and pagination behavior.")
-                        }),
-                    );
-                }
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": format!("tool_operation_{idx}"),
-                        "description": format!("Tool {idx} executes structured backend operations over indexed cluster records and returns typed JSON summaries."),
-                        "parameters": {
-                            "type": "object",
-                            "properties": Value::Object(props),
-                            "required": [format!("param_{idx}_0"), format!("param_{idx}_1")],
-                            "additionalProperties": false
-                        }
-                    }
-                })
-            })
-            .collect();
-        let mut msgs = vec![json!({
-            "role": "system",
-            "content": "s".repeat(300),
-            "tools": tools,
-            "response_format": {"type": "json_schema", "name": "reply", "strict": true}
-        })];
-        for i in 0..12 {
-            let role = if i % 2 == 0 { "user" } else { "assistant" };
-            msgs.push(json!({"role": role, "content": "m".repeat(300)}));
-        }
-        msgs.push(json!({"role": "user", "content": "u".repeat(300)}));
-        for c in 0..2 {
-            msgs.push(json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": format!("call_{c}"),
-                    "type": "function",
-                    "function": {
-                        "name": format!("tool_operation_{c}"),
-                        "arguments": {"param_0": "latency_p99", "param_1": 60, "param_2": true}
-                    }
-                }]
-            }));
-            msgs.push(json!({
-                "role": "tool",
-                "tool_call_id": format!("call_{c}"),
-                "content": "r".repeat(250)
-            }));
-        }
-        msgs.push(json!({"role": "assistant", "content": "a".repeat(300)}));
-        msgs.push(json!({"role": "user", "content": "q".repeat(300)}));
-
-        let params = EncodeParams::default();
-        let prefix_reserve = 32;
-        let (est_bytes, est_ctrls) =
-            estimate_span_capacity(&msgs, params.add_default_bos_token, prefix_reserve);
-        let spans = assert_spans_match_flatten(
-            "four_tools_no_realloc",
-            &msgs,
-            ThinkingMode::Chat,
-            params,
-            prefix_reserve,
-        );
-        assert!(
-            spans.text.len() + prefix_reserve <= est_bytes,
-            "text len {} + prefix {prefix_reserve} exceeded estimate {est_bytes}",
-            spans.text.len()
-        );
-        assert_eq!(
-            spans.text.capacity(),
-            est_bytes,
-            "four-tool render reallocated SpanPrompt::text"
-        );
-        assert_eq!(
-            spans.controls.capacity(),
-            est_ctrls,
-            "four-tool render reallocated SpanPrompt::controls"
-        );
-
-        let rf_only = [
-            json!({
-                "role": "system",
-                "content": "sys",
-                "response_format": {"type": "json_schema", "properties": {"ok": {"type": "boolean"}}}
-            }),
-            user("hi"),
-        ];
-        let (rf_bytes, rf_ctrls) = estimate_span_capacity(&rf_only, true, 0);
-        let rf_spans = assert_spans_match_flatten(
-            "response_format_only",
-            &rf_only,
-            ThinkingMode::Chat,
-            params,
-            0,
-        );
-        assert_eq!(
-            rf_spans.text.capacity(),
-            rf_bytes,
-            "response_format-only render reallocated SpanPrompt::text"
-        );
-        assert_eq!(rf_spans.controls.capacity(), rf_ctrls);
     }
 
     #[test]

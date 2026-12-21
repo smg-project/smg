@@ -423,11 +423,11 @@ pub(crate) fn unmark(marked: &str) -> &str {
 }
 
 /// Flat prompt built directly with its control-token byte ranges, bypassing
-/// `marks::flatten`. Spans are recorded from `text.len()` at push time, so
-/// request text pushed via `push_str` cannot enter or shift one.
+/// `marks::flatten`. Spans are recorded from `text.len()` at push time, and
+/// private fields ensure callers can only append plain text via [`PromptSink`].
 pub(crate) struct SpanPrompt {
-    pub(crate) text: String,
-    pub(crate) controls: Vec<Range<usize>>,
+    text: String,
+    controls: Vec<Range<usize>>,
 }
 
 impl SpanPrompt {
@@ -439,6 +439,21 @@ impl SpanPrompt {
             text: String::with_capacity(text_bytes),
             controls: Vec::with_capacity(control_count),
         }
+    }
+
+    #[inline]
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[inline]
+    pub(crate) fn controls(&self) -> &[Range<usize>] {
+        &self.controls
+    }
+
+    #[inline]
+    pub(crate) fn into_text(self) -> String {
+        self.text
     }
 }
 
