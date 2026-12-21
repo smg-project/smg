@@ -63,9 +63,9 @@ pub(super) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// is gone the client sends GOAWAY ENHANCE_YOUR_CALM, failing every RPC on the connection.
 pub(super) const STREAM_WINDOW: u32 = 256 * 1024;
 
-/// Dedicated KV-event channels carry snapshot chunks isolated from `Generate` streams.
-/// Every gRPC frame is >= 5 bytes (a `load_only` `KvEventBatch` is 9 bytes); 1.5 GiB sizes h2's
-/// auto small-frame budget (768 MiB) above three full 4 MiB streams.
+/// Dedicated KV-event channels isolate snapshot chunks from `Generate`. Under unfragmented tonic
+/// framing (>= 5-byte gRPC message per HTTP/2 DATA frame; `load_only` is 9 bytes), 1.5 GiB sizes
+/// h2's 768 MiB small-frame budget for three 4 MiB streams (not arbitrary sub-message splits).
 pub(super) const KV_EVENT_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 pub(super) const KV_EVENT_CONNECTION_WINDOW: u32 = 1536 * 1024 * 1024;
 pub(super) const KV_MIN_FRAME_BYTES: usize = 5;

@@ -50,7 +50,10 @@ use rustls::{
     ClientConfig, RootCertStore,
 };
 use smg_worker::worker::{EngineDial, GrpcPolicyRefusal, GrpcSendPolicy};
-use tokio::sync::watch;
+use tokio::{
+    sync::watch,
+    time::{timeout, timeout_at, Instant},
+};
 use tokio_rustls::TlsConnector;
 use tonic::{
     codegen::{
@@ -77,8 +80,8 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const USER_AGENT_VALUE: &str = concat!("smg-grpc-client/", env!("CARGO_PKG_VERSION"));
 
-/// A dead connection is re-dialled under the next call, one dial at a time; callers that find it
-/// dead meanwhile share that dial's connection or failure.
+/// A dead connection is re-dialled by a single-flight dial task that outlives a cancelled caller;
+/// concurrent callers share that dial's connection or failure.
 #[derive(Clone)]
 pub struct Channel {
     shared: Arc<Shared>,
@@ -99,8 +102,8 @@ impl Service<Request<tonic::body::Body>> for Channel {
     type Error = BoxError;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
-    /// Always ready because tonic's generated clients report a readiness error as `Unknown` without
-    /// its source; a dead connection is re-dialled under the call.
+    /// Always ready because tonic's generated clients report readiness errors as `Unknown` without
+    /// source; a dead connection is re-dialled by a single-flight task that outlives dropped calls.
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
@@ -419,9 +422,28 @@ impl std::error::Error for SharedDialError {
 
 type DialRx = watch::Receiver<Option<Result<Connection, SharedDialError>>>;
 
+/// Grace beyond `connect_timeout` so a live dial delivers its own error before waiters evict it.
+const DIAL_SLOT_GRACE: Duration = Duration::from_millis(50);
+
+/// Cap on waiting for a KV-event sibling before falling back to the primary connection.
+const SIBLING_FALLBACK_WAIT: Duration = Duration::from_millis(500);
+
+fn slot_deadline(connect_timeout: Duration) -> Instant {
+    let grace = connect_timeout.min(DIAL_SLOT_GRACE);
+    crate::RequestDeadline::after(connect_timeout.saturating_add(grace)).at()
+}
+
 enum DialStart {
     Live(Connection),
-    InFlight(DialRx),
+    Started(u64, DialRx),
+    Joined(u64, Instant, DialRx),
+}
+
+struct DialSlot {
+    attempt: u64,
+    deadline: Instant,
+    rx: DialRx,
+    task: tokio::task::JoinHandle<()>,
 }
 
 fn unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -441,34 +463,37 @@ pub(crate) struct Shared {
     tls: Option<TlsDial>,
     stream_window: u32,
     connection_window: u32,
+    /// Primary channel for KV-event siblings; used when the sibling cannot become ready in time.
+    fallback: Option<Arc<Shared>>,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
-    /// Serialises dials; held inside the single-flight dial task.
+    /// Test hook: holding it parks the dial task before dialing.
+    #[cfg(test)]
     dial: Arc<tokio::sync::Mutex<()>>,
-    /// Single-flight dial; survives caller cancellation and aborts when `Shared` drops.
-    /// Outer lock: cleared only after `publish` sets `live`, so `start_dial` never starts
-    /// a second dial beside one that just connected. Never take it under `live`.
-    dialing: Mutex<Option<(DialRx, tokio::task::JoinHandle<()>)>>,
+    /// Single-flight dial `(next_attempt, active)`; survives caller cancellation, expires on
+    /// stalled runtimes, and aborts on `Shared::drop`. Outer lock; never take under `live`.
+    dialing: Mutex<(u64, Option<DialSlot>)>,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if let Some((_, task)) = unpoison(&self.dialing).take() {
-            task.abort();
+        if let Some(slot) = unpoison(&self.dialing).1.take() {
+            slot.task.abort();
         }
     }
 }
 
-struct ClearDialing(Option<Weak<Shared>>);
+struct ClearDialing(Option<(Weak<Shared>, u64)>);
 
 impl Drop for ClearDialing {
     fn drop(&mut self) {
-        if let Some(shared) = self.0.take().and_then(|w| w.upgrade()) {
-            let mut slot = unpoison(&shared.dialing);
-            if slot.as_ref().is_some_and(|(rx, _)| rx.is_closed()) {
-                *slot = None;
-            }
+        if let Some((shared, attempt)) =
+            self.0.take().and_then(|(w, a)| w.upgrade().map(|s| (s, a)))
+        {
+            unpoison(&shared.dialing)
+                .1
+                .take_if(|slot| slot.attempt == attempt && slot.rx.is_closed());
         }
     }
 }
@@ -529,9 +554,11 @@ impl Channel {
                 tls: s.tls.clone(),
                 stream_window: connection::KV_EVENT_STREAM_WINDOW,
                 connection_window: connection::KV_EVENT_CONNECTION_WINDOW,
+                fallback: Some(s.fallback.clone().unwrap_or_else(|| Arc::clone(s))),
                 live: Mutex::new(None),
+                #[cfg(test)]
                 dial: Arc::new(tokio::sync::Mutex::new(())),
-                dialing: Mutex::new(None),
+                dialing: Mutex::new((0, None)),
             }),
             policy: self.policy.clone(),
         }
@@ -643,9 +670,11 @@ impl Shared {
             tls,
             stream_window: connection::STREAM_WINDOW,
             connection_window: connection::CONNECTION_WINDOW,
+            fallback: None,
             live: Mutex::new(None),
+            #[cfg(test)]
             dial: Arc::new(tokio::sync::Mutex::new(())),
-            dialing: Mutex::new(None),
+            dialing: Mutex::new((0, None)),
         }))
     }
 
@@ -658,15 +687,33 @@ impl Shared {
 
     /// The shared connection, ready to take a stream: the live one once it
     /// has room for a stream (h2 queues the call behind the peer's
-    /// concurrency limit here, no error), else the one a dial under the
-    /// call gives.
+    /// concurrency limit here, no error), else the one the single-flight dial
+    /// task gives; that task outlives a caller that gives up.
     async fn ready(self: &Arc<Self>) -> Result<Connection, BoxError> {
+        let Some(primary) = &self.fallback else {
+            return self.ready_self().await;
+        };
+        let wait = self.connect_timeout.min(SIBLING_FALLBACK_WAIT);
+        let err: BoxError = match timeout(wait, self.ready_self()).await {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(err)) => err,
+            Err(elapsed) => elapsed.into(),
+        };
+        debug!(
+            "KV-event sibling to {} failed ({err}); falling back to primary",
+            peer_of(&self.origin)
+        );
+        primary.ready_self().await
+    }
+
+    async fn ready_self(self: &Arc<Self>) -> Result<Connection, BoxError> {
         if let Some(mut live) = self.live() {
             if poll_fn(|cx| live.requests.poll_ready(cx)).await.is_ok() {
                 return Ok(live);
             }
         }
-        let mut conn = resolve_dial(self.start_dial())
+        let mut conn = self
+            .resolve_dial()
             .await
             .map_err(|e| ConnectError(Box::new(e)))?;
         poll_fn(|cx| conn.requests.poll_ready(cx))
@@ -675,45 +722,98 @@ impl Shared {
         Ok(conn)
     }
 
+    async fn resolve_dial(self: &Arc<Self>) -> Result<Connection, SharedDialError> {
+        loop {
+            match self.start_dial() {
+                DialStart::Live(conn) => return Ok(conn),
+                DialStart::Started(attempt, mut rx) => match await_dial(&mut rx).await {
+                    Some(result) => return result,
+                    None if unpoison(&self.dialing).0 != attempt => continue,
+                    None => return Err(SharedDialError::new("dial task ended")),
+                },
+                DialStart::Joined(attempt, deadline, mut rx) => {
+                    if let Ok(Some(result)) = timeout_at(deadline, await_dial(&mut rx)).await {
+                        return result;
+                    }
+                    if let Some(result) = rx.borrow().as_ref() {
+                        return result.clone();
+                    }
+                    self.expire_dial(attempt);
+                }
+            }
+        }
+    }
+
     fn start_dial(self: &Arc<Self>) -> DialStart {
-        let mut dialing = unpoison(&self.dialing);
+        let mut state = unpoison(&self.dialing);
         if let Some(mut live) = self.live() {
             let mut probe = Context::from_waker(Waker::noop());
             if !matches!(live.requests.poll_ready(&mut probe), Poll::Ready(Err(_))) {
                 return DialStart::Live(live);
             }
         }
-        if let Some((rx, _)) = dialing.as_ref() {
-            if !rx.is_closed() {
-                return DialStart::InFlight(rx.clone());
+        if let Some(slot) = &state.1 {
+            if !slot.rx.is_closed() && Instant::now() < slot.deadline {
+                return DialStart::Joined(slot.attempt, slot.deadline, slot.rx.clone());
             }
-            *dialing = None;
+            if let Some(stale) = state.1.take() {
+                stale.task.abort();
+            }
         }
+        state.0 += 1;
+        let attempt = state.0;
+        let deadline = slot_deadline(self.connect_timeout);
         let (tx, rx) = watch::channel(None);
-        let (weak, dial_lock) = (Arc::downgrade(self), Arc::clone(&self.dial));
+        let weak = Arc::downgrade(self);
+        #[cfg(test)]
+        let dial_lock = Arc::clone(&self.dial);
         #[expect(
             clippy::disallowed_methods,
             reason = "single-flight dial bounded by connect_timeout; survives short caller deadlines and aborts on Shared::drop"
         )]
         let task = tokio::spawn(async move {
             // `result_tx` drops before `clear`, so `ClearDialing` only clears closed slots.
-            let mut clear = ClearDialing(Some(weak.clone()));
+            let mut clear = ClearDialing(Some((weak.clone(), attempt)));
             let result_tx = tx;
-            let _guard = dial_lock.lock().await;
+            #[cfg(test)]
+            drop(dial_lock.lock().await);
             let result = dial_once(&weak).await;
-            let Some(shared) = weak.upgrade() else {
-                return;
-            };
-            let mut slot = unpoison(&shared.dialing);
-            if let Ok(conn) = &result {
-                shared.publish(conn.clone());
+            if let Some(shared) = weak.upgrade() {
+                shared.finish_dial(attempt, result, result_tx);
             }
-            let _ = result_tx.send(Some(result));
-            *slot = None;
             clear.0 = None;
         });
-        *dialing = Some((rx.clone(), task));
-        DialStart::InFlight(rx)
+        state.1 = Some(DialSlot {
+            attempt,
+            deadline,
+            rx: rx.clone(),
+            task,
+        });
+        DialStart::Started(attempt, rx)
+    }
+
+    fn expire_dial(&self, attempt: u64) {
+        let mut state = unpoison(&self.dialing);
+        if let Some(stale) = state.1.take_if(|s| s.attempt == attempt) {
+            state.0 += 1;
+            stale.task.abort();
+        }
+    }
+
+    fn finish_dial(
+        &self,
+        attempt: u64,
+        result: Result<Connection, SharedDialError>,
+        result_tx: watch::Sender<Option<Result<Connection, SharedDialError>>>,
+    ) {
+        let mut state = unpoison(&self.dialing);
+        if state.1.as_ref().is_some_and(|s| s.attempt == attempt) {
+            if let Ok(conn) = &result {
+                self.publish(conn.clone());
+            }
+            let _ = result_tx.send(Some(result));
+            state.1 = None;
+        }
     }
 
     fn publish(&self, connection: Connection) {
@@ -727,16 +827,11 @@ impl Shared {
     }
 }
 
-async fn resolve_dial(started: DialStart) -> Result<Connection, SharedDialError> {
-    let mut rx = match started {
-        DialStart::Live(conn) => return Ok(conn),
-        DialStart::InFlight(rx) => rx,
-    };
+async fn await_dial(rx: &mut DialRx) -> Option<Result<Connection, SharedDialError>> {
     rx.wait_for(Option::is_some)
         .await
         .ok()
         .and_then(|g| g.as_ref().cloned())
-        .unwrap_or_else(|| Err(SharedDialError::new("dial task ended")))
 }
 
 async fn dial_once(weak: &Weak<Shared>) -> Result<Connection, SharedDialError> {
