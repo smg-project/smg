@@ -234,7 +234,7 @@ The reader knows no unit of a metric, and takes a token metric under it unchecke
 
 Two names in `metrics` have role or host limits of their own.
 `sent.uncached_tokens` works for the `single` role in a host's own process and in the standalone service.
-A load limit of the `prefill` or `decode` role takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
+It also works for `prefill` and `decode` in both modes when `pd-pair` and `epd` bindings alone name the admission.
 Every other load limit refuses it.
 
 `candidate.in_flight` works for the `single` and `prefill` roles under a host that says `counting_worker_load`.
@@ -425,7 +425,7 @@ A request may always ask for less.
 | `header.name` | string | Lower case; listed in `view.headers` | Required in `header` | A request header. |
 | `header.values` | list of strings | Unique | `[]`: the header being present is enough | The values that match. |
 | `prompt_tokens` | map of `min` and `max` | 0 to 4294967295 | Unset | The request's prompt size, as a closed range. |
-| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; where the engine estimates it: an SMG gateway, and the standalone controller on a `single` binding | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a prefill. |
+| `uncached_tokens` | map of `min` and `max` | 0 to 4294967295; where the engine estimates it: an SMG gateway, and the standalone controller on `single`, `pd-pair` and `epd` bindings | Unset | The request's estimated uncached tokens, as a closed range: its prompt size less the deepest prefix the index of cache events holds for a worker, or for a prefill. |
 
 ### `bindings[].overload`
 

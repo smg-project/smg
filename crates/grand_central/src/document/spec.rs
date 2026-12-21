@@ -1707,10 +1707,9 @@ pub struct LoadLimitMetric {
     /// worker, under a host that says `counting_worker_load`). `single` also
     /// takes `sent.uncached_tokens` (a send counts at the prompt left to
     /// prefill, and a request at its estimate of that). `prefill` and
-    /// `decode` take `sent.uncached_tokens` in a host's own process where
-    /// `pd-pair` and `epd` bindings alone name its admission: the standalone
-    /// service refuses it there. A decode worker prefills nothing, so
-    /// `sent.uncached_tokens` reads whole tokens in that role.
+    /// `decode` take `sent.uncached_tokens` where `pd-pair` and `epd`
+    /// bindings alone name its admission. A decode worker prefills nothing,
+    /// so `sent.uncached_tokens` reads whole tokens in that role.
     pub name: String,
     /// What one unit of the value counts: a number above zero, at most
     /// 1e15 (default 1).

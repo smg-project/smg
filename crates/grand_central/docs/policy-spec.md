@@ -694,9 +694,9 @@ A queue states what the scheduler keeps for the priorities it holds:
 - A load limit of the `single` role takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
 
-- A load limit of the `prefill` or `decode` role takes the name in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
-  In the `decode` role it reads whole tokens: a decode worker prefills nothing.
-  Any other refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
+- A `prefill` or `decode` load limit also takes it when `pd-pair` and `epd` bindings alone name the admission, locally or at a controller.
+  In `decode` it reads whole tokens.
+  Any other role refuses it: [A request's size](admission.md#a-requests-size).
 
 - A spec whose load limit reads that name at a depth of 256 blocks or fewer gets one warning at its start, as a match by the estimate does.
 
@@ -1292,7 +1292,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
 Only a host whose engine takes the estimate takes the field.
 The engine's placing calls take it, and their sum says so: `StageRegistry::asking_by_placing_calls`.
 An SMG gateway says that sum.
-The standalone controller takes the estimate too, of a `single` request alone.
+The standalone controller takes the estimate too, on a binding of any plan.
 Every other host refuses the field as not in this build.
 
 In a host's own process the field stands on a binding of any plan: `single`, `pd-pair` or `epd`.
@@ -1300,12 +1300,11 @@ In a host's own process the field stands on a binding of any plan: `single`, `pd
 There the field stands beside `override: allowed`.
 A request that names its profile is estimated once, where the binding that takes it is looked up, and its decision goes by that number.
 
-Under the standalone controller the field stands on a `single` binding alone.
+Under the standalone controller the field stands on `single`, `pd-pair` and `epd` bindings.
 No frame carries an estimate, so the controller takes one where it decides the frame.
-It reads the frame's block hashes in its own index of cache events, over its own list of the model's workers.
+It reads the frame's block hashes in its cache-event index over the model's workers (for pairs and `epd`, the prefill list).
 
-- The controller refuses the field on a `pd-pair` and on an `epd` binding, by the field's path.
-  No frame of a pair or of an encode request is estimated.
+- A pair's decode that is decided after its prefill takes no new estimate: it reuses the estimate stored from the pair's first call.
 
 - A frame is made where no estimate is taken.
   Its key, its places on a hash ring and the profile it names are read off the binding that its whole prompt finds.
@@ -1584,7 +1583,7 @@ A `pd-pair` or an `epd` binding of such a spec can name a `shadow` for each side
 A binding under `pd-pair` or under `epd` can state any request field.
 A host takes it where the engine runs in its own process, and the standalone service takes it too.
 As under `single`, a tenant match needs a host that states tenants, and a priority match works under every catalog.
-`match.uncached_tokens` on such a binding needs a host whose engine takes a pair's estimate, and no standalone service does: [its rules](#the-estimated-uncached-tokens).
+`match.uncached_tokens` on such a binding needs a host whose engine takes an estimate, including the standalone service: [its rules](#the-estimated-uncached-tokens).
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -3178,7 +3177,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | Field | What is refused | Its shape |
 |---|---|---|
 | `match.tenant` | Any value, under a host that states no tenant. | An id listed in `tenants`. |
-| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate, and on a `pd-pair` or an `epd` binding under the standalone controller. | `min` and `max`. |
+| `match.uncached_tokens` | Any bounds, under a host whose engine takes no estimate. | `min` and `max`. |
 | `labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Ids listed in `tenants`, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |

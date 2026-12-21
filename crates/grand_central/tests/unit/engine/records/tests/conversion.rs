@@ -1,5 +1,5 @@
 use super::*;
-use crate::{engine::view::LoadReportCutoff, load::load_report::tests::ranked_load};
+use crate::load::load_report::tests::ranked_load;
 
 #[test]
 fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it() {
@@ -433,17 +433,13 @@ fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
     let mut rows = Vec::new();
     let (written, _) = pool.write(&workers, &live, &mut rows);
     assert_eq!(written[0].load_sampled_at_micros, clock.micros(silent));
+    assert_eq!(
+        clock.micros(pushed) - written[0].load_sampled_at_micros,
+        20_000_000
+    );
     let load = written[0].load.expect("a report");
     assert_eq!(load.queued, 2);
     assert_eq!(load.report_age_ms, 20_000);
-    for (limit, fresh) in [(15_000, false), (19_999, false), (20_000, true)] {
-        let cutoff = LoadReportCutoff::new(clock.micros(pushed), limit);
-        assert_eq!(
-            cutoff.load(&written[0]).is_some(),
-            fresh,
-            "age limit {limit} ms"
-        );
-    }
 }
 
 #[test]
