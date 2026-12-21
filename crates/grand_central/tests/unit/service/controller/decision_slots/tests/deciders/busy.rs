@@ -414,6 +414,7 @@ async fn a_long_budget_ask_is_capped_by_admit_horizon_past_base_queue_depth() {
     let cap = usize::try_from((ADMIT_HORIZON / 2).as_nanos() / 10_000).expect("fits usize");
     assert!(!fast.would_outlast(cap - 2, long));
     assert!(fast.would_outlast(cap - 1, long));
+    assert!(fast.would_outlast(BASE_QUEUE_DEPTH, Duration::from_millis(2)));
 
     let bed = leading([]);
     let (queue, _jobs) = std_mpsc::sync_channel(BASE_QUEUE_DEPTH + 2);
@@ -507,6 +508,12 @@ async fn a_dropped_decider_clears_backlog_so_subsequent_submits_report_gone() {
     assert_eq!(ewma, Some(7_000_000));
     backlog.record_service(Duration::from_millis(15), &mut ewma);
     assert_eq!(ewma, Some(8_000_000));
+    let zero_sample = ShardBacklog::default();
+    let mut zero_ewma = None;
+    zero_sample.record_service(Duration::ZERO, &mut zero_ewma);
+    assert!(zero_sample.would_outlast(1, Duration::ZERO));
+    zero_sample.ended();
+    assert!(!zero_sample.would_outlast(1, Duration::ZERO));
 
     let bed = leading([]);
     let decider = deciding(&bed);
@@ -648,6 +655,49 @@ async fn a_shard_subtracts_elapsed_pre_submit_time_from_the_admitted_budget() {
     for id in [2, 5, 7] {
         let answer = bed.answer().await;
         assert_eq!(answer.request_id, [id]);
+        assert!(bed.workers.contains(&picked(&answer)));
+    }
+}
+
+#[tokio::test]
+async fn a_fast_shard_admits_production_queue_depth_ordinary_jobs_and_refuses_the_next() {
+    let (reached, at_read) = std_mpsc::sync_channel(1);
+    let (release, go) = std_mpsc::sync_channel(1);
+    let steps = [
+        Step::At(Duration::ZERO),
+        Step::At(Duration::from_micros(1)),
+        Step::Hold { reached, go },
+    ];
+    let mut bed = bed(Some(preset("random", 1)), true, (1, QUEUE_DEPTH), steps);
+    let (sender, answers) = mpsc::channel(QUEUE_DEPTH + 2);
+    bed.sender = sender;
+    bed.answers = answers;
+
+    let first = bed.ask(frame(1, 1)).await;
+    assert!(bed.workers.contains(&picked(&first)));
+
+    let at = Duration::from_micros(1);
+    assert_eq!(bed.submit_at(frame(2, 2), GATEWAY, at), None);
+    at_read
+        .recv_timeout(PATIENCE)
+        .expect("the decider took the held request");
+
+    let ordinary = |idx: u16| {
+        let mut req = frame(0, u64::from(idx));
+        req.request_id = idx.to_be_bytes().to_vec();
+        req
+    };
+    for idx in 1..=1_024_u16 {
+        assert_eq!(bed.submit_at(ordinary(idx), GATEWAY, at), None);
+    }
+    assert_eq!(
+        bed.submit_at(ordinary(1_025), GATEWAY, at),
+        Some(Refused::Full)
+    );
+
+    release.send(()).expect("the decider waits for the case");
+    for _ in 0..=1_024 {
+        let answer = bed.answer().await;
         assert!(bed.workers.contains(&picked(&answer)));
     }
 }

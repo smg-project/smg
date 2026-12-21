@@ -547,13 +547,9 @@ impl ShardBacklog {
     }
 
     fn try_admit(&self, again: bool, mut budget: impl FnMut() -> Duration) -> bool {
-        let mut left = None;
         self.in_flight
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |ahead| {
-                (again
-                    || ahead == 0
-                    || !self.would_outlast(ahead, *left.get_or_insert_with(&mut budget)))
-                .then_some(ahead + 1)
+                (again || ahead == 0 || !self.would_outlast(ahead, budget())).then_some(ahead + 1)
             })
             .is_ok()
     }
@@ -571,7 +567,7 @@ impl ShardBacklog {
             }
         };
         *ewma = Some(next);
-        self.service_ns.store(next, Ordering::Relaxed);
+        self.service_ns.store(next.max(1), Ordering::Relaxed);
     }
 
     fn ended(&self) {

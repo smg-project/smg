@@ -24,7 +24,8 @@ use tokio::{
 use super::{
     decode_call, watched, Clock, DecideCounter, DecideStats, Deciding, DecisionCall, DecisionSlots,
     FiledBeside, FrameBlockSizes, Hand, Job, Part, Reads, Refused, Shard, ShardBacklog,
-    ADMIT_HORIZON, BASE_QUEUE_DEPTH, INITIAL_SERVICE_NS, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
+    ADMIT_HORIZON, BASE_QUEUE_DEPTH, INITIAL_SERVICE_NS, LOOK_CAP, LOOK_FLOOR, PARTS, QUEUE_DEPTH,
+    TERM_MARK,
 };
 use crate::{
     document::spec::{self, AppliedSpec, PolicySpec},

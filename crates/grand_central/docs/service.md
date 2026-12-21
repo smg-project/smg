@@ -184,8 +184,10 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 - At a shutdown `/readiness` answers 503 at once; the listeners take calls for `--shutdown-settle-secs` more, then close within the grace period.
 
-- A shard of `--decide-shards` that is full or whose backlog would outlast the admission budget answers `Busy` (`queue_depth`).
+- A shard of `--decide-shards` answers `Busy` (`queue_depth`) when its 1,024-job queue is full, or when backlog reaches half the request's remaining budget at measured decision time.
   The gateway then decides the request, or holds it and asks again.
+
+- Past 128 jobs in the shard that half is at most 2.5 ms, and a request that repeats an unanswered ask (`again`) is refused only by a full queue.
 
 - `RUST_LOG` can set the log filter.
 
