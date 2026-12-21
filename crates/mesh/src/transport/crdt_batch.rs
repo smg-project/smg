@@ -50,15 +50,23 @@ fn estimated_op_size(op: &CrdtOp) -> usize {
 
 /// Reserve space for the envelope: tonic can reject frames above `MAX_MESSAGE_SIZE` and tear down
 /// the stream.
+#[cfg(test)]
 pub fn build_crdt_batches(ops: &[Operation], max_bytes: usize) -> Vec<CrdtBatch> {
+    build_tagged_crdt_batches(ops.iter().map(|op| (op, false)), max_bytes)
+}
+
+pub(crate) fn build_tagged_crdt_batches<'a>(
+    ops: impl IntoIterator<Item = (&'a Operation, bool)>,
+    max_bytes: usize,
+) -> Vec<CrdtBatch> {
     let mut out = Vec::new();
     let mut current: Vec<CrdtOp> = Vec::new();
     let mut current_bytes = 0usize;
-    for op in ops {
+    for (op, is_emw) in ops {
         // A pre-upgrade peer drops the marker but acks the batch before merging, so keep its
-        // logical `Remove` in the same batch when the pair fits, or emit `Remove` first so
-        // backpressure in `send_round` never delivers the marker ahead of the delete.
-        let companion = relayed_tombstone_remove(op).map(|remove| op_to_proto(&remove));
+        // logical `Remove` in the same batch; only actual `EpochMaxWins` ops carry markers.
+        let companion = is_emw.then(|| relayed_tombstone_remove(op)).flatten();
+        let companion = companion.as_ref().map(op_to_proto);
         let proto = op_to_proto(op);
         let size = estimated_op_size(&proto) + companion.as_ref().map_or(0, estimated_op_size);
         if !current.is_empty() && current_bytes.saturating_add(size) > max_bytes {
@@ -68,11 +76,6 @@ pub fn build_crdt_batches(ops: &[Operation], max_bytes: usize) -> Vec<CrdtBatch>
             current_bytes = 0;
         }
         if let Some(remove) = companion {
-            if size > max_bytes {
-                out.push(CrdtBatch { ops: vec![remove] });
-                out.push(CrdtBatch { ops: vec![proto] });
-                continue;
-            }
             current.push(remove);
         }
         current_bytes += size;
@@ -132,16 +135,14 @@ pub fn wrap_crdt_ack(watermark: &CrdtWatermark, sequence: u64, self_name: &str) 
     }
 }
 
-/// Returns the highest valid version per key, including replays; the caller should ack only
+/// Returns the highest admitted version per key, including replays; the caller should ack only
 /// nonempty watermarks.
 pub fn dispatch_crdt_batch(mesh_kv: &MeshKV, batch: CrdtBatch) -> CrdtWatermark {
     let ops: Vec<Operation> = batch.ops.into_iter().filter_map(proto_to_op).collect();
     if ops.is_empty() {
         return CrdtWatermark::new();
     }
-    let ack = CrdtWatermark::from_ops(&ops);
-    mesh_kv.merge_crdt_ops(ops);
-    ack
+    mesh_kv.merge_crdt_ops(ops)
 }
 
 #[cfg(test)]

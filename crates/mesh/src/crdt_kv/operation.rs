@@ -63,6 +63,9 @@ pub struct CrdtChange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationLog {
     operations: Vec<Operation>,
+    /// Leading `operations` slice exported by `EpochMaxWins` engines.
+    #[serde(skip)]
+    epoch_max_wins_ops: usize,
 }
 
 impl OperationLog {
@@ -71,11 +74,19 @@ impl OperationLog {
     pub fn new() -> Self {
         Self {
             operations: Vec::new(),
+            epoch_max_wins_ops: 0,
         }
     }
 
-    pub(super) fn from_operations(operations: Vec<Operation>) -> Self {
-        Self { operations }
+    pub(super) fn from_operations(operations: Vec<Operation>, epoch_max_wins_ops: usize) -> Self {
+        Self {
+            operations,
+            epoch_max_wins_ops,
+        }
+    }
+
+    pub(crate) fn is_epoch_max_wins(&self, index: usize) -> bool {
+        index < self.epoch_max_wins_ops
     }
 
     pub fn append(&mut self, operation: Operation) {

@@ -214,7 +214,9 @@ impl LwwEngine {
     }
 
     fn append_op(&self, op: Operation) {
-        self.log.append(op, || self.metadata.len(), Self::lww_fold);
+        let mut l = self.log.write();
+        self.log
+            .append(&mut l, op, || self.metadata.len(), Self::lww_fold);
     }
 
     /// Compaction retains a winner for every key, including tombstoned keys.
@@ -333,7 +335,8 @@ impl NamespaceCrdtEngine for LwwEngine {
             .collect();
         unseen.sort_by_key(|op| (op.timestamp(), op.replica_id()));
 
-        self.log.merge_batch(&unseen, Self::lww_fold);
+        self.log
+            .merge_batch(&mut self.log.write(), &unseen, Self::lww_fold);
 
         let before = values_before(&unseen, |key| self.store.get(key));
 
@@ -400,7 +403,7 @@ impl NamespaceCrdtEngine for LwwEngine {
             }
         }
         if !purged.is_empty() {
-            self.log.retain(|op| {
+            self.log.retain(&mut self.log.write(), |op| {
                 purged
                     .get(op.key())
                     .is_none_or(|gc_version| (op.timestamp(), op.replica_id()) > *gc_version)

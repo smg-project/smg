@@ -48,6 +48,11 @@ impl RateLimitEngine {
         }
     }
 
+    fn append_op(&self, log: &mut crate::crdt_kv::OperationLog, op: Operation) {
+        self.log
+            .append(log, op, || self.entries.len(), Self::epoch_max_wins_fold);
+    }
+
     fn epoch_max_wins_fold(ops: &[Operation]) -> Option<Operation> {
         ratelimit::compact_operations(ops.iter())
     }
@@ -184,6 +189,18 @@ fn tombstone_version_of(state: &RateLimitState) -> Option<RateLimitVersion> {
 }
 
 impl NamespaceCrdtEngine for RateLimitEngine {
+    fn is_epoch_max_wins(&self) -> bool {
+        true
+    }
+
+    fn accepts_key(&self, key: &str) -> bool {
+        let ok = key.len() <= ratelimit::MAX_EPOCH_MAX_WINS_KEY_BYTES;
+        if !ok {
+            tracing::warn!(len = key.len(), "rejecting oversized EpochMaxWins key");
+        }
+        ok
+    }
+
     fn put_local(&self, key: &str, value: Vec<u8>) -> Option<Vec<u8>> {
         let mut log = self.log.write();
         let timestamp = self.clock.tick();
@@ -193,12 +210,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
 
         if outcome.changed {
             let op = Operation::insert(key.to_string(), value, timestamp, self.replica_id);
-            self.log.append_locked(
-                &mut log,
-                op,
-                || self.entries.len(),
-                Self::epoch_max_wins_fold,
-            );
+            self.append_op(&mut log, op);
             self.generation.fetch_add(1, Ordering::Release);
             debug!(
                 "RateLimitEngine insert: key={}, timestamp={}, replica={}",
@@ -224,12 +236,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
         let outcome = self.merge_remove(key, version);
         if outcome.changed {
             let op = Operation::remove(key.to_string(), timestamp, self.replica_id);
-            self.log.append_locked(
-                &mut log,
-                op,
-                || self.entries.len(),
-                Self::epoch_max_wins_fold,
-            );
+            self.append_op(&mut log, op);
             self.generation.fetch_add(1, Ordering::Release);
         }
         // Only Live -> Tombstone displaces a shard. A lower-version remove can
@@ -289,39 +296,34 @@ impl NamespaceCrdtEngine for RateLimitEngine {
 
         let mut log = self.log.write();
         let touched: HashSet<&str> = ops.iter().map(Operation::key).collect();
-        let mut existing_by_key: HashMap<&str, Vec<&Operation>> = HashMap::new();
+        let mut existing: HashMap<&str, Vec<&Operation>> = HashMap::new();
         for op in log.operations() {
             if touched.contains(op.key()) {
-                existing_by_key.entry(op.key()).or_default().push(op);
+                existing.entry(op.key()).or_default().push(op);
             }
         }
-        let prior: HashMap<String, (RateLimitState, RateLimitVersion)> = existing_by_key
-            .into_iter()
-            .filter_map(|(key, key_ops)| {
-                ratelimit::compact_state(key_ops).map(|s| (key.to_string(), s))
-            })
+        let prior: HashMap<String, _> = existing
+            .into_values()
+            .filter_map(|v| ratelimit::compact_state(v).map(|(k, s, w)| (k, (s, w))))
             .collect();
 
         // Bump the outer wire version (never logical timestamps) past what peers acked when a
         // remote op changes the canonical state or recreates a key below the post-GC floor.
         // Compare timestamps alone: a legacy ack `(ts, ReplicaId::MAX)` hides every op at `ts`.
         let gc_floor = self.gc_wire_floor.load(Ordering::Acquire);
-        self.log.merge_batch_locked(&mut log, &ops, |key_ops| {
-            let key = key_ops.first()?.key();
-            let (after_state, mut wire_version) = ratelimit::compact_state(key_ops.iter())?;
-            if touched.contains(key) {
-                let bump_above = match prior.get(key) {
-                    Some((before_state, before_ver)) => (after_state != *before_state
-                        && wire_version.timestamp <= before_ver.timestamp)
-                        .then_some(before_ver.timestamp),
-                    None => (wire_version.timestamp < gc_floor).then(|| gc_floor.saturating_sub(1)),
-                };
-                if let Some(floor_ts) = bump_above {
-                    let timestamp = self.clock.update(floor_ts);
-                    wire_version = RateLimitVersion::new(timestamp, self.replica_id);
+        self.log.merge_batch(&mut log, &ops, |key_ops| {
+            let (key, after, mut wire) = ratelimit::compact_state(key_ops.iter())?;
+            if touched.contains(key.as_str()) {
+                let ts = wire.timestamp;
+                if let Some(floor) = match prior.get(&key) {
+                    Some((s, v)) if after != *s && ts <= v.timestamp => Some(v.timestamp),
+                    None if ts < gc_floor => Some(gc_floor.saturating_sub(1)),
+                    _ => None,
+                } {
+                    wire = RateLimitVersion::new(self.clock.update(floor), self.replica_id);
                 }
             }
-            after_state.into_operation(key.to_string(), Some(wire_version))
+            after.into_operation(key, wire)
         });
 
         let before = values_before(&ops, |key| self.current_encoded(key));
@@ -374,6 +376,7 @@ impl NamespaceCrdtEngine for RateLimitEngine {
 
         let mut log = self.log.write();
         let mut removed = 0;
+        let mut next_floor = 0u64;
         let mut purged: HashMap<String, RateLimitVersion> = HashMap::new();
         for key in candidates {
             let was_removed = self.entries.remove_if(&key, |_, entry| {
@@ -385,28 +388,23 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             if let Some((key, entry)) = was_removed {
                 removed += 1;
                 if let RateLimitState::Tombstone(version) = entry.state {
+                    next_floor = next_floor.max(version.timestamp.saturating_add(1));
                     purged.insert(key, version);
                 }
             }
         }
         if !purged.is_empty() {
-            let mut next_floor = 0u64;
-            for tombstone in purged.values() {
-                next_floor = next_floor.max(tombstone.timestamp.saturating_add(1));
-            }
-            self.log.retain_locked(&mut log, |op| {
+            self.log.retain(&mut log, |op| {
                 let keep = purged
                     .get(op.key())
-                    .is_none_or(|tombstone| ratelimit::op_exceeds_tombstone(op, *tombstone));
+                    .is_none_or(|t| ratelimit::op_exceeds_tombstone(op, *t));
                 if !keep {
                     next_floor = next_floor.max(op.timestamp().saturating_add(1));
                 }
                 keep
             });
             self.gc_wire_floor.fetch_max(next_floor, Ordering::AcqRel);
-            if next_floor > 0 {
-                self.clock.update(next_floor.saturating_sub(1));
-            }
+            self.clock.update(next_floor.saturating_sub(1));
         }
         removed
     }

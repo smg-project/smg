@@ -14,7 +14,7 @@ use crate::{
     },
     transport::{
         crdt_batch::{
-            build_crdt_batches, crdt_ack_to_watermark, dispatch_crdt_batch, wrap_crdt_ack,
+            build_tagged_crdt_batches, crdt_ack_to_watermark, dispatch_crdt_batch, wrap_crdt_ack,
             wrap_crdt_batch,
         },
         limits::{MAX_STREAM_CHUNK_BYTES, STREAM_IDLE_TIMEOUT},
@@ -75,18 +75,18 @@ pub(crate) fn send_round<S: StreamSink>(
     next_sequence: &mut impl FnMut() -> u64,
     sink: &S,
 ) -> RoundOutcome {
-    let crdt_ops: Vec<_> = {
-        let acked = acked.read();
-        stream_batch
-            .crdt_ops
-            .operations()
+    let acked = acked.read();
+    let log = &stream_batch.crdt_ops;
+    let crdt_batches = build_tagged_crdt_batches(
+        log.operations()
             .iter()
-            .filter(|op| acked.allows(op))
-            .cloned()
-            .collect()
-    };
+            .enumerate()
+            .filter_map(|(i, op)| acked.allows(op).then_some((op, log.is_epoch_max_wins(i)))),
+        MAX_STREAM_CHUNK_BYTES,
+    );
+    drop(acked);
     let mut crdt_backpressured = false;
-    for crdt_batch in build_crdt_batches(&crdt_ops, MAX_STREAM_CHUNK_BYTES) {
+    for crdt_batch in crdt_batches {
         match sink.try_send(wrap_crdt_batch(crdt_batch, next_sequence(), self_name)) {
             Ok(()) => {}
             Err(SinkError::Full) => {

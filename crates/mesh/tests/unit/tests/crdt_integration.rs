@@ -13,16 +13,31 @@ use crate::{
     service::gossip::{CrdtAck, CrdtBatch, CrdtKeyVersion},
     transport::{
         crdt_batch::{
-            build_crdt_batches, crdt_ack_to_watermark, dispatch_crdt_batch, wrap_crdt_batch,
+            build_crdt_batches, build_tagged_crdt_batches, crdt_ack_to_watermark,
+            dispatch_crdt_batch, wrap_crdt_batch,
         },
         limits::{MAX_MESSAGE_SIZE, MAX_STREAM_CHUNK_BYTES},
     },
     MergeStrategy,
 };
 
+fn build_log_batches(
+    log: &OperationLog,
+    acked: &CrdtWatermark,
+    max_bytes: usize,
+) -> Vec<CrdtBatch> {
+    build_tagged_crdt_batches(
+        log.operations()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| acked.allows(op).then_some((op, log.is_epoch_max_wins(i)))),
+        max_bytes,
+    )
+}
+
 fn deliver_crdt(sender: &MeshKV, receiver: &MeshKV) {
     let ops = sender.collect_round_batch().crdt_ops;
-    for batch in build_crdt_batches(ops.operations(), MAX_STREAM_CHUNK_BYTES) {
+    for batch in build_log_batches(&ops, &CrdtWatermark::new(), MAX_STREAM_CHUNK_BYTES) {
         dispatch_crdt_batch(receiver, batch);
     }
 }
@@ -39,8 +54,8 @@ fn pending_ops(sender: &MeshKV, acked: &CrdtWatermark) -> Vec<Operation> {
 }
 
 fn deliver_crdt_watermarked(sender: &MeshKV, receiver: &MeshKV, acked: &mut CrdtWatermark) {
-    let ops = pending_ops(sender, acked);
-    for batch in build_crdt_batches(&ops, MAX_STREAM_CHUNK_BYTES) {
+    let ops = sender.collect_round_batch().crdt_ops;
+    for batch in build_log_batches(&ops, acked, MAX_STREAM_CHUNK_BYTES) {
         let ack = dispatch_crdt_batch(receiver, batch);
         acked.merge_max(&ack);
     }
@@ -967,17 +982,22 @@ fn epoch_max_wins_relayed_tombstone_batch_pairs_logical_remove_for_older_peers()
         Operation::remove(key.to_string(), 500, tomb_replica),
     );
 
-    let pending = pending_ops(&relay, &acked);
+    let log = relay.collect_round_batch().crdt_ops;
     // Prefix costs 233 B, Remove 90 B, marker 130 B: 380 B fits prefix plus one op (323/363 B)
     // but not both (453 B), so only pair-aware batching leaves the prefix alone in batch 0.
-    let mut with_prefix = vec![Operation::insert(
+    let pad = Operation::insert(
         "rl:global:pad".to_string(),
         vec![0u8; 160],
         10,
         crate::crdt_kv::ReplicaId::new(),
-    )];
-    with_prefix.extend(pending.iter().cloned());
-    let batches = build_crdt_batches(&with_prefix, 380);
+    );
+    let tagged_with_prefix = std::iter::once((&pad, false)).chain(
+        log.operations()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| acked.allows(op).then_some((op, log.is_epoch_max_wins(i)))),
+    );
+    let batches = build_tagged_crdt_batches(tagged_with_prefix, 380);
     assert_eq!(
         batches.len(),
         2,
@@ -1018,7 +1038,7 @@ fn epoch_max_wins_relayed_tombstone_batch_pairs_logical_remove_for_older_peers()
 
     // Simulate a pre-upgrade peer whose EpochMaxWins decoder drops tombstone-only inserts
     // (`decode_epoch_count(&op.value).is_none()`), while still acking the whole batch first.
-    let wire_batches = build_crdt_batches(&pending, MAX_STREAM_CHUNK_BYTES);
+    let wire_batches = build_log_batches(&log, &acked, MAX_STREAM_CHUNK_BYTES);
     for batch in wire_batches {
         let legacy_ops = batch
             .ops
@@ -1080,8 +1100,8 @@ fn epoch_max_wins_legacy_ack_receives_remove_after_unrelated_gc() {
     relay.merge(&insert_log);
 
     let deliver_with_legacy_ack =
-        |ops: &[Operation], peer: &CrdtOrMap, acked: &mut CrdtWatermark| {
-            for batch in build_crdt_batches(ops, MAX_STREAM_CHUNK_BYTES) {
+        |log: &OperationLog, peer: &CrdtOrMap, acked: &mut CrdtWatermark| {
+            for batch in build_log_batches(log, acked, MAX_STREAM_CHUNK_BYTES) {
                 let mut peer_log = OperationLog::new();
                 let mut ack_entries = Vec::new();
                 for op in batch.ops {
@@ -1106,7 +1126,7 @@ fn epoch_max_wins_legacy_ack_receives_remove_after_unrelated_gc() {
         };
 
     let mut acked = CrdtWatermark::new();
-    deliver_with_legacy_ack(relay.get_operation_log().operations(), &peer, &mut acked);
+    deliver_with_legacy_ack(&relay.get_operation_log(), &peer, &mut acked);
     assert_eq!(
         peer.get(key).and_then(|v| decode_epoch_count(&v)),
         Some(EpochCount {
@@ -1121,18 +1141,12 @@ fn epoch_max_wins_legacy_ack_receives_remove_after_unrelated_gc() {
     relay.merge(&remove_log);
     assert_eq!(relay.get(key), None);
 
-    let pending: Vec<Operation> = relay
-        .get_operation_log()
-        .operations()
-        .iter()
-        .filter(|op| acked.allows(op))
-        .cloned()
-        .collect();
+    let after_log = relay.get_operation_log();
     assert!(
-        !pending.is_empty(),
+        after_log.operations().iter().any(|op| acked.allows(op)),
         "Remove@(3, B) must bump past legacy timestamp-only ACK (3, MAX)"
     );
-    let remove_batches = build_crdt_batches(&pending, MAX_STREAM_CHUNK_BYTES);
+    let remove_batches = build_log_batches(&after_log, &acked, MAX_STREAM_CHUNK_BYTES);
     assert!(
         remove_batches.iter().any(|batch| {
             batch.ops.iter().any(|op| {
@@ -1147,7 +1161,7 @@ fn epoch_max_wins_legacy_ack_receives_remove_after_unrelated_gc() {
         }),
         "bumped deletion must pair logical Remove@(3, B) with a marker above timestamp 3"
     );
-    deliver_with_legacy_ack(&pending, &peer, &mut acked);
+    deliver_with_legacy_ack(&after_log, &peer, &mut acked);
     assert_eq!(
         peer.get(key),
         None,
@@ -1164,50 +1178,105 @@ fn epoch_max_wins_legacy_ack_receives_remove_after_unrelated_gc() {
 }
 
 #[test]
-fn epoch_max_wins_large_key_local_write_notifies_value_and_not_false_delete() {
+fn epoch_max_wins_rejects_oversized_keys_without_notification_or_ack() {
+    use crate::crdt_kv::ReplicaId;
+
     let relay = MeshKV::new("node-relay".to_string());
     let r_ns = relay.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
     let mut sub = r_ns.subscribe("");
 
-    let key = format!("rl:{}", "a".repeat(6 * 1024 * 1024));
-    r_ns.put(&key, encode_epoch_count(1, 0).to_vec());
-
-    let (event_key, event_val) = sub
-        .receiver
-        .try_recv()
-        .expect("local put must notify subscriber");
-    assert_eq!(event_key, key);
-    let bytes =
-        event_val.expect("local put on 6 MiB key must notify canonical value, not false deletion");
+    let key_6m = format!("rl:{}", "a".repeat(6 * 1024 * 1024));
+    r_ns.put(&key_6m, encode_epoch_count(1, 0).to_vec());
     assert_eq!(
-        decode_epoch_count(&flatten(&bytes)),
-        Some(EpochCount { epoch: 1, count: 0 })
+        r_ns.get(&key_6m),
+        None,
+        "oversized local EpochMaxWins put must be rejected"
     );
-    assert_eq!(
-        r_ns.get(&key).and_then(|v| decode_epoch_count(&v)),
-        Some(EpochCount { epoch: 1, count: 0 })
-    );
-
-    r_ns.delete(&key);
-    let (del_key, del_val) = sub
-        .receiver
-        .try_recv()
-        .expect("local delete must notify subscriber");
-    assert_eq!((del_key, del_val), (key.clone(), None));
-    assert_eq!(r_ns.get(&key), None);
     assert!(
-        relay
-            .collect_round_batch()
-            .crdt_ops
-            .operations()
-            .iter()
-            .any(|op| op.key() == key && matches!(op, Operation::Remove { .. })),
-        "local delete on 6 MiB key must record a tombstone in the operation log"
+        matches!(sub.receiver.try_recv(), Err(TryRecvError::Empty)),
+        "rejected oversized local put must not emit a false deletion notification"
+    );
+    assert!(
+        relay.collect_round_batch().crdt_ops.is_empty(),
+        "rejected oversized local put must not enter operation log"
+    );
+
+    r_ns.delete(&key_6m);
+    assert!(
+        matches!(sub.receiver.try_recv(), Err(TryRecvError::Empty)),
+        "rejected oversized local delete must not emit a deletion notification"
+    );
+    assert!(
+        relay.collect_round_batch().crdt_ops.is_empty(),
+        "rejected oversized local delete must not record a tombstone"
+    );
+
+    let key_near_10m = format!("rl:{}", "b".repeat(MAX_MESSAGE_SIZE - 100 - 3));
+    let r_ok = ReplicaId::new();
+    let ok_op = Operation::insert(
+        "rl:ok".to_string(),
+        encode_epoch_count(7, 0).to_vec(),
+        10,
+        r_ok,
+    );
+    let mut mixed_ack = CrdtWatermark::new();
+    for batch in build_crdt_batches(
+        &[
+            Operation::insert(
+                key_6m.clone(),
+                encode_epoch_count(100, 0).to_vec(),
+                20,
+                ReplicaId::new(),
+            ),
+            Operation::remove(key_near_10m.clone(), 500, ReplicaId::new()),
+            ok_op.clone(),
+        ],
+        MAX_STREAM_CHUNK_BYTES,
+    ) {
+        mixed_ack.merge_max(&dispatch_crdt_batch(&relay, batch));
+    }
+    assert_eq!(
+        mixed_ack.get(&key_6m),
+        None,
+        "rejected 6 MiB remote EpochMaxWins op must not be ACKed"
+    );
+    assert_eq!(
+        mixed_ack.get(&key_near_10m),
+        None,
+        "rejected near-10 MiB remote EpochMaxWins remove must not be ACKed"
+    );
+    assert_eq!(
+        mixed_ack.get("rl:ok"),
+        Some((10, r_ok)),
+        "admitted remote EpochMaxWins op in the same batch must still be ACKed"
+    );
+    assert_eq!(r_ns.get(&key_6m), None);
+    assert_eq!(r_ns.get(&key_near_10m), None);
+    assert_eq!(
+        r_ns.get("rl:ok").and_then(|v| decode_epoch_count(&v)),
+        Some(EpochCount { epoch: 7, count: 0 })
+    );
+    let (ev_key, ev_val) = sub.receiver.try_recv().expect("valid remote op notifies");
+    assert_eq!(ev_key, "rl:ok");
+    assert!(ev_val.is_some());
+    assert!(
+        matches!(sub.receiver.try_recv(), Err(TryRecvError::Empty)),
+        "rejected remote ops must not emit subscriber notifications"
+    );
+
+    let replay_batch = build_crdt_batches(&[ok_op], MAX_STREAM_CHUNK_BYTES)
+        .pop()
+        .expect("single replay batch");
+    let replay_ack = dispatch_crdt_batch(&relay, replay_batch);
+    assert_eq!(
+        replay_ack.get("rl:ok"),
+        Some((10, r_ok)),
+        "valid replay of an admitted op must still be ACKed"
     );
 }
 
 #[test]
-fn epoch_max_wins_large_key_remote_merge_and_split_relayed_tombstone_batches() {
+fn epoch_max_wins_relayed_tombstone_no_starvation_under_one_slot_backpressure() {
     use parking_lot::RwLock;
     use tokio::sync::mpsc;
 
@@ -1222,12 +1291,10 @@ fn epoch_max_wins_large_key_remote_merge_and_split_relayed_tombstone_batches() {
     let old_peer = MeshKV::new("node-old".to_string());
     let old_ns = old_peer.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
 
-    let push_op = |target: &MeshKV, op: Operation| -> CrdtWatermark {
-        let mut ack = CrdtWatermark::new();
+    let push_op = |target: &MeshKV, op: Operation| {
         for batch in build_crdt_batches(&[op], MAX_STREAM_CHUNK_BYTES) {
-            ack.merge_max(&dispatch_crdt_batch(target, batch));
+            dispatch_crdt_batch(target, batch);
         }
-        ack
     };
 
     push_op(
@@ -1239,41 +1306,112 @@ fn epoch_max_wins_large_key_remote_merge_and_split_relayed_tombstone_batches() {
             ReplicaId::new(),
         ),
     );
-
-    let key_8m = format!("rl:{}", "x".repeat(8 * 1024 * 1024));
-    let insert_ack = push_op(
+    let key_6m = format!("rl:{}", "x".repeat(6 * 1024 * 1024));
+    push_op(
         &relay,
         Operation::insert(
-            key_8m.clone(),
+            key_6m.clone(),
             encode_epoch_count(100, 0).to_vec(),
             20,
             ReplicaId::new(),
         ),
     );
-    assert!(insert_ack.get(&key_8m).is_some());
-    assert_eq!(
-        r_ns.get(&key_8m).and_then(|v| decode_epoch_count(&v)),
-        Some(EpochCount {
-            epoch: 100,
-            count: 0,
-        }),
-        "acked 8 MiB remote insert must be stored, not discarded"
-    );
-
     let mut acked = CrdtWatermark::new();
     deliver_crdt_watermarked(&relay, &old_peer, &mut acked);
     push_op(
         &relay,
         Operation::insert(
-            key_8m.clone(),
+            key_6m.clone(),
             encode_epoch_count(200, 0).to_vec(),
             1,
             ReplicaId::new(),
         ),
     );
     deliver_crdt_watermarked(&relay, &old_peer, &mut acked);
+    push_op(
+        &relay,
+        Operation::remove(key_6m.clone(), 500, ReplicaId::new()),
+    );
+    r_ns.put("rl:after", encode_epoch_count(9, 0).to_vec());
+
+    let round = Arc::new(relay.collect_round_batch());
+    let acked_lock = RwLock::new(acked);
+    let (tx, mut rx) = mpsc::channel::<StreamMessage>(1);
+    let mut state = SenderState::default();
+    let mut seq = 0u64;
+    for _ in 0..4 {
+        let outcome = send_round(
+            &mut state,
+            &round,
+            Some("node-old"),
+            &acked_lock,
+            "node-relay",
+            &mut || {
+                seq += 1;
+                seq
+            },
+            &tx,
+        );
+        assert_eq!(outcome, RoundOutcome::Sent);
+        if let Ok(msg) = rx.try_recv() {
+            assert!(msg.encoded_len() <= MAX_MESSAGE_SIZE);
+            if let Some(StreamPayload::CrdtBatch(batch)) = msg.payload {
+                let ack = dispatch_crdt_batch(&old_peer, batch);
+                acked_lock.write().merge_max(&ack);
+            }
+        }
+    }
     assert_eq!(
-        old_ns.get(&key_8m).and_then(|v| decode_epoch_count(&v)),
+        old_ns.get("rl:after").and_then(|v| decode_epoch_count(&v)),
+        Some(EpochCount { epoch: 9, count: 0 }),
+        "repeated one-slot send_round calls must deliver subsequent updates without starvation"
+    );
+
+    // Exercise the exact max-allowed EpochMaxWins key through repeated one-slot send_round calls.
+    let max_key_len = (MAX_STREAM_CHUNK_BYTES - 160) / 2;
+    let key_max = format!("rl:{}", "m".repeat(max_key_len - 3));
+    let key_over = format!("rl:{}", "o".repeat(max_key_len - 2));
+    assert_eq!(key_max.len(), max_key_len);
+    assert_eq!(key_over.len(), max_key_len + 1);
+    let over_ack = dispatch_crdt_batch(
+        &relay,
+        build_crdt_batches(
+            &[Operation::insert(
+                key_over.clone(),
+                encode_epoch_count(1, 0).to_vec(),
+                10,
+                ReplicaId::new(),
+            )],
+            MAX_STREAM_CHUNK_BYTES,
+        )
+        .pop()
+        .expect("single batch"),
+    );
+    assert_eq!(over_ack.get(&key_over), None);
+
+    push_op(
+        &relay,
+        Operation::insert(
+            key_max.clone(),
+            encode_epoch_count(100, 0).to_vec(),
+            20,
+            ReplicaId::new(),
+        ),
+    );
+    let mut acked_max = acked_lock.read().clone();
+    deliver_crdt_watermarked(&relay, &old_peer, &mut acked_max);
+    push_op(
+        &relay,
+        Operation::insert(
+            key_max.clone(),
+            encode_epoch_count(200, 0).to_vec(),
+            1,
+            ReplicaId::new(),
+        ),
+    );
+    deliver_crdt_watermarked(&relay, &old_peer, &mut acked_max);
+    assert_eq!(
+        old_ns.get(&key_max).and_then(|v| decode_epoch_count(&v)),
         Some(EpochCount {
             epoch: 200,
             count: 0,
@@ -1281,50 +1419,141 @@ fn epoch_max_wins_large_key_remote_merge_and_split_relayed_tombstone_batches() {
     );
 
     let tomb_replica = ReplicaId::new();
-    push_op(&relay, Operation::remove(key_8m.clone(), 500, tomb_replica));
-
-    let pending = pending_ops(&relay, &acked);
-    assert_eq!(pending.len(), 1);
-    let mut with_prefix = vec![Operation::insert(
-        "rl:pad".to_string(),
-        vec![0u8; 64],
-        10,
-        ReplicaId::new(),
-    )];
-    with_prefix.extend(pending.iter().cloned());
-    let prefixed_batches = build_crdt_batches(&with_prefix, MAX_STREAM_CHUNK_BYTES);
-    assert_eq!(
-        prefixed_batches.len(),
-        3,
-        "oversized pair must flush prefix then emit Remove and marker in separate frames"
+    push_op(
+        &relay,
+        Operation::remove(key_max.clone(), 500, tomb_replica),
     );
-    assert_eq!(prefixed_batches[0].ops.len(), 1);
-    assert_eq!(prefixed_batches[0].ops[0].key, "rl:pad");
-    assert_eq!(prefixed_batches[1].ops.len(), 1);
-    assert!(prefixed_batches[1].ops[0].tombstone);
-    assert_eq!(prefixed_batches[1].ops[0].timestamp, 500);
-    assert_eq!(prefixed_batches[2].ops.len(), 1);
-    assert!(!prefixed_batches[2].ops[0].tombstone);
-    assert!(prefixed_batches[2].ops[0].timestamp > 1000);
-    for batch in &prefixed_batches {
-        let encoded = wrap_crdt_batch(batch.clone(), u64::MAX, "node-relay").encoded_len();
-        assert!(
-            encoded <= MAX_MESSAGE_SIZE,
-            "CrdtBatch frame {encoded} bytes must not exceed MAX_MESSAGE_SIZE ({MAX_MESSAGE_SIZE})"
-        );
-    }
+    r_ns.put("rl:follow", encode_epoch_count(42, 0).to_vec());
 
-    let round = Arc::new(relay.collect_round_batch());
-    let acked_lock = RwLock::new(acked.clone());
+    let round2 = Arc::new(relay.collect_round_batch());
+    let acked_lock2 = RwLock::new(acked_max);
+    let (tx2, mut rx2) = mpsc::channel::<StreamMessage>(1);
+    let mut state2 = SenderState::default();
+    let mut saw_paired_tombstone = false;
+    for _ in 0..4 {
+        let outcome = send_round(
+            &mut state2,
+            &round2,
+            Some("node-old"),
+            &acked_lock2,
+            "node-relay",
+            &mut || {
+                seq += 1;
+                seq
+            },
+            &tx2,
+        );
+        assert_eq!(outcome, RoundOutcome::Sent);
+        if let Ok(msg) = rx2.try_recv() {
+            let max_seq_len = wrap_crdt_batch(
+                match msg.payload.clone() {
+                    Some(StreamPayload::CrdtBatch(b)) => b,
+                    _ => panic!("expected CrdtBatch"),
+                },
+                u64::MAX,
+                "node-relay",
+            )
+            .encoded_len();
+            assert!(
+                max_seq_len <= MAX_MESSAGE_SIZE,
+                "paired max-key frame {max_seq_len} bytes must not exceed MAX_MESSAGE_SIZE ({MAX_MESSAGE_SIZE})"
+            );
+            let Some(StreamPayload::CrdtBatch(batch)) = msg.payload else {
+                panic!("expected CrdtBatch");
+            };
+            if batch.ops.iter().any(|op| op.key == key_max) {
+                assert_eq!(
+                    batch.ops.len(),
+                    2,
+                    "max-allowed relayed tombstone pair must travel atomically in one frame"
+                );
+                assert!(batch.ops[0].tombstone && batch.ops[0].timestamp == 500);
+                assert!(!batch.ops[1].tombstone && batch.ops[1].timestamp > 1000);
+                saw_paired_tombstone = true;
+            }
+            let legacy_ops = batch
+                .ops
+                .iter()
+                .filter(|op| op.tombstone || decode_epoch_count(&op.value).is_some())
+                .cloned()
+                .collect();
+            let ack_ops: Vec<Operation> = batch
+                .ops
+                .iter()
+                .filter_map(|op| {
+                    let replica = ReplicaId::from_string(&op.replica_id).ok()?;
+                    Some(if op.tombstone {
+                        Operation::remove(op.key.clone(), op.timestamp, replica)
+                    } else {
+                        Operation::insert(op.key.clone(), op.value.clone(), op.timestamp, replica)
+                    })
+                })
+                .collect();
+            acked_lock2
+                .write()
+                .merge_max(&CrdtWatermark::from_ops(&ack_ops));
+            dispatch_crdt_batch(&old_peer, CrdtBatch { ops: legacy_ops });
+        }
+    }
+    assert!(saw_paired_tombstone);
+    assert_eq!(old_ns.get(&key_max), None);
+    assert_eq!(
+        old_ns.get("rl:follow").and_then(|v| decode_epoch_count(&v)),
+        Some(EpochCount {
+            epoch: 42,
+            count: 0,
+        }),
+        "subsequent update must be delivered on the next one-slot tick without starvation"
+    );
+    assert!(pending_ops(&relay, &acked_lock2.read()).is_empty());
+}
+
+#[test]
+fn lww_large_insert_with_tombstone_marker_bytes_never_emits_companion_remove() {
+    use parking_lot::RwLock;
+    use tokio::sync::mpsc;
+
+    use crate::{
+        crdt_kv::ReplicaId,
+        service::gossip::{stream_message::Payload as StreamPayload, StreamMessage},
+        transport::peer_stream::{send_round, RoundOutcome, SenderState},
+    };
+
+    let sender = MeshKV::new("node-sender".to_string());
+    let peer = MeshKV::new("node-peer".to_string());
+    let s_cfg = sender.configs();
+    let p_cfg = peer.configs();
+
+    let key = format!("config:{}", "c".repeat(6 * 1024 * 1024));
+    s_cfg.put(&key, b"v1".to_vec());
+    let mut acked = CrdtWatermark::new();
+    deliver_crdt_watermarked(&sender, &peer, &mut acked);
+    assert_eq!(p_cfg.get(&key), Some(b"v1".to_vec()));
+
+    let mut sub = p_cfg.subscribe("");
+    s_cfg.put("config:bump-clock", b"tick".to_vec());
+    deliver_crdt_watermarked(&sender, &peer, &mut acked);
+    let _ = sub.receiver.try_recv();
+
+    let mut marker_shaped = Vec::with_capacity(40);
+    marker_shaped.extend_from_slice(b"\xffSMG_EMW_TOMB_V1");
+    marker_shaped.extend_from_slice(&2u64.to_be_bytes());
+    marker_shaped.extend_from_slice(&[0x42u8; 16]);
+    assert_eq!(marker_shaped.len(), 40);
+    let _ = ReplicaId::new();
+    s_cfg.put(&key, marker_shaped.clone());
+
+    let round = Arc::new(sender.collect_round_batch());
+    let acked_lock = RwLock::new(acked);
     let (tx, mut rx) = mpsc::channel::<StreamMessage>(1);
     let mut state = SenderState::default();
     let mut seq = 0u64;
     let outcome = send_round(
         &mut state,
         &round,
-        Some("node-old"),
+        Some("node-peer"),
         &acked_lock,
-        "node-relay",
+        "node-sender",
         &mut || {
             seq += 1;
             seq
@@ -1332,101 +1561,101 @@ fn epoch_max_wins_large_key_remote_merge_and_split_relayed_tombstone_batches() {
         &tx,
     );
     assert_eq!(outcome, RoundOutcome::Sent);
-    let first_msg = rx
+    let msg = rx
         .try_recv()
-        .expect("backpressured send_round must enqueue logical Remove first");
-    assert!(
-        matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-        "capacity-1 sink must drop the marker rather than sending it ahead of Remove"
-    );
-    let Some(StreamPayload::CrdtBatch(first_batch)) = first_msg.payload else {
+        .expect("send_round must emit the LWW insert frame");
+    let Some(StreamPayload::CrdtBatch(batch)) = msg.payload else {
         panic!("expected CrdtBatch");
     };
-    assert_eq!(first_batch.ops.len(), 1);
-    assert!(first_batch.ops[0].tombstone);
-    assert_eq!(first_batch.ops[0].timestamp, 500);
-    let partial_ack = dispatch_crdt_batch(&old_peer, first_batch);
-    acked.merge_max(&partial_ack);
     assert_eq!(
-        old_ns.get(&key_8m),
-        None,
-        "pre-upgrade peer deletes key even when backpressure drops the trailing marker frame"
+        batch.ops.len(),
+        1,
+        "LWW insert must never generate a companion Remove"
     );
     assert!(
-        !pending_ops(&relay, &acked).is_empty(),
-        "watermark must stay below the bumped marker until the second frame is delivered"
+        !batch.ops[0].tombstone,
+        "LWW insert with marker-shaped bytes must not emit a Remove frame"
+    );
+    dispatch_crdt_batch(&peer, batch);
+    assert_eq!(p_cfg.get(&key), Some(marker_shaped.clone()));
+    let (ev_key, ev_val) = sub
+        .receiver
+        .try_recv()
+        .expect("peer subscriber must receive the updated LWW value");
+    assert_eq!(ev_key, key);
+    assert_eq!(
+        ev_val.map(|v| flatten(&v)),
+        Some(marker_shaped.clone()),
+        "peer must not receive a spurious deletion notification"
     );
 
-    for batch in build_crdt_batches(&pending, MAX_STREAM_CHUNK_BYTES) {
-        let legacy_ops = batch
-            .ops
-            .iter()
-            .filter(|op| op.tombstone || decode_epoch_count(&op.value).is_some())
-            .cloned()
-            .collect();
-        let ack_ops: Vec<Operation> = batch
-            .ops
-            .iter()
-            .filter_map(|op| {
-                let replica = ReplicaId::from_string(&op.replica_id).ok()?;
-                Some(if op.tombstone {
-                    Operation::remove(op.key.clone(), op.timestamp, replica)
-                } else {
-                    Operation::insert(op.key.clone(), op.value.clone(), op.timestamp, replica)
-                })
-            })
-            .collect();
-        acked.merge_max(&CrdtWatermark::from_ops(&ack_ops));
-        dispatch_crdt_batch(&old_peer, CrdtBatch { ops: legacy_ops });
-    }
-    assert_eq!(old_ns.get(&key_8m), None);
+    // Small LWW keys with marker-shaped values must not emit a companion Remove either,
+    // while a non-`rl:` EpochMaxWins prefix (`tree:clear:`) still pairs its companion Remove.
+    s_cfg.put("config:small", marker_shaped.clone());
+    let small_log = sender.collect_round_batch().crdt_ops;
+    let small_batches =
+        build_log_batches(&small_log, &CrdtWatermark::new(), MAX_STREAM_CHUNK_BYTES);
     assert!(
-        pending_ops(&relay, &acked).is_empty(),
-        "relay watermark must settle once both ordered frames reach the pre-upgrade peer"
+        small_batches
+            .iter()
+            .flat_map(|b| &b.ops)
+            .all(|op| !op.tombstone),
+        "no LWW op may generate a companion Remove"
     );
 
-    let Operation::Insert {
-        value: marker_bytes,
-        timestamp: wire_ts,
-        replica_id: wire_replica,
-        ..
-    } = &pending[0]
-    else {
-        panic!("expected bumped tombstone marker insert");
-    };
-    let max_paired_key_len = (MAX_STREAM_CHUNK_BYTES - (40 + 2 * (36 + 24))) / 2;
-    let fit_key = format!("rl:{}", "f".repeat(max_paired_key_len - 3));
-    let split_key = format!("rl:{}", "s".repeat(max_paired_key_len - 2));
-    let fit_batches = build_crdt_batches(
-        &[Operation::insert(
-            fit_key,
-            marker_bytes.clone(),
-            *wire_ts,
-            *wire_replica,
-        )],
-        MAX_STREAM_CHUNK_BYTES,
-    );
-    assert_eq!(fit_batches.len(), 1);
-    assert_eq!(fit_batches[0].ops.len(), 2);
-    assert!(
-        wrap_crdt_batch(fit_batches[0].clone(), u64::MAX, "node-relay").encoded_len()
-            <= MAX_MESSAGE_SIZE
-    );
-    let split_batches = build_crdt_batches(
-        &[Operation::insert(
-            split_key,
-            marker_bytes.clone(),
-            *wire_ts,
-            *wire_replica,
-        )],
-        MAX_STREAM_CHUNK_BYTES,
-    );
-    assert_eq!(split_batches.len(), 2);
-    assert_eq!(split_batches[0].ops.len(), 1);
-    assert!(split_batches[0].ops[0].tombstone);
-    assert_eq!(split_batches[1].ops.len(), 1);
-    assert!(!split_batches[1].ops[0].tombstone);
-    for batch in split_batches {
-        assert!(wrap_crdt_batch(batch, u64::MAX, "node-relay").encoded_len() <= MAX_MESSAGE_SIZE);
+    let _tc_ns = sender.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let tc_peer = MeshKV::new("node-tc-peer".to_string());
+    let _tc_peer_ns = tc_peer.configure_crdt_prefix("tree:clear:", MergeStrategy::EpochMaxWins);
+    let tc_key = "tree:clear:w1";
+    for op in [
+        Operation::insert(
+            "tree:clear:clock".to_string(),
+            encode_epoch_count(1, 0).to_vec(),
+            1000,
+            ReplicaId::new(),
+        ),
+        Operation::insert(
+            tc_key.to_string(),
+            encode_epoch_count(100, 0).to_vec(),
+            20,
+            ReplicaId::new(),
+        ),
+    ] {
+        for batch in build_crdt_batches(&[op], MAX_STREAM_CHUNK_BYTES) {
+            dispatch_crdt_batch(&sender, batch);
+        }
     }
+    let mut tc_acked = CrdtWatermark::new();
+    deliver_crdt_watermarked(&sender, &tc_peer, &mut tc_acked);
+    for batch in build_crdt_batches(
+        &[Operation::insert(
+            tc_key.to_string(),
+            encode_epoch_count(200, 0).to_vec(),
+            1,
+            ReplicaId::new(),
+        )],
+        MAX_STREAM_CHUNK_BYTES,
+    ) {
+        dispatch_crdt_batch(&sender, batch);
+    }
+    deliver_crdt_watermarked(&sender, &tc_peer, &mut tc_acked);
+    for batch in build_crdt_batches(
+        &[Operation::remove(tc_key.to_string(), 500, ReplicaId::new())],
+        MAX_STREAM_CHUNK_BYTES,
+    ) {
+        dispatch_crdt_batch(&sender, batch);
+    }
+    let tc_log = sender.collect_round_batch().crdt_ops;
+    let tc_batches = build_log_batches(&tc_log, &tc_acked, MAX_STREAM_CHUNK_BYTES);
+    assert!(
+        tc_batches.iter().any(|b| {
+            b.ops
+                .iter()
+                .any(|o| o.key == tc_key && o.tombstone && o.timestamp == 500)
+                && b.ops
+                    .iter()
+                    .any(|o| o.key == tc_key && !o.tombstone && o.timestamp > 1000)
+        }),
+        "tree:clear: EpochMaxWins relayed tombstone must still pair logical Remove@500 with marker"
+    );
 }

@@ -33,15 +33,6 @@ impl OpLogKeeper {
     /// `DashMap::len` scans all shards.
     pub(super) fn append(
         &self,
-        op: Operation,
-        tracked_keys: impl FnOnce() -> usize,
-        fold: impl Fn(&[Operation]) -> Option<Operation>,
-    ) {
-        self.append_locked(&mut self.log.write(), op, tracked_keys, fold);
-    }
-
-    pub(super) fn append_locked(
-        &self,
         log: &mut OperationLog,
         op: Operation,
         tracked_keys: impl FnOnce() -> usize,
@@ -67,14 +58,6 @@ impl OpLogKeeper {
     /// Never truncate here (see `OperationLog::truncate_oldest_over_threshold`).
     pub(super) fn merge_batch(
         &self,
-        ops: &[Operation],
-        fold: impl Fn(&[Operation]) -> Option<Operation>,
-    ) {
-        self.merge_batch_locked(&mut self.log.write(), ops, fold);
-    }
-
-    pub(super) fn merge_batch_locked(
-        &self,
         log: &mut OperationLog,
         ops: &[Operation],
         fold: impl Fn(&[Operation]) -> Option<Operation>,
@@ -86,15 +69,7 @@ impl OpLogKeeper {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn retain(&self, keep: impl FnMut(&Operation) -> bool) {
-        self.retain_locked(&mut self.log.write(), keep);
-    }
-
-    pub(super) fn retain_locked(
-        &self,
-        log: &mut OperationLog,
-        keep: impl FnMut(&Operation) -> bool,
-    ) {
+    pub(super) fn retain(&self, log: &mut OperationLog, keep: impl FnMut(&Operation) -> bool) {
         log.retain_ops(keep);
         self.generation.fetch_add(1, Ordering::Release);
     }

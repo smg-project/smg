@@ -11,7 +11,7 @@ use crate::{
     crdt_kv::{Operation, OperationLog, ReplicaId},
     kv::{StreamConfig, StreamRouting},
     service::gossip::StreamAck,
-    transport::sync_stream::build_heartbeat,
+    transport::{crdt_batch::build_crdt_batches, sync_stream::build_heartbeat},
     MergeStrategy,
 };
 
