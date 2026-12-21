@@ -1,7 +1,7 @@
 //! Booking and token charge counts for the hold and rate limit tests.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::{atomic::Ordering::SeqCst, Arc},
 };
 
@@ -180,4 +180,29 @@ fn a_validated_spec_leaves_its_booking_table_unallocated() {
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
     let admitted = spec.engine().admitted().expect("an admission");
     assert!(admitted.bookings.get().is_none());
+}
+
+thread_local! {
+    static BEFORE_PUT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static BEFORE_SENT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_before_put() {
+    if let Some(step) = BEFORE_PUT.with(|slot| slot.borrow_mut().take()) {
+        step();
+    }
+}
+
+pub(super) fn run_before_sent() {
+    if let Some(step) = BEFORE_SENT.with(|slot| slot.borrow_mut().take()) {
+        step();
+    }
+}
+
+pub(crate) fn before_put(step: impl FnOnce() + 'static) {
+    BEFORE_PUT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(crate) fn before_sent(step: impl FnOnce() + 'static) {
+    BEFORE_SENT.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
 }

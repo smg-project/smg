@@ -7,11 +7,12 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use smg_worker::test_support::without_runtime_state;
+use smg_worker::{identity::basic::RequestCompletionSink, test_support::without_runtime_state};
 
 use super::*;
 use crate::{
     engine::{
+        framework::admission::booked::tests::{before_put, before_sent},
         in_process::{document::tests::behind_the_store, tests::after_say_load},
         records::worker_id,
     },
@@ -1098,4 +1099,274 @@ async fn alternate_target_guard_pairing_ahead_restore_and_cancel_rejudge_booked_
     );
     assert_eq!(turn4.as_mut().poll(&mut cx4), Poll::Ready(Turn::Now));
     drop((place(Some(t4)).expect("t4 places"), hold_b2, alt_send));
+}
+
+#[tokio::test]
+async fn same_gen_metadata_replacement_mid_unguarded_send_wakes_waiter() {
+    let engine = counting_hosted(&single_metric_spec(1, "sent.in_flight", 1));
+    let orig = pool(1);
+    let list_a = PublishedList::new(Arc::clone(&orig));
+    let mut unsent = engine
+        .place(&request(-100, 0, None, WorkerLists::Single(list_a.lent())))
+        .map(Placement::kept)
+        .expect("places on original");
+
+    let repl = pool(1);
+    assert!(repl[0].inherit_shared_state_from(orig[0].as_ref()));
+    let list_b = Arc::new(PublishedList::new(Arc::clone(&repl)));
+
+    let queued = Arc::new(Mutex::new(None));
+    let (list_for_hook, queued_for_hook) = (Arc::clone(&list_b), Arc::clone(&queued));
+    before_sent(move || {
+        let Err(Unplaced::Held(ticket)) = engine.place(&request(
+            -100,
+            0,
+            None,
+            WorkerLists::Single(list_for_hook.lent()),
+        )) else {
+            panic!("replacement mid-send must hold at 1/1 behind unsent unit");
+        };
+        let mut turn = Box::pin(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+        *queued_for_hook.lock() = Some((ticket, turn, woke, waker));
+    });
+
+    unsent.sent(Side::Single);
+
+    let (ticket, mut turn, woke, waker) = queued.lock().take().expect("before_sent hook ran");
+    assert!(
+        woke.0.load(Ordering::SeqCst),
+        "same-gen metadata replacement mid-unguarded send must rejudge replacement and wake waiter"
+    );
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop((
+        engine
+            .place(&request(
+                -100,
+                0,
+                Some(ticket),
+                WorkerLists::Single(list_b.lent()),
+            ))
+            .map(Placement::kept)
+            .expect("woken ticket places"),
+        unsent,
+    ));
+}
+
+#[tokio::test]
+async fn same_gen_metadata_replacement_mid_pick_closes_replacement() {
+    let engine = counting_hosted(&single_metric_spec(1, "sent.in_flight", 1));
+    let orig = pool(1);
+    let list_a = PublishedList::new(Arc::clone(&orig));
+    // Staff original worker at 0/1 first so pick sees the existing senders table.
+    drop(
+        engine
+            .place(&request(-100, 0, None, WorkerLists::Single(list_a.lent())))
+            .map(Placement::kept)
+            .expect("staffs original"),
+    );
+
+    let repl = pool(1);
+    assert!(repl[0].inherit_shared_state_from(orig[0].as_ref()));
+    let list_b = Arc::new(PublishedList::new(Arc::clone(&repl)));
+    let list_for_hook = Arc::clone(&list_b);
+    before_put(move || {
+        // `attempt == 1` staffs `list_b` (retiring `orig` and restating `repl` at 0/1) without
+        // taking a booking on `self.bookings`.
+        drop(
+            engine
+                .place(&request(
+                    -100,
+                    1,
+                    None,
+                    WorkerLists::Single(list_for_hook.lent()),
+                ))
+                .map(Placement::kept)
+                .expect("retry staffs replacement at 0/1"),
+        );
+    });
+
+    let first = engine
+        .place(&request(-100, 0, None, WorkerLists::Single(list_a.lent())))
+        .map(Placement::kept)
+        .expect("first request places on original while replacement binds");
+
+    let Err(Unplaced::Held(ticket)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(list_b.lent())))
+    else {
+        panic!("same-gen metadata replacement mid-pick must close replacement at 1/1");
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+    drop(first);
+    assert!(woke.0.load(Ordering::SeqCst));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop(
+        engine
+            .place(&request(
+                -100,
+                0,
+                Some(ticket),
+                WorkerLists::Single(list_b.lent()),
+            ))
+            .map(Placement::kept)
+            .expect("woken ticket places"),
+    );
+}
+
+#[tokio::test]
+async fn alternate_ahead_guard_restore_closes_booked_worker_before_callbacks() {
+    #[derive(Debug)]
+    struct ReentrantProbe {
+        engine: &'static InProcess,
+        only_a: Arc<PublishedList>,
+        placed_on_a: Arc<AtomicBool>,
+        ran: Arc<AtomicBool>,
+    }
+
+    impl ReentrantProbe {
+        fn probe(&self) {
+            self.ran.store(true, Ordering::SeqCst);
+            if let Ok(extra) = self
+                .engine
+                .place(&request(
+                    -100,
+                    0,
+                    None,
+                    WorkerLists::Single(self.only_a.lent()),
+                ))
+                .map(Placement::kept)
+            {
+                self.placed_on_a.store(true, Ordering::SeqCst);
+                drop(extra);
+            }
+        }
+    }
+
+    impl Wake for ReentrantProbe {
+        fn wake(self: Arc<Self>) {
+            self.probe();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.probe();
+        }
+    }
+
+    impl RequestCompletionSink for ReentrantProbe {
+        fn request_completed(&self, _worker: &dyn Worker) {
+            self.probe();
+        }
+    }
+
+    let rand_spec = |generation: u64, metric: &str, limit: u32| {
+        let load_limits = json!({
+            "single": [{ "limit": limit, "metrics": [{ "name": metric }] }]
+        });
+        holding(stock("random"), generation, load_limits, 8)
+    };
+    let engine = counting_hosted(&rand_spec(1, "sent.requests", 2));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+
+    let booked_id = Mutex::new(None);
+    let refuse_booked = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        let mut slot = booked_id.lock();
+        if slot.is_none() {
+            *slot = Some(id);
+            return false;
+        }
+        *slot != Some(id)
+    };
+    let first = engine
+        .place(&PlaceRequest {
+            admits: Some(&refuse_booked),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(Placement::kept)
+        .expect("books A and selects alternate B");
+    let id_a = booked_id.lock().expect("first target refused");
+    assert_ne!(id_a, first.id());
+    let (worker_a, worker_b) = if worker_id(list[0].as_ref()) == id_a {
+        (&list[0], &list[1])
+    } else {
+        (&list[1], &list[0])
+    };
+    engine
+        .apply(counting_validated(&rand_spec(2, "sent.in_flight", 1)))
+        .expect("gen 2 applies");
+    let only_a = Arc::new(PublishedList::new(Arc::from([Arc::clone(worker_a)])));
+    let only_b = PublishedList::new(Arc::from([Arc::clone(worker_b)]));
+    // Staff A into gen 2 before pairing `ahead()` so `pair_primary_guard` leaves A's member
+    // latched open at 0/1 when the unit transfers to B.
+    let Err(Unplaced::Held(t_staff)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(only_a.lent())))
+    else {
+        panic!("gen 2 must staff A and hold at 1/1 behind gen 1 booking");
+    };
+    engine.give_up(t_staff, ReleaseReason::Abandoned);
+    // Use a second engine on worker B so B's deferred observer wakes a waiter without re-entering
+    // `engine`'s ticket queue lock while probing `engine` on worker A.
+    let engine_b = counting_hosted(&single_metric_spec(1, "sent.in_flight", 1));
+
+    let placed_first = placed_of(first);
+    let ahead = placed_first.ahead(None);
+    assert_eq!(worker_a.load(), 0);
+    assert_eq!(worker_b.load(), 1);
+
+    let Err(Unplaced::Held(t_b)) =
+        engine_b.place(&request(-100, 0, None, WorkerLists::Single(only_b.lent())))
+    else {
+        panic!("engine_b on B must hold at 1/1 while ahead guard holds B");
+    };
+    let obs_placed = Arc::new(AtomicBool::new(false));
+    let obs_ran = Arc::new(AtomicBool::new(false));
+    let obs_waker = Waker::from(Arc::new(ReentrantProbe {
+        engine,
+        only_a: Arc::clone(&only_a),
+        placed_on_a: Arc::clone(&obs_placed),
+        ran: Arc::clone(&obs_ran),
+    }));
+    let mut turn_b = pin!(engine_b.turn(t_b));
+    let mut cx_b = Context::from_waker(&obs_waker);
+    assert!(turn_b.as_mut().poll(&mut cx_b).is_pending());
+
+    let sink_placed = Arc::new(AtomicBool::new(false));
+    let sink_ran = Arc::new(AtomicBool::new(false));
+    let sink = Arc::new(ReentrantProbe {
+        engine,
+        only_a: Arc::clone(&only_a),
+        placed_on_a: Arc::clone(&sink_placed),
+        ran: Arc::clone(&sink_ran),
+    });
+    worker_b.set_completion_sink(Some(sink));
+
+    drop(ahead);
+    worker_b.set_completion_sink(None);
+
+    assert!(
+        obs_ran.load(Ordering::SeqCst),
+        "B deferred observer must wake engine_b waiter"
+    );
+    assert!(
+        sink_ran.load(Ordering::SeqCst),
+        "B completion sink must run"
+    );
+    assert!(
+        !obs_placed.load(Ordering::SeqCst),
+        "alternate ahead restore must close booked worker A before B's deferred observers run"
+    );
+    assert!(
+        !sink_placed.load(Ordering::SeqCst),
+        "alternate ahead restore must close booked worker A before B's completion sink runs"
+    );
+    engine_b.give_up(t_b, ReleaseReason::Abandoned);
+    drop(placed_first);
 }

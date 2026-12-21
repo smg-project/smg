@@ -890,6 +890,11 @@ impl PoolRecords {
         &self.ids
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn runtimes(&self) -> &[Arc<WorkerRuntime>] {
+        &self.states
+    }
+
     /// Where two rows of the list carry one id, no id of the list has a place.
     #[must_use]
     pub fn place_of(&self, id: WorkerId) -> Option<u32> {

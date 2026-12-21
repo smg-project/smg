@@ -48,20 +48,18 @@ impl<D: InFlightDoor> GuardKept for AheadGuard<D> {
     }
 
     fn release_with(&mut self, decrement: &mut dyn FnMut()) {
-        self.state.release_guard(decrement);
+        self.state.release_guard(decrement, |b| {
+            if let Some((door, _, _)) = self.target.filter(|(_, t, _)| *t != b) {
+                door.guard_dropped(b.0, b.1);
+            }
+        });
     }
 }
 
 impl<D: InFlightDoor> Drop for AheadGuard<D> {
     fn drop(&mut self) {
-        if let Some((door, (worker, rank), _)) = self.target {
-            if !self.has_hold {
-                door.guard_dropped(worker, rank);
-            }
-            let (booked, booked_rank) = self.state.booked_worker();
-            if (booked, booked_rank) != (worker, rank) {
-                door.guard_dropped(booked, booked_rank);
-            }
+        if let (false, Some((door, (worker, rank), _))) = (self.has_hold, self.target) {
+            door.guard_dropped(worker, rank);
         }
     }
 }

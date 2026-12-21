@@ -740,8 +740,7 @@ impl InProcess {
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         if let Some(admitted) = next.spec.engine().admitted() {
             admitted.share_active(Arc::clone(self.bookings.get_or_init(Arc::default)));
-            admitted
-                .share_in_flight_slots(Arc::clone(self.in_flight_slots.get_or_init(Arc::default)));
+            admitted.share_in_flight_slots(Arc::clone(&self.in_flight_slots));
             if admitted.reads_in_flight() {
                 admitted.share_in_flight_wake(
                     self.in_flight_wake_id(),
@@ -813,9 +812,7 @@ impl InProcess {
             self.reads_in_flight.store(true, Ordering::SeqCst);
         }
         self.keep_bookings(&next);
-        if let Some(slots) = self.in_flight_slots.get() {
-            slots.prune();
-        }
+        self.in_flight_slots.prune();
         self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]

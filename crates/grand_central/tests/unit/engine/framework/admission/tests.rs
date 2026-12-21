@@ -76,7 +76,7 @@ impl Admitted {
         self.staffed_into(
             load_limits,
             pool,
-            listed,
+            (listed.0, listed.1, &[], listed.2),
             loads,
             (clock, now),
             &mut deferred,
@@ -3183,5 +3183,77 @@ async fn follower_publication_drains_forgotten_expiries_without_walking_workers(
             .restating
             .load(Relaxed),
         restates
+    );
+}
+
+#[test]
+fn staffed_into_reuses_carried_runtimes_for_slots_and_observers() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let raw1 = ready_worker("http://carried-rt:8000", MODEL);
+    let raw2 = ready_worker("http://carried-rt:8000", MODEL);
+    let rt = raw1.runtime_state().expect("BasicWorker has runtime");
+    // Wrap both workers so `worker.runtime_state()` returns `None`; staffing must consume the
+    // carried `runtimes` slice for both `InFlightSlots::join` and observer registration.
+    let w1: Arc<[Arc<dyn Worker>]> = Arc::from([without_runtime_state(Arc::clone(&raw1))]);
+    let w2: Arc<[Arc<dyn Worker>]> = Arc::from([without_runtime_state(Arc::clone(&raw2))]);
+    let id = worker_id(raw1.as_ref());
+    let ids = [id];
+    let rts = [Arc::clone(&rt)];
+    let slots = Arc::new(super::InFlightSlots::default());
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let mut a1 = Admitted::new(1);
+    a1.share_in_flight_slots(Arc::clone(&slots));
+    a1.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim1 = a1.load_limits(0, MODEL).expect("gen 1 limits");
+    let mut d1 = super::DeferredDrops::default();
+    a1.staffed_into(
+        &lim1,
+        0,
+        (&w1, &ids, &rts, None),
+        None,
+        (&clock, now),
+        &mut d1,
+    );
+
+    let mut a2 = Admitted::new(2);
+    a2.share_in_flight_slots(Arc::clone(&slots));
+    a2.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim2 = a2.load_limits(0, MODEL).expect("gen 2 limits");
+    let mut d2 = super::DeferredDrops::default();
+    a2.staffed_into(
+        &lim2,
+        0,
+        (&w2, &ids, &rts, None),
+        None,
+        (&clock, now),
+        &mut d2,
+    );
+
+    let m1 = a1.member_of(&lim1, 0, (id, 0)).expect("gen 1 member");
+    let m2 = a2.member_of(&lim2, 0, (id, 0)).expect("gen 2 member");
+    let s1 = m1.load.in_flight.as_ref().expect("gen 1 slot");
+    let s2 = m2.load.in_flight.as_ref().expect("gen 2 slot");
+    assert!(
+        Arc::ptr_eq(s1, s2),
+        "carried runtime must share InFlightSlot across distinct worker objects without reading worker.runtime_state()"
+    );
+    assert!(
+        !m2.unobservable,
+        "carried runtime must register observer on sent.in_flight member without reading worker.runtime_state()"
     );
 }

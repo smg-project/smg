@@ -646,6 +646,8 @@ impl Booking {
             member.unpicked(self.part, left, release_in_flight);
             return false;
         }
+        #[cfg(test)]
+        tests::run_before_sent();
         member.went((self.part, left), (part, member.left_of(part, held)));
         if release_in_flight {
             member.load.add_unsent(-1);
@@ -955,16 +957,16 @@ impl Admitted {
             in_flight: None,
         };
         let senders = self.senders.load();
+        #[cfg(test)]
+        tests::run_before_put();
         if pools & FIRST_POOL != 0 {
-            booking.put(
-                &senders,
-                load_limits,
-                0,
-                (picked.id, picked.dp_rank),
-                single,
-            );
-            if single && booking.on[0].is_some() {
+            let first = (picked.id, picked.dp_rank);
+            booking.put(&senders, load_limits, 0, first, single);
+            if let Some(m) = booking.on[0].as_ref().filter(|_| single) {
                 booking.in_flight = Some(super::UnsentInFlight::Unsent);
+                if self.reads_in_flight && m.memberships.load(SeqCst) == 0 {
+                    self.judge_retired_pick(load_limits, first);
+                }
             }
         }
         if let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) {
@@ -1027,8 +1029,9 @@ impl Admitted {
         };
         drop(kept);
         let hit = booking.sent(same, pool, went, sent, beside);
-        if !hit && pool == FIRST_POOL && self.reads_in_flight {
-            if let Some(m) = &booking.on[0] {
+        if same && self.reads_in_flight && pool == FIRST_POOL {
+            let m = booking.on[0].as_ref();
+            if let Some(m) = m.filter(|m| !hit || m.memberships.load(SeqCst) == 0) {
                 self.rejudge_in_flight((m.worker.0, m.worker.1));
             }
         }
@@ -1498,23 +1501,26 @@ impl Admitted {
     }
 
     /// Returns whether any stale-cross revalidation cleared an overload mark and owed a wake.
-    pub(in crate::engine) fn judge_in_flight(
-        &self,
-        worker: (WorkerId, u16),
-        skip: Option<&Arc<super::InFlightSlot>>,
-    ) -> bool {
+    pub(crate) fn judge_in_flight(&self, w: super::Key, s: Option<&super::InFlightSlot>) -> bool {
         let mut reopened = false;
-        if let Some(members) = self.senders.load().get(&worker) {
+        if let Some(members) = self.senders.load().get(&w) {
             for since in &**members {
-                let same = skip
-                    .zip(since.load.in_flight.as_ref())
-                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+                let slot = since.load.in_flight.as_deref();
+                let same = s.zip(slot).is_some_and(|(a, b)| std::ptr::eq(a, b));
                 if since.load.live_worker.is_some() && !same {
                     reopened |= since.judged();
                 }
             }
         }
         reopened
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn judge_retired_pick(&self, load_limits: &Arc<LoadLimits>, first: super::Key) {
+        if let Some(cur) = member_among(&self.senders.load(), load_limits, 0, first) {
+            cur.judged();
+        }
     }
 
     /// A member that reopens owes its waiting tickets a wake, which the caller hands on.

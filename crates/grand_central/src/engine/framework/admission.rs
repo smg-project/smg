@@ -1012,8 +1012,7 @@ pub(super) struct Since {
     last_unobservable_in_flight: AtomicI64,
 }
 
-/// Packs `(epoch: u32) << 32 | (unsent: u32)` in `state` so picks/releases advance `epoch` in one
-/// atomic op, while `tx_active`/`tx_epoch` bracket `worker.load()` transfers.
+/// Packs `(epoch: u32) << 32 | (unsent: u32)` in `state`; `tx_*` bracket `worker.load()` transfers.
 #[derive(Debug, Default)]
 pub(crate) struct InFlightSlot {
     state: AtomicU64,
@@ -1037,12 +1036,11 @@ impl InFlightSlot {
     }
 }
 
+type Rt = Weak<WorkerRuntime>;
+type RtRef<'a> = Option<&'a Arc<WorkerRuntime>>;
+pub(crate) type Rts = [Arc<WorkerRuntime>];
 type SlotKey = (Box<str>, Box<str>, Key, (bool, usize));
-type Slot = (
-    Option<Weak<WorkerRuntime>>,
-    Weak<dyn Worker>,
-    Weak<InFlightSlot>,
-);
+type Slot = (Option<Rt>, Weak<dyn Worker>, Weak<InFlightSlot>);
 
 #[derive(Debug, Default)]
 pub(crate) struct InFlightSlots(Mutex<FxHashMap<SlotKey, Slot>>);
@@ -1054,24 +1052,22 @@ impl InFlightSlots {
             > 0
     }
 
-    fn join(limits: &LoadLimits, key: Key, w: &Arc<dyn Worker>) -> Arc<InFlightSlot> {
-        let Some(slots) = &limits.in_flight_slots else {
+    fn join(l: &LoadLimits, key: Key, w: &Arc<dyn Worker>, rt: RtRef<'_>) -> Arc<InFlightSlot> {
+        let Some(slots) = &l.in_flight_slots else {
             return Arc::default();
         };
-        let rt = w.runtime_state();
-        let id = rt.as_ref().map_or_else(
+        let id = rt.map_or_else(
             || (false, object(w).addr()),
             |r| (true, Arc::as_ptr(r).addr()),
         );
-        let k = (limits.name.clone(), limits.model.clone(), key, id);
+        let k = (l.name.clone(), l.model.clone(), key, id);
         let mut map = slots.0.lock();
-        if let Some(e) = map.get(&k).filter(|e| Self::alive(e)) {
-            if let Some(s) = e.2.upgrade() {
-                return s;
-            }
+        let hit = map.get(&k).filter(|e| Self::alive(e));
+        if let Some(s) = hit.and_then(|e| e.2.upgrade()) {
+            return s;
         }
         let slot = Arc::default();
-        let rw = rt.as_ref().map(Arc::downgrade);
+        let rw = rt.map(Arc::downgrade);
         map.insert(k, (rw, Arc::downgrade(w), Arc::downgrade(&slot)));
         slot
     }
@@ -1461,10 +1457,6 @@ impl AheadState {
         }))
     }
 
-    pub(crate) fn booked_worker(&self) -> (WorkerId, u16) {
-        (self.0.member.worker.0, self.0.member.worker.1)
-    }
-
     /// Join only while a guard still carries the booking's unit.
     pub(super) fn join(&self) -> bool {
         self.0
@@ -1505,13 +1497,13 @@ impl AheadState {
 
     /// Decrement before any completion sink. Restore the unit, due only from the last guard while
     /// the booking stays unsent and active, in the same transfer so readers cannot miss it.
-    pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
+    pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut(), after_tx: impl FnOnce(Key)) {
         let Some(slot) = self.0.member.load.in_flight.as_deref() else {
             decrement();
             return;
         };
+        let _defer = defer_in_flight_observers();
         let ended = {
-            let _defer = defer_in_flight_observers();
             let _tx = slot.begin_tx();
             let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
             if last
@@ -1539,6 +1531,8 @@ impl AheadState {
                 false
             }
         };
+        after_tx((self.0.member.worker.0, self.0.member.worker.1));
+        drop(_defer);
         if ended && self.0.member.load.live_worker.is_some() {
             self.0.member.rejudged();
         }
@@ -1915,7 +1909,7 @@ impl Held {
         let old = std::mem::replace(self, new);
         for member in old.of {
             member.since.gone();
-            self.join(&member.load_limits, member.pool, key, wake);
+            self.join(&member.load_limits, member.pool, key, wake, None);
         }
         old.worker
     }
@@ -1926,10 +1920,14 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
+        rt: Option<&Arc<WorkerRuntime>>,
     ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
+            let rt = rt.filter(|_| pool == 0);
+            let owned = (pool == 0 && rt.is_none()).then(|| self.worker.runtime_state());
+            let runtime = rt.or_else(|| owned.as_ref().and_then(Option::as_ref));
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
@@ -1940,7 +1938,7 @@ impl Held {
                 live_worker: (pool == 0 && load_limits.reads_in_flight())
                     .then(|| Arc::downgrade(&self.worker)),
                 in_flight: (pool == 0)
-                    .then(|| InFlightSlots::join(load_limits, (id, first), &self.worker)),
+                    .then(|| InFlightSlots::join(load_limits, (id, first), &self.worker, runtime)),
                 rejudge: AtomicBool::new(false),
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
@@ -1949,7 +1947,6 @@ impl Held {
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             load_limits.size_on(pool, (id, first), Some(&load));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
             let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
@@ -1960,7 +1957,7 @@ impl Held {
                 unobservable,
                 last_unobservable_in_flight: AtomicI64::new(0),
             });
-            let observer = runtime.map(|runtime| {
+            let observer = reads_if.then_some(runtime).flatten().map(|runtime| {
                 let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
                     since: Arc::downgrade(&since),
                     wake: wake.cloned(),
@@ -2647,7 +2644,7 @@ impl Admitted {
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
+        (workers, ids, rts, cut): (&Workers, &[WorkerId], &Rts, Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
@@ -2675,7 +2672,7 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
-        for ((_, key), worker) in members {
+        for ((place, key), worker) in members {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
                     let held = entry.into_mut();
@@ -2694,7 +2691,7 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            held.join(load_limits, pool, key, wake);
+            held.join(load_limits, pool, key, wake, rts.get(place as usize));
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
