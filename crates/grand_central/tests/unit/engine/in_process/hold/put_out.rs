@@ -4637,6 +4637,9 @@ fn pd_booking_rollback_during_routine_wake_retries_in_flight_eviction_without_re
         fn has_turns_out(&self) -> bool {
             Room::has_turns_out(self.limits)
         }
+        fn take_released(&self) -> bool {
+            Room::take_released(self.limits)
+        }
         fn unstaffed(&self) -> bool {
             Room::unstaffed(self.limits)
         }
@@ -4926,6 +4929,9 @@ fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check()
         fn has_turns_out(&self) -> bool {
             tickets::Room::has_turns_out(&self.inner)
         }
+        fn take_released(&self) -> bool {
+            tickets::Room::take_released(&self.inner)
+        }
         fn unstaffed(&self) -> bool {
             tickets::Room::unstaffed(&self.inner)
         }
@@ -5148,4 +5154,334 @@ fn sweep_expiring_booked_ticket_coalesces_release_into_single_preemption_check()
 
     run(SweepPath::Counting);
     run(SweepPath::Production);
+}
+
+#[test]
+fn sizing_only_guard_add_recheck_does_not_rearm_parked_turns_out_pd_head() {
+    use std::cell::Cell;
+
+    use crate::engine::framework::admission::{at_the_put_out_look, LoadLimits, DECODES};
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" },
+            "prefill": { "filter": ["healthy"], "pick": "round-robin" },
+            "decode": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm_a": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 100, "metrics": [{ "name": "sent.tokens" }] },
+                        { "limit": 10, "metrics": [{ "name": "sent.in_flight" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            },
+            "adm_b": {
+                "load_limits": {
+                    "prefill": [
+                        { "limit": 100, "metrics": [{ "name": "sent.tokens" }] }
+                    ],
+                    "decode": [
+                        { "limit": 2, "metrics": [{ "name": "sent.requests" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "single", "admission": "adm_a" },
+            {
+                "match": { "model": "model-b" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "prefill", "decode": "decode" },
+                "admission": "adm_b"
+            }
+        ]
+    }))
+    .expect("two-model single + pd-pair first-fit spec");
+
+    let engine = in_flight::counting_hosted(&spec);
+    let ids = [7_u32; 100];
+
+    let single_a = Arc::new(PublishedList::new(side(
+        "single-a-recheck",
+        WorkerType::Regular,
+        3,
+    )));
+    let prefill_b = PublishedList::new(side("prefill-b-recheck", WorkerType::Prefill, 3));
+    let decode_b = PublishedList::new(side("decode-b-recheck", WorkerType::Decode, 3));
+    let classes_b = PartnerClasses::number(3, [&[0_u32, 1, 2][..]; 3]);
+
+    let pair_lists_b = || PairLists {
+        prefill: prefill_b.lent(),
+        decode: decode_b.lent(),
+        classes: &classes_b,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+    let place_a = |at: Option<usize>, priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let url_filter = at.map(|idx| single_a.workers()[idx].url().to_owned());
+        let rule = |candidate: &dyn Worker| {
+            url_filter
+                .as_deref()
+                .is_none_or(|wanted| candidate.url() == wanted)
+        };
+        let ask = PlaceRequest {
+            priority,
+            prompt,
+            admits: Some(&rule),
+            ..PlaceRequest::of("model-a", WorkerLists::Single(single_a.lent()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+    let place_b = |at: Option<(usize, usize)>, priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let urls = at.map(|(p, d)| {
+            (
+                prefill_b.workers()[p].url().to_owned(),
+                decode_b.workers()[d].url().to_owned(),
+            )
+        });
+        let rule = |candidate: &dyn Worker| {
+            urls.as_ref()
+                .is_none_or(|(p, d)| candidate.url() == p || candidate.url() == d)
+        };
+        let ask = PlaceRequest {
+            priority,
+            prompt,
+            admits: Some(&rule),
+            ..PlaceRequest::of("model-b", WorkerLists::Pair(pair_lists_b()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    // Model B: first-fit PD order with 3 open prefills (80/100 each) and victim v_b (60 tokens
+    // on p0, d0); park h_b (50 tokens) in TurnsOut before closing decode so a rearm evicts v_b.
+    let (v_b, wait_b) = engine.preemptible(|| place_b(Some((0, 0)), -100, 60));
+    let (v_b, wait_b) = (v_b.expect("victim on model-b"), wait_b.expect("listed"));
+    let fill_b0 = place_b(Some((0, 0)), -2, 20).expect("fill p0 to 80 and d0 to 2/2");
+    let fill_b1 = place_b(Some((1, 1)), -2, 80).expect("fill p1 to 80 and d1 to 1/2");
+    let fill_b2 = place_b(Some((2, 2)), -2, 80).expect("fill p2 to 80 and d2 to 1/2");
+
+    let doc = engine.in_force();
+    let room_b = doc
+        .room("adm_b", "model-b", FIRST | DECODES)
+        .expect("room_b");
+    assert!(LoadLimits::book(&room_b, Part::default(), FIRST | DECODES));
+    assert!(LoadLimits::book(&room_b, Part::default(), FIRST | DECODES));
+    let Err(Unplaced::Held(t_block_b)) = place_b(None, -2, 50).map(|_| ()) else {
+        panic!("non-preempting blocker must queue on model-b while decode is closed");
+    };
+    let Err(Unplaced::Held(h_b)) = place_b(None, -5, 50).map(|_| ()) else {
+        panic!("50-token model-b head must queue behind blocker");
+    };
+    room_b.unbook(FIRST | DECODES);
+    engine.wake_owed(&doc);
+    assert!(engine.tickets.give_up(t_block_b.id, &*doc, Instant::now()));
+    assert!(
+        put_out(&wait_b).is_none(),
+        "h_b parks in TurnsOut without evicting v_b"
+    );
+
+    // Model A: single-pool first-fit order with 2 open workers (a0: 80/100, a1: 90/100) and
+    // overloaded a2 (100/100) holding listed victim v_a (70 tokens). Park TurnsOut head h_a,
+    // displace it with non-preempting hp_a, and poise stays_a0 to add an in_flight guard on a0.
+    let mut stays_a0 = place_a(Some(0), -2, 80).expect("fill a0 to 80");
+    stays_a0.sent(Side::Single);
+    let fill_a1 = place_a(Some(1), -2, 90).expect("fill a1 to 90");
+    let (v_a, wait_a) = engine.preemptible(|| place_a(Some(2), -100, 70));
+    let (v_a, wait_a) = (v_a.expect("victim on model-a"), wait_a.expect("listed"));
+    let fill_a2 = place_a(Some(2), -2, 30).expect("fill a2 to 100");
+
+    let room_a = doc.room("adm_a", "model-a", FIRST).expect("room_a");
+    assert!(LoadLimits::book(&room_a, Part::default(), FIRST));
+    assert!(LoadLimits::book(&room_a, Part::default(), FIRST));
+    let Err(Unplaced::Held(t_block_a)) = place_a(None, -2, 50).map(|_| ()) else {
+        panic!("non-preempting blocker must queue on model-a");
+    };
+    let Err(Unplaced::Held(h_a)) = place_a(None, -5, 50).map(|_| ()) else {
+        panic!("50-token model-a head must queue behind blocker");
+    };
+    room_a.unbook(FIRST);
+    engine.wake_owed(&doc);
+    assert!(engine.tickets.give_up(t_block_a.id, &*doc, Instant::now()));
+    assert!(put_out(&wait_a).is_none(), "h_a parks in TurnsOut");
+    assert!(LoadLimits::book(&room_a, Part::default(), FIRST));
+    let Err(Unplaced::Held(hp_a)) = place_a(None, -2, 50).map(|_| ()) else {
+        panic!("50-token non-preempting hp_a must displace h_a");
+    };
+    assert!(room_a.unbook_quiet(FIRST));
+
+    // Now close model-b's decode pool (free_decode=1 <= turns_out=2) so any spurious rearm of h_b
+    // runs put_out_at -> untaken() across all 3 prefills and evicts v_b.
+    assert!(LoadLimits::book(&room_b, Part::default(), FIRST | DECODES));
+    decode_b.workers()[1].set_status(WorkerStatus::NotReady);
+    let _ = engine.admitted_swept(Instant::now());
+
+    // Step 1: guard-add restate on a0 overlaps a sized fits() check from a 15-token arrival on
+    // model-a (sets rejudge without freeing capacity). The deferred 15-token arrival must wake
+    // once restate finishes, while model-b's parked TurnsOut head must NOT rearm or scan prefills.
+    let small_a = std::rc::Rc::new(Cell::new(None));
+    let captured = std::rc::Rc::clone(&small_a);
+    let b_holds_looks = Arc::new(AtomicUsize::new(0));
+    let b_holds_looks_in = Arc::clone(&b_holds_looks);
+    let single_a_hook = Arc::clone(&single_a);
+    at_the_put_out_look(move || {
+        let prompt = Prompt {
+            tokens: Some(&ids[..15]),
+            ..Prompt::NONE
+        };
+        let ask = PlaceRequest {
+            priority: -2,
+            prompt,
+            ..PlaceRequest::of("model-a", WorkerLists::Single(single_a_hook.lent()))
+        };
+        let Err(Unplaced::Held(t_small)) = engine.place(&ask).map(|_| ()) else {
+            panic!("15-token arrival must defer during odd restate turn");
+        };
+        captured.set(Some(t_small));
+        at_the_put_out_look(move || {
+            b_holds_looks_in.fetch_add(1, Ordering::SeqCst);
+        });
+    });
+    let guard_a = stays_a0.guard(None);
+
+    let t_small = small_a
+        .get()
+        .expect("look hook ran inside guard-add restate");
+    assert!(
+        engine.tickets.turned_for(t_small.id, "model-a", 1),
+        "sizing recheck wake must still turn deferred 15-token ticket on model-a"
+    );
+    assert_eq!(
+        b_holds_looks.load(Ordering::SeqCst),
+        0,
+        "sizing-only guard-add wake on model-a must not rearm model-b's parked TurnsOut PD head or run put_out_at inline"
+    );
+    assert!(
+        put_out(&wait_b).is_none(),
+        "sizing-only guard-add wake must not evict model-b's victim"
+    );
+    at_the_put_out_look(|| {});
+
+    // Step 2: verify model-a's own release counter did NOT advance during the sizing-only wake.
+    // t_small's booked turn closed model-a (free=2 <= turns_out=2, lacking=FIRST) with v_a
+    // evictable on overloaded a2; dropping hp_a restores displaced h_a.
+    assert!(engine.tickets.give_up(hp_a.id, &*doc, Instant::now()));
+    assert!(
+        put_out(&wait_a).is_none(),
+        "sizing-only wake must not advance model-a's release counter or rearm displaced TurnsOut head h_a"
+    );
+
+    // Step 3: an actual release on model-a (with free=1 <= turns_out=1 after unbook so
+    // has_turns_out() stays true and retry requires order-a's release counter to advance) MUST
+    // retry h_a (evicting v_a) while leaving unrelated model-b's parked TurnsOut head untouched.
+    single_a.workers()[1].set_status(WorkerStatus::NotReady);
+    let _ = engine.admitted_swept(Instant::now());
+    room_a.unbook(FIRST);
+    engine.wake_owed(&doc);
+    assert!(
+        put_out(&wait_a).is_some(),
+        "real turn release on model-a must advance model-a's release counter and evict v_a"
+    );
+    assert!(
+        put_out(&wait_b).is_none(),
+        "real turn release on model-a must not advance unrelated model-b's release counter or rearm h_b"
+    );
+
+    // Step 4 (control): an actual release on model-b (with 1 turn still out so retry requires
+    // order-b's release counter to advance) MUST retry h_b, run put_out_at -> untaken() + holds(),
+    // and evict v_b.
+    let b_ctrl_looks = Arc::new(AtomicUsize::new(0));
+    let b_ctrl_looks_in = Arc::clone(&b_ctrl_looks);
+    at_the_put_out_look(move || {
+        b_ctrl_looks_in.fetch_add(1, Ordering::SeqCst);
+    });
+    room_b.unbook(FIRST | DECODES);
+    engine.wake_owed(&doc);
+    assert_eq!(
+        b_ctrl_looks.load(Ordering::SeqCst),
+        1,
+        "real turn release on model-b must advance order-b's release counter and enter put_out_at holds()"
+    );
+    assert!(
+        put_out(&wait_b).is_some(),
+        "real turn release on model-b must evict v_b"
+    );
+
+    room_b.unbook(FIRST | DECODES);
+    let _ = engine.tickets.give_up(t_small.id, &*doc, Instant::now());
+    let _ = engine.tickets.give_up(h_a.id, &*doc, Instant::now());
+    let _ = engine.tickets.give_up(h_b.id, &*doc, Instant::now());
+    drop((
+        guard_a, fill_a2, fill_a1, stays_a0, v_a, wait_a, fill_b2, fill_b1, fill_b0, v_b, wait_b,
+    ));
 }

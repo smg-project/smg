@@ -941,7 +941,8 @@ impl InProcess {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
             admitted.reported(loads, &self.clock, now);
-            self.tickets.wake_orders(&*document, now, (true, false));
+            self.tickets
+                .wake_orders(&*document, now, (true, admitted.takes_owed()));
             self.wake_owed(&document);
         }
     }

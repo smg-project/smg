@@ -98,6 +98,9 @@ pub(crate) trait Room {
     fn has_turns_out(&self) -> bool {
         false
     }
+    fn take_released(&self) -> bool {
+        true
+    }
     fn unstaffed(&self) -> bool;
     /// Reading clears it; the next pass of the load limits sets it again while it holds.
     fn unlisted(&self) -> bool;
@@ -169,6 +172,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn has_turns_out(&self) -> bool {
         (**self).has_turns_out()
+    }
+
+    fn take_released(&self) -> bool {
+        (**self).take_released()
     }
 
     fn unstaffed(&self) -> bool {
@@ -1625,6 +1632,7 @@ impl File {
         }
         let held = self.held.get_mut(admission)?;
         let order = held.orders.get_mut(model)?;
+        let _ = released && room.take_released();
         Self::deferred_from_order(&mut self.tickets, order, room, self.under, now, released)
     }
 
@@ -2132,6 +2140,7 @@ impl File {
                 });
                 let ages = room.entries().ages();
                 Self::wake_order(tickets, told, (order, waiting), &room, ages, now);
+                let r = r && room.take_released();
                 if let Some(id) = Self::deferred_from_order(tickets, order, &room, under, now, r) {
                     deferred.push(DeferredSeek(id, under, room));
                 }
@@ -2157,6 +2166,7 @@ impl File {
                 let owed = |h: &Handed<'_>, a| locked.wake(&adm, &model, h, a, under, now);
                 Self::hand_owed_of(&room, owed);
                 locked.wake(&adm, &model, &room, room.entries().ages(), under, now);
+                let r = r && room.take_released();
                 let id = locked.deferred_for(&adm, &model, &room, under, now, r);
                 deferred.extend(id.map(|id| DeferredSeek(id, under, room)));
             }

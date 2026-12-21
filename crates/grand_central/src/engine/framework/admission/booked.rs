@@ -106,6 +106,9 @@ impl LoadLimits {
         } else {
             self.latch.fetch_and(!WAITS, SeqCst)
         };
+        if !any {
+            self.released.store(false, SeqCst);
+        }
         if self.takes_ends
             && ((was & WAITS != 0) != any)
             && self.pools.iter().any(|p| p.sizing.is_some())
@@ -390,7 +393,7 @@ impl LoadLimits {
                 return false;
             }
             if turn & 1 != 0 {
-                if load.leave_to_restate(turn) {
+                if load.leave_fit_to_restate(turn) {
                     return false;
                 }
                 turn = load.restating.load(SeqCst);

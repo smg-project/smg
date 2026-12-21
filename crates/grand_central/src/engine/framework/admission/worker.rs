@@ -692,7 +692,7 @@ impl Since {
     /// marks (revalidated on live `sent.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
+    pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
@@ -839,7 +839,7 @@ impl Since {
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
-                        cleared |= self.rejudged();
+                        cleared |= self.stabilize(read & !was != 0);
                     }
                     return cleared;
                 }

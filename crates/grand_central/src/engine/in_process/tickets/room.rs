@@ -69,6 +69,10 @@ impl Room for LoadLimits {
         Self::has_turns_out(self)
     }
 
+    fn take_released(&self) -> bool {
+        Self::take_released(self)
+    }
+
     fn unstaffed(&self) -> bool {
         Self::unstaffed(self)
     }

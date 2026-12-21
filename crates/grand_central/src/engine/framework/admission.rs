@@ -604,6 +604,7 @@ pub(crate) struct LoadLimits {
     unobservable_in_flight: AtomicU32,
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
+    released: AtomicBool,
 }
 
 impl LoadLimits {
@@ -672,6 +673,7 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
+            released: AtomicBool::new(false),
         }
     }
 
@@ -912,8 +914,13 @@ impl LoadLimits {
 
     pub(crate) fn owe(&self) {
         if self.latch.load(SeqCst) & WAITS != 0 {
+            self.released.store(true, SeqCst);
             self.owes.0.store(true, SeqCst);
         }
+    }
+
+    pub(crate) fn take_released(&self) -> bool {
+        self.released.load(SeqCst) && self.released.swap(false, SeqCst)
     }
 
     fn limits(&self) -> impl Iterator<Item = (&LoadLimitRule, &AtomicU32)> {
@@ -950,6 +957,7 @@ impl LoadLimits {
 
     fn resized(&self, pool: usize) -> bool {
         if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
+            self.released.store(true, SeqCst);
             self.owes.0.store(true, SeqCst);
             return true;
         }
@@ -1035,6 +1043,7 @@ struct WorkerLoad {
     tx_epoch: AtomicU64,
     /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
+    rejudge_release: AtomicBool,
     worker: (WorkerId, u16, u16),
     report_at: AtomicU64,
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
@@ -1292,6 +1301,12 @@ impl WorkerLoad {
     /// Returns true while `turn` is still under way and will recheck on exit: the ask is stored
     /// before rereading `restating`, which the restate bumps before taking the ask.
     pub(super) fn leave_to_restate(&self, turn: u32) -> bool {
+        self.rejudge_release.store(true, SeqCst);
+        self.rejudge.store(true, SeqCst);
+        self.restating.load(SeqCst) == turn
+    }
+
+    pub(super) fn leave_fit_to_restate(&self, turn: u32) -> bool {
         self.rejudge.store(true, SeqCst);
         self.restating.load(SeqCst) == turn
     }
@@ -1803,15 +1818,19 @@ impl Held {
             let mut cleared = since.restated(was, is);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
-            let wake_recheck = recheck && sized_pool;
-            if recheck
+            let release = load.rejudge_release.swap(false, SeqCst);
+            let wake_recheck = (recheck || release) && sized_pool;
+            if release
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
-                cleared |= since.rejudged();
+                cleared |= since.stabilize(release);
             }
             if (cleared || (sized_pool && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
+                if cleared || (sized_pool && freed_sized_room) {
+                    load_limits.owe();
+                }
                 reopened_for_waiters = true;
             }
             if to_warn != 0 {
@@ -1874,6 +1893,7 @@ impl Held {
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
+                rejudge_release: AtomicBool::new(false),
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
