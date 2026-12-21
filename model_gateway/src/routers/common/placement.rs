@@ -1961,6 +1961,8 @@ pub(crate) fn lost_pool_after_wait(
         WAIT_UNAVAILABLE => true,
         w => {
             if ask.is_some_and(|a| !a.had && a.shed_no_endpoints && a.session == Some(w)) {
+                // `w` shed a re-ask sent with no candidates: the list was already empty under `w`,
+                // so no relist after a reconnect emptied it.
                 return false;
             }
             match current {

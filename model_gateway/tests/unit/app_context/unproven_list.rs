@@ -1941,8 +1941,14 @@ async fn credit_exhaustion_on_same_session_keeps_explicit_removal_404() {
     .await;
 }
 
-#[tokio::test]
-async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
+#[derive(Clone, Copy)]
+enum RemovalPoint {
+    BeforeReask,
+    DuringReask,
+    AfterReconnect,
+}
+
+async fn single_queued_reask_shed(removal: RemovalPoint, reconnect: bool) -> PlacementFailure {
     let mut ctrl = scripted::ScriptedController::start(4, Some(HOLDS_ONE)).await;
     let pushed = serde_json::from_str::<PolicySpec>(HOLDS_ONE)
         .expect("spec")
@@ -1958,9 +1964,10 @@ async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
             .await
             .expect("gateway starts"),
     );
-    until("session open", || link(&app).stands()).await;
-    let engine = app.policy_registry.engine().expect("engine runs");
+    until("session A open", || link(&app).stands()).await;
+    let engine = app.policy_registry.engine().expect("engine");
     until("spec applied", || engine.spec().digest() == Some(pushed)).await;
+    let session_a = link(&app).session().expect("session A id");
     let (url_b, _) = counting_worker().await;
     register_http_worker(&app, &url_b, MODEL_B);
 
@@ -2005,6 +2012,10 @@ async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
             .expect("single turn arrives")
             .expect("hold continues");
 
+        if matches!(removal, RemovalPoint::BeforeReask) {
+            app.worker_registry.remove_by_url(&url_b);
+        }
+
         let inputs2 = PlacementInputs {
             hold: Some(&hold),
             ..PlacementInputs::default()
@@ -2018,9 +2029,26 @@ async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
             Stated::nothing(),
         ));
         let req2 = while_ask_waits(&mut ask2, ctrl.next_request()).await;
-        app.worker_registry.remove_by_url(&url_b);
+        if matches!(removal, RemovalPoint::DuringReask) {
+            app.worker_registry.remove_by_url(&url_b);
+        }
         ctrl.send_shed(&req2, 4);
         let asked2 = ask2.await;
+
+        if reconnect {
+            ctrl.close_streams();
+            until("session A closed", || !link(&app).stands()).await;
+            ctrl.reopen_session(5);
+            until("session B open", || {
+                link(&app).session().is_some_and(|s| s > session_a)
+            })
+            .await;
+        }
+        if matches!(removal, RemovalPoint::AfterReconnect) {
+            assert!(reconnect, "AfterReconnect requires reconnect");
+            app.worker_registry.remove_by_url(&url_b);
+        }
+
         let empty = app.worker_registry.get_routing_snapshot(MODEL_B);
         let miss = asking
             .placer()
@@ -2037,13 +2065,18 @@ async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
             )
             .expect_err("same-session shed");
         assert!(!hold.waits(), "single refusal leaves no wait");
-        let failure = placement::miss_failure(miss, &[], MODEL_B, false);
-        assert!(
-            matches!(failure, PlacementFailure::NoCandidates),
-            "single same-session removal during re-ask must stay 404, got {failure:?}"
-        );
+        placement::miss_failure(miss, &[], MODEL_B, false)
     })
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
+    let failure = single_queued_reask_shed(RemovalPoint::DuringReask, false).await;
+    assert!(
+        matches!(failure, PlacementFailure::NoCandidates),
+        "single same-session removal during re-ask must stay 404, got {failure:?}"
+    );
 
     let mut pd_ctrl = scripted::ScriptedController::start(4, Some(HOLDS_PD_ONE)).await;
     let pd_pushed = serde_json::from_str::<PolicySpec>(HOLDS_PD_ONE)
@@ -2172,117 +2205,11 @@ async fn same_session_removal_during_a_queued_requests_reask_stays_404() {
 
 #[tokio::test]
 async fn a_newer_session_relist_after_a_same_session_shed_answers_503() {
-    let mut ctrl = scripted::ScriptedController::start(4, Some(HOLDS_ONE)).await;
-    let pushed = serde_json::from_str::<PolicySpec>(HOLDS_ONE)
-        .expect("spec")
-        .digest()
-        .expect("digest");
-    let config = RouterConfig {
-        grand_central: true,
-        grand_central_address: Some(ctrl.address.to_string()),
-        ..RouterConfig::default()
-    };
-    let app = Arc::new(
-        AppContext::from_config(config, 60, None, None)
-            .await
-            .expect("gateway starts"),
+    let failure = single_queued_reask_shed(RemovalPoint::AfterReconnect, true).await;
+    assert!(
+        matches!(failure, PlacementFailure::ShedUnder(_)),
+        "newer live session after same-session shed must answer 503, got {failure:?}"
     );
-    until("session A open", || link(&app).stands()).await;
-    let engine = app.policy_registry.engine().expect("engine");
-    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
-    let session_a = link(&app).session().expect("session A id");
-    let (url_b, _) = counting_worker().await;
-    register_http_worker(&app, &url_b, MODEL_B);
-
-    let own = placement::OwnPlacer(app.policy_registry.engine());
-    let placement::Decider::Controller(asking) = own.decider(&app.policy_registry) else {
-        panic!("gateway is under controller");
-    };
-
-    placement::controller_answers_within(WITHIN, async {
-        let hold = placement::RequestHold::default();
-        let inputs = PlacementInputs {
-            hold: Some(&hold),
-            ..PlacementInputs::default()
-        };
-        let mut ask1 = Box::pin(asking.ask(
-            &app.worker_registry,
-            MODEL_B,
-            RoutingPool::HttpRegular,
-            None,
-            &inputs,
-            Stated::nothing(),
-        ));
-        let req1 = while_ask_waits(&mut ask1, ctrl.next_request()).await;
-        ctrl.send_queue(&req1, 21, 2);
-        let asked1 = ask1.await;
-        let snap = app.worker_registry.get_routing_snapshot(MODEL_B);
-        let _ = asking.placer().select_single_of(
-            &app.worker_registry,
-            &app.policy_registry,
-            MODEL_B,
-            &snap,
-            RoutingPool::HttpRegular,
-            None,
-            inputs,
-            Stated::nothing,
-            Some(asked1),
-        );
-        let turn1 = placement::turn(hold, &app.policy_registry).expect("queued single holds");
-        ctrl.send_turn(21, 3);
-        let hold = tokio::time::timeout(WITHIN, turn1)
-            .await
-            .expect("single turn arrives")
-            .expect("hold continues");
-
-        let inputs2 = PlacementInputs {
-            hold: Some(&hold),
-            ..PlacementInputs::default()
-        };
-        let mut ask2 = Box::pin(asking.ask(
-            &app.worker_registry,
-            MODEL_B,
-            RoutingPool::HttpRegular,
-            None,
-            &inputs2,
-            Stated::nothing(),
-        ));
-        let req2 = while_ask_waits(&mut ask2, ctrl.next_request()).await;
-        ctrl.send_shed(&req2, 4);
-        let asked2 = ask2.await;
-
-        ctrl.close_streams();
-        until("session A closed", || !link(&app).stands()).await;
-        ctrl.reopen_session(5);
-        until("session B open", || {
-            link(&app).session().is_some_and(|s| s > session_a)
-        })
-        .await;
-        app.worker_registry.remove_by_url(&url_b);
-
-        let empty = app.worker_registry.get_routing_snapshot(MODEL_B);
-        let miss = asking
-            .placer()
-            .select_single_of(
-                &app.worker_registry,
-                &app.policy_registry,
-                MODEL_B,
-                &empty,
-                RoutingPool::HttpRegular,
-                None,
-                inputs2,
-                Stated::nothing,
-                Some(asked2),
-            )
-            .expect_err("shed before newer session relist");
-        assert!(!hold.waits(), "single refusal leaves no wait");
-        let failure = placement::miss_failure(miss, &[], MODEL_B, false);
-        assert!(
-            matches!(failure, PlacementFailure::ShedUnder(_)),
-            "newer live session after same-session shed must answer 503, got {failure:?}"
-        );
-    })
-    .await;
 
     let mut pd_ctrl = scripted::ScriptedController::start(4, Some(HOLDS_PD_ONE)).await;
     let pd_pushed = serde_json::from_str::<PolicySpec>(HOLDS_PD_ONE)
@@ -2421,116 +2348,27 @@ async fn a_newer_session_relist_after_a_same_session_shed_answers_503() {
 
 #[tokio::test]
 async fn a_reconnect_after_same_session_removal_before_reask_stays_404() {
-    let mut ctrl = scripted::ScriptedController::start(4, Some(HOLDS_ONE)).await;
-    let pushed = serde_json::from_str::<PolicySpec>(HOLDS_ONE)
-        .expect("spec")
-        .digest()
-        .expect("digest");
-    let config = RouterConfig {
-        grand_central: true,
-        grand_central_address: Some(ctrl.address.to_string()),
-        ..RouterConfig::default()
-    };
-    let app = Arc::new(
-        AppContext::from_config(config, 60, None, None)
-            .await
-            .expect("gateway starts"),
+    let failure = single_queued_reask_shed(RemovalPoint::BeforeReask, true).await;
+    assert!(
+        matches!(failure, PlacementFailure::NoCandidates),
+        "reconnect after same-session removal before re-ask must stay 404, got {failure:?}"
     );
-    until("session A open", || link(&app).stands()).await;
-    let engine = app.policy_registry.engine().expect("engine");
-    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
-    let session_a = link(&app).session().expect("session A id");
-    let (url_b, _) = counting_worker().await;
-    register_http_worker(&app, &url_b, MODEL_B);
+}
 
-    let own = placement::OwnPlacer(app.policy_registry.engine());
-    let placement::Decider::Controller(asking) = own.decider(&app.policy_registry) else {
-        panic!("gateway is under controller");
-    };
+#[tokio::test]
+async fn same_session_removal_before_reask_without_reconnect_stays_404() {
+    let failure = single_queued_reask_shed(RemovalPoint::BeforeReask, false).await;
+    assert!(
+        matches!(failure, PlacementFailure::NoCandidates),
+        "same-session removal before re-ask without reconnect must stay 404, got {failure:?}"
+    );
+}
 
-    placement::controller_answers_within(WITHIN, async {
-        let hold = placement::RequestHold::default();
-        let inputs = PlacementInputs {
-            hold: Some(&hold),
-            ..PlacementInputs::default()
-        };
-        let mut ask1 = Box::pin(asking.ask(
-            &app.worker_registry,
-            MODEL_B,
-            RoutingPool::HttpRegular,
-            None,
-            &inputs,
-            Stated::nothing(),
-        ));
-        let req1 = while_ask_waits(&mut ask1, ctrl.next_request()).await;
-        ctrl.send_queue(&req1, 31, 2);
-        let asked1 = ask1.await;
-        let snap = app.worker_registry.get_routing_snapshot(MODEL_B);
-        let _ = asking.placer().select_single_of(
-            &app.worker_registry,
-            &app.policy_registry,
-            MODEL_B,
-            &snap,
-            RoutingPool::HttpRegular,
-            None,
-            inputs,
-            Stated::nothing,
-            Some(asked1),
-        );
-        let turn1 = placement::turn(hold, &app.policy_registry).expect("queued single holds");
-        ctrl.send_turn(31, 3);
-        let hold = tokio::time::timeout(WITHIN, turn1)
-            .await
-            .expect("single turn arrives")
-            .expect("hold continues");
-
-        app.worker_registry.remove_by_url(&url_b);
-
-        let inputs2 = PlacementInputs {
-            hold: Some(&hold),
-            ..PlacementInputs::default()
-        };
-        let mut ask2 = Box::pin(asking.ask(
-            &app.worker_registry,
-            MODEL_B,
-            RoutingPool::HttpRegular,
-            None,
-            &inputs2,
-            Stated::nothing(),
-        ));
-        let req2 = while_ask_waits(&mut ask2, ctrl.next_request()).await;
-        ctrl.send_shed(&req2, 4);
-        let asked2 = ask2.await;
-
-        ctrl.close_streams();
-        until("session A closed", || !link(&app).stands()).await;
-        ctrl.reopen_session(5);
-        until("session B open", || {
-            link(&app).session().is_some_and(|s| s > session_a)
-        })
-        .await;
-
-        let empty = app.worker_registry.get_routing_snapshot(MODEL_B);
-        let miss = asking
-            .placer()
-            .select_single_of(
-                &app.worker_registry,
-                &app.policy_registry,
-                MODEL_B,
-                &empty,
-                RoutingPool::HttpRegular,
-                None,
-                inputs2,
-                Stated::nothing,
-                Some(asked2),
-            )
-            .expect_err("same-session shed before reconnect");
-        assert!(!hold.waits(), "single refusal leaves no wait");
-        let failure = placement::miss_failure(miss, &[], MODEL_B, false);
-        assert!(
-            matches!(failure, PlacementFailure::NoCandidates),
-            "reconnect after same-session removal before re-ask must stay 404, got {failure:?}"
-        );
-    })
-    .await;
+#[tokio::test]
+async fn reconnect_after_removal_during_reask_answers_503() {
+    let failure = single_queued_reask_shed(RemovalPoint::DuringReask, true).await;
+    assert!(
+        matches!(failure, PlacementFailure::ShedUnder(_)),
+        "reconnect after removal during re-ask must answer 503, got {failure:?}"
+    );
 }
