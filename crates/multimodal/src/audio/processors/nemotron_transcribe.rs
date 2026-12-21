@@ -765,6 +765,10 @@ mod tests {
                             expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                             "rate={rate} req={req} samples must match bandlimited_resample bit for bit"
                         );
+                        assert!(
+                            slice[20] < slice[21] && slice[21] < slice[22],
+                            "rate={rate} req={req}: rising sine must stay monotonic across phases"
+                        );
                         let wire = out
                             .encoder_input
                             .into_wire_bytes_as(EncoderDtype::Float32)
