@@ -1182,3 +1182,118 @@ fn messages_direct_serialize_preserves_non_json_option_and_enum_data_model() {
     .unwrap();
     assert!(r_txt_none.0.contains(&Tok::SkipField("citations")));
 }
+
+#[test]
+fn input_content_blocks_direct_derived_parity_strict_nested_and_forged_size_hint() {
+    use openai_protocol::messages::InputContent;
+    use serde::{de, Deserialize};
+
+    struct ForgedSeq;
+    impl<'de> de::SeqAccess<'de> for ForgedSeq {
+        type Error = de::value::Error;
+        fn next_element_seed<T: de::DeserializeSeed<'de>>(
+            &mut self,
+            _: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            Ok(None)
+        }
+        fn size_hint(&self) -> Option<usize> {
+            Some(usize::MAX)
+        }
+    }
+    let empty = InputContent::deserialize(de::value::SeqAccessDeserializer::new(ForgedSeq))
+        .expect("forged size_hint must cap preallocation");
+    assert!(matches!(empty, InputContent::Blocks(ref b) if b.is_empty()));
+
+    let good = [
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"a","cache_control":{"type":0},"citations":[{"type":"char_location","cited_text":"c","document_index":0,"document_title":null,"start_char_index":0,"end_char_index":1}]}]},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"fn","input":{"k":1},"cache_control":null}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","cache_control":{"type":0}},{"type":"document","source":{"type":1,"data":"plain"}}]}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}},{"type":"document","source":{"type":"content","content":[{"text":"nested","type":"text"}]}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"s","signature":"sig"},{"type":"redacted_thinking","data":"d"},{"type":"web_fetch_tool_result","tool_use_id":"w1","content":"ok","caller":{"type":0}},{"type":"container_upload","file_id":"f1"}]},{"role":"user","content":[{"text":"late","type":"text"},{"source":"https://example.com","title":"T","content":[{"text":"b","type":{"text":null}}],"type":"search_result"}]}]}"#,
+    ];
+    let bad = [
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"a","type":"text"}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"a","text":123}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"a","extra":1e400}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"a","extra":"\udc00"}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","extra":1e400}]}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a","extra":"\udc00"}]}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"file","file_id":"f1"},"extra":1e400}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":"search_result","source":"https://example.com","title":"T","content":[{"text":"b","type":{"text":null,"extra":1}}]}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{"type":1,"text":"a"}]}]}"#,
+        r#"{"model":"m","max_tokens":64,"messages":[{"role":"user","content":[{}]}]}"#,
+    ];
+
+    for body in good {
+        let a: CreateMessageRequest = serde_json::from_str(body).unwrap();
+        let b: CreateMessageRequest =
+            serde_json::from_value(serde_json::from_str::<Value>(body).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&a).unwrap(),
+            serde_json::to_value(&b).unwrap()
+        );
+    }
+    for body in bad {
+        assert!(serde_json::from_str::<CreateMessageRequest>(body).is_err());
+    }
+
+    #[cfg(feature = "axum")]
+    {
+        use axum::{body::Body, extract::FromRequest, http::Request};
+        use openai_protocol::validated::ValidatedJson;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let post = |body: &str| {
+            Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap()
+        };
+        for body in good {
+            let direct = rt
+                .block_on(ValidatedJson::<CreateMessageRequest>::from_request(
+                    post(body),
+                    &(),
+                ))
+                .unwrap()
+                .0;
+            let derived: CreateMessageRequest = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                serde_json::to_value(&direct).unwrap(),
+                serde_json::to_value(&derived).unwrap()
+            );
+        }
+        for body in bad {
+            let Err(err) = rt.block_on(ValidatedJson::<CreateMessageRequest>::from_request(
+                post(body),
+                &(),
+            )) else {
+                panic!("direct path must refuse: {body}");
+            };
+            assert_eq!(err.status().as_u16(), 400, "expected HTTP 400 for {body}");
+            let err_bytes = rt
+                .block_on(axum::body::to_bytes(err.into_body(), usize::MAX))
+                .unwrap();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            if body.contains("1e400") {
+                assert!(
+                    err_text.contains("invalid_json") && err_text.contains("number out of range"),
+                    "expected invalid_json number out of range for {body}, got: {err_text}"
+                );
+            } else if body.contains("\\udc00") {
+                assert!(
+                    err_text.contains("invalid_json")
+                        && err_text.contains("lone leading surrogate"),
+                    "expected invalid_json lone leading surrogate for {body}, got: {err_text}"
+                );
+            } else {
+                assert!(
+                    err_text.contains("invalid_request_error"),
+                    "expected invalid_request_error envelope for {body}, got: {err_text}"
+                );
+            }
+        }
+    }
+}

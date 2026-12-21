@@ -4,6 +4,7 @@
 //! See: <https://docs.anthropic.com/en/api/messages>
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
     marker::PhantomData,
@@ -1256,17 +1257,421 @@ macro_rules! direct_de {
     };
 }
 
-direct_de!(@sb_fn string_or_kind, list);
 direct_de!(@sb_fn string_or_kind_nested, list_nested);
+
+#[inline(always)]
+fn read_field<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(
+    slot: &mut Option<T>,
+    map: &mut A,
+    name: &'static str,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(block_dup(name));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
+}
+
+#[inline]
+fn read_strict<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(
+    slot: &mut Option<T>,
+    map: &mut A,
+    name: &'static str,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(block_dup(name));
+    }
+    *slot = Some(map.next_value_seed(StrictVal(PhantomData))?);
+    Ok(())
+}
+
+type InputBlocks = Vec<InputContentBlock>;
+type BlockKind = <InputContentBlock as crate::kind_read::ByKind>::Kind;
+
+struct StrictVal<T>(T);
+impl<'de, T: de::DeserializeSeed<'de>> de::DeserializeSeed<'de> for StrictVal<T> {
+    type Value = T::Value;
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<T::Value, D::Error> {
+        self.0.deserialize(StrictVal(d))
+    }
+}
+
+macro_rules! fwd_strict_de {
+    ($($m:ident)*; $($m1:ident ($($a:ident : $t:ty),*)),*) => {
+        $(#[inline] fn $m<V: Visitor<'de>>(self, v: V) -> Result<V::Value, D::Error> { self.0.$m(StrictVal(v)) })*
+        $(#[inline] fn $m1<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, D::Error> { self.0.$m1($($a,)* StrictVal(v)) })*
+    };
+}
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for StrictVal<D> {
+    type Error = D::Error;
+    fwd_strict_de!(
+        deserialize_any deserialize_bool deserialize_i8 deserialize_i16 deserialize_i32
+        deserialize_i64 deserialize_i128 deserialize_u8 deserialize_u16 deserialize_u32
+        deserialize_u64 deserialize_u128 deserialize_f32 deserialize_f64 deserialize_char
+        deserialize_str deserialize_string deserialize_bytes deserialize_byte_buf
+        deserialize_option deserialize_seq deserialize_map;
+        deserialize_unit_struct(n: &'static str), deserialize_newtype_struct(n: &'static str),
+        deserialize_tuple(l: usize), deserialize_tuple_struct(n: &'static str, l: usize),
+        deserialize_struct(n: &'static str, f: &'static [&'static str])
+    );
+    fn deserialize_unit<V: Visitor<'de>>(self, v: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(StrictUnit)?;
+        v.visit_unit()
+    }
+    fn deserialize_identifier<V: Visitor<'de>>(self, v: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(StrictId(StrictVal(v)))
+    }
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        v: V,
+    ) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(StrictEnum(v))
+    }
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(crate::kind_read::Checked)?;
+        v.visit_unit()
+    }
+    fn is_human_readable(&self) -> bool {
+        self.0.is_human_readable()
+    }
+}
+
+struct StrictUnit;
+impl<'de> Visitor<'de> for StrictUnit {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("unit")
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+        if m.next_key_seed(crate::kind_read::Checked)?.is_some() {
+            return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
+        }
+        Ok(())
+    }
+}
+
+struct StrictId<V>(V);
+impl<'de, V: Visitor<'de>> Visitor<'de> for StrictId<V> {
+    type Value = V::Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<V::Value, E> {
+        self.0.visit_u64(v)
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<V::Value, E> {
+        self.0.visit_str(v)
+    }
+}
+
+struct StrictEnum<V>(V);
+impl<'de, V: Visitor<'de>> Visitor<'de> for StrictEnum<V> {
+    type Value = V::Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<V::Value, E> {
+        self.0
+            .visit_enum(de::IntoDeserializer::into_deserializer(v))
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<V::Value, A::Error> {
+        let v = self
+            .0
+            .visit_enum(de::value::MapAccessDeserializer::new(StrictVal(&mut m)))?;
+        if m.next_key_seed(crate::kind_read::Checked)?.is_some() {
+            return Err(de::Error::invalid_type(
+                de::Unexpected::Map,
+                &"variant identifier",
+            ));
+        }
+        Ok(v)
+    }
+}
+
+macro_rules! fwd_strict_visit {
+    ($($m:ident : $t:ty),*; $($w:ident <$g:ident : $b:path>),*; $($n:ident),*) => {
+        $(#[inline] fn $m<E: de::Error>(self, v: $t) -> Result<V::Value, E> { self.0.$m(v) })*
+        $(#[inline] fn $w<$g: $b>(self, a: $g) -> Result<V::Value, $g::Error> { self.0.$w(StrictVal(a)) })*
+        $(#[inline] fn $n<E: de::Error>(self) -> Result<V::Value, E> { self.0.$n() })*
+    };
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for StrictVal<V> {
+    type Value = V::Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+    fwd_strict_visit!(
+        visit_bool: bool, visit_i8: i8, visit_i16: i16, visit_i32: i32, visit_i64: i64,
+        visit_i128: i128, visit_u8: u8, visit_u16: u16, visit_u32: u32, visit_u64: u64,
+        visit_u128: u128, visit_f32: f32, visit_f64: f64, visit_char: char, visit_str: &str,
+        visit_borrowed_str: &'de str, visit_string: String, visit_bytes: &[u8],
+        visit_borrowed_bytes: &'de [u8], visit_byte_buf: Vec<u8>;
+        visit_some<D: Deserializer<'de>>, visit_newtype_struct<D: Deserializer<'de>>,
+        visit_seq<A: SeqAccess<'de>>, visit_map<A: de::MapAccess<'de>>;
+        visit_none, visit_unit
+    );
+    fn visit_enum<A: de::EnumAccess<'de>>(self, a: A) -> Result<V::Value, A::Error> {
+        self.0.visit_enum(a)
+    }
+}
+
+impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for StrictVal<A> {
+    type Error = A::Error;
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+        &mut self,
+        s: T,
+    ) -> Result<Option<T::Value>, A::Error> {
+        self.0.next_element_seed(StrictVal(s))
+    }
+}
+
+impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for StrictVal<A> {
+    type Error = A::Error;
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        s: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        self.0.next_key_seed(s)
+    }
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, A::Error> {
+        self.0.next_value_seed(StrictVal(s))
+    }
+}
+
+struct ColdNoDupMap<A>(A);
+impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for ColdNoDupMap<A> {
+    type Error = A::Error;
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        s: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        use de::value::{BorrowedStrDeserializer, StrDeserializer};
+        match self.0.next_key_seed(crate::kind_read::KEY)? {
+            None => Ok(None),
+            Some(k) if k == "type" => Err(block_dup("type")),
+            Some(Cow::Borrowed(k)) => s.deserialize(BorrowedStrDeserializer::new(k)).map(Some),
+            Some(Cow::Owned(k)) => s.deserialize(StrDeserializer::new(&k)).map(Some),
+        }
+    }
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, A::Error> {
+        self.0.next_value_seed(StrictVal(s))
+    }
+}
+
+fn parse_block_kind<E: de::Error>(tag: &str) -> Result<BlockKind, E> {
+    Deserialize::deserialize(de::value::StrDeserializer::new(tag))
+}
+
+#[inline(never)]
+fn push_cold_block<'de, A: de::MapAccess<'de>>(
+    out: &mut InputBlocks,
+    tag: &str,
+    map: A,
+) -> Result<(), A::Error> {
+    use crate::kind_read::ByKind;
+    let kind = parse_block_kind(tag)?;
+    let d = de::value::MapAccessDeserializer::new(ColdNoDupMap(map));
+    out.push(InputContentBlock::of_kind(kind, d)?);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn push_late_tag_block<'de, A: de::MapAccess<'de>>(
+    out: &mut InputBlocks,
+    first: Cow<'de, str>,
+    mut map: A,
+) -> Result<(), A::Error> {
+    use crate::kind_read::{ByKind, Hold, KEY};
+    let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0).min(16));
+    entries.push((first, map.next_value_seed(Hold)?));
+    let mut kind = None;
+    while let Some(key) = map.next_key_seed(KEY)? {
+        if key == "type" {
+            if kind.is_some() {
+                return Err(block_dup("type"));
+            }
+            kind = Some(parse_block_kind(&map.next_value_seed(KEY)?)?);
+        } else {
+            entries.push((key, map.next_value_seed(Hold)?));
+        }
+    }
+    let kind = kind.ok_or_else(|| block_missing("type"))?;
+    let d = de::value::MapDeserializer::new(entries.into_iter());
+    out.push(InputContentBlock::of_kind(kind, d)?);
+    Ok(())
+}
+
+struct TaggedKey<S>(S);
+impl<'de, S: Visitor<'de>> de::DeserializeSeed<'de> for TaggedKey<S> {
+    type Value = S::Value;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<S::Value, D::Error> {
+        d.deserialize_identifier(self)
+    }
+}
+impl<'de, S: Visitor<'de>> Visitor<'de> for TaggedKey<S> {
+    type Value = S::Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<S::Value, E> {
+        if v == "type" {
+            return Err(block_dup("type"));
+        }
+        self.0.visit_str(v)
+    }
+    #[inline(always)]
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<S::Value, E> {
+        if v == b"type" {
+            return Err(block_dup("type"));
+        }
+        self.0.visit_bytes(v)
+    }
+}
+
+struct PushInputBlock<'a>(&'a mut InputBlocks);
+impl<'de> de::DeserializeSeed<'de> for PushInputBlock<'_> {
+    type Value = ();
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for PushInputBlock<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("internally tagged enum InputContentBlock")
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        let d = SeqAccessDeserializer::new(seq);
+        self.0.push(InputContentBlock::deserialize(d)?);
+        Ok(())
+    }
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+        use crate::kind_read::{Checked, KEY};
+        let Some(first) = m.next_key_seed(KEY)? else {
+            return Err(block_missing("type"));
+        };
+        if first != "type" {
+            return push_late_tag_block(self.0, first, m);
+        }
+        let tag = m.next_value_seed(KEY)?;
+        match tag.as_ref() {
+            "text" => {
+                let (mut t, mut cc, mut cit) = (None, None, None);
+                while let Some(f) = m.next_key_seed(TaggedKey(TextKeySeed))? {
+                    match f {
+                        TextField::Text => read_field(&mut t, &mut m, "text")?,
+                        TextField::CacheControl => read_strict(&mut cc, &mut m, "cache_control")?,
+                        TextField::Citations => read_strict(&mut cit, &mut m, "citations")?,
+                        TextField::Ignore => m.next_value_seed(Checked)?,
+                    }
+                }
+                self.0.push(InputContentBlock::Text(TextBlock {
+                    text: t.ok_or_else(|| block_missing("text"))?,
+                    cache_control: cc.flatten(),
+                    citations: cit.flatten(),
+                }));
+            }
+            "tool_use" => {
+                use ToolUseField as Tu;
+                let (mut id, mut name, mut input, mut cc) = (None, None, None, None);
+                while let Some(f) = m.next_key_seed(TaggedKey(ToolUseKeySeed))? {
+                    match f {
+                        Tu::Id => read_field(&mut id, &mut m, "id")?,
+                        Tu::Name => read_field(&mut name, &mut m, "name")?,
+                        Tu::Input => read_field(&mut input, &mut m, "input")?,
+                        Tu::CacheControl => read_strict(&mut cc, &mut m, "cache_control")?,
+                        Tu::Ignore => m.next_value_seed(Checked)?,
+                    }
+                }
+                self.0.push(InputContentBlock::ToolUse(ToolUseBlock {
+                    id: id.ok_or_else(|| block_missing("id"))?,
+                    name: name.ok_or_else(|| block_missing("name"))?,
+                    input: input.ok_or_else(|| block_missing("input"))?,
+                    cache_control: cc.flatten(),
+                }));
+            }
+            "tool_result" => {
+                use ToolResultField as Tr;
+                let (mut uid, mut c, mut err, mut cc) = (None, None, None, None);
+                while let Some(f) = m.next_key_seed(TaggedKey(ToolResultKeySeed))? {
+                    match f {
+                        Tr::ToolUseId => read_field(&mut uid, &mut m, "tool_use_id")?,
+                        Tr::Content => read_strict(&mut c, &mut m, "content")?,
+                        Tr::IsError => read_field(&mut err, &mut m, "is_error")?,
+                        Tr::CacheControl => read_strict(&mut cc, &mut m, "cache_control")?,
+                        Tr::Ignore => m.next_value_seed(Checked)?,
+                    }
+                }
+                self.0.push(InputContentBlock::ToolResult(ToolResultBlock {
+                    tool_use_id: uid.ok_or_else(|| block_missing("tool_use_id"))?,
+                    content: c.flatten(),
+                    is_error: err.flatten(),
+                    cache_control: cc.flatten(),
+                }));
+            }
+            other => return push_cold_block(self.0, other, m),
+        }
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn read_direct_input_blocks<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<InputBlocks, A::Error> {
+    let cap = 4096 / size_of::<InputContentBlock>();
+    let mut b = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(cap));
+    while seq.next_element_seed(PushInputBlock(&mut b))?.is_some() {}
+    Ok(b)
+}
 
 impl<'de> Deserialize<'de> for InputContent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(
-            match string_or_kind(deserializer, "a string or an array of content blocks")? {
-                StringOrBlocks::String(text) => Self::String(text),
-                StringOrBlocks::Blocks(blocks) => Self::Blocks(blocks),
-            },
-        )
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = InputContent;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string or an array of content blocks")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(InputContent::String(s.to_owned()))
+            }
+            fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+                Ok(InputContent::String(s))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if crate::kind_read::is_direct() {
+                    return read_direct_input_blocks(seq).map(InputContent::Blocks);
+                }
+                struct PushDerived<'a>(&'a mut InputBlocks);
+                impl<'de> de::DeserializeSeed<'de> for PushDerived<'_> {
+                    type Value = ();
+                    #[inline(always)]
+                    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+                        self.0.push(InputContentBlock::deserialize(d)?);
+                        Ok(())
+                    }
+                }
+                let cap = 1024 * 1024 / size_of::<InputContentBlock>();
+                let mut b = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(cap));
+                while seq.next_element_seed(PushDerived(&mut b))?.is_some() {}
+                Ok(InputContent::Blocks(b))
+            }
+        }
+        deserializer.deserialize_any(V)
     }
 }
 
