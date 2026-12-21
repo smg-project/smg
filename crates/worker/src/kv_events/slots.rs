@@ -6,11 +6,12 @@ use std::{
 use tokio::sync::watch;
 
 use super::subscription::SubscriptionKind;
-use crate::{identity::basic::Worker, runtime::WorkerRuntime};
+use crate::{identity::basic::Worker, metrics::writers::Metrics, runtime::WorkerRuntime};
 
 pub(super) struct Member {
     pub worker: Weak<dyn Worker>,
     pub runtime: Option<Weak<WorkerRuntime>>,
+    pub unavailable: Option<metrics::Gauge>,
     pub model_id: String,
     pub kind: SubscriptionKind,
 }
@@ -112,6 +113,8 @@ impl<T> Slots<T> {
         let member = Member {
             worker: Arc::downgrade(worker),
             runtime: worker.runtime_state().as_ref().map(Arc::downgrade),
+            unavailable: (kind == SubscriptionKind::Events)
+                .then(|| Metrics::kv_events_unavailable_gauge(worker.url())),
             model_id,
             kind,
         };

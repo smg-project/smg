@@ -288,4 +288,17 @@ fn dp_grpc_expected_urls_honors_per_role_dp_awareness() {
         decode.expected_urls(&overridden),
         ["grpc://127.0.0.1:7002@0", "grpc://127.0.0.1:7002@1"]
     );
+    let after_end: Vec<String> = ["--", "--decode-dp-aware", "false"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        decode.expected_urls(&after_end),
+        ["grpc://127.0.0.1:7002@0", "grpc://127.0.0.1:7002@1"]
+    );
+    let bare_override: Vec<String> = ["--decode-dp-aware=false", "--decode-dp-aware"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(flag_value(&bare_override, "--decode-dp-aware"), None);
 }

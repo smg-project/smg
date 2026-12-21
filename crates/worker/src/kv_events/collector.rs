@@ -496,8 +496,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     res.departing.push((url.to_owned(), m));
                 }
             } else {
-                let (w, l) = (m.worker.upgrade(), start.avail_lock);
-                Self::clear_flags(handles, l, url, w.is_some(), m.runtime.as_ref());
+                let (gauge, rt) = (m.unavailable.as_ref(), m.runtime.as_ref());
+                Self::clear_flags(handles, start.avail_lock, url, gauge, rt);
             }
         }
         settled
@@ -572,57 +572,60 @@ impl<H: KvEventHost> KvEventCollector<H> {
         }
     }
 
-    fn leave_one(h: &mut Slots<Slot>, s: &Start<'_, H>, k: &str, u: &str, m: &Member) -> Settled {
+    fn leave_one(
+        handles: &mut Slots<Slot>,
+        start: &Start<'_, H>,
+        key: &str,
+        url: &str,
+        left: &Member,
+    ) -> Settled {
         let (done_tx, done_rx) = watch::channel(());
         let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
-        let (u, eng, model) = (u.to_owned(), k.to_owned(), m.model_id.clone());
-        h.leaving.insert(u.clone(), (id, done_rx.clone()));
-        let (writer, runtime) = (m.worker.upgrade(), m.runtime.clone());
-        let (slots, host) = (Arc::downgrade(s.slots), Arc::clone(s.host));
-        let (freed, avail) = (s.freed_places.clone(), Arc::clone(s.avail_lock));
+        let (target, engine) = (url.to_owned(), key.to_owned());
+        let model: Arc<str> = left.model_id.as_str().into();
+        handles
+            .leaving
+            .insert(target.clone(), (id, done_rx.clone()));
+        let (gauge, runtime) = (left.unavailable.clone(), left.runtime.clone());
+        let (slots, host) = (Arc::downgrade(start.slots), Arc::clone(start.host));
+        let (freed, avail) = (start.freed_places.clone(), Arc::clone(start.avail_lock));
         #[expect(clippy::disallowed_methods, reason = "off-path member cleanup")]
         tokio::spawn(async move {
             let _done = done_tx;
-            let bg = u.clone();
-            let n = Rounds::run_sink_removal(&u, move || host.remove_member_count(&eng, &bg)).await;
-            let m: Arc<str> = model.into();
-            for _ in 0..n {
-                let _ = freed.send((Arc::clone(&m), Arc::default()));
+            let bg = target.clone();
+            let rm = move || host.remove_member_count(&engine, &bg);
+            for _ in 0..Rounds::run_sink_removal(&target, rm).await {
+                let _ = freed.send((Arc::clone(&model), Arc::default()));
             }
             if let Some(slots) = slots.upgrade() {
-                let mut h = slots.lock().await;
-                if h.leaving.get(&u).is_some_and(|(cur, _)| *cur == id) {
-                    h.leaving.remove(&u);
+                let mut guard = slots.lock().await;
+                if matches!(guard.leaving.get(&target), Some((cur, _)) if *cur == id) {
+                    guard.leaving.remove(&target);
                 }
-                Self::clear_flags(&h, &avail, &u, writer.is_some(), runtime.as_ref());
+                Self::clear_flags(&guard, &avail, &target, gauge.as_ref(), runtime.as_ref());
             }
-            drop(writer);
         });
         Settled::Leaving(done_rx)
     }
 
     fn clear_flags(
-        h: &Slots<Slot>,
+        handles: &Slots<Slot>,
         lock: &parking_lot::Mutex<()>,
         url: &str,
-        gauge: bool,
+        gauge: Option<&metrics::Gauge>,
         rt: Option<&Weak<WorkerRuntime>>,
     ) {
         let _g = lock.lock();
-        let events = h
+        let events = handles
             .key_of(url)
-            .and_then(|k| h.member(k, url))
+            .and_then(|k| handles.member(k, url))
             .filter(|m| m.kind == SubscriptionKind::Events);
-        if events.is_none() && gauge {
-            Metrics::set_kv_events_unavailable(url, false);
+        if let Some(gauge) = gauge.filter(|_| events.is_none()) {
+            gauge.set(0.0);
         }
-        let cur = events
-            .and_then(|m| m.runtime.as_ref())
-            .and_then(Weak::upgrade);
-        if let Some(s) = rt
-            .and_then(Weak::upgrade)
-            .filter(|r| !cur.as_ref().is_some_and(|c| Arc::ptr_eq(r, c)))
-        {
+        let cur = events.and_then(|m| m.runtime.as_ref()?.upgrade());
+        let same = |r: &Arc<WorkerRuntime>| cur.as_ref().is_some_and(|c| Arc::ptr_eq(r, c));
+        if let Some(s) = rt.and_then(Weak::upgrade).filter(|r| !same(r)) {
             s.clear_kv_event_subscription();
         }
     }
@@ -661,9 +664,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let u = ms
                 .iter()
                 .any(|m| Self::unavail(m.runtime_state().as_deref()));
-            for m in &ms {
-                Self::init_events_member(m.url(), m, u);
-            }
+            ms.iter()
+                .for_each(|m| Self::init_events_member(m.url(), m, u));
         } else if let Some(state) = &runtime {
             state.init_kv_event_stats(false);
         }
@@ -744,7 +746,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                         load_sink.clone(),
                         &mut backoff,
                         say_freed,
-                        Some(task_avail.as_ref()),
+                        task_avail.as_ref(),
                     );
                     if let Some(mut freed) = refused {
                         let place = Self::open_at_a_freed_place(
@@ -988,14 +990,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             held.runtime.as_ref(),
         );
         for (url, m) in held.departing {
-            let w = m.worker.upgrade();
-            Self::clear_flags(
-                handles,
-                start.avail_lock,
-                &url,
-                w.is_some(),
-                m.runtime.as_ref(),
-            );
+            let (gauge, rt) = (m.unavailable.as_ref(), m.runtime.as_ref());
+            Self::clear_flags(handles, start.avail_lock, &url, gauge, rt);
         }
         Self::spawn_slot_task(handles, start, key);
     }
@@ -1020,7 +1016,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
         // stale caller, and a caller that dropped `on_worker_removed` early
         // does not leave it raised.
         if kind == SubscriptionKind::Events || key == worker_url {
-            Self::clear_flags(handles, start.avail_lock, worker_url, true, runtime);
+            let gauge = Metrics::kv_events_unavailable_gauge(worker_url);
+            Self::clear_flags(handles, start.avail_lock, worker_url, Some(&gauge), runtime);
         }
         // Runs under the slot lock, which `on_worker_added` holds from its `enroll` to its insert:
         // a racing add is either counted below or enrolls after the host hears the model left.

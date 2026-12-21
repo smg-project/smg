@@ -1791,7 +1791,7 @@ async fn carrier_handoff_preserves_unavailable_until_successor_connects() {
     let engine = ScriptedEngine::new(Script::Sequence(vec![
         Script::Refuse(Status::failed_precondition("relay down")),
         Script::Open,
-        Script::Hang,
+        Script::Refuse(Status::unavailable("successor not ready")),
         Script::Open,
     ]));
     let collector = new_collector();
@@ -1830,6 +1830,9 @@ async fn carrier_handoff_preserves_unavailable_until_successor_connects() {
         is_unavail(&ranks[1]),
         "unavailable survives carrier handoff until successor connects"
     );
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(4))
+        .await
+        .expect("successor connected");
     wait_until("unavailable clears once successor connects", || {
         !is_unavail(&ranks[1])
     })
@@ -1837,52 +1840,98 @@ async fn carrier_handoff_preserves_unavailable_until_successor_connects() {
     collector.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stale_roster_snapshot_cannot_raise_unavailable_for_a_departed_member() {
+#[test]
+fn a_stale_roster_snapshot_cannot_raise_unavailable_for_a_departed_member() {
+    struct NotifyOnWarn(parking_lot::Mutex<Option<sync_mpsc::Sender<()>>>);
+    impl tracing::Subscriber for NotifyOnWarn {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+                && metadata.target().ends_with("kv_events::subscription")
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if self.enabled(event.metadata()) {
+                if let Some(tx) = self.0.lock().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
     let base = "grpc://shared-stale-roster:9000";
     let engine = ScriptedEngine::new(Script::Refuse(Status::unimplemented("no kv events")));
-    let collector = new_collector();
+    let collector = Arc::new(new_collector());
     let ranks: Vec<_> = (0..2)
         .map(|rank| engine.rank_worker(base, rank, 4))
         .collect();
-    let (locked_tx, locked_rx) = sync_mpsc::channel();
-    let (release_tx, release_rx) = sync_mpsc::channel();
-    let lock = Arc::clone(&collector.avail_lock);
-    let holder = std::thread::spawn(move || {
-        let _guard = lock.lock();
-        let _ = locked_tx.send(());
-        let _ = release_rx.recv();
-    });
-    locked_rx.recv().expect("holder acquired avail_lock");
-    let roster = {
-        let mut handles = collector.worker_handles.lock().await;
-        handles.join(
-            base,
-            &ranks[0],
-            UNKNOWN_MODEL_ID.to_string(),
-            SubscriptionKind::Events,
-        );
-        handles.join(
-            base,
-            &ranks[1],
-            UNKNOWN_MODEL_ID.to_string(),
-            SubscriptionKind::Events,
-        );
-        KvEventCollector::spawn_slot_task(&mut handles, &collector.start(), base);
-        let Some(Slot::Active(sub)) = handles.get(base) else {
-            panic!("active slot");
-        };
-        sub.roster.upgrade().expect("live roster")
-    };
     let is_unavail = |w: &Arc<dyn Worker>| {
         w.runtime_state()
             .and_then(|s| s.kv_event_totals())
             .is_some_and(|t| t.unavailable)
     };
-    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(1))
-        .await
-        .expect("carrier subscribed");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (reached_tx, reached_rx) = sync_mpsc::channel();
+    let (ready_tx, ready_rx) = sync_mpsc::channel();
+    let avail_guard = collector.avail_lock.lock();
+
+    let runner = std::thread::spawn({
+        let collector = Arc::clone(&collector);
+        let ranks = ranks.clone();
+        move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let subscriber = NotifyOnWarn(parking_lot::Mutex::new(Some(reached_tx)));
+            tracing::subscriber::with_default(subscriber, || {
+                rt.block_on(async {
+                    let (roster, mut done) = {
+                        let mut handles = collector.worker_handles.lock().await;
+                        handles.join(
+                            base,
+                            &ranks[0],
+                            UNKNOWN_MODEL_ID.to_string(),
+                            SubscriptionKind::Events,
+                        );
+                        handles.join(
+                            base,
+                            &ranks[1],
+                            UNKNOWN_MODEL_ID.to_string(),
+                            SubscriptionKind::Events,
+                        );
+                        KvEventCollector::spawn_slot_task(&mut handles, &collector.start(), base);
+                        let Some(Slot::Active(sub)) = handles.get(base) else {
+                            panic!("active slot");
+                        };
+                        (sub.roster.upgrade().expect("live roster"), sub.done.clone())
+                    };
+                    let _ = ready_tx.send((roster, tokio::runtime::Handle::current()));
+                    let _ = done.changed().await;
+                    collector.stop().await;
+                });
+            });
+        }
+    });
+
+    let (roster, rt_handle) = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("seeded");
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer observed terminal refusal and entered set_unavailable");
+    let (pong_tx, pong_rx) = sync_mpsc::channel();
+    rt_handle.spawn(async move {
+        let _ = pong_tx.send(());
+    });
+    assert!(
+        pong_rx.recv_timeout(Duration::from_millis(20)).is_err(),
+        "writer thread must block on avail_lock before yielding"
+    );
     assert!(
         !is_unavail(&ranks[0]) && !is_unavail(&ranks[1]),
         "set_unavailable must serialize with avail_lock"
@@ -1890,12 +1939,217 @@ async fn a_stale_roster_snapshot_cannot_raise_unavailable_for_a_departed_member(
     roster.store(Arc::new(EngineRoster::from_workers(std::iter::once(
         &ranks[0],
     ))));
-    release_tx.send(()).expect("release avail_lock");
-    holder.join().expect("holder thread exits");
-    wait_until("carrier marked unavailable", || is_unavail(&ranks[0])).await;
+    drop(avail_guard);
+    runner.join().expect("writer task completed");
+    assert!(is_unavail(&ranks[0]), "carrier marked unavailable");
     assert!(
         !is_unavail(&ranks[1]),
         "stale roster snapshot must not raise unavailable on departed member"
     );
+}
+
+#[test]
+fn replacing_an_unavailable_non_carrier_with_non_streaming_resets_gauge() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::metrics::series::{self as worker_series, WorkerSeriesRecorder};
+
+    const URL_BASE: &str = "grpc://replace-unavail-gauge:9000";
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let engine = ScriptedEngine::new(Script::Sequence(vec![
+                Script::Refuse(Status::failed_precondition("relay down")),
+                Script::Open,
+            ]));
+            let collector = new_collector();
+            let reached = Arc::new(Reached::default());
+            collector.set_load_sink(&reached);
+            let registry = Arc::new(WorkerRegistry::new());
+            collector.set_worker_registry(&registry);
+
+            let rank0 = engine.rank_worker(URL_BASE, 0, 4);
+            let rank1 = engine.rank_worker(URL_BASE, 1, 4);
+            let rank1_url = rank1.url().to_string();
+            let rank1_rt = rank1.runtime_state().expect("runtime");
+            registry.register(Arc::clone(&rank0)).expect("register r0");
+            registry.register(Arc::clone(&rank1)).expect("register r1");
+
+            let gauge = || -> Option<f64> {
+                let mut rendered = String::new();
+                series.render_into(&mut rendered);
+                let prefix = format!("smg_kv_events_unavailable{{worker=\"{rank1_url}\"}}");
+                rendered
+                    .lines()
+                    .find(|line| line.starts_with(&prefix))
+                    .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+            };
+
+            seed_shared_slot(
+                &collector,
+                URL_BASE,
+                &[
+                    (&rank0, SubscriptionKind::Events),
+                    (&rank1, SubscriptionKind::Events),
+                ],
+            )
+            .await;
+            wait_until("non-carrier gauge raised to 1", || gauge() == Some(1.0)).await;
+            tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+                .await
+                .expect("carrier entered loads fallback");
+
+            let http: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(&rank1_url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Http)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            registry.register_or_replace(Arc::clone(&http));
+            let witness = Arc::downgrade(&rank1);
+            drop(rank1);
+            assert!(
+                witness.strong_count() > 0,
+                "roster still holds replaced rank"
+            );
+
+            collector.on_worker_added_without_stream(&http).await;
+            assert_eq!(witness.strong_count(), 0, "roster swap dropped old handle");
+            assert_eq!(
+                gauge(),
+                Some(0.0),
+                "non-streaming replacement must reset preserved unavailable gauge"
+            );
+            assert!(!rank1_rt
+                .kv_event_totals()
+                .is_some_and(|t| t.events_subscribed || t.unavailable));
+            collector.stop().await;
+        });
+    });
+}
+
+#[tokio::test]
+async fn carrier_removal_during_sink_cleanup_preserves_observed_relay_failure() {
+    struct GatedSink {
+        gate: parking_lot::Mutex<Option<RemoveGate>>,
+    }
+    impl KvEventSink for GatedSink {
+        type Batch = KvEventBatch;
+        type Id = ();
+        fn admit(&self, (): (), _: u16, _: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+            BatchOutcome::Skipped
+        }
+        fn reconnected(&self, (): ()) {}
+        fn resync(&self, (): (), _: Option<u16>, _: ResyncReason) {}
+        fn cursor(&self, (): (), _: u16) -> Option<KvCursor> {
+            None
+        }
+        fn removed(&self, (): ()) {}
+        fn removed_count(&self, (): ()) -> usize {
+            if let Some((entered, release)) = self.gate.lock().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            0
+        }
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+    struct GatedSinkHost {
+        sink: Arc<GatedSink>,
+    }
+    impl KvEventHost for GatedSinkHost {
+        type Sink = GatedSink;
+        type Ticket = ();
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<GatedSink>> {
+            Some((Arc::clone(&self.sink), ()))
+        }
+        fn model_left(&self, _: &str) {}
+    }
+
+    let base = "grpc://shared-cleanup-handoff:9000";
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::Refuse(Status::failed_precondition("relay down")),
+        Script::Refuse(Status::unavailable("successor not ready")),
+        Script::Open,
+    ]));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = sync_mpsc::channel();
+    let host = Arc::new(GatedSinkHost {
+        sink: Arc::new(GatedSink {
+            gate: parking_lot::Mutex::new(Some((entered_tx, release_rx))),
+        }),
+    });
+    let collector = Arc::new(KvEventCollector::new(host));
+    let ranks: Vec<_> = (0..2)
+        .map(|rank| engine.rank_worker(base, rank, 4))
+        .collect();
+    seed_shared_slot(
+        &collector,
+        base,
+        &[
+            (&ranks[0], SubscriptionKind::Events),
+            (&ranks[1], SubscriptionKind::Events),
+        ],
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("carrier reached sink removal after relay failure")
+        .expect("gate sender alive");
+
+    #[expect(clippy::disallowed_methods, reason = "test drives concurrent removal")]
+    let remove = tokio::spawn({
+        let collector = Arc::clone(&collector);
+        let url = ranks[0].url().to_string();
+        async move { collector.on_worker_removed(&url).await }
+    });
+    wait_until("carrier removal reserved slot", || {
+        collector
+            .worker_handles
+            .try_lock()
+            .is_ok_and(|h| matches!(h.get(base), Some(Slot::Removing(_))))
+    })
+    .await;
+
+    release_tx.send(()).expect("release sink cleanup");
+    tokio::time::timeout(Duration::from_secs(5), remove)
+        .await
+        .expect("carrier removal finishes")
+        .expect("removal task joins");
+
+    let is_unavail = |w: &Arc<dyn Worker>| {
+        w.runtime_state()
+            .and_then(|s| s.kv_event_totals())
+            .is_some_and(|t| t.unavailable)
+    };
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
+        .await
+        .expect("successor attempted subscribe");
+    assert!(
+        is_unavail(&ranks[1]),
+        "relay failure observed before sink cleanup must survive carrier removal"
+    );
+    tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(3))
+        .await
+        .expect("successor connected");
+    wait_until("unavailable clears once successor connects", || {
+        !is_unavail(&ranks[1])
+    })
+    .await;
     collector.stop().await;
 }
