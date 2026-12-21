@@ -1,7 +1,7 @@
 use super::{layout::*, *};
 use crate::{
     document::spec::MAX_BLOCK_HASHES,
-    engine::view::{AffinityHolder, AffinityRows, Header, MediaCounts, WorkerId},
+    engine::view::{AffinityHolder, AffinityRows, Header, MediaCounts, QueueState, WorkerId},
     plugins::shared::config::HeaderSet,
     tracking::lease::LeaseId,
 };
@@ -31,7 +31,7 @@ fn candidate_row() -> Candidate {
             live_rate: 13,
             resident_tokens: 14,
             resident_counted: true,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             report_age_ms: 15,
             source: SignalSource::Relay,
             max_running: 16,

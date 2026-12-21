@@ -169,11 +169,14 @@ A worker is warming while it is young or its cache is thin, and the settings say
 | `blocks` | 1024 | The index growth that ends a worker's youth, in blocks, and the median index size from which the thin-cache rule applies. |
 | `thin_ratio` | 0.5 | A cache is thin while its index is empty or under this share of the median index size; 0 turns the thin-cache rule off. |
 | `share` | 0.25 | The share of the misses a warming worker can take (below) that go to it: one in four at 0.25. |
-| `divert_every` | 8 | At most one hit in this many goes to a thin worker; 0 turns this off. |
+| `divert_every` | 8 | At most one hit in this many diverts to a thin worker (deep hits also check the load gate below); 0 turns this off. |
 | `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
 
 A warming worker gets a miss only while no eligible peer has fewer local requests in flight.
-Where it reports load, no peer with a complete report may have fewer effective requests.
+Where it reports load, no peer with a complete report may have fewer effective requests (`max(local, running + queued + local_growth)`).
+A deep hit diverts to a non-holder thin worker only when it is lighter than the holders.
+That requires fewer local and no more effective requests than the holders' lowest, or a local tie with a complete report below every complete holder.
+
 While the model's index of cache events is empty, nobody warms: not a single request, and not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode).
 A request of text, or one that states no prompt, warms nobody either.
 

@@ -823,3 +823,113 @@ fn the_decode_asked_again_leaves_every_rank_of_the_engine_it_tried() {
         "the tried decode's engine"
     );
 }
+
+#[test]
+fn decode_again_subtracts_counted_guard_from_sampled_baseline_when_counted_at_sample() {
+    use std::collections::HashMap;
+
+    use smg_worker::worker::SchedulerLoadSnapshot;
+
+    let document = PolicySpec::pair_presets("round_robin", "cache_aware").expect("pair presets");
+    let spec = AppliedSpec::validate(&document).expect("valid spec");
+    let host = Host::under((spec, Arc::default()), 1, 4);
+    affinity::index_decodes(&host);
+    for w in host.decodes.iter() {
+        w.enable_load_timeline();
+    }
+    let classes = every(1, 4);
+    let hashes = [1u64];
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    let rx = channel.expect("attached feed");
+
+    let publish_reports = |sampled_at: Instant| {
+        let loads: HashMap<String, WorkerLoadResponse> = host
+            .decodes
+            .iter()
+            .zip([7, 2, 2, 2])
+            .map(|(w, running)| {
+                (
+                    w.url().to_owned(),
+                    WorkerLoadResponse {
+                        dp_rank_count: 1,
+                        sampled_at: Some(sampled_at),
+                        loads: vec![SchedulerLoadSnapshot {
+                            dp_rank: 0,
+                            num_running_reqs: running,
+                            sampled_at: Some(sampled_at),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        feed.publish_with_workers(&host.decodes, &loads);
+        rx.borrow().clone()
+    };
+
+    let make_asks = |snap: Option<Arc<LoadSnapshot>>, counted_on_decode: bool| {
+        let mut asks = host.asks(&classes, true);
+        asks.0.facts.block_hashes = &hashes;
+        asks.0.facts.prompt_tokens = 16;
+        asks.0.facts.block_size = 16;
+        asks.0.constraints.counted_on_decode = counted_on_decode;
+        asks.2 = snap;
+        asks
+    };
+
+    // Case 1: requesting guard is already counted at sampling, then one subsequent arrival lands.
+    let t_first = Instant::now();
+    let first_asks = make_asks(None, false);
+    let mut guard =
+        DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &first_asks, t_first)
+            .expect("first pair decision");
+    assert_eq!(host.picked(guard.decision()).1, 0, "holder 0 picked first");
+    host.decodes[0].increment_load();
+    guard.dispatched(t_first);
+
+    thread::sleep(Duration::from_millis(5));
+    let t_sample = Instant::now();
+    let snap = publish_reports(t_sample);
+    thread::sleep(Duration::from_millis(5));
+    host.decodes[0].increment_load();
+
+    let again_asks = make_asks(Some(snap), true);
+    let again = guard
+        .decide_decode_under(&again_asks, Instant::now())
+        .expect("decode_again decision");
+    assert_ne!(
+        host.picked(again).1,
+        0,
+        "guard counted at sample + 1 arrival must raise effective load from 7 to 8 and spill"
+    );
+
+    // Reset decode 0 load back to 0, then verify converse: sample predating first decision
+    // must not subtract the requesting guard from baseline (no double-count of pre-existing request).
+    host.decodes[0].decrement_load();
+    host.decodes[0].decrement_load();
+    host.decodes[0].increment_load();
+    thread::sleep(Duration::from_millis(5));
+    let t_before = Instant::now();
+    let pre_snap = publish_reports(t_before);
+    thread::sleep(Duration::from_millis(5));
+    let t_second = Instant::now();
+    let second_asks = make_asks(Some(Arc::clone(&pre_snap)), false);
+    let mut guard2 =
+        DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &second_asks, t_second)
+            .expect("second pair decision");
+    assert_eq!(host.picked(guard2.decision()).1, 0, "holder 0 picked at 7");
+    host.decodes[0].increment_load();
+    guard2.dispatched(t_second);
+
+    let again2_asks = make_asks(Some(pre_snap), true);
+    let again2 = guard2
+        .decide_decode_under(&again2_asks, Instant::now())
+        .expect("converse decode_again decision");
+    assert_eq!(
+        host.picked(again2).1,
+        0,
+        "sample before guard creation must keep baseline 1 so holder stays at 7"
+    );
+}

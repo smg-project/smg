@@ -358,6 +358,35 @@ pub(crate) fn threshold_permille(usage: f64) -> u16 {
     permille(usage).max(1)
 }
 
+/// Packed completeness bit (bit 47) and 47-bit measured waiting-token excess above `u32::MAX`
+/// (exact up to 65,538 ranks at `i32::MAX` each), keeping `LoadRow` at 40 bytes and `Candidate` 128.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QueueState([u8; 6]);
+
+impl QueueState {
+    #[cfg(test)]
+    pub(crate) const COMPLETE: Self = Self([0, 0, 0, 0, 0, 0x80]);
+    #[cfg(feature = "in-process")]
+    pub(crate) const MAX_EXCESS: u64 = (1u64 << 47) - 1;
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn complete(excess: u64) -> Self {
+        let b = ((excess & Self::MAX_EXCESS) | (1u64 << 47)).to_le_bytes();
+        Self([b[0], b[1], b[2], b[3], b[4], b[5]])
+    }
+
+    #[inline]
+    pub(crate) const fn is_complete(self) -> bool {
+        self.0[5] & 0x80 != 0
+    }
+
+    #[inline]
+    pub(crate) const fn excess(self) -> u64 {
+        let b = self.0;
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5] & 0x7f, 0, 0])
+    }
+}
+
 /// One load row as the view carries it: the engine load record's routing
 /// core, in the record's own names, rounded to narrow fields by the host.
 /// Permille fields are the record's ratios times 1000.
@@ -371,8 +400,8 @@ pub struct LoadRow {
     pub running: u32,
     /// Requests queued on the engine.
     pub queued: u32,
-    /// Whether these queue values cover every serving rank (host-only).
-    pub(crate) queue_complete: bool,
+    /// Host-only queue completeness bit and waiting-token overflow past `u32::MAX`.
+    pub(crate) queue_state: QueueState,
     /// Token-work of the queue, when the engine reports it (`0` when it
     /// reports a depth alone).
     pub waiting_uncached_tokens: u32,
@@ -403,12 +432,17 @@ pub struct LoadRow {
 }
 
 impl LoadRow {
+    #[inline]
+    pub(crate) const fn queue_complete(&self) -> bool {
+        self.queue_state.is_complete()
+    }
+
     /// Backend queue work only where the report covers the worker, not where a partial
     /// report merely happened to contain an idle rank.
     pub(crate) fn complete_queue_tokens(&self, mean_prefill: u32) -> Option<u64> {
-        let q = u64::from(self.waiting_uncached_tokens);
+        let q = u64::from(self.waiting_uncached_tokens) + self.queue_state.excess();
         let est = u64::from(self.queued).saturating_mul(u64::from(mean_prefill));
-        self.queue_complete.then_some(if q > 0 { q } else { est })
+        self.queue_complete().then_some(if q > 0 { q } else { est })
     }
 
     pub(crate) fn reported_requests(&self) -> u32 {

@@ -842,3 +842,25 @@ fn reqs_only_reports_populate_complete_queue_tokens_while_mixed_ranks_stay_none(
     let row = load_row(&mixed, Role::Single, now, now, SignalSource::Poll);
     assert_eq!(row.complete_queue_tokens(DEFAULT_MEAN_PREFILL_TOKENS), None);
 }
+
+#[test]
+fn measured_waiting_tokens_preserve_u64_sum_past_u32_max() {
+    let now = Instant::now();
+    let four_ranks = report(
+        (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1_025,
+                num_waiting_uncached_tokens: 1_025 * 1_048_576,
+                ..Default::default()
+            })
+            .collect(),
+    );
+    let row = load_row(&four_ranks, Role::Prefill, now, now, SignalSource::Poll);
+    assert_eq!(row.waiting_uncached_tokens, u32::MAX);
+    assert_eq!(
+        row.complete_queue_tokens(1_048_576),
+        Some(4 * 1_025 * 1_048_576_u64)
+    );
+}

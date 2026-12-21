@@ -12,7 +12,8 @@ use crate::{
         view::{
             AffinityFacts, AffinityRows, Candidate, DecodeKv, Engines, HashKind, Header, Health,
             Identity, LoadRow, MediaCounts, ModelFingerprint, OverloadRegime, Phase, PoolFacts,
-            RequestFacts, Role, Session, SignalSource, WireModes, WorkerId, ZoneCapacity,
+            QueueState, RequestFacts, Role, Session, SignalSource, WireModes, WorkerId,
+            ZoneCapacity,
         },
     },
     policies::consistent_hashing::LentRing,
@@ -67,6 +68,7 @@ wit! {
     DecodeVerdict => "host-only",
     DecodePlacing => "host-only",
     ModelFingerprint => "host-only",
+    QueueState => "host-only",
     Option<std::num::NonZeroU32> => "host-only",
     Option<&DecodeKv<'_>> => "host-only",
     &[AffinityFacts] => "host-only",
@@ -154,8 +156,8 @@ pub(crate) fn all() -> Vec<Probe> {
         probe!("load", before [], LoadRow {
             running, queued, waiting_uncached_tokens, kv_usage_permille, active_kv_permille,
             live_rate, resident_tokens, resident_counted, report_age_ms, source, max_running,
-            queue_complete,
-        } host [resident_counted, queue_complete], &load),
+            queue_state,
+        } host [resident_counted, queue_state], &load),
         probe!("candidate", before [],
             Candidate {
                 position, id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector,

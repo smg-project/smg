@@ -576,7 +576,7 @@ fn warmup_slice_skips_externally_loaded_thin_worker_and_warms_when_idle() {
         Some(LoadRow {
             running,
             queued,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -605,10 +605,14 @@ fn warmup_slice_skips_externally_loaded_thin_worker_and_warms_when_idle() {
 #[test]
 fn warmup_slice_preserves_local_least_loaded_over_partial_and_missing_reports() {
     let slice = warmup(1.0, 0);
-    let report = |running, queue_complete| {
+    let report = |running, complete| {
         Some(LoadRow {
             running,
-            queue_complete,
+            queue_state: if complete {
+                QueueState::COMPLETE
+            } else {
+                QueueState::default()
+            },
             ..LoadRow::default()
         })
     };
@@ -656,10 +660,14 @@ fn warmup_slice_preserves_local_least_loaded_over_partial_and_missing_reports() 
 
 #[test]
 fn deep_hit_does_not_divert_to_busier_thin_worker_when_holder_report_is_partial_or_missing() {
-    let report = |running, queue_complete| {
+    let report = |running, complete| {
         Some(LoadRow {
             running,
-            queue_complete,
+            queue_state: if complete {
+                QueueState::COMPLETE
+            } else {
+                QueueState::default()
+            },
             ..LoadRow::default()
         })
     };
@@ -686,5 +694,28 @@ fn deep_hit_does_not_divert_to_busier_thin_worker_when_holder_report_is_partial_
         scores(&warmup(0.25, 1), &now, &idle_thin),
         vec![0.0, 0.0, 1.0],
         "idle thin worker still diverts when holder has higher local load"
+    );
+}
+
+#[test]
+fn warmup_slice_counts_local_growth_in_effective_requests() {
+    use std::num::NonZeroU32;
+
+    let report = |running| {
+        Some(LoadRow {
+            running,
+            queue_state: QueueState::COMPLETE,
+            ..LoadRow::default()
+        })
+    };
+    let mut pool = [sized(0, 8, 0, 64), sized(1, 8, 0, 0)];
+    pool[0].0.load = report(10);
+    pool[0].0.load_local_at_sample = NonZeroU32::new(9);
+    pool[1].0.load = report(10);
+    pool[1].0.load_local_at_sample = NonZeroU32::new(1);
+    assert_eq!(
+        scores(&warmup(1.0, 0), &facts(16), &pool),
+        vec![1.0, 1.0],
+        "thin worker with 8 post-sample local arrivals (eff 18) must not beat peer at eff 10"
     );
 }

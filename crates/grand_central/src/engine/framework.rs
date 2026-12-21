@@ -3965,7 +3965,7 @@ fn drawn_spill_load(
         let row = &candidates[i as usize];
         let local = facts.in_flight(row);
         sum += u64::from(local);
-        any |= !any && row.load.as_ref().is_some_and(|load| load.queue_complete);
+        any |= !any && row.load.as_ref().is_some_and(|load| load.queue_complete());
     }
     let d = kept.len().min(u16::MAX as usize - 1) as u16;
     let drawn = if any { d } else { u16::MAX };

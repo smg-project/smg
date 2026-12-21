@@ -398,10 +398,13 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 - A pair's side still warms under such an index.
   So does a profile with a plugin's stage, or with warm-up stages that rule differently.
 
-- It can divert shallow hits to refill a thin cache.
+- It can divert shallow hits, and deep hits when due, to refill a thin cache.
+
+- A deep hit diverts to a non-holder thin worker only when it is lighter than the holders.
+  That requires fewer local and no more effective requests than the holders' lowest, or a local tie with a complete report below every complete holder.
 
 - It favors a warming worker on a miss only while no eligible peer has fewer local requests in flight.
-  Where the warming worker reports load, no peer with a complete report may have fewer effective requests (`max(local, running + queued)`).
+  Where the warming worker reports load, no peer with a complete report may have fewer effective requests (`max(local, running + queued + local_growth)`).
   The classic policy holds a warming worker to the spill gate instead.
 
 | Parameter | Default | Meaning |

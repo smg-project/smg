@@ -293,8 +293,12 @@ struct Pass<'a> {
 
 fn warmup_rep(facts: &RequestFacts<'_>, c: &Candidate) -> (u32, u32, u32) {
     let (l, load) = (facts.in_flight(c), c.load.as_ref());
-    let eff = load.map_or(l, |r| l.max(r.reported_requests()));
-    let comp = load.filter(|r| r.queue_complete).map_or(u32::MAX, |_| eff);
+    let eff = load.map_or(l, |r| {
+        l.max(r.reported_requests().saturating_add(c.local_growth(l)))
+    });
+    let comp = load
+        .filter(|r| r.queue_complete())
+        .map_or(u32::MAX, |_| eff);
     (l, eff, comp)
 }
 
@@ -353,7 +357,7 @@ struct SpillGate {
 impl SpillGate {
     #[inline(always)]
     fn observe(&mut self, slot: usize, f: &RequestFacts<'_>, c: &Candidate, r: Option<&LoadRow>) {
-        if let Some(r) = r.filter(|x| slot < self.drawn_count as usize && x.queue_complete) {
+        if let Some(r) = r.filter(|x| slot < self.drawn_count as usize && x.queue_complete()) {
             self.record(f.in_flight(c), c, r);
         }
     }
@@ -376,7 +380,7 @@ impl SpillGate {
         (in_sum, with_queue): (bool, bool),
     ) -> bool {
         let loc = gates.over(local as f32, local_mean, margin_price);
-        let Some(r) = load.filter(|l| !loc && l.queue_complete) else {
+        let Some(r) = load.filter(|l| !loc && l.queue_complete()) else {
             return loc;
         };
         let (growth, rep) = (c.local_growth(local), r.reported_requests());

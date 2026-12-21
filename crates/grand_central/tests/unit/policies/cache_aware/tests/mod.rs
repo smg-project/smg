@@ -5,7 +5,7 @@ use crate::{
         decision::OverlapSource,
         framework::{Engine, Scratch},
         prefix_pass::tests::forget_prefix_pass,
-        view::{AffinityHolder, Cap, Constraints, Health, LoadRow, PoolFacts},
+        view::{AffinityHolder, Cap, Constraints, Health, LoadRow, PoolFacts, QueueState},
     },
     stages::scorers::DEFAULT_MEAN_PREFILL_TOKENS,
 };
@@ -444,7 +444,7 @@ fn an_empty_column_scores_as_a_column_of_nothing_held() {
             running,
             queued,
             waiting_uncached_tokens,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -511,7 +511,7 @@ fn filtered_out_tree_holder_keeps_miss_parity_with_decayed() {
             running,
             queued,
             waiting_uncached_tokens,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };

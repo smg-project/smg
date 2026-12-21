@@ -83,7 +83,7 @@ fn a_local_spill_does_not_mask_a_holders_backend_queue() {
     let stage = affinity(None).with_backend_queue(true);
     let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0), candidate(2, 40, 0)];
     pool[0].0.load = Some(LoadRow {
-        queue_complete: true,
+        queue_state: QueueState::COMPLETE,
         queued: 1,
         waiting_uncached_tokens: DEFAULT_MEAN_PREFILL_TOKENS + 1,
         ..LoadRow::default()
@@ -91,7 +91,7 @@ fn a_local_spill_does_not_mask_a_holders_backend_queue() {
     assert_eq!(scores(&stage, &facts(16), &pool), vec![1.0, 0.5, 0.0]);
 
     pool[1].0.load = Some(LoadRow {
-        queue_complete: true,
+        queue_state: QueueState::COMPLETE,
         ..LoadRow::default()
     });
     assert_eq!(scores(&stage, &facts(16), &pool), vec![0.0, 0.5, 0.0]);
@@ -912,7 +912,7 @@ fn reported_concurrency_and_waiting_queue_spill_loaded_holder() {
             running,
             queued,
             waiting_uncached_tokens,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -973,7 +973,7 @@ fn reported_concurrency_and_waiting_queue_spill_loaded_holder() {
     partial_tree[0].load = Some(LoadRow {
         running: 30,
         queued: 10,
-        queue_complete: false,
+        queue_state: QueueState::default(),
         ..LoadRow::default()
     });
     partial_tree[1].load = None;
@@ -1138,7 +1138,7 @@ fn sampled_cache_aware_spills_loaded_holder_and_keeps_unsampled_mean() {
             running,
             queued,
             waiting_uncached_tokens,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -1265,7 +1265,7 @@ fn missing_peer_report_does_not_flip_local_pressure_veto() {
     let complete = |running| {
         Some(LoadRow {
             running,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -1297,7 +1297,7 @@ fn waiting_discount_subtracts_integer_sum_before_dividing() {
         Some(LoadRow {
             running,
             queued,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -1341,7 +1341,7 @@ fn post_sample_dispatches_count_in_spill_and_backlog() {
             running,
             queued,
             waiting_uncached_tokens,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -1455,7 +1455,7 @@ fn sampled_margin_held_matches_drawn_holder_discount() {
             running,
             queued,
             waiting_uncached_tokens,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -1541,7 +1541,7 @@ fn backend_queue_spill_uses_profile_mean_prefill_tokens() {
         Some(LoadRow {
             running,
             queued,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -1622,7 +1622,7 @@ fn large_mean_prefill_tokens_queue_estimate_does_not_saturate_u32() {
         Some(LoadRow {
             running: 1,
             queued,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -1704,7 +1704,7 @@ fn reported_spill_reads_each_row_at_most_twice_without_extra_base_scan() {
     let complete = |running| {
         Some(LoadRow {
             running,
-            queue_complete: true,
+            queue_state: QueueState::COMPLETE,
             ..LoadRow::default()
         })
     };
@@ -1927,5 +1927,254 @@ async fn dp_rank_oldest_timestamp_does_not_double_count_local_requests() {
     assert_ne!(
         picked_after, 0,
         "eight new local requests arriving after t2 must raise effective load to 18 and spill"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn intra_window_dp_rank_movement_preserves_conservative_baseline_and_spills() {
+    use std::{
+        num::NonZeroU32,
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::monitor::WorkerMonitor,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    use crate::{
+        document::AppliedSpec,
+        engine::{
+            records::{Live, PoolRecords},
+            DecisionClock,
+        },
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let workers: Vec<Arc<dyn Worker>> = (0..12)
+        .map(|i| {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://dp-window-{i}.invalid:50051"))
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&w)).expect("register worker");
+            w
+        })
+        .collect();
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let spec = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    let applied = AppliedSpec::validate(&spec).expect("valid preset");
+    let engine = applied.engine();
+    let pool_records = PoolRecords::new(&workers, &applied, &clock);
+
+    let margin = Duration::from_millis(20);
+    for w in &workers {
+        w.enable_load_timeline();
+    }
+    for w in &workers[1..] {
+        for _ in 0..10 {
+            w.increment_load();
+        }
+    }
+    let half = EngineLoad {
+        running_requests: 5,
+        dp_rank_count: Some(2),
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&workers[0], 0, &half, t0 + margin);
+    monitor.flush_pushed_for_test();
+
+    std::thread::sleep(Duration::from_millis(5));
+    workers[0].increment_load();
+    std::thread::sleep(Duration::from_millis(5));
+    let t1 = Instant::now();
+    monitor.apply_pushed_load(&workers[0], 1, &half, t1 + margin);
+    for w in &workers[1..] {
+        monitor.apply_pushed_load(w, 0, &half, t1 + margin);
+        monitor.apply_pushed_load(w, 1, &half, t1 + margin);
+    }
+    monitor.flush_pushed_for_test();
+
+    for _ in 0..8 {
+        workers[0].increment_load();
+    }
+    let snap = monitor.subscribe().borrow().clone();
+    let now = Instant::now();
+    let live = Live::at(engine, &clock, now, Some(&snap), None);
+    let mut rows = Vec::new();
+    let (cands, pool_facts) = pool_records.write(&workers, &live, &mut rows);
+    assert_eq!(
+        cands[0].load_local_at_sample,
+        NonZeroU32::new(2),
+        "0->1 intra-window movement must keep conservative baseline 1"
+    );
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 32,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 32];
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Single,
+        block_hashes: &hashes,
+        prompt_tokens: 512,
+        block_size: 16,
+        now_micros: clock.micros(now),
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &pool_facts,
+            cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_ne!(
+        picked, 0,
+        "eight arrivals after 0->1 busy-rank window must raise effective count to 18 and spill"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn measured_queue_tokens_past_u32_max_match_equal_depth_estimate() {
+    use std::time::Instant;
+
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    use crate::{
+        engine::{Role, SignalSource},
+        load::load_report::load_row,
+    };
+
+    let spec: PolicySpec = serde_yaml::from_str(
+        r"
+apiVersion: smg.policy/v1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8 }
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure
+      - least-load: { weight: 1, mean_prefill_tokens: 1048576 }
+    pick: best
+bindings:
+  - match: { model: '*' }
+    profile: cache_aware
+",
+    )
+    .expect("valid yaml");
+    let engine = spec.validate().expect("spec validates");
+    let make_report = |measured: bool| WorkerLoadResponse {
+        loads: (0..4)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                num_running_reqs: 1,
+                num_waiting_reqs: 1_025,
+                num_waiting_uncached_tokens: if measured { 1_025 * 1_048_576 } else { 0 },
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: 4,
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let depth_only = load_row(
+        &make_report(false),
+        Role::Prefill,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    let measured = load_row(
+        &make_report(true),
+        Role::Prefill,
+        now,
+        now,
+        SignalSource::Poll,
+    );
+    assert_eq!(
+        measured.complete_queue_tokens(1_048_576),
+        depth_only.complete_queue_tokens(1_048_576),
+        "measured 4-rank queue past u32::MAX must equal identical depth-only estimate"
+    );
+
+    let mut cands = [
+        Candidate::ready(0, WorkerId(1), Role::Prefill),
+        Candidate::ready(1, WorkerId(2), Role::Prefill),
+    ];
+    cands[0].load = Some(depth_only);
+    cands[1].load = Some(measured);
+    let holders = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 16,
+        predicted_blocks: 0,
+    }];
+    let hashes = [1u64; 16];
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        block_hashes: &hashes,
+        prompt_tokens: 256,
+        block_size: 16,
+        named: Some(AffinityRows {
+            holders: &holders,
+            ..AffinityRows::default()
+        }),
+        ..RequestFacts::default()
+    };
+    let picked = engine
+        .decide(
+            &req,
+            &PoolFacts {
+                pool_size: 2,
+                generation: 1,
+                reported: true,
+                ..PoolFacts::default()
+            },
+            &cands,
+            &Constraints::default(),
+            &mut scratch,
+        )
+        .pick()
+        .expect("a pick")
+        .targets
+        .first()
+        .expect("a target")
+        .position;
+    assert_eq!(
+        picked, 0,
+        "depth-only holder with equal backlog to measured peer must not falsely spill"
     );
 }
