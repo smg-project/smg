@@ -1218,7 +1218,7 @@ mod tests {
                     held_before,
                     "{w}x{h}: overflow refusal must not take pooled buffer"
                 );
-                let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                let _ = DIRTY_POOL.trim_if_quiet() + DIRTY_POOL.trim_if_quiet();
             });
         }
         assert!(matches!(
