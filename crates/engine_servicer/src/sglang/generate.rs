@@ -1,7 +1,7 @@
 //! The headless scheduler keeps its tokenizer on this wire, so string stops ride the request and
 //! the scheduler matches them itself.
 
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc};
 
 use engine_zmq_adapter::{to_sglang_response, SglangGenerateStream};
 use futures::StreamExt;
@@ -9,6 +9,7 @@ use smg_grpc_client::{
     media_identity::{self as media, sglang as contract},
     sglang_proto as sg, vllm_proto as vllm,
 };
+use tokio::time::Instant;
 use tonic::Status;
 
 use super::{hidden_states_cap, HiddenStatesCap, SglangModelInfo, State};
@@ -130,7 +131,7 @@ pub(super) async fn generate(
         .await?;
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
-            let at = tokio::time::Instant::now();
+            let at = Instant::now();
             let rank = subs
                 .iter()
                 .find(|sub| sub.index() == 0)

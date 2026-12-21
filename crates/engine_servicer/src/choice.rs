@@ -128,10 +128,10 @@ impl<S: Shape> Plain<S> {
         match item.response.as_ref() {
             Some(vllm::generate_response::Response::Chunk(chunk)) => {
                 let tokens = u32::try_from(chunk.token_ids.len()).unwrap_or(u32::MAX);
-                let _ = self
+                let at = self
                     .metrics
-                    .chunk(tokens, chunk.prompt_tokens, chunk.cached_tokens);
-                let at = Instant::now();
+                    .chunk(tokens, chunk.prompt_tokens, chunk.cached_tokens)
+                    .unwrap_or_else(Instant::now);
                 self.load.count_prompt(
                     loads,
                     &self.request_id,

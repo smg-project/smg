@@ -1,7 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc};
 
 use engine_zmq_adapter::{to_trtllm_response, TrtllmGenerateStream};
 use smg_grpc_client::{trtllm_proto as trt, vllm_proto as vllm};
+use tokio::time::Instant;
 use tonic::Status;
 
 use super::State;
@@ -36,7 +37,7 @@ pub(super) async fn generate(
         .as_ref()
         .map_or(1, |config| config.num_return_sequences.max(1));
     let subs = client.generate_trtllm_streams(req, trace_headers).await?;
-    let at = tokio::time::Instant::now();
+    let at = Instant::now();
     let rank = subs
         .iter()
         .find(|sub| sub.index() == 0)

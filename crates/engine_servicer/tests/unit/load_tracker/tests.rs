@@ -554,14 +554,3 @@ async fn outside_tokio_runtime_falls_back_after_clock_pause() {
     .join()
     .expect("sync thread does not panic");
 }
-
-#[test]
-fn load_tracker_runs_synchronously_without_a_tokio_runtime() {
-    let tracker = LoadTracker::new(LoadSignal::default());
-    tracker.prefill_computed(0, 1_000, 10.0, 12.0);
-    tracker.prefill_computed(0, 2_000, 11.0, 13.0);
-    tracker.generated_at(0, 10, Instant::now());
-    let estimate = tracker.estimate(0, 0);
-    assert_eq!(estimate.prefill_throughput, Some(1_000.0));
-    assert_eq!(estimate.gen_throughput, 5.0);
-}

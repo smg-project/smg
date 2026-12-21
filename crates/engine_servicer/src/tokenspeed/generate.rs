@@ -1,9 +1,10 @@
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use engine_zmq_adapter::{
     stops::take_tokenspeed_string_stops, to_tokenspeed_response, TokenSpeedGenerateStream,
 };
 use smg_grpc_client::{tokenspeed_proto as ts, vllm_proto as vllm};
+use tokio::time::Instant;
 use tonic::Status;
 
 use super::State;
@@ -62,7 +63,7 @@ pub(super) async fn generate(
     // Prefill is sampled on the servicer's clock because this wire carries no engine timing.
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
-            let at = tokio::time::Instant::now();
+            let at = Instant::now();
             let first = subs
                 .iter()
                 .find(|sub| sub.index() == 0)
