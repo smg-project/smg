@@ -3268,6 +3268,9 @@ impl<'a> ChatStream<'a> {
                 .starts_calls_at_name(),
             ),
         };
+        if let Some(decoder) = stop_decoder.as_mut() {
+            reader.note_stop_ranges(decoder.drain_resolved_stop_ranges());
+        }
         if let Some(text) = flushed {
             reader.tail(text, &mut delta, &mut events)?;
         }

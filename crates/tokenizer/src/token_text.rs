@@ -642,15 +642,56 @@ impl IncrementalDecoder for TokenTextStream {
         self.seed_held = false;
     }
 
-    fn pending_decode_state(&self) -> crate::traits::PendingDecode {
-        crate::traits::PendingDecode {
-            settled_bytes: if self.seed_held {
-                0
-            } else {
-                self.pending.len()
-            },
-            unresolved_tail: false,
+    fn pending_mark_pos(&self) -> usize {
+        if self.seed_held {
+            0
+        } else {
+            self.pending.len()
         }
+    }
+
+    fn step_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        let prior = if self.seed_held {
+            0
+        } else {
+            self.pending.len()
+        };
+        let appended = self.step_into(token_id, out)?;
+        if appended {
+            for (s, e) in marks.drain(..) {
+                let start = s.min(prior);
+                let end = e.min(prior).max(start);
+                resolved.push(start..end);
+            }
+            return Ok((true, prior));
+        }
+        Ok((false, 0))
+    }
+
+    fn finish_with_marks_into(
+        &mut self,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<Range<usize>>,
+        out: &mut String,
+    ) -> Result<bool> {
+        let len = if self.seed_held {
+            0
+        } else {
+            self.pending.len()
+        };
+        let had = self.finish_into(out)?;
+        for (s, e) in marks.drain(..) {
+            let start = s.min(len);
+            let end = e.min(len).max(start);
+            resolved.push(start..end);
+        }
+        Ok(had)
     }
 
     /// A seed ending in U+FFFD is held in `pending` until a generated token settles it (or `finish`

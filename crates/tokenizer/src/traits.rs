@@ -153,17 +153,6 @@ pub trait Encoder: Send + Sync {
     fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>>;
 }
 
-/// Decoded-byte state currently withheld inside an incremental decoder (not yet emitted to the
-/// caller or counted in `StopSequenceDecoder::decoded_bytes`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PendingDecode {
-    /// Complete decoded UTF-8 bytes currently held back (for example, text ending in U+FFFD).
-    pub settled_bytes: usize,
-    /// Whether an incomplete trailing UTF-8 byte sequence is also withheld and not yet counted in
-    /// `settled_bytes`.
-    pub unresolved_tail: bool,
-}
-
 /// Per-stream state that turns generated token ids into text one at a time.
 pub trait IncrementalDecoder: Send + Sync {
     /// Returns empty text when the token only extends a multi-byte character or is skipped.
@@ -187,10 +176,44 @@ pub trait IncrementalDecoder: Send + Sync {
     /// Forget all state, as for a new stream.
     fn reset(&mut self);
 
-    /// Decoded-byte state currently withheld inside the decoder awaiting a later token or
-    /// `finish_into` (for example, output ending in U+FFFD or an incomplete UTF-8 lead byte).
-    fn pending_decode_state(&self) -> PendingDecode {
-        PendingDecode::default()
+    /// Current opaque boundary position inside withheld state (0 when nothing is withheld).
+    fn pending_mark_pos(&self) -> usize {
+        0
+    }
+
+    /// Steps `token_id` into `out`, returning `(appended, prior_bytes)` where `prior_bytes` is the
+    /// byte length of the leading prefix of the newly appended text that belonged strictly to
+    /// earlier tokens. When withheld state flushes, any `(start, end)` mark pairs in `marks` are
+    /// drained and resolved into relative byte ranges in `resolved`.
+    fn step_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        let appended = self.step_into(token_id, out)?;
+        if appended && !marks.is_empty() {
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+        }
+        Ok((appended, 0))
+    }
+
+    /// Finishes into `out`, resolving any remaining withheld `(start, end)` mark pairs in `marks`
+    /// into relative byte ranges in `resolved`.
+    fn finish_with_marks_into(
+        &mut self,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<Range<usize>>,
+        out: &mut String,
+    ) -> Result<bool> {
+        let had = self.finish_into(out)?;
+        for _ in marks.drain(..) {
+            resolved.push(0..0);
+        }
+        Ok(had)
     }
 
     /// A decoder using the default may release seed-held text at `finish_into`, so a caller that

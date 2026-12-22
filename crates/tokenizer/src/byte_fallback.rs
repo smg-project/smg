@@ -620,18 +620,174 @@ impl ByteFallbackStream {
     }
 
     #[inline]
-    pub(crate) fn pending_decode_state(&self) -> crate::traits::PendingDecode {
+    pub(crate) fn pending_mark_pos(&self) -> usize {
+        if self.state != STREAM_WINDOW {
+            return 0;
+        }
         self.window
             .as_ref()
-            .map_or_else(crate::traits::PendingDecode::default, |w| {
-                crate::sequence::window_pending_decode_state(
+            .map_or(0, |w| w.token_ids.len().saturating_sub(w.prefix_index))
+    }
+
+    pub(crate) fn step_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        let entry = self.table.entry(token_id);
+        if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
+            self.last_id = token_id;
+            out.push_str(self.table.packed_text_of(entry));
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            return Ok((true, 0));
+        }
+        if self.state != STREAM_WINDOW {
+            let appended = self.step_slow_into(token_id, out)?;
+            if appended {
+                for _ in marks.drain(..) {
+                    resolved.push(0..0);
+                }
+            }
+            return Ok((appended, 0));
+        }
+        self.step_window_with_marks_into(token_id, marks, resolved, out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_window_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        let skip = self.skip_special_tokens;
+        let w = self.window.get_or_insert_with(Box::default);
+        let pending_before = w.token_ids.len().saturating_sub(w.prefix_index);
+        if pending_before == 0 && marks.is_empty() {
+            return Ok((self.step_slow_into(token_id, out)?, 0));
+        }
+        let anchor: Vec<TokenIdType> = w.token_ids[..w.prefix_index].to_vec();
+        let old_prefix_len = w.cached_prefix.len();
+        let before = out.len();
+        let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
+        let eager = self.eager_stop_matching;
+        let step = self
+            .tokenizer
+            .decode_step_into(token_id, ids, pfx, idx, skip, eager, out)?;
+        self.mismatches += u32::from(step.prefix_mismatch);
+        let mut prior = 0;
+        if step.appended {
+            let flush = crate::sequence::WindowFlush {
+                anchor: &anchor,
+                old_prefix_len,
+                flushed_tokens: &w.token_ids,
+                emitted: &out[before..],
+                skip_special_tokens: skip,
+            };
+            prior = crate::sequence::window_output_offset(
+                self.tokenizer.as_ref(),
+                &flush,
+                pending_before,
+                false,
+            );
+            for (s, e) in marks.drain(..) {
+                let start = crate::sequence::window_output_offset(
                     self.tokenizer.as_ref(),
-                    &w.token_ids,
-                    &w.cached_prefix,
-                    w.prefix_index,
-                    self.skip_special_tokens,
-                )
-            })
+                    &flush,
+                    s,
+                    false,
+                );
+                let end =
+                    crate::sequence::window_output_offset(self.tokenizer.as_ref(), &flush, e, true)
+                        .max(start);
+                resolved.push(start..end);
+            }
+        }
+        if w.prefix_index == w.token_ids.len()
+            && !w.cached_prefix.is_empty()
+            && !w.cached_prefix.ends_with('\u{FFFD}')
+        {
+            let limit = active_plain_limit(skip);
+            let last = w.token_ids.last().copied();
+            if let Some(id) =
+                last.filter(|&i| self.table.entry(i).flag().wrapping_sub(TEXT_PLAIN) < limit)
+            {
+                (self.last_id, self.state, self.fast_limit) = (id, STREAM_FAST, limit);
+                w.clear();
+            }
+        }
+        Ok((step.appended, prior))
+    }
+
+    pub(crate) fn finish_with_marks_into(
+        &mut self,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<bool> {
+        let was_window = self.state == STREAM_WINDOW;
+        let seeded = self.seeded;
+        (self.state, self.fast_limit, self.seeded) = (STREAM_EMPTY, 0, false);
+        if !was_window {
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            return Ok(false);
+        }
+        let Some(w) = self.window.as_mut() else {
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            return Ok(false);
+        };
+        let saved = (!marks.is_empty()).then(|| {
+            (
+                w.token_ids[..w.prefix_index].to_vec(),
+                w.token_ids[w.prefix_index..].to_vec(),
+                w.cached_prefix.len(),
+            )
+        });
+        let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
+        let skip = self.skip_special_tokens;
+        let step = if seeded {
+            self.tokenizer.finish_decode(ids, pfx, idx, skip)?
+        } else {
+            self.tokenizer.finish_unseeded_decode(ids, pfx, idx, skip)?
+        };
+        if step.prefix_mismatch {
+            self.mismatches += 1;
+        }
+        let text = step.into_text();
+        if let Some((anchor, pending_ids, old_prefix_len)) = saved {
+            let flush = crate::sequence::WindowFlush {
+                anchor: &anchor,
+                old_prefix_len,
+                flushed_tokens: &pending_ids,
+                emitted: &text,
+                skip_special_tokens: skip,
+            };
+            for (s, e) in marks.drain(..) {
+                let start = crate::sequence::window_output_offset(
+                    self.tokenizer.as_ref(),
+                    &flush,
+                    s,
+                    false,
+                );
+                let end =
+                    crate::sequence::window_output_offset(self.tokenizer.as_ref(), &flush, e, true)
+                        .max(start);
+                resolved.push(start..end);
+            }
+        }
+        let non_empty = !text.is_empty();
+        out.push_str(&text);
+        Ok(non_empty)
     }
 
     #[cold]

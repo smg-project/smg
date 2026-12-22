@@ -1522,6 +1522,64 @@ impl ByteLevelIncremental {
     }
 }
 
+/// Output UTF-8 byte offset in `String::from_utf8_lossy(raw)` corresponding to raw byte offset
+/// `raw_mark`. When `raw_mark` falls strictly inside a multi-byte character, `inclusive` rounds up
+/// to the end of that character while `!inclusive` rounds down to its start.
+fn lossy_output_offset_at_raw(raw: &[u8], raw_mark: usize, inclusive: bool) -> usize {
+    let target = raw_mark.min(raw.len());
+    let mut raw_pos = 0;
+    let mut out_pos = 0;
+    while raw_pos < target {
+        match std::str::from_utf8(&raw[raw_pos..]) {
+            Ok(valid) => {
+                let mut end = target - raw_pos;
+                if !valid.is_char_boundary(end) {
+                    if inclusive {
+                        while end < valid.len() && !valid.is_char_boundary(end) {
+                            end += 1;
+                        }
+                    } else {
+                        while end > 0 && !valid.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                    }
+                }
+                return out_pos + end;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if raw_pos + valid_len >= target {
+                    let valid =
+                        std::str::from_utf8(&raw[raw_pos..raw_pos + valid_len]).unwrap_or("");
+                    let mut end = target - raw_pos;
+                    if !valid.is_char_boundary(end) {
+                        if inclusive {
+                            while end < valid.len() && !valid.is_char_boundary(end) {
+                                end += 1;
+                            }
+                        } else {
+                            while end > 0 && !valid.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                        }
+                    }
+                    return out_pos + end;
+                }
+                raw_pos += valid_len;
+                out_pos += valid_len;
+                let invalid_len = err.error_len().unwrap_or(raw.len() - raw_pos);
+                let next_raw = raw_pos + invalid_len;
+                if next_raw > target && !inclusive {
+                    return out_pos;
+                }
+                raw_pos = next_raw;
+                out_pos += '\u{FFFD}'.len_utf8();
+            }
+        }
+    }
+    out_pos
+}
+
 /// Returns `true` when settled text was appended to `out`, `false` while the run stays withheld.
 #[inline(always)]
 fn withhold_into(
@@ -1660,25 +1718,139 @@ impl IncrementalDecoder for ByteLevelIncremental {
         self.reported = false;
     }
 
-    fn pending_decode_state(&self) -> crate::traits::PendingDecode {
+    fn pending_mark_pos(&self) -> usize {
         if self.fast_limit != 0 || self.fed as u64 == self.pending.seed_fed() {
-            return crate::traits::PendingDecode::default();
+            return 0;
         }
         let deferred_len = usize::from(self.deferred_len);
         if deferred_len != 0 {
-            let deferred_start = self.pending.checked;
-            let first_token = &self.table.bytes[deferred_start..deferred_start + deferred_len];
-            let tail_len = trailing_lead_len(first_token);
-            return crate::traits::PendingDecode {
-                settled_bytes: deferred_len - tail_len,
-                unresolved_tail: tail_len != 0 || self.deferred_extra_len != 0,
+            return deferred_len + usize::from(self.deferred_extra_len);
+        }
+        self.pending.bytes.len()
+    }
+
+    fn step_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        if self.fast_limit != 0 {
+            let appended = self.step_into(token_id, out)?;
+            if appended && !marks.is_empty() {
+                for _ in marks.drain(..) {
+                    resolved.push(0..0);
+                }
+            }
+            return Ok((appended, 0));
+        }
+        self.fed += 1;
+        let Some(entry) = self.table.packed(token_id) else {
+            return match self.unknown {
+                UnknownId::Drop => Ok((false, 0)),
+                UnknownId::Reject => self.reject_unknown(token_id).map(|()| (false, 0)),
             };
+        };
+        let flag = entry.flag();
+        if flag >= SPECIAL_TEXT {
+            if self.skip_special_tokens && flag != ABSENT {
+                return Ok((false, 0));
+            }
+            if flag == ABSENT {
+                return match self.unknown {
+                    UnknownId::Drop => Ok((false, 0)),
+                    UnknownId::Reject => self.reject_unknown(token_id).map(|()| (false, 0)),
+                };
+            }
         }
+        self.materialize_deferred();
+        let prev_raw_len = self.pending.bytes.len();
+        let bytes = if flag == BYTES || flag == SPECIAL_BYTES {
+            &self.table.bytes[entry.span()]
+        } else if flag.wrapping_sub(TEXT) < 2 {
+            &self.table.text.as_bytes()[entry.span()]
+        } else {
+            self.table.overflow_bytes(entry)
+        };
+        let before = out.len();
+        self.pending.bytes.extend_from_slice(bytes);
+        let emitted = match self.pending.settled_str(|| true) {
+            Settled::Pending => false,
+            Settled::Valid(text) => {
+                out.push_str(text);
+                true
+            }
+            Settled::Lossy => {
+                #[cfg(test)]
+                count_validated(self.pending.bytes.len());
+                match String::from_utf8_lossy(&self.pending.bytes) {
+                    Cow::Borrowed(text) => out.push_str(text),
+                    Cow::Owned(text) => {
+                        if !self.reported {
+                            self.reported = true;
+                            tracing::warn!(
+                                token_index = self.fed - 1,
+                                "invalid UTF-8 bytes in the token stream decoded to U+FFFD"
+                            );
+                        }
+                        out.push_str(&text);
+                    }
+                }
+                true
+            }
+        };
+        if !emitted {
+            return Ok((false, 0));
+        }
+        let emitted_len = out.len() - before;
+        let prior =
+            lossy_output_offset_at_raw(&self.pending.bytes, prev_raw_len, false).min(emitted_len);
+        for (start_raw, end_raw) in marks.drain(..) {
+            let s =
+                lossy_output_offset_at_raw(&self.pending.bytes, start_raw, false).min(emitted_len);
+            let e = lossy_output_offset_at_raw(&self.pending.bytes, end_raw, true)
+                .min(emitted_len)
+                .max(s);
+            resolved.push(s..e);
+        }
+        self.pending.clear();
+        self.fast_limit = active_limit(self.skip_special_tokens);
+        Ok((true, prior))
+    }
+
+    fn finish_with_marks_into(
+        &mut self,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<Range<usize>>,
+        out: &mut String,
+    ) -> Result<bool> {
+        if self.fast_limit != 0 || self.fed as u64 == self.pending.seed_fed() {
+            let had = self.finish_into(out)?;
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            return Ok(had);
+        }
+        if marks.is_empty() {
+            return self.finish_into(out);
+        }
+        self.materialize_deferred();
         let end = cut_start(&self.pending.bytes);
-        crate::traits::PendingDecode {
-            settled_bytes: String::from_utf8_lossy(&self.pending.bytes[..end]).len(),
-            unresolved_tail: end < self.pending.bytes.len(),
+        let raw = &self.pending.bytes[..end];
+        let before = out.len();
+        out.push_str(&String::from_utf8_lossy(raw));
+        let emitted_len = out.len() - before;
+        for (start_raw, end_raw) in marks.drain(..) {
+            let s = lossy_output_offset_at_raw(raw, start_raw, false).min(emitted_len);
+            let e = lossy_output_offset_at_raw(raw, end_raw, true)
+                .min(emitted_len)
+                .max(s);
+            resolved.push(s..e);
         }
+        self.pending.clear();
+        self.fast_limit = active_limit(self.skip_special_tokens);
+        Ok(end != 0)
     }
 
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {

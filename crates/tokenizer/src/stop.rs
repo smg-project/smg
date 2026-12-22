@@ -181,6 +181,8 @@ pub struct StopSequenceDecoder {
     /// Bytes decoded before string-stop buffering or filtering. Origins observed
     /// here remain valid when the jail releases their bytes on a later token.
     decoded_bytes: usize,
+    pending_stop_marks: Vec<(usize, usize)>,
+    resolved_stop_ranges: Vec<Range<usize>>,
     rest: Option<Box<Rest>>,
 }
 
@@ -299,6 +301,8 @@ impl StopSequenceDecoder {
             stopped: false,
             matched_stop: None,
             decoded_bytes: 0,
+            pending_stop_marks: Vec::new(),
+            resolved_stop_ranges: Vec::new(),
             rest: None,
         }
     }
@@ -313,16 +317,10 @@ impl StopSequenceDecoder {
         self.decoded_bytes
     }
 
-    /// Decoded-byte state currently held inside the underlying incremental decoder (not yet
-    /// counted in [`Self::decoded_bytes`]).
-    #[inline]
-    pub fn pending_decode_state(&self) -> traits::PendingDecode {
-        self.sequence.pending_decode_state()
-    }
-
-    /// Standalone decoded text for `token_id` under this decoder's `skip_special_tokens` setting.
-    pub fn decode_token(&self, token_id: TokenIdType) -> Result<String> {
-        self.sequence.decode_token(token_id)
+    /// Drains any stop-token byte ranges settled during recent `process_token_into_tracking` or
+    /// `finish_into` calls, in `decoded_bytes` coordinates.
+    pub fn drain_resolved_stop_ranges(&mut self) -> std::vec::Drain<'_, Range<usize>> {
+        self.resolved_stop_ranges.drain(..)
     }
 
     /// Whether `token_id` is one of the request's stop token IDs, hidden or visible.
@@ -457,6 +455,203 @@ impl StopSequenceDecoder {
     ) -> Result<SequenceDecoderStep> {
         self.process_token_into_with_origin(token_id, out, None)
             .map(|(step, _)| step)
+    }
+
+    /// Processes `token_id`, appending released text to `out`.
+    ///
+    /// Returns `(step, prior_decoded_end)`, where `prior_decoded_end` is the absolute
+    /// `decoded_bytes` boundary up to which released bytes belonged strictly to earlier tokens
+    /// (combining jail-held bytes, decoder-withheld bytes, and any deferred stop ranges that
+    /// settled on this step). Settled stop ranges are queued for
+    /// [`Self::drain_resolved_stop_ranges`].
+    pub fn process_token_into_tracking(
+        &mut self,
+        token_id: TokenIdType,
+        out: &mut String,
+        is_stop: bool,
+        atom: Option<&str>,
+    ) -> Result<(SequenceDecoderStep, usize)> {
+        if self.stopped {
+            return Ok((SequenceDecoderStep::Stopped, self.decoded_bytes));
+        }
+
+        let hidden_stop = self.rules.hidden_stop_ids.contains(token_id);
+        let visible_stop = self.rules.visible_stop_ids.contains(token_id);
+        if hidden_stop || visible_stop {
+            let stop_text = if visible_stop && !hidden_stop {
+                Some(self.sequence.decode_token(token_id)?)
+            } else {
+                None
+            };
+            let before = out.len();
+            let tail = self.finish_into(out)?;
+            if tail.stopped() {
+                return Ok((tail, self.decoded_bytes));
+            }
+            self.stopped = true;
+            let prior_end = self.decoded_bytes;
+            if let Some(stop_text) = stop_text {
+                let origin = observe_atom(&mut self.decoded_bytes, &stop_text, atom);
+                out.push_str(&stop_text);
+                if is_stop {
+                    self.resolved_stop_ranges
+                        .push(origin.unwrap_or(prior_end..self.decoded_bytes));
+                }
+            } else if is_stop {
+                self.resolved_stop_ranges.push(prior_end..prior_end);
+            }
+            let step = SequenceDecoderStep::from_output(true, out.len() != before || !hidden_stop);
+            return Ok((step, prior_end));
+        }
+
+        let decoded_before = self.decoded_bytes;
+        let mark_start = is_stop.then(|| self.sequence.pending_mark_pos());
+        let mut resolved = Vec::new();
+
+        if self.rules.matcher.is_none() {
+            let before = out.len();
+            let (appended, prior_in_step) = self.sequence.append_token_with_marks_into(
+                token_id,
+                &mut self.pending_stop_marks,
+                &mut resolved,
+                out,
+            )?;
+            let emitted = &out[before..];
+            let origin = observe_atom(&mut self.decoded_bytes, emitted, atom);
+            let prior_end = if emitted.is_empty() {
+                if is_stop {
+                    self.record_withheld_stop_mark(decoded_before, mark_start);
+                }
+                decoded_before
+            } else {
+                self.record_emitted_tracking(
+                    decoded_before,
+                    prior_in_step,
+                    emitted.len(),
+                    is_stop,
+                    origin,
+                    resolved,
+                )
+            };
+            return Ok((SequenceDecoderStep::from_output(false, appended), prior_end));
+        }
+
+        if let Some(rest) = &mut self.rest {
+            let before = rest.pending.len();
+            let (appended, prior_in_step) = self.sequence.append_token_with_marks_into(
+                token_id,
+                &mut self.pending_stop_marks,
+                &mut resolved,
+                &mut rest.pending,
+            )?;
+            if !appended {
+                if is_stop {
+                    self.record_withheld_stop_mark(decoded_before, mark_start);
+                }
+                return Ok((SequenceDecoderStep::Held, decoded_before));
+            }
+            let emitted_len = rest.pending.len() - before;
+            let origin = observe_atom(&mut self.decoded_bytes, &rest.pending[before..], atom);
+            let prior_end = self.record_emitted_tracking(
+                decoded_before,
+                prior_in_step,
+                emitted_len,
+                is_stop,
+                origin,
+                resolved,
+            );
+            return Ok((self.release_scoped(out, false, before)?, prior_end));
+        }
+
+        let held = !self.jail_buffer.is_empty();
+        let buffer = if held {
+            &mut self.jail_buffer
+        } else {
+            &mut *out
+        };
+        let before = buffer.len();
+        let (_, prior_in_step) = self.sequence.append_token_with_marks_into(
+            token_id,
+            &mut self.pending_stop_marks,
+            &mut resolved,
+            buffer,
+        )?;
+        let emitted_len = buffer.len() - before;
+        let origin = observe_atom(&mut self.decoded_bytes, &buffer[before..], atom);
+        let prior_end = if emitted_len > 0 {
+            self.record_emitted_tracking(
+                decoded_before,
+                prior_in_step,
+                emitted_len,
+                is_stop,
+                origin,
+                resolved,
+            )
+        } else {
+            if is_stop {
+                self.record_withheld_stop_mark(decoded_before, mark_start);
+            }
+            decoded_before
+        };
+        if !held {
+            let text = &out.as_bytes()[before..];
+            let (patterns, bitmap) = match &self.rules.matcher {
+                Some(matcher) => (matcher.patterns.as_slice(), &matcher.starts),
+                None => (&[][..], &[0; 4]),
+            };
+            let starts = |byte: &u8| (bitmap[usize::from(byte >> 6)] >> (byte & 63)) & 1 == 1;
+            let may_stop = text.iter().position(starts).is_some_and(|first| {
+                (first..text.len()).any(|at| {
+                    starts(&text[at])
+                        && patterns.iter().any(|pattern| {
+                            text[at..]
+                                .iter()
+                                .zip(pattern.as_bytes())
+                                .all(|(a, b)| a == b)
+                        })
+                })
+            });
+            if !may_stop {
+                let step = SequenceDecoderStep::from_output(false, !text.is_empty());
+                return Ok((step, prior_end));
+            }
+            self.jail_buffer.push_str(&out[before..]);
+            out.truncate(before);
+        }
+        Ok((self.release_scoped(out, false, 0)?, prior_end))
+    }
+
+    fn record_emitted_tracking(
+        &mut self,
+        decoded_before: usize,
+        prior_in_step: usize,
+        emitted_len: usize,
+        is_stop: bool,
+        origin: Option<Range<usize>>,
+        resolved: Vec<Range<usize>>,
+    ) -> usize {
+        let mut prior_end = decoded_before + prior_in_step.min(emitted_len);
+        for range in resolved {
+            let abs = (decoded_before + range.start)..(decoded_before + range.end);
+            prior_end = prior_end.max(abs.end);
+            self.resolved_stop_ranges.push(abs);
+        }
+        if is_stop {
+            self.resolved_stop_ranges
+                .push(origin.unwrap_or(prior_end..self.decoded_bytes));
+        }
+        prior_end
+    }
+
+    fn record_withheld_stop_mark(&mut self, decoded_before: usize, mark_start: Option<usize>) {
+        let mark_end = self.sequence.pending_mark_pos();
+        if mark_end == 0 {
+            self.resolved_stop_ranges
+                .push(decoded_before..decoded_before);
+        } else {
+            let start = mark_start.unwrap_or(0).min(mark_end);
+            self.pending_stop_marks.push((start, mark_end));
+        }
     }
 
     /// Coordinates describe one prefix through its first stop (or reset); `resume` does not re-emit
@@ -754,7 +949,18 @@ impl StopSequenceDecoder {
         if self.stopped {
             return Ok(SequenceDecoderStep::Held);
         }
-        let pending = self.sequence.finish()?;
+        let base = self.decoded_bytes;
+        let mut pending = String::new();
+        let mut resolved = Vec::new();
+        self.sequence.finish_with_marks_into(
+            &mut self.pending_stop_marks,
+            &mut resolved,
+            &mut pending,
+        )?;
+        for range in resolved {
+            self.resolved_stop_ranges
+                .push((base + range.start)..(base + range.end));
+        }
         self.decoded_bytes += pending.len();
         let previous = if let Some(rest) = &mut self.rest {
             let previous = rest.pending.len();
@@ -782,6 +988,8 @@ impl StopSequenceDecoder {
         self.stopped = false;
         self.matched_stop = None;
         self.decoded_bytes = 0;
+        self.pending_stop_marks.clear();
+        self.resolved_stop_ranges.clear();
         if let Some(rest) = &mut self.rest {
             rest.inside = rest.starts_inside;
             rest.pending.clear();
@@ -1587,7 +1795,8 @@ mod tests {
     }
 
     #[test]
-    fn pending_decode_state_tracks_metaspace_and_byte_level_withheld_tokens() {
+    fn tracking_resolves_deferred_stops_and_prior_bytes_across_decoders() {
+        // 1. Metaspace (TokenTextStream): deferred "z" EOS followed by "last".
         let ms_def = serde_json::json!({
             "version": "1.0",
             "added_tokens": [],
@@ -1603,31 +1812,37 @@ mod tests {
         let ms_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
             crate::HuggingFaceTokenizer::from_file(ms_file.path().to_str().unwrap()).unwrap(),
         );
-        assert!(ms_tok.sequence_decoder(false).is_some());
         let mut ms_dec = StopSequenceDecoder::new(ms_tok, StopSequenceConfig::default(), false);
         let mut out = String::new();
-        ms_dec.process_token_into(4, &mut out).unwrap();
-        assert!(out.is_empty());
-        assert_eq!(
-            ms_dec.pending_decode_state(),
-            crate::traits::PendingDecode {
-                settled_bytes: "z\u{FFFD}".len(),
-                unresolved_tail: false,
-            }
-        );
-        ms_dec.process_token_into(6, &mut out).unwrap();
+        let (_, p0) = ms_dec
+            .process_token_into_tracking(4, &mut out, true, Some("z\u{FFFD}"))
+            .unwrap();
+        assert!(out.is_empty() && p0 == 0);
+        let (_, p1) = ms_dec
+            .process_token_into_tracking(6, &mut out, false, None)
+            .unwrap();
         assert_eq!(out, "z\u{FFFD}last");
+        assert_eq!(p1, 4);
         assert_eq!(
-            ms_dec.pending_decode_state(),
-            crate::traits::PendingDecode::default()
+            ms_dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..4]
         );
 
+        // 2. ByteLevel: [0xC3, "h"], [0xC3, "©h"], [0xC3, "hÃ", "©"], and [p_c3, ba9_fffd]+finish.
         let bl_def = serde_json::json!({
             "version": "1.0",
             "added_tokens": [],
             "model": {
                 "type": "BPE",
-                "vocab": {"\u{00C3}": 0, "\u{00A9}": 1, "h": 2},
+                "vocab": {
+                    "\u{00C3}": 0,
+                    "\u{00A9}": 1,
+                    "h": 2,
+                    "\u{00A9}h": 3,
+                    "h\u{00C3}": 4,
+                    "p\u{00C3}": 5,
+                    "\u{00A9}\u{00EF}\u{00BF}\u{00BD}": 6
+                },
                 "merges": []
             },
             "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
@@ -1637,28 +1852,103 @@ mod tests {
         let bl_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
             crate::HuggingFaceTokenizer::from_file(bl_file.path().to_str().unwrap()).unwrap(),
         );
-        assert!(bl_tok.sequence_decoder(false).is_some());
-        let mut bl_dec = StopSequenceDecoder::new(bl_tok, StopSequenceConfig::default(), false);
-        let mut out = String::new();
-        bl_dec.process_token_into(0, &mut out).unwrap();
-        assert!(out.is_empty());
-        assert_eq!(
-            bl_dec.pending_decode_state(),
-            crate::traits::PendingDecode {
-                settled_bytes: 0,
-                unresolved_tail: true,
+        for (ids, finish, expected_text, expected_range, expected_prior) in [
+            (vec![0u32, 2], false, "\u{FFFD}h", 0..3, 3usize),
+            (vec![0, 3], false, "éh", 0..2, 2),
+            (vec![0, 4, 1], false, "\u{FFFD}hé", 0..3, 4),
+            (vec![5, 6], true, "pé\u{FFFD}", 0..3, 0),
+        ] {
+            let mut dec =
+                StopSequenceDecoder::new(bl_tok.clone(), StopSequenceConfig::default(), false);
+            let mut out = String::new();
+            let mut last_prior = 0;
+            for (idx, &id) in ids.iter().enumerate() {
+                let (_, prior) = dec
+                    .process_token_into_tracking(id, &mut out, idx == 0, None)
+                    .unwrap();
+                last_prior = prior;
             }
+            if finish {
+                dec.finish_into(&mut out).unwrap();
+            }
+            assert_eq!(out, expected_text, "ids={ids:?}");
+            assert_eq!(
+                dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+                vec![expected_range],
+                "ids={ids:?}"
+            );
+            if !finish {
+                assert_eq!(last_prior, expected_prior, "ids={ids:?}");
+            }
+        }
+
+        // 3. ByteFallback: literal U+FFFD [7, 7] + finish, plus <think>é</think> vs <think></think>.
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("[UNK]".into(), serde_json::json!(0));
+        for byte in 0u32..=255 {
+            vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 1));
+        }
+        vocab.insert("\u{FFFD}".into(), serde_json::json!(257));
+        vocab.insert("<think>".into(), serde_json::json!(258));
+        vocab.insert("</think>".into(), serde_json::json!(259));
+        let bf_def = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
+        });
+        let bf_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bf_file.path(), serde_json::to_vec(&bf_def).unwrap()).unwrap();
+        let bf_tok: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::HuggingFaceTokenizer::from_file(bf_file.path().to_str().unwrap()).unwrap(),
         );
-        let tok_h = bl_dec.decode_token(2).unwrap();
-        assert_eq!(tok_h, "h");
-        let (_, origin) = bl_dec
-            .process_token_into_with_origin(2, &mut out, Some(tok_h.as_str()))
+        let mut bf_dec =
+            StopSequenceDecoder::new(bf_tok.clone(), StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        bf_dec
+            .process_token_into_tracking(257, &mut out, true, Some("\u{FFFD}"))
             .unwrap();
-        assert_eq!(out, "\u{FFFD}h");
-        assert_eq!(origin, Some(3..4));
+        bf_dec
+            .process_token_into_tracking(257, &mut out, false, None)
+            .unwrap();
+        bf_dec.finish_into(&mut out).unwrap();
+        assert_eq!(out, "\u{FFFD}\u{FFFD}");
         assert_eq!(
-            bl_dec.pending_decode_state(),
-            crate::traits::PendingDecode::default()
+            bf_dec.drain_resolved_stop_ranges().collect::<Vec<_>>(),
+            vec![0..3]
         );
+
+        let mut bf_dec =
+            StopSequenceDecoder::new(bf_tok.clone(), StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        bf_dec
+            .process_token_into_tracking(258, &mut out, false, None)
+            .unwrap();
+        bf_dec
+            .process_token_into_tracking(0xC3 + 1, &mut out, false, None)
+            .unwrap();
+        let (_, prior_e) = bf_dec
+            .process_token_into_tracking(0xA9 + 1, &mut out, false, None)
+            .unwrap();
+        assert_eq!(prior_e, "<think>".len());
+
+        let mut bf_dec = StopSequenceDecoder::new(bf_tok, StopSequenceConfig::default(), false);
+        let mut out = String::new();
+        bf_dec
+            .process_token_into_tracking(258, &mut out, false, None)
+            .unwrap();
+        bf_dec
+            .process_token_into_tracking(0xEF + 1, &mut out, false, None)
+            .unwrap();
+        bf_dec
+            .process_token_into_tracking(0xBF + 1, &mut out, false, None)
+            .unwrap();
+        bf_dec
+            .process_token_into_tracking(0xBD + 1, &mut out, false, None)
+            .unwrap();
+        let (_, prior_close) = bf_dec
+            .process_token_into_tracking(259, &mut out, false, None)
+            .unwrap();
+        assert_eq!(prior_close, "<think>\u{FFFD}".len());
     }
 }

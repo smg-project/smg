@@ -6,10 +6,7 @@ use std::{
     sync::{atomic::AtomicBool, Arc, LazyLock},
 };
 
-use llm_tokenizer::{
-    stop::StopSequenceDecoder,
-    traits::{PendingDecode, Tokenizer},
-};
+use llm_tokenizer::{stop::StopSequenceDecoder, traits::Tokenizer};
 use openai_protocol::{
     common::{Tool, ToolChoice},
     profile::ProviderProfile,
@@ -427,12 +424,6 @@ struct StopAtom {
     atom: Option<String>,
 }
 
-#[derive(Debug)]
-enum DeferredStop {
-    Resolved(Range<usize>),
-    Unresolved { start: usize },
-}
-
 pub(crate) struct Reader {
     engine: Engine,
     format: Arc<Format>,
@@ -442,7 +433,6 @@ pub(crate) struct Reader {
     last_token: Option<u32>,
     stop_atoms: Vec<StopAtom>,
     pending_stop_ranges: Vec<Range<usize>>,
-    deferred_stops: Vec<DeferredStop>,
     read: usize,
     ended: bool,
     first_call_only: bool,
@@ -487,7 +477,6 @@ impl Reader {
             last_token: None,
             stop_atoms: Vec::new(),
             pending_stop_ranges: Vec::new(),
-            deferred_stops: Vec::new(),
             read: 0,
             ended: false,
             first_call_only: false,
@@ -695,133 +684,25 @@ impl Reader {
         for &token_id in token_ids {
             let start = delta.text.len();
             let released_before = base + start;
-            let decoded_before = decoder.decoded_bytes();
-            let is_stop = track_origins && self.stop_entry(token_id).is_some();
-            let has_unresolved = track_origins
-                && self
-                    .deferred_stops
-                    .iter()
-                    .any(|stop| matches!(stop, DeferredStop::Unresolved { .. }));
-            let pending_before = if is_stop {
-                decoder.pending_decode_state()
-            } else {
-                PendingDecode::default()
-            };
-            let origin = if track_origins {
-                let stop_atom = self
-                    .stop_entry(token_id)
-                    .and_then(|entry| entry.atom.as_deref());
-                let fallback_atom = if stop_atom.is_none() && has_unresolved {
-                    decoder
-                        .decode_token(token_id)
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                } else {
-                    None
-                };
-                let atom = stop_atom.or(fallback_atom.as_deref());
-                let (step, origin) = decoder
-                    .process_token_into_with_origin(token_id, &mut delta.text, atom)
-                    .map_err(|e| {
-                        self.failed(format!(
-                            "Stop decoder failed to process token {token_id}: {e}"
-                        ))
-                    })?;
-                stopped = step.stopped();
-                origin
-            } else {
-                stopped = decoder
-                    .process_token_into(token_id, &mut delta.text)
-                    .map_err(|e| {
-                        self.failed(format!(
-                            "Stop decoder failed to process token {token_id}: {e}"
-                        ))
-                    })?
-                    .stopped();
-                None
-            };
+            let stop_entry = track_origins.then(|| self.stop_entry(token_id)).flatten();
+            let is_stop = stop_entry.is_some();
+            let atom = stop_entry.and_then(|entry| entry.atom.as_deref());
+            let (step, prior_decoded_end) = decoder
+                .process_token_into_tracking(token_id, &mut delta.text, is_stop, atom)
+                .map_err(|e| {
+                    self.failed(format!(
+                        "Stop decoder failed to process token {token_id}: {e}"
+                    ))
+                })?;
+            stopped = step.stopped();
             let end = delta.text.len();
             let released_after = base + end;
-            let decoded_after = decoder.decoded_bytes();
-            let mut deferred_end = decoded_before;
             if track_origins {
-                if !self.deferred_stops.is_empty() {
-                    if decoded_after > decoded_before {
-                        let unresolved_end =
-                            origin.as_ref().map_or(decoded_after, |range| range.start);
-                        let mut remaining = Vec::new();
-                        for stop in self.deferred_stops.drain(..) {
-                            match stop {
-                                DeferredStop::Resolved(range) => {
-                                    if range.end <= decoded_after {
-                                        deferred_end = deferred_end.max(range.end);
-                                        self.pending_stop_ranges.push(range);
-                                    } else {
-                                        remaining.push(DeferredStop::Resolved(range));
-                                    }
-                                }
-                                DeferredStop::Unresolved { start: stop_start } => {
-                                    let stop_end = unresolved_end.max(stop_start);
-                                    deferred_end = deferred_end.max(stop_end);
-                                    self.pending_stop_ranges.push(stop_start..stop_end);
-                                }
-                            }
-                        }
-                        self.deferred_stops = remaining;
-                    } else if has_unresolved {
-                        let state = decoder.pending_decode_state();
-                        let settled_abs = decoded_before + state.settled_bytes;
-                        let token_len = if state.unresolved_tail {
-                            0
-                        } else {
-                            decoder.decode_token(token_id).ok().map_or(0, |s| s.len())
-                        };
-                        let stop_end = settled_abs.saturating_sub(token_len);
-                        for stop in &mut self.deferred_stops {
-                            if let DeferredStop::Unresolved { start: stop_start } = *stop {
-                                if stop_end > stop_start || !state.unresolved_tail {
-                                    *stop = DeferredStop::Resolved(
-                                        stop_start..stop_end.max(stop_start),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                if is_stop {
-                    if let Some(range) = origin {
-                        self.pending_stop_ranges.push(range);
-                    } else if decoded_after > decoded_before {
-                        let start_at = (decoded_before + pending_before.settled_bytes)
-                            .max(deferred_end)
-                            .min(decoded_after);
-                        self.pending_stop_ranges.push(start_at..decoded_after);
-                    } else {
-                        let pending_after = decoder.pending_decode_state();
-                        let start_at = decoded_before
-                            + pending_before
-                                .settled_bytes
-                                .min(pending_after.settled_bytes);
-                        let end_at = decoded_before + pending_after.settled_bytes;
-                        if pending_after.unresolved_tail
-                            && (!pending_before.unresolved_tail || end_at == start_at)
-                        {
-                            self.deferred_stops
-                                .push(DeferredStop::Unresolved { start: start_at });
-                        } else if end_at > start_at {
-                            self.deferred_stops
-                                .push(DeferredStop::Resolved(start_at..end_at));
-                        } else if pending_after.settled_bytes > 0 || pending_after.unresolved_tail {
-                            self.deferred_stops
-                                .push(DeferredStop::Resolved(end_at..end_at));
-                        } else {
-                            self.pending_stop_ranges.push(end_at..end_at);
-                        }
-                    }
-                }
+                self.pending_stop_ranges
+                    .extend(decoder.drain_resolved_stop_ranges());
             }
             let mut span_start = start;
-            let prior_end_abs = deferred_end.min(released_after);
+            let prior_end_abs = prior_decoded_end.min(released_after);
             if prior_end_abs > released_before {
                 let prior_end = prior_end_abs - base;
                 if let Some(prev) = self
@@ -872,6 +753,12 @@ impl Reader {
         Ok(stopped)
     }
 
+    pub(crate) fn note_stop_ranges(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
+        if !self.stop_atoms.is_empty() {
+            self.pending_stop_ranges.extend(ranges);
+        }
+    }
+
     pub(crate) fn tail<'d>(
         &mut self,
         text: String,
@@ -891,19 +778,7 @@ impl Reader {
                 continued: true,
             }));
         delta.text = text;
-        let tail_end = self.read + delta.text.len();
-        if !self.deferred_stops.is_empty() {
-            for stop in self.deferred_stops.drain(..) {
-                let range = match stop {
-                    DeferredStop::Resolved(r) => r.start..r.end.min(tail_end),
-                    DeferredStop::Unresolved { start } => start..tail_end,
-                };
-                if range.start <= range.end {
-                    self.pending_stop_ranges.push(range);
-                }
-            }
-        }
-        self.read = tail_end;
+        self.read += delta.text.len();
         if self.undecided.is_some() && !self.decide(delta, out)? {
             return Ok(());
         }

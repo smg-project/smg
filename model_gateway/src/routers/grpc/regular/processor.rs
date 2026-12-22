@@ -96,6 +96,7 @@ impl ResponseProcessor {
             .finish()
             .map_err(|e| reader.failed(format!("Failed to finish token decoding: {e}")))?;
         utils::warn_detokenize_recoveries(request_id, index as u32, stop_decoder);
+        reader.note_stop_ranges(stop_decoder.drain_resolved_stop_ranges());
         if let SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text) =
             tail
         {
@@ -164,6 +165,7 @@ impl ResponseProcessor {
             .finish()
             .map_err(|e| reader.failed(format!("Failed to finish token decoding: {e}")))?;
         utils::warn_detokenize_recoveries(&dispatch.request_id, 0, stop_decoder);
+        reader.note_stop_ranges(stop_decoder.drain_resolved_stop_ranges());
         if let SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text) =
             tail
         {

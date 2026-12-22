@@ -1059,7 +1059,10 @@ fn a_framing_table_streams_post_eot_text_when_past_the_end() {
 
 #[test]
 fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback() {
-    use llm_tokenizer::{Decoder, Encoder, Encoding, HuggingFaceTokenizer, SpecialTokens};
+    use llm_tokenizer::{
+        stop::{SequenceDecoderOutput, StopSequenceConfig},
+        Decoder, Encoder, Encoding, HuggingFaceTokenizer, SpecialTokens,
+    };
 
     struct VocabOnlyTokenizer {
         chunks: Vec<String>,
@@ -1132,11 +1135,8 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
     let mut reader = Reader::new(&assignment, tools().into(), &mut events)
         .expect("reader")
         .with_stop_tokenizer(scripted.as_ref(), false);
-    let mut decoder = StopSequenceDecoder::new(
-        scripted.clone(),
-        llm_tokenizer::stop::StopSequenceConfig::default(),
-        false,
-    );
+    let mut decoder =
+        StopSequenceDecoder::new(scripted.clone(), StopSequenceConfig::default(), false);
     let mut delta = Delta::default();
     let mut read_events = Events::new();
     reader
@@ -1173,7 +1173,7 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         .with_stop_tokenizer(held_tok.as_ref(), false);
     let mut held_decoder = StopSequenceDecoder::new(
         held_tok,
-        llm_tokenizer::stop::StopSequenceConfig::default().with_stop_sequence("<|return|>X"),
+        StopSequenceConfig::default().with_stop_sequence("<|return|>X"),
         false,
     );
     let mut held_all: Vec<Event<'static>> = Vec::new();
@@ -1218,11 +1218,8 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
     let mut empty_reader = Reader::new(&assignment, tools().into(), &mut events)
         .expect("reader")
         .with_stop_tokenizer(empty_fallback_tok.as_ref(), true);
-    let mut empty_decoder = StopSequenceDecoder::new(
-        empty_fallback_tok,
-        llm_tokenizer::stop::StopSequenceConfig::default(),
-        false,
-    );
+    let mut empty_decoder =
+        StopSequenceDecoder::new(empty_fallback_tok, StopSequenceConfig::default(), false);
     let mut empty_all: Vec<Event<'static>> = Vec::new();
     for &id in &[100, 200_012, 102, 103, 104, 105] {
         let mut d = Delta::default();
@@ -1263,11 +1260,8 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
     let mut deferred_reader = Reader::new(&assignment, tools().into(), &mut events)
         .expect("reader")
         .with_stop_tokenizer(deferred_prior_tok.as_ref(), false);
-    let mut deferred_decoder = StopSequenceDecoder::new(
-        deferred_prior_tok,
-        llm_tokenizer::stop::StopSequenceConfig::default(),
-        false,
-    );
+    let mut deferred_decoder =
+        StopSequenceDecoder::new(deferred_prior_tok, StopSequenceConfig::default(), false);
     let mut deferred_all: Vec<Event<'static>> = Vec::new();
     for &id in &[100, 101, 102, 103] {
         let mut d = Delta::default();
@@ -1316,11 +1310,8 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
     let mut deferred_eos_reader = Reader::new(&assignment, tools().into(), &mut events)
         .expect("reader")
         .with_stop_tokenizer(deferred_eos_tok.as_ref(), false);
-    let mut deferred_eos_decoder = StopSequenceDecoder::new(
-        deferred_eos_tok,
-        llm_tokenizer::stop::StopSequenceConfig::default(),
-        false,
-    );
+    let mut deferred_eos_decoder =
+        StopSequenceDecoder::new(deferred_eos_tok, StopSequenceConfig::default(), false);
     let mut deferred_eos_all: Vec<Event<'static>> = Vec::new();
     for &id in &[100, 101, 102, 103, 104, 105] {
         let mut d = Delta::default();
@@ -1429,11 +1420,7 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
     let mut ms_reader = Reader::new(&beam_assignment, tools().into(), &mut events)
         .expect("reader")
         .with_stop_tokenizer(ms_tok.as_ref(), false);
-    let mut ms_decoder = StopSequenceDecoder::new(
-        ms_tok,
-        llm_tokenizer::stop::StopSequenceConfig::default(),
-        false,
-    );
+    let mut ms_decoder = StopSequenceDecoder::new(ms_tok, StopSequenceConfig::default(), false);
     let mut ms_all: Vec<Event<'static>> = Vec::new();
     for &id in &[4, 6] {
         let mut d = Delta::default();
@@ -1465,52 +1452,175 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
         "added_tokens": [],
         "model": {
             "type": "BPE",
-            "vocab": {"\u{00C3}": 0, "\u{00A9}": 1, "h": 2},
+            "vocab": {
+                "\u{00C3}": 0,
+                "\u{00A9}": 1,
+                "h": 2,
+                "\u{00A9}h": 3,
+                "h\u{00C3}": 4,
+                "p\u{00C3}": 5,
+                "\u{00A9}\u{00EF}\u{00BF}\u{00BD}": 6
+            },
             "merges": []
         },
         "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
     });
     let bl_file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(bl_file.path(), serde_json::to_vec(&bl_def).unwrap()).unwrap();
-    let bl_tok: Arc<dyn Tokenizer> = Arc::new(WithEos {
-        inner: HuggingFaceTokenizer::from_file(bl_file.path().to_str().unwrap()).unwrap(),
-        eos: vec![0],
-    });
-    assert!(bl_tok.sequence_decoder(false).is_some());
-    let mut events = Events::new();
-    let mut bl_reader = Reader::new(&beam_assignment, tools().into(), &mut events)
-        .expect("reader")
-        .with_stop_tokenizer(bl_tok.as_ref(), false);
-    let mut bl_decoder = StopSequenceDecoder::new(
-        bl_tok,
-        llm_tokenizer::stop::StopSequenceConfig::default(),
-        false,
-    );
-    let mut bl_all: Vec<Event<'static>> = Vec::new();
-    for &id in &[0, 2] {
-        let mut d = Delta::default();
+    for (eos, ids, finish_tail, expected) in [
+        (vec![0u32], vec![0u32, 2], false, "h"),
+        (vec![0], vec![0, 3], false, "h"),
+        (vec![0], vec![0, 4, 1], false, "hé"),
+        (vec![5], vec![5, 6], true, "\u{FFFD}"),
+    ] {
+        let bl_tok: Arc<dyn Tokenizer> = Arc::new(WithEos {
+            inner: HuggingFaceTokenizer::from_file(bl_file.path().to_str().unwrap()).unwrap(),
+            eos,
+        });
+        assert!(bl_tok.sequence_decoder(false).is_some());
+        let mut events = Events::new();
+        let mut bl_reader = Reader::new(&beam_assignment, tools().into(), &mut events)
+            .expect("reader")
+            .with_stop_tokenizer(bl_tok.as_ref(), false);
+        let mut bl_decoder = StopSequenceDecoder::new(bl_tok, StopSequenceConfig::default(), false);
+        let mut bl_all: Vec<Event<'static>> = Vec::new();
+        for &id in &ids {
+            let mut d = Delta::default();
+            let mut ev = Events::new();
+            bl_reader
+                .read(&mut bl_decoder, &[id], &mut d, &mut ev)
+                .expect("read");
+            bl_all.extend(ev.into_owned().drain());
+        }
+        if finish_tail {
+            let tail = bl_decoder.finish().expect("finish");
+            bl_reader.note_stop_ranges(bl_decoder.drain_resolved_stop_ranges());
+            if let SequenceDecoderOutput::Text(text)
+            | SequenceDecoderOutput::StoppedWithText(text) = tail
+            {
+                let mut d = Delta::default();
+                let mut ev = Events::new();
+                bl_reader.tail(text, &mut d, &mut ev).expect("tail");
+                bl_all.extend(ev.into_owned().drain());
+            }
+        }
         let mut ev = Events::new();
         bl_reader
-            .read(&mut bl_decoder, &[id], &mut d, &mut ev)
-            .expect("read");
+            .end(EngineFinish::Length, who(), &mut ev)
+            .expect("end");
         bl_all.extend(ev.into_owned().drain());
+        let bl_text: String = bl_all
+            .iter()
+            .filter_map(|e| match e {
+                Event::Content(t) => Some(t.text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bl_text, expected,
+            "ByteLevel deferred EOS ids={ids:?} finish_tail={finish_tail}"
+        );
+    }
+
+    let mut bf_vocab = serde_json::Map::new();
+    bf_vocab.insert("[UNK]".into(), serde_json::json!(0));
+    for byte in 0u32..=255 {
+        bf_vocab.insert(format!("<0x{byte:02X}>"), serde_json::json!(byte + 1));
+    }
+    bf_vocab.insert("\u{FFFD}".into(), serde_json::json!(257));
+    bf_vocab.insert("<think>".into(), serde_json::json!(258));
+    bf_vocab.insert("</think>".into(), serde_json::json!(259));
+    bf_vocab.insert("de".into(), serde_json::json!(260));
+    let bf_def = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": [],
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": bf_vocab},
+        "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
+    });
+    let bf_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(bf_file.path(), serde_json::to_vec(&bf_def).unwrap()).unwrap();
+    let bf_eos_tok: Arc<dyn Tokenizer> = Arc::new(WithEos {
+        inner: HuggingFaceTokenizer::from_file(bf_file.path().to_str().unwrap()).unwrap(),
+        eos: vec![257],
+    });
+    let mut events = Events::new();
+    let mut bf_reader = Reader::new(&beam_assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(bf_eos_tok.as_ref(), false);
+    let mut bf_decoder = StopSequenceDecoder::new(bf_eos_tok, StopSequenceConfig::default(), false);
+    let mut bf_all: Vec<Event<'static>> = Vec::new();
+    for &id in &[257u32, 257] {
+        let mut d = Delta::default();
+        let mut ev = Events::new();
+        bf_reader
+            .read(&mut bf_decoder, &[id], &mut d, &mut ev)
+            .expect("read");
+        bf_all.extend(ev.into_owned().drain());
+    }
+    let tail = bf_decoder.finish().expect("finish");
+    bf_reader.note_stop_ranges(bf_decoder.drain_resolved_stop_ranges());
+    if let SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text) = tail {
+        let mut d = Delta::default();
+        let mut ev = Events::new();
+        bf_reader.tail(text, &mut d, &mut ev).expect("tail");
+        bf_all.extend(ev.into_owned().drain());
     }
     let mut ev = Events::new();
-    bl_reader
+    bf_reader
         .end(EngineFinish::Length, who(), &mut ev)
         .expect("end");
-    bl_all.extend(ev.into_owned().drain());
-    let bl_text: String = bl_all
+    bf_all.extend(ev.into_owned().drain());
+    let bf_text: String = bf_all
         .iter()
         .filter_map(|e| match e {
             Event::Content(t) => Some(t.text.as_ref()),
             _ => None,
         })
         .collect();
-    assert_eq!(
-        bl_text, "h",
-        "ByteLevel incomplete EOS must not leak replacement char into continuation"
-    );
+    assert_eq!(bf_text, "\u{FFFD}");
+
+    let qwen_assignment = Assignment {
+        format: Table::Qwen3.shared(),
+        prompt: String::new(),
+        past_the_end: false,
+        ..Assignment::plain()
+    };
+    for (ids, expected_reasoning_tokens) in [
+        (vec![258u32, 0xC3 + 1, 0xA9 + 1, 259, 260], 2u32),
+        (vec![258u32, 0xEF + 1, 0xBF + 1, 0xBD + 1, 259, 260], 3u32),
+    ] {
+        let qwen_tok: Arc<dyn Tokenizer> =
+            Arc::new(HuggingFaceTokenizer::from_file(bf_file.path().to_str().unwrap()).unwrap());
+        let mut events = Events::new();
+        let mut qwen_reader =
+            Reader::new(&qwen_assignment, tools().into(), &mut events).expect("reader");
+        let mut qwen_decoder =
+            StopSequenceDecoder::new(qwen_tok, StopSequenceConfig::default(), false);
+        let mut qwen_all: Vec<Event<'static>> = Vec::new();
+        for &id in &ids {
+            let mut d = Delta::default();
+            let mut ev = Events::new();
+            qwen_reader
+                .read(&mut qwen_decoder, &[id], &mut d, &mut ev)
+                .expect("read");
+            qwen_all.extend(ev.into_owned().drain());
+        }
+        let mut ev = Events::new();
+        qwen_reader
+            .end(EngineFinish::Stop, who(), &mut ev)
+            .expect("end");
+        qwen_all.extend(ev.into_owned().drain());
+        let reasoning_tokens = qwen_all
+            .iter()
+            .find_map(|e| match e {
+                Event::Finish {
+                    reasoning_tokens, ..
+                } => Some(*reasoning_tokens),
+                _ => None,
+            })
+            .expect("finish");
+        assert_eq!(reasoning_tokens, expected_reasoning_tokens, "ids={ids:?}");
+    }
 
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));

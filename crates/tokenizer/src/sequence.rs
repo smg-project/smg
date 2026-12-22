@@ -366,18 +366,127 @@ impl Sequence {
     }
 
     #[inline]
-    pub(crate) fn pending_decode_state(&self) -> crate::traits::PendingDecode {
+    pub(crate) fn pending_mark_pos(&self) -> usize {
         match &self.incremental {
-            DecoderSlot::Incremental(decoder) => decoder.pending_decode_state(),
-            DecoderSlot::Other(ColdByteFallback(Some(stream))) => stream.pending_decode_state(),
-            DecoderSlot::Other(ColdByteFallback(None)) => window_pending_decode_state(
-                self.tokenizer.as_ref(),
-                &self.token_ids,
-                &self.cached_prefix,
-                self.prefix_index,
-                self.skip_special_tokens,
-            ),
+            DecoderSlot::Incremental(decoder) => decoder.pending_mark_pos(),
+            DecoderSlot::Other(ColdByteFallback(Some(stream))) => stream.pending_mark_pos(),
+            DecoderSlot::Other(ColdByteFallback(None)) => {
+                self.token_ids.len().saturating_sub(self.prefix_index)
+            }
         }
+    }
+
+    #[inline]
+    pub(crate) fn append_token_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
+            let res = decoder.step_with_marks_into(token_id, marks, resolved, out)?;
+            self.total_tokens += 1;
+            return Ok(res);
+        }
+        if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
+            let res = stream.step_with_marks_into(token_id, marks, resolved, out)?;
+            self.total_tokens += 1;
+            return Ok(res);
+        }
+        self.append_token_window_with_marks_into(token_id, marks, resolved, out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn append_token_window_with_marks_into(
+        &mut self,
+        id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        let pending_before = self.token_ids.len().saturating_sub(self.prefix_index);
+        if pending_before == 0 && marks.is_empty() {
+            return Ok((self.append_token_into_window(id, out)?, 0));
+        }
+        let anchor: Vec<TokenIdType> = self.token_ids[..self.prefix_index].to_vec();
+        let old_prefix_len = self.cached_prefix.len();
+        let before = out.len();
+        let step = self.tokenizer.decode_step_into(
+            id,
+            &mut self.token_ids,
+            &mut self.cached_prefix,
+            &mut self.prefix_index,
+            self.skip_special_tokens,
+            self.eager_stop_matching,
+            out,
+        )?;
+        self.total_tokens += 1;
+        self.prefix_mismatches += u32::from(step.prefix_mismatch);
+        let mut prior = 0;
+        if step.appended {
+            let flush = WindowFlush {
+                anchor: &anchor,
+                old_prefix_len,
+                flushed_tokens: &self.token_ids,
+                emitted: &out[before..],
+                skip_special_tokens: self.skip_special_tokens,
+            };
+            prior = window_output_offset(self.tokenizer.as_ref(), &flush, pending_before, false);
+            for (s, e) in marks.drain(..) {
+                let start = window_output_offset(self.tokenizer.as_ref(), &flush, s, false);
+                let end = window_output_offset(self.tokenizer.as_ref(), &flush, e, true).max(start);
+                resolved.push(start..end);
+            }
+        }
+        Ok((step.appended, prior))
+    }
+
+    pub(crate) fn finish_with_marks_into(
+        &mut self,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<bool> {
+        if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
+            if self.total_tokens > self.token_ids.len() {
+                return decoder.finish_with_marks_into(marks, resolved, out);
+            }
+            decoder.reset();
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            return Ok(false);
+        }
+        if let DecoderSlot::Other(ColdByteFallback(Some(stream))) = &mut self.incremental {
+            return stream.finish_with_marks_into(marks, resolved, out);
+        }
+        let saved = (!marks.is_empty()).then(|| {
+            (
+                self.token_ids[..self.prefix_index].to_vec(),
+                self.token_ids[self.prefix_index..].to_vec(),
+                self.cached_prefix.len(),
+            )
+        });
+        let text = self.finish_other()?;
+        if let Some((anchor, pending_ids, old_prefix_len)) = saved {
+            let flush = WindowFlush {
+                anchor: &anchor,
+                old_prefix_len,
+                flushed_tokens: &pending_ids,
+                emitted: &text,
+                skip_special_tokens: self.skip_special_tokens,
+            };
+            for (s, e) in marks.drain(..) {
+                let start = window_output_offset(self.tokenizer.as_ref(), &flush, s, false);
+                let end = window_output_offset(self.tokenizer.as_ref(), &flush, e, true).max(start);
+                resolved.push(start..end);
+            }
+        }
+        let non_empty = !text.is_empty();
+        out.push_str(&text);
+        Ok(non_empty)
     }
 
     #[inline]
@@ -446,35 +555,58 @@ impl Sequence {
     }
 }
 
-#[inline]
-pub(crate) fn window_pending_decode_state(
+pub(crate) struct WindowFlush<'a> {
+    pub(crate) anchor: &'a [TokenIdType],
+    pub(crate) old_prefix_len: usize,
+    pub(crate) flushed_tokens: &'a [TokenIdType],
+    pub(crate) emitted: &'a str,
+    pub(crate) skip_special_tokens: bool,
+}
+
+pub(crate) fn window_output_offset(
     tokenizer: &dyn TokenizerTrait,
-    token_ids: &[TokenIdType],
-    cached_prefix: &str,
-    prefix_index: usize,
-    skip_special_tokens: bool,
-) -> crate::traits::PendingDecode {
-    if token_ids.len() <= prefix_index {
-        return crate::traits::PendingDecode::default();
+    flush: &WindowFlush<'_>,
+    token_boundary: usize,
+    inclusive: bool,
+) -> usize {
+    if token_boundary == 0 || flush.emitted.is_empty() {
+        return 0;
     }
-    let Ok(decoded) = tokenizer.decode(token_ids, skip_special_tokens) else {
-        return crate::traits::PendingDecode::default();
+    let prefix_len = if flush.old_prefix_len == 0 && !flush.anchor.is_empty() {
+        tokenizer
+            .decode(flush.anchor, flush.skip_special_tokens)
+            .map_or(0, |s| s.len())
+    } else {
+        flush.old_prefix_len
     };
-    let mut split_at = cached_prefix.len().min(decoded.len());
+    let take = token_boundary.min(flush.flushed_tokens.len());
+    let mut ids = Vec::with_capacity(flush.anchor.len() + take);
+    ids.extend_from_slice(flush.anchor);
+    ids.extend_from_slice(&flush.flushed_tokens[..take]);
+    let Ok(decoded) = tokenizer.decode(&ids, flush.skip_special_tokens) else {
+        return 0;
+    };
+    let mut split_at = prefix_len.min(decoded.len());
     while !decoded.is_char_boundary(split_at) && split_at > 0 {
         split_at -= 1;
     }
-    let pending = &decoded[split_at..];
-    if tokenizer.uses_byte_fallback() && pending.ends_with('\u{FFFD}') {
-        return crate::traits::PendingDecode {
-            settled_bytes: pending.trim_end_matches('\u{FFFD}').len(),
-            unresolved_tail: true,
-        };
+    let part = &decoded[split_at..];
+    if flush.emitted.starts_with(part) {
+        return part.len();
     }
-    crate::traits::PendingDecode {
-        settled_bytes: pending.len(),
-        unresolved_tail: false,
+    let mut common = 0;
+    for (a, b) in part.chars().zip(flush.emitted.chars()) {
+        if a != b {
+            break;
+        }
+        common += a.len_utf8();
     }
+    if inclusive && part.len() > common && common < flush.emitted.len() {
+        if let Some(ch) = flush.emitted[common..].chars().next() {
+            common += ch.len_utf8();
+        }
+    }
+    common
 }
 
 #[cfg(test)]
