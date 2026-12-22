@@ -20,12 +20,19 @@ fn a_mock_workers_command_binds_it_to_loopback() {
         name: "only".to_string(),
         args: vec!["--engine".to_string(), "realistic".to_string()],
         wire: None,
+        tokenizer: None,
         role: None,
         ranks: None,
         provider: None,
         joins: None,
     };
-    let command = mock_worker(Path::new("mock"), &worker, (7001, 7002), None);
+    let command = mock_worker(
+        Path::new("mock"),
+        Path::new("/run"),
+        &worker,
+        (7001, 7002),
+        None,
+    );
     let words: Vec<String> = command
         .as_std()
         .get_args()
@@ -54,12 +61,19 @@ fn a_grpc_worker_opens_its_grpc_port_alone_and_is_named_by_it() {
         name: "only".to_string(),
         args: Vec::new(),
         wire: Some(Some(cell::Wire::Grpc)),
+        tokenizer: None,
         role: None,
         ranks: None,
         provider: None,
         joins: None,
     };
-    let command = mock_worker(Path::new("mock"), &worker, (7001, 7002), None);
+    let command = mock_worker(
+        Path::new("mock"),
+        Path::new("/run"),
+        &worker,
+        (7001, 7002),
+        None,
+    );
     let words: Vec<String> = command
         .as_std()
         .get_args()
@@ -83,6 +97,41 @@ fn a_grpc_worker_opens_its_grpc_port_alone_and_is_named_by_it() {
         ]
     );
     assert_eq!(scheme(&worker), "grpc");
+
+    let remote: cell::Worker =
+        serde_yaml::from_str("{ name: r, wire: grpc, tokenizer: remote }").unwrap();
+    let remote_words: Vec<String> = mock_worker(
+        Path::new("mock"),
+        Path::new("/run"),
+        &remote,
+        (7001, 7002),
+        None,
+    )
+    .as_std()
+    .get_args()
+    .map(|word| word.to_string_lossy().into_owned())
+    .collect();
+    assert_eq!(
+        remote_words,
+        [
+            "--host",
+            HOST,
+            "--http-count",
+            "0",
+            "--grpc-base-port",
+            "7001",
+            "--grpc-count",
+            "1",
+            "--tokenizer",
+            TOKENIZER,
+            "--advertised-tokenizer-path",
+            "/run/no-local-tokenizer",
+            "--tokenizer-bundle",
+            TOKENIZER,
+            "--admin-port",
+            "7002"
+        ]
+    );
 }
 
 #[test]
@@ -100,6 +149,7 @@ fn prefill_and_decode_workers_pass_role_and_bootstrap_port() {
     assert_eq!(
         words(mock_worker(
             Path::new("mock"),
+            Path::new("/run"),
             &prefill,
             (7001, 7002),
             Some(7003),
@@ -120,7 +170,13 @@ fn prefill_and_decode_workers_pass_role_and_bootstrap_port() {
         ]
     );
     assert_eq!(
-        words(mock_worker(Path::new("mock"), &decode, (7011, 7012), None)),
+        words(mock_worker(
+            Path::new("mock"),
+            Path::new("/run"),
+            &decode,
+            (7011, 7012),
+            None,
+        )),
         [
             "--host",
             HOST,
@@ -307,11 +363,17 @@ fn dp_grpc_expected_urls_honors_per_role_dp_awareness() {
 fn encode_worker_passes_role_and_bootstrap_port() {
     let encode: cell::Worker =
         serde_yaml::from_str("{ name: e1, wire: grpc, role: encode }").unwrap();
-    let words: Vec<String> = mock_worker(Path::new("mock"), &encode, (7021, 7022), Some(7023))
-        .as_std()
-        .get_args()
-        .map(|word| word.to_string_lossy().into_owned())
-        .collect();
+    let words: Vec<String> = mock_worker(
+        Path::new("mock"),
+        Path::new("/run"),
+        &encode,
+        (7021, 7022),
+        Some(7023),
+    )
+    .as_std()
+    .get_args()
+    .map(|word| word.to_string_lossy().into_owned())
+    .collect();
     assert_eq!(
         words,
         [

@@ -14,15 +14,18 @@ use smg_grpc_client::{
 use smg_worker::test_support::no_health_check;
 use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
+use tracing::Level;
 use wfaas::WorkflowInstanceId;
 
 use super::*;
 use crate::{
     app_context::testing::app_context_for_tests,
     config::RouterConfig,
-    observability::logging::test_support::{test_subscriber, TestSubscriber},
+    observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove, TestSubscriber},
     routers::grpc::{
-        backend_client::BasicWorkerBuilder, multimodal::HubEnv, test_engine::serve_on_loopback,
+        backend_client::BasicWorkerBuilder,
+        multimodal::{HubEnv, RegistryTokenizer},
+        test_engine::serve_on_loopback,
     },
 };
 
@@ -39,7 +42,7 @@ fn tokenizer_sources_prefer_ready_and_skip_unhealthy_workers() {
             .build();
         registry.register(Arc::new(worker)).unwrap();
     }
-    let workers = tokenizer_workers(&registry, "m");
+    let workers = tokenizer_workers(&registry, "m", 1);
     let statuses: Vec<_> = workers.iter().map(|worker| worker.status()).collect();
     assert_eq!(statuses, [Ready, Pending]);
 }
@@ -251,6 +254,10 @@ fn serving(model: &str) -> WorkerRegistry {
 /// allowance), a different reason is a new entry, and the next load,
 /// accepted or succeeding, clears the record.
 #[test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
 fn a_load_failure_is_recorded_once_per_entry_and_cleared_by_the_next_load() {
     let failures = TokenizerLoadFailures::new();
     let registry = TokenizerRegistry::new();
@@ -260,7 +267,9 @@ fn a_load_failure_is_recorded_once_per_entry_and_cleared_by_the_next_load() {
 
     failures.load_started("m");
     assert_eq!(failures.get("m"), None);
-    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", &Err(error.clone()));
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", None, &error, |_| false)
+        .is_none());
     assert_eq!(
         failures.get("m"),
         Some(TokenizerLoadFailure::Failed(error.clone()))
@@ -272,13 +281,7 @@ fn a_load_failure_is_recorded_once_per_entry_and_cleared_by_the_next_load() {
 
     failures.load_started("m");
     assert_eq!(failures.get("m"), None, "a load accepted: pending again");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "m",
-        &Ok("m completed".to_string()),
-    );
+    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", &Ok("ok".to_owned()));
     assert_eq!(failures.get("m"), None);
     assert!(!failures.clear("m"));
 }
@@ -297,21 +300,13 @@ fn a_failure_is_not_recorded_while_another_load_of_the_model_is_in_flight() {
     assert_eq!(failures.get("m"), None);
 
     failures.load_started("m");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "m",
-        &Err("first".to_string()),
-    );
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", None, "first", |_| false)
+        .is_none());
     assert_eq!(failures.get("m"), None, "a load is still in flight");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "m",
-        &Err("second".to_string()),
-    );
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", None, "second", |_| false)
+        .is_none());
     assert_eq!(
         failures.get("m"),
         Some(TokenizerLoadFailure::Failed("second".to_string()))
@@ -321,6 +316,10 @@ fn a_failure_is_not_recorded_while_another_load_of_the_model_is_in_flight() {
 /// A load that ended without a count (none is taken outside the queue's
 /// hand-over) leaves no state behind, and the model records as before.
 #[test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
 fn a_load_that_ended_without_a_count_leaves_nothing_behind() {
     let failures = TokenizerLoadFailures::new();
     assert!(failures.load_ended("m"));
@@ -350,13 +349,9 @@ fn a_failed_load_of_a_name_nobody_serves_is_not_recorded() {
     let registry = TokenizerRegistry::new();
     let workers = WorkerRegistry::new();
     failures.load_started("/models/x");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "/models/x",
-        &Err("boom".to_string()),
-    );
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "/models/x", None, "boom", |_| false)
+        .is_none());
     assert_eq!(failures.get("/models/x"), None);
 }
 
@@ -374,13 +369,16 @@ async fn a_failed_duplicate_registration_of_a_registered_tokenizer_is_no_failure
         .await
         .expect("the mock tokenizer loads");
     failures.load_started("m");
-    note_tokenizer_load_outcome(
-        &failures,
-        &registry,
-        &workers,
-        "m",
-        &Err("Tokenizer 'm' already exists (id: id)".to_string()),
-    );
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            None,
+            "Tokenizer 'm' already exists (id: id)",
+            |_| false,
+        )
+        .is_none());
     assert_eq!(failures.get("m"), None);
 }
 
@@ -494,7 +492,7 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, 1)
         .await
         .err()
         .expect("no worker serves a tokenizer");
@@ -1039,6 +1037,7 @@ struct CountingTokenizerEngine {
     expected_api_key: Option<String>,
     /// Set for an engine that takes `GetTokenizer`, says so here and never answers.
     never_answers: Option<mpsc::UnboundedSender<()>>,
+    recorded_id: Option<(usize, mpsc::UnboundedSender<usize>)>,
 }
 
 #[tonic::async_trait]
@@ -1125,6 +1124,9 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
         request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some((id, tx)) = &self.recorded_id {
+            let _ = tx.send(*id);
+        }
         if let Some(asked) = &self.never_answers {
             let _ = asked.send(());
             return std::future::pending().await;
@@ -1165,6 +1167,7 @@ async fn spawn_tokenizer_engine(
         bundle,
         expected_api_key,
         never_answers: None,
+        recorded_id: None,
     })
     .await
 }
@@ -1204,6 +1207,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
             bundle: Some(Arc::clone(&bundle)),
             expected_api_key: None,
             never_answers: (status == Ready).then(|| asked.clone()),
+            recorded_id: None,
         })
         .await;
         servers.push(server);
@@ -1220,7 +1224,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
     let app_context = app_context(workers);
 
     let bound = tokenizer_bundle::MAX_STREAM_SILENCE;
-    let fetch = fetch_tokenizer_from_worker(&app_context, "t", "m", None);
+    let fetch = fetch_tokenizer_from_worker(&app_context, "t", "m", None, 1);
     tokio::pin!(fetch);
     for worker in 1..=3 {
         tokio::select! {
@@ -1274,7 +1278,7 @@ fn dp_ranks_of_one_engine_deduplicate_to_one_tokenizer_worker_preserving_ready_p
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let selected = tokenizer_workers(&workers, "m");
+    let selected = tokenizer_workers(&workers, "m", 1);
     let summary: Vec<_> = selected
         .iter()
         .map(|worker| (worker.base_url().to_owned(), worker.status()))
@@ -1326,7 +1330,7 @@ async fn dp_ranks_of_one_failing_engine_query_get_tokenizer_once_before_failover
         .build();
     workers.register(Arc::new(serving_worker)).unwrap();
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, 1)
         .await
         .expect("failover to second engine should succeed");
 
@@ -1360,7 +1364,7 @@ fn dp_ranks_with_distinct_runtime_or_api_key_remain_separate_tokenizer_workers()
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let selected = tokenizer_workers(&workers, "m");
+    let selected = tokenizer_workers(&workers, "m", 1);
     let summary: Vec<_> = selected
         .iter()
         .map(|worker| {
@@ -1411,7 +1415,7 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
         workers.register(Arc::new(worker)).unwrap();
     }
 
-    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let tokenizer = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, 1)
         .await
         .expect("failover to rank with valid key should succeed");
 
@@ -1419,4 +1423,2425 @@ async fn dp_ranks_with_different_api_keys_fail_over_to_working_rank() {
 
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+struct RetryTestEvents {
+    retrying: mpsc::UnboundedSender<u32>,
+    terminal: mpsc::UnboundedSender<()>,
+}
+
+#[async_trait]
+impl wfaas::EventSubscriber for RetryTestEvents {
+    async fn on_event(&self, event: &wfaas::WorkflowEvent) {
+        match event {
+            wfaas::WorkflowEvent::StepRetrying { attempt, .. } => {
+                let _ = self.retrying.send(*attempt);
+            }
+            wfaas::WorkflowEvent::WorkflowCompleted { .. }
+            | wfaas::WorkflowEvent::WorkflowFailed { .. }
+            | wfaas::WorkflowEvent::WorkflowCancelled { .. } => {
+                let _ = self.terminal.send(());
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn run_retry_rotation_scenario(
+    worker_specs: &[(WorkerStatus, bool)],
+    healthy_index: usize,
+) -> (
+    wfaas::WorkflowState<TokenizerWorkflowData>,
+    Arc<AppContext>,
+    Vec<usize>,
+) {
+    let dir = test_support::tokenizer_dir();
+    let bundle = Arc::new(bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+    )]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (asked_tx, mut asked_rx) = mpsc::unbounded_channel();
+    let (stalled_tx, _stalled_rx) = mpsc::unbounded_channel();
+    let workers = WorkerRegistry::new();
+    let mut servers = Vec::new();
+    for (idx, &(status, stalled)) in worker_specs.iter().enumerate() {
+        let (addr, server) = serve(CountingTokenizerEngine {
+            calls: Arc::clone(&calls),
+            bundle: (!stalled).then(|| Arc::clone(&bundle)),
+            expected_api_key: None,
+            never_answers: stalled.then(|| stalled_tx.clone()),
+            recorded_id: Some((idx, asked_tx.clone())),
+        })
+        .await;
+        servers.push(server);
+        let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(status)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let app_context = app_context(workers);
+    let bound = tokenizer_bundle::MAX_STREAM_SILENCE;
+    let step_timeout = bound * 3 - Duration::from_secs(5);
+    let backoff = Duration::from_secs(10);
+    let engine: wfaas::WorkflowEngine<TokenizerWorkflowData> = wfaas::WorkflowEngine::new();
+    let (retrying_tx, mut retrying_rx) = mpsc::unbounded_channel();
+    let (terminal_tx, mut terminal_rx) = mpsc::unbounded_channel();
+    engine
+        .event_bus()
+        .subscribe(Arc::new(RetryTestEvents {
+            retrying: retrying_tx,
+            terminal: terminal_tx,
+        }))
+        .await;
+    let workflow = WorkflowDefinition::new("tokenizer_retry_test", "Tokenizer Retry Test")
+        .add_step(
+            StepDefinition::new(
+                "load_tokenizer",
+                "Load Tokenizer",
+                Arc::new(LoadTokenizerStep),
+            )
+            .with_retry(RetryPolicy {
+                max_attempts: 3,
+                backoff: BackoffStrategy::Fixed(backoff),
+            })
+            .with_timeout(step_timeout)
+            .with_failure_action(FailureAction::FailWorkflow),
+        );
+    engine.register_workflow(workflow).unwrap();
+
+    let req = request("m", std::path::Path::new("/no/such/tokenizer"));
+    let instance_id = engine
+        .start_workflow(
+            wfaas::WorkflowId::new("tokenizer_retry_test"),
+            create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+        )
+        .await
+        .unwrap();
+
+    let mut asked_order = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            Some(()) = terminal_rx.recv() => break,
+            Some(_next_attempt) = retrying_rx.recv() => {
+                tokio::time::pause();
+                tokio::time::advance(backoff).await;
+                tokio::time::resume();
+            }
+            Some(idx) = asked_rx.recv() => {
+                asked_order.push(idx);
+                if idx != healthy_index {
+                    tokio::time::pause();
+                    tokio::time::advance(bound + Duration::from_millis(50)).await;
+                    tokio::time::resume();
+                }
+            }
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("workflow stalled after asking workers {asked_order:?}");
+            }
+        }
+    }
+    while let Ok(idx) = asked_rx.try_recv() {
+        asked_order.push(idx);
+    }
+
+    let state = engine.get_status(instance_id).await.unwrap();
+    for server in servers {
+        server.abort();
+    }
+    (state, app_context, asked_order)
+}
+
+#[tokio::test]
+async fn retry_attempts_rotate_past_stalled_workers_to_reach_healthy_worker() {
+    use WorkerStatus::Ready;
+
+    let mut specs = vec![(Ready, true); 9];
+    specs.push((Ready, false));
+    let (state, app_context, asked_order) = run_retry_rotation_scenario(&specs, 9).await;
+
+    assert_eq!(
+        state.status,
+        wfaas::WorkflowStatus::Completed,
+        "expected retry rotation to reach worker 9, asked: {asked_order:?}"
+    );
+    assert_eq!(asked_order, vec![0, 1, 2, 4, 5, 6, 7, 8, 9]);
+    let tokenizer = app_context
+        .tokenizer_registry
+        .get("m")
+        .expect("tokenizer registered after retry rotation");
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+}
+
+#[tokio::test]
+async fn retry_attempts_keep_ready_workers_ahead_of_pending_workers_end_to_end() {
+    use WorkerStatus::{Pending, Ready};
+
+    let specs = vec![
+        (Ready, true),
+        (Ready, true),
+        (Pending, true),
+        (Pending, false),
+    ];
+    let (state, app_context, asked_order) = run_retry_rotation_scenario(&specs, 3).await;
+
+    assert_eq!(
+        state.status,
+        wfaas::WorkflowStatus::Completed,
+        "expected retry rotation to reach pending worker 3, asked: {asked_order:?}"
+    );
+    assert_eq!(asked_order, vec![0, 1, 2, 1, 0, 3]);
+    let tokenizer = app_context
+        .tokenizer_registry
+        .get("m")
+        .expect("tokenizer registered from rotated pending worker");
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+}
+
+#[test]
+fn tokenizer_workers_rotates_ready_and_pending_independently_preserving_priority() {
+    use WorkerStatus::{Pending, Ready};
+
+    let workers = WorkerRegistry::new();
+    for rank in 0..4 {
+        let status = if rank == 0 { Pending } else { Ready };
+        let worker = BasicWorkerBuilder::new("grpc://ready-0:30000")
+            .dp_config(rank, 4)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(status)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+    for i in 1..10 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://ready-{i}:30000"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+    for i in 0..4 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://pending-{i}:30000"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(Pending)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let urls = |attempt| -> Vec<String> {
+        let list = tokenizer_workers(&workers, "m", attempt);
+        let ready_prefix = list.iter().take_while(|w| w.status() == Ready).count();
+        assert_eq!(
+            ready_prefix, 10,
+            "ready workers precede pending on attempt {attempt}"
+        );
+        assert!(list[10..].iter().all(|w| w.status() == Pending));
+        list.iter().map(|w| w.base_url().to_owned()).collect()
+    };
+
+    let expected_a1: Vec<String> = (0..10)
+        .map(|i| format!("grpc://ready-{i}:30000"))
+        .chain((0..4).map(|i| format!("grpc://pending-{i}:30000")))
+        .collect();
+    assert_eq!(urls(0), expected_a1);
+    assert_eq!(urls(1), expected_a1);
+
+    let expected_a2: Vec<String> = (4..10)
+        .chain(0..4)
+        .map(|i| format!("grpc://ready-{i}:30000"))
+        .chain(
+            [2, 3, 0, 1]
+                .into_iter()
+                .map(|i| format!("grpc://pending-{i}:30000")),
+        )
+        .collect();
+    assert_eq!(urls(2), expected_a2);
+
+    let expected_a3: Vec<String> = (7..10)
+        .chain(0..7)
+        .map(|i| format!("grpc://ready-{i}:30000"))
+        .chain(
+            [3, 0, 1, 2]
+                .into_iter()
+                .map(|i| format!("grpc://pending-{i}:30000")),
+        )
+        .collect();
+    assert_eq!(urls(3), expected_a3);
+
+    assert_eq!(worker_rotation_offset(0, 2, 3), 0);
+    assert_eq!(worker_rotation_offset(1, 2, 3), 0);
+    assert_eq!(worker_rotation_offset(2, 1, 3), 0);
+    assert_eq!(worker_rotation_offset(2, 2, 3), 1);
+    assert_eq!(worker_rotation_offset(2, 3, 3), 0);
+    assert_eq!(worker_rotation_offset(10, u32::MAX, 3), 7);
+}
+
+fn register_ready_grpc_worker(
+    workers: &WorkerRegistry,
+    url: &str,
+    model: &str,
+) -> (WorkerId, Arc<dyn Worker>) {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(model))
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let worker_id = workers
+        .register(Arc::clone(&worker))
+        .expect("register worker");
+    (worker_id, worker)
+}
+
+#[tokio::test]
+async fn delayed_success_after_delete_preserves_removed_marker() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (worker_id, worker) = register_ready_grpc_worker(&workers, "grpc://del:30000", "m");
+    let recovery = PendingReadyRecovery {
+        worker_id,
+        worker: Arc::downgrade(&worker),
+        candidate: ("/src/ready".to_owned(), None),
+    };
+
+    failures.load_started_job("m", "j-a", ("/src/a".to_owned(), None));
+    failures.load_started_job("m", "j-b", ("/src/b".to_owned(), None));
+    registry
+        .load("j-b", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+
+    assert!(registry.remove_by_id("j-b").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert!(!registry.contains("m"));
+
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-b"));
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert!(
+        failures.blocks_reconcile("m", "/src/other", None),
+        "delayed success of deleted entry must preserve removed_during_flight"
+    );
+    assert!(!failures.should_submit_ready_recovery("m", recovery.clone()));
+
+    let retry =
+        failures.finish_failed_load(&registry, &workers, "m", Some("j-a"), "a failed", |_| true);
+    assert!(
+        retry.is_none(),
+        "Ready event after DELETE must not trigger reload when A fails"
+    );
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert!(failures.blocks_auto_reload("m"));
+    assert!(!failures.should_submit_ready_recovery("m", recovery));
+
+    failures.load_started_job("m", "j-c", ("/src/c".to_owned(), None));
+    registry
+        .load("j-c", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    assert!(registry.remove_by_id("j-c").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-c"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Removed),
+        "single-job DELETE between publication and completion must record Removed"
+    );
+
+    failures.load_started_job("m", "j-d", ("/src/d".to_owned(), None));
+    registry
+        .load("j-d", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-d"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.get("m"), None);
+    assert!(!failures.blocks_auto_reload("m"));
+}
+
+#[test]
+fn per_job_candidates_retire_on_completion_handoff_and_overlap() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (worker_id, worker) = register_ready_grpc_worker(&workers, "grpc://cand:30000", "m");
+
+    failures.load_started_job("m", "j-a", ("/src/a".to_owned(), None));
+    failures.load_started_job("m", "j-b", ("/src/b".to_owned(), None));
+    assert!(failures.blocks_reconcile("m", "/src/a", None));
+    assert!(failures.blocks_reconcile("m", "/src/b", None));
+    assert_eq!(failures.active_candidate_count("m"), 2);
+
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-a"), "a failed", |_| false)
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert!(
+        !failures.blocks_reconcile("m", "/src/a", None),
+        "failed job A candidate must retire immediately while B still runs"
+    );
+    assert!(failures.blocks_reconcile("m", "/src/b", None));
+    assert_eq!(failures.active_candidate_count("m"), 1);
+
+    failures.load_started_job("m", "j-b2", ("/src/b".to_owned(), None));
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-b"), "b failed", |_| false)
+        .is_none());
+    assert!(failures.blocks_reconcile("m", "/src/b", None));
+    assert_eq!(failures.active_candidate_count("m"), 1);
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-b2"), "b2 failed", |_| {
+            false
+        })
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.active_candidate_count("m"), 0);
+
+    failures.load_started_job("m", "j-c", ("/src/c".to_owned(), None));
+    assert!(!failures.should_submit_ready_recovery(
+        "m",
+        PendingReadyRecovery {
+            worker_id,
+            worker: Arc::downgrade(&worker),
+            candidate: ("/src/r".to_owned(), None),
+        },
+    ));
+    let (handoff_id, handoff_cand) = failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-c"), "c failed", |_| true)
+        .expect("handoff to recovery candidate");
+    assert_eq!(handoff_cand, ("/src/r".to_owned(), None));
+    assert!(
+        !failures.blocks_reconcile("m", "/src/c", None),
+        "handoff must retire failing job's candidate"
+    );
+    assert!(failures.blocks_reconcile("m", "/src/r", None));
+    assert_eq!(failures.active_candidate_count("m"), 1);
+    failures.load_started_job("m", &handoff_id, handoff_cand);
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some(&handoff_id),
+            "r failed",
+            |_| false,
+        )
+        .is_none());
+    assert_eq!(failures.active_candidate_count("m"), 0);
+
+    failures.load_started_job("m", "ov-0", ("/src/ov-0".to_owned(), None));
+    for i in 1..=20 {
+        failures.load_started_job("m", &format!("ov-{i}"), (format!("/src/ov-{i}"), None));
+        let prev = format!("ov-{}", i - 1);
+        assert!(failures
+            .finish_failed_load(
+                &registry,
+                &workers,
+                "m",
+                Some(&prev),
+                "overlap failed",
+                |_| false,
+            )
+            .is_none());
+        assert_eq!(
+            failures.active_candidate_count("m"),
+            1,
+            "continuous overlap must not leak completed historical sources"
+        );
+        assert!(!failures.blocks_reconcile("m", &format!("/src/ov-{}", i - 1), None));
+        assert!(failures.blocks_reconcile("m", &format!("/src/ov-{i}"), None));
+    }
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("ov-20"),
+            "last overlap failed",
+            |_| false,
+        )
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.active_candidate_count("m"), 0);
+}
+
+#[tokio::test]
+async fn flapping_worker_ready_events_do_not_starve_usable_recovery_candidate() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (id_a, worker_a) = register_ready_grpc_worker(&workers, "grpc://a:30000", "m");
+    let (id_b, worker_b) = register_ready_grpc_worker(&workers, "grpc://b:30000", "m");
+    let cand_a = (
+        "/src/shared".to_owned(),
+        Some("/tpl/valid.jinja".to_owned()),
+    );
+    let cand_b = (
+        "/src/shared".to_owned(),
+        Some("/tpl/broken.jinja".to_owned()),
+    );
+    let rec_a = PendingReadyRecovery {
+        worker_id: id_a.clone(),
+        worker: Arc::downgrade(&worker_a),
+        candidate: cand_a.clone(),
+    };
+    let rec_b = PendingReadyRecovery {
+        worker_id: id_b.clone(),
+        worker: Arc::downgrade(&worker_b),
+        candidate: cand_b.clone(),
+    };
+    let is_standing_ready = |r: &PendingReadyRecovery| {
+        r.worker.upgrade().is_some_and(|w| {
+            workers
+                .get(&r.worker_id)
+                .is_some_and(|s| Arc::ptr_eq(&s, &w) && s.status() == WorkerStatus::Ready)
+        })
+    };
+
+    failures.load_started_job("m", "j0", cand_b.clone());
+    assert!(!failures.should_submit_ready_recovery("m", rec_a.clone()));
+    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    let (h0, picked0) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j0"),
+            "j0 failed",
+            is_standing_ready,
+        )
+        .expect("FIFO recovery must select A first");
+    assert_eq!(
+        picked0, cand_a,
+        "FIFO recovery must select earlier Ready worker A before newer B"
+    );
+    failures.load_started_job("m", &h0, picked0);
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some(&h0), "h0 failed", |_| false)
+        .is_none());
+
+    failures.load_started_job("m", "j1", cand_b.clone());
+    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    assert!(!failures.should_submit_ready_recovery("m", rec_a.clone()));
+    let (h1, picked1) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j1"),
+            "j1 failed",
+            is_standing_ready,
+        )
+        .expect("FIFO recovery selects B first");
+    assert_eq!(picked1, cand_b);
+    failures.load_started_job("m", &h1, picked1);
+
+    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    let (h2, picked2) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some(&h1),
+            "h1 failed",
+            is_standing_ready,
+        )
+        .expect("flapping worker B must not starve usable worker A");
+    assert_eq!(
+        picked2, cand_a,
+        "flapping worker B returning to Ready during retry must queue behind A"
+    );
+    failures.load_started_job("m", &h2, picked2);
+    registry
+        .load(&h2, "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    failures.finish_successful_load(&registry, &workers, "m", Some(&h2));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.get("m"), None);
+
+    assert!(registry.remove("m").is_some());
+    failures.load_started_job("m", "j2", ("/src/init".to_owned(), None));
+    assert!(!failures.should_submit_ready_recovery("m", rec_a.clone()));
+    assert!(!failures.should_submit_ready_recovery("m", rec_b.clone()));
+    workers.transition_status(&id_a, WorkerStatus::NotReady);
+    let (h3, picked3) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j2"),
+            "j2 failed",
+            is_standing_ready,
+        )
+        .expect("FIFO skips non-Ready A and selects standing Ready B");
+    assert_eq!(picked3, cand_b);
+    failures.load_started_job("m", &h3, picked3);
+    workers.transition_status(&id_a, WorkerStatus::Ready);
+    assert!(!failures.should_submit_ready_recovery("m", rec_a));
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some(&h3),
+            "h3 failed",
+            is_standing_ready,
+        )
+        .is_none());
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+}
+
+fn removed_warning_count(warns: &LinesAtWarnOrAbove) -> usize {
+    warns
+        .lines()
+        .iter()
+        .filter(|(level, msg)| {
+            *level == Level::WARN && msg.contains("Tokenizer removed for a served model")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn delayed_success_after_delete_and_alias_replacement_does_not_retain_removed() {
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (id_d, _) = register_ready_grpc_worker(&workers, "grpc://d1:30000", "d");
+
+    failures.load_started_job("d", "j-d", ("/src/d".to_owned(), None));
+    registry
+        .load("j-d", "d", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+
+    assert!(registry.remove_by_id("j-d").is_some());
+    note_tokenizer_removed(&failures, &workers, "d");
+
+    workers.remove(&id_d);
+    let alias_peer: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://alias-peer:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("c").with_alias("d"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    workers.register(alias_peer).expect("register alias peer");
+    assert_eq!(workers.resolve_model_alias("d").as_deref(), Some("c"));
+    assert!(workers.contains_model("d"));
+    assert!(!workers.contains_canonical_model("d"));
+
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    failures.finish_successful_load(&registry, &workers, "d", Some("j-d"));
+    assert_eq!(failures.in_flight_count("d"), 0);
+    assert_eq!(
+        failures.get("d"),
+        None,
+        "delayed success after replacing canonical d with alias d->c must not retain Removed"
+    );
+    assert!(!failures.blocks_auto_reload("d"));
+    assert!(!failures.blocks_reconcile("d", "/src/d2", None));
+    assert_eq!(removed_warning_count(&warns), 0);
+
+    let (id_d2, worker_d2) = register_ready_grpc_worker(&workers, "grpc://d2:30000", "d");
+    assert!(workers.contains_canonical_model("d"));
+    assert!(!failures.blocks_reconcile("d", "/src/d2", None));
+    assert!(failures.should_submit_ready_recovery(
+        "d",
+        PendingReadyRecovery {
+            worker_id: id_d2.clone(),
+            worker: Arc::downgrade(&worker_d2),
+            candidate: ("/src/d2".to_owned(), None),
+        },
+    ));
+
+    failures.load_started_job("d", "j-d-fail", ("/src/d2".to_owned(), None));
+    note_tokenizer_removed(&failures, &workers, "d");
+    workers.remove(&id_d2);
+    let alias_peer2: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://alias-peer-2:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("c").with_alias("d"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    workers
+        .register(alias_peer2)
+        .expect("register second alias peer");
+    assert_eq!(workers.resolve_model_alias("d").as_deref(), Some("c"));
+    assert!(workers.contains_model("d"));
+    assert!(!workers.contains_canonical_model("d"));
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "d", Some("j-d-fail"), "boom", |_| {
+            false
+        })
+        .is_none());
+    assert_eq!(failures.get("d"), None);
+    assert!(!failures.blocks_auto_reload("d"));
+    assert_eq!(removed_warning_count(&warns), 0);
+
+    note_tokenizer_removed(&failures, &workers, "d");
+    assert_eq!(failures.get("d"), None);
+    assert_eq!(removed_warning_count(&warns), 0);
+}
+
+#[tokio::test]
+async fn removal_warning_emits_once_when_last_in_flight_completion_makes_removal_terminal() {
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (worker_id, worker) = register_ready_grpc_worker(&workers, "grpc://warn:30000", "m");
+
+    failures.load_started_job("m", "j-1", ("/src/1".to_owned(), None));
+    registry
+        .load("j-1", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    assert!(registry.remove_by_id("j-1").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert_eq!(removed_warning_count(&warns), 0);
+
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-1"));
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert_eq!(
+        removed_warning_count(&warns),
+        1,
+        "delayed success making removal terminal must emit the removal warning once"
+    );
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert_eq!(removed_warning_count(&warns), 1);
+
+    failures.load_started_job("m", "j-a", ("/src/a".to_owned(), None));
+    failures.load_started_job("m", "j-b", ("/src/b".to_owned(), None));
+    registry
+        .load("j-b", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    assert!(registry.remove_by_id("j-b").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-b"));
+    assert_eq!(removed_warning_count(&warns), 1);
+    assert!(failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-a"), "a failed", |_| true)
+        .is_none());
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert_eq!(
+        removed_warning_count(&warns),
+        2,
+        "last failed completion making removal terminal must emit the removal warning once"
+    );
+
+    failures.load_started_job("m", "j-c", ("/src/c".to_owned(), None));
+    failures.load_started_job("m", "j-d", ("/src/d".to_owned(), None));
+    registry
+        .load("j-c", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    assert!(registry.remove_by_id("j-c").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-c"));
+    registry
+        .load("j-d", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("republish mock tokenizer");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-d"));
+    assert_eq!(failures.get("m"), None);
+    assert_eq!(removed_warning_count(&warns), 2);
+    assert!(registry.remove_by_id("j-d").is_some());
+
+    failures.load_started_job("m", "j-e", ("/src/e".to_owned(), None));
+    assert!(!failures.should_submit_ready_recovery(
+        "m",
+        PendingReadyRecovery {
+            worker_id,
+            worker: Arc::downgrade(&worker),
+            candidate: ("/src/r".to_owned(), None),
+        },
+    ));
+    let (handoff_id, _) = failures
+        .finish_failed_load(&registry, &workers, "m", Some("j-e"), "e failed", |_| true)
+        .expect("handoff reserved");
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert_eq!(removed_warning_count(&warns), 2);
+    failures.abort_handoff(&registry, &workers, "m", &handoff_id, "queue closed");
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert_eq!(
+        removed_warning_count(&warns),
+        3,
+        "aborted handoff making removal terminal must emit the removal warning once"
+    );
+}
+
+#[test]
+#[expect(
+    deprecated,
+    reason = "the paths of release 1.17 stay until a breaking release"
+)]
+fn deprecated_clear_and_load_ended_preserve_in_flight_removal_marker() {
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    let failures = TokenizerLoadFailures::new();
+    let workers = serving("m");
+
+    failures.load_started("m");
+    failures.load_started("m");
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert_eq!(removed_warning_count(&warns), 0);
+
+    assert!(!failures.clear("m"));
+    assert!(
+        failures.blocks_reconcile("m", "/src/any", None),
+        "clear while loads are in flight must not erase removed_during_flight"
+    );
+    assert!(!failures.load_ended("m"));
+    assert_eq!(removed_warning_count(&warns), 0);
+    assert!(failures.load_ended("m"));
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Removed),
+        "last load_ended must preserve Removed instead of dropping removal marker"
+    );
+    assert_eq!(removed_warning_count(&warns), 1);
+
+    assert!(failures.clear("m"));
+    assert_eq!(failures.get("m"), None);
+}
+
+#[tokio::test]
+async fn public_note_tokenizer_load_outcome_preserves_v1_17_result_signature() {
+    use crate::workflow::note_tokenizer_load_outcome as public_note_outcome;
+
+    let note: fn(
+        &TokenizerLoadFailures,
+        &TokenizerRegistry,
+        &WorkerRegistry,
+        &str,
+        &Result<String, String>,
+    ) = public_note_outcome;
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = serving("m");
+
+    failures.load_started("m");
+    note(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("untracked boom".to_owned()),
+    );
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("untracked boom".to_owned()))
+    );
+
+    note(
+        &failures,
+        &registry,
+        &workers,
+        "unserved",
+        &Err("ignored".to_owned()),
+    );
+    assert_eq!(failures.get("unserved"), None);
+
+    failures.load_started("m");
+    registry
+        .load("pub-1", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    note(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Ok("loaded".to_owned()),
+    );
+    assert_eq!(failures.get("m"), None);
+
+    failures.load_started("m");
+    note(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("duplicate".to_owned()),
+    );
+    assert_eq!(failures.get("m"), None);
+
+    assert!(registry.remove_by_id("pub-1").is_some());
+    failures.load_started("m");
+    registry
+        .load("pub-2", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    assert!(registry.remove_by_id("pub-2").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert_eq!(removed_warning_count(&warns), 0);
+    note(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Ok("delayed ok".to_owned()),
+    );
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert_eq!(removed_warning_count(&warns), 1);
+}
+
+#[test]
+fn deferred_untracked_failure_preserves_removal_overlap_and_unattached_fallback() {
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (worker_id, worker) = register_ready_grpc_worker(&workers, "grpc://defer:30000", "m");
+    let rec = PendingReadyRecovery {
+        worker_id,
+        worker: Arc::downgrade(&worker),
+        candidate: ("/src/defer".to_owned(), None),
+    };
+
+    let mut rx = failures.attach_deferred_recoveries();
+
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    note_tokenizer_load_outcome(&failures, &registry, &workers, "m", &Err("boom".to_owned()));
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.get("m"), None);
+    let deferred = rx.try_recv().expect("deferred recovery queued");
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert_eq!(removed_warning_count(&warns), 0);
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred, |_| true)
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert_eq!(removed_warning_count(&warns), 1);
+
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("overlap".to_owned()),
+    );
+    let deferred2 = rx.try_recv().expect("second deferred recovery queued");
+    failures.load_started_job("m", "j-concurrent", ("/src/other".to_owned(), None));
+    assert_eq!(failures.in_flight_count("m"), 2);
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred2, |_| true)
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 1);
+    let (handoff_id, cand) = failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-concurrent"),
+            "concurrent failed",
+            |_| true,
+        )
+        .expect("concurrent job failing must still hand off queued Ready recovery");
+    assert_eq!(cand, rec.candidate);
+    failures.abort_handoff(&registry, &workers, "m", &handoff_id, "cancelled");
+    assert_eq!(failures.in_flight_count("m"), 0);
+
+    drop(rx);
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("closed".to_owned()),
+    );
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("closed".to_owned()))
+    );
+}
+
+fn no_source_warning_count(warns: &LinesAtWarnOrAbove) -> usize {
+    warns
+        .lines()
+        .iter()
+        .filter(|(level, msg)| {
+            *level == Level::WARN
+                && msg.contains("No tokenizer source for a served model")
+                && msg.contains("503 tokenizer_load_failed")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn delayed_success_after_delete_cleanup_and_sourceless_replacement_promotes_no_source() {
+    use crate::routers::{error, grpc::utils::missing_tokenizer_response};
+
+    let warns = LinesAtWarnOrAbove::default();
+    let _sub = test_subscriber(warns.clone());
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (id_old, _) = register_ready_grpc_worker(&workers, "grpc://old:30000", "m");
+
+    failures.load_started_job("m", "j-1", ("/src/1".to_owned(), None));
+    registry
+        .load("j-1", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+
+    assert!(registry.remove_by_id("j-1").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    assert!(!registry.contains("m"));
+
+    workers.remove(&id_old);
+    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert_eq!(failures.in_flight_count("m"), 1);
+
+    let (id_rep, _) = register_ready_grpc_worker(&workers, "grpc://rep:30000", "m");
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    assert_eq!(failures.get("m"), None);
+
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-1"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::NoSource),
+        "delayed success without a tokenizer must promote the replacement's pending NoSource"
+    );
+    assert_eq!(no_source_warning_count(&warns), 1);
+    assert_eq!(removed_warning_count(&warns), 0);
+    assert!(!failures.blocks_auto_reload("m"));
+
+    let response = missing_tokenizer_response("test", "m", true, true, failures.get("m").as_ref());
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "tokenizer_load_failed"
+    );
+    assert!(response.headers().get(http::header::RETRY_AFTER).is_none());
+
+    failures.load_started_job("m", "j-a", ("/src/a".to_owned(), None));
+    failures.load_started_job("m", "j-b", ("/src/b".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-a"));
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.get("m"), None);
+    assert_eq!(no_source_warning_count(&warns), 1);
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-b"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
+    assert_eq!(no_source_warning_count(&warns), 2);
+
+    failures.load_started_job("m", "j-pub", ("/src/pub".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    registry
+        .load("j-pub", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-pub"));
+    assert_eq!(failures.get("m"), None);
+    assert_eq!(no_source_warning_count(&warns), 2);
+    assert!(registry.remove_by_id("j-pub").is_some());
+
+    failures.load_started_job("m", "j-old", ("/src/old".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.load_started_job("m", "j-new", ("/src/new".to_owned(), None));
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-old"));
+    assert_eq!(failures.get("m"), None);
+    registry
+        .load("j-new", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-new"));
+    assert_eq!(failures.get("m"), None);
+    assert_eq!(no_source_warning_count(&warns), 2);
+    assert!(registry.remove_by_id("j-new").is_some());
+
+    failures.load_started_job("m", "j-del", ("/src/del".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    note_tokenizer_removed(&failures, &workers, "m");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-del"));
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::Removed));
+    assert_eq!(removed_warning_count(&warns), 1);
+    assert_eq!(no_source_warning_count(&warns), 2);
+
+    workers.remove(&id_rep);
+    assert!(failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    let (id_d, _) = register_ready_grpc_worker(&workers, "grpc://d-only:30000", "d");
+    failures.load_started_job("d", "j-d1", ("/src/d1".to_owned(), None));
+    assert!(!failures.record("d", TokenizerLoadFailure::NoSource));
+    workers.remove(&id_d);
+    let alias_peer: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://d-alias:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("c").with_alias("d"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    workers.register(alias_peer).expect("register alias peer");
+    assert!(!workers.contains_canonical_model("d"));
+    failures.finish_successful_load(&registry, &workers, "d", Some("j-d1"));
+    assert_eq!(failures.get("d"), None);
+    assert_eq!(no_source_warning_count(&warns), 2);
+
+    let (id_d2, _) = register_ready_grpc_worker(&workers, "grpc://d-only2:30000", "d2");
+    failures.load_started_job("d2", "j-d2", ("/src/d2".to_owned(), None));
+    assert!(!failures.record("d2", TokenizerLoadFailure::NoSource));
+    assert!(failures.failed_models().iter().any(|name| name == "d2"));
+    workers.remove(&id_d2);
+    assert!(!failures.clear_if_idle("d2", || !workers.contains_canonical_model("d2")));
+    assert!(!failures.failed_models().iter().any(|name| name == "d2"));
+    let _http_rep = workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://d2-http:8000")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new("d2"))
+                .health_config(no_health_check())
+                .status(WorkerStatus::Ready)
+                .build(),
+        ))
+        .expect("register http worker");
+    failures.finish_successful_load(&registry, &workers, "d2", Some("j-d2"));
+    assert_eq!(failures.get("d2"), None);
+    assert_eq!(no_source_warning_count(&warns), 2);
+
+    let (_id_u, _) = register_ready_grpc_worker(&workers, "grpc://u-only:30000", "u");
+    failures.load_started("u");
+    assert!(!failures.record("u", TokenizerLoadFailure::NoSource));
+    note_tokenizer_load_outcome(&failures, &registry, &workers, "u", &Ok("ok".to_owned()));
+    assert_eq!(failures.get("u"), Some(TokenizerLoadFailure::NoSource));
+    assert_eq!(no_source_warning_count(&warns), 3);
+}
+
+fn warn_error_fields() -> (Arc<Mutex<Vec<String>>>, TestSubscriber) {
+    use tracing_subscriber::layer::{Context, Layer};
+
+    struct WarnErrors(Arc<Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for WarnErrors {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() != Level::WARN {
+                return;
+            }
+            struct ErrorField(Option<String>);
+            impl tracing::field::Visit for ErrorField {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "error" {
+                        self.0 = Some(value.to_owned());
+                    }
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "error" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+            let mut visitor = ErrorField(None);
+            event.record(&mut visitor);
+            if let Some(err) = visitor.0 {
+                self.0.lock().push(err);
+            }
+        }
+    }
+
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let sub = test_subscriber(WarnErrors(Arc::clone(&errors)));
+    (errors, sub)
+}
+
+#[test]
+fn deferred_recovery_reports_latest_failure_when_later_load_fails_before_dequeue() {
+    let (warn_errors, _sub) = warn_error_fields();
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (worker_id, worker) = register_ready_grpc_worker(&workers, "grpc://defer-err:30000", "m");
+    let rec = PendingReadyRecovery {
+        worker_id: worker_id.clone(),
+        worker: Arc::downgrade(&worker),
+        candidate: ("/src/defer-err".to_owned(), None),
+    };
+    let mut rx = failures.attach_deferred_recoveries();
+
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("load A error".to_owned()),
+    );
+    let deferred_a = rx.try_recv().expect("deferred recovery queued for A");
+    assert_eq!(failures.in_flight_count("m"), 1);
+
+    failures.load_started_job("m", "j-b", ("/src/b".to_owned(), None));
+    assert_eq!(failures.in_flight_count("m"), 2);
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-b"),
+            "load B error",
+            |_| true,
+        )
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.get("m"), None);
+
+    workers.transition_status(&worker_id, WorkerStatus::NotReady);
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_a, |_| false)
+        .is_none());
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("load B error".to_owned())),
+        "deferred fallback must record the latest failure B instead of older A"
+    );
+    assert_eq!(
+        warn_errors.lock().as_slice(),
+        ["load B error"],
+        "warning log must report latest error B, not stale error A"
+    );
+
+    workers.transition_status(&worker_id, WorkerStatus::Ready);
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("untracked first".to_owned()),
+    );
+    let deferred_u = rx.try_recv().expect("deferred recovery queued");
+    failures.load_started_job("m", "j-mid", ("/src/mid".to_owned(), None));
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-mid"),
+            "tracked middle",
+            |_| true,
+        )
+        .is_none());
+    failures.load_started("m");
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("untracked latest".to_owned()),
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(failures.in_flight_count("m"), 1);
+
+    workers.transition_status(&worker_id, WorkerStatus::NotReady);
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_u, |_| false)
+        .is_none());
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("untracked latest".to_owned()))
+    );
+    assert_eq!(
+        warn_errors.lock().as_slice(),
+        ["load B error", "untracked latest"]
+    );
+
+    workers.transition_status(&worker_id, WorkerStatus::Ready);
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec.clone()));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("older before handoff".to_owned()),
+    );
+    let deferred_r = rx.try_recv().expect("deferred recovery queued");
+    failures.load_started_job("m", "j-r", ("/src/r".to_owned(), None));
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-r"),
+            "newer before handoff",
+            |_| true,
+        )
+        .is_none());
+    let (handoff_id, cand) = failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_r, |_| true)
+        .expect("standing Ready worker must still receive handoff after B failed");
+    assert_eq!(cand, rec.candidate);
+    failures.abort_handoff(&registry, &workers, "m", &handoff_id, "submit failed");
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed("submit failed".to_owned()))
+    );
+
+    workers.transition_status(&worker_id, WorkerStatus::Ready);
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("stale before cleanup".to_owned()),
+    );
+    let deferred_c = rx.try_recv().expect("deferred recovery queued");
+    workers.remove(&worker_id);
+    assert!(failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    let (id_next, _) = register_ready_grpc_worker(&workers, "grpc://defer-next:30000", "m");
+    failures.load_started_job("m", "j-after-cleanup", ("/src/next".to_owned(), None));
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-after-cleanup"),
+            "fresh after cleanup",
+            |_| true,
+        )
+        .is_none());
+    workers.transition_status(&id_next, WorkerStatus::NotReady);
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_c, |_| false)
+        .is_none());
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed(
+            "fresh after cleanup".to_owned()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn overlapping_load_failure_between_no_source_and_delayed_success_stays_load_failed() {
+    use crate::routers::{error, grpc::utils::missing_tokenizer_response};
+
+    let (warn_errors, _sub) = warn_error_fields();
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let (id_old, _) = register_ready_grpc_worker(&workers, "grpc://ov-old:30000", "m");
+
+    failures.load_started_job("m", "j-1", ("/src/1".to_owned(), None));
+    registry
+        .load("j-1", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    assert!(registry.remove_by_id("j-1").is_some());
+    note_tokenizer_removed(&failures, &workers, "m");
+    workers.remove(&id_old);
+    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+
+    let (id_rep, _) = register_ready_grpc_worker(&workers, "grpc://ov-rep:30000", "m");
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.load_started("m");
+    assert_eq!(failures.in_flight_count("m"), 2);
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("untracked second load failed".to_owned()),
+    );
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.get("m"), None);
+
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-1"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed(
+            "untracked second load failed".to_owned()
+        )),
+        "delayed unpublished success must promote the overlapping load failure instead of clearing state"
+    );
+    assert_eq!(
+        warn_errors.lock().as_slice(),
+        ["untracked second load failed"]
+    );
+
+    let response = missing_tokenizer_response("test", "m", true, true, failures.get("m").as_ref());
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "tokenizer_load_failed"
+    );
+    assert!(response.headers().get(http::header::RETRY_AFTER).is_none());
+
+    failures.load_started_job("m", "j-2", ("/src/2".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.load_started_job("m", "j-3", ("/src/3".to_owned(), None));
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-3"),
+            "first overlapping failure",
+            |_| false,
+        )
+        .is_none());
+    failures.load_started_job("m", "j-4", ("/src/4".to_owned(), None));
+    assert!(failures
+        .finish_failed_load(
+            &registry,
+            &workers,
+            "m",
+            Some("j-4"),
+            "latest overlapping failure",
+            |_| false,
+        )
+        .is_none());
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-2"));
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed(
+            "latest overlapping failure".to_owned()
+        ))
+    );
+    assert_eq!(
+        warn_errors.lock().as_slice(),
+        ["untracked second load failed", "latest overlapping failure"]
+    );
+
+    failures.load_started_job("m", "j-5", ("/src/5".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.load_started_job("m", "j-6", ("/src/6".to_owned(), None));
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-5"));
+    assert_eq!(failures.get("m"), None);
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-6"));
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
+
+    failures.load_started_job("m", "j-7", ("/src/7".to_owned(), None));
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+    failures.load_started("m");
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("cleared by publication".to_owned()),
+    );
+    registry
+        .load("j-7", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("load mock tokenizer");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-7"));
+    assert_eq!(failures.get("m"), None);
+    assert!(registry.remove_by_id("j-7").is_some());
+
+    failures.load_started_job("m", "j-8", ("/src/8".to_owned(), None));
+    assert!(!failures.record(
+        "m",
+        TokenizerLoadFailure::Failed("queue rejected during flight".to_owned())
+    ));
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-8"));
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::Failed(
+            "queue rejected during flight".to_owned()
+        ))
+    );
+
+    failures.load_started_job("m", "j-9", ("/src/9".to_owned(), None));
+    failures.load_started("m");
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("stale before last worker cleanup".to_owned()),
+    );
+    assert!(failures.failed_models().iter().any(|name| name == "m"));
+    workers.remove(&id_rep);
+    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert!(!failures.failed_models().iter().any(|name| name == "m"));
+    let (_id_after, _) = register_ready_grpc_worker(&workers, "grpc://ov-after:30000", "m");
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-9"));
+    assert_eq!(failures.get("m"), None);
+}
+
+#[tokio::test]
+async fn last_worker_cleanup_invalidates_deferred_error_so_stale_dequeue_preserves_replacement_no_source(
+) {
+    let (warn_errors, _sub) = warn_error_fields();
+    let failures = TokenizerLoadFailures::new();
+    let registry = TokenizerRegistry::new();
+    let workers = WorkerRegistry::new();
+    let mut rx = failures.attach_deferred_recoveries();
+
+    let (w1, worker1) = register_ready_grpc_worker(&workers, "grpc://defer-old:30000", "m");
+    let rec1 = PendingReadyRecovery {
+        worker_id: w1.clone(),
+        worker: Arc::downgrade(&worker1),
+        candidate: ("/src/old".to_owned(), None),
+    };
+
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec1));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("stale A error".to_owned()),
+    );
+    let deferred_a = rx.try_recv().expect("deferred recovery for A");
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert!(failures.failed_models().iter().any(|name| name == "m"));
+
+    failures.load_started_job("m", "j-b", ("/src/b".to_owned(), None));
+    assert_eq!(failures.in_flight_count("m"), 2);
+    registry
+        .load("j-b", "m", "mock", || async {
+            factory::create_tokenizer_with_chat_template("mock", None).map_err(|e| e.to_string())
+        })
+        .await
+        .expect("concurrent load B publishes");
+
+    workers.remove(&w1);
+    assert!(registry.remove_by_id("j-b").is_some());
+    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert_eq!(
+        failures.in_flight_count("m"),
+        1,
+        "last-worker cleanup must release deferred A's reserved count while preserving actual load B"
+    );
+    assert_eq!(failures.active_candidate_count("m"), 1);
+
+    let (w2, worker2) = register_ready_grpc_worker(&workers, "grpc://defer-rep:30000", "m");
+    assert!(!failures.record("m", TokenizerLoadFailure::NoSource));
+
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_a, |_| false)
+        .is_none());
+    assert_eq!(
+        failures.in_flight_count("m"),
+        1,
+        "dequeuing invalidated deferred A must not touch actual load B's count"
+    );
+
+    failures.finish_successful_load(&registry, &workers, "m", Some("j-b"));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.get("m"),
+        Some(TokenizerLoadFailure::NoSource),
+        "replacement NoSource must survive invalidated deferred A and B's unpublished success"
+    );
+    assert!(
+        warn_errors.lock().is_empty(),
+        "obsolete deferred A error must not be logged"
+    );
+
+    let rec2 = PendingReadyRecovery {
+        worker_id: w2.clone(),
+        worker: Arc::downgrade(&worker2),
+        candidate: ("/src/rep".to_owned(), None),
+    };
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec2));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("stale restore-overlap error".to_owned()),
+    );
+    let deferred_r = rx.try_recv().expect("deferred recovery before restore");
+    failures.restore_started("m");
+    assert_eq!(failures.in_flight_count("m"), 1);
+    assert_eq!(failures.pending_restore_count("m"), 1);
+
+    workers.remove(&w2);
+    assert!(!failures.clear_if_idle("m", || !workers.contains_canonical_model("m")));
+    assert_eq!(failures.in_flight_count("m"), 0);
+    assert_eq!(
+        failures.pending_restore_count("m"),
+        1,
+        "cleanup must preserve active restore count while releasing deferred handoff count"
+    );
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_r, |_| false)
+        .is_none());
+    failures.finish_completion(
+        &registry,
+        &workers,
+        "m",
+        None,
+        CompletionKind::RestoreSuccess,
+    );
+    assert_eq!(failures.pending_restore_count("m"), 0);
+    assert_eq!(failures.get("m"), None);
+
+    let (w3, worker3) = register_ready_grpc_worker(&workers, "grpc://defer-solo:30000", "m");
+    let rec3 = PendingReadyRecovery {
+        worker_id: w3.clone(),
+        worker: Arc::downgrade(&worker3),
+        candidate: ("/src/solo".to_owned(), None),
+    };
+    failures.load_started("m");
+    assert!(!failures.should_submit_ready_recovery("m", rec3));
+    note_tokenizer_load_outcome(
+        &failures,
+        &registry,
+        &workers,
+        "m",
+        &Err("stale solo error".to_owned()),
+    );
+    let deferred_s = rx.try_recv().expect("solo deferred recovery");
+    workers.remove(&w3);
+    assert!(
+        failures.clear_if_idle("m", || !workers.contains_canonical_model("m")),
+        "cleanup with only a deferred handoff active must remove the idle entry"
+    );
+    assert_eq!(failures.in_flight_count("m"), 0);
+
+    let (_w4, _) = register_ready_grpc_worker(&workers, "grpc://defer-final:30000", "m");
+    assert!(failures.record("m", TokenizerLoadFailure::NoSource));
+    assert!(failures
+        .finish_deferred_failed_load(&registry, &workers, &deferred_s, |_| false)
+        .is_none());
+    assert_eq!(failures.get("m"), Some(TokenizerLoadFailure::NoSource));
+    assert!(warn_errors.lock().is_empty());
+}
+
+fn minimal_tekken_json(image: Option<serde_json::Value>) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    const PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    let vocab: Vec<serde_json::Value> = (0u8..=255)
+        .map(|byte| {
+            serde_json::json!({
+                "rank": byte,
+                "token_bytes": STANDARD.encode([byte]),
+                "token_str": std::str::from_utf8(&[byte]).ok(),
+            })
+        })
+        .collect();
+    let mut doc = serde_json::json!({
+        "config": {
+            "pattern": PATTERN,
+            "num_vocab_tokens": vocab.len(),
+            "default_vocab_size": 270,
+            "default_num_special_tokens": 14,
+            "version": "v15",
+        },
+        "model_settings_builder": {},
+        "vocab": vocab,
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>", "is_control": true},
+            {"rank": 1, "token_str": "<s>", "is_control": true},
+            {"rank": 2, "token_str": "</s>", "is_control": true},
+            {"rank": 10, "token_str": "[IMG]", "is_control": true},
+            {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": true},
+            {"rank": 13, "token_str": "[IMG_END]", "is_control": true},
+        ],
+    });
+    if let Some(image) = image {
+        doc["image"] = image;
+    }
+    doc.to_string()
+}
+
+#[test]
+fn try_load_multimodal_config_derives_mistral3_from_tekken_bundle() {
+    use llm_multimodal::{ModelMetadata, ModelRegistry};
+    use llm_tokenizer::mock::MockTokenizer;
+
+    let vision_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        vision_dir.path().join("tekken.json"),
+        r#"{
+            "special_tokens": [{"rank": 10, "token_str": "[IMG]", "is_control": true}],
+            "image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2}
+        }"#,
+    )
+    .unwrap();
+    let loaded = try_load_multimodal_config(vision_dir.path())
+        .expect("valid tekken bundle must succeed")
+        .expect("tekken bundle should preload");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["spatial_merge_size"], 2);
+    assert_eq!(loaded.config["image_token_index"], 10);
+    assert_eq!(
+        loaded.preprocessor_config.image_processor_type.as_deref(),
+        Some("MistralCommonImageProcessor")
+    );
+
+    let text_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        text_dir.path().join("tekken.json"),
+        r#"{"config": {"version": "v15"}, "vocab": []}"#,
+    )
+    .unwrap();
+    let text_cfg = try_load_multimodal_config(text_dir.path())
+        .expect("text-only tekken bundle must succeed")
+        .expect("text-only tekken bundle caches a no-spec config");
+    let mock = MockTokenizer::new();
+    let adapter = RegistryTokenizer(&mock);
+    assert!(
+        ModelRegistry::default()
+            .lookup(&ModelMetadata {
+                model_id: "mistralai/Mistral-Text-Only",
+                tokenizer: &adapter,
+                config: &text_cfg.config,
+            })
+            .is_none(),
+        "text-only tekken bundle config must match no multimodal spec"
+    );
+
+    let bad_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        bad_dir.path().join("tekken.json"),
+        r#"{"image": {"image_patch_size": 0, "max_image_size": 1540, "spatial_merge_size": 2}}"#,
+    )
+    .unwrap();
+    let err = try_load_multimodal_config(bad_dir.path())
+        .expect_err("malformed tekken image block must propagate error");
+    assert!(
+        err.contains("image_patch_size"),
+        "error should name the invalid image field: {err}"
+    );
+}
+
+/// `TiktokenTokenizer` ignores `image`/`multimodal`, so bundle load must propagate derivation
+/// errors for failover while caching a no-spec config for text-only bundles.
+#[tokio::test]
+async fn a_tekken_bundle_with_malformed_image_block_fails_bundle_load_for_worker_failover() {
+    use llm_multimodal::{ModelMetadata, ModelRegistry};
+
+    let valid_vision = bundle_of([(
+        "tekken.json",
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 14,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )]);
+    let (_, loaded_vision) = load_tokenizer_from_bundle(&valid_vision, None, false)
+        .expect("valid tekken vision bundle loads");
+    let cfg = loaded_vision.expect("vision tekken bundle preloads multimodal config");
+    assert_eq!(cfg.config["model_type"], "mistral3");
+    assert_eq!(cfg.config["vision_config"]["patch_size"], 14);
+
+    let text_only = bundle_of([("tekken.json", minimal_tekken_json(None))]);
+    let app_context = app_context(WorkerRegistry::new());
+    let installed_tok = install_bundle(
+        &app_context,
+        "tok-text-bundle",
+        "mistralai/Mistral-Text-Only",
+        text_only,
+        None,
+    )
+    .await
+    .expect("text-only tekken bundle installs");
+    let cached_text = app_context
+        .multimodal_config_registry
+        .get_or_load("tok-text-bundle", "/nonexistent/worker-local/path")
+        .await
+        .expect("text-only bundle entry must hit cache without resolving source");
+    let adapter = RegistryTokenizer(installed_tok.as_ref());
+    assert!(
+        ModelRegistry::default()
+            .lookup(&ModelMetadata {
+                model_id: "mistralai/Mistral-Text-Only",
+                tokenizer: &adapter,
+                config: &cached_text.config,
+            })
+            .is_none(),
+        "cached text-only tekken bundle config must match no multimodal spec"
+    );
+
+    let malformed_image = bundle_of([(
+        "tekken.json",
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 0,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )]);
+    let err = load_tokenizer_from_bundle(&malformed_image, None, false)
+        .err()
+        .expect("malformed tekken image block must fail bundle load");
+    assert!(
+        err.contains("image_patch_size"),
+        "bundle failure must surface the derivation error: {err}"
+    );
+
+    let mut oversized_doc: serde_json::Value =
+        serde_json::from_str(&minimal_tekken_json(None)).unwrap();
+    oversized_doc["config"]["version"] = serde_json::json!("v11");
+    oversized_doc
+        .as_object_mut()
+        .unwrap()
+        .remove("model_settings_builder");
+    oversized_doc["multimodal"] = serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 111,
+    });
+    let oversized_merge = bundle_of([("tekken.json", oversized_doc.to_string())]);
+    let err = load_tokenizer_from_bundle(&oversized_merge, None, false)
+        .err()
+        .expect("oversized merged patch in legacy multimodal block must fail bundle load");
+    assert!(
+        err.contains("max_image_size"),
+        "bundle failure must report merged-patch bound violation: {err}"
+    );
+}
+
+#[tokio::test]
+async fn a_tekken_snapshot_with_malformed_image_block_fails_registration_into_worker_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 0,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )
+    .unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let req = request("bad-tekken-image", dir.path());
+    let id = req.id.clone();
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(req, Arc::clone(&app_context)),
+    );
+    let err = LoadTokenizerStep
+        .execute(&mut context)
+        .await
+        .expect_err("malformed tekken image block must fail tokenizer registration");
+    let message = err.to_string();
+    assert!(
+        message.contains("image_patch_size") && message.contains("No ready or pending gRPC worker"),
+        "error should report derivation failure and attempted worker fallback: {message}"
+    );
+    assert!(
+        !app_context.tokenizer_registry.contains("bad-tekken-image"),
+        "tokenizer must not be published when tekken multimodal derivation fails"
+    );
+    assert!(
+        app_context.multimodal_config_registry.get(&id).is_none(),
+        "no multimodal config entry may be cached on failed registration"
+    );
+}
+
+#[tokio::test]
+async fn hub_tekken_tokenizer_registration_preloads_multimodal_config_from_pinned_snapshot() {
+    use std::io::{Read, Write};
+
+    const OLD_COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEW_COMMIT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const REPO: &str = "mistralai/tekken-pinned";
+
+    let stale_tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 16,
+        "max_image_size": 1024,
+        "spatial_merge_size": 1,
+    })));
+    let fresh_tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 2,
+    })));
+    let info_body =
+        format!(r#"{{"sha":"{NEW_COMMIT}","siblings":[{{"rfilename":"tekken.json"}}]}}"#);
+    let pinned_path = format!("/resolve/{NEW_COMMIT}/tekken.json ");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let fresh_bytes = fresh_tekken.into_bytes();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            if head.contains("/api/models/") {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    info_body.len(),
+                    info_body
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            } else if head.contains(&pinned_path) && head.contains("bytes=0-0\r\n") {
+                let answer = format!(
+                    "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {NEW_COMMIT}\r\netag: \"pinned-tekken\"\r\n\
+                     content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n{{",
+                    fresh_bytes.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            } else if head.contains(&pinned_path) {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    fresh_bytes.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.write_all(&fresh_bytes);
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let repo_root = home.path().join("hub/models--mistralai--tekken-pinned");
+    let old_snap = repo_root.join("snapshots").join(OLD_COMMIT);
+    std::fs::create_dir_all(&old_snap).unwrap();
+    std::fs::create_dir_all(repo_root.join("refs")).unwrap();
+    std::fs::write(old_snap.join("tekken.json"), stale_tekken).unwrap();
+    std::fs::write(repo_root.join("refs/main"), OLD_COMMIT).unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(
+        &app_context,
+        request("nemochonk-hub", std::path::Path::new(REPO)),
+    )
+    .await;
+
+    let cached = app_context
+        .multimodal_config_registry
+        .get(&entry.id)
+        .expect("tekken-only Hub registration must preload multimodal config from pinned snapshot");
+    assert_eq!(cached.config["model_type"], "mistral3");
+    assert_eq!(cached.config["vision_config"]["patch_size"], 14);
+    assert_eq!(cached.config["vision_config"]["image_size"], 1540);
+    assert_eq!(cached.config["spatial_merge_size"], 2);
+    assert_eq!(cached.config["image_token_index"], 10);
+}
+
+fn start_stub_hub_files(commit: &'static str, files: Vec<(&'static str, Vec<u8>)>) -> String {
+    use std::{
+        collections::HashMap,
+        io::{Read, Write},
+    };
+
+    let siblings: Vec<_> = files
+        .iter()
+        .map(|(name, _)| serde_json::json!({ "rfilename": name }))
+        .collect();
+    let listing = serde_json::json!({ "sha": commit, "siblings": siblings }).to_string();
+    let mut routes: HashMap<String, (&'static str, Vec<u8>)> = HashMap::new();
+    for (name, body) in files {
+        routes.insert(format!("/resolve/{commit}/{name}"), (name, body.clone()));
+        routes.insert(format!("/resolve/main/{name}"), (name, body));
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            if path.starts_with("/api/models/") {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{listing}",
+                    listing.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                continue;
+            }
+            let matched = routes
+                .iter()
+                .find(|(suffix, _)| path.ends_with(suffix.as_str()))
+                .map(|(_, entry)| entry);
+            let Some((name, body)) = matched else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+                continue;
+            };
+            if head
+                .to_ascii_lowercase()
+                .contains("\r\nrange: bytes=0-0\r\n")
+            {
+                let etag = name.replace('/', "-");
+                let answer = format!(
+                    "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {commit}\r\netag: \"{etag}\"\r\n\
+                     content-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.write_all(&body[..1]);
+            } else {
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        }
+    });
+    endpoint
+}
+
+#[tokio::test]
+async fn nested_hub_tekken_with_adjacent_config_registers_and_resolves_via_get_or_load() {
+    use std::path::Path;
+
+    const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const REPO: &str = "mistralai/nested-adjacent";
+
+    let tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 2,
+    })));
+    let nested_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":16,"image_size":1024}}"#;
+    let nested_pp = br#"{"size":{"longest_edge":1024},"patch_size":16}"#;
+    let endpoint = start_stub_hub_files(
+        COMMIT,
+        vec![
+            ("tokenizer/tekken.json", tekken.into_bytes()),
+            ("tokenizer/config.json", nested_config.to_vec()),
+            ("tokenizer/preprocessor_config.json", nested_pp.to_vec()),
+        ],
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(&app_context, request("nested-adjacent", Path::new(REPO))).await;
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .is_none(),
+        "nested config.json takes precedence; tekken defaults must not be preloaded"
+    );
+
+    let loaded = app_context
+        .multimodal_config_registry
+        .get_or_load(&entry.id, &entry.source)
+        .await
+        .expect("get_or_load must resolve the pinned nested tokenizer/ subdirectory");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["vision_config"]["patch_size"], 16);
+    assert_eq!(loaded.config["vision_config"]["image_size"], 1024);
+    assert_eq!(
+        loaded
+            .preprocessor_config
+            .patch_size
+            .as_ref()
+            .and_then(|p| p.height),
+        Some(16)
+    );
+    assert!(
+        loaded.preprocessor_config.image_processor_type.is_none(),
+        "adjacent config.json + preprocessor_config.json keep HF Pixtral precedence"
+    );
+    assert!(
+        !home
+            .path()
+            .join("hub/models--mistralai--nested-adjacent/refs/main")
+            .exists(),
+        "pinned subdir resolution must not write refs/main"
+    );
+}
+
+/// Nested `tokenizer/tekken.json` with root `config.json` pins the root config revision (ignoring
+/// stale `refs/main`) and preserves adjacent `tokenizer/generation_config.json` EOS ids.
+#[tokio::test]
+async fn nested_hub_tekken_with_root_config_falls_back_to_root_config_instead_of_tekken() {
+    use std::path::Path;
+
+    const STALE_COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PINNED_COMMIT: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const REPO: &str = "mistralai/nested-root-cfg";
+
+    let tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 12,
+        "max_image_size": 1008,
+        "spatial_merge_size": 2,
+    })));
+    let stale_root_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":16,"image_size":1024}}"#;
+    let pinned_root_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":14,"image_size":1540}}"#;
+    let pinned_root_pp = br#"{"size":{"longest_edge":1540},"patch_size":14}"#;
+    let adjacent_gen_cfg = br#"{"eos_token_id":[2,13]}"#;
+    let endpoint = start_stub_hub_files(
+        PINNED_COMMIT,
+        vec![
+            ("tokenizer/tekken.json", tekken.into_bytes()),
+            (
+                "tokenizer/generation_config.json",
+                adjacent_gen_cfg.to_vec(),
+            ),
+            ("config.json", pinned_root_config.to_vec()),
+            ("preprocessor_config.json", pinned_root_pp.to_vec()),
+        ],
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let repo_root = home.path().join("hub/models--mistralai--nested-root-cfg");
+    let stale_snap = repo_root.join("snapshots").join(STALE_COMMIT);
+    std::fs::create_dir_all(&stale_snap).unwrap();
+    std::fs::create_dir_all(repo_root.join("refs")).unwrap();
+    std::fs::write(stale_snap.join("config.json"), stale_root_config).unwrap();
+    std::fs::write(repo_root.join("refs/main"), STALE_COMMIT).unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(&app_context, request("nested-root-cfg", Path::new(REPO))).await;
+    assert!(
+        entry.tokenizer.eos_token_ids().contains(&13),
+        "adjacent tokenizer/generation_config.json EOS id must be loaded: {:?}",
+        entry.tokenizer.eos_token_ids()
+    );
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .is_none(),
+        "root config.json must suppress tekken derivation during registration"
+    );
+
+    let loaded = app_context
+        .multimodal_config_registry
+        .get_or_load(&entry.id, &entry.source)
+        .await
+        .expect("get_or_load must load root config.json from the pinned revision");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(
+        loaded.config["vision_config"]["patch_size"], 14,
+        "must use pinned revision's root config (14), not stale refs/main (16)"
+    );
+    assert_eq!(loaded.config["vision_config"]["image_size"], 1540);
+    assert_eq!(
+        loaded
+            .preprocessor_config
+            .patch_size
+            .as_ref()
+            .and_then(|p| p.height),
+        Some(14)
+    );
+    assert!(
+        loaded.preprocessor_config.image_processor_type.is_none(),
+        "root config.json keeps HF Pixtral precedence over nested tekken.json"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_root.join("refs/main")).unwrap(),
+        STALE_COMMIT,
+        "pinned root config resolution must not rewrite refs/main"
+    );
+}
+
+#[tokio::test]
+async fn explicit_tekken_file_derives_from_selected_file_ignoring_malformed_sibling() {
+    use crate::routers::grpc::multimodal::DeploymentFault;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        r#"{"image": {"image_patch_size": 0, "max_image_size": 1540}}"#,
+    )
+    .unwrap();
+    let selected = dir.path().join("tekken_240911.json");
+    std::fs::write(
+        &selected,
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 16,
+            "max_image_size": 1024,
+            "spatial_merge_size": 1,
+        }))),
+    )
+    .unwrap();
+
+    let app_context = app_context(WorkerRegistry::new());
+    let first = registered(&app_context, request("explicit-tekken-1", &selected)).await;
+    // Second registration covers the `TokenizerShares` hit path.
+    let second = registered(&app_context, request("explicit-tekken-2", &selected)).await;
+
+    for entry in [&first, &second] {
+        let cached = app_context
+            .multimodal_config_registry
+            .get(&entry.id)
+            .expect("explicit tekken file must preload from selected file");
+        assert_eq!(cached.config["model_type"], "mistral3");
+        assert_eq!(cached.config["vision_config"]["patch_size"], 16);
+        assert_eq!(cached.config["vision_config"]["image_size"], 1024);
+        assert_eq!(cached.config["spatial_merge_size"], 1);
+    }
+
+    let hf_src = test_support::tokenizer_dir();
+    let hf_file = dir.path().join("tokenizer.json");
+    std::fs::copy(hf_src.path().join("tokenizer.json"), &hf_file).unwrap();
+    let hf_entry = registered(&app_context, request("explicit-hf", &hf_file)).await;
+    assert!(
+        app_context
+            .multimodal_config_registry
+            .get(&hf_entry.id)
+            .is_none(),
+        "explicit tokenizer.json must not derive from sibling tekken.json"
+    );
+    let err = app_context
+        .multimodal_config_registry
+        .get_or_load(&hf_entry.id, &hf_entry.source)
+        .await
+        .expect_err(
+            "explicit tokenizer.json without config.json must not load sibling tekken.json",
+        );
+    assert!(
+        llm_multimodal::hub::LocalSourceWithoutConfig::is(&err),
+        "expected LocalSourceWithoutConfig (400), got: {err:#}"
+    );
+    assert!(
+        !DeploymentFault::is(&err),
+        "malformed unselected sibling tekken.json must not cause DeploymentFault (500): {err:#}"
+    );
+
+    let valid_sibling_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        valid_sibling_dir.path().join("tekken.json"),
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 14,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )
+    .unwrap();
+    let hf_valid_sibling = valid_sibling_dir.path().join("tokenizer.json");
+    std::fs::copy(hf_src.path().join("tokenizer.json"), &hf_valid_sibling).unwrap();
+    let hf_entry_2 = registered(
+        &app_context,
+        request("explicit-hf-valid-sibling", &hf_valid_sibling),
+    )
+    .await;
+    let err2 = app_context
+        .multimodal_config_registry
+        .get_or_load(&hf_entry_2.id, &hf_entry_2.source)
+        .await
+        .expect_err("explicit tokenizer.json must not derive from a valid sibling tekken.json");
+    assert!(
+        llm_multimodal::hub::LocalSourceWithoutConfig::is(&err2),
+        "expected LocalSourceWithoutConfig (400), got: {err2:#}"
+    );
+    assert!(!DeploymentFault::is(&err2));
+}
+
+#[tokio::test]
+async fn worker_bundle_failover_without_multimodal_config_does_not_reopen_rejected_tekken() {
+    use crate::routers::grpc::multimodal::DeploymentFault;
+
+    let rejected_dir = tempfile::tempdir().unwrap();
+    let mut bad_v15: serde_json::Value = serde_json::from_str(&minimal_tekken_json(None)).unwrap();
+    bad_v15["multimodal"] = serde_json::json!({
+        "image_patch_size": 16,
+        "max_image_size": 1024,
+        "spatial_merge_size": 1,
+    });
+    std::fs::write(rejected_dir.path().join("tekken.json"), bad_v15.to_string()).unwrap();
+
+    let local_err =
+        load_from_source_with_multimodal(rejected_dir.path().to_str().unwrap(), None, None)
+            .await
+            .err()
+            .expect("v15 tekken.json with deprecated multimodal key must fail local load");
+    assert!(
+        local_err.to_string().contains("multimodal"),
+        "expected derivation failure on legacy multimodal key, got: {local_err:#}"
+    );
+
+    let hf_src = test_support::tokenizer_dir();
+    let tokenizer_json = std::fs::read_to_string(hf_src.path().join("tokenizer.json")).unwrap();
+    let worker_bundle = bundle_of([("tokenizer.json", tokenizer_json)]);
+
+    let app_context = app_context(WorkerRegistry::new());
+    install_bundle(
+        &app_context,
+        "tok-failover",
+        "mistralai/rejected-tekken",
+        worker_bundle,
+        None,
+    )
+    .await
+    .expect("non-Tekken worker bundle installs cleanly");
+
+    let err = app_context
+        .multimodal_config_registry
+        .get_or_load("tok-failover", rejected_dir.path().to_str().unwrap())
+        .await
+        .expect_err("lazy load after non-Tekken bundle install must not reopen tekken.json");
+    assert!(
+        llm_multimodal::hub::LocalSourceWithoutConfig::is(&err),
+        "expected LocalSourceWithoutConfig (400), got: {err:#}"
+    );
+    assert!(
+        !DeploymentFault::is(&err),
+        "rejected local tekken.json must not surface as DeploymentFault (500): {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_succeeds() {
+    const NON_HEX_REV: &str = "release-1";
+
+    let tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 2,
+    })));
+    let cfg = br#"{"model_type":"mistral3","spatial_merge_size":2}"#;
+
+    let nested_endpoint = start_stub_hub_files(
+        NON_HEX_REV,
+        vec![
+            ("tokenizer/tekken.json", tekken.clone().into_bytes()),
+            ("tokenizer/config.json", cfg.to_vec()),
+        ],
+    );
+    let home = tempfile::tempdir().unwrap();
+    {
+        let _env = HubEnv::set(home.path(), &nested_endpoint).await;
+        let loaded = factory::create_tokenizer_async_with_chat_template_and_config_source(
+            "mistralai/nested-non-hex",
+            None,
+        )
+        .await
+        .expect("the factory loads a nested layout at any revision");
+        assert_eq!(
+            loaded.config_source,
+            factory::ModelConfigSource::PinnedHubConfig {
+                revision: NON_HEX_REV.to_string(),
+                subdir: "tokenizer".to_string(),
+            }
+        );
+        let err = load_from_source_with_multimodal("mistralai/nested-non-hex", None, None)
+            .await
+            .err()
+            .expect("nested config subdir with non-hex revision must fail registration");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tokenizer") && msg.contains(NON_HEX_REV),
+            "error should name selected subdir and non-hex revision: {msg}"
+        );
+    }
+
+    let flat_endpoint = start_stub_hub_files(
+        NON_HEX_REV,
+        vec![
+            ("tekken.json", tekken.into_bytes()),
+            ("config.json", cfg.to_vec()),
+        ],
+    );
+    {
+        let _env = HubEnv::set(home.path(), &flat_endpoint).await;
+        let loaded = factory::create_tokenizer_async_with_chat_template_and_config_source(
+            "mistralai/flat-non-hex",
+            None,
+        )
+        .await
+        .expect("flat root layout with non-hex revision keeps working");
+        assert_eq!(loaded.config_source, factory::ModelConfigSource::ConfigJson);
+    }
 }

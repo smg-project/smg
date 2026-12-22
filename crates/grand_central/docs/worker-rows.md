@@ -222,9 +222,17 @@ The controller probes its workers while it leads.
   One with another role, wire or models is the URL's next life.
   Where the engine reports what the row states, nothing is written.
 
+- At an address with no scheme, a worker that now answers on another wire is registered under that wire's scheme.
+  The same write removes its rows under the old scheme.
+
 - That registration reads its engine twice, the second time strictly.
   Where a call of the strict read fails or the two reads differ, no row is written.
   The row stands as it was, and the worker's next return into service asks again.
+
+- Where a timeout cancels that registration before it writes, the source's next pass asks again while that same instance still stands.
+
+- Where the source publishes another instance at the address, the pass leaves the return refresh unspent and submits the standing row's removal alongside the new registration.
+  A return registration that meets another discovered instance at the address is refused before its dial.
 
 - A row registered over the membership door is not read again: its maker states its facts.
   A leader that changes before that pass reads nothing, and the worker's next return into service asks again.

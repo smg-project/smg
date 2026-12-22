@@ -120,6 +120,9 @@ impl<'a> Tracker<'a> {
 
     pub(super) fn leave(&mut self, name: &str, known: &impl Fn(&str) -> Result<()>) -> Result<()> {
         known(name)?;
+        if self.gateways.is_empty() {
+            return Err(not_supported_yet("`leave` with no gateway"));
+        }
         ensure!(
             self.started.contains(name),
             "the worker `{name}` has not joined yet"
@@ -163,6 +166,9 @@ impl<'a> Tracker<'a> {
         }
         self.refuse_non_worker("`replace`", name)?;
         known(name)?;
+        if self.gateways.is_empty() {
+            return Err(not_supported_yet("`replace` with no gateway"));
+        }
         ensure!(
             self.started.contains(name),
             "the worker `{name}` has not joined yet"

@@ -37,7 +37,11 @@ from smg_grpc_servicer.rust_lifecycle import (
     configuration_exit,
     guarded_exit,
 )
-from smg_grpc_servicer.sglang.compat import get_disaggregation_types
+from smg_grpc_servicer.sglang.compat import (
+    get_disaggregation_types,
+    resolve_auto_parsers,
+    resolve_server_args,
+)
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
 from smg_grpc_servicer.sglang.model_artifacts import prepare_model_metadata
@@ -248,7 +252,10 @@ async def serve_grpc(
     # tokenizer role exactly as the upstream engine entry point does; the
     # scheduler subprocesses publish their own role when they start.
     # Re-publish is last-publish-wins upstream, so this is safe if the caller
-    # already published.
+    # already published, provided it resolved any ``auto`` parser first:
+    # SGLang refuses a declaration on a published record.
+    resolve_server_args(server_args)
+    resolve_auto_parsers(server_args)
     publish(server_args, role="tokenizer")
 
     # Tracing, as SGLang's own HTTP frontend initializes it in the process that
