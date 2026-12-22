@@ -439,7 +439,7 @@ The scheduler uses only those that count sends.
 
 - **The running window as a limit.**
   `limit: load.max_running` reserves headroom against each worker's maximum concurrent requests.
-  A positive reported window applies at any age.
+  A complete report's positive window applies at any age.
   Otherwise the worker's `max_num_seqs` or `max_running_requests` registration label applies.
 
 - **A worker that states no window is counted and not bound.**
@@ -451,7 +451,7 @@ The scheduler uses only those that count sends.
 
 - **A window that a controller is given as a field alone binds late.**
   A load limit asks the worker for its label, in a gateway and in a controller.
-  A worker that is registered at a controller with `max_running` and no such label states no window until its first report, and again while it holds none.
+  A worker that is registered at a controller with `max_running` and no such label states no window until its first complete report, and again while it holds none.
   Write the window as a label to bind the worker from its registration on.
 
 - **A label states one number for the whole worker.**
@@ -462,9 +462,11 @@ The scheduler uses only those that count sends.
   A label above 65,535 reads as 65,535.
   A label of zero, or one that is no number, states no window.
 
-- **A report of some ranks states their sum.**
-  A report that lists some of a worker's ranks alone states the windows and the running requests of those ranks.
-  The worker is held to them until a report lists every rank.
+- **A partial report keeps the last complete window.**
+  A partial, excluded-rank, or mixed-window report still states those ranks' running requests.
+  Its window stays the last complete window, else the registration label.
+  A complete all-zero report or restart clears it.
+  A report that lists a worker's old and new rank IDs together, while its ranks are renumbered, states a window for itself alone: later partial reports keep the window from before.
 
 - **Which workers.**
   A load limit counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.
