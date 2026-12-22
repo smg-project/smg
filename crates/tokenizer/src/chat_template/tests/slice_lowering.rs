@@ -158,7 +158,7 @@ fn generated_slice_templates_10k_match_unlowered() {
                 "{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}|{%- for m in v -%}{{ m }}{%- endfor -%}",
             ),
         }
-        match next() % 11 {
+        match next() % 14 {
             0 => {}
             1 => buf.push_str("|{{ v is sequence }}"),
             2 => buf.push_str("|{{ v is iterable }}"),
@@ -169,7 +169,10 @@ fn generated_slice_templates_10k_match_unlowered() {
             7 => buf.push_str("|{{ v[-1] }}"),
             8 => buf.push_str("|{{ v | tojson }}"),
             9 => buf.push_str("|{{ debug() }}"),
-            _ => buf.push_str("{%- set dbg = debug -%}|{{ dbg() }}"),
+            10 => buf.push_str("{%- set dbg = debug -%}|{{ dbg() }}"),
+            11 => buf.push_str("|{{ '__smg_cat' is filter }}"),
+            12 => buf.push_str("|{{ 'hi' | __smg_cat }}"),
+            _ => buf.push_str("|{{ ['x'] | map('__smg_cat') | join }}"),
         }
         assert_parses(&format!("slice_gen#{i}"), &buf);
         if matches!(materialize_indexed_slices(&buf), Cow::Owned(_)) {
@@ -298,6 +301,135 @@ fn parse_errors_and_think_block_probes_match_unlowered() {
         src_proc.contains("__smg_cat") && src_proc.contains("(messages[1:] | list)"),
         "build_environment must apply both emit_split and slice lowering: {src_proc}"
     );
+
+    // emit_split changes byte offsets (-8 B) before messages[1:]; slice lowering must re-parse emit_src.
+    let emit_before_slice = "{{ '<<' ~ 'a' ~ 'b' ~ messages[0]['role'] ~ '>>' }}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
+    assert_parses("emit_before_slice", emit_before_slice);
+    let ebs_state = ChatTemplateState::new(Some(emit_before_slice.to_owned())).unwrap();
+    let ebs_src = ebs_state
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .source()
+        .to_owned();
+    assert!(
+        ebs_src.contains("__smg_cat") && ebs_src.contains("(messages[1:] | list)"),
+        "emit_before_slice must keep both emit_split and slice lowering: {ebs_src}"
+    );
+    let ebs_got = ebs_state
+        .apply(&msgs, ChatTemplateParams::default())
+        .unwrap();
+    let ebs_want = with_slice_lowering_disabled(|| {
+        ChatTemplateState::new(Some(emit_before_slice.to_owned())).unwrap()
+    })
+    .apply(&msgs, ChatTemplateParams::default())
+    .unwrap();
+    assert_eq!(ebs_got, "<<absystem>>userassistant");
+    assert_eq!(ebs_got, ebs_want);
+}
+
+#[test]
+fn slice_lowering_only_never_registers_emit_split_filter() {
+    let msgs = vec![
+        json!({"role": "system", "content": "sys"}),
+        json!({"role": "user", "content": "u1"}),
+        json!({"role": "assistant", "content": "a1"}),
+    ];
+    let prefix = "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}";
+    let cases = [
+        (
+            "is_filter",
+            format!("{prefix}|{{{{ '__smg_cat' is filter }}}}"),
+            Some("userassistant|False"),
+        ),
+        (
+            "direct_filter",
+            format!("{prefix}|{{{{ 'hi' | __smg_cat }}}}"),
+            None,
+        ),
+        (
+            "map_filter",
+            format!("{prefix}|{{{{ ['x'] | map('__smg_cat') | join }}}}"),
+            None,
+        ),
+    ];
+
+    for (label, tmpl, expect_ok) in cases {
+        assert_parses(label, &tmpl);
+        let unlowered =
+            with_slice_lowering_disabled(|| ChatTemplateState::new(Some(tmpl.clone())).unwrap())
+                .apply(&msgs, ChatTemplateParams::default())
+                .map_err(|e| e.to_string());
+
+        let state_new = ChatTemplateState::new(Some(tmpl.clone())).unwrap();
+        let src_new = state_new
+            .env
+            .as_ref()
+            .unwrap()
+            .get_template("chat")
+            .unwrap()
+            .source()
+            .to_owned();
+        assert!(
+            src_new.contains("(messages[1:] | list)"),
+            "{label}: slice lowering must fire on ChatTemplateState::new: {src_new}"
+        );
+        let got_new = state_new
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
+        assert_eq!(
+            got_new, unlowered,
+            "{label}: ChatTemplateState::new mismatch"
+        );
+        if let Some(expected) = expect_ok {
+            assert_eq!(
+                got_new.as_deref(),
+                Ok(expected),
+                "{label}: literal mismatch"
+            );
+        } else {
+            assert!(got_new.is_err(), "{label}: must error as unlowered");
+        }
+
+        let mut state_set = ChatTemplateState::new(None).unwrap();
+        state_set.set(tmpl.clone()).unwrap();
+        let got_set = state_set
+            .apply(&msgs, ChatTemplateParams::default())
+            .map_err(|e| e.to_string());
+        assert_eq!(
+            got_set, unlowered,
+            "{label}: ChatTemplateState::set mismatch"
+        );
+
+        let env = build_environment(tmpl.clone()).unwrap();
+        assert!(
+            env.get_template("chat")
+                .unwrap()
+                .source()
+                .contains("(messages[1:] | list)"),
+            "{label}: slice lowering must fire on build_environment"
+        );
+        let ctx_msgs: Vec<Value> = msgs.iter().map(json_to_value).collect();
+        let got_env = env
+            .get_template("chat")
+            .unwrap()
+            .render(minijinja::context!(messages => ctx_msgs))
+            .map_err(|e| e.to_string());
+        assert_eq!(
+            got_env.is_ok(),
+            expect_ok.is_some(),
+            "{label}: build_environment"
+        );
+        if let Some(expected) = expect_ok {
+            assert_eq!(
+                got_env.as_deref(),
+                Ok(expected),
+                "{label}: build_environment text"
+            );
+        }
+    }
 }
 
 #[test]
@@ -429,6 +561,8 @@ fn ast_kinds_and_binding_targets_fail_closed() {
         ("stmt_if_cond_reads_v", format!("{prefix}{{%- if v is sequence -%}}Y{{%- else -%}}N{{%- endif -%}}"), false),
         ("stmt_macro_default_reads_v", format!("{prefix}{{%- macro m(x=v) -%}}{{{{ x is sequence }}}}{{%- endmacro -%}}|{{{{ m() }}}}"), false),
         ("stmt_macro_named_messages", "{%- macro messages() -%}x{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i] }}{%- endfor -%}".to_owned(), false),
+        ("stmt_macro_param_messages_shadows_toplevel_slice", "{%- macro f(messages) -%}{%- set s = messages[1:] -%}{%- for i in range(s | length) -%}{{ s[i] }}{%- endfor -%}{%- endmacro -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}|{{ f('xyz') }}".to_owned(), false),
+        ("stmt_slice_bound_in_loop_body", "{%- for _ in [0] -%}{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- endfor -%}".to_owned(), false),
         ("bind_target_getattr", format!("{prefix}{{%- set v.x = 1 -%}}"), false),
         ("stmt_continue_break_valid", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{%- if i == 0 -%}{%- continue -%}{%- endif -%}{{ v[i]['role'] }}{%- break -%}{%- endfor -%}".to_owned(), true),
         // --- Every Expr and CallArg kind reading target ---
@@ -467,5 +601,5 @@ fn ast_kinds_and_binding_targets_fail_closed() {
             untouched += 1;
         }
     }
-    assert_eq!((rewritten, untouched), (1, 36));
+    assert_eq!((rewritten, untouched), (1, 38));
 }
