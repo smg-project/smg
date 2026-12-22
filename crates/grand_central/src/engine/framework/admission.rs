@@ -42,7 +42,7 @@ use crate::{
     },
     load::{
         load_report::{report_samples, ReportSample},
-        signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
+        signals::{ReportSignals, SignalCell, SignalCells, SignalColumn, SignalTerm},
     },
     stages::cost_terms::Coefficients,
     tracking::{
@@ -365,27 +365,25 @@ impl LoadLimitRule {
         self.loads || !self.signals.is_empty() || by_signal
     }
 
-    fn reads_aged_signal(&self) -> bool {
-        self.signals
-            .iter()
-            .any(|(signal, _)| signal.max_age_micros().is_some())
-            || matches!(
-                &self.capacity,
-                Some(OwnLimit::Signal(signal)) if signal.max_age_micros().is_some()
-            )
-    }
-
-    fn aged_signal_expired(&self, cells: &[SignalCell], now_micros: u64) -> bool {
-        let facts = RequestFacts {
-            now_micros,
-            ..RequestFacts::default()
+    fn valid_through(&self, cells: &[SignalCell]) -> u64 {
+        let signals = ReportSignals::new(cells);
+        let end = |signal: &SignalColumn| {
+            let max_age = signal.max_age_micros()?;
+            let cell = signal.told(signals)?;
+            Some(cell.sampled_at_micros.saturating_add(max_age))
         };
-        let expired = |signal: &SignalColumn| {
-            signal.max_age_micros().is_some()
-                && signal.among(cells, signal.oldest(&facts)).is_none()
-        };
-        self.signals.iter().any(|(signal, _)| expired(signal))
-            || matches!(&self.capacity, Some(OwnLimit::Signal(signal)) if expired(signal))
+        let mut through = u64::MAX;
+        for (signal, _) in &*self.signals {
+            if let Some(at) = end(signal) {
+                through = through.min(at);
+            }
+        }
+        if let Some(OwnLimit::Signal(signal)) = &self.capacity {
+            if let Some(at) = end(signal) {
+                through = through.min(at);
+            }
+        }
+        through
     }
 
     /// Restates and sends must use the same marks.
@@ -1630,6 +1628,7 @@ struct Member {
     pool: usize,
     since: Arc<Since>,
     parts: Vec<Option<(f64, f64, f64)>>,
+    valid_through: Vec<u64>,
     last_in_flight: i64,
     warned: u8,
     unobservable: bool,
@@ -1766,9 +1765,9 @@ fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<
     )
 }
 
-fn park_due(held: &mut Held, now_micros: u64, columns: &[SignalColumn]) -> u64 {
+fn park_due(held: &mut Held, now_micros: u64) -> u64 {
     if held.valid_through == 0 || now_micros > held.valid_through {
-        held.expire_due(now_micros, columns);
+        held.expire_due(now_micros);
     }
     held.valid_through
 }
@@ -1807,8 +1806,6 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
-    /// Set when `cells` changed without a succeeding `restate`, so applied timestamps are unknown.
-    cells_unapplied: bool,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
     of: Vec<Member>,
@@ -1829,7 +1826,6 @@ impl Held {
             samples: Vec::new(),
             cells: SignalCells::default(),
             valid_through: u64::MAX,
-            cells_unapplied: false,
             usage_panic_state: AtomicU8::new(0),
             of: Vec::new(),
         }
@@ -1839,7 +1835,6 @@ impl Held {
         self.report = None;
         self.samples.clear();
         self.cells = SignalCells::default();
-        self.cells_unapplied = true;
     }
 
     fn read(
@@ -1893,7 +1888,6 @@ impl Held {
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
-            self.cells_unapplied = true;
         }
         Some(true)
     }
@@ -1916,7 +1910,7 @@ impl Held {
         })();
         let Some((until, woke)) = step else {
             retry.insert(key);
-            return (park_due(self, now, columns), false, false);
+            return (park_due(self, now), false, false);
         };
         if was_pending && read_ok {
             cleared.push(key);
@@ -2001,7 +1995,11 @@ impl Held {
             let mut prev_parts = [None; put_out::RULES];
             let mut to_warn = 0_u8;
             let rules = load_limits.readings(load);
-            for (at, ((rule, stated), part)) in rules.zip(&mut member.parts).enumerate() {
+            for (at, (((rule, stated), part), valid_through)) in rules
+                .zip(&mut member.parts)
+                .zip(&mut member.valid_through)
+                .enumerate()
+            {
                 if rule.pool != pool {
                     continue;
                 }
@@ -2017,6 +2015,7 @@ impl Held {
                     stated,
                 );
                 let Some((used, cap, sends)) = *part else {
+                    *valid_through = u64::MAX;
                     stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
@@ -2026,6 +2025,7 @@ impl Held {
                     }
                     continue;
                 };
+                *valid_through = rule.valid_through(cells);
                 if ready && rule.unbound(cap) && member.warned & (1 << at) == 0 {
                     to_warn |= 1 << at;
                 }
@@ -2163,8 +2163,15 @@ impl Held {
                 }
             }
         }
-        self.cells_unapplied = false;
         Some(reopened_for_waiters)
+    }
+
+    fn applied_valid_through(&self) -> u64 {
+        self.of
+            .iter()
+            .flat_map(|member| member.valid_through.iter().copied())
+            .min()
+            .unwrap_or(u64::MAX)
     }
 
     #[cold]
@@ -2179,38 +2186,35 @@ impl Held {
     }
 
     #[cold]
-    fn expire_due(&mut self, now_micros: u64, columns: &[SignalColumn]) {
-        let cells = self.cells.row(0).unwrap_or_default();
-        let unapplied = self.cells_unapplied;
-        let is_expired = |rule: &LoadLimitRule| {
-            if unapplied {
-                rule.reads_aged_signal()
-            } else {
-                rule.aged_signal_expired(cells, now_micros)
-            }
-        };
+    fn expire_due(&mut self, now_micros: u64) {
+        let unreported = self.report.is_none();
         for member in &mut self.of {
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
             let load = &since.load;
             let mut any_expired = false;
-            let mut uncount_bits = 0_u64;
-            for (at, (rule, _)) in load_limits.limits().enumerate() {
-                if rule.pool != pool || !is_expired(rule) {
+            let mut bits = 0_u64;
+            for (at, ((rule, _), &through)) in
+                load_limits.limits().zip(&member.valid_through).enumerate()
+            {
+                if rule.pool != pool || now_micros <= through {
                     continue;
                 }
                 any_expired = true;
                 if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
-                    uncount_bits |= uncounted_bit(at);
+                    bits |= uncounted_bit(at);
+                }
+                if rule.reads_report() && unreported {
+                    bits |= UNREPORTED;
                 }
             }
             if !any_expired {
                 continue;
             }
             let turn = worker::Turn::begin(&load.restating);
-            if uncount_bits != 0 {
-                let was = load.over.fetch_or(uncount_bits, SeqCst);
-                let is = was | uncount_bits;
+            if bits != 0 {
+                let was = load.over.fetch_or(bits, SeqCst);
+                let is = was | bits;
                 if was != is {
                     load_limits.moved(pool, was, is);
                     if load_limits.enforced_queue_pools() & (1 << pool) != 0 {
@@ -2218,8 +2222,12 @@ impl Held {
                     }
                 }
             }
-            for ((rule, stated), part) in load_limits.readings(load).zip(&mut member.parts) {
-                if rule.pool != pool || !is_expired(rule) {
+            for (((rule, stated), part), &through) in load_limits
+                .readings(load)
+                .zip(&mut member.parts)
+                .zip(&member.valid_through)
+            {
+                if rule.pool != pool || now_micros <= through {
                     continue;
                 }
                 *part = None;
@@ -2227,15 +2235,22 @@ impl Held {
             }
             if let Some(lock) = load.room_lock.as_deref() {
                 let _guard = lock.lock();
-                for (rule, stated) in load_limits.readings(load) {
+                for ((rule, stated), &through) in
+                    load_limits.readings(load).zip(&member.valid_through)
+                {
                     if let (true, Some(dst)) = (
-                        rule.pool == pool && is_expired(rule),
+                        rule.pool == pool && now_micros > through,
                         stated.room.as_deref(),
                     ) {
                         for slot in dst {
                             slot.store(f64::INFINITY.to_bits(), Release);
                         }
                     }
+                }
+            }
+            for (rule, through) in load_limits.rules.iter().zip(&mut member.valid_through) {
+                if rule.pool == pool && now_micros > *through {
+                    *through = u64::MAX;
                 }
             }
             drop(turn);
@@ -2250,11 +2265,7 @@ impl Held {
                 sizing.refresh_slot(since.sizing_slot, load);
             }
         }
-        self.valid_through = if unapplied {
-            u64::MAX
-        } else {
-            self.next_valid_through(now_micros.max(1), columns)
-        };
+        self.valid_through = self.applied_valid_through();
     }
 
     fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
@@ -2345,6 +2356,7 @@ impl Held {
                 pool,
                 since,
                 parts: load_limits.no_parts(),
+                valid_through: vec![u64::MAX; load_limits.rules.len()],
                 last_in_flight: 0,
                 warned: 0,
                 unobservable,
@@ -3661,7 +3673,7 @@ impl Admitted {
                 let Some((until, woke)) =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
                 else {
-                    let until = park_due(held, now_micros, &self.columns);
+                    let until = park_due(held, now_micros);
                     if until != u64::MAX {
                         expiries.insert((until, key));
                     }
@@ -3737,6 +3749,7 @@ impl Admitted {
         } = &mut *kept;
         let mut reopened_for_waiters = false;
         let mut expiry_moved = false;
+        let mut earliest = u64::MAX;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
@@ -3746,24 +3759,35 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
-                        Some(reopened) => reopened_for_waiters |= reopened,
-                        None => {
-                            let old = held.valid_through;
-                            let until = park_due(held, now_micros, &self.columns);
-                            if until != old {
-                                update_expiry(expiries, key, old, until);
-                                expiry_moved = true;
+                    let old = held.valid_through;
+                    let until =
+                        match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
+                            Some(reopened) => {
+                                reopened_for_waiters |= reopened;
+                                held.valid_through =
+                                    held.next_valid_through(now_micros, &self.columns);
+                                held.valid_through
                             }
-                            retry.insert(key);
-                        }
+                            None => {
+                                retry.insert(key);
+                                park_due(held, now_micros)
+                            }
+                        };
+                    if until != old {
+                        update_expiry(expiries, key, old, until);
+                        earliest = earliest.min(until);
+                        expiry_moved = true;
                     }
                 }
             }
         }
         if expiry_moved {
-            self.valid_through
-                .store(next_live_expiry(workers, expiries), Release);
+            let cur = self.valid_through.load(Relaxed);
+            let peek = expiries.first().map_or(u64::MAX, |&(at, _)| at);
+            let next = cur.min(earliest).max(peek);
+            if next != cur {
+                self.valid_through.store(next, Release);
+            }
         }
         self.latched(known);
         let faults = defer.sink().faults;

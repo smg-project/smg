@@ -3197,3 +3197,463 @@ fn expired_signal_panic_in_metadata_restated_of_and_sized_queue_closes_capacity(
     );
     assert_restating_even(&adm_c, &lim_c, 0, &ids_c);
 }
+
+#[test]
+fn targeted_restate_recovery_after_parked_expiry_rearms_deadline_and_index() {
+    let held = SignalColumn::new("held", "tokens", 0, Some(100));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&held));
+    let rule = LoadLimitRule {
+        signals: Box::from([(held, 1.0)]),
+        ..queued_and_sent(5.0)
+    };
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&mask));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let open0 = queued_snapshot(&[(0, 0)], t0);
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&open0), &clock, t0);
+    assert!(limits.open());
+
+    let t90 = t0 + Duration::from_millis(90);
+    let fresh90 = queued_snapshot(&[(0, 0)], t90);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&fresh90, &clock, t90), 1);
+    assert!(limits.open());
+
+    let target = Target {
+        id: ids[0],
+        dp_rank: 0,
+        ..Target::default()
+    };
+    let t101 = t0 + Duration::from_millis(101);
+    assert_eq!(admitted.restated_of(&target, &clock, t101), (false, 1));
+    assert!(!limits.open());
+    assert!(!limits.book(Part::default(), FIRST));
+
+    mask.store(0, SeqCst);
+    let t110 = t0 + Duration::from_millis(110);
+    assert_eq!(admitted.restated_of(&target, &clock, t110), (false, 0));
+    assert!(limits.open());
+    let mut uses = Vec::new();
+    admitted.uses(|u| uses.push((u.used, u.workers)));
+    assert_eq!(uses, [(0.0, 1)]);
+
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_millis(180)),
+        (false, 0)
+    );
+    assert!(limits.open());
+
+    let t191 = t0 + Duration::from_millis(191);
+    assert_eq!(admitted.refresh(&clock, t191), (false, 0));
+    assert!(
+        !limits.open(),
+        "reopened sample from targeted restate must expire after its max_age"
+    );
+    assert!(!limits.book(Part::default(), FIRST));
+    let mut expired_uses = Vec::new();
+    admitted.uses(|u| expired_uses.push((u.used, u.workers)));
+    assert_eq!(expired_uses, [(0.0, 0)]);
+}
+
+#[test]
+fn failed_publication_before_fast_expiry_keeps_fresh_slow_rule_counted_until_own_deadline() {
+    let fast = SignalColumn::new("fast", "tokens", 0, Some(2_000));
+    let slow = SignalColumn::new("slow", "tokens", 1, Some(60_000));
+    let cols = [fast.clone(), slow.clone()];
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(&cols);
+
+    let rule_fast = LoadLimitRule {
+        signals: Box::from([(fast, 1.0)]),
+        ..queued_and_sent(50.0)
+    };
+    let rule_slow = LoadLimitRule {
+        signals: Box::from([(slow, 1.0)]),
+        ..queued_and_sent(50.0)
+    };
+    admitted.admit("fast_adm", (i32::MIN, -1), vec![rule_fast], COUNT_ONLY, [0]);
+    admitted.admit("slow_adm", (i32::MIN, -1), vec![rule_slow], COUNT_ONLY, [1]);
+    let fast_lim = admitted.load_limits(0, MODEL).expect("fast_adm");
+    let slow_lim = admitted.load_limits(1, MODEL).expect("slow_adm");
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&mask));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let snap_at = |fast_v: f64, slow_v: f64, at: Instant| {
+        let mut report = one_rank_load_reqs_only(1, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.loads[0].values = vec![
+            NamedValue {
+                name: "fast".into(),
+                unit: "tokens".into(),
+                value: fast_v,
+                age_ms: None,
+            },
+            NamedValue {
+                name: "slow".into(),
+                unit: "tokens".into(),
+                value: slow_v,
+                age_ms: None,
+            },
+        ];
+        LoadSnapshot::from_loads_for_test(vec![(url_of(0), report)])
+    };
+    let initial = snap_at(10.0, 2.0, t0);
+    admitted.staffed(
+        &fast_lim,
+        0,
+        (&list, &ids, None),
+        Some(&initial),
+        &clock,
+        t0,
+    );
+    admitted.staffed(
+        &slow_lim,
+        0,
+        (&list, &ids, None),
+        Some(&initial),
+        &clock,
+        t0,
+    );
+    assert!(fast_lim.open());
+    assert!(slow_lim.open());
+
+    let uses_of = |a: &Admitted| {
+        let mut out = Vec::new();
+        a.uses(|u| out.push((u.used, u.workers)));
+        out
+    };
+    assert_eq!(uses_of(&admitted), [(11.0, 1), (3.0, 1)]);
+
+    let t1 = t0 + Duration::from_secs(1);
+    let fresh = snap_at(4.0, 5.0, t1);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&fresh, &clock, t1), 1);
+
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(3)),
+        (false, 1)
+    );
+    assert!(!fast_lim.open());
+    assert!(!fast_lim.book(Part::default(), FIRST));
+    assert!(
+        slow_lim.open(),
+        "60s admission must stay open when 2s signal expires after a failed publication"
+    );
+    assert_eq!(
+        uses_of(&admitted),
+        [(0.0, 0), (3.0, 1)],
+        "only the due 2s rule expires while the 60s rule keeps its applied value"
+    );
+
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(30)),
+        (false, 0)
+    );
+    assert!(slow_lim.open());
+    assert_eq!(uses_of(&admitted), [(0.0, 0), (3.0, 1)]);
+
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(61)),
+        (false, 1)
+    );
+    assert!(
+        !slow_lim.open(),
+        "60s admission must expire once its own applied deadline passes"
+    );
+    assert!(!slow_lim.book(Part::default(), FIRST));
+    assert_eq!(uses_of(&admitted), [(0.0, 0), (0.0, 0)]);
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_secs(62)),
+        (false, 0)
+    );
+}
+
+#[test]
+fn guard_drop_recovery_from_uncounted_expiry_signals_waiter_wake_on_unsized_pool() {
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_and_sent(&mut admitted, 5.0);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&mask));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let open0 = queued_snapshot(&[(0, 0)], t0);
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&open0), &clock, t0);
+    assert!(limits.open());
+
+    let t_exp = t0 + MAX_AGE + Duration::from_secs(1);
+    let fresh_open = queued_snapshot(&[(0, 0)], t_exp);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&fresh_open, &clock, t_exp), 1);
+    assert!(!limits.open());
+
+    limits.waits(true);
+    mask.store(0, SeqCst);
+    let target = Target {
+        id: ids[0],
+        dp_rank: 0,
+        ..Target::default()
+    };
+    assert_eq!(
+        admitted.restated_of(&target, &clock, t_exp + Duration::from_millis(10)),
+        (true, 0),
+        "clearing an uncounted bit on an unsized pool with WAITS set must signal a wake"
+    );
+    assert!(limits.book(Part::default(), FIRST));
+    limits.unbook(FIRST);
+
+    let t_exp2 = t_exp + MAX_AGE + Duration::from_secs(1);
+    let fresh_over = queued_snapshot(&[(0, 10)], t_exp2);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&fresh_over, &clock, t_exp2), 1);
+    mask.store(0, SeqCst);
+    assert_eq!(
+        admitted.restated_of(&target, &clock, t_exp2 + Duration::from_millis(10)),
+        (false, 0),
+        "recovering to an overloaded worker must not signal a spurious wake"
+    );
+    assert!(!limits.open());
+}
+
+#[tokio::test]
+async fn withdrawn_worker_panicking_at_expiry_sets_unreported_and_stays_out_of_queue_capacity() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let built = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL))
+        .dp_config(1, 2)
+        .build();
+    let worker = panicking_reads(Arc::new(built), Arc::clone(&mask));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut initial_report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    initial_report.sampled_at = Some(t0);
+    initial_report.loads[0].dp_rank = 1;
+    initial_report.loads[0].values = vec![NamedValue {
+        name: "held".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    }];
+    let p0 = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker.url().to_owned(), initial_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_and_sent(&mut admitted, 5.0);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    assert_eq!(admitted.reported(&p0, &clock, t0), 0);
+    assert!(limits.open());
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 1)),
+        Some(false)
+    );
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if snap.report_for(&worker).is_none() && snap.update_for(&worker).is_some() {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+
+    let t_exp = t0 + MAX_AGE + Duration::from_secs(1);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&withdrawn, &clock, t_exp), 1);
+
+    assert!(!limits.open());
+    assert!(!limits.book(Part::default(), FIRST));
+    let mut uses = Vec::new();
+    admitted.uses(|u| uses.push((u.used, u.workers)));
+    assert_eq!(uses, [(0.0, 0)]);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 1)),
+        Some(false),
+        "withdrawn worker panicking at expiry must set UNREPORTED so standing does not veto it"
+    );
+
+    mask.store(0, SeqCst);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 1)),
+        Some(false)
+    );
+    assert_eq!(admitted.swept(&clock, t_exp + Duration::from_secs(1)).1, 0);
+    assert!(!limits.open());
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 1)),
+        Some(false)
+    );
+
+    monitor.stop().await;
+    server.abort_all();
+}
+
+#[test]
+fn restated_of_added_keeps_expiry_update_local_without_draining_stale_entries() {
+    let held = SignalColumn::new("held", "tokens", 0, Some(100));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&held));
+    let rule = LoadLimitRule {
+        signals: Box::from([(held, 1.0)]),
+        ..queued_and_sent(5.0)
+    };
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("batch");
+
+    let masks = [
+        Arc::new(AtomicU8::new(0)),
+        Arc::new(AtomicU8::new(0)),
+        Arc::new(AtomicU8::new(0)),
+        Arc::new(AtomicU8::new(0)),
+    ];
+    let w0 = panicking_reads(ready_worker(&url_of(0), MODEL), Arc::clone(&masks[0]));
+    let w1 = panicking_reads(ready_worker(&url_of(1), MODEL), Arc::clone(&masks[1]));
+    let stale_a = panicking_reads(ready_worker(&url_of(2), MODEL), Arc::clone(&masks[2]));
+    let stale_b = panicking_reads(ready_worker(&url_of(3), MODEL), Arc::clone(&masks[3]));
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let all: Arc<[Arc<dyn Worker>]> = Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+        Arc::clone(&stale_a),
+        Arc::clone(&stale_b),
+    ]);
+    let all_ids: Vec<_> = all.iter().map(|w| worker_id(&**w)).collect();
+    let snap_stale = queued_snapshot(&[(2, 0), (3, 0)], t0);
+    admitted.staffed(
+        &limits,
+        0,
+        (&all, &all_ids, None),
+        Some(&snap_stale),
+        &clock,
+        t0,
+    );
+    let stale_entries: Vec<_> = {
+        let kept = admitted.kept.lock();
+        kept.expiries
+            .iter()
+            .copied()
+            .filter(|(_, key)| *key == (all_ids[2], 0) || *key == (all_ids[3], 0))
+            .collect()
+    };
+    assert_eq!(stale_entries.len(), 2);
+
+    // Drop the old list and re-staff with only w0 and w1 so stale_a/stale_b retire while
+    // Update::Join leaves their expiry entries for background sweep cleanup.
+    drop(all);
+    let live: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    let live_ids = [worker_id(&*w0), worker_id(&*w1)];
+    let t20 = t0 + Duration::from_millis(20);
+    let snap_w0 = queued_snapshot(&[(0, 0)], t20);
+    admitted.staffed(
+        &limits,
+        0,
+        (&live, &live_ids, None),
+        Some(&snap_w0),
+        &clock,
+        t20,
+    );
+    let t60 = t0 + Duration::from_millis(60);
+    let snap_w1 = queued_snapshot(&[(1, 0)], t60);
+    assert_eq!(admitted.reported(&snap_w1, &clock, t60), 0);
+
+    let before_stale: usize = {
+        let kept = admitted.kept.lock();
+        stale_entries
+            .iter()
+            .filter(|entry| kept.expiries.contains(entry))
+            .count()
+    };
+    assert_eq!(
+        before_stale, 2,
+        "retired entries must still sit in expiries before guard acquisition"
+    );
+
+    masks[0].store(PANIC_ROUTING_STATE, SeqCst);
+    let target = Target {
+        id: live_ids[0],
+        dp_rank: 0,
+        ..Target::default()
+    };
+    let t121 = t0 + Duration::from_millis(121);
+    assert_eq!(
+        admitted.restated_of_added(&target, &clock, t121),
+        (false, 1)
+    );
+
+    let after_stale: usize = {
+        let kept = admitted.kept.lock();
+        stale_entries
+            .iter()
+            .filter(|entry| kept.expiries.contains(entry))
+            .count()
+    };
+    assert_eq!(
+        after_stale, 2,
+        "restated_of_added must not drain unrelated stale expiry entries under the lock"
+    );
+
+    let t161 = t0 + Duration::from_millis(161);
+    assert_eq!(admitted.refresh(&clock, t161), (false, 0));
+    assert!(!limits.open());
+    let mut uses = Vec::new();
+    admitted.uses(|u| uses.push((u.used, u.workers)));
+    assert_eq!(uses, [(0.0, 0)]);
+
+    masks[0].store(0, SeqCst);
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(2)).1, 0);
+    let swept_stale: usize = {
+        let kept = admitted.kept.lock();
+        stale_entries
+            .iter()
+            .filter(|entry| kept.expiries.contains(entry))
+            .count()
+    };
+    assert_eq!(swept_stale, 0, "sweep cleans up retired expiry entries");
+}
