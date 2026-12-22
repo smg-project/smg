@@ -1,10 +1,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use openai_protocol::{
-    model_card::ModelCard,
-    worker::{HealthCheckConfig, ProviderType, WorkerSpec},
-};
+use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::LazyHttpClient},
     health::{
@@ -37,10 +34,10 @@ struct ExternalWorkerParts<'a> {
     /// The endpoint, normalized to `https://`.
     url: &'a str,
     engine_connector: Arc<dyn EngineConnector>,
-    /// Discovered or configured models; none for a wildcard worker, which accepts any
+    /// The discovered models; none for a wildcard worker, which accepts any
     /// model and forwards the user's auth.
     model_cards: &'a [ModelCard],
-    provider: Option<ProviderType>,
+    provider: Option<openai_protocol::worker::ProviderType>,
     api_key: Option<&'a str>,
     labels: &'a HashMap<String, String>,
     priority: u32,
@@ -55,7 +52,7 @@ struct ExternalWorkerParts<'a> {
 
 fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     // No cards is the wildcard worker: the builder reads an empty list so.
-    let mut spec = WorkerSpec::new(parts.url);
+    let mut spec = openai_protocol::worker::WorkerSpec::new(parts.url);
     spec.provider = parts.provider;
     let mut builder = BasicWorkerBuilder::from_spec(spec)
         .engine_connector(parts.engine_connector)
@@ -83,8 +80,7 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     builder.build()
 }
 
-/// Creates one worker for an external endpoint, a wildcard worker when neither discovery nor config
-/// lists models.
+/// Creates one worker for an external endpoint, a wildcard worker when no models were discovered.
 pub struct CreateExternalWorkersStep;
 
 #[async_trait]
@@ -153,7 +149,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
 
         let normalized_url = normalize_external_url(&config.url);
         let provider = provider_support::provider_of(config)
-            .or_else(|| ProviderType::from_url(&normalized_url));
+            .or_else(|| openai_protocol::worker::ProviderType::from_url(&normalized_url));
 
         if model_cards.is_empty() {
             debug!(
@@ -162,7 +158,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             debug!(
-                "Creating one external worker with {} models for {}",
+                "Creating one external worker with {} discovered models for {}",
                 model_cards.len(),
                 Endpoint::redacted_str(&config.url)
             );
@@ -192,7 +188,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             );
         } else {
             info!(
-                "Created external worker at {} with {} models",
+                "Created external worker at {} with {} discovered models",
                 Endpoint::redacted_str(&normalized_url),
                 model_cards.len()
             );

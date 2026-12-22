@@ -2,11 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
-use openai_protocol::{
-    model_card::ModelCard,
-    model_type::ModelType,
-    worker::{is_gpt_oss_model, ProviderType},
-};
+use openai_protocol::{model_card::ModelCard, model_type::ModelType, worker::ProviderType};
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
@@ -137,19 +133,10 @@ pub fn infer_model_type_from_id(id: &str) -> ModelType {
     ModelType::LLM
 }
 
-fn has_prefix_boundary(seg: &str, prefix: &str) -> bool {
-    seg.strip_prefix(prefix).is_some_and(|rest| {
-        rest.as_bytes()
-            .first()
-            .is_none_or(|b| matches!(b, b'-' | b'_' | b'.' | b'0'..=b'9'))
-    })
-}
-
 fn is_passthrough_segment(seg: &str) -> bool {
-    let stem_end = seg
-        .find(|c: char| matches!(c, '-' | '_' | '.' | '0'..='9'))
-        .unwrap_or(seg.len());
-    let (stem, rest) = seg.split_at(stem_end);
+    let sep = |c: char| matches!(c, '-' | '_' | '.' | '0'..='9');
+    let digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    let (stem, rest) = seg.split_at(seg.find(sep).unwrap_or(seg.len()));
     match stem {
         "qwen" | "qwenvl" | "qwq" | "llama" | "codellama" | "mistral" | "mistralai" | "mixtral"
         | "ministral" | "codestral" | "pixtral" | "devstral" | "deepseek" | "gemma"
@@ -157,18 +144,10 @@ fn is_passthrough_segment(seg: &str) -> bool {
         | "minimax" | "minimaxai" | "glm" | "chatglm" | "zai" | "olmo" | "nemotron"
         | "internlm" | "minicpm" | "llava" | "starcoder" | "smollm" | "hunyuan" | "baichuan"
         | "dbrx" => true,
-        "phi" => rest
-            .strip_prefix(['-', '_'])
-            .unwrap_or(rest)
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_digit),
-        "yi" => rest
-            .strip_prefix(['-', '_'])
-            .and_then(|s| s.as_bytes().first())
-            .is_some_and(u8::is_ascii_digit),
+        "phi" => digit(rest.strip_prefix(['-', '_']).unwrap_or(rest)),
+        "yi" => rest.strip_prefix(['-', '_']).is_some_and(digit),
         _ => {
-            is_gpt_oss_model(seg)
+            openai_protocol::worker::is_gpt_oss_model(seg)
                 || [
                     "meta-llama",
                     "open-mistral",
@@ -176,21 +155,25 @@ fn is_passthrough_segment(seg: &str) -> bool {
                     "seed-oss",
                     "z-ai",
                 ]
-                .iter()
-                .any(|prefix| has_prefix_boundary(seg, prefix))
+                .into_iter()
+                .any(|p| {
+                    seg.strip_prefix(p)
+                        .is_some_and(|r| r.is_empty() || r.starts_with(sep))
+                })
         }
     }
 }
 
 pub(crate) fn is_known_passthrough_model(id: &str) -> bool {
-    let id_lower = id.to_lowercase();
-    id_lower.split(['/', ':']).any(is_passthrough_segment)
+    id.to_lowercase()
+        .split(['/', ':'])
+        .any(is_passthrough_segment)
 }
 
 pub(crate) fn infer_provider_from_id(id: &str) -> Option<ProviderType> {
     let id_lower = id.to_lowercase();
 
-    if (id_lower.starts_with("gpt") && !is_gpt_oss_model(&id_lower))
+    if (id_lower.starts_with("gpt") && !openai_protocol::worker::is_gpt_oss_model(&id_lower))
         || id_lower.starts_with("o1")
         || id_lower.starts_with("o3")
         || id_lower.starts_with("dall-e")

@@ -2043,19 +2043,6 @@ impl Worker for BasicWorker {
         self.metadata.provider_for_model(model_id)
     }
 
-    fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
-        let active = self.card_index.active.load();
-        card_by_name(&active.models, &active.index, model_id)
-            .and_then(|c| c.provider.as_ref())
-            .or_else(|| {
-                self.metadata
-                    .find_model(model_id)
-                    .and_then(|c| c.provider.as_ref())
-            })
-            .or(self.metadata.spec.provider.as_ref())
-            .cloned()
-    }
-
     fn supports_model(&self, model_id: &str) -> bool {
         let active = self.card_index.active.load();
         if !active.models.is_wildcard() {

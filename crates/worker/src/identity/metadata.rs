@@ -1,8 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use rustc_hash::FxHashMap;
 
@@ -25,9 +21,9 @@ use crate::{
 
 /// Name index over the spec it was built from. The `Weak` pins that allocation, so a replaced
 /// `WorkerMetadata::spec` never shares its address and `find` falls back to a scan.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SpecCardIndex {
-    spec: Weak<WorkerSpec>,
+    spec: std::sync::Weak<WorkerSpec>,
     index: Arc<FxHashMap<String, usize>>,
 }
 

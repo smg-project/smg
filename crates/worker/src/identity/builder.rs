@@ -444,17 +444,15 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
         let redacted_url = self.spec.redacted_url();
-        let spec = Arc::new(self.spec);
-        let spec_card_index = SpecCardIndex::for_spec(&spec);
-        let metadata = WorkerMetadata {
-            overload: OverloadThresholds::resolve(&spec.overload, self.overload_defaults),
-            pd_pairing: PdPairing::derive(&spec),
-            running_window: running_window(&spec.labels, &redacted_url),
-            bootstrap_port: resolved_bootstrap_port(&spec, &redacted_url),
+        let mut metadata = WorkerMetadata {
+            overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
+            pd_pairing: PdPairing::derive(&self.spec),
+            running_window: running_window(&self.spec.labels, &redacted_url),
+            bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),
             redacted_url,
-            decoding: DecodingLabels::of(&spec),
-            spec,
-            spec_card_index,
+            decoding: DecodingLabels::of(&self.spec),
+            spec: Arc::new(self.spec),
+            spec_card_index: SpecCardIndex::default(),
             health_config,
             health_endpoint: self.health_endpoint,
             zmq_startup_timeout: self
@@ -464,6 +462,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             http2: self.http2,
             discovered_labels: Arc::new(self.discovered_labels),
         };
+        metadata.spec_card_index = SpecCardIndex::for_spec(&metadata.spec);
 
         let engine_connector = if self.key_check.result().is_ok() {
             self.engine_connector.or_else(D::default_connector)

@@ -14,6 +14,7 @@ use crate::{
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     pd::pairing::{PdPairing, PdPairingMode},
     runtime::PoolRoutingSummary,
+    worker::ProviderType,
     UNKNOWN_MODEL_ID,
 };
 
@@ -22,6 +23,7 @@ type Workers = Arc<[Arc<dyn Worker>]>;
 type Wire = (RuntimeType, ConnectionMode);
 
 type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
+type ModelProvider = (Arc<dyn Worker>, Option<ProviderType>);
 
 const PAIRED_UNPINNED: u8 = 1;
 const PAIRED_PINNED: u8 = 2;
@@ -333,6 +335,9 @@ pub struct RoutingSnapshot {
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     several_models: bool,
+    default_providers: FxHashMap<(WorkerType, Wire), Option<Option<ProviderType>>>,
+    model_providers: FxHashMap<Box<str>, Vec<ModelProvider>>,
+    wildcard_workers: Vec<Arc<dyn Worker>>,
 }
 
 /// The indexes are left out: they repeat the members, and the base URLs keyed
@@ -356,12 +361,43 @@ impl Generation for RoutingSnapshot {
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
+        let mut default_providers = FxHashMap::default();
+        let mut model_providers = FxHashMap::<Box<str>, Vec<_>>::default();
+        let mut wildcard_workers = Vec::new();
+        let mut seen = FxHashSet::default();
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
             let wire = Self::wire_of(worker.as_ref());
             let adapter = wire == (RuntimeType::Sglang, ConnectionMode::Grpc);
             let external = spec.runtime_type == RuntimeType::External;
+            let d = worker.default_provider();
+            let slot = default_providers
+                .entry((*worker.worker_type(), wire))
+                .or_insert_with(|| Some(d.cloned()));
+            if slot.as_ref().is_some_and(|p| p.as_ref() != d) {
+                *slot = None;
+            }
+            seen.clear();
+            worker.any_model(&mut |c| {
+                seen.insert(c.id.clone());
+                seen.extend(c.aliases.iter().cloned());
+                false
+            });
+            if seen.is_empty() {
+                wildcard_workers.push(Arc::clone(worker));
+            } else {
+                for name in seen.drain() {
+                    let pair = (
+                        Arc::clone(worker),
+                        worker.effective_provider_for_model(&name),
+                    );
+                    model_providers
+                        .entry(name.into_boxed_str())
+                        .or_default()
+                        .push(pair);
+                }
+            }
             for pool in pool
                 .into_iter()
                 .chain(external.then_some(RoutingPool::External))
@@ -456,6 +492,9 @@ impl Generation for RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
+            default_providers,
+            model_providers,
+            wildcard_workers,
         }
     }
 
@@ -585,6 +624,43 @@ impl RoutingSnapshot {
     /// as `unknown`.
     pub fn several_models(&self) -> bool {
         self.several_models
+    }
+
+    pub fn eligible_for_model<'a, F: Fn(Option<&ProviderType>) -> bool + 'a>(
+        &'a self,
+        model_id: &str,
+        (wt, cm, rt): (
+            Option<WorkerType>,
+            Option<ConnectionMode>,
+            Option<RuntimeType>,
+        ),
+        takes: Option<F>,
+    ) -> impl Iterator<Item = &'a Arc<dyn Worker>> {
+        let mut first = None;
+        let takes = takes.filter(|_| {
+            self.default_providers.iter().any(|((w, (r, c)), prov)| {
+                wt.is_none_or(|x| *w == x)
+                    && cm.is_none_or(|x| *c == x)
+                    && rt.is_none_or(|x| *r == x)
+                    && prov.as_ref().is_none_or(|p| *first.get_or_insert(p) != p)
+            })
+        });
+        self.model_providers
+            .get(model_id)
+            .into_iter()
+            .flatten()
+            .map(|(w, eff)| (w, eff.as_ref()))
+            .chain(self.wildcard_workers.iter().map(|w| (w, None)))
+            .filter_map(move |(w, eff)| {
+                let (r, c) = Self::wire_of(w.as_ref());
+                (wt.is_none_or(|x| *w.worker_type() == x)
+                    && cm.is_none_or(|x| c == x)
+                    && rt.is_none_or(|x| r == x)
+                    && takes
+                        .as_ref()
+                        .is_none_or(|f| f(w.default_provider()) || eff.is_some_and(|p| f(Some(p)))))
+                .then_some(w)
+            })
     }
 }
 
@@ -2035,5 +2111,167 @@ mod tests {
         let match_snap = RoutingSnapshot::of(Arc::from(distinct_members));
         assert!(match_snap.has_http_pd_pairs(PdPairingMode::Lenient));
         assert!(match_snap.has_http_pd_pairs(PdPairingMode::Strict));
+    }
+
+    #[test]
+    fn eligible_for_model_indexes_provider_diversity_aliases_wildcards_and_refreshes() {
+        use crate::worker::WorkerSpec;
+
+        let openai_takes = |p: Option<&ProviderType>| {
+            matches!(
+                p,
+                None | Some(ProviderType::OpenAI | ProviderType::XAI | ProviderType::Custom(_))
+            )
+        };
+        let anthropic_takes = |p: Option<&ProviderType>| matches!(p, Some(ProviderType::Anthropic));
+        let gemini_takes = |p: Option<&ProviderType>| matches!(p, Some(ProviderType::Gemini));
+        fn urls<F: Fn(Option<&ProviderType>) -> bool>(
+            snap: &RoutingSnapshot,
+            model: &str,
+            filter: (
+                Option<WorkerType>,
+                Option<ConnectionMode>,
+                Option<RuntimeType>,
+            ),
+            takes: Option<F>,
+        ) -> Vec<String> {
+            let mut out: Vec<String> = snap
+                .eligible_for_model(model, filter, takes)
+                .map(|w| w.url().to_owned())
+                .collect();
+            out.sort();
+            out
+        }
+
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let proxy_a: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://proxy-a:8000")
+                .runtime_type(RuntimeType::External)
+                .model(
+                    ModelCard::new("gemini-2.5-pro")
+                        .with_alias("gem-pro")
+                        .with_provider(ProviderType::Gemini),
+                )
+                .build(),
+        );
+        let proxy_b: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://proxy-b:8000")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("gemini-2.5-flash").with_provider(ProviderType::Gemini))
+                .build(),
+        );
+        registry.register(Arc::clone(&proxy_a)).expect("proxy_a");
+        registry.register(proxy_b).expect("proxy_b");
+
+        let snap = registry.global_generation();
+        assert_eq!(
+            urls(
+                &snap,
+                "gemini-2.5-pro",
+                (None, None, None),
+                Some(&openai_takes)
+            ),
+            vec!["http://proxy-a:8000"]
+        );
+        assert_eq!(
+            urls(&snap, "gem-pro", (None, None, None), Some(&openai_takes)),
+            vec!["http://proxy-a:8000"]
+        );
+        assert_eq!(
+            urls(
+                &snap,
+                "gemini-2.5-flash",
+                (None, None, None),
+                Some(&openai_takes)
+            ),
+            vec!["http://proxy-b:8000"]
+        );
+
+        let mut openai_spec = WorkerSpec::new("http://openai:8000");
+        openai_spec.runtime_type = RuntimeType::External;
+        openai_spec.provider = Some(ProviderType::OpenAI);
+        let openai_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(openai_spec)
+                .model(ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI))
+                .build(),
+        );
+        let mut ant_spec = WorkerSpec::new("http://anthropic:8000");
+        ant_spec.runtime_type = RuntimeType::External;
+        ant_spec.provider = Some(ProviderType::Anthropic);
+        let ant_worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(ant_spec)
+                .model(ModelCard::new("claude-dedicated").with_provider(ProviderType::Anthropic))
+                .build(),
+        );
+        let mut wild_spec = WorkerSpec::new("http://wild-openai:8000");
+        wild_spec.runtime_type = RuntimeType::External;
+        wild_spec.provider = Some(ProviderType::OpenAI);
+        let wild_worker: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::from_spec(wild_spec).build());
+        registry.register(openai_worker).expect("openai");
+        registry.register(ant_worker).expect("anthropic");
+        registry.register(wild_worker).expect("wild");
+
+        let snap = registry.global_generation();
+        assert_eq!(
+            urls(&snap, "gem-pro", (None, None, None), Some(&gemini_takes)),
+            vec!["http://proxy-a:8000"]
+        );
+        assert_eq!(
+            urls(&snap, "gem-pro", (None, None, None), Some(&openai_takes)),
+            vec!["http://proxy-a:8000", "http://wild-openai:8000"]
+        );
+        assert!(urls(&snap, "gpt-4o", (None, None, None), Some(&anthropic_takes)).is_empty());
+        assert_eq!(
+            urls(
+                &snap,
+                "claude-dedicated",
+                (None, None, None),
+                Some(&openai_takes)
+            ),
+            vec!["http://wild-openai:8000"]
+        );
+
+        assert!(registry.refresh_models(
+            &proxy_a,
+            vec![ModelCard::new("claude-4-sonnet")
+                .with_alias("sonnet")
+                .with_provider(ProviderType::Anthropic)],
+        ));
+        let snap = registry.global_generation();
+        assert_eq!(
+            urls(&snap, "sonnet", (None, None, None), Some(&anthropic_takes)),
+            vec!["http://proxy-a:8000"]
+        );
+        assert!(urls(&snap, "gem-pro", (None, None, None), Some(&gemini_takes)).is_empty());
+
+        let mut custom_a = WorkerSpec::new("http://custom-a:8000");
+        custom_a.connection_mode = ConnectionMode::Grpc;
+        custom_a.provider = Some(ProviderType::Custom("vendor-a".to_owned()));
+        let mut custom_b = WorkerSpec::new("http://custom-b:8000");
+        custom_b.connection_mode = ConnectionMode::Grpc;
+        custom_b.provider = Some(ProviderType::Custom("vendor-b".to_owned()));
+        let custom_snap = RoutingSnapshot::of(Arc::from([
+            Arc::new(
+                BasicWorkerBuilder::from_spec(custom_a)
+                    .model(ModelCard::new("m"))
+                    .build(),
+            ) as Arc<dyn Worker>,
+            Arc::new(
+                BasicWorkerBuilder::from_spec(custom_b)
+                    .model(ModelCard::new("m"))
+                    .build(),
+            ) as Arc<dyn Worker>,
+        ]));
+        let only_a = |p: Option<&ProviderType>| matches!(p, Some(ProviderType::Custom(name)) if name == "vendor-a");
+        assert_eq!(
+            urls(
+                &custom_snap,
+                "m",
+                (None, Some(ConnectionMode::Grpc), None),
+                Some(&only_a)
+            ),
+            vec!["http://custom-a:8000"]
+        );
     }
 }
