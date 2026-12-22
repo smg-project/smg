@@ -2,10 +2,10 @@
 //! [`DecisionSlot::enter`], its state (such as a WebAssembly instance) follows the turn
 //! across threads. Stages and plugins can read [`DecisionSlot::acting`] but must not enter.
 //!
-//! The controller shards requests by `(gateway, request_id)` (or by model under a report-sensitive
-//! stage, lease-dependent admission, or sessions rule) and sends decode calls to their lease's file. A lease event
-//! runs as the decider that owns the lease file, under that file's turn; another thread may take
-//! that turn while the decider waits for a request. Calls under one name must never overlap.
+//! The controller runs each decision on a decider thread, which enters its slot for the call.
+//! A lease event runs as the decider that owns the lease file, under that file's turn.
+//! Another thread may take that turn while the decider waits for a request. Calls under
+//! one name must never overlap.
 //!
 //! ```
 //! use smg_grand_central::engine::DecisionSlot;

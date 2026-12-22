@@ -58,56 +58,150 @@ enum Entry {
 const _: () = assert!(size_of::<Entry>() == size_of::<Said>());
 
 #[cfg(feature = "controller")]
-type Abandon = Arc<(Ask, AtomicUsize, AtomicUsize)>;
+mod cross {
+    use std::sync::OnceLock;
 
-#[cfg(feature = "controller")]
-#[derive(Default)]
-pub(super) struct Shared {
-    pub(super) off_min_gen: AtomicU64,
-    has_abandons: AtomicUsize,
-    abandons: Mutex<[Vec<Abandon>; 2]>,
+    use super::{Arc, AtomicU64, AtomicUsize, GatewayId, Instant, Mutex};
+    use crate::engine::{
+        framework::{Binding, Engine},
+        view::Phase,
+    };
+
+    pub(super) const ABANDON_ENDED: usize = 1 << 0;
+    pub(super) const ABANDON_NEWER: usize = 1 << 1;
+    pub(super) const ABANDON_DONE: usize = 1 << 2;
+    const PHASES: [Phase; 4] = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+
+    /// One marked retry's search for an earlier waiting lease of `(gateway, request)` up to `max_gen`.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Ask {
+        pub(crate) gateway: GatewayId,
+        pub(crate) request: u64,
+        pub(crate) max_gen: u64,
+        pub(crate) now: Instant,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(usize)]
+    pub(super) enum RetryEnd {
+        None = 0,
+        Ended = ABANDON_ENDED,
+        NewerLease = ABANDON_NEWER,
+    }
+
+    /// Deferred cross-file abandon shared across busy files until `files_left` reaches zero and
+    /// `ABANDON_DONE` is set in `state`.
+    pub(super) struct Abandon {
+        pub(super) ask: Ask,
+        pub(super) files_left: AtomicUsize,
+        pub(super) state: AtomicUsize,
+    }
+
+    #[derive(Default)]
+    pub(super) struct AbandonQueues {
+        pub(super) queued: Vec<Arc<Abandon>>,
+        pub(super) draining: Vec<Arc<Abandon>>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct FileAbandons {
+        pub(super) count: AtomicUsize,
+        pub(super) queues: Mutex<AbandonQueues>,
+    }
+
+    /// Store-wide cross-file retry state; `active_until` bounds scans to `DISPATCH_TTL` after a
+    /// pinning change or waiting-lease restore (`0` = inactive, else micros from store origin + 1).
+    #[derive(Default)]
+    pub(in crate::store::memory) struct Cross {
+        pub(super) active_until: AtomicU64,
+        pub(super) pending_abandons: AtomicUsize,
+        pub(super) deferred_again: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+    }
+
+    /// Whether a model and phase must stay on the model's decider.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Pinning {
+        pub(crate) by_reports: bool,
+        pub(crate) affinity: bool,
+    }
+
+    pub(crate) fn model_pinning(engine: &Engine, model: &str, phase: Phase) -> Pinning {
+        let admitted = engine.admitted();
+        let has_limits = admitted.is_some_and(|on| on.has_load_limits());
+        let trues_up = admitted.is_some_and(|on| on.trues_up());
+        let has_sessions = |binding: &Binding| binding.sessions.is_some();
+        let taker_sessions = || {
+            engine.matches_requests()
+                && engine.taker_places(model, phase).any(|idx| {
+                    u32::try_from(idx)
+                        .ok()
+                        .and_then(|pos| engine.binding_at(pos))
+                        .is_some_and(has_sessions)
+                })
+        };
+        let sessions = engine.needs_for_phase(phase).headers
+            && engine
+                .binding(model, phase)
+                .map_or_else(taker_sessions, has_sessions);
+        let needs = engine.needs();
+        let counts = (needs.session_in_flight || needs.active_sessions) && {
+            let model_needs = engine.needs_for(model, phase);
+            model_needs.session_in_flight || model_needs.active_sessions
+        };
+        Pinning {
+            by_reports: engine.refuses_by_reports(model, phase),
+            affinity: sessions
+                || (has_limits && engine.admission_for(model, phase).is_some())
+                || (trues_up && engine.admits_for(model, phase))
+                || counts,
+        }
+    }
+
+    fn binding_pinned(engine: &Engine, binding: &Binding) -> [bool; 4] {
+        PHASES.map(|phase| {
+            let pin = model_pinning(engine, &binding.model, phase);
+            pin.by_reports || pin.affinity
+        })
+    }
+
+    pub(in crate::store::memory) fn pinning_changed(old: &Engine, new: &Engine) -> bool {
+        let (mut any_pinned, mut differs) = (false, false);
+        for idx in 0_u32.. {
+            match (old.binding_at(idx), new.binding_at(idx)) {
+                (Some(prev), Some(next)) => {
+                    let prev_pin = binding_pinned(old, prev);
+                    let next_pin = binding_pinned(new, next);
+                    any_pinned |= prev_pin.contains(&true) || next_pin.contains(&true);
+                    differs |= prev.model != next.model
+                        || prev.plan != next.plan
+                        || prev.sessions.is_some() != next.sessions.is_some()
+                        || prev_pin != next_pin
+                        || PHASES.iter().any(|&phase| {
+                            old.binding(&prev.model, phase).is_some()
+                                != new.binding(&next.model, phase).is_some()
+                        });
+                }
+                (Some(binding), None) => {
+                    any_pinned |= binding_pinned(old, binding).contains(&true);
+                    differs = true;
+                }
+                (None, Some(binding)) => {
+                    any_pinned |= binding_pinned(new, binding).contains(&true);
+                    differs = true;
+                }
+                (None, None) => return any_pinned && differs,
+            }
+        }
+        false
+    }
 }
 
 #[cfg(feature = "controller")]
-#[derive(Default)]
-pub(super) struct OffOwner(pub(super) Arc<Shared>, u64, usize, usize);
-
+pub(crate) use cross::Ask;
 #[cfg(feature = "controller")]
-impl OffOwner {
-    pub(super) fn sync(&self, up: bool) {
-        let &Self(ref s, g, cur, old) = self;
-        let t = u64::from(old > 0) + u64::from(old == 0 && cur > 0) * g.saturating_add(1);
-        let p = s.off_min_gen.load(Relaxed);
-        (t != p && (up || p == 0 || t < p)).then(|| s.off_min_gen.store(t, Release));
-    }
-
-    pub(super) fn add(&mut self, gen: u64) {
-        let Self(_, g, cur, old) = self;
-        (gen > *g).then(|| (*old, *g, *cur) = (*old + *cur, gen, 0));
-        (*cur, *old) = (*cur + usize::from(gen == *g), *old + usize::from(gen != *g));
-        self.sync(false);
-    }
-
-    pub(super) fn del(&mut self, off: u8, gen: u64) {
-        let (n, g) = (usize::from(off != 0), gen * u64::from(off == 1));
-        let Self(_, top, cur, old) = self;
-        (*cur, *old) = (
-            *cur - n * usize::from(g == *top),
-            *old - n * usize::from(g != *top),
-        );
-    }
-}
-
+pub(super) use cross::{pinning_changed, Cross};
 #[cfg(feature = "controller")]
-pub(super) type Ask = (GatewayId, u64, u64);
-
-#[cfg(feature = "controller")]
-#[derive(Default)]
-pub(super) struct Cross {
-    pub(super) active: AtomicBool,
-    pending_abandons: AtomicUsize,
-    deferred_again: std::sync::OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
-}
+use cross::{Abandon, FileAbandons, RetryEnd, ABANDON_DONE, ABANDON_ENDED, ABANDON_NEWER};
 
 type Handed = (GatewayId, LeaseId, Entry);
 
@@ -179,7 +273,7 @@ pub(super) struct File {
     turn: Mutex<Behind>,
     next_due: Arc<super::NextDue>,
     #[cfg(feature = "controller")]
-    pub(super) shared: Arc<Shared>,
+    abandons: FileAbandons,
     shown: Shown,
     working: Working,
     progress: Progress,
@@ -194,7 +288,7 @@ impl File {
         let next_due = Arc::clone(&leases.next_due);
         Self {
             #[cfg(feature = "controller")]
-            shared: Arc::clone(&leases.off.0),
+            abandons: FileAbandons::default(),
             turn: Mutex::new(Behind { leases, ring }),
             next_due,
             shown: Shown {
@@ -263,6 +357,15 @@ impl File {
         worker == 0 || worker == me()
     }
 
+    #[cfg(feature = "controller")]
+    fn try_take_if_idle(&self) -> Option<Turn<'_>> {
+        if self.may_act() {
+            self.try_take()
+        } else {
+            None
+        }
+    }
+
     #[inline(always)]
     fn has_worker(&self) -> bool {
         self.working.at_work.load(SeqCst) != 0
@@ -287,12 +390,9 @@ pub(super) struct Turn<'a> {
     file: &'a File,
 }
 
-#[cfg(any(debug_assertions, feature = "controller"))]
+#[cfg(debug_assertions)]
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        #[cfg(feature = "controller")]
-        self.behind.leases.off.sync(true);
-        #[cfg(debug_assertions)]
         self.file.holder.store(0, SeqCst);
     }
 }
@@ -351,25 +451,6 @@ impl AtWork {
                 drop(self.store.turn_of(at));
             }
         }
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn apply_pinned(&self, watched: bool, gen: u64) -> bool {
-        drop(self.store.turn_of(self.file));
-        let mut ok = true;
-        for at in (0..self.store.files.len()).filter(|&at| at != self.file) {
-            let f = &self.store.files[at];
-            let (h, p, o) = (&f.shown.hands, &f.progress, &f.shared.off_min_gen);
-            let pend = || h.waits() || p.applied.load(Acquire) < p.taken.load(SeqCst);
-            let pre = || (1..=gen).contains(&o.load(Acquire)) && pend();
-            if pre() {
-                self.store.try_apply(at);
-                ok &= !pre();
-            } else if watched && f.shown.watched.load(SeqCst) {
-                drop(self.store.turn_of(at));
-            }
-        }
-        ok
     }
 
     /// With no watch the mark comes first; with one the turn does, and the mark is written under
@@ -812,34 +893,13 @@ impl MemoryStore {
                 }
             }
             progress.applied.store(taken, Release);
-            #[cfg(feature = "controller")]
-            leases.off.sync(true);
             if reached_mark(taken) {
                 break;
             }
         }
         #[cfg(feature = "controller")]
-        while !ring.waits() && self.files[at].shared.has_abandons.load(Acquire) != 0 {
-            let (s, c) = (&self.files[at].shared, &self.files.cross);
-            let mut q = s.abandons.lock();
-            if q[0].is_empty() {
-                break;
-            }
-            q[1] = std::mem::take(&mut q[0]);
-            let items = q[1].clone();
-            drop(q);
-            for r in &items {
-                r.2.fetch_or(self.end_retry(at, leases, r.0, &mut one), Release);
-                if r.1.fetch_sub(1, AcqRel) == 1 {
-                    let f = r.2.load(Acquire);
-                    (f & 2 == 0).then(|| c.deferred_again.get().inspect(|cb| cb(f & 1 != 0)));
-                    r.2.fetch_or(4, Release);
-                }
-            }
-            let mut q = s.abandons.lock();
-            q[1].clear();
-            s.has_abandons.fetch_sub(items.len(), Release);
-            c.pending_abandons.fetch_sub(items.len(), Release);
+        if !ring.waits() && self.files[at].abandons.count.load(Acquire) != 0 {
+            self.drain_abandons(at, &mut turn.behind, &mut one);
         }
         true
     }
@@ -981,17 +1041,64 @@ impl MemoryStore {
 
 #[cfg(feature = "controller")]
 impl MemoryStore {
-    fn try_apply(&self, at: usize) {
-        let f = &self.files[at];
-        if let Some(mut t) = f.may_act().then(|| f.try_take()).flatten() {
-            self.applied(at, &mut t);
+    pub(super) fn activate_cross(&self, until: Instant) {
+        let deadline = super::micros(self.origin, until).saturating_add(1);
+        self.files.cross.active_until.fetch_max(deadline, Release);
+    }
+
+    fn cross_active(&self, now: Instant) -> bool {
+        let until = self.files.cross.active_until.load(Acquire);
+        until != 0 && super::micros(self.origin, now).saturating_add(1) <= until
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_abandons(&self, at: usize, behind: &mut Behind, one: &mut OneLoad) {
+        let (file_abandons, cross) = (&self.files[at].abandons, &self.files.cross);
+        while !behind.ring.waits() && file_abandons.count.load(Acquire) != 0 {
+            let mut queues = file_abandons.queues.lock();
+            if queues.queued.is_empty() {
+                break;
+            }
+            queues.draining = std::mem::take(&mut queues.queued);
+            let items = queues.draining.clone();
+            drop(queues);
+            for abandon in &items {
+                let outcome = self.end_retry(at, &mut behind.leases, abandon.ask, one);
+                if outcome != RetryEnd::None {
+                    abandon.state.fetch_or(outcome as usize, Release);
+                }
+                if abandon.files_left.fetch_sub(1, AcqRel) == 1 {
+                    let flags = abandon.state.load(Acquire);
+                    if flags & ABANDON_NEWER == 0 {
+                        if let Some(count) = cross.deferred_again.get() {
+                            count(flags & ABANDON_ENDED != 0);
+                        }
+                    }
+                    abandon.state.fetch_or(ABANDON_DONE, Release);
+                }
+            }
+            file_abandons.queues.lock().draining.clear();
+            file_abandons.count.fetch_sub(items.len(), Release);
+            cross.pending_abandons.fetch_sub(items.len(), Release);
         }
     }
 
-    fn end_retry(&self, at: usize, l: &mut Leases, a: Ask, o: &mut OneLoad) -> usize {
-        let tell = |f: &Sides| self.tell_abandoned(at, o.world(self), f);
-        l.end_asked_again(a)
-            .map_or(2, |f| usize::from(f.inspect(tell).is_some()))
+    fn try_apply(&self, at: usize) {
+        if let Some(mut turn) = self.files[at].try_take_if_idle() {
+            self.applied(at, &mut turn);
+        }
+    }
+
+    fn end_retry(&self, at: usize, leases: &mut Leases, ask: Ask, one: &mut OneLoad) -> RetryEnd {
+        match leases.end_asked_again(ask) {
+            Ok(Some(found)) => {
+                self.tell_abandoned(at, one.world(self), &found);
+                RetryEnd::Ended
+            }
+            Ok(None) => RetryEnd::None,
+            Err(()) => RetryEnd::NewerLease,
+        }
     }
 
     pub(crate) fn count_asked_again(&self, count: impl Fn(bool) + Send + Sync + 'static) {
@@ -1000,56 +1107,79 @@ impl MemoryStore {
 
     #[cold]
     pub(crate) fn asked_again(&self, ask: Ask) -> Result<Option<bool>, ()> {
-        let check = |at, mut t: Turn<'_>, lim| {
-            self.applied(at, &mut t)
-                .then(|| self.end_retry(at, &mut t, (ask.0, ask.1, lim), &mut OneLoad::default()))
+        let check = |at, mut turn: Turn<'_>| {
+            self.applied(at, &mut turn)
+                .then(|| self.end_retry(at, &mut turn, ask, &mut OneLoad::default()))
         };
         let own = self.acting();
-        if check(own, self.files[own].take(), u64::MAX) == Some(1) {
-            return Ok(Some(true));
+        let mut ended = false;
+        match check(own, self.files[own].take()) {
+            Some(RetryEnd::Ended) if ask.max_gen == u64::MAX => return Ok(Some(true)),
+            Some(RetryEnd::Ended) => ended = true,
+            Some(RetryEnd::NewerLease) | None => return Err(()),
+            Some(RetryEnd::None) => {}
         }
         let mut busy = Vec::new();
-        let c = &self.files.cross;
-        if ask.2 == u64::MAX || c.active.load(Acquire) {
+        if self.cross_active(ask.now) {
             for at in (0..self.files.len()).filter(|&at| at != own) {
-                let f = &self.files[at];
-                let got = f.may_act().then(|| f.try_take()).flatten();
-                match got.and_then(|t| check(at, t, ask.2)) {
-                    Some(0) => {}
-                    Some(1) => return Ok(Some(true)),
-                    Some(_) => return Err(()),
+                let got = self.files[at].try_take_if_idle();
+                match got.and_then(|turn| check(at, turn)) {
+                    Some(RetryEnd::None) => {}
+                    Some(RetryEnd::Ended) if ask.max_gen == u64::MAX => return Ok(Some(true)),
+                    Some(RetryEnd::Ended) => ended = true,
+                    Some(RetryEnd::NewerLease) => return Err(()),
                     None => busy.push(at),
                 }
             }
         }
         if busy.is_empty() {
-            return Ok(Some(false));
+            return Ok(Some(ended));
         }
-        let r = Arc::new((ask, AtomicUsize::new(busy.len()), AtomicUsize::new(0)));
-        c.pending_abandons.fetch_add(busy.len(), SeqCst);
+        let abandon = Arc::new(Abandon {
+            ask,
+            files_left: AtomicUsize::new(busy.len()),
+            state: AtomicUsize::new(if ended { ABANDON_ENDED } else { 0 }),
+        });
+        self.files
+            .cross
+            .pending_abandons
+            .fetch_add(busy.len(), SeqCst);
         for &at in &busy {
-            let s = &self.files[at].shared;
-            let mut q = s.abandons.lock();
-            q[0].push(Arc::clone(&r));
-            s.has_abandons.fetch_add(1, SeqCst);
+            let file_abandons = &self.files[at].abandons;
+            let mut queues = file_abandons.queues.lock();
+            queues.queued.push(Arc::clone(&abandon));
+            file_abandons.count.fetch_add(1, SeqCst);
         }
         fence(SeqCst);
-        busy.into_iter().for_each(|at| self.try_apply(at));
-        (r.2.load(Acquire) & 6 == 4).then_some(None).ok_or(())
+        for at in busy {
+            self.try_apply(at);
+        }
+        let flags = abandon.state.load(Acquire);
+        if flags & ABANDON_DONE != 0 && flags & ABANDON_NEWER == 0 {
+            Ok(None)
+        } else {
+            Err(())
+        }
     }
 
-    pub(crate) fn abandon_pending(&self, gw: GatewayId, req: u64) -> bool {
-        self.files.cross.pending_abandons.load(Acquire) != 0
-            && (0..self.files.len()).any(|at| {
-                let s = &self.files[at].shared;
-                s.has_abandons.load(Acquire) != 0 && {
-                    self.try_apply(at);
-                    let (q, k) = (s.abandons.lock(), (gw, req));
-                    q.iter()
-                        .flatten()
-                        .any(|r| (r.0 .0, r.0 .1) == k && r.2.load(Acquire) & 4 == 0)
-                }
-            })
+    pub(crate) fn abandon_pending(&self, gateway: GatewayId, request: u64) -> bool {
+        if self.files.cross.pending_abandons.load(Acquire) == 0 {
+            return false;
+        }
+        let is_pending = |abandon: &Arc<Abandon>| {
+            abandon.ask.gateway == gateway
+                && abandon.ask.request == request
+                && abandon.state.load(Acquire) & ABANDON_DONE == 0
+        };
+        (0..self.files.len()).any(|at| {
+            let file_abandons = &self.files[at].abandons;
+            if file_abandons.count.load(Acquire) == 0 {
+                return false;
+            }
+            self.try_apply(at);
+            let queues = file_abandons.queues.lock();
+            queues.queued.iter().any(is_pending) || queues.draining.iter().any(is_pending)
+        })
     }
 }
 

@@ -1,5 +1,3 @@
-#[cfg(feature = "controller")]
-use std::sync::atomic::Ordering::Release;
 use std::{
     collections::{HashMap, VecDeque},
     mem,
@@ -56,6 +54,8 @@ use blocks::{Blocks, Minted};
 #[cfg(feature = "controller")]
 pub(crate) use on_file::SideOnFile;
 use remembered::Remembered;
+#[cfg(feature = "controller")]
+pub(crate) use turn::Ask;
 pub use turn::{AtWork, Hand, LookOutcome};
 
 /// The store's counts one scrape reports.
@@ -78,6 +78,8 @@ pub struct MemoryStore {
     world: ArcSwap<StoreSnapshot>,
     counted: OnceLock<CountOf>,
     origin: Instant,
+    #[cfg(all(test, feature = "controller"))]
+    created_at: Instant,
     journal: Option<Arc<dyn Journal>>,
     #[cfg(feature = "controller")]
     list_word: AtomicU64,
@@ -146,6 +148,8 @@ impl MemoryStore {
             world,
             counted: OnceLock::new(),
             origin,
+            #[cfg(all(test, feature = "controller"))]
+            created_at: now,
             journal: None,
             #[cfg(feature = "controller")]
             list_word: AtomicU64::new(0),
@@ -663,7 +667,8 @@ impl MemoryStore {
                 return Ok(false);
             }
             // Under the workers lock no other apply moves the current generation.
-            let standing = self.world.load().spec().generation();
+            let standing_world = self.world.load();
+            let standing = standing_world.spec().generation();
             if generation <= standing {
                 return Err(StaleGeneration {
                     standing,
@@ -675,8 +680,18 @@ impl MemoryStore {
             #[cfg(test)]
             seam::turned();
             #[cfg(feature = "controller")]
-            (standing > 0).then(|| self.files.cross.active.store(true, Release));
+            let cross_moved = standing > 0
+                && turn::pinning_changed(standing_world.spec().engine(), world.spec().engine());
+            drop(standing_world);
+            #[cfg(feature = "controller")]
+            if cross_moved {
+                self.activate_cross(Instant::now() + DISPATCH_TTL);
+            }
             writer.replaced(self.world.swap(world));
+            #[cfg(feature = "controller")]
+            if cross_moved {
+                self.activate_cross(Instant::now() + DISPATCH_TTL);
+            }
             drop(loads);
             let shown = self.world.load();
             Self::tell_members(&workers, |list| shown.applied().tell_built_new(list));
@@ -1552,8 +1567,6 @@ struct Leases {
     remembered: Remembered,
     #[cfg(feature = "controller")]
     in_flight: FxHashMap<GatewayId, u32>,
-    #[cfg(feature = "controller")]
-    off: turn::OffOwner,
 }
 
 #[cfg(feature = "controller")]
@@ -1606,8 +1619,6 @@ struct Held {
     booked: Option<Count>,
     decode: u32,
     keyed: bool,
-    #[cfg(feature = "controller")]
-    off_owner: u8,
 }
 
 struct FiledDecode {
@@ -1920,8 +1931,6 @@ impl Leases {
             remembered: Remembered::default(),
             #[cfg(feature = "controller")]
             in_flight: FxHashMap::with_capacity_and_hasher(GATEWAYS_LAID, Default::default()),
-            #[cfg(feature = "controller")]
-            off: turn::OffOwner::default(),
         }
     }
 
@@ -1998,15 +2007,11 @@ impl Leases {
         let decoding = side.as_ref().is_some_and(|side| side.side.state.is_live());
         let flies = record.state.is_live() || decoding;
         let decode = side.map_or(0, |side| self.decodes.put(key, side));
-        #[cfg(feature = "controller")]
-        self.off.add(0);
         let held = Held {
             record,
             booked,
             decode,
             keyed,
-            #[cfg(feature = "controller")]
-            off_owner: 2,
         };
         self.records.insert(key, held);
         self.flown(key.0, false, flies);
@@ -2154,8 +2159,6 @@ impl Leases {
         } else {
             None
         };
-        #[cfg(feature = "controller")]
-        self.off.del(held.off_owner, held.record.lease.generation);
         let decoding = decode.as_ref().is_some_and(|side| side.state.is_live());
         self.flown(key.0, held.record.state.is_live() || decoding, false);
         shape(held, decode)
@@ -2609,38 +2612,22 @@ impl Leases {
     }
 
     #[cfg(feature = "controller")]
-    pub(super) fn end_asked_again(&mut self, a: turn::Ask) -> Result<Option<Sides>, ()> {
-        let (gateway, request, max) = a;
+    pub(super) fn end_asked_again(&mut self, ask: Ask) -> Result<Option<Sides>, ()> {
         let waits = |key: &Key| {
-            key.0 == gateway
+            key.0 == ask.gateway
                 && self
                     .records
                     .get(key)
-                    .is_some_and(|held| held.record.request == request && self.waits(key, held))
+                    .is_some_and(|held| held.record.request == ask.request && self.waits(key, held))
         };
-        let (d, r) = (&self.due, &self.records);
-        if d.iter()
-            .any(|&(_, k)| waits(&k) && r[&k].record.lease.generation > max)
-        {
+        let has_newer = self.due.iter().any(|&(_, key)| {
+            waits(&key) && self.records[&key].record.lease.generation > ask.max_gen
+        });
+        if has_newer {
             return Err(());
         }
         let key = self.due.iter().map(|&(_, key)| key).find(waits);
         Ok(key.and_then(|key| self.abandon(&key)))
-    }
-}
-
-#[cfg(feature = "controller")]
-thread_local! {
-    static OFF_OWNER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(feature = "controller")]
-pub(crate) struct OffOwnerGuard(usize);
-
-#[cfg(feature = "controller")]
-impl Drop for OffOwnerGuard {
-    fn drop(&mut self) {
-        OFF_OWNER.set(self.0);
     }
 }
 
@@ -2838,8 +2825,6 @@ impl MemoryStore {
         }
         let booked = marked(&mut record, booked, &pair);
         let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, said));
-        #[cfg(feature = "controller")]
-        let off_owner = u8::from(OFF_OWNER.get() == std::ptr::from_ref(self).addr());
         let on_file = &mut *leases;
         let key = loop {
             record.lease.id = on_file.mint(&self.blocks, file).ok_or(unminted)?;
@@ -2848,15 +2833,11 @@ impl MemoryStore {
             if let Entry::Vacant(entry) = on_file.records.entry(key) {
                 book_laid(&record, booked.as_deref(), side.as_ref(), keyed);
                 let decode = side.map_or(0, |side| on_file.decodes.lay(key, side));
-                #[cfg(feature = "controller")]
-                (off_owner != 0).then(|| on_file.off.add(record.lease.generation));
                 entry.insert(Held {
                     record,
                     booked,
                     decode,
                     keyed,
-                    #[cfg(feature = "controller")]
-                    off_owner,
                 });
                 break key;
             }
@@ -2879,11 +2860,6 @@ impl MemoryStore {
             self.tell_abandoned(at, one.world(self), &found);
         }
         Ok(record.lease)
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn off_owner_scope(&self) -> OffOwnerGuard {
-        OffOwnerGuard(OFF_OWNER.replace(std::ptr::from_ref(self).addr()))
     }
 
     pub(super) fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {
@@ -3213,17 +3189,18 @@ impl MemoryStore {
                 }
                 let booked = counts.of(record.target);
                 leases.file((gateway, record.lease.id), *record, booked, None);
+                #[cfg(feature = "controller")]
+                if record.state.is_issued() {
+                    self.activate_cross(record.dispatch_deadline);
+                }
             }
             held += leases.of(gateway).len();
         }
-        #[cfg(feature = "controller")]
-        self.files.cross.active.store(true, Release);
         held
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn remember(&self, page: Sides, sent: [bool; 2], now: Instant) -> Listed {
-        self.files.cross.active.store(true, Release);
         let (record, [sent_own, sent_decode]) = (page.record, sent);
         let (id, files) = (record.lease.id, self.files.len());
         let mut at = self.file_of(id);
@@ -3260,6 +3237,7 @@ impl MemoryStore {
                 let deadline = now + DISPATCH_TTL;
                 held.record.dispatch_deadline = deadline;
                 leases.queue(deadline, key);
+                self.activate_cross(deadline);
             }
             if due.is_some() {
                 if let Some(kept) = leases.remembered.get(&key, now) {
@@ -3287,7 +3265,12 @@ impl MemoryStore {
                 .settle(&key, Side::Prefill, page.record.state);
         }
         if sent_own || sent_decode {
+            let waiting_decode =
+                sent_own && !sent_decode && found.decode.is_some_and(|side| side.state.is_issued());
             leases.remembered.hold(key, found, keyed, said, now);
+            if waiting_decode {
+                self.activate_cross(now + DISPATCH_TTL);
+            }
             let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
             return Listed::Sent(owed);
         }
