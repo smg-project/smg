@@ -718,7 +718,10 @@ mod fast_json {
     use std::task::Poll;
 
     use super::{CompletionRequestField as F, *};
-    use crate::validated::{check, poll_stock_ready, ValidatedJson};
+    use crate::{
+        rerank::fast_json::{read_str, read_str_body},
+        validated::{check, poll_stock_ready, ValidatedJson},
+    };
 
     pub(crate) type CompletionSlot =
         Poll<Result<ValidatedJson<CompletionRequest>, axum::response::Response>>;
@@ -749,62 +752,35 @@ mod fast_json {
 
     #[inline(always)]
     fn scan_quoted(input: &str) -> Option<(&str, &str)> {
-        let rest = input.strip_prefix('"')?;
-        let bytes = rest.as_bytes();
-        let mut off = 0usize;
-        #[cfg(target_endian = "little")]
-        for &c in bytes.as_chunks::<8>().0 {
-            let w = u64::from_le_bytes(c);
-            let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
-            let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
-            let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
-            if mask != 0 {
-                off += (mask.trailing_zeros() >> 3) as usize;
-                return (bytes[off] == b'"').then_some(rest.get(..off).zip(rest.get(off + 1..)))?;
-            }
-            off += 8;
-        }
-        for &b in bytes.get(off..)? {
-            match b {
-                b'"' => return rest.get(..off).zip(rest.get(off + 1..)),
-                b'\\' | 0..0x20 => return None,
-                _ => off += 1,
-            }
-        }
-        None
+        read_str_body(input.strip_prefix('"')?)
     }
 
     #[inline(always)]
-    fn unescape_into(input: &str, mut push: impl FnMut(&str) -> Option<()>) -> Option<&str> {
+    fn unescape_key<'a, 'b>(input: &'a str, buf: &'b mut [u8; 32]) -> Option<(&'b str, &'a str)> {
         let rest = input.strip_prefix('"')?;
-        let (b, mut seg, mut i, mut enc) = (rest.as_bytes(), 0usize, 0usize, [0u8; 4]);
-        let hex = |t: &str| {
-            t.get(..4)
-                .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))
-                .and_then(|h| u16::from_str_radix(h, 16).ok())
+        let (b, mut seg, mut i, mut n, mut enc) =
+            (rest.as_bytes(), 0usize, 0usize, 0usize, [0u8; 4]);
+        let mut push = |t: &str| {
+            buf.get_mut(n..n + t.len())?.copy_from_slice(t.as_bytes());
+            n += t.len();
+            Some(())
         };
         while i < b.len() {
             match b[i] {
                 b'"' => {
                     push(rest.get(seg..i)?)?;
-                    return rest.get(i + 1..);
+                    return Some((std::str::from_utf8(buf.get(..n)?).ok()?, rest.get(i + 1..)?));
                 }
                 0..0x20 => return None,
                 b'\\' => {
                     push(rest.get(seg..i)?)?;
                     let ch = match *b.get(i + 1)? {
                         b'u' => {
-                            let u = hex(rest.get(i + 2..)?)?;
+                            let h = rest
+                                .get(i + 2..i + 6)
+                                .filter(|x| x.bytes().all(|c| c.is_ascii_hexdigit()))?;
                             i += 4;
-                            let mut cp = u32::from(u);
-                            if (0xD800..=0xDBFF).contains(&u) {
-                                let lo = hex(rest.get(i + 2..)?.strip_prefix("\\u")?)?
-                                    .checked_sub(0xDC00)
-                                    .filter(|&x| x < 0x400)?;
-                                i += 6;
-                                cp = 0x10000 + ((u32::from(u - 0xD800) << 10) | u32::from(lo));
-                            }
-                            char::from_u32(cp)?
+                            char::from_u32(u32::from(u16::from_str_radix(h, 16).ok()?))?
                         }
                         c => b"\"\\/\x08\x0c\n\r\t"[b"\"\\/bfnrt".iter().position(|&x| x == c)?]
                             .into(),
@@ -821,15 +797,8 @@ mod fast_json {
 
     #[inline(never)]
     fn read_s(input: &str) -> Option<(String, &str)> {
-        if let Some((raw, r)) = scan_quoted(input) {
-            return Some((raw.to_owned(), r));
-        }
-        let mut o = String::with_capacity(32);
-        unescape_into(input, |c| {
-            o.push_str(c);
-            Some(())
-        })
-        .map(|r| (o, r))
+        let mut o = String::new();
+        read_str(input, &mut o).map(|r| (o, r))
     }
 
     #[inline(always)]
@@ -844,9 +813,7 @@ mod fast_json {
         while let Some(&b) = bytes.get(i) {
             match b {
                 b'0'..=b'9' => {
-                    if frac_ok && (digs == 9 || (dot && frac == 7)) {
-                        return None;
-                    }
+                    (!(frac_ok && (digs == 9 || (dot && frac == 7)))).then_some(())?;
                     m = m.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
                     digs = digs.saturating_add(1);
                     frac += u8::from(dot);
@@ -872,33 +839,42 @@ mod fast_json {
         let Some((v, r)) = read_opt_num(text, true) else {
             return resume_value(text);
         };
-        // Exact <=9-digit f64 / exact 10^frac (<=10^7) matches serde_json bit-for-bit.
+        // Equals serde_json in both builds: the gateway's `float_roundtrip` rounds once to f32,
+        // and this f64 -> f32 double rounding differs only on an f32 midpoint, which needs
+        // 10^frac >= 2^29; the `frac == 7` cap above is what holds that, not f64 exactness.
         Some((v.map(|(m, k)| (m as f64 / P10[k as usize]) as f32), r))
+    }
+
+    #[inline(always)]
+    fn read_opt_bool(s: &str) -> Option<(Option<bool>, &str)> {
+        match s.as_bytes() {
+            [b't', b'r', b'u', b'e', ..] => Some((Some(true), s.get(4..)?)),
+            [b'f', b'a', b'l', b's', b'e', ..] => Some((Some(false), s.get(5..)?)),
+            [b'n', b'u', b'l', b'l', ..] => Some((None, s.get(4..)?)),
+            _ => None,
+        }
     }
 
     #[inline(never)]
     pub(super) fn read_bool_field<'a>(s: &'a str, slot: &mut bool, def: bool) -> Option<&'a str> {
-        let (n, val) = match s.as_bytes() {
-            [b't', b'r', b'u', b'e', ..] => (4, true),
-            [b'f', b'a', b'l', b's', b'e', ..] => (5, false),
-            [b'n', b'u', b'l', b'l', ..] => (4, def),
-            _ => return None,
-        };
-        *slot = val;
-        s.get(n..)
+        let (val, rest) = read_opt_bool(s)?;
+        *slot = val.unwrap_or(def);
+        Some(rest)
     }
 
     #[inline(always)]
-    fn obj<G: FnMut(String, Value) -> Option<()>>(s: &str, d: u8, mut g: G) -> Option<&str> {
+    fn obj<'a, G: FnMut(String, &'a str, u8) -> Option<&'a str>>(
+        s: &'a str,
+        d: u8,
+        mut g: G,
+    ) -> Option<&'a str> {
         let (d, mut r) = (d.checked_sub(1)?, skip_ws(s.strip_prefix('{')?));
         if let Some(a) = r.strip_prefix('}') {
             return Some(a);
         }
         loop {
             let (k, a) = read_s(r).filter(|(k, _)| !k.starts_with("$serde_json::"))?;
-            let (x, a) = parse_value(skip_ws(skip_ws(a).strip_prefix(':')?), d)?;
-            g(k, x)?;
-            r = a;
+            r = g(k, skip_ws(skip_ws(a).strip_prefix(':')?), d)?;
             if !next_item(&mut r)? {
                 return Some(r);
             }
@@ -933,14 +909,55 @@ mod fast_json {
             }
             b'{' => {
                 let mut m = Map::new();
-                let r = obj(s, rem, |k, x| {
+                obj(s, rem, |k, rest, d| {
+                    let (x, a) = parse_value(rest, d)?;
                     m.insert(k, x);
-                    Some(())
-                })?;
-                Some((Value::Object(m), r))
+                    Some(a)
+                })
+                .map(|r| (Value::Object(m), r))
             }
             _ => resume_value(s),
         }
+    }
+
+    #[inline(never)]
+    fn read_stream_options(text: &str) -> Option<(Option<StreamOptions>, &str)> {
+        if let Some(r) = text.strip_prefix("null") {
+            return Some((None, r));
+        }
+        let (mut opt, mut seen) = (StreamOptions::default(), 0u8);
+        obj(text, 126, |k, rest, d| {
+            let (bit, slot) = match k.as_str() {
+                "include_usage" => (1u8, &mut opt.include_usage),
+                "continuous_usage_stats" => (2, &mut opt.continuous_usage_stats),
+                "include_obfuscation" => (4, &mut opt.include_obfuscation),
+                _ => {
+                    let (v, a) = parse_value(rest, d)?;
+                    opt.other.insert(k, v);
+                    return Some(a);
+                }
+            };
+            (seen & bit == 0).then_some(())?;
+            seen |= bit;
+            let (v, a) = read_opt_bool(rest)?;
+            *slot = v;
+            Some(a)
+        })
+        .map(|r| (Some(opt), r))
+    }
+
+    #[inline(never)]
+    fn read_session_params(text: &str) -> Option<(Option<HashMap<String, Value>>, &str)> {
+        if let Some(r) = text.strip_prefix("null") {
+            return Some((None, r));
+        }
+        let mut m = HashMap::new();
+        obj(text, 126, |k, rest, d| {
+            let (v, a) = parse_value(rest, d)?;
+            m.insert(k, v);
+            Some(a)
+        })
+        .map(|r| (Some(m), r))
     }
 
     #[inline(always)]
@@ -963,12 +980,8 @@ mod fast_json {
             String => read_s(text)?;
             CompletionPrompt => if text.starts_with('"') { let (v, r) = read_s(text)?; (CompletionPrompt::Text(v), r) } else { resume_value(text)? };
             Option<String> => text.strip_prefix("null").map_or_else(|| read_s(text).map(|(v, r)| (Some(v), r)), |r| Some((None, r)))?;
-            Option<StreamOptions> => if let Some(r) = text.strip_prefix("null") { (None, r) } else {
-                let (mut o, mut seen) = (StreamOptions::default(), 0u8);
-                let r = obj(text, 126, |k, v| { let (b, s) = match k.as_str() { "include_usage" => (1u8, &mut o.include_usage), "continuous_usage_stats" => (2, &mut o.continuous_usage_stats), "include_obfuscation" => (4, &mut o.include_obfuscation), _ => { o.other.insert(k, v); return Some(()); } }; (seen & b == 0).then_some(())?; seen |= b; *s = match v { Value::Bool(x) => Some(x), Value::Null => None, _ => return None }; Some(()) })?;
-                (Some(o), r)
-            };
-            Option<HashMap<String, Value>> => if let Some(r) = text.strip_prefix("null") { (None, r) } else { let mut m = HashMap::new(); let r = obj(text, 126, |k, v| { m.insert(k, v); Some(()) })?; (Some(m), r) };
+            Option<StreamOptions> => read_stream_options(text)?;
+            Option<HashMap<String, Value>> => read_session_params(text)?;
             T => resume_value(text)?;
         }
         None
@@ -1019,16 +1032,10 @@ mod fast_json {
         let mut key_buf = [0u8; 32];
         loop {
             let owned;
-            let mut n = 0usize;
             let (key, after_key) = if let Some(pair) = scan_quoted(s) {
                 pair
-            } else if let Some(a) = unescape_into(s, |c| {
-                let dst = key_buf.get_mut(n..n + c.len())?;
-                dst.copy_from_slice(c.as_bytes());
-                n += c.len();
-                Some(())
-            }) {
-                (std::str::from_utf8(&key_buf[..n]).ok()?, a)
+            } else if let Some(pair) = unescape_key(s, &mut key_buf) {
+                pair
             } else {
                 owned = read_s(s)?;
                 (owned.0.as_str(), owned.1)
@@ -1102,13 +1109,16 @@ mod fast_json {
         let mut slot = Poll::Pending;
         if let Some(full) = try_fill_slot(text, &mut slot) {
             drop(bytes);
-            if let (true, Poll::Ready(Ok(ValidatedJson(req)))) = (full, &mut slot) {
-                if let Err(err) = check(req) {
+            if let Poll::Ready(Ok(ValidatedJson(req))) = &mut slot {
+                if !full {
+                    debug_assert!(req.validate().is_ok());
+                } else if let Err(err) = check(req) {
                     slot = Poll::Ready(Err(err));
                 }
             }
             return slot;
         }
+        drop(slot);
         poll_stock_ready(bytes)
     }
 }
