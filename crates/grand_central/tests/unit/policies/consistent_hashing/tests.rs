@@ -3016,3 +3016,339 @@ fn mixed_retained_and_rebuilt_pair_fences_both_sides_with_zero_probes() {
         "mixed retained/rebuilt pair with registered pools must resolve distinct fences with zero probes"
     );
 }
+
+#[test]
+fn mixed_age_bits_mask_resolves_retired_workers_with_zero_probes() {
+    use std::time::Duration;
+
+    use crate::{
+        engine::{framework::PairPools, view::Role},
+        stages::retired_workers::{tests::take_probes, PoolPlaces, ResolveOutcome},
+    };
+
+    let engine = PolicySpec::preset("consistent_hashing")
+        .expect("consistent_hashing preset")
+        .validate()
+        .expect("validates");
+    let rows = addressed(16);
+    let places = PoolPlaces::of_candidates(&rows);
+    engine.register_pool(&places);
+    let fence = engine
+        .profiles()
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .find_map(|w| w.scorer.retirement_fence())
+        .expect("fence");
+
+    // 12 staggered retirements (> INDEX_CAP): oldest 6 expire while newest 6 stay live.
+    let t0 = Instant::now();
+    let t1 = t0 + RETIRED_WORKER_TTL / 2;
+    fence.edit(true, |w| {
+        for r in &rows[..6] {
+            w.retire(r.id, t0);
+        }
+        for r in &rows[6..12] {
+            w.retire(r.id, t1);
+        }
+    });
+
+    let mid = t0 + RETIRED_WORKER_TTL;
+    let live = fence
+        .load_live_with(|| {}, || mid)
+        .expect("newest 6 retirements must keep fence live");
+    let mut hits = [0u32; 8];
+    let mut count = 0usize;
+    let _ = take_probes();
+    let outcome = live.resolve_into(&places, &rows, &mut hits, &mut count);
+    assert_eq!(
+        take_probes(),
+        0,
+        "mixed-age PoolMask::Bits must resolve with zero probes"
+    );
+    let ResolveOutcome::Bits(mask) = outcome else {
+        panic!("mixed-age PoolMask::Bits must not fall back to RetiredRows::Scan");
+    };
+    for i in 0..16u32 {
+        assert_eq!(
+            mask.contains(i),
+            (6..12).contains(&i),
+            "row {i}: expired [0..6] and unretired [12..16] admitted, live [6..12] excluded"
+        );
+    }
+    assert_eq!(take_probes(), 0);
+
+    // All-live window takes the untimed fast path; all-expired with a newer unrelated fence
+    // resolves to zero hits (RetiredRows::None).
+    let all_live = fence
+        .load_live_with(|| {}, || t1 + Duration::from_secs(1))
+        .expect("all 12 live");
+    let _ = take_probes();
+    let ResolveOutcome::Bits(all_mask) =
+        all_live.resolve_into(&places, &rows, &mut hits, &mut count)
+    else {
+        panic!("all-live PoolMask::Bits must return Bits");
+    };
+    for i in 0..16u32 {
+        assert_eq!(all_mask.contains(i), i < 12);
+    }
+    assert_eq!(take_probes(), 0);
+
+    let t2 = t1 + RETIRED_WORKER_TTL / 2;
+    fence.edit(true, |w| {
+        w.retire(WorkerId(999_999), t2);
+    });
+    let pool_expired = fence
+        .load_live_with(|| {}, || t1 + RETIRED_WORKER_TTL)
+        .expect("unrelated t2 retirement keeps fence live");
+    count = 0;
+    let _ = take_probes();
+    let outcome = pool_expired.resolve_into(&places, &rows, &mut hits, &mut count);
+    assert!(matches!(outcome, ResolveOutcome::Hits) && count == 0);
+    assert_eq!(take_probes(), 0);
+
+    // End-to-end decision checks: expired workers admitted, still-live workers excluded, zero probes.
+    let Some(past_t0) = Instant::now().checked_sub(RETIRED_WORKER_TTL + Duration::from_millis(500))
+    else {
+        return;
+    };
+    let past_t1 = past_t0 + (RETIRED_WORKER_TTL - Duration::from_millis(500));
+
+    let engine = PolicySpec::preset("consistent_hashing")
+        .expect("consistent_hashing preset")
+        .validate()
+        .expect("validates");
+    let places = PoolPlaces::of_candidates(&rows);
+    engine.register_pool(&places);
+    let rows12 = addressed(12);
+    let places12 = PoolPlaces::of_candidates(&rows12);
+    engine.register_pool(&places12);
+    let fence = engine
+        .profiles()
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .find_map(|w| w.scorer.retirement_fence())
+        .expect("fence");
+    fence.edit(true, |w| {
+        for r in &rows[..6] {
+            w.retire(r.id, past_t0);
+        }
+        for r in &rows[6..12] {
+            w.retire(r.id, past_t1);
+        }
+    });
+
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        places: Some(&places),
+        ..PoolFacts::default()
+    };
+    let pool12 = PoolFacts {
+        pool_size: rows12.len() as u32,
+        generation: 1,
+        places: Some(&places12),
+        ..PoolFacts::default()
+    };
+    let expired_retired: FxHashSet<WorkerId> = rows[..6].iter().map(|r| r.id).collect();
+    let mut scratch = Scratch::new();
+
+    // Plain full pass (seed_plain) over a 12-row pool holding only the 6 expired + 6 live rows.
+    for seed in 1..=16u64 {
+        let req = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let _ = take_probes();
+        let decision = engine.decide(
+            &req,
+            &pool12,
+            &rows12,
+            &Constraints::default(),
+            &mut scratch,
+        );
+        assert_eq!(
+            take_probes(),
+            0,
+            "mixed-age Bits seed_plain must make zero fenced.get probes"
+        );
+        let pick = decision
+            .pick()
+            .expect("expired retired workers must be pickable");
+        let id = pick.targets.first().expect("target").id;
+        assert!(
+            expired_retired.contains(&id),
+            "plain pass must admit expired workers and exclude live retired workers (got {id:?})"
+        );
+    }
+
+    // Targeted pass (prune) across all 16 rows: expired [0..6] and unretired [12..16] admitted,
+    // still-live [6..12] excluded, all with zero probes.
+    let req = RequestFacts {
+        model: "m",
+        seed: 7,
+        ..RequestFacts::default()
+    };
+    for i in 0..16u32 {
+        let only = [i];
+        let cx = Constraints {
+            places: Some(&only),
+            ..Constraints::default()
+        };
+        let _ = take_probes();
+        let decision = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
+        assert_eq!(
+            take_probes(),
+            0,
+            "mixed-age Bits prune on row {i} must make zero fenced.get probes"
+        );
+        if (6..12).contains(&i) {
+            assert!(
+                decision.pick().is_none(),
+                "still-live retired worker at row {i} must remain excluded"
+            );
+        } else {
+            let pick = decision
+                .pick()
+                .expect("expired or unretired row must be admitted");
+            assert_eq!(
+                pick.targets.first().expect("target").id,
+                rows[i as usize].id
+            );
+        }
+    }
+
+    // Pair pass (contains_row / contains_at) with 12 staggered retirements on each side.
+    let pair_engine = PolicySpec::pair_presets("consistent_hashing", "consistent_hashing")
+        .expect("pair presets")
+        .validate()
+        .expect("validates");
+    let prefills: Vec<Candidate> = (0..16)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(30_000 + u64::from(i)), Role::Prefill);
+            c.pair_class = 1;
+            c.key = 30_000 + i;
+            c
+        })
+        .collect();
+    let decodes: Vec<Candidate> = (0..16)
+        .map(|i| {
+            let mut c = Candidate::ready(i, WorkerId(40_000 + u64::from(i)), Role::Decode);
+            c.pair_class = 1;
+            c.key = 40_000 + i;
+            c
+        })
+        .collect();
+    let prefill_places = PoolPlaces::of_candidates(&prefills);
+    let decode_places = PoolPlaces::of_candidates(&decodes);
+    pair_engine.register_pool(&prefill_places);
+    pair_engine.register_pool(&decode_places);
+    let pair_fence = pair_engine
+        .profiles()
+        .iter()
+        .flat_map(|p| p.scorers.iter())
+        .find_map(|w| w.scorer.retirement_fence())
+        .expect("pair fence");
+    pair_fence.edit(true, |w| {
+        for r in &prefills[..6] {
+            w.retire(r.id, past_t0);
+        }
+        for r in &prefills[6..12] {
+            w.retire(r.id, past_t1);
+        }
+        for r in &decodes[..6] {
+            w.retire(r.id, past_t0);
+        }
+        for r in &decodes[6..12] {
+            w.retire(r.id, past_t1);
+        }
+    });
+    let mut pools = PairPools::of(&prefills, &decodes);
+    pools.prefill_places = Some(&prefill_places);
+    pools.decode_places = Some(&decode_places);
+    let live_pair_prefills: FxHashSet<WorkerId> = prefills[6..12].iter().map(|r| r.id).collect();
+    let live_pair_decodes: FxHashSet<WorkerId> = decodes[6..12].iter().map(|r| r.id).collect();
+    let _ = take_probes();
+    let pair = pair_engine.decide_pair(
+        &req,
+        &PoolFacts::default(),
+        pools,
+        &Constraints::default(),
+        &Constraints::default(),
+        &mut scratch,
+    );
+    assert_eq!(
+        take_probes(),
+        0,
+        "mixed-age Bits pair pass must make zero fenced.get probes"
+    );
+    let picked_pair = pair
+        .pick()
+        .expect("pair pass must pick live/expired workers");
+    let first = picked_pair.targets.first().expect("pair target");
+    let decode_id = first.pair.expect("paired decode").decode_id;
+    assert!(
+        !live_pair_prefills.contains(&first.id) && !live_pair_decodes.contains(&decode_id),
+        "pair pass must exclude still-live retired workers"
+    );
+    let exp_only = [0u32];
+    let exp_cx = Constraints {
+        places: Some(&exp_only),
+        ..Constraints::default()
+    };
+    let _ = take_probes();
+    let exp_pair = pair_engine.decide_pair(
+        &req,
+        &PoolFacts::default(),
+        pools,
+        &exp_cx,
+        &exp_cx,
+        &mut scratch,
+    );
+    assert_eq!(take_probes(), 0);
+    let exp_first = exp_pair
+        .pick()
+        .expect("expired pair admitted")
+        .targets
+        .first()
+        .copied()
+        .expect("pair target");
+    assert_eq!(
+        [
+            exp_first.id,
+            exp_first.pair.expect("paired decode").decode_id
+        ],
+        [prefills[0].id, decodes[0].id]
+    );
+    let live_only = [6u32];
+    let live_cx = Constraints {
+        places: Some(&live_only),
+        ..Constraints::default()
+    };
+    let _ = take_probes();
+    assert!(pair_engine
+        .decide_pair(
+            &req,
+            &PoolFacts::default(),
+            pools,
+            &live_cx,
+            &exp_cx,
+            &mut scratch,
+        )
+        .pick()
+        .is_none());
+    assert_eq!(take_probes(), 0);
+    let _ = take_probes();
+    assert!(pair_engine
+        .decide_pair(
+            &req,
+            &PoolFacts::default(),
+            pools,
+            &exp_cx,
+            &live_cx,
+            &mut scratch,
+        )
+        .pick()
+        .is_none());
+    assert_eq!(take_probes(), 0);
+}

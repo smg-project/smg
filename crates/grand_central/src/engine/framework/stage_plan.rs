@@ -2,17 +2,10 @@ use std::{ops::Deref, slice::Iter};
 
 use super::{Arc, Buffers, Candidate, Engine, Filter, Profile, WorkerId};
 use crate::stages::retired_workers::{
-    LiveFence, PoolPlaces, ResolveOutcome, RetiredFence, INDEX_CAP,
+    BitsMask, LiveFence, PoolPlaces, ResolveOutcome, RetiredFence, INDEX_CAP,
 };
 
 type Fences = Box<[(&'static str, Arc<RetiredFence>)]>;
-
-#[inline(always)]
-fn bit_set(words: &[u64], pos: u32) -> bool {
-    words
-        .get((pos >> 6) as usize)
-        .is_some_and(|&w| (w >> (pos & 63)) & 1 != 0)
-}
 
 #[derive(Clone, Default)]
 pub(super) struct ActiveFences(
@@ -87,7 +80,7 @@ impl ActiveFences {
         }
         let mut hits = [0u32; INDEX_CAP];
         let mut count = 0usize;
-        let mut bits: Option<&'a [u64]> = None;
+        let mut bits: Option<BitsMask<'a>> = None;
         let all = std::iter::once(first).chain(self.1.iter().map(|(_, l)| l));
         for live in all {
             match live.resolve_into(map, rows, &mut hits, &mut count) {
@@ -96,17 +89,17 @@ impl ActiveFences {
                         return RetiredRows::Scan(self);
                     }
                 }
-                ResolveOutcome::Bits(words) => {
+                ResolveOutcome::Bits(mask) => {
                     if bits.is_some() || count > 0 {
                         return RetiredRows::Scan(self);
                     }
-                    bits = Some(words);
+                    bits = Some(mask);
                 }
                 ResolveOutcome::Scan => return RetiredRows::Scan(self),
             }
         }
-        if let Some(words) = bits {
-            return RetiredRows::Bits(stage, words);
+        if let Some(mask) = bits {
+            return RetiredRows::Bits(stage, mask);
         }
         match count {
             0 => RetiredRows::None,
@@ -139,7 +132,7 @@ pub(super) enum RetiredRows<'a> {
     None,
     One(&'static str, u32),
     Few(&'static str, [u32; INDEX_CAP], u8),
-    Bits(&'static str, &'a [u64]),
+    Bits(&'static str, BitsMask<'a>),
     Scan(&'a ActiveFences),
 }
 
@@ -160,7 +153,7 @@ impl RetiredRows<'_> {
             Self::None => false,
             Self::One(_, pos) => row.position == pos,
             Self::Few(_, pos, len) => pos[..usize::from(len)].contains(&row.position),
-            Self::Bits(_, words) => bit_set(words, row.position),
+            Self::Bits(_, mask) => mask.contains(row.position),
             Self::Scan(fences) => fences.contains(row.id),
         }
     }
@@ -171,7 +164,7 @@ impl RetiredRows<'_> {
             Self::None => false,
             Self::One(_, pos) => at == pos,
             Self::Few(_, pos, len) => pos[..usize::from(len)].contains(&at),
-            Self::Bits(_, words) => bit_set(words, at),
+            Self::Bits(_, mask) => mask.contains(at),
             Self::Scan(fences) => fences.contains(id),
         }
     }
@@ -191,8 +184,8 @@ impl RetiredRows<'_> {
                 buf.keep_rows(from..len);
                 buf.is_empty().then_some(stage)
             }
-            Self::Bits(stage, words) => {
-                buf.keep_rows((0..len).filter(|&i| !bit_set(words, i)));
+            Self::Bits(stage, mask) => {
+                buf.keep_rows((0..len).filter(|&i| !mask.contains(i)));
                 buf.is_empty().then_some(stage)
             }
             Self::None | Self::Scan(_) => None,
@@ -217,8 +210,8 @@ impl RetiredRows<'_> {
                 });
                 buf.is_empty().then_some(stage)
             }
-            Self::Bits(stage, words) => {
-                buf.retain(|row| !bit_set(words, row));
+            Self::Bits(stage, mask) => {
+                buf.retain(|row| !mask.contains(row));
                 buf.is_empty().then_some(stage)
             }
             Self::Scan(fences) => fences.prune_scan(rows, buf),

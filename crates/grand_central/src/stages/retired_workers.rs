@@ -130,6 +130,7 @@ enum PoolMask {
     Few(Arc<[(u32, WorkerId, Instant)]>),
     Bits {
         words: Arc<[u64]>,
+        times: Arc<[Instant]>,
         oldest: Instant,
         newest: Instant,
     },
@@ -151,22 +152,21 @@ impl PoolMask {
             entries.sort_unstable_by_key(|&(pos, _, _)| pos);
             return Some(Self::Few(entries.into()));
         }
-        let mut iter = hits.iter();
-        let (&first_pos, &(_, first_at)) = iter.next()?;
+        let (&_, &(_, first_at)) = hits.iter().next()?;
         let mut words = vec![0u64; (len as usize).div_ceil(64)];
-        if let Some(w) = words.get_mut((first_pos >> 6) as usize) {
-            *w |= 1u64 << (first_pos & 63);
-        }
+        let mut times = vec![first_at; len as usize];
         let (mut oldest, mut newest) = (first_at, first_at);
-        for (&pos, &(_, at)) in iter {
+        for (&pos, &(_, at)) in hits {
             oldest = oldest.min(at);
             newest = newest.max(at);
-            if let Some(w) = words.get_mut((pos >> 6) as usize) {
-                *w |= 1u64 << (pos & 63);
+            if let Some(slot) = times.get_mut(pos as usize) {
+                *slot = at;
+                words[(pos >> 6) as usize] |= 1u64 << (pos & 63);
             }
         }
         Some(Self::Bits {
             words: words.into(),
+            times: times.into(),
             oldest,
             newest,
         })
@@ -361,9 +361,34 @@ impl RetiredFence {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BitsMask<'a> {
+    words: &'a [u64],
+    aged: Option<(&'a [Instant], Instant)>,
+}
+
+impl BitsMask<'_> {
+    #[inline(always)]
+    pub(crate) fn contains(self, pos: u32) -> bool {
+        if !self
+            .words
+            .get((pos >> 6) as usize)
+            .is_some_and(|&w| (w >> (pos & 63)) & 1 != 0)
+        {
+            return false;
+        }
+        let Some((times, now)) = self.aged else {
+            return true;
+        };
+        times
+            .get(pos as usize)
+            .is_some_and(|&at| now.saturating_duration_since(at) < RETIRED_WORKER_TTL)
+    }
+}
+
 pub(crate) enum ResolveOutcome<'a> {
     Hits,
-    Bits(&'a [u64]),
+    Bits(BitsMask<'a>),
     Scan,
 }
 
@@ -438,15 +463,15 @@ impl LiveFence {
                 }
                 PoolMask::Bits {
                     words,
+                    times,
                     oldest,
                     newest,
                 } => {
-                    if !live_at(*newest) {
-                        ResolveOutcome::Hits
-                    } else if live_at(*oldest) {
-                        ResolveOutcome::Bits(words)
+                    if live_at(*newest) {
+                        let aged = (!live_at(*oldest)).then_some((times.as_ref(), self.1));
+                        ResolveOutcome::Bits(BitsMask { words, aged })
                     } else {
-                        ResolveOutcome::Scan
+                        ResolveOutcome::Hits
                     }
                 }
             };
