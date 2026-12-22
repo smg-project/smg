@@ -2001,6 +2001,12 @@ fn typed_poll<T: DeserializeOwned + Validate + Normalizable + 'static>(
 fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> Result<ValidatedJson<T>, Response> {
+    if let Some(poll_fn) = direct_poll_chat_fn::<T>() {
+        if let std::task::Poll::Ready(res) = poll_fn(bytes) {
+            return res;
+        }
+        return stock(Bytes::new());
+    }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let mut de = serde_json::Deserializer::from_str(text);
         let guard = crate::kind_read::enter_direct::<T>();
@@ -6288,5 +6294,115 @@ mod pool_tests {
             .await
             .unwrap_or_default();
         assert_eq!(db, sb);
+    }
+
+    #[tokio::test]
+    async fn chat_fast_json_matches_stock_parity_across_plain_resumed_and_error_cases() {
+        use crate::chat::ChatCompletionRequest;
+
+        let depth_body = |depth: usize| -> String {
+            let (open, close) = ("[".repeat(depth - 1), "]".repeat(depth - 1));
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"ext":{open}{close}}}"#
+            )
+        };
+        let depth_ok = depth_body(127);
+        let depth_err = depth_body(128);
+        let mid_depth = |depth: usize| -> String {
+            let n = depth.saturating_sub(5);
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"system","content":"s"}},{{"role":"user","content":[{{"type":"text","text":"x","e":{}{}}}]}}]}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        let mid_d127 = mid_depth(127);
+        let mid_d128 = mid_depth(128);
+        let cases: &[&[u8]] = &[
+            br#"{"model":"m","messages":[{"role":"system","content":"You are helpful."},{"role":"developer","content":"Be brief."},{"role":"user","content":"Hello!"},{"role":"assistant","content":"Hi there!"}]}"#,
+            "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"你好世界 🚀 café\"}]}".as_bytes(),
+            br#"{"model":"gpt\u002d4","messages":[{"role":"user","content":"line1\n\"quoted\"\t\\end \ud83d\ude80"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":"auto","stream":true,"temperature":0.5,"custom_a":1,"custom_b":[true,null],"custom_a":2}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"none","stream":null}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"required","stream":false}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":"f"}}}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"},"stop":["\n","END"],"stream_options":{"include_usage":true},"reasoning_effort":"medium","thinking":{"type":"enabled"},"metadata":{"k":"v"},"modalities":["text"],"logit_bias":{"1":0.5},"stop_token_ids":[1,2]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"reasoning_effort":1024,"tool_choice":null}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":"a","stop":"b"}"#,
+            "{\n  \"model\": \"m\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"s\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ]\n}".as_bytes(),
+            br#"  { "messages" : [ { "content" : "hi" , "role" : "user" , "name" : "alice" } , { "role" : "assistant" , "content" : null } ] , "model" : "m" }  "#,
+            br#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}]}"#,
+            br#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"},{"role":"user","content":"thanks"}]}"#,
+            depth_ok.as_bytes(),
+            depth_err.as_bytes(),
+            mid_d127.as_bytes(),
+            mid_d128.as_bytes(),
+            br#"{"model":"m","messages":[]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":9.0}"#,
+            b"\xff\xfe",
+            br"{broken",
+            br#"{"model":"m","messages":[{"role":"user","content":"hi""#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"},]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}]} trailing"#,
+            br#"{"model":"a","model":"b","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"a","mod\u0065l":"b","messages":[{"role":"user","content":"hi"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true,"stream":false}"#,
+            br#"{"model":"m"}"#,
+            br#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            b"{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"a\x01b\"}]}",
+            br#"{"model":"m","messages":[{"role":"user","content":"\udc00"}]}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":1e400}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"Summarize."}],"temperature":0.7,"max_tokens":128,"stream":true,"skip_special_tokens":null,"chat_template_kwargs":{"enable_thinking":true}}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":0}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":1.5}"#,
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":"bad"}"#,
+            b"\x0c{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+        ];
+
+        for &raw in cases {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(Bytes::copy_from_slice(raw)))
+                .unwrap_or_default();
+            let fast = ValidatedJson::<ChatCompletionRequest>::from_request(req, &()).await;
+            let base = stock::<ChatCompletionRequest>(Bytes::copy_from_slice(raw));
+            match (fast, base) {
+                (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                    assert_eq!(
+                        serde_json::to_value(&a).ok(),
+                        serde_json::to_value(&b).ok(),
+                        "accepted mismatch for {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.status(), b.status(), "status mismatch");
+                    assert_eq!(
+                        a.extensions().get::<RejectionCode>(),
+                        b.extensions().get::<RejectionCode>(),
+                        "rejection code mismatch"
+                    );
+                    let ba = axum::body::to_bytes(a.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    assert_eq!(
+                        ba,
+                        bb,
+                        "error body mismatch for {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (a, b) => panic!(
+                    "outcome mismatch ({} vs {}) for {:?}",
+                    a.is_ok(),
+                    b.is_ok(),
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+        }
     }
 }

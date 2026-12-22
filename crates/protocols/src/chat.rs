@@ -1987,13 +1987,8 @@ pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
             model: String::new(),
             cold: std::task::Poll::Pending,
         };
-        let mut de = serde_json::Deserializer::from_str(text);
-        let guard = crate::kind_read::enter_direct::<ChatCompletionRequest>();
-        let parsed = de.deserialize_map(ChatPollVisitor(&mut slot));
-        drop(guard);
-        if let Ok(is_hot) = parsed {
-            if de.end().is_ok() {
-                drop(de);
+        if fast_json::has_object_bounds(text) {
+            if let Some(is_hot) = fast_json::parse(text, &mut slot, std::marker::PhantomData::<B>) {
                 drop(bytes);
                 if !is_hot {
                     if let std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req))) =
@@ -2051,6 +2046,420 @@ pub(crate) fn typed_poll_chat<B: Into<bytes::Bytes>>(bytes: B) -> ChatPoll {
         }
     }
     crate::validated::poll_stock_ready(bytes)
+}
+
+#[cfg(feature = "axum")]
+mod fast_json {
+    use std::{marker::PhantomData as PD, mem::take, task::Poll};
+
+    use de::{DeserializeSeed as DS, MapAccess as MA};
+
+    use super::*;
+    use crate::{
+        common::deserialize_optional_arc_slice as de_tools,
+        kind_read::{enter_direct, list, push_fast_rest, push_late_tag, Sink},
+        validated::ValidatedJson,
+    };
+
+    type Req = ChatCompletionRequest;
+    use ChatRequestField as F;
+
+    macro_rules! de_wrap {
+        ($n:ident, $t:ty, $f:path) => {
+            struct $n($t);
+            impl<'de> Deserialize<'de> for $n {
+                fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                    $f(d).map(Self)
+                }
+            }
+        };
+    }
+    de_wrap!(ArcTools, Option<Arc<[Tool]>>, de_tools);
+    de_wrap!(ReasoningOpt, Option<String>, deserialize_reasoning_effort);
+    de_wrap!(ChatMessages, Vec<ChatMessage>, list);
+    de_wrap!(Rv, ChatMessageKind, ChatMessageKind::deserialize);
+
+    struct Cold<T>(T);
+    impl<'de, S: DS<'de>> DS<'de> for Cold<S> {
+        type Value = S::Value;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<S::Value, D::Error> {
+            self.0.deserialize(d)
+        }
+    }
+    impl<'de, A: MA<'de>> MA<'de> for Cold<A> {
+        type Error = A::Error;
+        fn next_key_seed<K: DS<'de>>(&mut self, s: K) -> Result<Option<K::Value>, A::Error> {
+            self.0.next_key_seed(Cold(s))
+        }
+        fn next_value_seed<V: DS<'de>>(&mut self, s: V) -> Result<V::Value, A::Error> {
+            self.0.next_value_seed(Cold(s))
+        }
+    }
+
+    struct OneMsg(Option<ChatMessage>);
+    impl Sink<ChatMessage> for OneMsg {
+        type Target = Self;
+        fn ensure_vec(&mut self, _: bool) -> &mut Self {
+            self
+        }
+        fn push(&mut self, v: ChatMessage, _: bool) {
+            self.0 = Some(v);
+        }
+    }
+    impl<'de> de::Visitor<'de> for OneMsg {
+        type Value = ChatMessage;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("msg")
+        }
+        #[cold]
+        fn visit_map<A: MA<'de>>(mut self, m: A) -> Result<ChatMessage, A::Error> {
+            let mut m = Cold(m);
+            match m.next_key::<&'de str>()? {
+                Some("role") => push_fast_rest(m.next_value::<Rv>()?.0, m, &mut self)?,
+                Some(k) => push_late_tag(k.into(), &mut None, &mut self, m)?,
+                None => return Err(de::Error::missing_field("role")),
+            }
+            self.0.ok_or_else(|| de::Error::missing_field("role"))
+        }
+    }
+    impl<'de> Deserialize<'de> for OneMsg {
+        fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            de.deserialize_map(Self(None)).map(|m| Self(Some(m)))
+        }
+    }
+
+    fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
+        let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
+        Some((stream.next()?.ok()?, stream.byte_offset()))
+    }
+
+    fn mark(seen: &mut u64, field: ChatRequestField) -> Option<()> {
+        (*seen & field.bit() == 0).then(|| *seen |= field.bit())
+    }
+
+    fn parts(slot: &mut ChatPollSlot) -> (&mut Vec<ChatMessage>, &mut String) {
+        match &mut slot.cold {
+            Poll::Ready(Ok(ValidatedJson(r))) => (&mut r.messages, &mut r.model),
+            _ => (&mut slot.messages, &mut slot.model),
+        }
+    }
+
+    fn is_ws(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+    }
+
+    #[cold]
+    fn spill_cold(slot: &mut ChatPollSlot) -> Option<&mut Req> {
+        if matches!(slot.cold, Poll::Pending) {
+            let (m, s, o) = (take(&mut slot.messages), take(&mut slot.model), Map::new());
+            let w = wire_default_chat_request_with;
+            slot.cold = Poll::Ready(Ok(ValidatedJson(w(m, s, o))));
+        }
+        match &mut slot.cold {
+            Poll::Ready(Ok(ValidatedJson(r))) => Some(r),
+            _ => None,
+        }
+    }
+
+    struct Cursor<'a, B>(&'a str, PD<B>);
+
+    impl<'a, B> Cursor<'a, B> {
+        fn skip_ws(&mut self) {
+            if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
+                self.skip_ws_slow();
+            }
+        }
+
+        #[cold]
+        fn skip_ws_slow(&mut self) {
+            let n = self.0.bytes().take_while(|&b| is_ws(b)).count();
+            self.0 = self.0.get(n..).unwrap_or("");
+        }
+
+        fn eat(&mut self, expected: u8) -> Option<()> {
+            self.0 = self.0.strip_prefix(expected as char)?;
+            Some(())
+        }
+
+        fn sep(&mut self, byte: u8) -> Option<()> {
+            self.skip_ws();
+            self.eat(byte)?;
+            self.skip_ws();
+            Some(())
+        }
+
+        fn next_or_end(&mut self, close: u8) -> Option<bool> {
+            self.skip_ws();
+            if self.eat(b',').is_some() {
+                self.skip_ws();
+                return Some(true);
+            }
+            self.eat(close).map(|()| false)
+        }
+
+        #[inline(always)]
+        fn read_str_body(&mut self, rest: &'a str) -> Option<&'a str> {
+            for (i, &b) in rest.as_bytes().iter().take(8).enumerate() {
+                if b == b'"' {
+                    self.0 = rest.get(i + 1..)?;
+                    return rest.get(..i);
+                }
+                (b != b'\\' && b >= 0x20).then_some(())?;
+            }
+            (rest.len() > 8).then(|| self.read_str_long(rest, 8))?
+        }
+
+        #[inline(never)]
+        fn read_str_long(&mut self, rest: &'a str, mut off: usize) -> Option<&'a str> {
+            let bytes = rest.as_bytes();
+            #[cfg(target_endian = "little")]
+            for &c in bytes.get(off..)?.as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(c);
+                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if mask != 0 {
+                    off += (mask.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                off += 8;
+            }
+            for &b in bytes.get(off..)? {
+                if b == b'"' {
+                    self.0 = rest.get(off + 1..)?;
+                    return rest.get(..off);
+                }
+                (b != b'\\' && b >= 0x20).then_some(())?;
+                off += 1;
+            }
+            None
+        }
+
+        #[inline(always)]
+        fn try_plain_message(&mut self, messages: &mut Vec<ChatMessage>) -> Option<()> {
+            let a = self.0.strip_prefix(r#"{"role":""#)?;
+            let (role, rest) = match *a.as_bytes().first()? {
+                b'u' => (0u8, a.strip_prefix("user")?),
+                b's' => (1u8, a.strip_prefix("system")?),
+                b'a' => (2u8, a.strip_prefix("assistant")?),
+                b'd' => (3u8, a.strip_prefix("developer")?),
+                _ => return None,
+            };
+            self.0 = rest.strip_prefix(r#"","content":"#)?;
+            let s = if let Some(s) = self.read_str_body(self.0.strip_prefix('"')?) {
+                self.eat(b'}')?;
+                s.to_owned()
+            } else {
+                self.resume::<0, _>(stream_one)
+                    .filter(|_| self.eat(b'}').is_some())?
+            };
+            let content = MessageContent::Text(s);
+            macro_rules! plain_msg {
+                ($v:ident) => {
+                    ChatMessage::$v {
+                        content,
+                        name: None,
+                        ext: Default::default(),
+                    }
+                };
+            }
+            messages.push(match role {
+                0 => plain_msg!(User),
+                1 => plain_msg!(System),
+                2 => ChatMessage::Assistant {
+                    content: Some(content),
+                    refusal: None,
+                    name: None,
+                    audio: None,
+                    tool_calls: None,
+                    function_call: None,
+                    reasoning: AssistantReasoning::default(),
+                    ext: KimiAssistantExt::default(),
+                },
+                _ => plain_msg!(Developer),
+            });
+            Some(())
+        }
+
+        #[inline(never)]
+        fn resume<const L: usize, R>(&mut self, f: fn(&'a str) -> Option<(R, usize)>) -> Option<R> {
+            let s = self.0;
+            let _g = (L > 0).then(enter_direct::<ChatCompletionRequest>);
+            let (val, n) = f(s)?;
+            (L == 0 || n < L * 2 || !exceeds_depth(s.as_bytes().get(..n)?, L)).then_some(())?;
+            self.0 = s.get(n..)?;
+            Some(val)
+        }
+
+        fn opt_bool(&mut self) -> Option<Option<bool>> {
+            let (n, val) = match self.0.as_bytes() {
+                [b't', b'r', b'u', b'e', ..] => (4, Some(true)),
+                [b'f', b'a', b'l', b's', b'e', ..] => (5, Some(false)),
+                [b'n', b'u', b'l', b'l', ..] => (4, None),
+                _ => return None,
+            };
+            self.0 = self.0.get(n..)?;
+            Some(val)
+        }
+
+        #[expect(deprecated, reason = "deprecated ChatCompletionRequest wire fields")]
+        #[inline(never)]
+        fn read_opt(&mut self, key: &str, req: &mut Req, seen: &mut u64) -> Option<()> {
+            let Some(field) = F::from_str(key) else {
+                let v = self.resume::<127, _>(stream_one)?;
+                req.other.insert(key.to_owned(), v);
+                return Some(());
+            };
+            mark(seen, field)?;
+            macro_rules! opt_fields {
+                (b: [$($b:ident => $fb:ident : $d:expr),*], u: [$($u:ident => $fu:ident),*], s: [$($s:ident => $fs:ident),*]) => {
+                    match field {
+                        F::Tools => write_fresh_field(&mut req.tools, self.resume::<127, _>(stream_one::<ArcTools>)?.0),
+                        F::ReasoningEffort => write_fresh_field(&mut req.reasoning_effort, self.resume::<0, _>(stream_one::<ReasoningOpt>)?.0),
+                        F::ToolChoice => write_fresh_field(&mut req.tool_choice, match self.0.as_bytes() {
+                            [b'"', b'a', b'u', b't', b'o', b'"', ..] => { self.0 = self.0.get(6..)?; Some(ToolChoice::Value(ToolChoiceValue::Auto)) }
+                            [b'"', b'n', b'o', b'n', b'e', b'"', ..] => { self.0 = self.0.get(6..)?; Some(ToolChoice::Value(ToolChoiceValue::None)) }
+                            [b'"', b'r', b'e', b'q', b'u', b'i', b'r', b'e', b'd', b'"', ..] => { self.0 = self.0.get(10..)?; Some(ToolChoice::Value(ToolChoiceValue::Required)) }
+                            _ => self.resume::<127, _>(stream_one)?,
+                        }),
+                        $(F::$b => req.$fb = self.opt_bool()?.unwrap_or($d),)*
+                        $(F::$u => write_fresh_field(&mut req.$fu, self.resume::<0, _>(stream_one)?),)*
+                        $(F::$s => write_fresh_field(&mut req.$fs, self.resume::<127, _>(stream_one)?),)*
+                        _ => return None,
+                    }
+                };
+            }
+            opt_fields! {
+                b: [Stream => stream: false, Logprobs => logprobs: false, NoStopTrim => no_stop_trim: false, IgnoreEos => ignore_eos: false, ContinueFinalMessage => continue_final_message: false, ReturnHiddenStates => return_hidden_states: false, ReturnPromptText => return_prompt_text: false, SkipSpecialTokens => skip_special_tokens: true, SeparateReasoning => separate_reasoning: true, StreamReasoning => stream_reasoning: true],
+                u: [ParallelToolCalls => parallel_tool_calls, AddGenerationPrompt => add_generation_prompt, ReturnAudio => return_audio, MaxTokens => max_tokens, MaxCompletionTokens => max_completion_tokens, N => n, TopLogprobs => top_logprobs, MinTokens => min_tokens, Temperature => temperature, TopP => top_p, PresencePenalty => presence_penalty, FrequencyPenalty => frequency_penalty, MinP => min_p, RepetitionPenalty => repetition_penalty, Seed => seed, TopK => top_k, SamplingSeed => sampling_seed, PromptCacheKey => prompt_cache_key, SafetyIdentifier => safety_identifier, ServiceTier => service_tier, Verbosity => verbosity, LoraPath => lora_path, Rid => rid, Regex => regex, Ebnf => ebnf],
+                s: [ChatTemplateKwargs => chat_template_kwargs, SessionParams => session_params, Stop => stop, StreamOptions => stream_options, ResponseFormat => response_format, Thinking => thinking, Metadata => metadata, Modalities => modalities, LogitBias => logit_bias, StopTokenIds => stop_token_ids, Functions => functions, FunctionCall => function_call]
+            }
+            Some(())
+        }
+        fn read_messages(&mut self, start: &'a str) -> Option<Vec<ChatMessage>> {
+            let fast = start.strip_suffix('}').filter(|a| a.ends_with(']'));
+            if let Some(a) = fast.or_else(|| trim_tail(start)) {
+                let (mut de, _g) = (serde_json::Deserializer::from_str(a), enter_direct::<Req>());
+                if let Some(m) = list(&mut de).ok().filter(|_| de.end().is_ok()) {
+                    self.0 = "}";
+                    return (a.len() < 254 || !exceeds_depth(a.as_bytes(), 127)).then_some(m);
+                }
+            }
+            self.0 = start;
+            Some(self.resume::<127, _>(stream_one::<ChatMessages>)?.0)
+        }
+
+        #[cold]
+        fn serde_fallback(t: &str, slot: &mut ChatPollSlot) -> Option<bool> {
+            slot.messages.clear();
+            slot.model.clear();
+            slot.cold = Poll::Pending;
+            let (mut de, _g) = (serde_json::Deserializer::from_str(t), enter_direct::<Req>());
+            let r = de.deserialize_map(ChatPollVisitor(slot)).ok();
+            r.filter(|_| de.end().is_ok())
+        }
+    }
+
+    fn trim_tail(s: &str) -> Option<&str> {
+        let i = s.as_bytes().iter().rposition(|&c| !is_ws(c))?;
+        let a = s.get(..i)?;
+        (s.as_bytes().get(i) == Some(&b'}') && a.ends_with('\n')).then_some(a)
+    }
+
+    #[inline(never)]
+    fn exceeds_depth(slice: &[u8], limit: usize) -> bool {
+        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let (c, r) = slice.as_chunks::<224>();
+        let n: usize = c.iter().map(|x| opens(x)).sum();
+        if n + r.len() < limit || n + opens(r) < limit {
+            return false;
+        }
+        let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+        for &b in slice {
+            match (in_str, esc, b) {
+                (true, true, _) => esc = false,
+                (true, false, b'\\') => esc = true,
+                (true, false, b'"') => in_str = false,
+                (false, _, b'"') => in_str = true,
+                (false, _, b'{' | b'[') if depth + 1 >= limit => return true,
+                (false, _, b'{' | b'[') => depth += 1,
+                (false, _, b'}' | b']') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(super) fn has_object_bounds(text: &str) -> bool {
+        let (b, p) = (text.as_bytes(), |&&c: &&u8| !is_ws(c));
+        (b.first() == Some(&b'{') && b.last() == Some(&b'}'))
+            || (b.iter().find(p) == Some(&b'{') && b.iter().rev().find(p) == Some(&b'}'))
+    }
+
+    #[inline(never)]
+    pub(super) fn parse<B>(t: &str, slot: &mut ChatPollSlot, tag: PD<B>) -> Option<bool> {
+        let (mut cur, mut seen, mut model_slice) = (Cursor(t, tag), 0u64, None);
+        cur.sep(b'{')?;
+        loop {
+            let key = if let Some(a) = cur.0.strip_prefix(r#""model":"#) {
+                cur.0 = a;
+                "model"
+            } else if let Some(a) = cur.0.strip_prefix(r#""messages":"#) {
+                cur.0 = a;
+                "messages"
+            } else {
+                let b = cur.0.strip_prefix('"')?;
+                let Some(k) = cur.read_str_body(b) else {
+                    let esc = b.bytes().take_while(|&c| c != b'"').any(|c| c == b'\\');
+                    return esc.then(|| Cursor::<B>::serde_fallback(t, slot))?;
+                };
+                cur.sep(b':')?;
+                k
+            };
+            cur.skip_ws();
+            match key {
+                "model" => {
+                    mark(&mut seen, F::Model)?;
+                    match cur.0.strip_prefix('"').and_then(|b| cur.read_str_body(b)) {
+                        Some(s) => model_slice = Some(s),
+                        None => write_fresh_field(parts(slot).1, cur.resume::<0, _>(stream_one)?),
+                    }
+                }
+                "messages" => {
+                    mark(&mut seen, F::Messages)?;
+                    let (msgs, start) = (parts(slot).0, cur.0);
+                    cur.sep(b'[')?;
+                    if cur.eat(b']').is_none() {
+                        loop {
+                            let item = cur.0;
+                            if cur.try_plain_message(msgs).is_none() {
+                                if msgs.is_empty() {
+                                    write_fresh_field(msgs, cur.read_messages(start)?);
+                                    break;
+                                }
+                                cur.0 = item;
+                                msgs.push(cur.resume::<126, _>(stream_one::<OneMsg>)?.0?);
+                            }
+                            if !cur.next_or_end(b']')? {
+                                break;
+                            }
+                        }
+                    }
+                }
+                other => cur.read_opt(other, spill_cold(slot)?, &mut seen)?,
+            }
+            if !cur.next_or_end(b'}')? {
+                break;
+            }
+        }
+        cur.skip_ws();
+        let req_mask = F::Messages.bit() | F::Model.bit();
+        (cur.0.is_empty() && (seen & req_mask) == req_mask).then_some(())?;
+        if let Some(m) = model_slice {
+            write_fresh_field(parts(slot).1, m.to_owned());
+        }
+        Some(matches!(slot.cold, Poll::Pending))
+    }
 }
 
 /// Hand-written `Deserialize` for [`ChatCompletionRequest`]: initializes one
