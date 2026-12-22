@@ -315,7 +315,9 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) {
+    /// Returns whether any enforced queue level gained room.
+    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+        let mut gained = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let free = self.pools[pool].free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
@@ -323,10 +325,12 @@ impl LoadLimits {
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
                     free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    gained |= has;
                 }
             }
         }
         self.moved_counted(pool, was, is);
+        gained
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
@@ -848,8 +852,8 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
+    /// we cleared. Answers whether this restate cleared an overload mark or
+    /// restored room on an enforced queue level.
     pub(super) fn restated(&self, read: u64, is: u64) -> bool {
         let mut was = read;
         loop {
@@ -858,9 +862,10 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut reopened = cleared;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
+                        reopened |= self.load_limits.moved(self.pool, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged();
@@ -868,9 +873,9 @@ impl Since {
                     }
                     if was != read {
                         // The judgment read the tally before a pick or a clear that ran since.
-                        cleared |= self.rejudged();
+                        reopened |= self.rejudged();
                     }
-                    return cleared;
+                    return reopened;
                 }
                 Err(now) => was = now,
             }

@@ -32,15 +32,16 @@ use smg_worker::{
 use tokio::{net::TcpListener, task::JoinSet};
 
 use super::{
-    super::{DeferredDrops, Held},
-    expiring_queued_rule,
+    super::{at_the_in_flight_read, uncounted_bit, BandTerms, DeferredDrops, Held, OVER_MASK},
+    at_the_rejudge, expiring_queued_rule,
     index::index_matches_bindings,
-    load_limit, load_panics, look, on_join_runtime_state, ranked, worker_id, Admitted,
+    load_limit, load_panics, look, on_join_runtime_state, ranked, worker_id, Admitted, BandEntries,
     DecisionClock, Hold, IncrementalSink, Lease, LoadLimitRule, LoadLimits, Part, QueuedSample,
     Role, Side, SignalSample, Target, WorkerId, WorkerVerdict, COUNT_ONLY, DECODES, FIRST, MAX_AGE,
     MODEL, QUEUED,
 };
 use crate::{
+    document::spec::QueueOrder,
     load::signals::SignalColumn,
     stages::cost_terms::CostTerm,
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
@@ -51,6 +52,7 @@ type HeldOfStep = Rc<dyn Fn(&dyn Worker)>;
 thread_local! {
     static HELD_OF_STEP: RefCell<Option<HeldOfStep>> = const { RefCell::new(None) };
     static PROVENANCE_PROBES: Cell<usize> = const { Cell::new(0) };
+    static PENDING_RETRY_PROBES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(in crate::engine::framework::admission) fn count_provenance_probe() {
@@ -61,6 +63,16 @@ fn provenance_probes(f: impl FnOnce()) -> usize {
     PROVENANCE_PROBES.with(|count| count.set(0));
     f();
     PROVENANCE_PROBES.with(Cell::get)
+}
+
+pub(in crate::engine::framework::admission) fn count_pending_retry_probe() {
+    PENDING_RETRY_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+fn pending_retry_probes(f: impl FnOnce()) -> usize {
+    PENDING_RETRY_PROBES.with(|count| count.set(0));
+    f();
+    PENDING_RETRY_PROBES.with(Cell::get)
 }
 
 struct HeldOfHookGuard;
@@ -127,6 +139,32 @@ fn assert_kept_invariants(admitted: &Admitted) {
     assert_eq!(
         ref_pairs, list_pairs,
         "key_lists provenance must stay 1-to-1 with Known::lists"
+    );
+    let mut expected_retry = Vec::new();
+    for &k in &kept.retry.keys {
+        let held = kept
+            .workers
+            .get(&k)
+            .expect("retry key must exist in workers");
+        let mut nums: Vec<u64> = held.of.iter().map(|m| m.load_limits.number()).collect();
+        nums.sort_unstable();
+        nums.dedup();
+        for num in nums {
+            expected_retry.push((num, k));
+        }
+    }
+    let mut actual_retry = Vec::new();
+    for (&num, ks) in &kept.retry.by_limits {
+        assert!(!ks.is_empty(), "retry.by_limits must not retain empty sets");
+        for &k in ks {
+            actual_retry.push((num, k));
+        }
+    }
+    expected_retry.sort_unstable_by_key(|&(n, (id, r))| (n, id.0, r));
+    actual_retry.sort_unstable_by_key(|&(n, (id, r))| (n, id.0, r));
+    assert_eq!(
+        actual_retry, expected_retry,
+        "retry.by_limits must stay 1-to-1 with retry.keys x Held::of"
     );
 }
 
@@ -3037,9 +3075,15 @@ async fn join_time_restate_expired_routing_state_panic_uncounts_expired_prefill_
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let mut admitted = Admitted::new(1);
         admitted.name_signals(std::slice::from_ref(&held));
-        let prefill_rule = LoadLimitRule {
+        let prefill_report_only = LoadLimitRule {
             role: "prefill",
             index: 0,
+            pool: 0,
+            ..load_limit(&[(QUEUED, 1.0)], 1.0, None)
+        };
+        let prefill_rule = LoadLimitRule {
+            role: "prefill",
+            index: 1,
             pool: 0,
             signals: [(held, 1.0)].into_iter().collect(),
             ..load_limit(
@@ -3050,7 +3094,7 @@ async fn join_time_restate_expired_routing_state_panic_uncounts_expired_prefill_
         };
         let decode_rule = LoadLimitRule {
             role: "decode",
-            index: 1,
+            index: 2,
             pool: 1,
             ..load_limit(
                 &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
@@ -3065,7 +3109,7 @@ async fn join_time_restate_expired_routing_state_panic_uncounts_expired_prefill_
         admitted.admit(
             "pd",
             (i32::MIN, -1),
-            vec![prefill_rule, decode_rule],
+            vec![prefill_report_only, prefill_rule, decode_rule],
             enforce,
             [0],
         );
@@ -3172,4 +3216,571 @@ async fn join_time_restate_expired_routing_state_panic_uncounts_expired_prefill_
         assert_kept_invariants(&admitted);
         drop((list_p1, list_p2, list_d1, list_d2));
     }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn uncount_expired_does_not_skip_overloaded_worker_racing_with_unpicked_cancellation() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let mask = Arc::new(AtomicU8::new(0));
+    let worker = panicking_reads(
+        ready_worker("http://unpick-race:8000", MODEL),
+        Arc::clone(&mask),
+    );
+    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(2), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let held = SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&held));
+    let rule = LoadLimitRule {
+        signals: [(held, 1.0)].into_iter().collect(),
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 3.0)],
+            5.0,
+            Some(&tally),
+        )
+    };
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    admitted.admit("single", (i32::MIN, -1), vec![rule], enforce, [0]);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("single");
+    let id = worker_id(&*worker);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    admitted.staffed(&lim, 0, (&list, &[id], None), Some(&s0), &clock, t0);
+    assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+    assert!(lim.open());
+
+    let member = admitted.member_of(&lim, 0, (id, 0)).expect("member");
+    let part = Part::default();
+    member.picked(part, 0);
+    assert!(!lim.open(), "unsent pick fills worker at 2 + 3 = 5");
+
+    let t_past = t0 + MAX_AGE + Duration::from_millis(10);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_t_past = t_past;
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_ran_flag = Arc::clone(&hook_ran);
+    at_the_rejudge(move || {
+        hook_ran_flag.store(true, SeqCst);
+        let (woke, faults) = hook_admitted.refresh(&hook_clock, hook_t_past);
+        assert!(!woke);
+        assert_eq!(faults, 1);
+    });
+    // `unpicked` drops `on` to (0, 0, 0) before `rejudged` hits the hook and attempts CAS.
+    member.unpicked(part, 0, true);
+    assert!(hook_ran.load(SeqCst), "rejudge hook must have fired");
+
+    assert!(
+        !lim.book(part, FIRST),
+        "concurrent cancellation must not reopen an expired worker whose deadline was parked"
+    );
+    assert!(!lim.open());
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true)
+    );
+    assert_eq!(
+        admitted.refresh(&clock, t_past + Duration::from_millis(1)),
+        (false, 0)
+    );
+
+    mask.store(0, SeqCst);
+    let t_heal = t_past + Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(1), t_heal);
+    monitor.flush_pushed_for_test();
+    assert_eq!(
+        admitted.reported(&monitor.load_snapshot(), &clock, t_heal),
+        0
+    );
+    assert!(lim.open());
+    assert!(lim.book(part, FIRST));
+    lim.unbook(FIRST);
+    assert_kept_invariants(&admitted);
+    drop(list);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn uncount_expired_protects_infinite_cap_store_with_restate_turn_against_concurrent_takes() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let mask0 = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(
+        ready_worker("http://turn-cap-0:8000", MODEL),
+        Arc::clone(&mask0),
+    );
+    let w1 = ready_worker("http://turn-cap-1:8000", MODEL);
+    assert!(registry.register(Arc::clone(&w0)).is_some());
+    assert!(registry.register(Arc::clone(&w1)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = Arc::new(DecisionClock::new());
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(8), t0);
+    monitor.apply_pushed_load(&w1, 0, &QueuedSample(8), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let held = SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&held));
+    let in_flight_rule = LoadLimitRule {
+        index: 0,
+        ..load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None)
+    };
+    let token_rule = LoadLimitRule {
+        index: 1,
+        signals: [(held, 1.0)].into_iter().collect(),
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)],
+            10.0,
+            Some(&tally),
+        )
+    };
+    let entry = BandTerms {
+        bands: (i32::MIN, -1),
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    };
+    let sized = Hold {
+        enforce: true,
+        entries: BandEntries::of([entry]),
+        ..COUNT_ONLY
+    };
+    admitted.admit(
+        "first_fit",
+        (i32::MIN, -1),
+        vec![in_flight_rule, token_rule],
+        sized,
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("first_fit");
+    let (id0, id1) = (worker_id(&*w0), worker_id(&*w1));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0), Arc::clone(&w1)]);
+    admitted.staffed(&lim, 0, (&list, &[id0, id1], None), Some(&s0), &clock, t0);
+    assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+
+    let t1 = t0 + Duration::from_secs(5);
+    monitor.apply_pushed_load(&w1, 0, &QueuedSample(8), t1);
+    monitor.flush_pushed_for_test();
+    assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t1), 0);
+
+    let three_tokens = Part {
+        tokens: 3,
+        uncached: 0,
+    };
+    assert!(
+        !lim.fits(three_tokens, FIRST),
+        "baseline: neither worker at 8/10 fits a 3-token ticket"
+    );
+
+    let turn_before = restate_count(&admitted, &lim, id0);
+    let t_past = t0 + MAX_AGE + Duration::from_millis(10);
+    mask0.store(PANIC_ROUTING_STATE, SeqCst);
+
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_flag = Arc::clone(&fired);
+    at_the_in_flight_read(move || {
+        fired_flag.store(true, SeqCst);
+        let (_, faults) = hook_admitted.refresh(&hook_clock, t_past);
+        assert_eq!(faults, 1);
+    });
+    let admitted_three = lim.fits(three_tokens, FIRST);
+    assert!(fired.load(SeqCst), "in-flight read hook must have fired");
+    assert!(
+        !admitted_three,
+        "uncount_expired must wrap cap=INFINITY in worker::Turn so concurrent takes cannot admit a 3-token ticket"
+    );
+
+    let turn_after = restate_count(&admitted, &lim, id0);
+    assert_eq!(turn_after & 1, 0, "restating turn must remain balanced");
+    assert_eq!(
+        turn_after,
+        turn_before + 2,
+        "uncount_expired must bump restating through a complete Turn"
+    );
+    assert_eq!(
+        admitted.refresh(&clock, t_past + Duration::from_millis(1)),
+        (false, 0)
+    );
+
+    // Post-turn rejudge protocol: heal w0, arm a deferred rejudge request, and expire again.
+    mask0.store(0, SeqCst);
+    let t_heal = t_past + Duration::from_secs(1);
+    monitor.apply_pushed_load(&w0, 0, &QueuedSample(8), t_heal);
+    monitor.flush_pushed_for_test();
+    assert_eq!(
+        admitted.reported(&monitor.load_snapshot(), &clock, t_heal),
+        0
+    );
+    lim.waits(true);
+    let m0 = admitted.member_of(&lim, 0, (id0, 0)).expect("w0 member");
+    m0.load.rejudge.store(true, SeqCst);
+    mask0.store(PANIC_ROUTING_STATE, SeqCst);
+    let t_exp2 = t_heal + MAX_AGE + Duration::from_millis(10);
+    assert_eq!(
+        admitted.refresh(&clock, t_exp2),
+        (true, 1),
+        "sized pool deferred rejudge during uncount_expired must wake waiters"
+    );
+    assert!(
+        !m0.load.rejudge.load(SeqCst),
+        "uncount_expired must drain load.rejudge after its Turn"
+    );
+    lim.waits(false);
+    assert_kept_invariants(&admitted);
+    drop(list);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn pending_retry_chain_traverses_affected_admissions_linearly_without_scanning_unrelated() {
+    const CHAIN: usize = 24;
+    const UNRELATED: usize = 48;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut chain_raw: Vec<(WorkerId, Arc<dyn Worker>, Arc<AtomicU8>)> = (0..CHAIN)
+        .map(|i| {
+            let mask = Arc::new(AtomicU8::new(0));
+            let w = panicking_reads(
+                ready_worker(&format!("http://chain-k-{i}:8000"), MODEL),
+                Arc::clone(&mask),
+            );
+            assert!(registry.register(Arc::clone(&w)).is_some());
+            (worker_id(&*w), w, mask)
+        })
+        .collect();
+    // Sort by Key order so K_i sits on (A_{i-1}, A_i) against sort order when A_N joins.
+    chain_raw.sort_by_key(|(id, ..)| *id);
+
+    let unrelated: Vec<(WorkerId, Arc<dyn Worker>, Arc<AtomicU8>)> = (0..UNRELATED)
+        .map(|i| {
+            let mask = Arc::new(AtomicU8::new(0));
+            let w = panicking_reads(
+                ready_worker(&format!("http://unrel-u-{i}:8000"), MODEL),
+                Arc::clone(&mask),
+            );
+            assert!(registry.register(Arc::clone(&w)).is_some());
+            (worker_id(&*w), w, mask)
+        })
+        .collect();
+
+    let fresh_other = ready_worker("http://fresh-other:8000", MODEL);
+    let fresh_tail = ready_worker("http://fresh-tail:8000", MODEL);
+    assert!(registry.register(Arc::clone(&fresh_other)).is_some());
+    assert!(registry.register(Arc::clone(&fresh_tail)).is_some());
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for (_, w, _) in chain_raw.iter().chain(&unrelated) {
+        monitor.apply_pushed_load(w, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "chain",
+        (i32::MIN, -1),
+        vec![load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            5.0,
+            Some(&tally),
+        )],
+        Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        },
+        [0],
+    );
+
+    let chain_lims: Vec<_> = (0..=CHAIN)
+        .map(|i| {
+            admitted
+                .load_limits(0, &format!("chain-{i}"))
+                .expect("chain lim")
+        })
+        .collect();
+    let unrel_lims: Vec<_> = (0..UNRELATED)
+        .map(|i| {
+            admitted
+                .load_limits(0, &format!("unrel-{i}"))
+                .expect("unrel lim")
+        })
+        .collect();
+    let other_lim = admitted.load_limits(0, "other").expect("other lim");
+
+    let mut live_lists: Vec<Arc<[Arc<dyn Worker>]>> = Vec::new();
+    for (idx, (id, w, _)) in chain_raw.iter().enumerate() {
+        for lim in [&chain_lims[idx], &chain_lims[idx + 1]] {
+            let l: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(w)]);
+            admitted.staffed(lim, 0, (&l, &[*id], None), Some(&s0), &clock, t0);
+            live_lists.push(l);
+        }
+    }
+    for (idx, (id, w, _)) in unrelated.iter().enumerate() {
+        let l: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(w)]);
+        admitted.staffed(
+            &unrel_lims[idx],
+            0,
+            (&l, &[*id], None),
+            Some(&s0),
+            &clock,
+            t0,
+        );
+        live_lists.push(l);
+    }
+    assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+
+    // Fault every chain key and every unrelated key on an overload report so all sit in `retry`.
+    let t1 = t0 + Duration::from_millis(50);
+    for (_, w, mask) in chain_raw.iter().chain(&unrelated) {
+        monitor.apply_pushed_load(w, 0, &QueuedSample(10), t1);
+        mask.store(PANIC_ROUTING_STATE, SeqCst);
+    }
+    monitor.flush_pushed_for_test();
+    assert_eq!(
+        admitted.reported(&monitor.load_snapshot(), &clock, t1),
+        (CHAIN + UNRELATED) as u64
+    );
+
+    // Heal the chain keys while leaving all unrelated keys panicking.
+    for (_, _, mask) in &chain_raw {
+        mask.store(0, SeqCst);
+    }
+
+    let t2 = t1 + Duration::from_millis(50);
+    let list_other: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fresh_other)]);
+    let mut other_faults = 0;
+    let unrelated_probes = pending_retry_probes(|| {
+        let mut drops = DeferredDrops::default();
+        let (_, f) = admitted.staffed_into(
+            &other_lim,
+            0,
+            (&list_other, &[worker_id(&*fresh_other)], None),
+            None,
+            (&clock, t2),
+            &mut drops,
+        );
+        other_faults = f;
+        drop(drops);
+    });
+    let list_tail: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fresh_tail)]);
+    let mut tail_faults = 0;
+    let chain_probes = pending_retry_probes(|| {
+        let mut drops = DeferredDrops::default();
+        let (_, f) = admitted.staffed_into(
+            &chain_lims[CHAIN],
+            0,
+            (&list_tail, &[worker_id(&*fresh_tail)], None),
+            None,
+            (&clock, t2),
+            &mut drops,
+        );
+        tail_faults = f;
+        drop(drops);
+    });
+    assert_eq!(other_faults, 0);
+    assert_eq!(
+        tail_faults, 0,
+        "joining chain tail must not touch unrelated panicking retry keys"
+    );
+    assert!(
+        chain_probes <= 2 * CHAIN && unrelated_probes == 0,
+        "reverse-order chain of {CHAIN} pending admissions must traverse linearly without scanning {UNRELATED} unrelated keys (got chain_probes={chain_probes}, unrelated_probes={unrelated_probes})"
+    );
+
+    for (idx, (id, ..)) in chain_raw.iter().enumerate() {
+        assert_eq!(
+            admitted
+                .verdicts(&chain_lims[idx], Some(-100))
+                .overloaded(Role::Single, (*id, 0)),
+            Some(true),
+            "chain key {idx} must have been retried"
+        );
+    }
+    for (idx, (id, ..)) in unrelated.iter().enumerate() {
+        assert_eq!(
+            admitted
+                .verdicts(&unrel_lims[idx], Some(-100))
+                .overloaded(Role::Single, (*id, 0)),
+            Some(false),
+            "unrelated pending key {idx} must stay untouched"
+        );
+    }
+    assert_kept_invariants(&admitted);
+
+    // Retiring an unrelated pending key via list drop + sweep cleans both retry sets.
+    live_lists.pop();
+    let (swept_drops, swept_faults) = admitted.swept(&clock, t2 + Duration::from_secs(1));
+    drop(swept_drops);
+    assert_eq!(swept_faults, (UNRELATED - 1) as u64);
+    assert_kept_invariants(&admitted);
+    for (_, _, mask) in &unrelated {
+        mask.store(0, SeqCst);
+    }
+    let (heal_drops, heal_faults) = admitted.swept(&clock, t2 + Duration::from_secs(2));
+    drop(heal_drops);
+    assert_eq!(heal_faults, 0);
+    assert!(admitted.kept.lock().retry.is_empty());
+    assert_kept_invariants(&admitted);
+    drop((live_lists, list_other, list_tail));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn retry_clearing_uncounted_bit_wakes_fifo_waiters_on_decode_join() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let mask_p = Arc::new(AtomicU8::new(0));
+    let prefill = panicking_reads(
+        ready_worker("http://fifo-wake-p:8000", MODEL),
+        Arc::clone(&mask_p),
+    );
+    let decode = ready_worker("http://fifo-wake-d:8000", MODEL);
+    assert!(registry.register(Arc::clone(&prefill)).is_some());
+    assert!(registry.register(Arc::clone(&decode)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&prefill, 0, &QueuedSample(1), t0);
+    monitor.apply_pushed_load(&decode, 0, &QueuedSample(1), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let held = SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&held));
+    let prefill_rule = LoadLimitRule {
+        role: "prefill",
+        index: 0,
+        pool: 0,
+        signals: [(held, 1.0)].into_iter().collect(),
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            5.0,
+            Some(&tally),
+        )
+    };
+    let decode_rule = LoadLimitRule {
+        role: "decode",
+        index: 1,
+        pool: 1,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            5.0,
+            Some(&tally),
+        )
+    };
+    let fifo_enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    admitted.admit(
+        "pd_fifo",
+        (i32::MIN, -1),
+        vec![prefill_rule, decode_rule],
+        fifo_enforce,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("pd_fifo");
+    let (id_p, id_d) = (worker_id(&*prefill), worker_id(&*decode));
+    let list_p: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+    let list_d1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+    admitted.staffed(&lim, 0, (&list_p, &[id_p], None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim, 1, (&list_d1, &[id_d], None), Some(&s0), &clock, t0);
+    assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+    assert!(lim.open());
+
+    // Expire P while routing_state() panics so P is uncounted (no overload bit set).
+    let t_exp = t0 + MAX_AGE + Duration::from_millis(10);
+    mask_p.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.refresh(&clock, t_exp), (false, 1));
+    assert!(!lim.open());
+    let p_member = admitted.member_of(&lim, 0, (id_p, 0)).expect("p member");
+    let over_after_exp = p_member.load.over.load(SeqCst);
+    assert_ne!(over_after_exp & uncounted_bit(0), 0);
+    assert_eq!(over_after_exp & OVER_MASK, 0);
+
+    // Plain FIFO waiter queues behind the closed latch.
+    lim.waits(true);
+
+    // Fresh idle report arrives for P while routing_state() still panics.
+    let t_fresh = t_exp + Duration::from_millis(10);
+    monitor.apply_pushed_load(&prefill, 0, &QueuedSample(1), t_fresh);
+    monitor.flush_pushed_for_test();
+    assert_eq!(
+        admitted.reported(&monitor.load_snapshot(), &clock, t_fresh),
+        1
+    );
+    assert!(!lim.open());
+
+    // P heals; rejoining an already-open decode worker retries P and clears only its uncounted bit.
+    mask_p.store(0, SeqCst);
+    let t_join = t_fresh + Duration::from_millis(10);
+    let list_d2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+    let mut drops = DeferredDrops::default();
+    let (woke, faults) = admitted.staffed_into(
+        &lim,
+        1,
+        (&list_d2, &[id_d], None),
+        None,
+        (&clock, t_join),
+        &mut drops,
+    );
+    drop(drops);
+    assert_eq!(faults, 0);
+    assert!(
+        woke,
+        "retrying P from uncounted to counted on an enforced queue pool must signal reopening for FIFO waiters"
+    );
+    let part = Part::default();
+    assert!(lim.book(part, FIRST | DECODES));
+    lim.unbook(FIRST | DECODES);
+    lim.waits(false);
+    assert!(lim.open());
+    assert_kept_invariants(&admitted);
+    drop((list_p, list_d1, list_d2));
 }
