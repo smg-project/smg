@@ -123,29 +123,95 @@ pub fn apply_event<I: BlockIndex>(
     }
 }
 
-enum DeferredGroup<'a> {
-    Event(&'a KvCacheEvent),
-    Removed(&'a KvBlocksRemoved, u16),
+#[derive(Default)]
+struct DeferredStores<'a> {
+    events: Vec<Option<&'a KvCacheEvent>>,
+    by_hash: HashMap<i64, Vec<usize>>,
+    indexed: usize,
 }
 
-fn flush_deferred<I: BlockIndex>(
-    deferred: &mut Vec<DeferredGroup<'_>>,
-    worker_id: u32,
-    indexer: &I,
-    worker_blocks: &mut WorkerIndexState<I::Held>,
-) {
-    for item in deferred.drain(..) {
-        match item {
-            DeferredGroup::Event(event) => apply_event(event, worker_id, indexer, worker_blocks),
-            DeferredGroup::Removed(removed, mask) => {
-                apply_group_removed(removed, mask, worker_blocks);
+impl<'a> DeferredStores<'a> {
+    fn push(&mut self, event: &'a KvCacheEvent) {
+        self.events.push(Some(event));
+    }
+
+    fn index_pending(&mut self) {
+        for idx in self.indexed..self.events.len() {
+            if let Some(KvCacheEvent {
+                data: Some(kv_cache_event::Data::Stored(stored)),
+                ..
+            }) = self.events[idx]
+            {
+                for block in &stored.blocks {
+                    self.by_hash.entry(block.block_hash).or_default().push(idx);
+                }
+            }
+        }
+        self.indexed = self.events.len();
+    }
+
+    fn flush_hashes<I: BlockIndex>(
+        &mut self,
+        hashes: &[i64],
+        group: Option<u32>,
+        worker_id: u32,
+        indexer: &I,
+        worker_blocks: &mut WorkerIndexState<I::Held>,
+    ) {
+        if self.events.is_empty() {
+            return;
+        }
+        self.index_pending();
+        let mut matched = Vec::new();
+        for hash in hashes {
+            let Some(list) = self.by_hash.get_mut(hash) else {
+                continue;
+            };
+            list.retain(|&idx| {
+                let Some(event) = self.events[idx] else {
+                    return false;
+                };
+                let same_group = group.is_none_or(|want| {
+                    matches!(
+                        &event.data,
+                        Some(kv_cache_event::Data::Stored(stored)) if stored.group_idx == Some(want)
+                    )
+                });
+                if same_group {
+                    matched.push(idx);
+                    return false;
+                }
+                true
+            });
+            if list.is_empty() {
+                self.by_hash.remove(hash);
+            }
+        }
+        matched.sort_unstable();
+        matched.dedup();
+        for idx in matched {
+            if let Some(event) = self.events[idx].take() {
+                apply_event(event, worker_id, indexer, worker_blocks);
             }
         }
     }
+
+    fn flush_all<I: BlockIndex>(
+        &mut self,
+        worker_id: u32,
+        indexer: &I,
+        worker_blocks: &mut WorkerIndexState<I::Held>,
+    ) {
+        for event in self.events.drain(..).flatten() {
+            apply_event(event, worker_id, indexer, worker_blocks);
+        }
+        self.by_hash.clear();
+        self.indexed = 0;
+    }
 }
 
-/// Non-main cache group stores and removals run after main events so main stores name blocks first,
-/// while preserving their relative order and flushing before clears.
+/// Non-main cache group stores run after main events so main stores name blocks first,
+/// flushing ahead of clears or removals that touch their hashes.
 pub fn apply_events<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
@@ -168,49 +234,42 @@ pub fn apply_events<I: BlockIndex>(
         }
         worker_blocks.view(indexer, worker_id).created_over(indexed);
     }
-    let mut deferred = Vec::new();
+    let mut deferred = DeferredStores::default();
     for event in events {
         match &event.data {
             Some(kv_cache_event::Data::Stored(stored))
                 if worker_blocks.shown.is_group_store(stored) =>
             {
-                deferred.push(DeferredGroup::Event(event));
+                deferred.push(event);
                 continue;
             }
             Some(kv_cache_event::Data::Removed(removed))
-                if removed
-                    .group_idx
-                    .is_some_and(|group| worker_blocks.shown.knows_group(group)) =>
+                if !foreign_owner(removed.ownership.as_deref())
+                    && !remote(removed.locality)
+                    && indexed_tier(removed.tier, removed.cache_level).is_some() =>
             {
-                match worker_blocks.admit(
-                    None,
-                    removed.group_idx,
-                    false,
-                    removed.locality,
-                    removed.ownership.as_deref(),
-                ) {
-                    Placement::MainAndGroup(mask) => {
-                        worker_blocks.counters.window_only_removals += 1;
-                        apply_removed(removed, worker_id, indexer, worker_blocks);
-                        deferred.push(DeferredGroup::Removed(removed, mask));
-                    }
-                    Placement::Group(mask) => {
-                        deferred.push(DeferredGroup::Removed(removed, mask));
-                    }
-                    Placement::Main | Placement::Skip => {}
-                }
-                continue;
+                let group = removed.group_idx.filter(|&group| {
+                    worker_blocks.shown.knows_group(group)
+                        && !worker_blocks.shown.is_main_signal(group)
+                });
+                deferred.flush_hashes(
+                    &removed.block_hashes,
+                    group,
+                    worker_id,
+                    indexer,
+                    worker_blocks,
+                );
             }
             Some(kv_cache_event::Data::Cleared(cleared))
                 if !foreign_owner(cleared.ownership.as_deref()) =>
             {
-                flush_deferred(&mut deferred, worker_id, indexer, worker_blocks);
+                deferred.flush_all(worker_id, indexer, worker_blocks);
             }
             _ => {}
         }
         apply_event(event, worker_id, indexer, worker_blocks);
     }
-    flush_deferred(&mut deferred, worker_id, indexer, worker_blocks);
+    deferred.flush_all(worker_id, indexer, worker_blocks);
 }
 /// The time, stored and removed block counts, and age of one batch from [`apply_batch_measured`].
 #[derive(Debug, Clone, Copy)]
