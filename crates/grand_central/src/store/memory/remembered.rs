@@ -1,10 +1,10 @@
 //! Leases a file remembers past their dispatch deadline, so a late dispatch is counted.
 
-use std::{collections::VecDeque, time::Instant};
+use std::{collections::VecDeque, mem, sync::Arc, time::Instant};
 
 use rustc_hash::FxHashMap;
 
-use super::{FirstSaid, Key};
+use super::{turn::FileWaiters, FirstSaid, Key};
 use crate::{
     store::{
         leases::{LeaseState, Sides},
@@ -18,6 +18,7 @@ pub(super) struct Kept {
     pub(super) keyed: bool,
     pub(super) canary: bool,
     pub(super) named: bool,
+    pub(super) waiting: bool,
     /// `0` says none.
     pub(super) prefill_row: u64,
     pub(super) held_tokens: u32,
@@ -36,9 +37,25 @@ pub(super) struct Remembered(Option<Box<Tables>>);
 #[derive(Default)]
 struct Tables {
     leases: FxHashMap<Key, Box<Kept>>,
+    waiters: Option<Arc<FileWaiters>>,
     /// A place whose lease left since names none in `leases`, or one a later end kept under the
     /// same key: its instant tells the two apart.
     order: VecDeque<(Instant, Key)>,
+}
+
+fn unwait(w: Option<&FileWaiters>, k: Option<Box<Kept>>) {
+    if let Some(k) = k {
+        FileWaiters::note(w, &k.sides.record, k.waiting, false);
+    }
+}
+
+impl Drop for Tables {
+    fn drop(&mut self) {
+        let w = self.waiters.as_deref();
+        for k in self.leases.values() {
+            FileWaiters::note(w, &k.sides.record, k.waiting, false);
+        }
+    }
 }
 
 /// The aged places one end lets go at most ([`Remembered::keep`]): two for the one it adds, so
@@ -69,11 +86,13 @@ impl Remembered {
             keyed,
             canary,
             named,
+            waiting: false,
             prefill_row,
             held_tokens,
             ended,
         };
-        tables.leases.insert(key, Box::new(kept));
+        let old = tables.leases.insert(key, Box::new(kept));
+        unwait(tables.waiters.as_deref(), old);
         first
     }
 
@@ -81,7 +100,7 @@ impl Remembered {
         let tables = self.0.as_mut()?;
         let aged = aged(tables.leases.get(key)?.ended, now);
         if aged {
-            tables.leases.remove(key);
+            unwait(tables.waiters.as_deref(), tables.leases.remove(key));
             return None;
         }
         tables.leases.get(key).map(|kept| &**kept)
@@ -95,19 +114,25 @@ impl Remembered {
         keyed: bool,
         said: FirstSaid,
         held: Instant,
+        waiters: Option<Arc<FileWaiters>>,
     ) {
+        let waiting = waiters.is_some();
         let (canary, prefill_row, held_tokens, named) = said;
         let kept = Kept {
             sides,
             keyed,
             canary,
             named,
+            waiting,
             prefill_row,
             held_tokens,
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);
-        tables.leases.insert(key, Box::new(kept));
+        FileWaiters::note(waiters.as_deref(), &kept.sides.record, false, true);
+        tables.waiters = waiters.or_else(|| tables.waiters.take());
+        let old = tables.leases.insert(key, Box::new(kept));
+        unwait(tables.waiters.as_deref(), old);
     }
 
     /// Checks no side's state: the caller never takes a kept lease whose side still reads
@@ -124,7 +149,7 @@ impl Remembered {
 
     pub(super) fn forget(&mut self, key: &Key) {
         if let Some(tables) = &mut self.0 {
-            tables.leases.remove(key);
+            unwait(tables.waiters.as_deref(), tables.leases.remove(key));
         }
     }
 
@@ -136,7 +161,11 @@ impl Remembered {
             return;
         };
         match &mut kept.sides.decode {
-            Some(decode) if side == Side::Decode => decode.state = ended,
+            Some(decode) if side == Side::Decode => {
+                decode.state = ended;
+                let was = !ended.is_issued() && mem::take(&mut kept.waiting);
+                FileWaiters::note(tables.waiters.as_deref(), &kept.sides.record, was, false);
+            }
             _ => kept.sides.record.state = ended,
         }
     }
@@ -167,7 +196,12 @@ impl Remembered {
     pub(super) fn forget_gateways(&mut self, gone: &[GatewayId]) {
         if let Some(tables) = &mut self.0 {
             let leases = &mut tables.leases;
-            leases.retain(|(gateway, _), _| gone.binary_search(gateway).is_err());
+            let w = tables.waiters.as_deref();
+            leases.retain(|(g, _), k| {
+                let keep = gone.binary_search(g).is_err();
+                FileWaiters::note(w, &k.sides.record, !keep && k.waiting, false);
+                keep
+            });
         }
     }
 
@@ -182,7 +216,7 @@ impl Remembered {
         if let Some((ended, key)) = tables.order.pop_front() {
             let leases = &mut tables.leases;
             if leases.get(&key).is_some_and(|kept| kept.ended == ended) {
-                leases.remove(&key);
+                unwait(tables.waiters.as_deref(), leases.remove(&key));
             }
         }
         if tables.order.is_empty() && tables.leases.is_empty() {

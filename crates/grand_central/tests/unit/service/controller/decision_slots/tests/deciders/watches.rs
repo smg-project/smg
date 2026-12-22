@@ -229,7 +229,7 @@ fn a_watching_deciders_wait_doubles_over_a_quiet_file_and_falls_at_a_frame() {
     let lease = LeaseId(lease_of(&answer.frame()).id);
     let hand = Hand::new(GATEWAY);
     let mut waits = Vec::new();
-    let job = decider.wait_by(|within| {
+    let job: Option<Job> = decider.wait_by(|within| {
         waits.push(within.map(|period| period.as_millis()));
         match waits.len() {
             7 => {
@@ -258,7 +258,7 @@ fn a_decider_with_no_place_yet_waits_with_no_bound() {
     let bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     let mut decider = deciding(&bed);
     let mut waits = Vec::new();
-    let job = decider.wait_by(|within| {
+    let job: Option<Job> = decider.wait_by(|within| {
         waits.push(within);
         Err(std_mpsc::RecvTimeoutError::Disconnected)
     });

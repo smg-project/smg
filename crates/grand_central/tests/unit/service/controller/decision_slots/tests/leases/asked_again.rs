@@ -109,3 +109,119 @@ async fn a_dispatch_handed_ahead_of_a_request_asked_again_is_applied_first() {
     );
     assert_eq!(asked_again(&bed), [1, 0]);
 }
+
+async fn foreign_model(bed: &mut Bed) -> &'static str {
+    let probe = lease_of(&bed.ask(frame(250, 1)).await).id;
+    let own = bed.store.file_of(LeaseId(probe));
+    for candidate in [
+        "model-b", "model-c", "model-d", "model-e", "model-f", "model-g",
+    ] {
+        ready(
+            &bed.store,
+            &bed.reads.objects,
+            candidate,
+            candidate,
+            Role::Single,
+            WireModes::NONE,
+        );
+        let id = lease_of(&bed.ask(frame_for(candidate, 251, 1)).await).id;
+        if bed.store.file_of(LeaseId(id)) != own {
+            return candidate;
+        }
+    }
+    panic!("a candidate model lands on the foreign decider");
+}
+
+#[tokio::test]
+async fn a_request_asked_again_past_its_budget_defers_busy_foreign_cleanup_and_reports_budget_gone()
+{
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
+    let other = foreign_model(&mut bed).await;
+    let first = lease_of(&bed.ask(frame_for(other, 1, 1)).await).id;
+
+    let (reached, held) = std_mpsc::sync_channel(1);
+    let (go, word) = std_mpsc::sync_channel(1);
+    bed.script
+        .steps
+        .lock()
+        .push_back(Step::Hold { reached, go: word });
+    assert_eq!(bed.submit(frame_for(other, 50, 1)), None);
+    held.recv_timeout(PATIENCE)
+        .expect("foreign decider holds work");
+
+    let (budget, read) = (Duration::from_millis(1), Duration::from_millis(2));
+    bed.script.steps.lock().push_back(Step::At(read));
+    let answer = bed.ask(budgeted(again(frame(1, 1)), budget)).await;
+    assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
+    assert!(bed.store.abandon_pending(GATEWAY, &[1]));
+
+    go.send(()).expect("release foreign decider");
+    let _ = bed.answer().await;
+    settled(|| !bed.store.abandon_pending(GATEWAY, &[1])).await;
+    assert_eq!(bed.store.get(GATEWAY, LeaseId(first)), None);
+    assert_eq!(asked_again(&bed), [0, 1]);
+}
+
+#[tokio::test]
+async fn a_delayed_retry_carries_submitted_gen_and_skips_unrelated_busy_foreign_shard() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
+    let other = foreign_model(&mut bed).await;
+    let _unrelated = lease_of(&bed.ask(frame_for(other, 77, 1)).await).id;
+
+    let (reached, held) = std_mpsc::sync_channel(1);
+    let (go, word) = std_mpsc::sync_channel(1);
+    bed.script
+        .steps
+        .lock()
+        .push_back(Step::Hold { reached, go: word });
+    assert_eq!(bed.submit(frame_for(other, 78, 1)), None);
+    held.recv_timeout(PATIENCE)
+        .expect("foreign decider holds work");
+
+    let answer = bed.ask(again(frame(2, 1))).await;
+    let _ = lease_of(&answer);
+    assert_eq!(asked_again(&bed), [1, 0]);
+    go.send(()).expect("release foreign decider");
+    let _ = bed.answer().await;
+
+    let (reached, held) = std_mpsc::sync_channel(1);
+    let (go, word) = std_mpsc::sync_channel(1);
+    bed.script
+        .steps
+        .lock()
+        .push_back(Step::Hold { reached, go: word });
+    assert_eq!(bed.submit(again(frame(3, 1))), None);
+    held.recv_timeout(PATIENCE)
+        .expect("own decider paused with gen 1");
+
+    bed.store.apply(hearing(&told, 2)).expect("apply gen 2");
+    let gen2_ans = bed.ask(frame_for(other, 3, 1)).await;
+    let gen2 = lease_of(&gen2_ans);
+    assert_eq!(gen2.generation, 2);
+
+    go.send(()).expect("resume delayed gen-1 retry");
+    let delayed = bed.answer().await;
+    assert_eq!(busy(&delayed), Reason::Unspecified);
+    assert!(bed.store.get(GATEWAY, LeaseId(gen2.id)).is_some());
+
+    let gen2_match_ans = bed.ask(frame_for(other, 4, 1)).await;
+    let gen2_match = lease_of(&gen2_match_ans);
+    assert_eq!(gen2_match.generation, 2);
+    let (reached, held) = std_mpsc::sync_channel(1);
+    let (go, word) = std_mpsc::sync_channel(1);
+    bed.script
+        .steps
+        .lock()
+        .push_back(Step::Hold { reached, go: word });
+    assert_eq!(bed.submit(again(frame(4, 1))), None);
+    held.recv_timeout(PATIENCE)
+        .expect("own decider paused with gen 2");
+    bed.store.apply(hearing(&told, 3)).expect("apply gen 3");
+    go.send(()).expect("resume gen-2 retry");
+    let replaced_ans = bed.answer().await;
+    let replaced = lease_of(&replaced_ans);
+    assert_eq!(replaced.generation, 3);
+    assert_eq!(bed.store.get(GATEWAY, LeaseId(gen2_match.id)), None);
+}

@@ -512,7 +512,7 @@ pub(crate) enum Refused {
 }
 
 pub(crate) struct DecisionSlots {
-    queues: Box<[SyncSender<Job>]>,
+    queues: Box<[SyncSender<(Job, u64)>]>,
     told: Arc<watch::Sender<bool>>,
     reads: Reads,
     shared: Arc<Shared>,
@@ -554,6 +554,7 @@ impl DecisionSlots {
                     faulted: false,
                     caught: false,
                     index,
+                    submitted_gen: 0,
                     marked: None,
                     shared: Arc::clone(&shared),
                     working: None,
@@ -562,6 +563,10 @@ impl DecisionSlots {
                 watched(index, &told, move || decider.run(&jobs)).map(|_running| queue)
             })
             .collect::<io::Result<_>>()?;
+        let counts = Arc::clone(&reads.counts);
+        reads.store.count_asked_again(move |ended| {
+            counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+        });
         Ok(Self {
             queues,
             told,
@@ -622,10 +627,11 @@ impl DecisionSlots {
             self.queues.get(file)
         });
         let queue = home.unwrap_or_else(|| &self.queues[self.of(job.request.model())]);
-        match queue.try_send(job) {
+        let submitted_gen = self.reads.store.deciding(|w| w.spec().generation());
+        match queue.try_send((job, submitted_gen)) {
             Ok(()) => None,
-            Err(TrySendError::Full(job)) => Some((Refused::Full, job)),
-            Err(TrySendError::Disconnected(job)) => Some((Refused::Gone, job)),
+            Err(TrySendError::Full((job, _))) => Some((Refused::Full, job)),
+            Err(TrySendError::Disconnected((job, _))) => Some((Refused::Gone, job)),
         }
     }
 }
@@ -653,6 +659,7 @@ struct Deciding {
     faulted: bool,
     caught: bool,
     index: usize,
+    submitted_gen: u64,
     marked: Option<u64>,
     shared: Arc<Shared>,
     working: Option<AtWork>,
@@ -660,9 +667,9 @@ struct Deciding {
 }
 
 impl Deciding {
-    fn run(mut self, jobs: &Receiver<Job>) {
+    fn run(mut self, jobs: &Receiver<(Job, u64)>) {
         loop {
-            let job = match jobs.try_recv() {
+            let (job, submitted_gen) = match jobs.try_recv() {
                 Ok(job) => job,
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {
@@ -683,6 +690,7 @@ impl Deciding {
                 received,
                 answers,
             } = job;
+            self.submitted_gen = submitted_gen;
             let answer = self.answer(request, gateway, received);
             if let Err(refused) = answers.try_send(answer) {
                 self.reads.counts.record_unsent(&refused);
@@ -695,7 +703,7 @@ impl Deciding {
         self.rest();
     }
 
-    fn wait(&mut self, jobs: &Receiver<Job>) -> Option<Job> {
+    fn wait(&mut self, jobs: &Receiver<(Job, u64)>) -> Option<(Job, u64)> {
         // A store's files are laid where it is built, so this count never changes under a decider.
         if self.reads.store.decision_slots() == 1 {
             self.rest();
@@ -707,10 +715,10 @@ impl Deciding {
         })
     }
 
-    fn wait_by(
+    fn wait_by<J>(
         &mut self,
-        mut receive: impl FnMut(Option<Duration>) -> Result<Job, RecvTimeoutError>,
-    ) -> Option<Job> {
+        mut receive: impl FnMut(Option<Duration>) -> Result<J, RecvTimeoutError>,
+    ) -> Option<J> {
         let mut found = self.look();
         let mut period = LOOK_FLOOR;
         loop {
@@ -892,6 +900,7 @@ impl Deciding {
             ..
         } = &self.reads;
         let term = lead.leading(now).ok_or(Reason::NotLeader)?;
+        let mut retry_refused = Ok(());
         if request.says_more() {
             if request.has_text() {
                 counts.texts.fetch_add(1, Ordering::Relaxed);
@@ -902,7 +911,7 @@ impl Deciding {
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
                     Some(lease) => self.decode_asked_again(gateway, lease),
-                    None => self.asked_again(request, gateway),
+                    None => retry_refused = self.asked_again(request, gateway),
                 }
             }
         }
@@ -910,14 +919,18 @@ impl Deciding {
             return Err(Reason::Unspecified);
         }
         let taken = DecisionCall::at(request, gateway, term, received, now);
-        Ok((term, taken.ok_or(Reason::BudgetGoneOnArrival)?))
+        let answer = (term, taken.ok_or(Reason::BudgetGoneOnArrival)?);
+        retry_refused.map(|()| answer)
     }
 
     #[cold]
-    fn asked_again(&self, request: &Checked, gateway: GatewayId) {
+    fn asked_again(&self, request: &Checked, gateway: GatewayId) -> Result<(), Reason> {
         let Reads { store, counts, .. } = &self.reads;
-        let ended = store.asked_again(gateway, fingerprint(request.id()));
-        counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+        let got = store.asked_again((gateway, fingerprint(request.id()), self.submitted_gen));
+        if let Some(ended) = got.map_err(|()| Reason::Unspecified)? {
+            counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     #[cold]
@@ -971,6 +984,9 @@ impl Deciding {
         let caught = &mut self.caught;
         let loads = self.loads.newest();
         let mut order = |world: &StoreSnapshot| {
+            if request.decode_of().is_none() && store.abandon_pending(gateway, request.id()) {
+                return Err(Reason::Unspecified);
+            }
             // The lease is filed and the stages notified before the read that lets the answer
             // leave, so that read judges both.
             let engine = match entry {

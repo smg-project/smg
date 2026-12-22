@@ -183,7 +183,14 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     let later = t0 + Duration::from_secs(1);
     keep(&mut table, 1, t0);
     let held = key(1, 1);
-    table.hold(held, single(held, later), true, (true, 7, 32, true), later);
+    table.hold(
+        held,
+        single(held, later),
+        true,
+        (true, 7, 32, true),
+        later,
+        None,
+    );
     for id in 2..=1 + u64::try_from(REMEMBERED).expect("a count") {
         keep(&mut table, id, later);
     }
@@ -203,7 +210,14 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
 
     let mut alone = Remembered::default();
-    alone.hold(held, single(held, t0), false, (false, 0, 0, false), t0);
+    alone.hold(
+        held,
+        single(held, t0),
+        false,
+        (false, 0, 0, false),
+        t0,
+        None,
+    );
     assert_eq!(alone.held(), (1, 0));
     // A held lease can expire on lookup even though the sweep skips it.
     alone.forget_aged(t0 + REMEMBERED_FOR);
