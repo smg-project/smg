@@ -1,0 +1,32 @@
+# One worker carries at most 1 running request and 30 resident + request max
+# output tokens. With 15 resident tokens, 15 output tokens of room remain:
+# smallest-first orders and filters by request.max_output_tokens (4 then 10
+# before 20) even though prompt lengths are inverted (16, 8, 4).
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          refuse_when_all_overloaded: true
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+        - limit: 30
+          metrics: [{ name: load.resident_tokens }, { name: request.max_output_tokens }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          starvation_threshold_ms: 50000
+          order: smallest-first
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

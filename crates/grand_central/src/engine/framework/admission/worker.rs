@@ -774,7 +774,11 @@ impl Since {
                     (held, 0.0)
                 };
                 for (lvl, slot) in row[..entries.levels()].iter_mut().enumerate() {
-                    *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
+                    *slot = if over & over_bit(at, lvl) != 0 {
+                        0.0
+                    } else {
+                        limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1)
+                    };
                 }
             }
             if self.load.restating.load(SeqCst) == turn {
@@ -968,18 +972,24 @@ impl Since {
                 };
                 for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
-                    if track && !cap.is_infinite() {
-                        *slot = load_limits.room_of(over, held, added);
-                    }
-                    if !rule.reads_sends() {
-                        continue;
-                    }
                     let bit = over_bit(at, level);
-                    let overloaded = if was & bit != 0 {
+                    let overloaded = if !rule.reads_sends() {
+                        was & bit != 0
+                    } else if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
                         load_limits.reaches(over, held, added)
                     };
+                    if track && !cap.is_infinite() {
+                        *slot = if overloaded {
+                            0.0
+                        } else {
+                            load_limits.room_of(over, held, added)
+                        };
+                    }
+                    if !rule.reads_sends() {
+                        continue;
+                    }
                     if overloaded {
                         next |= bit;
                     } else {

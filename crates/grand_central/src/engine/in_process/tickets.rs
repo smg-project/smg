@@ -41,7 +41,8 @@ use crate::{
             admission::{
                 booked::Measure,
                 put_out::{Carried, PutOut},
-                BandEntries, BandTerms, FirstPass, LoadLimits, Part, TicketEnd, DECODES,
+                BandEntries, BandTerms, FirstPass, LoadLimits, Part, RequestScales, TicketEnd,
+                DECODES,
             },
             contained,
         },
@@ -79,6 +80,9 @@ pub(crate) trait Room {
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
     fn measure(&self, band: i32) -> Measure;
+    fn request_scales(&self) -> RequestScales {
+        RequestScales::NONE
+    }
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool;
@@ -142,6 +146,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn measure(&self, band: i32) -> Measure {
         (**self).measure(band)
+    }
+
+    fn request_scales(&self) -> RequestScales {
+        (**self).request_scales()
     }
 
     fn unbook(&self, part: Part, pools: u8) {
@@ -241,6 +249,10 @@ impl Room for Handed<'_> {
 
     fn measure(&self, band: i32) -> Measure {
         Room::measure(self.room, band)
+    }
+
+    fn request_scales(&self) -> RequestScales {
+        Room::request_scales(self.room)
     }
 
     fn unbook(&self, part: Part, pools: u8) {
@@ -1089,8 +1101,8 @@ impl SpareHeld {
                 self.rings = Some(rings);
             }
         }
-        if let Some(by_size) = by_size {
-            if self.by_size.is_none() && by_size.is_empty() {
+        if let Some(mut by_size) = by_size {
+            if self.by_size.is_none() && by_size.prepare_reuse() {
                 self.by_size = Some(by_size);
             }
         }
@@ -1727,7 +1739,7 @@ impl File {
                 );
             }
         } else if by == QueueOrder::SmallestFirst {
-            self.files_by_size((id, band), asked, now);
+            self.files_by_size((id, band), asked, room.request_scales(), now);
         }
         self.fits_behind(asked, band, room, lent, now);
     }
@@ -1763,14 +1775,20 @@ impl File {
     /// Two requests read their clocks before taking the lock, so a later number may carry an
     /// earlier instant; the new ticket's issue is raised to the one just ahead of it.
     #[inline(never)]
-    fn files_by_size(&mut self, (id, band): (u64, i32), asked: &Asked<'_>, now: Instant) {
+    fn files_by_size(
+        &mut self,
+        (id, band): (u64, i32),
+        asked: &Asked<'_>,
+        scales: RequestScales,
+        now: Instant,
+    ) {
         let held = self.held.get_mut(asked.admission);
         let Some(order) = held.and_then(|held| held.orders.get_mut(asked.model)) else {
             return;
         };
         let key = (Reverse(band), id);
         if !order.any_behind(&key) {
-            order.sized(key, asked.part, &mut self.spare_held.by_size);
+            order.sized(key, asked.part, scales, &mut self.spare_held.by_size);
         }
         let ahead = order.ahead_of(&key).and_then(|at| self.tickets.get(&at.1));
         if let Some(later) = ahead.map(|ticket| ticket.issued).filter(|&at| at > now) {
@@ -1799,7 +1817,10 @@ impl File {
                 entries.is_some_and(|entries| entries.order_of(band).0 == QueueOrder::SmallestFirst)
             };
             let record = |id| tickets.get(&id).map(|ticket| (ticket.part, ticket.issued));
-            order.sized_again(by_size, record);
+            let scales = room
+                .as_ref()
+                .map_or(RequestScales::NONE, Room::request_scales);
+            order.sized_again(by_size, record, scales);
         });
     }
 

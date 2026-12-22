@@ -8,7 +8,7 @@ use std::{
 use rustc_hash::FxHashMap;
 
 use super::{smallest_first::BySize, tenant_fair::Rings, Asked, Room, Stands, Ticket};
-use crate::engine::framework::admission::Part;
+use crate::engine::framework::admission::{Part, RequestScales};
 
 pub(super) type Key = (Reverse<i32>, u64);
 
@@ -234,12 +234,18 @@ impl Order {
     }
 
     /// Under the hold of the file's lock that joined it, so it waits here.
-    pub(super) fn sized(&mut self, key: Key, part: Part, spare: &mut Option<Box<BySize>>) {
+    pub(super) fn sized(
+        &mut self,
+        key: Key,
+        part: Part,
+        scales: RequestScales,
+        spare: &mut Option<Box<BySize>>,
+    ) {
         debug_assert!(self.arrivals.contains(&key), "it joined under this hold");
         let by_size = self
             .by_size
             .get_or_insert_with(|| spare.take().unwrap_or_default());
-        by_size.joins(key.0 .0, part, key.1);
+        by_size.joins(key.0 .0, part, key.1, scales);
     }
 
     pub(super) fn from_arrivals(arrivals: BTreeSet<Key>) -> Self {
@@ -277,11 +283,12 @@ impl Order {
         &mut self,
         by_size: impl Fn(i32) -> bool,
         record: impl Fn(u64) -> Option<(Part, Instant)>,
+        scales: RequestScales,
     ) {
         let waiting = self.arrivals.iter().rev();
         let waiting = waiting.map(|&(Reverse(band), id)| (band, id));
         let sized = self.by_size.get_or_insert_default();
-        sized.filed_again(waiting, by_size, record);
+        sized.filed_again(waiting, by_size, record, scales);
         self.by_size.take_if(|sized| sized.is_empty());
     }
 

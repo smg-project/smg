@@ -15,7 +15,7 @@ use crate::{
         at_the_in_flight_read,
         booked::{Measure, Under},
         sizing::tests as sizing_tests,
-        BandTerms,
+        BandTerms, RequestTerms,
     },
 };
 
@@ -1099,4 +1099,69 @@ fn fits_retries_when_completed_restate_updates_earlier_rule() {
     );
     assert_eq!(member.load.restating.load(SeqCst), before + 2);
     assert!(room.load_limits.fits(of(100), FIRST));
+}
+
+#[test]
+fn measure_prefers_request_rules_and_left_by_ranks_by_request_room() {
+    let req_measure = Measure {
+        room: 40.0,
+        request_room: 40.0,
+        whole: 100.0,
+        request: 20.0,
+        token: 0.0,
+        uncached: 0.0,
+        request_terms: RequestTerms {
+            prompt: 1.0,
+            output: 2.0,
+        },
+        pool: FIRST,
+    };
+    let a = Part {
+        tokens: 5,
+        uncached: 0,
+        output: 0,
+    };
+    let b = Part {
+        tokens: 15,
+        uncached: 0,
+        output: 5,
+    };
+    let over = Part {
+        tokens: 20,
+        uncached: 0,
+        output: 10,
+    };
+    assert_eq!(req_measure.left_by(a, FIRST), Some(35.0));
+    assert_eq!(req_measure.left_by(b, FIRST), Some(15.0));
+    assert_eq!(req_measure.left_by(over, FIRST), None);
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let room = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&tally_r));
+            let mut req = load_limit(&[(QUEUED, 15.0)], 100.0, None);
+            req.index = 1;
+            req.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![sends, req]
+        },
+        1,
+    );
+    room.load_limits.waits(true);
+    restated(&room);
+    assert!(room.pick(1, 0, of(1)));
+    let m = room.load_limits.measure(0);
+    assert_eq!(
+        m.request_terms,
+        RequestTerms {
+            prompt: 1.0,
+            output: 0.0,
+        },
+        "measure must select the request.* rule (55% room) over non-request sent.requests (50% room)"
+    );
+    assert!((m.request_room - 55.0).abs() < 1e-6);
 }

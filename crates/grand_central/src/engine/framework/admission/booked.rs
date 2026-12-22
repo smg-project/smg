@@ -71,6 +71,14 @@ impl LoadLimits {
         self.passes(WAITS | crossed_for(level) | BEFORE_COUNT)
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn open_for_request(&self, part: Under<Part>, pools: u8) -> bool {
+        self.latch.load(Relaxed) & (WAITS | crossed_for(part.level)) == 0
+            && self.fits_request(part, pools)
+            && self.open_at(part.level)
+    }
+
     #[inline(always)]
     fn passes(&self, mask: u64) -> bool {
         match self.latch.load(Relaxed) & mask {
@@ -306,7 +314,7 @@ impl Measure {
             if req >= self.request_room {
                 return None;
             }
-            if req > 0.0 {
+            if self.request_terms.any() {
                 req_left = self.request_room - req;
             }
             let whole = self.request + f64::from(p.tokens) * self.token;
@@ -316,11 +324,12 @@ impl Measure {
             return Some(req_left.min(self.request_room));
         }
         let left = self.room - asked;
+        let req_score = self.request_terms.any().then_some(req_left);
         if left >= 0.0 && asked <= self.whole {
-            return Some(left.min(req_left));
+            return Some(req_score.unwrap_or(left));
         }
         let rounding = Self::ROUNDING * (self.whole + asked);
-        (-left <= rounding || asked > self.whole - rounding).then_some(0.0)
+        (-left <= rounding || asked > self.whole - rounding).then_some(req_score.unwrap_or(0.0))
     }
 }
 
@@ -342,20 +351,21 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         rejudge: bool,
+        send_fit: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
         if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
             return false;
         }
         if turn & 1 != 0 {
-            return rejudge && self.takes_after_restate(load, pool, (level, part), turn);
+            return rejudge && self.takes_after_restate(load, pool, (level, part), turn, send_fit);
         }
-        let takes = self.takes_rules(load, pool, (level, part), turn);
+        let takes = self.takes_rules(load, pool, (level, part), turn, send_fit);
         let next = load.restating.load(SeqCst);
         if next == turn {
             return takes;
         }
-        rejudge && self.takes_after_restate(load, pool, (level, part), next)
+        rejudge && self.takes_after_restate(load, pool, (level, part), next, send_fit)
     }
 
     #[inline(always)]
@@ -365,8 +375,13 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         turn: u32,
+        send_fit: bool,
     ) -> bool {
-        let counted = self.counted(pool, part);
+        let counted = if send_fit {
+            self.counted(pool, part)
+        } else {
+            (0, 0, 0)
+        };
         let mut rules = self.readings(load);
         rules.all(|(rule, stated)| {
             if rule.pool != pool {
@@ -376,7 +391,7 @@ impl LoadLimits {
             if counts_request && !rule.room_for(level, stated, (part.tokens, part.output)) {
                 return false;
             }
-            if !rule.reads_sends() {
+            if !rule.reads_sends() || (!send_fit && !counts_request) {
                 return true;
             }
             let (held, cap) = stated.read();
@@ -387,6 +402,9 @@ impl LoadLimits {
                     >= self.room_of(marks.0, held, added)
             {
                 return false;
+            }
+            if !send_fit {
+                return true;
             }
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
@@ -405,6 +423,7 @@ impl LoadLimits {
         pool: usize,
         (level, part): (usize, Part),
         mut turn: u32,
+        send_fit: bool,
     ) -> bool {
         loop {
             if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
@@ -417,7 +436,7 @@ impl LoadLimits {
                 turn = load.restating.load(SeqCst);
                 continue;
             }
-            let takes = self.takes_rules(load, pool, (level, part), turn);
+            let takes = self.takes_rules(load, pool, (level, part), turn, send_fit);
             let next = load.restating.load(SeqCst);
             if next == turn {
                 return takes;
@@ -500,10 +519,15 @@ impl LoadLimits {
             return Measure::FULL;
         }
         let enforced = self.enforced_queue_pools();
-        let rules = self.rules.iter().enumerate().filter(|(_, rule)| {
-            enforced & (1 << rule.pool) != 0
-                && !self.counts_nothing(rule)
-                && (rule.reads_sends() || rule.reads_request())
+        let active = |r: &LoadLimitRule| enforced & (1 << r.pool) != 0 && !self.counts_nothing(r);
+        let req_only = self.rules.iter().any(|r| active(r) && r.reads_request());
+        let rules = self.rules.iter().enumerate().filter(|(_, r)| {
+            active(r)
+                && if req_only {
+                    r.reads_request()
+                } else {
+                    r.reads_sends()
+                }
         });
         let measures = rules.filter_map(|(at, rule)| self.room_on(level, at, rule));
         let tightest = measures.min_by(|a, b| a.0.total_cmp(&b.0));
@@ -519,14 +543,26 @@ impl LoadLimits {
                 .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true))
     }
 
+    #[inline(never)]
+    pub(crate) fn fits_request(&self, part: impl Booked, pools: u8) -> bool {
+        let on = pools & self.request_pools & self.enforced_queue_pools();
+        (0..self.pools.len())
+            .filter(|pool| on & (1 << pool) != 0)
+            .all(|pool| self.taken_on_as(pool, (part.level(), part.whole()), true, false))
+    }
+
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
+        self.taken_on_as(pool, asked, rejudge, true)
+    }
+
+    fn taken_on_as(&self, pool: usize, asked: (usize, Part), rejudge: bool, send: bool) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
         sizing
             .members()
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge))
+            .any(|member| self.takes(member, pool, asked, rejudge, send))
     }
 }
 

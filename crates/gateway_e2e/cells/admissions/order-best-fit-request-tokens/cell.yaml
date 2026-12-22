@@ -1,0 +1,95 @@
+shows: Under a best-fit queue with request.prompt_tokens at 55% room alongside a tighter 50% sent.requests limit, waiting requests of 60, 30, and 50 tokens run 50 first (leaving 5) ahead of 30 and 60.
+
+not_under:
+  - file: not-under-no-request-metrics.yaml
+    why: Without request.prompt_tokens, best-fit falls back to fifo and runs 60 and 30 ahead of 50.
+
+workers:
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_resident_tokens: 45 } }
+  - until: { report_read: { worker: a, waiting: 1 } }
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk, x-smg-routing-tokens: "1" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        min: 0.94
+        max: 0.96
+  - send:
+      as: ahead
+      open: true
+      headers: { x-smg-routing-tokens: "1" }
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until: { report_read: { worker: a, running: 1 } }
+  - send:
+      as: too-big
+      open: true
+      held: true
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60" }
+      body: { model: mock-model, max_tokens: 5, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 1
+  - send:
+      as: small
+      open: true
+      held: true
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30" }
+      body: { model: mock-model, max_tokens: 5, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 2
+  # Third queued request (50 tokens): best-fit picks it first (leaves 5 < 25).
+  - send:
+      as: best
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50" }
+      body: { model: mock-model, max_tokens: 5, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        min: 2
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        min: 4
+      within_ms: 15000
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_resident_tokens: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 3
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 5
+      within_ms: 15000
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - answers: { of: best, status: 200, ended_before: small }
+  - answers: { of: best, status: 200, ended_before: too-big }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 3

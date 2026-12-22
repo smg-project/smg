@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use super::{put_out, Carried, Measure, Part, PutOut, Room, Terms};
-use crate::engine::framework::admission::{booked::Under, BandEntries, LoadLimits, TicketEnd};
+use crate::engine::framework::admission::{
+    booked::Under, BandEntries, LoadLimits, RequestScales, TicketEnd,
+};
 
 impl Room for LoadLimits {
     fn holds(&self, band: i32) -> bool {
@@ -20,7 +22,12 @@ impl Room for LoadLimits {
             part,
             level: entries.level_of(band),
         };
-        (!entries.sizes(band) || self.fits(part, pools)) && Self::book(self, part, pools)
+        let ok = if entries.sizes(band) {
+            self.fits(part, pools)
+        } else {
+            !self.reads_queue_request() || self.fits_request(part, pools)
+        };
+        ok && Self::book(self, part, pools)
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -33,16 +40,24 @@ impl Room for LoadLimits {
             self.fits(part, pools)
         } else {
             Self::candidate(self, part)
+                && (!self.reads_queue_request() || self.fits_request(part, pools))
         }
     }
 
-    fn arrives(&self, part: Part, _: u8, band: i32) -> bool {
+    fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         let level = self.entries().level_of(band);
-        Self::candidate(self, Under { part, level }) && self.pass_first()
+        let under = Under { part, level };
+        Self::candidate(self, under)
+            && (!self.reads_queue_request() || self.fits_request(under, pools))
+            && self.pass_first()
     }
 
     fn measure(&self, band: i32) -> Measure {
         Self::measure(self, self.hold().entries.level_of(band))
+    }
+
+    fn request_scales(&self) -> RequestScales {
+        Self::request_scales(self)
     }
 
     fn unbook(&self, _: Part, pools: u8) {
@@ -99,12 +114,14 @@ impl Room for LoadLimits {
     }
 
     fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
-        let arrival = self.entries().sizes(band).then_some((part, pools));
+        let arrival =
+            (self.entries().sizes(band) || self.reads_queue_request()).then_some((part, pools));
         Self::put_out(self, band, arrival).is_some()
     }
 
     fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
-        let arrival = self.entries().sizes(band).then_some((part, pools));
+        let arrival =
+            (self.entries().sizes(band) || self.reads_queue_request()).then_some((part, pools));
         Self::put_out_checked(self, band, arrival)
     }
 

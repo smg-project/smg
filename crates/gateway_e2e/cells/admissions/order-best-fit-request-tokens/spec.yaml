@@ -1,0 +1,31 @@
+# One worker carries at most 2 queued+sent requests (50% room when 1 waiting)
+# and 100 resident+request prompt tokens (55% room when 45 resident). Best-fit
+# measures by the tightest request.* rule and runs 50 ahead of 30 and 60.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          refuse_when_all_overloaded: true
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: load.queued }, { name: load.running }, { name: sent.requests }]
+        - limit: 100
+          metrics: [{ name: load.resident_tokens }, { name: request.prompt_tokens }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          starvation_threshold_ms: 50000
+          order: best-fit
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

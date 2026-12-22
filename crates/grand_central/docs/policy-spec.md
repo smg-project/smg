@@ -778,10 +778,11 @@ A queue states what the scheduler keeps for the priorities it holds:
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.
 
 - A ticket fits where each pool on its road has a worker with capacity for its band.
-  `fifo`, `smallest-first` and `tenant-fair` ask no more of a ticket.
+  Where a limit names a `request.` metric, the ticket must fit its remaining room too.
+  Else `fifo`, `smallest-first` and `tenant-fair` ask no more.
 
 - `order: first-fit` and `order: best-fit` also set the ticket's part against one worker's remaining capacity, in each pool on its road.
-  The same worker must have room under every limit that counts sends.
+  The same worker must have room under every limit that counts sends or names a `request.` metric.
   The ticket order checks current loads, including picks awaiting dispatch.
 
 - Under `order: first-fit` a queue's turn reads on where its first ticket does not fit.
@@ -791,8 +792,8 @@ A queue states what the scheduler keeps for the priorities it holds:
   Of those that fit, the one leaving the least room under the tightest load limit goes.
   A tie goes to the earliest.
 
-- For each limit that names a `sent.` metric or `candidate.in_flight`, take the worker with the most room for the band.
-  The tightest limit leaves the smallest fraction of that worker's mark.
+- The tightest limit comes from the limits that name a `request.` metric, or else from `sent.` and `candidate.in_flight` limits.
+  Take each limit's worker with the most room; the smallest fraction of its mark wins.
   Ties follow role order (`single`, `prefill`, `decode`, `encode`), then list order.
 
 - Where no load limit can be the tightest, the tickets that fit tie, and the earliest goes, as under `first-fit`.
@@ -801,8 +802,9 @@ A queue states what the scheduler keeps for the priorities it holds:
   A turn reads the queue's 32 smallest tickets, and each one that fits takes its turn.
   Where one went, the turn reads the 32 smallest that then wait.
 
-- A ticket's size is its tokens left to prefill where a load limit of the admission reads them, and else its prompt's tokens.
-  So a long prompt that a worker holds already goes ahead of a shorter one that no worker holds.
+- Where a limit names a `request.` metric, that tightest limit sizes a ticket.
+  Else the size is its tokens left to prefill where read, or its prompt's tokens.
+  So a cached prompt goes ahead of an uncached one.
 
 - Under `smallest-first`, where none of the queue's 32 smallest tickets fits, its earliest ticket takes its turn if it fits, as under every order.
   So a ticket outside those 32 can go, as where one load limit reads the tokens left to prefill and another the prompt's tokens.

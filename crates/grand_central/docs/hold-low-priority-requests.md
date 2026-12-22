@@ -278,7 +278,8 @@ Under `first-fit`, the earliest of the queue's first 32 requests that fits goes,
 Under `best-fit`, the request among those 32 that fits and leaves the least room on the tightest limit goes next.
 
 Under `smallest-first`, the smallest of the queue's 32 smallest that fits goes, then the next, while room lasts.
-A request's size is its tokens left to prefill where a load limit of the admission reads them, and else its prompt's tokens.
+Where a load limit names a `request.` metric, that tightest limit sizes the request.
+Else the size is tokens left to prefill where read, or prompt tokens.
 Where none of those 32 fits, the queue's earliest request goes if it fits, as under every order.
 
 Under `tenant-fair` the queue's tenants take turns.
@@ -486,6 +487,7 @@ Requests that arrive together are each checked before any of them is placed, so 
 
 Without a `request.` metric, an arriving request's size is not looked at: a worker under its ceiling takes the next request, however large.
 Only `order: first-fit` and `order: best-fit` set a held request's size against a worker: [Which requests it holds](#which-requests-it-holds) explains them.
+With a `request.` metric, arrivals and held requests in `first-fit`, `best-fit` and `smallest-first` are each tested against a worker's remaining room.
 
 A metric's `name` is one of four kinds: the three worker kinds in [Route by load](route-by-load.md#where-the-numbers-come-from), or a `request.` name:
 

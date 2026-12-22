@@ -631,8 +631,16 @@ async fn enforced_first_fit_and_best_fit_queues_honor_request_metrics() {
     let mut persistent_check = place(first_fit, &members, 30, None)
         .expect("output cap does not add to persistent load: 60 + 30 < 100 fits");
     persistent_check.sent(Side::Single);
+    assert!(
+        matches!(place(first_fit, &members, 30, None), Err(Unplaced::Held(_))),
+        "held-band arrival over remaining room waits in the queue"
+    );
     assert!(matches!(
-        place(first_fit, &members, 30, None),
+        first_fit.place(&PlaceRequest {
+            priority: 0,
+            max_output_tokens: 30,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        }),
         Err(Unplaced::Shed {
             reason: ShedReason::Saturated,
             ..

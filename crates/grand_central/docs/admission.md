@@ -374,7 +374,7 @@ The scheduler uses only those that count sends.
   There is no second vocabulary.
 
 - **Request values.**
-  `request.prompt_tokens` and `request.max_output_tokens` are judged per request against each worker's published remaining room without latching its standing overload mark, never count as persistent sends, are omitted from the load-limit gauges, and enter `first-fit` and `best-fit` queue fit and ranking.
+  `request.prompt_tokens` and `request.max_output_tokens` are judged per request against each worker's published remaining room without latching its standing overload mark, never count as persistent sends, are omitted from the load-limit gauges, and enter `first-fit`, `best-fit` and `smallest-first` queue fit and ranking.
   A request with no `max_tokens` counts zero output tokens.
 
 - **Which pool.**

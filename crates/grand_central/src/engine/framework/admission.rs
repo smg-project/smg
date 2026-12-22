@@ -71,8 +71,9 @@ const WAITS: u64 = 1 << BandEntries::LEVELS;
 /// A lowered `limit_percent` or eviction right keeps this bit set so bands are checked even when open.
 const BANDED: u64 = WAITS << 1;
 const BEFORE_COUNT: u64 = BANDED << 1;
+const REQUEST_SIZED: u64 = BEFORE_COUNT << 1;
 /// Each publication advances the high bits, even a close over an already closed level.
-const REVISION: u64 = BEFORE_COUNT << 1;
+const REVISION: u64 = REQUEST_SIZED << 1;
 
 const fn crossed_for(level: usize) -> u64 {
     CROSSED << level
@@ -205,9 +206,38 @@ pub(crate) struct RequestTerms {
 }
 
 impl RequestTerms {
+    pub(crate) const NONE: Self = Self {
+        prompt: 0.0,
+        output: 0.0,
+    };
+
+    #[inline(always)]
+    pub(crate) fn any(self) -> bool {
+        self.prompt != 0.0 || self.output != 0.0
+    }
+
     #[inline(always)]
     pub(crate) fn load_of(self, prompt: u32, output: u32) -> f64 {
         f64::from(prompt) * self.prompt + f64::from(output) * self.output
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RequestScales([RequestTerms; put_out::RULES], u8);
+
+impl RequestScales {
+    pub(crate) const NONE: Self = Self([RequestTerms::NONE; put_out::RULES], 0);
+
+    pub(crate) fn push(&mut self, terms: RequestTerms) {
+        let n = usize::from(self.1);
+        if terms.any() && n < self.0.len() && !self.0[..n].contains(&terms) {
+            (self.0[n], self.1) = (terms, self.1 + 1);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[RequestTerms] {
+        &self.0[..usize::from(self.1)]
     }
 }
 
@@ -698,6 +728,13 @@ impl LoadLimits {
                 slot.get_or_insert_with(Sizing::new);
             }
         }
+        let req_queued = u8::from(bands.0 <= bands.1) * (request_pools & queue_pools);
+        for (pool, room) in pools.iter_mut().enumerate() {
+            if req_queued & (1 << pool) != 0 {
+                room.sizing.get_or_insert_with(Sizing::new);
+            }
+        }
+        let sized_req = u64::from(req_queued != 0) * REQUEST_SIZED;
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
         let floor = left.map_or(0, |count| count.floor());
         let takes_ends = rules
@@ -708,7 +745,7 @@ impl LoadLimits {
             owes.1.fetch_add(1, SeqCst);
         }
         Self {
-            latch: AtomicU64::new(every | banded | waiting),
+            latch: AtomicU64::new(every | banded | waiting | sized_req),
             first: first.clone(),
             bands,
             rules: Arc::clone(rules),
@@ -831,6 +868,25 @@ impl LoadLimits {
     #[inline(always)]
     pub(crate) const fn reads_request(&self) -> bool {
         self.request_pools != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn reads_queue_request(&self) -> bool {
+        self.request_pools & self.enforced_queue_pools() != 0
+    }
+
+    pub(crate) fn request_scales(&self) -> RequestScales {
+        let (mut scales, on) = (
+            RequestScales::NONE,
+            self.request_pools & self.enforced_queue_pools(),
+        );
+        if on != 0 {
+            self.rules
+                .iter()
+                .filter(|r| on & (1 << r.pool) != 0 && !self.counts_nothing(r))
+                .for_each(|r| scales.push(r.request_terms));
+        }
+        scales
     }
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
@@ -2075,15 +2131,19 @@ impl Held {
                     let (over, back) = rule.marks(entries, level, cap);
                     let bit = over_bit(at, level);
                     let held = (used, sends);
-                    let track = rule.reads_request() && !load_limits.counts_nothing(rule);
-                    if track && at < rooms.len() {
-                        rooms[at][level] = load_limits.room_of(over, held, added);
-                    }
                     let overloaded = if was & bit != 0 {
                         !load_limits.is_back((over, back), held, added, 0.0)
                     } else {
                         load_limits.reaches(over, held, added)
                     };
+                    if rule.reads_request() && !load_limits.counts_nothing(rule) && at < rooms.len()
+                    {
+                        rooms[at][level] = if overloaded {
+                            0.0
+                        } else {
+                            load_limits.room_of(over, held, added)
+                        };
+                    }
                     if overloaded {
                         is |= bit;
                     }

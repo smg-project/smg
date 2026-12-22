@@ -30,8 +30,9 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
-                ENCODERS, FIRST,
+                booked::{Key, Under},
+                put_out::Carried,
+                Admitted, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
             limits::Charged,
         },
@@ -596,7 +597,9 @@ fn step_as<'m>(
         let booked = keeps.then_some((part, booked_on));
         return passed(load_limits, facts, true, booked, None);
     }
-    if ticket.is_none() && load_limits.hold().entries.banded() {
+    if ticket.is_none()
+        && (load_limits.hold().entries.banded() || load_limits.reads_queue_request())
+    {
         let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts);
         if fits {
             let booked = booked.then_some((part, booked_on));
@@ -635,13 +638,22 @@ fn by_band(
     if entries.puts_out() {
         return under_right(load_limits, part, pools, keeps, facts);
     }
-    let level = entries.lowered_level(facts.priority);
-    by_level(load_limits, keeps, level)
+    let level = entries.level_of(facts.priority);
+    by_level(load_limits, (part, pools), keeps, level)
 }
 
 #[inline(always)]
-fn by_level(load_limits: &LoadLimits, keeps: bool, level: usize) -> (bool, bool) {
-    let passes = load_limits.open_at(level);
+fn by_level(
+    load_limits: &LoadLimits,
+    (part, pools): (Part, u8),
+    keeps: bool,
+    level: usize,
+) -> (bool, bool) {
+    let passes = if load_limits.reads_queue_request() {
+        load_limits.open_for_request(Under { part, level }, pools)
+    } else {
+        load_limits.open_at(level)
+    };
     (passes && keeps, passes)
 }
 
@@ -656,7 +668,7 @@ fn under_right(
 ) -> (bool, bool) {
     let band = facts.priority;
     let level = load_limits.hold().entries.level_of(band);
-    let judged = by_level(load_limits, keeps, level);
+    let judged = by_level(load_limits, (part, pools), keeps, level);
     if judged.0 && load_limits.prices_sends() {
         put_out::offer(load_limits, part, pools, band, unheld(facts));
     }

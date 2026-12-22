@@ -556,7 +556,7 @@ fn a_ticket_with_no_record_leaves_the_order_by_size_by_its_number() {
         let arrival = of_size(-100, id, tokens);
         let key = (Reverse(-100), id);
         order.join(key, &arrival);
-        order.sized(key, arrival.part, &mut None);
+        order.sized(key, arrival.part, RequestScales::NONE, &mut None);
     }
 
     order.leave_first(None);
@@ -716,4 +716,181 @@ fn a_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
 
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, small), Some(Wait::Now), "none is starved");
+}
+
+#[test]
+fn request_scales_order_and_switch_dynamically_and_update_across_spec_push() {
+    use crate::engine::framework::admission::{RequestScales, RequestTerms};
+
+    struct ScaledRoom {
+        inner: Pool,
+        scales: RequestScales,
+        tightest: Cell<RequestTerms>,
+        req_room: Cell<f64>,
+    }
+
+    impl Room for ScaledRoom {
+        fn holds(&self, band: i32) -> bool {
+            self.inner.holds(band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            if band.is_some()
+                && self.tightest.get().load_of(part.tokens, part.output) >= self.req_room.get()
+            {
+                return false;
+            }
+            self.inner.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            if self.tightest.get().load_of(part.tokens, part.output) >= self.req_room.get() {
+                return false;
+            }
+            self.inner.candidate(part, pools, band)
+        }
+        fn measure(&self, _: i32) -> Measure {
+            Measure {
+                room: f64::INFINITY,
+                request_room: self.req_room.get(),
+                request_terms: self.tightest.get(),
+                pool: 1,
+                ..Measure::NONE
+            }
+        }
+        fn request_scales(&self) -> RequestScales {
+            self.scales
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.book(part, pools, Some(band))
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.inner.unbook(part, pools);
+        }
+        fn unstaffed(&self) -> bool {
+            self.inner.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.inner.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.inner.number()
+        }
+        fn waits(&self, any: bool) {
+            self.inner.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.inner.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.inner.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.inner.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.inner.put_out(part, pools, band)
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.inner.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.inner.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            None
+        }
+    }
+
+    struct ScaledRooms {
+        room: ScaledRoom,
+        under: u64,
+    }
+
+    impl Rooms for ScaledRooms {
+        type Room<'a> = &'a ScaledRoom;
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            (admission == ADMISSION && model == MODEL).then_some(&self.room)
+        }
+        fn number(&self) -> u64 {
+            self.under
+        }
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let prompt_only = RequestTerms {
+        prompt: 1.0,
+        output: 0.0,
+    };
+    let output_only = RequestTerms {
+        prompt: 0.0,
+        output: 1.0,
+    };
+    let mut both = RequestScales::NONE;
+    both.push(prompt_only);
+    both.push(output_only);
+
+    let make = |scales, tightest, under| ScaledRooms {
+        room: ScaledRoom {
+            inner: Pool {
+                entries: BandEntries::of([entry((-100, -100), QueueOrder::SmallestFirst)]),
+                largest: Cell::new(u32::MAX),
+                terms: Terms {
+                    queue_size: 64,
+                    ..TERMS
+                },
+                ..Pool::with_room(0)
+            },
+            scales,
+            tightest: Cell::new(tightest),
+            req_room: Cell::new(50.0),
+        },
+        under,
+    };
+
+    let spec = make(both, output_only, 0);
+    let (tickets, now) = (Tickets::under(&spec), Instant::now());
+    let ask = |seed, tokens, output| Asked {
+        part: Part {
+            tokens,
+            uncached: 0,
+            output,
+        },
+        ..asked(-100, seed)
+    };
+    let t_small_out = held(tickets.admit(&ask(1, 40, 10), &spec.room, &spec, now));
+    let t_small_prompt = held(tickets.admit(&ask(2, 5, 30), &spec.room, &spec, now));
+    let t_too_big = held(tickets.admit(&ask(3, 1, 60), &spec.room, &spec, now));
+
+    // Output scale is tightest: t_small_out (output 10) goes first despite prompt 40.
+    spec.room.inner.free.set(1);
+    wake(&tickets, ADMISSION, MODEL, &spec.room, now);
+    assert_eq!(stands(&tickets, t_small_out), Some(Wait::Now));
+    assert_eq!(stands(&tickets, t_small_prompt), None);
+    assert_eq!(stands(&tickets, t_too_big), None);
+
+    // Switch tightest scale to prompt (room 50): t_too_big (prompt 1) now fits and beats prompt 5.
+    spec.room.tightest.set(prompt_only);
+    spec.room.inner.free.set(2);
+    wake(&tickets, ADMISSION, MODEL, &spec.room, now);
+    assert_eq!(stands(&tickets, t_too_big), Some(Wait::Now));
+    assert_eq!(stands(&tickets, t_small_prompt), None);
+
+    // Push a new spec with weighted scale 1*prompt + 4*output: re-indexes remaining waiters cleanly.
+    let weighted = RequestTerms {
+        prompt: 1.0,
+        output: 4.0,
+    };
+    let mut next_scales = RequestScales::NONE;
+    next_scales.push(weighted);
+    let next = make(next_scales, weighted, 1);
+    next.room.req_room.set(200.0);
+    tickets.pushing().applied(&next, now);
+    let t_cheaper = held(tickets.admit(&ask(4, 20, 5), &next.room, &next, now));
+    next.room.inner.free.set(1);
+    wake(&tickets, ADMISSION, MODEL, &next.room, now);
+    assert_eq!(
+        stands(&tickets, t_cheaper),
+        Some(Wait::Now),
+        "weighted 20+20=40 beats existing ticket 5+120=125 after spec push"
+    );
+    assert_eq!(stands(&tickets, t_small_prompt), None);
 }

@@ -1,0 +1,31 @@
+# Without request.max_output_tokens, smallest-first orders by prompt tokens
+# and runs big-out (4 prompt tokens, 20 max_tokens) and mid-out (8) ahead of
+# small-out (16).
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          refuse_when_all_overloaded: true
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+        - limit: 30
+          metrics: [{ name: load.resident_tokens }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          starvation_threshold_ms: 50000
+          order: smallest-first
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
