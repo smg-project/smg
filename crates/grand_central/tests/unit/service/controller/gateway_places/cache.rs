@@ -1093,7 +1093,11 @@ fn unfiltered_wildcard_fleet_cut_builds_zero_wire_slices() {
         .ready_generation(Arc::clone(&stale_fleet), || Some(Arc::clone(&stale_fleet)))
         .expect("bounded fallback");
     assert!(Arc::ptr_eq(&same_gen, &stale_fleet));
+    let fallback_lent = objects.lent(&same_gen, Role::Single);
     let fallback_reach = objects.reach(&same_gen, Role::Single);
+    let fallback_urls: Vec<&str> = fallback_lent.workers.iter().map(|w| w.url()).collect();
+    assert_eq!(fallback_urls, expected_stale_urls);
+    assert_eq!(fallback_reach.worker_count(), expected_stale_urls.len());
     assert_eq!(Members::take_staged_reach_misses(), 1);
     assert!(matches!(
         buffers.taken(fallback_reach, plain(ASKER), std::iter::empty()),

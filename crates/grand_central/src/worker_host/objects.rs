@@ -39,12 +39,12 @@ use tracing::warn;
 
 #[cfg(feature = "in-process")]
 use super::found::{left_to_object, lends_images};
-#[cfg(feature = "controller")]
-use super::members::CarriedRings;
 #[cfg(feature = "in-process")]
 use super::members::{
     enter_staged, EncodeColumns, Members, MembersRing, Staged, StagedGuard, Stated,
 };
+#[cfg(feature = "controller")]
+use super::members::{CarriedRings, StagedCut};
 #[cfg(feature = "controller")]
 use super::object::KV_ENGINE_ID_LABEL;
 #[cfg(feature = "in-process")]
@@ -1325,6 +1325,8 @@ impl Objects<Members> {
         pass()
     }
 
+    /// May hand back a newer generation from `reload`, or none: a caller that reads something
+    /// before the generation (the leaving count) reads it again inside `reload`.
     #[inline]
     pub(crate) fn ready_generation(
         &self,
@@ -1345,19 +1347,23 @@ impl Objects<Members> {
         mut reload: impl FnMut() -> Option<Arc<Members>>,
     ) -> Option<Arc<Members>> {
         const MAX_STALE_RETRIES: usize = 4;
-        for _ in 0..MAX_STALE_RETRIES {
-            if generation.try_cut_staged(
-                |members| self.lookup_stated(members),
-                |missed| {
-                    if missed > 0 {
-                        self.unstated.fetch_add(missed, Relaxed);
-                    }
-                },
-            ) {
-                return Some(generation);
+        let record_unstated = |missed: u64| {
+            if missed > 0 {
+                self.unstated.fetch_add(missed, Relaxed);
             }
+        };
+        for _ in 0..MAX_STALE_RETRIES {
+            let pending = match generation
+                .try_cut_staged(|members| self.lookup_stated(members), record_unstated)
+            {
+                StagedCut::Ready => return Some(generation),
+                StagedCut::Miss(pending) => pending,
+            };
             let next = reload()?;
             if Arc::ptr_eq(&generation, &next) {
+                if let Some(pending) = pending {
+                    generation.commit_fallback_cut(*pending, record_unstated);
+                }
                 break;
             }
             generation = next;

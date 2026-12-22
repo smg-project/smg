@@ -38,6 +38,8 @@ pub struct Members {
     staged_reach: Option<Arc<[ListReach; 4]>>,
     #[cfg(feature = "in-process")]
     by_role: OnceLock<ByRole>,
+    #[cfg(feature = "controller")]
+    cut_init: parking_lot::Mutex<()>,
 }
 
 /// A cut with the cells of one publication of it.
@@ -62,6 +64,8 @@ impl Members {
             staged_reach: None,
             #[cfg(feature = "in-process")]
             by_role: OnceLock::new(),
+            #[cfg(feature = "controller")]
+            cut_init: parking_lot::Mutex::new(()),
         }
     }
 }
@@ -99,23 +103,23 @@ impl Generation for Members {
     }
 
     fn again(&self) -> Self {
+        #[cfg(feature = "in-process")]
+        let by_role = self.by_role.get();
         Self {
             members: Arc::clone(&self.members),
             #[cfg(feature = "in-process")]
             summaries: self.summaries.clone(),
             #[cfg(feature = "controller")]
-            staged_reach: self
-                .by_role
-                .get()
+            staged_reach: by_role
                 .is_none()
                 .then(|| self.staged_reach.clone())
                 .flatten(),
             #[cfg(feature = "in-process")]
-            by_role: self
-                .by_role
-                .get()
+            by_role: by_role
                 .map(|by_role| self.with_cells(Arc::clone(&by_role.cut)))
                 .map_or_else(OnceLock::new, OnceLock::from),
+            #[cfg(feature = "controller")]
+            cut_init: parking_lot::Mutex::new(()),
         }
     }
 
@@ -343,6 +347,46 @@ pub(super) struct Cut {
 }
 
 #[cfg(feature = "in-process")]
+struct CutParts {
+    workers: [Vec<Arc<dyn Worker>>; 4],
+    facts: [Vec<FixedFacts>; 4],
+    reach: [Vec<Reach>; 4],
+    decode_members: DecodeMembers,
+}
+
+#[cfg(feature = "in-process")]
+impl CutParts {
+    fn into_cut(self, reach_of: impl FnOnce([Vec<Reach>; 4]) -> Arc<[ListReach; 4]>) -> Arc<Cut> {
+        Arc::new(Cut {
+            workers: self.workers.map(Into::into),
+            facts: self.facts.map(Into::into),
+            reach: reach_of(self.reach),
+            decode_members: self.decode_members,
+            ring: OnceLock::new(),
+            pairs: pairs::PairSets::default(),
+            encode: OnceLock::new(),
+        })
+    }
+}
+
+#[cfg(feature = "controller")]
+pub(super) struct PendingCut {
+    parts: CutParts,
+    missed: u64,
+}
+
+#[cfg(feature = "controller")]
+pub(super) enum StagedCut {
+    Ready,
+    Miss(Option<Box<PendingCut>>),
+}
+
+#[cfg(feature = "controller")]
+fn reach_matches_staged(staged: &[ListReach; 4], reach: &[Vec<Reach>; 4]) -> bool {
+    (0..4).all(|at| staged[at].workers() == reach[at].as_slice())
+}
+
+#[cfg(feature = "in-process")]
 const fn place(role: Role) -> usize {
     match role {
         Role::Single => 0,
@@ -382,28 +426,46 @@ impl Members {
         ByRole { cut, cells }
     }
 
+    #[cfg(feature = "controller")]
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "test miss counter checks members")
+    )]
+    fn lazy_reach(&self, reach: [Vec<Reach>; 4]) -> Arc<[ListReach; 4]> {
+        #[cfg(test)]
+        if !self.members.is_empty() {
+            STAGED_REACH_MISSES.with(|n| n.set(n.get() + 1));
+        }
+        Arc::new(reach.map(ListReach::lazy))
+    }
+
     #[inline]
     fn by_role_or_init(
         &self,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
     ) -> &ByRole {
+        if let Some(by_role) = self.by_role.get() {
+            return by_role;
+        }
+        self.by_role_init_slow(state)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn by_role_init_slow(
+        &self,
+        state: impl FnOnce(&[Arc<dyn Worker>]) -> Box<[Option<Stated>]>,
+    ) -> &ByRole {
+        #[cfg(feature = "controller")]
+        let _init = self.cut_init.lock();
         self.by_role.get_or_init(|| {
-            let cut = self.cut(&state(&self.members), |reach| {
+            let cut = self.cut_parts(&state(&self.members)).into_cut(|reach| {
                 #[cfg(feature = "controller")]
                 {
                     self.staged_reach
                         .as_ref()
-                        .filter(|pre| (0..4).all(|at| pre[at].workers() == reach[at].as_slice()))
-                        .map_or_else(
-                            || {
-                                #[cfg(test)]
-                                if !self.members.is_empty() {
-                                    STAGED_REACH_MISSES.with(|n| n.set(n.get() + 1));
-                                }
-                                Arc::new(reach.map(ListReach::lazy))
-                            },
-                            Arc::clone,
-                        )
+                        .filter(|pre| reach_matches_staged(pre, &reach))
+                        .map_or_else(|| self.lazy_reach(reach), Arc::clone)
                 }
                 #[cfg(not(feature = "controller"))]
                 Arc::new(reach.map(ListReach::new))
@@ -429,47 +491,66 @@ impl Members {
     }
 
     #[cfg(feature = "controller")]
-    fn matches_staged(&self, stated: &[Option<Stated>], staged: &[ListReach; 4]) -> bool {
-        assert_eq!(stated.len(), self.members.len(), "one answer a member");
-        let mut seen = [0_usize; 4];
-        for (member, stated) in self.members.iter().zip(stated) {
-            let Some(stated) = stated else {
-                continue;
-            };
-            let at = place(Role::from(*member.worker_type()));
-            if staged[at].workers().get(seen[at]) != Some(&stated.reach) {
-                return false;
-            }
-            seen[at] += 1;
-        }
-        (0..4).all(|at| seen[at] == staged[at].worker_count())
-    }
-
-    #[cfg(feature = "controller")]
     pub(super) fn try_cut_staged(
         &self,
         state: impl FnOnce(&[Arc<dyn Worker>]) -> (Box<[Option<Stated>]>, u64),
         on_commit: impl FnOnce(u64),
-    ) -> bool {
+    ) -> StagedCut {
+        let staged_status = |by_role: &ByRole| {
+            if self.has_staged_reach(by_role) {
+                StagedCut::Ready
+            } else {
+                StagedCut::Miss(None)
+            }
+        };
         if let Some(by_role) = self.by_role.get() {
-            return self.has_staged_reach(by_role);
+            return staged_status(by_role);
         }
         if self.members.is_empty() {
-            return true;
+            return StagedCut::Ready;
         }
         let Some(staged) = self.staged_reach.as_ref() else {
-            return false;
+            return StagedCut::Miss(None);
         };
-        let (stated, missed) = state(&self.members);
-        if !self.matches_staged(&stated, staged) {
-            return false;
+        let installed = {
+            let _init = self.cut_init.lock();
+            if let Some(by_role) = self.by_role.get() {
+                return staged_status(by_role);
+            }
+            let (stated, missed) = state(&self.members);
+            let parts = self.cut_parts(&stated);
+            if !reach_matches_staged(staged, &parts.reach) {
+                return StagedCut::Miss(Some(Box::new(PendingCut { parts, missed })));
+            }
+            let cut = parts.into_cut(|_| Arc::clone(staged));
+            (self.by_role.set(self.with_cells(cut)).is_ok(), missed)
+        };
+        debug_assert!(installed.0, "cut_init serializes by_role initialization");
+        if installed.0 {
+            on_commit(installed.1);
+            return StagedCut::Ready;
         }
-        let cut = self.cut(&stated, |_| Arc::clone(staged));
-        if self.by_role.set(self.with_cells(cut)).is_ok() {
-            on_commit(missed);
-            return true;
+        self.by_role
+            .get()
+            .map_or(StagedCut::Miss(None), staged_status)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn commit_fallback_cut(&self, pending: PendingCut, on_commit: impl FnOnce(u64)) {
+        if self.by_role.get().is_some() {
+            return;
         }
-        self.is_staged_cut()
+        let installed = {
+            let _init = self.cut_init.lock();
+            if self.by_role.get().is_some() {
+                return;
+            }
+            let cut = pending.parts.into_cut(|reach| self.lazy_reach(reach));
+            self.by_role.set(self.with_cells(cut)).is_ok()
+        };
+        if installed {
+            on_commit(pending.missed);
+        }
     }
 
     #[inline]
@@ -501,7 +582,9 @@ impl Members {
 
     fn init_staged(&self, model: Option<&str>) {
         if let Some(stated) = staged_for(&self.members) {
-            let cut = self.cut(&stated, |reach| Arc::new(reach.map(ListReach::new)));
+            let cut = self
+                .cut_parts(&stated)
+                .into_cut(|reach| Arc::new(reach.map(ListReach::new)));
             let by_role = self.with_cells(cut);
             #[cfg(not(feature = "controller"))]
             let _ = model;
@@ -560,11 +643,7 @@ impl Members {
     }
 
     /// Check the count in every build. A short zip would silently omit workers.
-    fn cut(
-        &self,
-        stated: &[Option<Stated>],
-        reach_of: impl FnOnce([Vec<Reach>; 4]) -> Arc<[ListReach; 4]>,
-    ) -> Arc<Cut> {
+    fn cut_parts(&self, stated: &[Option<Stated>]) -> CutParts {
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
         let mut facts: [Vec<FixedFacts>; 4] = Default::default();
@@ -582,15 +661,12 @@ impl Members {
             facts[at].push(stated.facts);
             reach[at].push(stated.reach);
         }
-        Arc::new(Cut {
-            workers: workers.map(Into::into),
-            facts: facts.map(Into::into),
-            reach: reach_of(reach),
+        CutParts {
+            workers,
+            facts,
+            reach,
             decode_members,
-            ring: OnceLock::new(),
-            pairs: pairs::PairSets::default(),
-            encode: OnceLock::new(),
-        })
+        }
     }
 }
 

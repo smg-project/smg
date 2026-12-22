@@ -1064,6 +1064,197 @@ fn direct_registry_removal_and_status_restore_leaves_no_staged_entry() {
     );
 }
 
+#[cfg(feature = "controller")]
+#[test]
+fn concurrent_try_cut_staged_and_lent_serialize_initialization() {
+    let replica = Replica::new();
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.write(PREFILL, Role::Prefill, false);
+    replica.write(DECODE, Role::Decode, false);
+    let fleet = replica.objects.registry().global_generation();
+    assert!(!fleet.is_cut(), "fresh uncarried fleet starts uncut");
+
+    let matching_stated = || {
+        let stated = Stated {
+            facts: FixedFacts::default(),
+            reach: Reach {
+                wires: Default::default(),
+                from: Reachability::Any,
+            },
+        };
+        vec![Some(stated); fleet.members().len()].into_boxed_slice()
+    };
+
+    // A staging mismatch must leave by_role unfilled so a later matching attempt installs staged.
+    let mismatch_calls = AtomicUsize::new(0);
+    let _ = fleet.try_cut_staged(
+        |members| {
+            mismatch_calls.fetch_add(1, Ordering::SeqCst);
+            let mut stated = matching_stated();
+            stated[0] = None;
+            assert_eq!(stated.len(), members.len());
+            (stated, 1)
+        },
+        |_| panic!("mismatch must not commit"),
+    );
+    assert_eq!(mismatch_calls.load(Ordering::SeqCst), 1);
+    assert!(!fleet.is_cut(), "staging mismatch leaves by_role unfilled");
+
+    let calls = AtomicUsize::new(0);
+    let commits = AtomicUsize::new(0);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (contender_tx, contender_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let contenders_started = Barrier::new(3);
+    let (fleet_ref, calls_ref, commits_ref, matching_ref, started_ref) = (
+        &fleet,
+        &calls,
+        &commits,
+        &matching_stated,
+        &contenders_started,
+    );
+    let contender_tx2 = contender_tx.clone();
+
+    thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            let _ = fleet_ref.try_cut_staged(
+                |_| {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    entered_tx
+                        .send(())
+                        .expect("main waits for first initializer");
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("main releases first initializer");
+                    (matching_ref(), 0)
+                },
+                |_| {
+                    commits_ref.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first initializer entered");
+
+        let second = scope.spawn(move || {
+            started_ref.wait();
+            let _ = fleet_ref.try_cut_staged(
+                |_| {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    let _ = contender_tx.send("try_cut_staged");
+                    (matching_ref(), 0)
+                },
+                |_| {
+                    commits_ref.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        });
+
+        let third = scope.spawn(move || {
+            started_ref.wait();
+            let _ = fleet_ref.lent(Role::Single, |_| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let _ = contender_tx2.send("lent");
+                matching_ref()
+            });
+        });
+
+        started_ref.wait();
+        let raced = contender_rx.recv_timeout(Duration::from_millis(50));
+        release_tx.send(()).expect("first initializer waits");
+
+        first.join().expect("first thread");
+        second.join().expect("second thread");
+        third.join().expect("third thread");
+
+        assert!(
+            raced.is_err(),
+            "concurrent caller entered initializer while first cut was in flight: {raced:?}"
+        );
+    });
+
+    assert!(fleet.is_staged_cut(), "winner installed staged cut");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "concurrent try_cut_staged and lent must initialize once"
+    );
+    assert_eq!(
+        commits.load(Ordering::SeqCst),
+        1,
+        "on_commit runs once for the winning initializer"
+    );
+    let no_lookup = |_: &[Arc<dyn Worker>]| panic!("already cut");
+    assert_eq!(fleet.lent(Role::Single, no_lookup).workers.len(), 1);
+    assert_eq!(fleet.lent(Role::Prefill, no_lookup).workers.len(), 1);
+    assert_eq!(fleet.lent(Role::Decode, no_lookup).workers.len(), 1);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn same_generation_staging_mismatch_fallback_looks_up_fleet_once() {
+    use crate::worker_host::objects::take_fixed_facts_calls;
+
+    let replica = Replica::new();
+    replica.write(SINGLE_0, Role::Single, false);
+    replica.write(SINGLE_1, Role::Single, false);
+    let stale_fleet = replica.objects.registry().global_generation();
+    assert!(!stale_fleet.is_cut(), "uncarried fleet starts uncut");
+
+    // Replacing SINGLE_1 drops the old worker's by_object entry, mirroring the window between
+    // held.replace and registry publication when reload still returns the same uncut generation.
+    replica.write(SINGLE_1, Role::Single, true);
+    let current_fleet = replica.objects.registry().global_generation();
+    assert!(!Arc::ptr_eq(&stale_fleet, &current_fleet));
+
+    let unstated_before = replica.objects.unstated();
+    let _ = take_fixed_facts_calls();
+    let _ = Members::take_staged_reach_misses();
+    let same_gen = replica
+        .objects
+        .ready_generation(Arc::clone(&stale_fleet), || Some(Arc::clone(&stale_fleet)))
+        .expect("bounded fallback returns the same generation");
+    assert!(Arc::ptr_eq(&same_gen, &stale_fleet));
+    let lent = replica.objects.lent(&same_gen, Role::Single);
+    let reach = replica.objects.reach(&same_gen, Role::Single);
+    assert_eq!(
+        take_fixed_facts_calls(),
+        1,
+        "same-generation staging mismatch fallback must look up the fleet once"
+    );
+    assert_eq!(
+        lent.workers.iter().map(|w| w.url()).collect::<Vec<_>>(),
+        [SINGLE_0]
+    );
+    assert_eq!(reach.worker_count(), 1);
+    assert_eq!(Members::take_staged_reach_misses(), 1);
+    assert_eq!(replica.objects.unstated(), unstated_before + 1);
+
+    let again = replica
+        .objects
+        .ready_generation(Arc::clone(&stale_fleet), || Some(Arc::clone(&stale_fleet)))
+        .expect("already-cut fallback generation");
+    assert!(Arc::ptr_eq(&again, &stale_fleet));
+    let _ = replica.objects.lent(&again, Role::Single);
+    assert_eq!(take_fixed_facts_calls(), 0);
+    assert_eq!(Members::take_staged_reach_misses(), 0);
+
+    let recovered = replica
+        .objects
+        .ready_generation(stale_fleet, || {
+            Some(replica.objects.registry().global_generation())
+        })
+        .expect("recovered staged generation");
+    assert!(Arc::ptr_eq(&recovered, &current_fleet));
+    assert!(recovered.is_staged_cut());
+    let current_lent = replica.objects.lent(&recovered, Role::Single);
+    assert_eq!(current_lent.workers.len(), 2);
+    assert_eq!(take_fixed_facts_calls(), 1);
+    assert_eq!(Members::take_staged_reach_misses(), 0);
+}
+
 mod encode;
 mod gateway_pairing;
 mod pairs;
