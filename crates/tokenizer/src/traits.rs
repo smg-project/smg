@@ -176,6 +176,12 @@ pub trait IncrementalDecoder: Send + Sync {
     /// Forget all state, as for a new stream.
     fn reset(&mut self);
 
+    /// Decoded UTF-8 bytes currently withheld inside the decoder awaiting a later token or
+    /// `finish_into` (for example, output ending in U+FFFD).
+    fn pending_decoded_bytes(&self) -> usize {
+        0
+    }
+
     /// A decoder using the default may release seed-held text at `finish_into`, so a caller that
     /// may finish without stepping calls `reset()`; on error the decoder is left reset.
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {

@@ -1198,6 +1198,147 @@ fn stop_tokenizer_resolution_verifies_vocab_rejects_unk_and_uses_model_fallback(
     assert_eq!(held_text, "OKtail");
     assert_eq!(tail_tokens, 4, "held <|return|> must not steal 't' token");
 
+    let empty_fallback_tok: Arc<dyn Tokenizer> = Arc::new(VocabOnlyTokenizer {
+        chunks: vec![
+            "<|channel|>final<|message|>OK<|end|>".to_string(),
+            "<|return|>".to_string(),
+            "t".to_string(),
+            "a".to_string(),
+            "i".to_string(),
+            "l".to_string(),
+        ],
+        eos: vec![],
+        special: SpecialTokens::default(),
+    });
+    let mut events = Events::new();
+    let mut empty_reader = Reader::new(&assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(empty_fallback_tok.as_ref(), true);
+    let mut empty_decoder = StopSequenceDecoder::new(empty_fallback_tok, Default::default(), false);
+    let mut empty_all: Vec<Event<'static>> = Vec::new();
+    for &id in &[100, 200_012, 102, 103, 104, 105] {
+        let mut d = Delta::default();
+        let mut ev = Events::new();
+        empty_reader
+            .read(&mut empty_decoder, &[id], &mut d, &mut ev)
+            .expect("read");
+        empty_all.extend(ev.into_owned().drain());
+    }
+    let mut ev = Events::new();
+    empty_reader
+        .end(EngineFinish::Length, who(), &mut ev)
+        .expect("end");
+    empty_all.extend(ev.into_owned().drain());
+    let empty_text: String = empty_all
+        .iter()
+        .filter_map(|e| match e {
+            Event::Content(t) => Some(t.text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        empty_text, "OKtail",
+        "empty fallback stop ID must not reserve phantom bytes"
+    );
+
+    let deferred_prior_tok: Arc<dyn Tokenizer> = Arc::new(VocabOnlyTokenizer {
+        chunks: vec![
+            "<|channel|>final<|message|>OK<|end|>".to_string(),
+            "x\u{FFFD}".to_string(),
+            "\u{FFFD}".to_string(),
+            "tail".to_string(),
+        ],
+        eos: vec![102],
+        special: SpecialTokens::default(),
+    });
+    let mut events = Events::new();
+    let mut deferred_reader = Reader::new(&assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(deferred_prior_tok.as_ref(), false);
+    let mut deferred_decoder =
+        StopSequenceDecoder::new(deferred_prior_tok, Default::default(), false);
+    let mut deferred_all: Vec<Event<'static>> = Vec::new();
+    for &id in &[100, 101, 102, 103] {
+        let mut d = Delta::default();
+        let mut ev = Events::new();
+        deferred_reader
+            .read(&mut deferred_decoder, &[id], &mut d, &mut ev)
+            .expect("read");
+        deferred_all.extend(ev.into_owned().drain());
+    }
+    let mut ev = Events::new();
+    deferred_reader
+        .end(EngineFinish::Length, who(), &mut ev)
+        .expect("end");
+    deferred_all.extend(ev.into_owned().drain());
+    let (deferred_text, deferred_tail_tokens) =
+        deferred_all
+            .iter()
+            .fold((String::new(), 0u32), |mut acc, e| {
+                if let Event::Content(t) = e {
+                    if acc.0.len() >= 2 {
+                        acc.1 += t.tokens.unwrap_or(0);
+                    }
+                    acc.0.push_str(&t.text);
+                }
+                acc
+            });
+    assert_eq!(
+        deferred_text, "OKtail",
+        "deferred EOS after deferred ordinary token must keep exact UTF-8 boundary"
+    );
+    assert_eq!(deferred_tail_tokens, 1);
+
+    let deferred_eos_tok: Arc<dyn Tokenizer> = Arc::new(VocabOnlyTokenizer {
+        chunks: vec![
+            "<|channel|>final<|message|>OK<|end|>".to_string(),
+            "\u{FFFD}".to_string(),
+            "t".to_string(),
+            "a".to_string(),
+            "i".to_string(),
+            "l".to_string(),
+        ],
+        eos: vec![101],
+        special: SpecialTokens::default(),
+    });
+    let mut events = Events::new();
+    let mut deferred_eos_reader = Reader::new(&assignment, tools().into(), &mut events)
+        .expect("reader")
+        .with_stop_tokenizer(deferred_eos_tok.as_ref(), false);
+    let mut deferred_eos_decoder =
+        StopSequenceDecoder::new(deferred_eos_tok, Default::default(), false);
+    let mut deferred_eos_all: Vec<Event<'static>> = Vec::new();
+    for &id in &[100, 101, 102, 103, 104, 105] {
+        let mut d = Delta::default();
+        let mut ev = Events::new();
+        deferred_eos_reader
+            .read(&mut deferred_eos_decoder, &[id], &mut d, &mut ev)
+            .expect("read");
+        deferred_eos_all.extend(ev.into_owned().drain());
+    }
+    let mut ev = Events::new();
+    deferred_eos_reader
+        .end(EngineFinish::Length, who(), &mut ev)
+        .expect("end");
+    deferred_eos_all.extend(ev.into_owned().drain());
+    let (eos_text, eos_tail_tokens) =
+        deferred_eos_all
+            .iter()
+            .fold((String::new(), 0u32), |mut acc, e| {
+                if let Event::Content(t) = e {
+                    if acc.0.len() >= 2 {
+                        acc.1 += t.tokens.unwrap_or(0);
+                    }
+                    acc.0.push_str(&t.text);
+                }
+                acc
+            });
+    assert_eq!(eos_text, "OKtail");
+    assert_eq!(
+        eos_tail_tokens, 4,
+        "token releasing deferred EOS must still count toward tail content"
+    );
+
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     vocab.insert("hello".into(), serde_json::json!(1));

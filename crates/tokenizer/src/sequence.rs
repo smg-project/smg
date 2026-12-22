@@ -366,6 +366,21 @@ impl Sequence {
     }
 
     #[inline]
+    pub(crate) fn pending_decoded_bytes(&self) -> usize {
+        match &self.incremental {
+            DecoderSlot::Incremental(decoder) => decoder.pending_decoded_bytes(),
+            DecoderSlot::Other(ColdByteFallback(Some(stream))) => stream.pending_decoded_bytes(),
+            DecoderSlot::Other(ColdByteFallback(None)) => window_pending_decoded_bytes(
+                self.tokenizer.as_ref(),
+                &self.token_ids,
+                &self.cached_prefix,
+                self.prefix_index,
+                self.skip_special_tokens,
+            ),
+        }
+    }
+
+    #[inline]
     pub fn tokenizer(&self) -> &Arc<dyn TokenizerTrait> {
         &self.tokenizer
     }
@@ -429,6 +444,27 @@ impl Sequence {
     pub fn skip_special_tokens(&self) -> bool {
         self.skip_special_tokens
     }
+}
+
+#[inline]
+pub(crate) fn window_pending_decoded_bytes(
+    tokenizer: &dyn TokenizerTrait,
+    token_ids: &[TokenIdType],
+    cached_prefix: &str,
+    prefix_index: usize,
+    skip_special_tokens: bool,
+) -> usize {
+    if token_ids.len() <= prefix_index {
+        return 0;
+    }
+    let Ok(decoded) = tokenizer.decode(token_ids, skip_special_tokens) else {
+        return 0;
+    };
+    let mut split_at = cached_prefix.len().min(decoded.len());
+    while !decoded.is_char_boundary(split_at) && split_at > 0 {
+        split_at -= 1;
+    }
+    decoded.len().saturating_sub(split_at)
 }
 
 #[cfg(test)]

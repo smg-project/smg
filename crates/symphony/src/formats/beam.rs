@@ -727,4 +727,71 @@ mod tests {
         assert_eq!(message.reasoning_content.as_deref(), Some("<|return|>"));
         assert_eq!(message.content.as_deref(), Some("OK"));
     }
+
+    #[test]
+    fn past_the_end_rejecting_malformed_range_retains_later_valid_stop_across_splits() {
+        use crate::{
+            event::Events,
+            input::{EngineFinish, Input},
+            parser::Parser,
+        };
+
+        let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+        for pieces in [
+            vec!["xé<|return|>tail"],
+            vec!["x", "é<|return|>tail"],
+            vec!["x", "é", "<|return|>", "tail"],
+        ] {
+            let mut engine = Engine::new(beam(), Declared::default())
+                .past_the_end()
+                .with_explicit_stop_ranges();
+            let mut out = Events::new();
+            engine
+                .feed(
+                    Input::Prompt {
+                        token_ids: &[],
+                        text: prompt,
+                    },
+                    &mut out,
+                )
+                .expect("prompt");
+            engine.note_stop_range(0..2);
+            engine.note_stop_range(3..13);
+            for piece in &pieces {
+                let mut local = Events::new();
+                engine
+                    .feed(
+                        Input::Delta {
+                            token_ids: &[],
+                            text: piece,
+                            spans: &[],
+                        },
+                        &mut local,
+                    )
+                    .expect("delta");
+                for event in local.consume() {
+                    out.push(event.into_owned());
+                }
+            }
+            let mut end = Events::new();
+            engine
+                .feed(
+                    Input::End {
+                        finish: EngineFinish::Length,
+                    },
+                    &mut end,
+                )
+                .expect("end");
+            for event in end.consume() {
+                out.push(event.into_owned());
+            }
+            let events = out.into_owned().drain();
+            let message = adapt::chat::message(0, &events).message;
+            assert_eq!(
+                message.content.as_deref(),
+                Some("tail"),
+                "pieces={pieces:?}"
+            );
+        }
+    }
 }

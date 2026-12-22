@@ -619,6 +619,19 @@ impl ByteFallbackStream {
         self.window.as_ref().map_or(0, |w| w.token_ids.len())
     }
 
+    #[inline]
+    pub(crate) fn pending_decoded_bytes(&self) -> usize {
+        self.window.as_ref().map_or(0, |w| {
+            crate::sequence::window_pending_decoded_bytes(
+                self.tokenizer.as_ref(),
+                &w.token_ids,
+                &w.cached_prefix,
+                w.prefix_index,
+                self.skip_special_tokens,
+            )
+        })
+    }
+
     #[cold]
     #[inline(never)]
     fn step_slow_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {

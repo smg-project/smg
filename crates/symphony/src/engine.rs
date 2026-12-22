@@ -479,7 +479,6 @@ impl Engine {
     pub fn note_stop_range(&mut self, range: Range<usize>) {
         if !self.past_the_end
             || self.passed_the_stop
-            || self.active_stop.is_some()
             || !self.explicit_stops
             || range.start > range.end
         {
@@ -795,7 +794,7 @@ impl Engine {
         self.region.fed = self.region.fed.max(self.region.out);
         let header_end = self.tokens.emitted();
         if header_end > self.parsed {
-            self.advance_tokenized_stops_range(self.parsed, header_end, false);
+            self.advance_tokenized_stops_range(header_end);
             self.parsed = header_end;
         }
         again
@@ -838,8 +837,15 @@ impl Engine {
             if self.passed_the_stop {
                 out.push_content(self.tokens.text(text));
             } else if self.explicit_stops {
-                self.advance_tokenized_stops(pos, &text, None, false);
-                if let Some(stop) = self.active_stop.clone() {
+                loop {
+                    self.advance_tokenized_stops(pos, &text, None, false);
+                    let Some(stop) = self.active_stop.clone() else {
+                        out.push(Event::Dropped {
+                            text: self.tokens.text(text),
+                            why: DropReason::Wrapper,
+                        });
+                        break;
+                    };
                     if pos >= stop.end {
                         self.passed_the_stop = true;
                         self.active_stop = None;
@@ -847,6 +853,7 @@ impl Engine {
                         if !text.is_empty() {
                             out.push_content(self.tokens.text(text));
                         }
+                        break;
                     } else if pos + text.len() <= stop.end {
                         if pos + text.len() == stop.end {
                             self.passed_the_stop = true;
@@ -857,6 +864,7 @@ impl Engine {
                             text: self.tokens.text(text),
                             why: DropReason::Wrapper,
                         });
+                        break;
                     } else {
                         let split = stop.end - pos;
                         if text.is_char_boundary(split) {
@@ -868,19 +876,10 @@ impl Engine {
                             self.active_stop = None;
                             self.stop_candidates.clear();
                             out.push_content(self.tokens.text(part(&text, split..text.len())));
-                        } else {
-                            self.active_stop = None;
-                            out.push(Event::Dropped {
-                                text: self.tokens.text(text),
-                                why: DropReason::Wrapper,
-                            });
+                            break;
                         }
+                        self.active_stop = None;
                     }
-                } else {
-                    out.push(Event::Dropped {
-                        text: self.tokens.text(text),
-                        why: DropReason::Wrapper,
-                    });
                 }
             } else if self.past_the_end {
                 if let Some(end) = self.scan_extra_stop(&text) {
@@ -905,17 +904,42 @@ impl Engine {
             }
             return;
         }
-        if self.explicit_stops
-            && !self.passed_the_stop
-            && self.active_stop.is_none()
-            && !self.stop_candidates.is_empty()
-        {
-            let whole_quoted = if quoted_before.is_some() {
-                false
-            } else {
-                self.quoted()
-            };
-            self.advance_tokenized_stops(pos, &text, quoted_before, whole_quoted);
+        if self.explicit_stops && !self.passed_the_stop {
+            if let Some(stop) = self.active_stop.clone() {
+                if pos >= stop.end {
+                    self.passed_the_stop = true;
+                    self.active_stop = None;
+                    self.stop_candidates.clear();
+                } else if pos + text.len() >= stop.end {
+                    if text.is_char_boundary(stop.end - pos) {
+                        self.passed_the_stop = true;
+                        self.active_stop = None;
+                        self.stop_candidates.clear();
+                    } else {
+                        self.active_stop = None;
+                    }
+                }
+            }
+            if !self.passed_the_stop
+                && self.active_stop.is_none()
+                && !self.stop_candidates.is_empty()
+            {
+                let whole_quoted = if quoted_before.is_some() {
+                    false
+                } else {
+                    self.quoted()
+                };
+                self.advance_tokenized_stops(pos, &text, quoted_before, whole_quoted);
+                if self
+                    .active_stop
+                    .as_ref()
+                    .is_some_and(|stop| stop.end <= pos + text.len())
+                {
+                    self.passed_the_stop = true;
+                    self.active_stop = None;
+                    self.stop_candidates.clear();
+                }
+            }
         } else if self.past_the_end
             && !self.passed_the_stop
             && !self.explicit_stops
@@ -1303,9 +1327,8 @@ impl Engine {
                 self.text(Cow::Owned(text), out);
                 return;
             }
-            let pos = self.parsed;
             self.parsed += text.len();
-            self.advance_tokenized_stops_range(pos, self.parsed, false);
+            self.advance_tokenized_stops_range(self.parsed);
             let emits = self.emits();
             if emits == Emits::Arguments {
                 if let Some(call) = &mut self.call {
@@ -1362,9 +1385,8 @@ impl Engine {
                 && !self.format.is_remade(self.state)
             {
                 if self.behind_the_guard(index) {
-                    let pos = self.parsed;
                     self.parsed += text.len();
-                    self.advance_tokenized_stops_range(pos, self.parsed, false);
+                    self.advance_tokenized_stops_range(self.parsed);
                     if self.stay.held.len() == 1 {
                         self.end_stay(out);
                         out.push(Event::Dropped {
@@ -1388,10 +1410,9 @@ impl Engine {
         if self.format.leading_next(self.state, index).is_some() {
             // A boundary closer joins the held run instead of ending the stay, so later text or a
             // call decides who owns the held whitespace.
-            let pos = self.parsed;
             let text = self.format.terminal_text(index).to_string();
             self.parsed += text.len();
-            self.advance_tokenized_stops_range(pos, self.parsed, false);
+            self.advance_tokenized_stops_range(self.parsed);
             if self.format.closer_guard().is_some() {
                 self.drop_held_terminals(out);
             }
@@ -1438,29 +1459,33 @@ impl Engine {
             };
             if !in_string {
                 self.active_stop = Some(cand);
-                self.stop_candidates.clear();
                 return;
             }
         }
     }
 
-    fn advance_tokenized_stops_range(&mut self, _pos: usize, end_pos: usize, quoted: bool) {
-        if !self.explicit_stops || self.passed_the_stop || self.active_stop.is_some() {
+    fn advance_tokenized_stops_range(&mut self, end_pos: usize) {
+        if !self.explicit_stops || self.passed_the_stop {
             return;
         }
-        while let Some(cand) = self.stop_candidates.front().cloned() {
+        if let Some(stop) = &self.active_stop {
+            if stop.end <= end_pos {
+                self.passed_the_stop = true;
+                self.active_stop = None;
+                self.stop_candidates.clear();
+            }
+            return;
+        }
+        if let Some(cand) = self.stop_candidates.front().cloned() {
             if cand.start >= end_pos {
-                break;
+                return;
             }
             self.stop_candidates.pop_front();
-            if !quoted {
-                if cand.end <= end_pos {
-                    self.passed_the_stop = true;
-                } else {
-                    self.active_stop = Some(cand);
-                }
+            if cand.end <= end_pos {
+                self.passed_the_stop = true;
                 self.stop_candidates.clear();
-                return;
+            } else {
+                self.active_stop = Some(cand);
             }
         }
     }
@@ -1558,7 +1583,6 @@ impl Engine {
         call: Option<Box<dyn CallAssembler>>,
         out: &mut Events,
     ) {
-        let pos = self.parsed;
         let terminal = self.format.terminal_text(index).to_string();
         self.parsed += terminal.len();
         let shows = self.format.shown(index)
@@ -1585,7 +1609,7 @@ impl Engine {
             }
         }
         self.stop_tail.clear();
-        self.advance_tokenized_stops_range(pos, self.parsed, false);
+        self.advance_tokenized_stops_range(self.parsed);
         self.enter_with(next, call, out);
         if shown && !self.format.is_trimmed(next) {
             self.stay.begun = true;
@@ -1858,9 +1882,8 @@ impl Engine {
     }
 
     fn drop_cut_tag(&mut self, text: String, closed: Closed, out: &mut Events) {
-        let pos = self.parsed;
         self.parsed += text.len();
-        self.advance_tokenized_stops_range(pos, self.parsed, false);
+        self.advance_tokenized_stops_range(self.parsed);
         self.end_stay(out);
         if self.emits() == Emits::Arguments {
             self.close_call(closed, "", out);
