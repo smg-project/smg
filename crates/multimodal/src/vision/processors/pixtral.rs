@@ -1984,18 +1984,23 @@ mod tests {
             stale_dtypes.push(EncoderDtype::Float16);
         }
         for dtype in stale_dtypes {
+            WIRE_STRIP_SCRATCH.with(|c| c.borrow_mut().clear());
             let _ = default_proc
                 .preprocess_wire(&[&bright], dtype)
                 .unwrap()
                 .unwrap();
-            if dtype == EncoderDtype::Float16 {
-                let scratch_len = WIRE_STRIP_SCRATCH.with(|c| c.borrow().len());
-                assert_eq!(
-                    scratch_len,
-                    3 * WIRE_STRIP_PIXELS,
-                    "pooled Float16 must seed strip scratch for stale-scratch check"
-                );
-            }
+            let scratch_len = WIRE_STRIP_SCRATCH.with(|c| c.borrow().len());
+            let want_scratch_len = if dtype == EncoderDtype::Float16
+                || (dtype == EncoderDtype::Float32 && !f32_fused_runs())
+            {
+                3 * WIRE_STRIP_PIXELS
+            } else {
+                0
+            };
+            assert_eq!(
+                scratch_len, want_scratch_len,
+                "{dtype} strip scratch len after 256x256 bright image"
+            );
             for (label, img) in [("48x48 dark", &small_dark), ("112x80 dark", &odd_dark)] {
                 let expected = default_proc
                     .preprocess(&[img])
@@ -2269,12 +2274,19 @@ mod tests {
                 }
                 let expected = ref_planes(&rgb, &norm);
                 if let Some(f) = formula {
+                    let before_blocks = wire_road_counts().f32_avx2_blocks;
                     let mut got = vec![0xA5u8; expected.len()];
                     f.write_planes(&mut got, &rgb);
+                    assert_eq!(
+                        wire_road_counts().f32_avx2_blocks - before_blocks,
+                        pixels / 16,
+                        "{label}: AVX2 block count for lane shift {shift}"
+                    );
                     assert_eq!(got, expected, "{label}: lane shift {shift}");
                 }
                 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
                 {
+                    let before_blocks = wire_road_counts().f32_avx2_blocks;
                     let mut scalar = vec![0xA5u8; expected.len()];
                     write_f32_planes_scalar(
                         &mut scalar,
@@ -2282,6 +2294,11 @@ mod tests {
                         norm.scale,
                         norm.offset,
                         norm.divisor,
+                    );
+                    assert_eq!(
+                        wire_road_counts().f32_avx2_blocks,
+                        before_blocks,
+                        "{label}: plain writer must not count AVX2 blocks (shift {shift})"
                     );
                     assert_eq!(scalar, expected, "{label}: scalar lane shift {shift}");
                 }
