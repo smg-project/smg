@@ -359,6 +359,7 @@ struct ProbeCompletion {
     expected_revision: u64,
     launched_status: WorkerStatus,
     probe_result: WorkerResult<()>,
+    probe_contact: Option<(u64, u64)>,
     http2_downgraded: bool,
 }
 
@@ -1148,6 +1149,13 @@ fn queue_due_probes<G: Generation>(
             .cloned();
         probes.push(Box::pin(async move {
             let probe_result = worker.check_health_async().await;
+            let probe_contact = probe_result
+                .is_ok()
+                .then(|| {
+                    let contact_ms = liveness::now_ms();
+                    liveness::contact_failure_seq(&worker).map(|seq| (seq, contact_ms))
+                })
+                .flatten();
             if probe_result.is_ok() && engine_id_may_be_stale(launched_status, worker.as_ref()) {
                 let timeout =
                     Duration::from_secs(worker.metadata().health_config.timeout_secs.max(1));
@@ -1166,6 +1174,7 @@ fn queue_due_probes<G: Generation>(
                 expected_revision,
                 launched_status,
                 probe_result,
+                probe_contact,
                 http2_downgraded,
             }
         }));
@@ -1187,6 +1196,7 @@ async fn apply_probe_completion<G: Generation>(
         expected_revision,
         launched_status,
         probe_result,
+        probe_contact,
         http2_downgraded,
     } = completion;
 
@@ -1210,7 +1220,26 @@ async fn apply_probe_completion<G: Generation>(
         },
     );
     if probe_ok {
-        liveness::on_probe_passed(&worker);
+        let current = registry
+            .with_current_worker(&worker, || {
+                let matches = registry
+                    .get(&worker_id)
+                    .is_some_and(|w| Arc::ptr_eq(&w, &worker))
+                    && worker.revision() == expected_revision;
+                if matches {
+                    liveness::on_probe_passed_if_seq(&worker, probe_contact);
+                }
+                matches
+            })
+            .unwrap_or(false);
+        if !current {
+            debug!(
+                worker_url = %worker.redacted_url(),
+                expected_revision,
+                "Discarding stale probe outcome after worker replacement"
+            );
+            return ProbeAnswer::Stale;
+        }
     }
 
     // The single pending worker stays out of placement until the same connected link has a worker
