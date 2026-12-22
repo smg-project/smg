@@ -476,4 +476,156 @@ mod tests {
         let cut = full.find("messages[2:]").unwrap() + 4;
         assert!(materialize_indexed_slices_from_ast(&full[..cut], &ast).is_none());
     }
+
+    fn may_slice_messages_ref(template: &str) -> bool {
+        let bytes = template.as_bytes();
+        let needle = b"messages";
+        let mut offset = 0;
+        while let Some(rel) = memchr::memmem::find(&bytes[offset..], needle) {
+            let after = offset + rel + needle.len();
+            let rest = &bytes[after..];
+            let trimmed = rest
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .map_or(&[][..], |index| &rest[index..]);
+            if let Some(inside) = trimmed.strip_prefix(b"[") {
+                for &byte in inside {
+                    if byte == b':' {
+                        return true;
+                    }
+                    if byte == b']' {
+                        break;
+                    }
+                }
+            }
+            offset = after;
+        }
+        false
+    }
+
+    #[test]
+    fn may_slice_messages_linear_matches_reference_on_200k_and_fixtures() {
+        for case in [
+            "",
+            "messages[:]",
+            "messages[messages[]:]",
+            "messages[a]messages[:]",
+            "messages[a]:messages[:]",
+            "messages[messages[a]:]",
+            "messages[a]messages[b]:",
+            "messages  \n\t [1:]",
+            "messages  \n\t [1]",
+            "messages[messages[messages[]:]:]",
+        ] {
+            assert_eq!(
+                may_slice_messages(case),
+                may_slice_messages_ref(case),
+                "named case: {case:?}"
+            );
+        }
+
+        let alphabet = ["messages", "[", "]", ":", " ", "\n", "a"];
+        let mut buf = String::with_capacity(256);
+        for seed in 0..200_000u64 {
+            let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA24B_AED4_963E_E407;
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as usize
+            };
+            let target_len = next() % 201;
+            buf.clear();
+            while buf.len() < target_len {
+                let tok = alphabet[next() % alphabet.len()];
+                if buf.len() + tok.len() <= 200 {
+                    buf.push_str(tok);
+                } else {
+                    buf.push('a');
+                }
+            }
+            assert_eq!(
+                may_slice_messages(&buf),
+                may_slice_messages_ref(&buf),
+                "seed={seed}: {buf:?}"
+            );
+        }
+
+        let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut fixture_count = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&fixtures_dir) {
+            for entry in entries.flatten() {
+                let jinja = entry.path().join("chat_template.jinja");
+                if let Ok(src) = std::fs::read_to_string(&jinja) {
+                    assert_eq!(
+                        may_slice_messages(&src),
+                        may_slice_messages_ref(&src),
+                        "fixture {}",
+                        jinja.display()
+                    );
+                    fixture_count += 1;
+                }
+            }
+        }
+        assert!(fixture_count > 0, "expected checked-in fixture templates");
+    }
+
+    #[test]
+    fn may_slice_messages_work_is_linear_on_hostile_and_real_shapes() {
+        let rep_open = "messages[".repeat(1_000);
+        let mut rep_far_close = rep_open.clone();
+        rep_far_close.push(']');
+        let rep_spaces = "messages   [".repeat(1_000);
+        let mut rep_spaces_close = rep_spaces.clone();
+        rep_spaces_close.push(']');
+        let minimax = include_str!("../../tests/fixtures/minimax_m2/chat_template.jinja");
+
+        for (label, tmpl, expect) in [
+            ("repeated_open", rep_open.as_str(), false),
+            ("repeated_far_close", rep_far_close.as_str(), false),
+            ("repeated_spaces", rep_spaces.as_str(), false),
+            (
+                "repeated_spaces_far_close",
+                rep_spaces_close.as_str(),
+                false,
+            ),
+            ("minimax_m2_fixture", minimax, true),
+        ] {
+            PREFILTER_SCANNED.with(|n| n.set(0));
+            let got = may_slice_messages(tmpl);
+            let scanned = PREFILTER_SCANNED.with(Cell::get);
+            assert_eq!(got, expect, "{label}: boolean mismatch");
+            assert!(
+                scanned <= 2 * tmpl.len(),
+                "{label}: scanned {scanned} bytes for {} byte input (quadratic)",
+                tmpl.len()
+            );
+        }
+    }
+
+    #[test]
+    fn deep_binop_left_spine_walks_iteratively_and_finds_left_leaf() {
+        let mut chain = String::with_capacity(12_000);
+        chain.push_str("{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{{ a");
+        for _ in 0..2_000 {
+            chain.push_str(" ~ a");
+        }
+        chain.push_str(" }}");
+        let lowered = materialize_indexed_slices(&chain);
+        assert!(
+            matches!(lowered, Cow::Owned(ref s) if s.contains("(messages[1:] | list)")),
+            "2000-term concat chain must lower cleanly"
+        );
+
+        let mut dbg_chain = String::with_capacity(12_000);
+        dbg_chain.push_str("{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{{ debug");
+        for _ in 0..2_000 {
+            dbg_chain.push_str(" ~ a");
+        }
+        dbg_chain.push_str(" }}");
+        assert!(
+            matches!(materialize_indexed_slices(&dbg_chain), Cow::Borrowed(_)),
+            "deep left-leaf debug must abort lowering"
+        );
+    }
 }
