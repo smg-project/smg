@@ -483,6 +483,7 @@ impl Rank {
         }
         let size = Self::reported(cfg);
         let engine = cfg.engine_for(worker);
+        let incarnation = Arc::new(AtomicU64::new(engine::next_incarnation(0)));
         (0..size)
             .map(|rank| {
                 let mut params = engine.clone();
@@ -493,7 +494,7 @@ impl Rank {
                     worker.to_string()
                 };
                 Rank {
-                    engine: Engine::spawn_named(params, name, true),
+                    engine: Engine::spawn_shared(params, name, true, Arc::clone(&incarnation)),
                     prefill_pending: Arc::new(AtomicU64::new(0)),
                     in_flight: Arc::new(AtomicUsize::new(0)),
                 }
@@ -1502,13 +1503,11 @@ impl MockScheduler {
                  and --grpc-kv-events true)",
             ));
         }
-        let incarnation = ranks[0].1.engine.kv_incarnation();
-        if request.publisher_incarnation != 0 && request.publisher_incarnation != incarnation {
-            return Err(Status::out_of_range(format!(
-                "mock-worker: publisher incarnation {} does not match current incarnation \
-                 {incarnation}; resubscribe from zero",
-                request.publisher_incarnation
-            )));
+        let inc = ranks[0].1.engine.kv_incarnation();
+        let req = request.publisher_incarnation;
+        if req != 0 && req != inc {
+            let msg = format!("mock-worker: publisher incarnation {req} != {inc}; resubscribe");
+            return Err(Status::out_of_range(msg));
         }
         if ranks.len() > 1 && request.start_sequence_number != 0 {
             // One cursor names one rank's sequence; resuming every rank at it would silently skip
@@ -5036,5 +5035,85 @@ mod tests {
             .await
             .expect("the answer is sent once the worker is resumed");
         assert_eq!(ids, [vec![], vec![7, 8, 9]]);
+    }
+
+    #[tokio::test]
+    async fn multi_rank_worker_shares_and_rotates_one_kv_incarnation_across_dp_ranks() {
+        let (service, _stop) = scheduler_with_ranks(2, 65_191);
+        let subscribe = |incarnation: u64| {
+            service.subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: false,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: incarnation,
+            }))
+        };
+        let run_on = |id: &str, rank: i32, base: u32| {
+            let mut req = generate_request(id, Some(rank), 2);
+            req.tokenized = Some(ts::TokenizedInput {
+                input_ids: (base..base + 64).collect(),
+                ..Default::default()
+            });
+            async {
+                let _frames: Vec<_> = service
+                    .generate(Request::new(req))
+                    .await
+                    .expect("accepted")
+                    .into_inner()
+                    .collect()
+                    .await;
+            }
+        };
+        async fn next_kv(stream: &mut KvEventStream, expected_rank: i32) -> common::KvEventBatch {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let batch = stream.next().await.expect("open").expect("batch");
+                    if batch.load.as_ref().is_some_and(|load| load.load_only) {
+                        continue;
+                    }
+                    if batch.dp_rank == Some(expected_rank) {
+                        return batch;
+                    }
+                }
+            })
+            .await
+            .expect("kv batch arrived")
+        }
+
+        let mut first = subscribe(0).await.expect("initial subscribe").into_inner();
+        run_on("dp-inc-r1-a", 1, 100).await;
+        let r1_batch = next_kv(&mut first, 1).await;
+        let inc = r1_batch.publisher_incarnation;
+        assert_ne!(inc, 0);
+        drop(first);
+
+        let mut resumed = subscribe(inc)
+            .await
+            .expect("reconnect with rank 1 incarnation should not return OUT_OF_RANGE")
+            .into_inner();
+        run_on("dp-inc-r0-a", 0, 200).await;
+        let r0_batch = next_kv(&mut resumed, 0).await;
+        assert_eq!(r0_batch.publisher_incarnation, inc);
+        drop(resumed);
+
+        service.ranks[1].engine.restart_publisher().await;
+        let rejected = subscribe(inc)
+            .await
+            .err()
+            .expect("stale incarnation must be rejected after restart");
+        assert_eq!(rejected.code(), Code::OutOfRange);
+
+        let mut fresh = subscribe(0).await.expect("fresh subscribe").into_inner();
+        run_on("dp-inc-r0-b", 0, 300).await;
+        let r0_after = next_kv(&mut fresh, 0).await;
+        run_on("dp-inc-r1-b", 1, 400).await;
+        let r1_after = next_kv(&mut fresh, 1).await;
+        assert_ne!(r0_after.publisher_incarnation, 0);
+        assert_ne!(r0_after.publisher_incarnation, inc);
+        assert_eq!(
+            r1_after.publisher_incarnation,
+            r0_after.publisher_incarnation
+        );
     }
 }

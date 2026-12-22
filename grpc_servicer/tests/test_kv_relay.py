@@ -2981,9 +2981,20 @@ async def test_relay_stamps_publisher_incarnation_on_load_only_heartbeats(bridge
     await bridge.subscribed()
     beats = [await read(call) for _ in range(2)]
     assert all(b.load.load_only for b in beats)
-    assert all(b.publisher_incarnation != 0 for b in beats)
+    incarnation = beats[0].publisher_incarnation
+    assert incarnation != 0
+    assert all(b.publisher_incarnation == incarnation for b in beats)
     await bridge.publish(0, 1)
-    real = await read(call)
-    assert not real.load.load_only
-    assert all(b.publisher_incarnation == real.publisher_incarnation for b in beats)
+    deadline = asyncio.get_running_loop().time() + 3.0
+    real = None
+    while real is None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        assert remaining > 0, "timed out waiting for rank-0 sequence-1 data batch"
+        batch = await asyncio.wait_for(call.read(), remaining)
+        if batch.load.load_only:
+            assert batch.publisher_incarnation == incarnation
+            continue
+        assert (batch.dp_rank, batch.sequence_number) == (0, 1)
+        real = batch
+    assert real.publisher_incarnation == incarnation
     call.cancel()
