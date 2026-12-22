@@ -112,7 +112,7 @@ impl WordArena {
         loop {
             let current = self.next.load(Ordering::Relaxed);
             let mut start = current as usize;
-            start += start & ALIGN_MASK;
+            start = (start + ALIGN_MASK) & !ALIGN_MASK;
             if start >> WORD_CHUNK_BITS != (start + count - 1) >> WORD_CHUNK_BITS {
                 start = ((start >> WORD_CHUNK_BITS) + 1) << WORD_CHUNK_BITS;
             }

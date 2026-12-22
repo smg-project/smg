@@ -3319,8 +3319,13 @@ fn inline_partial_lifecycle_encoding_split_and_walk_invariants() {
     let one = arena.partials_from(&[(b, 4)]).expect("inline");
     assert!(is_inline_partial(one));
     assert_eq!(arena.used(), u);
+    let free_before_one = arena.free_words();
     arena.free_partials(one);
-    assert_eq!(decode_inline_partial(one), (b, 4));
+    assert_eq!(
+        arena.free_words(),
+        free_before_one,
+        "an inline word owns no table to free"
+    );
     let two = arena.partials_from(&[(b, 4), (c, 3)]).expect("table");
     assert!(!is_inline_partial(two));
     assert_eq!(arena.partial_live(two), 2);
@@ -3429,6 +3434,72 @@ fn alloc_partials_aligns_after_odd_array_bumps_and_across_chunk_bounds() {
         NONE
     );
     assert_eq!(index.stats().partial_entries, 0);
+}
+
+#[test]
+fn inline_cutoff_update_wraps_low_seqlock_without_bumping_generation() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("id");
+    let b = index.intern_worker("b").expect("id");
+    let c = index.intern_worker("c").expect("id");
+    let (mut map_a, mut map_b, mut map_c) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let chain: Vec<ContentHash> = (0..8).map(|p| content(303, p)).collect();
+    let blocks = blocks_of(&chain);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("warm run id");
+    index.apply_cleared(a, &mut map_a);
+    index
+        .apply_stored(a, &blocks, None, &mut map_a)
+        .expect("reincarnate run");
+    index
+        .apply_stored(b, &blocks[..3], None, &mut map_b)
+        .expect("inline prefix");
+
+    let run_id = map_a.get(blocks[0].seq_hash).expect("mapped").run;
+    let run = index.slab.run(run_id);
+    let generation = run.generation();
+    assert_eq!(generation, 1);
+
+    run.version.store(
+        (u64::from(generation) << 32) | 0xffff_fffe,
+        Ordering::Relaxed,
+    );
+    index
+        .apply_stored(b, &blocks[3..6], Some(blocks[2].seq_hash), &mut map_b)
+        .expect("grow inline cutoff across low wrap");
+    assert_eq!(run.generation(), generation);
+    assert_eq!(
+        run.version.load(Ordering::Relaxed),
+        u64::from(generation) << 32
+    );
+    assert_eq!(
+        decode_inline_partial(run.partials.load(Ordering::Relaxed)),
+        (b, 6)
+    );
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 6)]);
+
+    index
+        .apply_stored(c, &blocks, None, &mut map_c)
+        .expect("root store reaches wrapped run");
+    assert_eq!(map_c.get(blocks[0].seq_hash).expect("mapped").run, run_id);
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 6), (c, 8)]);
+
+    run.version.store(
+        (u64::from(generation) << 32) | 0xffff_fffe,
+        Ordering::Relaxed,
+    );
+    index.apply_removed(b, &[blocks[4].seq_hash, blocks[5].seq_hash], &mut map_b);
+    assert_eq!(run.generation(), generation);
+    assert_eq!(
+        run.version.load(Ordering::Relaxed),
+        u64::from(generation) << 32
+    );
+    assert_eq!(scores(&index, &chain), vec![(a, 8), (b, 4), (c, 8)]);
 }
 
 #[test]

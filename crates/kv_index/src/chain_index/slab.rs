@@ -155,16 +155,20 @@ impl Run {
     }
 
     pub(super) fn begin_update(&self) {
+        let v = self.version.load(Ordering::Relaxed);
+        let next = ((v >> 32) << 32) + u64::from((v as u32).wrapping_add(1));
         // SeqCst against the inserters' `inflight` increment: either they see the odd version and
         // back off, or the writer sees their count and waits (see `wait_inflight`).
-        self.version.fetch_add(1, Ordering::SeqCst);
+        self.version.store(next, Ordering::SeqCst);
         // A release fence ahead of every store of the step, so a reader that sees one of them fails
         // its version check; the increment alone orders nothing for that reader.
         fence(Ordering::Release);
     }
 
     pub(super) fn end_update(&self) {
-        self.version.fetch_add(1, Ordering::Release);
+        let v = self.version.load(Ordering::Relaxed);
+        let next = ((v >> 32) << 32) + u64::from((v as u32).wrapping_add(1));
+        self.version.store(next, Ordering::Release);
     }
 
     pub(super) fn reincarnate(
