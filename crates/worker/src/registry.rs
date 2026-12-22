@@ -2367,10 +2367,6 @@ impl<G: Generation> WorkerRegistry<G> {
                 conn_workers.remove(worker_id);
             }
 
-            // The ZMQ handshake driver's bound sockets would otherwise block a re-registration at
-            // the same URL until it times out.
-            worker.abort_background_tasks();
-
             self.announce_with_models(
                 WorkerEvent::Removed {
                     worker_id: worker_id.clone(),
@@ -3744,6 +3740,16 @@ mod overload_edge {
             }
         }
 
+        fn retire_removed_worker(worker: &Arc<dyn Worker>) {
+            if let Some(rt) = worker.runtime_state() {
+                let _publish = rt.publish_lock();
+                worker.abort_background_tasks();
+                rt.clear_pending_publish();
+            } else {
+                worker.abort_background_tasks();
+            }
+        }
+
         fn write_worker_entry(
             &self,
             _edge: &EdgeHeld<'_>,
@@ -3774,7 +3780,15 @@ mod overload_edge {
                     }
                     left
                 }
-                None => self.workers.remove(worker_id).map(|(_, worker)| worker),
+                None => {
+                    // Supersede and cancel pending publications under `publish_lock` before
+                    // retiring metrics and freeing the URL for re-registration.
+                    let removed = self.workers.remove(worker_id).map(|(_, worker)| worker);
+                    if let Some(worker) = &removed {
+                        Self::retire_removed_worker(worker);
+                    }
+                    removed
+                }
             };
             (left, update)
         }

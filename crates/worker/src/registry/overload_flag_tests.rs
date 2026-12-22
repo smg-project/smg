@@ -598,3 +598,194 @@ fn predecessor_cannot_repair_stale_state_with_closed_breaker_over_open_successor
         "routing_state must not trust stale AVAILABLE_CODE when successor breaker is open"
     );
 }
+
+#[test]
+fn still_indexed_predecessor_cannot_route_through_open_breaker_after_different_config_swap() {
+    use std::time::Duration;
+
+    use crate::{
+        health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        identity::basic::{ConnectionMode, RuntimeType},
+        test_support::no_health_check,
+    };
+
+    let registry = WorkerRegistry::new();
+    let make_grpc = |url: &str, failure_threshold| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold,
+                    ..CircuitBreakerConfig::default()
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+
+    // Case 1: predecessor breaker trips at `after_leave_prepare`; successor publishes its closed
+    // breaker during `write_worker_entry` before `old` leaves `model_index`.
+    let url = "grpc://127.0.0.1:9745";
+    let old = make_grpc(url, 1);
+    let id = registry.register(Arc::clone(&old)).expect("registers");
+    let next = make_grpc(url, 10);
+
+    let replaced = thread::scope(|scope| {
+        let (prep_rx, prep_resume_tx) = registry.arm_after_leave_prepare_pause();
+        let (deindex_rx, deindex_resume_tx) = registry.arm_before_model_deindex_pause();
+        let task = scope.spawn(|| registry.replace(&id, Arc::clone(&next)));
+
+        prep_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at after_leave_prepare");
+        old.record_circuit_breaker_outcome(false);
+        assert_eq!(old.circuit_breaker_state(), CircuitState::Open);
+        assert!(!old.is_available());
+        assert!(!old.routing_state().can_execute);
+
+        let _ = prep_resume_tx.send(());
+        deindex_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at before_model_deindex");
+
+        let indexed = registry.get_workers_filtered(Some("m"), None, None, None, false);
+        assert_eq!(indexed.len(), 1);
+        assert!(
+            Arc::ptr_eq(&indexed[0], &old),
+            "predecessor is still in model_index before deindexing"
+        );
+        assert!(
+            !indexed[0].is_available(),
+            "still-indexed predecessor with open breaker must not appear available through successor's AVAILABLE_CODE"
+        );
+        assert!(
+            !indexed[0].routing_state().can_execute,
+            "still-indexed predecessor with open breaker must not report can_execute=true through successor's AVAILABLE_CODE"
+        );
+        assert!(!indexed[0].published_available());
+        assert!(next.is_available());
+        assert!(next.routing_state().can_execute);
+
+        let _ = deindex_resume_tx.send(());
+        task.join().expect("replace thread finished")
+    });
+    assert!(replaced);
+    assert!(!old.is_available());
+    assert!(!old.routing_state().can_execute);
+    assert!(next.is_available());
+    assert!(next.routing_state().can_execute);
+
+    // Case 2: predecessor breaker is already open before replace begins; `prepare` must not
+    // overwrite the shared runtime with the successor's closed breaker before supersession.
+    let url2 = "grpc://127.0.0.1:9746";
+    let old2 = make_grpc(url2, 1);
+    let id2 = registry.register(Arc::clone(&old2)).expect("registers");
+    old2.record_circuit_breaker_outcome(false);
+    assert_eq!(old2.circuit_breaker_state(), CircuitState::Open);
+    let next2 = make_grpc(url2, 10);
+
+    let replaced2 = thread::scope(|scope| {
+        let (prep_rx, prep_resume_tx) = registry.arm_after_leave_prepare_pause();
+        let task = scope.spawn(|| registry.replace(&id2, Arc::clone(&next2)));
+
+        prep_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused at after_leave_prepare");
+        assert!(
+            !old2.is_available(),
+            "predecessor with pre-existing open breaker must remain unavailable at after_leave_prepare"
+        );
+        assert!(
+            !old2.routing_state().can_execute,
+            "predecessor with pre-existing open breaker must keep can_execute=false at after_leave_prepare"
+        );
+        assert!(!old2.published_available());
+
+        let _ = prep_resume_tx.send(());
+        task.join().expect("replace thread finished")
+    });
+    assert!(replaced2);
+    assert!(!old2.is_available());
+    assert!(!old2.routing_state().can_execute);
+    assert!(next2.is_available());
+    assert!(next2.routing_state().can_execute);
+}
+
+#[test]
+fn removed_worker_deferred_publish_cannot_overwrite_re_registered_worker_gauge() {
+    use crate::{
+        metrics::series::{self as worker_series, WorkerSeriesRecorder},
+        test_support::no_health_check,
+    };
+
+    let series = worker_series::installed_or_default();
+    let recorder = WorkerSeriesRecorder::new(
+        PrometheusBuilder::new().build_recorder(),
+        Arc::clone(series),
+    );
+    let url = "http://remove-deferred-publish-gauge-overwrite:8080";
+    let make_worker = || -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let state_gauge = |state: &str, reason: &str| -> Option<f64> {
+        let mut rendered = String::new();
+        series.render_into(&mut rendered);
+        let prefix =
+            format!("smg_worker_state{{worker=\"{url}\",state=\"{state}\",reason=\"{reason}\"}} ");
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .map(|value| value.parse().expect("numeric gauge"))
+    };
+
+    let registry = WorkerRegistry::new();
+    let old = make_worker();
+    let old_rt = old.runtime_state().expect("old runtime");
+
+    metrics::with_local_recorder(&recorder, || {
+        let old_id = registry
+            .register(Arc::clone(&old))
+            .expect("first worker registers");
+        assert_eq!(state_gauge("available", "none"), Some(1.0));
+
+        // Hold a routing writer across removal's demotion so `demote_before_removal` cannot get
+        // a stable snapshot and arms a pending publish on the departing worker's runtime.
+        let writer = old_rt.begin_routing_write();
+        assert!(registry.remove(&old_id).is_some());
+
+        let fresh = make_worker();
+        let fresh_id = registry
+            .register(Arc::clone(&fresh))
+            .expect("fresh worker registers at same URL");
+        assert_eq!(state_gauge("available", "none"), Some(1.0));
+
+        // Dropping the departed worker's writer (and any stale-handle write) must not flush
+        // `excluded/not_ready` onto the fresh registration's reactivated URL series.
+        drop(writer);
+        old.set_status(WorkerStatus::Failed);
+
+        assert_eq!(
+            state_gauge("available", "none"),
+            Some(1.0),
+            "departed worker's deferred publish must not clear fresh registration's available gauge"
+        );
+        assert_ne!(
+            state_gauge("excluded", "not_ready"),
+            Some(1.0),
+            "departed worker's deferred publish must not set excluded/not_ready on fresh registration"
+        );
+
+        assert!(registry.remove(&fresh_id).is_some());
+    });
+}

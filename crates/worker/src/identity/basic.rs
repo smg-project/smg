@@ -1299,7 +1299,7 @@ impl BasicWorker {
     }
 
     #[inline(always)]
-    fn publish_snapshot_locked_with(
+    pub(crate) fn publish_snapshot_locked_with(
         rt: &WorkerRuntime,
         url: &str,
         breaker: &CircuitBreaker,
@@ -1325,6 +1325,9 @@ impl BasicWorker {
         let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
         let (prev, notify) =
             rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
+        if prev & STALE_BIT != 0 {
+            rt.clear_pending_publish();
+        }
         let previous = prev & SERIES_MASK;
         if previous == series {
             return Some(notify);
@@ -1345,10 +1348,13 @@ impl BasicWorker {
 
         let existing_cb = self.circuit_breaker.load();
         let other_cb = other.circuit_breaker.load_full();
-        if other_cb.config() == existing_cb.config() {
+        let same_breaker = other_cb.config() == existing_cb.config();
+        if same_breaker {
             self.circuit_breaker.store(other_cb);
         }
-        self.publish_state();
+        if same_breaker || other.superseded.load(Ordering::Acquire) {
+            self.publish_state();
+        }
 
         self.adopt_backend_client_from(other);
     }
@@ -2037,10 +2043,11 @@ impl Worker for BasicWorker {
     fn is_available(&self) -> bool {
         let rt = self.runtime.load();
         let code = rt.published_state();
-        if code == AVAILABLE_CODE {
+        let superseded = self.superseded.load(Ordering::Acquire);
+        if code == AVAILABLE_CODE && !superseded {
             return true;
         }
-        if code & STALE_BIT != 0 {
+        if code & STALE_BIT != 0 && !superseded {
             self.publish_state_under(&rt, false);
         }
         !rt.is_overloaded() && self.routing_state_slow(&rt).eligible()
@@ -2070,7 +2077,8 @@ impl Worker for BasicWorker {
         // Every writer of a veto publishes, so an `available` code answers without the breaker's
         // guard; a stale code is published again from the facts first.
         let code = rt.published_state();
-        if code == AVAILABLE_CODE {
+        let superseded = self.superseded.load(Ordering::Acquire);
+        if code == AVAILABLE_CODE && !superseded {
             return RoutingState {
                 healthy: true,
                 can_execute: true,
@@ -2080,7 +2088,7 @@ impl Worker for BasicWorker {
                 stalled: false,
             };
         }
-        if code & STALE_BIT != 0 {
+        if code & STALE_BIT != 0 && !superseded {
             self.publish_state_under(&rt, false);
         }
         self.routing_state_slow(&rt)
@@ -2088,6 +2096,7 @@ impl Worker for BasicWorker {
 
     fn published_available(&self) -> bool {
         self.runtime.load().published_state() == AVAILABLE_CODE
+            && !self.superseded.load(Ordering::Acquire)
     }
 
     fn record_circuit_breaker_outcome(&self, success: bool) {

@@ -94,6 +94,15 @@ thread_local! {
         const { RefCell::new((0, [None, None], VecDeque::new())) };
     static PENDING_READINESS: RefCell<PendingReadiness> =
         const { RefCell::new(([(0, 0, 0); 4], VecDeque::new())) };
+    static PUBLISH_OWNER_TAG: u8 = const { 0 };
+    static PENDING_PUBLISH_RETRY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PENDING_PUBLISH_RETRIES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn current_thread_tag() -> usize {
+    PUBLISH_OWNER_TAG
+        .try_with(|tag| std::ptr::from_ref(tag) as usize)
+        .unwrap_or(0)
 }
 
 #[derive(Debug)]
@@ -112,6 +121,28 @@ impl Drop for ReadinessNotifyDefer {
     }
 }
 
+struct PublishLockGuard<'a> {
+    rt: &'a WorkerRuntime,
+    _mutex: MutexGuard<'a, ()>,
+}
+
+impl fmt::Debug for PublishLockGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublishLockGuard").finish_non_exhaustive()
+    }
+}
+
+impl Drop for PublishLockGuard<'_> {
+    fn drop(&mut self) {
+        let run_retry = self.rt.publish_unlock_retry.load(Ordering::Relaxed)
+            && self.rt.publish_unlock_retry.swap(false, Ordering::Relaxed);
+        self.rt.publish_lock_owner.store(0, Ordering::Release);
+        if run_retry {
+            WorkerRuntime::mark_pending_publish_retry(self.rt.readiness_scope_id);
+        }
+    }
+}
+
 struct PublishFlushGuard<'a>(&'a Arc<WorkerRuntime>);
 
 impl fmt::Debug for PublishFlushGuard<'_> {
@@ -123,16 +154,37 @@ impl fmt::Debug for PublishFlushGuard<'_> {
 impl Drop for PublishFlushGuard<'_> {
     fn drop(&mut self) {
         self.0.flush_pending_batch(self.0.take_pending_readiness());
+        if WorkerRuntime::take_pending_publish_retry(self.0.readiness_scope_id) {
+            self.0.flush_routing_retries();
+        }
     }
 }
 
-/// RAII guard for [`WorkerRuntime::publish_lock`] that unlocks, flushes pending transitions, and
-/// drains deferred readiness notifications on drop.
+struct StallRetryFlush<'a>(&'a WorkerRuntime);
+
+impl Drop for StallRetryFlush<'_> {
+    fn drop(&mut self) {
+        if WorkerRuntime::take_pending_publish_retry(self.0.readiness_scope_id) {
+            self.0.flush_routing_retries();
+        }
+    }
+}
+
+#[must_use = "if unused the stall gauge lock will immediately unlock"]
+pub(crate) struct StallGaugeGuard<'a> {
+    // Field drop order: unlock `_guard` first, then flush any deferred retry in `_retry`.
+    _guard: PublishLockGuard<'a>,
+    _retry: StallRetryFlush<'a>,
+    _not_send: PhantomData<*const ()>,
+}
+
+/// RAII guard for [`WorkerRuntime::publish_lock`] that unlocks, flushes pending transitions and
+/// deferred retries, and drains deferred readiness notifications on drop.
 #[must_use = "if unused the publish lock will immediately unlock"]
 #[derive(Debug)]
 pub struct PublishGuard<'a> {
-    // Field drop order: unlock `_guard`, queue pending transitions in `_flush`, then drain `_defer`.
-    _guard: MutexGuard<'a, ()>,
+    // Field drop order: unlock `_guard`, flush pending transitions/retries in `_flush`, then drain `_defer`.
+    _guard: PublishLockGuard<'a>,
     _flush: PublishFlushGuard<'a>,
     _defer: ReadinessNotifyDefer,
 }
@@ -771,11 +823,26 @@ const ACTIVE_MASK: u64 = (1 << 20) - 1;
 const VER_STEP: u64 = 1 << 20;
 const READINESS_RETRY_BIT: u8 = 1 << 0;
 const PUBLISH_RETRY_BIT: u8 = 1 << 1;
+const MAX_SYNC_PUBLISH_RETRIES: usize = 2;
 
 #[derive(Debug)]
 struct PendingPublish {
     url: Box<str>,
     breaker: Arc<CircuitBreaker>,
+}
+
+struct DeferredPublishReset(Weak<WorkerRuntime>, bool);
+
+impl Drop for DeferredPublishReset {
+    fn drop(&mut self) {
+        if !self.1 {
+            if let Some(rt) = self.0.upgrade() {
+                rt.deferred_publish_scheduled
+                    .store(false, Ordering::Release);
+                rt.retry_flags.fetch_or(PUBLISH_RETRY_BIT, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 const fn stall_of(word: u64) -> Option<StallReason> {
@@ -838,8 +905,13 @@ pub struct WorkerRuntime {
     retry_flags: AtomicU8,
     routing_seq: AtomicU64,
     /// Held from the read of the facts to the last gauge write: racing publishes would otherwise
-    /// leave two series at 1, or a stale code over a fresh one.
+    /// leave two series at 1, or a stale code over a fresh one. Non-reentrant; a
+    /// `RoutingWriteGuard` dropped on the owning thread defers pending-publish retry flushing
+    /// until this lock releases (`PublishGuard` or `StallGaugeGuard`).
     publish_lock: Mutex<()>,
+    publish_lock_owner: AtomicUsize,
+    publish_unlock_retry: AtomicBool,
+    deferred_publish_scheduled: AtomicBool,
     pending_publish: ArcSwapOption<PendingPublish>,
     /// Fast-path flag paired with `pending_summaries` so uncontended unlocks skip `ArcSwap::load`.
     has_pending_summaries: AtomicBool,
@@ -1202,6 +1274,9 @@ impl WorkerRuntime {
             retry_flags: AtomicU8::new(0),
             routing_seq: AtomicU64::new(0),
             publish_lock: Mutex::new(()),
+            publish_lock_owner: AtomicUsize::new(0),
+            publish_unlock_retry: AtomicBool::new(false),
+            deferred_publish_scheduled: AtomicBool::new(false),
             pending_publish: ArcSwapOption::empty(),
             has_pending_summaries: AtomicBool::new(false),
             routing_summaries: Mutex::new(RoutingSummaries {
@@ -1505,14 +1580,60 @@ impl WorkerRuntime {
     }
 
     pub(crate) fn clear_pending_publish(&self) {
+        self.retry_flags
+            .fetch_and(!PUBLISH_RETRY_BIT, Ordering::AcqRel);
         if self.pending_publish.load().is_some() {
             self.pending_publish.store(None);
         }
     }
 
+    fn is_publish_lock_held_by_current_thread(&self) -> bool {
+        let tag = current_thread_tag();
+        tag != 0 && self.publish_lock_owner.load(Ordering::Acquire) == tag
+    }
+
+    fn mark_pending_publish_retry(scope_id: u64) {
+        let _ = PENDING_PUBLISH_RETRIES.try_with(|retries| {
+            retries.borrow_mut().push(scope_id);
+            let _ = PENDING_PUBLISH_RETRY_COUNT.try_with(|c| c.set(c.get() + 1));
+        });
+    }
+
+    fn take_pending_publish_retry(scope_id: u64) -> bool {
+        let has_any = PENDING_PUBLISH_RETRY_COUNT
+            .try_with(|c| c.get() != 0)
+            .unwrap_or(false);
+        if !has_any {
+            return false;
+        }
+        PENDING_PUBLISH_RETRIES
+            .try_with(|retries| {
+                let mut list = retries.borrow_mut();
+                let Some(pos) = list.iter().rposition(|&id| id == scope_id) else {
+                    return false;
+                };
+                list.swap_remove(pos);
+                let _ = PENDING_PUBLISH_RETRY_COUNT.try_with(|c| c.set(c.get().saturating_sub(1)));
+                true
+            })
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_publish_scheduled(&self) -> bool {
+        self.deferred_publish_scheduled.load(Ordering::Acquire)
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn retry_pending_publish_locked(self: &Arc<Self>) -> bool {
+        self.retry_pending_publish_locked_with(|| {})
+    }
+
+    pub(crate) fn retry_pending_publish_locked_with(
+        self: &Arc<Self>,
+        mut on_snapshot: impl FnMut(),
+    ) -> bool {
         if self.published_state.load(Ordering::Relaxed) & STALE_BIT == 0 {
             self.clear_pending_publish();
             return false;
@@ -1520,24 +1641,132 @@ impl WorkerRuntime {
         let Some(pending) = self.pending_publish.swap(None) else {
             return false;
         };
-        loop {
-            if let Some(notify) =
-                BasicWorker::publish_snapshot_locked(self, &pending.url, &pending.breaker)
-            {
+        for attempt in 0..MAX_SYNC_PUBLISH_RETRIES {
+            if let Some(notify) = BasicWorker::publish_snapshot_locked_with(
+                self,
+                &pending.url,
+                &pending.breaker,
+                &mut on_snapshot,
+            ) {
                 return notify;
             }
             self.pending_publish.store(Some(Arc::clone(&pending)));
             if self.arm_retry_bits(PUBLISH_RETRY_BIT) == 0 {
                 return self.arm_readiness_retry();
             }
-            self.pending_publish.store(None);
-            std::hint::spin_loop();
+            if attempt + 1 < MAX_SYNC_PUBLISH_RETRIES {
+                self.pending_publish.store(None);
+                std::hint::spin_loop();
+            }
         }
+        self.schedule_deferred_publish_repair();
+        self.arm_readiness_retry()
+    }
+
+    fn schedule_deferred_publish_repair(self: &Arc<Self>) {
+        // Serialized under `publish_lock`, matching the clears in `run_deferred_publish_step`.
+        if self.deferred_publish_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(Self::run_deferred_publish_async(weak));
+            return;
+        }
+        if std::thread::Builder::new()
+            .name("smg-publish-repair".to_string())
+            .spawn(move || Self::run_deferred_publish_blocking(weak))
+            .is_err()
+        {
+            self.deferred_publish_scheduled
+                .store(false, Ordering::Release);
+            self.retry_flags
+                .fetch_or(PUBLISH_RETRY_BIT, Ordering::SeqCst);
+        }
+    }
+
+    async fn run_deferred_publish_async(weak: Weak<Self>) {
+        let mut guard = DeferredPublishReset(weak.clone(), false);
+        let mut rounds = 0u32;
+        loop {
+            if rounds < 4 {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            rounds = rounds.saturating_add(1);
+            let Some(rt) = weak.upgrade() else {
+                guard.1 = true;
+                return;
+            };
+            if rt.run_deferred_publish_step(&mut guard.1) {
+                return;
+            }
+        }
+    }
+
+    fn run_deferred_publish_blocking(weak: Weak<Self>) {
+        let mut guard = DeferredPublishReset(weak.clone(), false);
+        let mut rounds = 0u32;
+        loop {
+            if rounds < 4 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            rounds = rounds.saturating_add(1);
+            let Some(rt) = weak.upgrade() else {
+                guard.1 = true;
+                return;
+            };
+            if rt.run_deferred_publish_step(&mut guard.1) {
+                return;
+            }
+        }
+    }
+
+    fn run_deferred_publish_step(self: &Arc<Self>, cleared: &mut bool) -> bool {
+        let (done, notify) = {
+            let _publish = self.publish_lock();
+            let outcome = if self.published_state.load(Ordering::Relaxed) & STALE_BIT == 0 {
+                self.clear_pending_publish();
+                (true, false)
+            } else if let Some(pending) = self.pending_publish.swap(None) {
+                if let Some(notify) =
+                    BasicWorker::publish_snapshot_locked(self, &pending.url, &pending.breaker)
+                {
+                    (true, notify)
+                } else {
+                    self.pending_publish.store(Some(Arc::clone(&pending)));
+                    if self.arm_retry_bits(PUBLISH_RETRY_BIT) == 0 {
+                        (true, self.arm_readiness_retry())
+                    } else {
+                        (false, false)
+                    }
+                }
+            } else {
+                (true, false)
+            };
+            if outcome.0 {
+                self.deferred_publish_scheduled
+                    .store(false, Ordering::Release);
+                *cleared = true;
+            }
+            outcome
+        };
+        if notify {
+            self.notify_or_defer_readiness(1);
+        }
+        done
     }
 
     #[cold]
     #[inline(never)]
     fn flush_routing_retries(&self) {
+        if self.is_publish_lock_held_by_current_thread() {
+            self.publish_unlock_retry.store(true, Ordering::Relaxed);
+            return;
+        }
         let mut flags = self.retry_flags.swap(0, Ordering::SeqCst);
         if flags == 0 {
             return;
@@ -1841,18 +2070,31 @@ impl WorkerRuntime {
         prev
     }
 
+    fn lock_publish_mutex(&self) -> PublishLockGuard<'_> {
+        let _mutex = self.publish_lock.lock();
+        self.publish_lock_owner
+            .store(current_thread_tag(), Ordering::Release);
+        PublishLockGuard { rt: self, _mutex }
+    }
+
     /// Serializes stall-gauge writes against `publish_state_locked` without altering
-    /// `published_state` or readiness notifications.
-    pub(crate) fn stall_gauge_lock(&self) -> MutexGuard<'_, ()> {
-        self.publish_lock.lock()
+    /// `published_state` or readiness notifications. Non-reentrant; a `RoutingWriteGuard` dropped
+    /// while held defers its retry flush until the returned guard unlocks.
+    pub(crate) fn stall_gauge_lock(&self) -> StallGaugeGuard<'_> {
+        StallGaugeGuard {
+            _guard: self.lock_publish_mutex(),
+            _retry: StallRetryFlush(self),
+            _not_send: PhantomData,
+        }
     }
 
     /// The lock a publish of the `smg_worker_state` series holds from the read of the facts to its
-    /// last gauge write. Takes `&Arc<Self>` so dropping the returned [`PublishGuard`] unlocks,
-    /// flushes pending readiness transitions, and drains deferred callbacks (with unwind-isolated
-    /// observer drops) outside the mutex.
+    /// last gauge write. Non-reentrant; takes `&Arc<Self>` so dropping the returned [`PublishGuard`]
+    /// unlocks, flushes pending readiness transitions and any deferred publish retry from a nested
+    /// routing write, and drains deferred callbacks (with unwind-isolated observer drops) outside
+    /// the mutex.
     pub fn publish_lock(self: &Arc<Self>) -> PublishGuard<'_> {
-        let _guard = self.publish_lock.lock();
+        let _guard = self.lock_publish_mutex();
         let _flush = PublishFlushGuard(self);
         let _defer = Self::defer_readiness_notifications();
         PublishGuard {
@@ -1862,7 +2104,8 @@ impl WorkerRuntime {
         }
     }
 
-    /// Run `f` under [`Self::publish_lock`] and notify readiness observers after releasing it.
+    /// Run `f` under non-reentrant [`Self::publish_lock`], flushing deferred publish retries and
+    /// readiness observers after releasing it.
     pub fn with_publish_lock<R>(self: &Arc<Self>, f: impl FnOnce() -> R) -> R {
         let _publish = self.publish_lock();
         f()
