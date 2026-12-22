@@ -1940,6 +1940,70 @@ fn a_mixed_size_batch_is_refused_by_a_worker_that_normalizes_on_device() {
     assert_eq!(floats.pixel_values_dtype, "bfloat16");
 }
 
+/// DeepSeek V4.1's patches are the image's own bytes: a worker that normalizes on device takes
+/// them as they are, and its image wire dtype asks for no float wire.
+#[test]
+fn deepseek_v41_images_reach_a_worker_that_normalizes_on_device_as_bytes() {
+    use llm_multimodal::{
+        vision::DeepseekV41Processor, EncoderInput, ImageSource, VisionPreProcessor,
+    };
+
+    let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 48, |x, y| {
+        image::Rgb([x as u8 * 3, y as u8 * 5, 7])
+    }));
+    let preprocessed = DeepseekV41Processor::new()
+        .preprocess(&[&image])
+        .expect("DeepSeek V4.1 preprocess");
+    let EncoderInput::U8 { patches, .. } = &preprocessed.encoder_input else {
+        panic!("DeepSeek V4.1 patches are pixel bytes");
+    };
+    let patches = patches.clone();
+    let length = preprocessed.feature_token_counts[0];
+    let intermediate = PrecomputedMultimodalIntermediate {
+        preprocessed,
+        media: MediaBatch::Images(vec![Arc::new(ImageFrame::new(
+            image,
+            bytes::Bytes::from_static(b"bytes"),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            "hash".to_string(),
+        ))]),
+        bindings: vec![PromptBinding {
+            item_index: 0,
+            prompt_ordinal: 0,
+            structural: PlaceholderRange { offset: 10, length },
+            patches: vec![],
+        }],
+        placeholder_token_id: Some(10),
+        field_layouts: EncoderFieldLayouts::new(
+            FieldLayout::flat("patches_per_image"),
+            HashMap::from([
+                ("vit_grid".to_string(), FieldLayout::Batched),
+                ("llm_grid".to_string(), FieldLayout::Batched),
+                ("types".to_string(), FieldLayout::flat("types_per_image")),
+                ("patches_per_image".to_string(), FieldLayout::Batched),
+                ("types_per_image".to_string(), FieldLayout::Batched),
+            ]),
+        ),
+        keep_on_cpu_keys: vec![],
+        encoder_input_key: None,
+    };
+    let normalizes_on_device = VllmAssembly {
+        encoder_dtype: "bfloat16".into(),
+        device_normalizes: true,
+        shm_enabled: false,
+        shm_min_bytes: 0,
+    };
+    assert_eq!(normalizes_on_device.image_wire_dtype(), None);
+    let assembled = assemble_vllm(intermediate, &normalizes_on_device)
+        .expect("a worker that normalizes on device takes DeepSeek V4.1's bytes");
+    assert_eq!(assembled.pixel_values_dtype, "uint8");
+    assert_eq!(
+        assembled.pixel_values.as_slice(),
+        patches.as_slice().expect("standard layout")
+    );
+}
+
 #[test]
 fn sglang_assembly_honors_worker_dtype_for_all_batches() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;

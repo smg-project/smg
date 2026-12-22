@@ -929,4 +929,96 @@ async fn a_mismatched_discovery_id_stays_visible_for_removal_and_keeps_host_refr
     assert_eq!(jobs.queued().len(), 3, "refresh runs for one pass only");
 }
 
+#[tokio::test]
+async fn reconcile_with_refresh_adds_desired_removes_unpublished_and_skips_final_drain_owed_workers(
+) {
+    use parking_lot::Mutex;
+    use smg_worker::{identity::basic::Worker, jobs::WorkerJobs};
+
+    struct RefreshingHost {
+        inner: Arc<TestHost>,
+        owed: Mutex<HashSet<EndpointKey>>,
+    }
+
+    impl DiscoveryHost for RefreshingHost {
+        fn workers(&self) -> Vec<(WorkerId, Arc<dyn Worker>)> {
+            self.inner.workers()
+        }
+
+        fn origin_of(&self, worker_id: &WorkerId) -> Option<WorkerOrigin> {
+            self.inner.origin_of(worker_id)
+        }
+
+        fn stamp(&self, spec: &mut WorkerSpec) {
+            self.inner.stamp(spec);
+        }
+
+        fn jobs(&self) -> Option<Arc<dyn WorkerJobs>> {
+            self.inner.jobs()
+        }
+
+        fn take_refresh(&self, endpoint: &EndpointKey, _discovery_id: &str) -> bool {
+            self.owed.lock().remove(endpoint)
+        }
+    }
+
+    let (inner, jobs) = TestHost::recording();
+    let desired_worker = published("http://10.0.0.1:8000", "inst-1");
+    let unpublished_worker = published("http://10.0.0.2:8000", "inst-2");
+    let draining_worker = published("10.0.0.3:8000", "inst-3");
+    for (url, worker) in [
+        ("http://10.0.0.1:8000", &desired_worker),
+        ("http://10.0.0.2:8000", &unpublished_worker),
+        ("http://10.0.0.3:8000", &draining_worker),
+    ] {
+        register_with_labels(
+            &inner,
+            url,
+            &[
+                (DISCOVERY_PROVIDER_LABEL, "file"),
+                (DISCOVERY_ID_LABEL, &worker.discovery_id),
+                (DISCOVERY_SPEC_HASH_LABEL, &worker.fingerprint()),
+            ],
+        );
+    }
+    inner
+        .registry
+        .get_by_url("http://10.0.0.3:8000")
+        .expect("draining worker")
+        .set_status(WorkerStatus::Draining);
+    jobs.hold_for_another_job("http://10.0.0.3:8000");
+
+    let host = RefreshingHost {
+        inner,
+        owed: Mutex::new(HashSet::from([
+            key("http://10.0.0.1:8000"),
+            key("http://10.0.0.2:8000"),
+            key("http://10.0.0.3:8000"),
+        ])),
+    };
+    let desired = desired_state_of(&[desired_worker, draining_worker]);
+
+    reconcile(&desired, DiscoveryKind::File, &host, time::Instant::now()).await;
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for queued in jobs.queued() {
+        match queued {
+            Queued::Add { spec, .. } => added.push(key(&spec.url)),
+            Queued::Remove { url, .. } => removed.push(key(&url)),
+        }
+    }
+    assert_eq!(added, vec![key("http://10.0.0.1:8000")]);
+    assert_eq!(removed, vec![key("http://10.0.0.2:8000")]);
+    assert!(
+        !host.owed.lock().contains(&key("http://10.0.0.1:8000")),
+        "desired worker consumed its refresh mark"
+    );
+    assert!(
+        host.owed.lock().contains(&key("http://10.0.0.2:8000"))
+            && host.owed.lock().contains(&key("http://10.0.0.3:8000")),
+        "unpublished and final-drain workers must not consume refresh marks"
+    );
+}
+
 mod found_passes;

@@ -20,7 +20,7 @@ use smg_worker::{
     settings::{
         RegistrationSettings, RetryConfig, UnhealthyRemovalScope, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
-    worker::{ConnectionMode, EngineDial, HealthCheckConfig},
+    worker::{ConnectionMode, EngineDial, HealthCheckConfig, WorkerSpec},
     workflow::{
         connect_grpc_for_probe, discover_engine_labels_guarded, find_workers_by_url, require_host,
         RegistrationGates, WorkerKind, WorkerRegistrationWorkflowData, WorkerRemovalRequest,
@@ -213,6 +213,13 @@ fn settings(overload: OverloadThresholds, timing: StartTiming) -> RegistrationSe
         zmq_startup_timeout_secs: DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
         request_timeout_secs: REQUEST_TIMEOUT_SECS,
     }
+}
+
+/// Disable idle reuse so HTTP/2 negotiation dials fresh connections instead of winning on a pooled
+/// HTTP/2 stream.
+fn probed(mut spec: WorkerSpec) -> WorkerSpec {
+    spec.http_pool.pool_max_idle_per_host = Some(0);
+    spec
 }
 
 pub(super) fn clients(dial: &ClientTls) -> WorkerHttpClientCache {
@@ -408,7 +415,7 @@ impl JobHost for Jobs {
                     return Err(format!("the registration ended ahead of its dial: {why}"));
                 }
                 let mut data = Registration::new(
-                    (**spec).clone(),
+                    probed((**spec).clone()),
                     mode.clone(),
                     Arc::clone(self),
                     asker.clone(),
