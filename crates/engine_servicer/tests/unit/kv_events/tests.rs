@@ -5555,6 +5555,10 @@ async fn terminal_engine_disconnect_terminates_open_kv_event_stream_without_hear
         tokio::pin!(with_next, without_next, building_next);
         assert!(
             futures::poll!(with_next.as_mut()).is_pending(),
+            "with_pre_batch must yield once before entering its wait"
+        );
+        assert!(
+            futures::poll!(with_next.as_mut()).is_pending(),
             "with_pre_batch must enter its wait before disconnect"
         );
         assert!(
