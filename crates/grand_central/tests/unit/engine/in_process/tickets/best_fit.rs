@@ -54,6 +54,7 @@ fn filed_at(tickets: &Tickets, spec: &Spec, tokens: u32, seed: u64, at: Instant)
     let part = Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     let asked = Asked {
         part,
@@ -195,6 +196,7 @@ fn a_later_fill_ends_at_the_queues_last_ticket() {
         part: Part {
             tokens: 16,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND - 100, 40)
     };
@@ -223,6 +225,7 @@ fn a_fill_reads_its_queues_tickets_of_every_band() {
         part: Part {
             tokens: 16,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND - 100, 40)
     };
@@ -355,6 +358,7 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
         part: Part {
             tokens: 8,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND - 100, 9)
     };
@@ -377,6 +381,7 @@ fn behind_a_turn_by_arrival_the_next_queue_goes_by_its_own_order() {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let asked = Asked {
             part,
@@ -407,6 +412,7 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
         part: Part {
             tokens: 32,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND, 3)
     };

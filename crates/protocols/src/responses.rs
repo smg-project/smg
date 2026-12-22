@@ -5443,10 +5443,11 @@ mod fast_json {
                 }
             }
         }
-        if !ok {
-            out = crate::validated::poll_stock_ready(bytes);
+        if ok {
+            return out;
         }
-        out
+        drop(out);
+        crate::validated::poll_stock_ready(bytes)
     }
 
     #[inline(never)]
@@ -5582,9 +5583,15 @@ mod fast_json {
                 if !slot.input.is_empty() {
                     let (m, i) = (slot.model.into_owned(), slot.input.into_owned());
                     drop(bytes);
-                    // Keep in sync with `Normalizable` and `Validate` on `ResponsesRequest`:
-                    // two-field text requests default `store` to `Some(true)` and fail validation
-                    // only when `input` is empty.
+                    #[cfg(debug_assertions)]
+                    {
+                        let mut req =
+                            wire_default_responses_request_with(m, ResponseInput::Text(i), None);
+                        debug_assert!(crate::validated::check(&mut req).is_ok());
+                        debug_assert_eq!(req.store, Some(true));
+                        return std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(req)));
+                    }
+                    #[cfg(not(debug_assertions))]
                     return std::task::Poll::Ready(Ok(crate::validated::ValidatedJson(
                         wire_default_responses_request_with(m, ResponseInput::Text(i), Some(true)),
                     )));
