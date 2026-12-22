@@ -72,8 +72,8 @@ pub(crate) fn get_mut<'a>(
 }
 
 /// Looks up two distinct keys in one linear scan up to `max_linear`; above it,
-/// hashes `k1` and only hashes `k2` when `need_k2(v1)` holds. Both paths return
-/// `None` for the second value when `need_k2(v1)` is false.
+/// hashes `k1` and only hashes `k2` when `need_k2(v1)` holds. The scan fills `v2`
+/// whatever `need_k2` says, so callers must read `v2` only when `need_k2(v1)` holds.
 #[inline(always)]
 pub(crate) fn get_pair<'a>(
     map: &'a Map<String, Value>,
@@ -95,7 +95,7 @@ pub(crate) fn get_pair<'a>(
                 v2 = Some(value);
             }
         }
-        (v1, v2.filter(|_| need_k2(v1)))
+        (v1, v2)
     } else {
         #[cfg(test)]
         HASHED_LOOKUPS.with(|n| n.set(n.get() + 1));
@@ -198,12 +198,11 @@ mod tests {
                     "{label} len={len} need_k2=true counts"
                 );
 
-                // Both paths return None for v2 when need_k2 is false; above CAP, k2 is not hashed.
+                // When need_k2 is false, v2 is unspecified; above CAP, k2 is not hashed.
                 let _ = take_counts();
-                let (v1, v2) = get_pair(&map, "k1", "k2", CAP, |_| false);
+                let (v1, _v2) = get_pair(&map, "k1", "k2", CAP, |_| false);
                 let (lin, hash) = take_counts();
                 assert_eq!(v1, want1.as_ref(), "{label} len={len} need_k2=false v1");
-                assert_eq!(v2, None, "{label} len={len} need_k2=false v2");
                 assert_eq!(
                     (lin, hash),
                     if is_linear { (1, 0) } else { (0, 1) },
